@@ -1,5 +1,13 @@
-import { describe, expect, jest, test } from "@jest/globals";
-import { createAssistantOrderProductToolAdapters, createOrderProductOperationalTools } from "../services/assistant/orderProductOperationalTools";
+import { beforeAll, describe, expect, jest, test } from "@jest/globals";
+
+// All reads in this suite use synthetic injected repositories. Do not load
+// ambient database configuration or permit a fallback database connection.
+jest.unstable_mockModule("../db", () => ({ db: {} }));
+let createAssistantOrderProductToolAdapters: typeof import("../services/assistant/orderProductOperationalTools")["createAssistantOrderProductToolAdapters"];
+let createOrderProductOperationalTools: typeof import("../services/assistant/orderProductOperationalTools")["createOrderProductOperationalTools"];
+beforeAll(async () => {
+  ({ createAssistantOrderProductToolAdapters, createOrderProductOperationalTools } = await import("../services/assistant/orderProductOperationalTools"));
+});
 
 const capturedAt = "2026-07-21T12:00:00.000Z";
 const fixedNow = () => new Date(capturedAt);
@@ -24,6 +32,9 @@ function repo() {
       production: [{ id: "job-1", stationKey: "flatbed", stepKey: "prepress", status: "queued", updatedAt: capturedAt }],
       invoices: [{ id: "invoice-1", displayNumber: "INV-1", invoiceNumber: 1, status: "draft", updatedAt: capturedAt }],
     } : null)),
+    getOrderLineItems: jest.fn(async () => [{ id: "line-1", description: "Yard signs", productName: "Economy Yard Sign Stakes", quantity: 5, status: "new", workflowState: "new" }]),
+    getOrderProduction: jest.fn(async () => [{ id: "job-1", stationKey: "flatbed", stepKey: "prepress", status: "queued" }]),
+    getOrderInvoices: jest.fn(async () => [{ id: "invoice-1", displayNumber: "INV-1", invoiceNumber: 1, status: "draft" }]),
     getProduct: jest.fn(async (organizationId: string) => (organizationId === "org-a" ? {
       product: { id: "product-1", name: "Economy Yard Sign Stakes", isActive: true, category: "Signs", pricingMode: "area", pricingEngine: "pricingProfile", pricingProfileKey: "yard-sign", requiresProductionJob: true, requiresProofApproval: true, artworkPolicy: "required", pbv2ActiveTreeVersionId: "tree-1", updatedAt: capturedAt },
       versions: [{ id: "tree-1", status: "ACTIVE", schemaVersion: 2, publishedAt: capturedAt, updatedAt: capturedAt }],
@@ -45,6 +56,86 @@ function bannerPricingConfiguration(overrides: Record<string, unknown> = {}) {
 }
 
 describe("assistant order/product/operational tools", () => {
+  const adapterContext = () => ({ scope: { organizationId: "org-a", userId: "user-a" }, actor: { userId: "user-a", email: null }, permissions: ["assistant.internal_staff", "finance:read"], context, correlationId: "synthetic", signal: new AbortController().signal });
+
+  test.each(["missing", "failure", "timeout"])("%s production read never becomes a zero count from core placeholders", async (mode) => {
+    const base = repo();
+    const repository = {
+      ...base,
+      getOrderProduction: mode === "missing" ? undefined : jest.fn(async () => {
+        if (mode === "failure") throw new Error("SQL secret fixture must not leak");
+        return new Promise<never>(() => undefined);
+      }),
+    };
+    const deps = { repository: repository as any, now: fixedNow, optionalOrderEnrichmentTimeoutMs: 10 };
+    const raw = await createOrderProductOperationalTools(deps).ordersGetSummary.execute(invocation, { orderId: "order-1" });
+    expect(raw.data).toMatchObject({ artwork: null, proof: null, prepress: null, productionJobs: [], productionOverview: null, coverage: { production: "unavailable", artwork: "unavailable", proof: "unavailable", prepress: "unavailable" } });
+    const adapted = await createAssistantOrderProductToolAdapters(deps)["orders.get_summary"]!.execute({ orderId: "order-1" }, adapterContext());
+    expect(adapted.status).toBe("succeeded");
+    expect(adapted.data).toMatchObject({ operational: { production: null, coverage: { production: "unavailable" } }, artworkState: expect.stringContaining("not queried"), productionState: expect.stringContaining("unknown") });
+    expect(JSON.stringify(adapted.data)).not.toMatch(/0 returned production|0 awaiting design|totalJobs/);
+    expect(adapted.warning).toContain("Production details are unavailable.");
+    expect(adapted.warning!.length).toBeLessThanOrEqual(300);
+    expect(JSON.stringify(adapted)).not.toContain("SQL secret");
+  });
+
+  test("only a completed empty optional query establishes zero jobs and line items", async () => {
+    const repository = { ...repo(), getOrderLineItems: jest.fn(async () => []), getOrderProduction: jest.fn(async () => []), getOrderInvoices: jest.fn(async () => []) };
+    const adapted = await createAssistantOrderProductToolAdapters({ repository: repository as any, now: fixedNow })["orders.get_summary"]!.execute({ orderId: "order-1" }, adapterContext());
+    expect(adapted.data).toMatchObject({ lineItemSummary: "0 line items.", productionState: expect.stringContaining("0 returned production jobs"), operational: { coverage: { lineItems: "complete", production: "complete", invoices: "complete", artwork: "unavailable" }, production: { totalJobs: 0, queuedJobs: 0, inProductionJobs: 0, completedJobs: 0 } } });
+  });
+
+  test("missing optional methods ignore even populated core fallback arrays", async () => {
+    const base = repo();
+    const repository = { getOrder: base.getOrder, getProduct: base.getProduct };
+    const adapted = await createAssistantOrderProductToolAdapters({ repository: repository as any, now: fixedNow })["orders.get_summary"]!.execute({ orderId: "order-1" }, adapterContext());
+    expect(adapted.data).toMatchObject({ lineItemSummary: "Line-item details are unavailable.", operational: { lineItems: [], production: null, coverage: { lineItems: "unavailable", production: "unavailable", invoices: "unavailable" } } });
+    expect((adapted.data as any).invoice).toBeUndefined();
+  });
+
+  test.each(["rejected", "unknown_status", "limit"])("%s production rows carry partial coverage, never an authoritative total", async (mode) => {
+    const repository = { ...repo(), getOrderProduction: jest.fn(async () => mode === "rejected" ? [{ id: "bad", stationKey: "", stepKey: "print", status: "queued" }] : Array.from({ length: mode === "limit" ? 25 : 1 }, (_, index) => ({ id: `job-${index}`, stationKey: "flatbed", stepKey: "print", status: mode === "unknown_status" ? null : "queued" }))) };
+    const adapted = await createAssistantOrderProductToolAdapters({ repository: repository as any, now: fixedNow })["orders.get_summary"]!.execute({ orderId: "order-1" }, adapterContext());
+    expect(adapted.data).toMatchObject({ productionState: expect.stringContaining("incomplete"), operational: { production: null, coverage: { production: "partial" } } });
+    expect(JSON.stringify(adapted.data)).not.toContain("totalJobs");
+  });
+
+  test.each([undefined, null, "", "   ", "not a number", -1, Infinity, NaN, false])("invalid financial fact %p is omitted, not fabricated as zero", async (total) => {
+    const base = repo();
+    const record = (await base.getOrder("org-a"))!;
+    const repository = { ...base, getOrder: jest.fn(async () => ({ ...record, order: { ...record.order, total } })) };
+    const adapted = await createAssistantOrderProductToolAdapters({ repository: repository as any, now: fixedNow })["orders.get_summary"]!.execute({ orderId: "order-1" }, adapterContext());
+    expect((adapted.data as any).operational.orderTotal).toBeUndefined();
+  });
+
+  test.each([undefined, null, "", "   ", "not a number", -1, 1.5, Infinity, NaN, false])("invalid ordered quantity %p retains null quantity and area", async (quantity) => {
+    const repository = { ...repo(), getOrderLineItems: jest.fn(async () => [{ id: "line-1", description: "Synthetic line", quantity, width: "24", height: "48", status: "new", workflowState: "new" }]) };
+    const adapted = await createAssistantOrderProductToolAdapters({ repository: repository as any, now: fixedNow })["orders.get_summary"]!.execute({ orderId: "order-1" }, adapterContext());
+    expect(adapted.data).toMatchObject({ operational: { lineItems: [{ orderedPieces: null, finishedSquareFeet: null }] } });
+  });
+
+  test.each([0, "0", 12.5, "12.50"])("actual financial zero/number %p remains a fact", async (total) => {
+    const base = repo();
+    const record = (await base.getOrder("org-a"))!;
+    const repository = { ...base, getOrder: jest.fn(async () => ({ ...record, order: { ...record.order, total } })) };
+    const adapted = await createAssistantOrderProductToolAdapters({ repository: repository as any, now: fixedNow })["orders.get_summary"]!.execute({ orderId: "order-1" }, adapterContext());
+    expect((adapted.data as any).operational.orderTotal).toBe(Number(total));
+  });
+
+  test.each([0, "0", 3, "3"])("actual ordered quantity %p remains a fact", async (quantity) => {
+    const repository = { ...repo(), getOrderLineItems: jest.fn(async () => [{ id: "line-1", description: "Synthetic line", quantity, width: "24", height: "48", status: "new", workflowState: "new" }]) };
+    const adapted = await createAssistantOrderProductToolAdapters({ repository: repository as any, now: fixedNow })["orders.get_summary"]!.execute({ orderId: "order-1" }, adapterContext());
+    expect(adapted.data).toMatchObject({ operational: { lineItems: [{ orderedPieces: Number(quantity), finishedSquareFeet: 8 * Number(quantity) }] } });
+  });
+
+  test("repeated malformed rows cannot overflow the safe warning contract", async () => {
+    const repository = { ...repo(), getOrderLineItems: jest.fn(async () => Array(25).fill(null)), getOrderProduction: jest.fn(async () => Array(25).fill(null)), getOrderInvoices: jest.fn(async () => Array(5).fill(null)) };
+    const adapted = await createAssistantOrderProductToolAdapters({ repository: repository as any, now: fixedNow })["orders.get_summary"]!.execute({ orderId: "order-1" }, adapterContext());
+    expect(adapted.status).toBe("succeeded");
+    expect(adapted.warning!.length).toBeLessThanOrEqual(300);
+    expect(adapted.data).toMatchObject({ operational: { production: null, coverage: { lineItems: "partial", production: "partial", invoices: "partial" } } });
+  });
+
   test("20665 uses its canonical In Production pill while retaining four ready items and zero jobs", async () => {
     const repository = {
       ...repo(),
@@ -116,7 +207,7 @@ describe("assistant order/product/operational tools", () => {
       stationLabels: ["Flatbed"],
     })]);
     expect(result.data.productionOverview).toMatchObject({ inProductionJobs: 1, printProgressAvailable: false });
-    expect(result.data.productionOverview.printProgressWarning).toContain("authoritative completed quantities");
+    expect(result.data.productionOverview?.printProgressWarning).toContain("authoritative completed quantities");
   });
 
   test("keeps the core order summary valid when optional workflow columns are unavailable", async () => {

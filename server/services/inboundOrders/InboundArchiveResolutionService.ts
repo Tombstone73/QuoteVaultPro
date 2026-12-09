@@ -17,6 +17,8 @@ const supportedExtensions = new Set(['pdf', 'ai', 'eps', 'svg', 'tif', 'tiff', '
 const maxArchiveBytes = 25 * 1024 * 1024;
 const roleClassification = { artwork: 'ARTWORK', po: 'PO', reference: 'REFERENCE', other: 'OTHER' } as const;
 export type ExtractedFileRole = keyof typeof roleClassification;
+type ArchiveUpload = {organizationId:string;inboundRecordId:string;archiveFileId:string;actorUserId:string;expectedEvidenceFingerprint:string;filename:string;mimeType:string;role:ExtractedFileRole;buffer:Buffer;archiveEntryId?:string;archiveEntryPath?:string;archiveSha256?:string};
+type EvidenceTx=Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 function archiveOrThrow(files: InboundOrderFile[], archiveFileId: string): InboundOrderFile {
   const archive = files.find((file) => file.id === archiveFileId);
@@ -65,7 +67,7 @@ export class InboundArchiveResolutionService {
   }
 
   async inspectArchive(input: { organizationId: string; inboundRecordId: string; archiveFileId: string; expectedEvidenceFingerprint: string }) {
-    const state = await new InboundOrdersRepository().getEvidenceState(input.organizationId, input.inboundRecordId);
+    const state = await new InboundOrdersRepository().readEvidenceState(input.organizationId, input.inboundRecordId);
     if (state.fingerprint !== input.expectedEvidenceFingerprint || state.record.createdOrderId || state.record.createdQuoteId) throw new InboundEvidenceConflictError();
     const archive = archiveOrThrow(state.files, input.archiveFileId);
     const inspected = await inspectInboundZip(await this.readStoredArchive(input.organizationId, archive));
@@ -116,33 +118,37 @@ export class InboundArchiveResolutionService {
     return { files, importedCount: files.length - skipped, skippedCount: skipped, evidenceFingerprint: state.fingerprint };
   }
 
-  async uploadExtractedFile(input: {
-    organizationId: string; inboundRecordId: string; archiveFileId: string; actorUserId: string;
-    expectedEvidenceFingerprint: string; filename: string; mimeType: string; role: ExtractedFileRole; buffer: Buffer;
-    archiveEntryId?: string; archiveEntryPath?: string; archiveSha256?: string;
-  }) {
+  async inspectUpload(input:ArchiveUpload,tx?:EvidenceTx) {
     const extension = input.filename.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? '';
     if (!supportedExtensions.has(extension)) throw new InboundEvidenceConflictError('Upload a supported extracted document or artwork file. Archives and executable files cannot be used.');
     if (!input.buffer.length || input.buffer.length > 25 * 1024 * 1024) throw new InboundEvidenceConflictError('Extracted file must be between 1 byte and 25 MB.');
-    const initial = await new InboundOrdersRepository().getEvidenceState(input.organizationId, input.inboundRecordId);
+    const initial = await new InboundOrdersRepository(tx as unknown as typeof db|undefined).readEvidenceState(input.organizationId, input.inboundRecordId);
     if (initial.fingerprint !== input.expectedEvidenceFingerprint || initial.record.createdOrderId || initial.record.createdQuoteId) throw new InboundEvidenceConflictError();
     const archive = archiveOrThrow(initial.files, input.archiveFileId);
-    const archiveIdentity = archiveEvidenceIdentity(archive);
-    let committedFingerprint: string | null = null;
+    return archiveEvidenceIdentity(archive);
+  }
+
+  async uploadExtractedFile(input:ArchiveUpload) {
+    const archiveIdentity=await this.inspectUpload(input);
     const stored = await storageApplicationService.finalizeUpload({
       organizationId: input.organizationId, createdByUserId: input.actorUserId,
       resource: { organizationId: input.organizationId, resourceType: 'inbound_order', resourceId: input.inboundRecordId },
       source: { kind: 'buffer', buffer: input.buffer, originalFilename: input.filename, mimeType: input.mimeType },
-      persistLink: async (tx, result) => {
-        const repository = new InboundOrdersRepository(tx);
+      persistLink: (tx,result)=>this.linkExtractedFile(input,archiveIdentity,{id:result.fileRecord.id,checksum:result.fileRecord.checksum??null,mimeType:result.storedObject.mimeType,sizeBytes:result.storedObject.sizeBytes},tx as unknown as EvidenceTx),
+    });
+    return stored.linkedRecord;
+  }
+
+  async linkExtractedFile(input:ArchiveUpload, archiveIdentity:string, original:{id:string;checksum:string|null;mimeType:string|null;sizeBytes:number|null},tx:EvidenceTx) {
+        const repository = new InboundOrdersRepository(tx as unknown as typeof db);
         const state = await repository.lockForEvidenceHandling(input.organizationId, input.inboundRecordId, input.expectedEvidenceFingerprint);
         const currentArchive = archiveOrThrow(state.files, input.archiveFileId);
         if (archiveEvidenceIdentity(currentArchive) !== archiveIdentity || state.record.createdOrderId || state.record.createdQuoteId) throw new InboundEvidenceConflictError();
         const [file] = await tx.insert(inboundOrderFiles).values({
           organizationId: input.organizationId, inboundRecordId: input.inboundRecordId,
-          fileRecordId: result.fileRecord.id, sourceFilename: input.filename, role: input.role,
-          mimeType: result.storedObject.mimeType, sizeBytes: result.storedObject.sizeBytes,
-          checksum: result.fileRecord.checksum ?? null, status: 'available',
+          fileRecordId: original.id, sourceFilename: input.filename, role: input.role,
+          mimeType: original.mimeType, sizeBytes: original.sizeBytes,
+          checksum: original.checksum, status: 'available',
           metadataJson: {
             extractedFromArchiveFileId: input.archiveFileId, extractedFromArchiveIdentity: archiveIdentity,
             ...(input.archiveEntryId ? { archiveEntryId: input.archiveEntryId, archiveEntryPath: input.archiveEntryPath,
@@ -163,18 +169,14 @@ export class InboundArchiveResolutionService {
           actorUserId: input.actorUserId, actorType: 'user', eventType: 'archive.extracted_file_uploaded',
           message: 'Staff uploaded a supported extracted file. Archive remains quarantined and unresolved.',
           metadataJson: { archiveFileId: input.archiveFileId, archiveIdentity, fileId: file.id, role: input.role } });
-        committedFingerprint = (await repository.getEvidenceState(input.organizationId, input.inboundRecordId)).fingerprint;
-        return file;
-      },
-    });
-    return { file: stored.linkedRecord, evidenceFingerprint: committedFingerprint! };
+        return {file,evidenceFingerprint:(await repository.getEvidenceState(input.organizationId,input.inboundRecordId)).fingerprint};
   }
 
   async resolveArchive(input: {
     organizationId: string; inboundRecordId: string; archiveFileId: string; actorUserId: string;
     expectedEvidenceFingerprint: string; fileIds: string[]; contentsReviewed: true;
-  }) {
-    return db.transaction(async (tx) => {
+  }, database: Pick<typeof db,'transaction'> = db) {
+    return database.transaction(async (tx) => {
       const repository = new InboundOrdersRepository(tx as unknown as typeof db);
       const state = await repository.lockForEvidenceHandling(input.organizationId, input.inboundRecordId, input.expectedEvidenceFingerprint);
       if (state.record.createdOrderId || state.record.createdQuoteId) throw new InboundEvidenceConflictError('Archive review must be completed before conversion.');

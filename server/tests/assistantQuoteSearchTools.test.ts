@@ -47,7 +47,7 @@ describe("assistant quote search tool", () => {
       limit: 5,
     });
 
-    expect(repository.search).toHaveBeenCalledWith("org_allowed", { lifecycle: "open", sort: "newest", limit: 5 });
+    expect(repository.search).toHaveBeenCalledWith({ organizationId: "org_allowed", userId: "user_1" }, { lifecycle: "open", sort: "newest", limit: 5 });
     expect(result).toMatchObject({
       status: "success",
       data: {
@@ -65,16 +65,16 @@ describe("assistant quote search tool", () => {
   test("keeps customer scope optional while allowing a named-customer investigation", async () => {
     const tool = createQuoteSearchTool(repository);
     await tool.execute({ scope: { organizationId: "org_allowed", userId: "user_1" } }, { customer: "Acme", lifecycle: "open" });
-    expect(repository.search).toHaveBeenLastCalledWith("org_allowed", { customer: "Acme", lifecycle: "open" });
+    expect(repository.search).toHaveBeenLastCalledWith({ organizationId: "org_allowed", userId: "user_1" }, { customer: "Acme", lifecycle: "open" });
   });
 
   test("uses newest-created ordering by default and makes absent sent timestamps explicit", async () => {
     const tool = createQuoteSearchTool(repository);
     await tool.execute({ scope: { organizationId: "org_allowed", userId: "user_1" } }, {});
-    expect(repository.search).toHaveBeenLastCalledWith("org_allowed", {});
+    expect(repository.search).toHaveBeenLastCalledWith({ organizationId: "org_allowed", userId: "user_1" }, {});
 
     const sent = await tool.execute({ scope: { organizationId: "org_allowed", userId: "user_1" } }, { status: "sent", sort: "newest", limit: 5 });
-    expect(repository.search).toHaveBeenLastCalledWith("org_allowed", { status: "sent", sort: "newest", limit: 5 });
+    expect(repository.search).toHaveBeenLastCalledWith({ organizationId: "org_allowed", userId: "user_1" }, { status: "sent", sort: "newest", limit: 5 });
     expect(sent.data.appliedFilters).toEqual({ status: "sent", recencyField: "createdAt", sentAtAvailable: false });
   });
 

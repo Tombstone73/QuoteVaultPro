@@ -38,12 +38,14 @@ export async function fetchMyOrgs(): Promise<MyOrgsResult> {
   return res.json();
 }
 
-export async function setActiveOrg(orgId: string): Promise<SetActiveOrgResult> {
+export async function setActiveOrg(orgId: string, reviewed = false): Promise<SetActiveOrgResult> {
   const res = await fetch(getApiUrl("/api/me/active-org"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     credentials: "include",
-    body: JSON.stringify({ orgId }),
+    body: JSON.stringify({ orgId, ...(reviewed && { reviewedSelector:true }) }),
   });
-  return res.json();
+  const result: SetActiveOrgResult = await res.json();
+  if (!res.ok || !result.success || result.data?.lastActiveOrgId !== orgId) throw new Error(result.message || 'Organization was not selected.');
+  return result;
 }

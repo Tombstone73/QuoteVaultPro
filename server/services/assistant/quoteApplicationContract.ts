@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
 
 /** Business fields accepted by the staff Quote model. IDs must come from
  * tenant-scoped reads; no model-supplied price or tax snapshot is trusted. */
@@ -19,7 +20,7 @@ export const quoteCreateRequestSchema = z.object({
     quantity: z.number().int().min(1).max(100_000),
     width: z.number().positive().max(10_000),
     height: z.number().positive().max(10_000),
-    optionSelections: z.record(z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])).default({}),
+    optionSelections: boundedStaffDocument(z.record(z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]))).default({}),
     description: z.string().max(2000).nullable().optional(),
     productionNotes: z.string().max(2000).nullable().optional(),
     overridePriceCents: z.number().int().min(0).max(100_000_000).optional(),

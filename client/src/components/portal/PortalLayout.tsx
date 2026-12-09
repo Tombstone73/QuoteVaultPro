@@ -165,7 +165,7 @@ export function PortalLayout() {
 
   const exitImpersonationMutation = useMutation({
     mutationFn: async () => {
-      const response = await apiRequest("POST", "/api/portal/impersonation/end");
+      const response = await apiRequest("POST", "/api/portal/impersonation/end", { accessId: impersonation?.accessId, startedAt: impersonation?.startedAt });
       return response.json() as Promise<{ data?: { returnTo?: string } }>;
     },
     onSuccess: (payload) => {

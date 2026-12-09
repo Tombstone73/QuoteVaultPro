@@ -58,6 +58,182 @@ async function fixture() {
   return { order, line, stored };
 }
 const generate = (lineId: string, key = randomUUID()) => request(app).post(`/api/proofing/line-item/${lineId}/versions`).set("Idempotency-Key", key).send({ mode: "generated" });
+test('native and saved GO create-and-send preserve original handles, composer and one committed delivery in both modes',async()=>{
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');const {staffOperationsFor}=await import('../operations');const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const pass=(req:any,_res:any,next:any)=>{Object.assign(req,{organizationId:org,orgRole:'admin',user:{id:actor,role:'admin'}});next();};registerAssistantExecutionRoutes(app,{isAuthenticated:pass,tenantContext:pass});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry}),operator={organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']};const {emailService}=await import('../emailService');const fake=jest.spyOn(emailService,'sendEmail').mockResolvedValue('offline');const old=process.env.APP_PUBLIC_WEB_ORIGIN;process.env.APP_PUBLIC_WEB_ORIGIN='https://proof.example.invalid';
+  try{for(const mode of ['generated','uploaded'] as const){for(const path of ['native','go']){
+    const f=await fixture(),lineItemId=f.line.id,base=`/api/proofing/line-item/${lineItemId}`,draft=mode==='uploaded'?(await generate(lineItemId)).body.data.proofVersion:null,source=mode==='generated'?{mode}:{mode,proofFileId:draft.proofFileId};
+    const composer={sentToEmail:'test-proof@example.invalid',sentToName:'Offline reviewer',subject:'Reviewed subject',customerMessage:'Use the approved crop.'};const before=fake.mock.calls.length;
+    const nativeList=(await request(app).get(`${base}/eligible-artwork`).expect(200)).body.data;const projection=await registry.readWithReceipt('proofing.eligibleArtwork',operator,{lineItemId});const projected=projection.data as {sources:{id:string;authenticatedUrl:string}[]};expect(projected.sources.map(s=>s.id)).toEqual(nativeList.sources.map((s:any)=>s.id));expect(JSON.stringify(projected)).not.toMatch(/storageKey|fileUrl|signedUrl|sourceBuffer/);
+    if(mode==='generated'){
+      const selected=projected.sources[0];await request(app).get(selected.authenticatedUrl).set('x-unauthenticated','1').expect(401);
+      const preview=await request(app).get(selected.authenticatedUrl).expect(200);expect(preview.headers['content-type']).toMatch(/^image\//);
+      await db.update(schema.orderAttachments).set({thumbnailUrl:'/fixture-only/already-generated.png'}).where(eq(schema.orderAttachments.id,f.stored.linkedRecord.id));
+      if(path==='native'){await request(app).post(`/api/proofing/line-items/${lineItemId}/generate-preview`).send({sourceId:selected.id}).expect(200);}else{const saved=await dispatchNativeGoFixture(app,gateway,operator,'proofing.generateArtworkPreview',{sourceId:selected.id,lineItemId});await saved.go().expect(200);await saved.go().expect(200);}
+      expect(await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId,lineItemId))).toHaveLength(0);
+      expect(registry.coverage().flatMap(o=>o.transports).filter(t=>t.kind==='authenticated-binary').map(t=>t.path)).toEqual(expect.arrayContaining(['/api/proofing/versions/:proofVersionId/file/content','/api/proofing/line-item/:lineItemId/eligible-artwork/:sourceType/:sourceId/preview']));
+    }
+    if(path==='native'){await request(app).post(`${base}/send-proof`).send({...source,...composer}).expect(200);}else{const staged=await request(app).post(`${base}/staged-render`).send(source).expect(201);const go=await dispatchNativeGoFixture(app,gateway,operator,'proofing.createAndSend',{lineItemId,sourceId:staged.body.data.sourceId,mode,...composer});expect(fake.mock.calls).toHaveLength(before);await go.go().expect(200);await go.go().expect(200);}
+    expect(fake.mock.calls).toHaveLength(before+1);expect(fake.mock.calls[before][1]).toMatchObject({subject:composer.subject,to:composer.sentToEmail,html:expect.stringContaining(composer.customerMessage)});
+    const t=(await request(app).get(base).expect(200)).body.data,review=(await registry.readWithReceipt('proofing.lineReview',operator,{lineItemId})).data as {versions:{proofVersionId:string;authenticatedUrl:string}[]};const v=t.currentActionableProofVersion;expect(v.status).toBe('awaiting_response');const file=review.versions.find(x=>x.proofVersionId===v.id)!;await request(app).get(file.authenticatedUrl).expect(200).expect('Cache-Control','private, no-store');if(draft)expect(v.proofFileId).toBe(draft.proofFileId);
+    const [attempt]=await db.select().from(schema.auditLogs).where(and(eq(schema.auditLogs.entityId,v.id),eq(schema.auditLogs.entityType,'proof_email_delivery')));expect(attempt.newValues).toMatchObject({status:'accepted'});expect(JSON.stringify(attempt.newValues)).not.toMatch(/rawToken|\/portal\/proof\//);
+  }}}finally{fake.mockRestore();if(old===undefined)delete process.env.APP_PUBLIC_WEB_ORIGIN;else process.env.APP_PUBLIC_WEB_ORIGIN=old;}
+},120000);
+test('reviewed proof delivery never submits before commit or replays a committed submission', async () => {
+  const { staffOperationsFor } = await import('../operations');
+  const { withOperationalEventScope } = await import('../services/operationalDependencyEvents');
+  const { deliverQueuedStaffProof } = await import('../services/proofEmailDelivery');
+  const { emailService } = await import('../emailService');
+  const fake = jest.spyOn(emailService, 'sendEmail').mockResolvedValue('offline-proof-receipt');
+  const oldOrigin = process.env.APP_PUBLIC_WEB_ORIGIN;
+  process.env.APP_PUBLIC_WEB_ORIGIN = 'https://proof.example.invalid';
+  try {
+    const f = await fixture();
+    await db.update(schema.customers).set({ email: 'proof-review@example.invalid' }).where(eq(schema.customers.id, customer));
+    const version = (await generate(f.line.id)).body.data.proofVersion;
+    const registry = staffOperationsFor(app), input = { proofVersionId: version.id }, operator = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [] };
+    const snapshot = await registry.preview('proofing.sendForReview', operator, input);
+    expect(snapshot.preview.details.recipient).toBe('proof-review@example.invalid');
+    expect(JSON.stringify(snapshot)).not.toMatch(/\/portal\/proof\/|rawToken|storageKey/);
+    const apply = (rollback: boolean) => withOperationalEventScope(() => db.transaction(async tx => {
+      expect(await registry.preview('proofing.sendForReview', operator, input, tx)).toEqual(snapshot);
+      await registry.execute('proofing.sendForReview', operator, input, tx);
+      expect(fake).not.toHaveBeenCalled();
+      if (rollback) throw Error('synthetic receipt failure');
+    }));
+    const attempts = () => db.select().from(schema.auditLogs).where(and(eq(schema.auditLogs.entityType, 'proof_email_delivery'), eq(schema.auditLogs.entityId, version.id)));
+    await expect(apply(true)).rejects.toThrow('synthetic receipt failure');
+    expect(await attempts()).toHaveLength(0);
+    expect(fake).not.toHaveBeenCalled();
+    await apply(false);
+    const [attempt] = await attempts();
+    expect(attempt.newValues).toMatchObject({ status: 'accepted' });
+    expect(JSON.stringify(attempt.newValues)).not.toMatch(/\/portal\/proof\/|rawToken/);
+    await deliverQueuedStaffProof(attempt.id);
+    expect(fake).toHaveBeenCalledTimes(1);
+  } finally { fake.mockRestore(); if (oldOrigin === undefined) delete process.env.APP_PUBLIC_WEB_ORIGIN; else process.env.APP_PUBLIC_WEB_ORIGIN = oldOrigin; }
+}, 120000);
+
+test('scoped staged originals link and replace atomically without exposing storage or file bytes', async () => {
+  const { staffOperationsFor } = await import('../operations');
+  const { stagePrepressOriginal } = await import('../operations/prepressOriginals');
+  const { registerPrepressFileRoutes } = await import('../routes/prepressFiles.routes');
+  const filesApp = express(), pass = (_req:any, _res:any, next:any) => next();
+  registerPrepressFileRoutes(filesApp, { isAuthenticated: pass, tenantContext: pass, assertInternalUser: () => true });
+  const registry = staffOperationsFor(filesApp), operator = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [] };
+  const f = await fixture();
+  const stage = (bytes: string) => stagePrepressOriginal(operator, f.line.id, Buffer.from(bytes), 'reference.txt', 'text/plain');
+  const removed = await stage('old-original');
+  const current = await stage('current-original');
+  const input = { sourceId: current.sourceId, lineItemId: f.line.id, role: 'reference' };
+  await expect(registry.preview('prepress.uploadFile', operator, { ...input, sourceId: removed.sourceId })).rejects.toThrow();
+  await expect(registry.preview('prepress.uploadFile', { ...operator, userId: randomUUID() }, input)).rejects.toThrow();
+  const snapshot = await registry.preview('prepress.uploadFile', operator, input);
+  expect(JSON.stringify(snapshot)).not.toMatch(/current-original|storagePath|localPathRef|objectKey/);
+  const file = await db.transaction(tx => registry.execute('prepress.uploadFile', operator, input, tx)) as { fileId: string };
+  const replacement = await stage('replacement-original');
+  const next = { sourceId: replacement.sourceId, fileId: file.fileId };
+  const apply = (rollback: boolean) => db.transaction(async tx => { await registry.execute('prepress.replaceFile', operator, next, tx); if (rollback) throw Error('synthetic failure'); });
+  const list = () => registry.read('prepress.listFiles', operator, { lineItemId: f.line.id });
+  await expect(apply(true)).rejects.toThrow('synthetic failure');
+  expect(await list()).toMatchObject([{ fileId: file.fileId, authenticatedUrl: `/api/prepress/files/${file.fileId}/download` }]);
+  await apply(false);
+  const links = await db.select().from(schema.lineItemFiles).where(eq(schema.lineItemFiles.lineItemId, f.line.id));
+  expect(links.find(row => row.id === file.fileId)?.status).toBe('superseded');
+  expect(links.find(row => row.status === 'active')?.supersedesFileId).toBe(file.fileId);
+}, 120000);
+test('prepress HTTP and reviewed writes enforce session scope, pure GETs and atomic replacement', async () => {
+  const { staffOperationsFor } = await import('../operations');
+  const { withOperationalEventScope } = await import('../services/operationalDependencyEvents');
+  const { registerPrepressFileRoutes } = await import('../routes/prepressFiles.routes');
+  const { stagePrepressOriginal } = await import('../operations/prepressOriginals');
+  const api = express(); api.use(express.json());
+  api.use((req:any,_res,next)=>{req.user={id:actor,role:'admin'};req.organizationId=org;req.orgRole='admin';next();});
+  const pass = (_req:any,_res:any,next:any)=>next();
+  registerPrepressFileRoutes(api,{isAuthenticated:pass,tenantContext:pass,assertInternalUser:()=>true});
+  const { registerAssistantExecutionRoutes }=await import('../routes/assistantExecution.routes');
+  const { createCleanCapabilityGateway }=await import('../services/assistant/cleanCapabilityGateway');
+  const { dispatchNativeGoFixture }=await import('./helpers/nativeGoFixture');
+  registerAssistantExecutionRoutes(api,{isAuthenticated:pass,tenantContext:pass});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const registry=staffOperationsFor(api), principal={organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const save=(op:string,input:Record<string,unknown>)=>dispatchNativeGoFixture(api,gateway,principal,op,input);
+  const go=(op:string,input:Record<string,unknown>,rollback=false)=>withOperationalEventScope(()=>db.transaction(async tx=>{
+    await registry.preview(op,principal,input,tx); const result=await registry.execute(op,principal,input,tx);
+    if(rollback)throw Error('forced rollback'); return result;
+  }));
+  const f=await fixture(), other=await fixture(), lineItemId=f.line.id;
+  const session=(organizationId:string,orderId:string,lineId:string,status:'active'|'complete'='active')=>db.insert(schema.prepressSessions).values({organizationId,orderId,lineItemId:lineId,status,startedByUserId:actor,lockOwnerUserId:actor,completedAt:status==='complete'?new Date():null}).returning();
+  const [valid]=await session(org,f.order.id,lineItemId);
+  const foreign=randomUUID();await db.insert(schema.organizations).values({id:foreign,name:'Synthetic tenant',slug:foreign});
+  const invalid=[(await session(foreign,f.order.id,lineItemId))[0],(await session(org,other.order.id,lineItemId,'complete'))[0],(await session(org,f.order.id,other.line.id))[0]];
+  const stage=await stagePrepressOriginal(principal,lineItemId,Buffer.from('original'),'original.txt','text/plain');
+  const upload=(sessionId:string)=>request(api).post('/api/prepress/files/upload').field('lineItemId',lineItemId).field('sessionId',sessionId).field('role','reference').attach('file',Buffer.from('original'),'original.txt');
+  for(const bad of invalid){expect((await upload(bad.id)).status).toBe(404);await expect(go('prepress.uploadFile',{lineItemId,sessionId:bad.id,role:'reference',sourceId:stage.sourceId})).rejects.toMatchObject({status:404});}
+  const native=await upload(valid.id);expect(native.status).toBe(200);const nativeId=native.body.data.id;
+  const reviewed=await go('prepress.uploadFile',{lineItemId,sessionId:valid.id,role:'reference',sourceId:stage.sourceId}) as {fileId:string};
+  const links=()=>db.select().from(schema.lineItemFiles).where(eq(schema.lineItemFiles.lineItemId,lineItemId));
+  expect((await links()).map(f=>f.prepressSessionId)).toEqual([valid.id,valid.id]);
+  const replacement=await stagePrepressOriginal(principal,lineItemId,Buffer.from('replacement'),'replacement.txt','text/plain');
+  const httpReplace=()=>request(api).post(`/api/prepress/files/${nativeId}/replace`).attach('file',Buffer.from('replacement'),'replacement.txt');
+  const saveReplacement=()=>save('prepress.replaceFile',{fileId:reviewed.fileId,sourceId:replacement.sourceId});
+  // A late DB error after link insertion must leave neither a successor nor a superseded predecessor.
+  const trigger='qa_replace_'+randomUUID().replace(/-/g,'');
+  await pool.query(`create function ${trigger}() returns trigger language plpgsql as $$begin raise exception 'synthetic supersession failure'; end;$$; create trigger ${trigger} before update of status on line_item_files for each row when (old.line_item_id = '${lineItemId}' and new.status = 'superseded') execute function ${trigger}()`);
+  try { expect((await httpReplace()).status).toBe(500);expect((await (await saveReplacement()).go()).status).toBeGreaterThanOrEqual(400);expect((await links()).map(f=>f.status)).toEqual(['active','active']); }
+  finally {await pool.query(`drop trigger ${trigger} on line_item_files; drop function ${trigger}()`);}
+  expect((await httpReplace()).status).toBe(200);const replacementReview=await saveReplacement();await replacementReview.go().expect(200);await replacementReview.go().expect(200);
+  expect((await links()).filter(f=>f.status==='active').map(f=>f.supersedesFileId).sort()).toEqual([nativeId,reviewed.fileId].sort());
+  const [final]=await db.insert(schema.lineItemFiles).values({organizationId:org,orderId:f.order.id,lineItemId,role:'final',originalFilename:'legacy.png',mimeType:'image/png',sizeBytes:1,storagePath:'synthetic/legacy.png',createdByUserId:actor}).returning();
+  const readFile=async()=>(await links()).find(f=>f.id===final.id)!;
+  const audits=()=>db.select().from(schema.orderAuditLog).where(and(eq(schema.orderAuditLog.orderLineItemId,lineItemId),eq(schema.orderAuditLog.actionType,'production_artwork_allocation_normalized')));
+  const path=`/api/prepress/line-item/${lineItemId}`;
+  expect((await request(api).get(`${path}/files`)).body.data.finals[0]).toMatchObject({productionQuantity:null,suggestedQuantity:1});
+  expect(await registry.read('prepress.fileInventory',principal,{lineItemId})).toMatchObject({finals:[{productionQuantity:null,suggestedQuantity:1}]});
+  await expect(go('prepress.normalizeAllocations',{lineItemId},true)).rejects.toThrow('forced rollback');
+  expect((await readFile()).productionQuantity).toBeNull();expect(await audits()).toHaveLength(0);
+  expect((await request(api).post(`${path}/normalize-allocations`)).status).toBe(200);expect((await readFile()).productionQuantity).toBe(1);expect(await audits()).toHaveLength(1);
+  await db.update(schema.lineItemFiles).set({productionQuantity:null}).where(eq(schema.lineItemFiles.id,final.id));
+  const allocationReview=await save('prepress.normalizeAllocations',{lineItemId});await allocationReview.go().expect(200);await allocationReview.go().expect(200);expect((await readFile()).productionQuantity).toBe(1);expect(await audits()).toHaveLength(2);
+  const thumb=await request(api).get(`/api/prepress/files/${final.id}/thumbnail`);
+  expect(thumb.body.data).toMatchObject({thumbnailStatus:'missing',repairAvailable:true});
+  expect(await registry.read('prepress.thumbnailAvailability',principal,{fileId:final.id})).toMatchObject({status:'missing'});
+  await expect(go('prepress.repairPreview',{fileId:final.id},true)).rejects.toThrow('forced rollback');
+  expect((await readFile()).fileRecordId).toBeNull();
+  await db.update(schema.lineItemFiles).set({status:'retired'}).where(eq(schema.lineItemFiles.id,final.id));
+  expect((await request(api).post(`/api/prepress/files/${final.id}/ensure-preview`)).status).toBe(409);
+  await expect(go('prepress.repairPreview',{fileId:final.id})).rejects.toMatchObject({status:409});
+},120000);
+test('reviewed uploaded revision commits on success and rolls back the version, supersession and audit together', async () => {
+  const { staffOperationsFor } = await import('../operations');
+  const { withOperationalEventScope } = await import('../services/operationalDependencyEvents');
+  const f = await fixture();
+  const original = (await generate(f.line.id)).body.data.proofVersion;
+  const operator = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [] };
+  const registry = staffOperationsFor(app), operation = 'proofing.reviseUploadedDraft';
+  const input = { lineItemId: f.line.id, attachmentId: original.proofFileId, revisesProofVersionId: original.id };
+  const preview = await registry.preview(operation, operator, input);
+  await expect(registry.preview(operation, { ...operator, organizationId: randomUUID() }, input)).rejects.toThrow();
+  const apply = (rollback: boolean) => withOperationalEventScope(() => db.transaction(async tx => {
+    expect(await registry.preview(operation, operator, input, tx)).toEqual(preview);
+    const result = await registry.execute(operation, operator, input, tx);
+    if (rollback) throw Error('synthetic receipt failure');
+    return result;
+  }));
+  const versions = () => db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId, f.line.id));
+  const audit = () => db.select({ id: schema.auditLogs.id }).from(schema.auditLogs).where(and(eq(schema.auditLogs.organizationId, org), eq(schema.auditLogs.entityType, 'line_item_proof_version')));
+  const before = await audit();
+  await expect(apply(true)).rejects.toThrow('synthetic receipt failure');
+  expect(await versions()).toMatchObject([{ id: original.id, status: 'draft' }]);
+  expect(await audit()).toHaveLength(before.length);
+  await apply(false);
+  expect((await versions()).map(v => v.status).sort()).toEqual(['draft', 'superseded']);
+  expect(await audit()).toHaveLength(before.length + 1);
+  await expect(registry.preview(operation, operator, input)).rejects.toThrow();
+}, 120000);
 test("generation stores a readable PDF; concurrent/replayed requests create one version; authenticated access and history stay exact", async () => {
   const f = await fixture(), key = randomUUID();
   const responses = await Promise.all([generate(f.line.id, key), generate(f.line.id, key)]);
@@ -140,6 +316,223 @@ test("combined proof generation reads back a durable multi-page original without
   expect({ status: updated.status, error: updated.body.error }).toEqual({ status: 200, error: undefined });
   expect(await db.select().from(schema.proofVersionLineItems).where(eq(schema.proofVersionLineItems.proofVersionId, updated.body.data.proofVersion.id))).toHaveLength(2);
   expect((await PDFDocument.load((await proofing.readProofVersionFile(db, { organizationId: org, proofVersionId: updated.body.data.proofVersion.id })).buffer)).getPageCount()).toBe(3);
+
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const pass=(req:any,_res:any,next:any)=>{Object.assign(req,{organizationId:org,orgRole:'admin',user:{id:actor,role:'admin'}});next();};
+  registerAssistantExecutionRoutes(app,{isAuthenticated:pass,tenantContext:pass});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const lineItemIds=[f.line.id,second.id]; const stage=await request(app).post('/api/proofing/combined/staged-render').send({lineItemIds}).expect(201);
+  const go=await dispatchNativeGoFixture(app,createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)}),{organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']},'proofing.createCombinedDraft',{lineItemIds,sourceId:stage.body.data.sourceId});
+  const applied=await go.go(); expect({status:applied.status,error:applied.body.error,message:applied.body.message}).toEqual({status:200,error:undefined,message:undefined}); await go.go().expect(200);
+  const versions=await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.orderId,f.order.id));
+  expect(versions).toHaveLength(3);
+},120000);
+
+test.each(['single','combined','copy'] as const)('protected %s staging: mounted HTTP and saved GO produce scoped handles only after commit',async kind=>{
+  const {registerProofingRoutes}=await import('../routes/proofing.routes');
+  const {registerPrepressFileRoutes}=await import('../routes/prepressFiles.routes');
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const branch=express();branch.use(express.json());
+  const pass=(req:any,_res:any,next:any)=>{Object.assign(req,{organizationId:org,orgRole:'admin',user:{id:actor,role:'admin'}});next();};
+  const deps={isAuthenticated:pass,tenantContext:pass,isAdmin:pass,assertInternalUser:()=>true};
+  registerProofingRoutes(branch,deps);registerPrepressFileRoutes(branch,deps);registerAssistantExecutionRoutes(branch,deps);
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const f=await fixture(),lineItemId=f.line.id,ids=[lineItemId],staff={organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  if(kind==='combined'){
+    const [second]=await db.insert(schema.orderLineItems).values({...f.line,id:randomUUID(),description:'Second staged line'}).returning();ids.push(second.id);
+    await db.insert(schema.lineItemArtwork).values({organizationId:org,orderId:f.order.id,lineItemId:second.id,fileRecordId:f.stored.fileRecord.id,role:'customer_source',side:'front',origin:'staff_upload',allocationQuantity:1});
+    await db.insert(schema.orderAttachments).values({...f.stored.linkedRecord,id:randomUUID(),orderLineItemId:second.id});
+  }
+  const single={mode:'generated',lineItemId},combined={lineItemIds:ids},copy={lineItemId,sourceId:f.stored.linkedRecord.id,sourceKind:'order_attachment',tag:'final_print',artworkSide:'front'};
+  const [operation,route,type]=kind==='single'?['proofing.stageSingleRender',`/api/proofing/line-item/${lineItemId}/staged-render`,'single_proof_render']:kind==='combined'?['proofing.stageCombinedRender','/api/proofing/combined/staged-render','combined_proof_render']:['prepress.stageProductionCopy',`/api/prepress/line-item/${lineItemId}/staged-production-copy`,'prepress_production_copy'];
+  const body=kind==='single'?single:kind==='combined'?combined:copy,input=kind==='single'?{selection:single}:body;
+  const registry=staffOperationsFor(branch),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const review=()=>dispatchNativeGoFixture(branch,gateway,staff,operation,input);
+  const handles=()=>db.select().from(schema.auditLogs).where(and(eq(schema.auditLogs.organizationId,org),eq(schema.auditLogs.entityType,type)));
+  const files=()=>db.select({id:schema.fileRecords.id}).from(schema.fileRecords).where(eq(schema.fileRecords.organizationId,org));
+  const key=kind==='copy'?'copyId':'sourceId';
+  const native=await request(branch).post(route).send(body).expect(201);
+  expect((await handles()).find(r=>r.id===native.body.data[key])).toMatchObject({userId:actor,newValues:{used:false}});
+  const prior=await handles(),beforeFiles=await files();const stale=await review();
+  await db.update(schema.orderLineItems).set({quantity:2,updatedAt:new Date()}).where(eq(schema.orderLineItems.id,lineItemId));
+  await stale.go().expect(409);expect(await handles()).toEqual(prior);
+  await db.update(schema.orderLineItems).set({quantity:1,updatedAt:new Date()}).where(eq(schema.orderLineItems.id,lineItemId));
+  const rollback=await review(),name='qa_stage_'+randomUUID().replace(/-/g,'');
+  // Deferred rejection occurs at commit, after the operation registered its follow-up.
+  await pool.query(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Synthetic stage commit failure'; END $$`);
+  try{await pool.query(`CREATE CONSTRAINT TRIGGER ${name} AFTER INSERT ON audit_logs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.id='${rollback.plan.id}') EXECUTE FUNCTION ${name}()`);
+    expect((await rollback.go()).status).toBeGreaterThanOrEqual(400);
+    await request(branch).get(`/api/proofing/staging-requests/${rollback.plan.id}`).expect(404);expect(await handles()).toEqual(prior);expect(await files()).toEqual(beforeFiles);
+  }finally{await pool.query(`DROP FUNCTION ${name}() CASCADE`);}
+  const previousInline=process.env.ARTIFACT_STAGE_INLINE;process.env.ARTIFACT_STAGE_INLINE='false';
+  const {recoverQueuedStages}=await import('../operations/stagingRequest');
+  const status=async(id:string)=>(await pool.query('select state from artifact_stage_submissions where id=$1',[id])).rows[0]?.state;
+  const settlePending=async()=>{const saved=await review();await saved.go().expect(200);expect(await status(saved.plan.id)).toBe('queued');return saved;};
+  let saved:Awaited<ReturnType<typeof review>>;
+  try{
+    const authority=await settlePending();
+    await db.update(schema.userOrganizations).set({isActive:false}).where(and(eq(schema.userOrganizations.organizationId,org),eq(schema.userOrganizations.userId,actor)));
+    try{await recoverQueuedStages();expect(await status(authority.plan.id)).toBe('blocked');}finally{await db.update(schema.userOrganizations).set({isActive:true}).where(and(eq(schema.userOrganizations.organizationId,org),eq(schema.userOrganizations.userId,actor)));}
+    const changed=await settlePending();await db.update(schema.orderLineItems).set({quantity:2,updatedAt:new Date()}).where(eq(schema.orderLineItems.id,lineItemId));
+    await recoverQueuedStages();expect(await status(changed.plan.id)).toBe('blocked');await db.update(schema.orderLineItems).set({quantity:1,updatedAt:new Date()}).where(eq(schema.orderLineItems.id,lineItemId));
+    expect(await files()).toEqual(beforeFiles);expect(await handles()).toEqual(prior);
+    const ambiguous=await settlePending();const verify=jest.spyOn(storageRegistry.getAdapter('local_filesystem'),'verifyObject').mockRejectedValueOnce(new Error('Unknown storage write outcome'));
+    try{await recoverQueuedStages();expect(await status(ambiguous.plan.id)).toBe('uncertain');await recoverQueuedStages();expect(verify).toHaveBeenCalledTimes(1);}finally{verify.mockRestore();}
+    saved=await settlePending();
+    if(kind==='single'){
+      const {execFile}=await import('node:child_process');const {promisify}=await import('node:util');
+      const childEnv={...process.env,PH_TEST_STAGE_RECOVERY_ID:saved.plan.id} as NodeJS.ProcessEnv;
+      // The child runs the same loopback identity check before setting its own application URLs.
+      for(const key of ['DATABASE_URL','MIGRATION_DATABASE_URL','DIRECT_DATABASE_URL'])delete childEnv[key];
+      await promisify(execFile)(process.execPath,['--experimental-vm-modules','node_modules/jest/bin/jest.js','--config','jest.local-postgres.config.js','--runInBand','--runTestsByPath','server/tests/stageRecoveryProcess.postgres.integration.ts','--silent','--forceExit'],{env:childEnv,timeout:90000});
+    }else await Promise.all([recoverQueuedStages(),recoverQueuedStages()]);
+    await saved.go().expect(200);
+  }finally{if(previousInline===undefined)delete process.env.ARTIFACT_STAGE_INLINE;else process.env.ARTIFACT_STAGE_INLINE=previousInline;}
+  const receipt=(await request(branch).get(`/api/proofing/staging-requests/${saved.plan.id}`).expect(200)).body.data;
+  expect(receipt).toEqual({requestId:saved.plan.id,operation,target:lineItemId,status:'ready',[key]:expect.any(String)});
+  await expect(registry.read('proofing.stagingResult',{...staff,userId:randomUUID()},{requestId:saved.plan.id})).rejects.toMatchObject({status:404});
+  const after=await handles();expect(after).toHaveLength(prior.length+1);expect(after.find(r=>r.id===receipt[key])).toMatchObject({organizationId:org,userId:actor,newValues:{used:false}});
+  expect(await files()).toHaveLength(beforeFiles.length+1);
+  expect(await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.orderId,f.order.id))).toHaveLength(0);
+  expect(await db.select().from(schema.lineItemFiles).where(and(eq(schema.lineItemFiles.lineItemId,lineItemId),eq(schema.lineItemFiles.role,'final')))).toHaveLength(0);
+  const final=kind==='single'?'proofing.publishSingleDraft':kind==='combined'?'proofing.createCombinedDraft':'prepress.promoteCustomerArtwork';
+  const args=kind==='single'?{lineItemId,sourceId:receipt.sourceId}:kind==='combined'?{lineItemIds:ids,sourceId:receipt.sourceId}:{...copy,copyId:receipt.copyId};
+  const separate=await dispatchNativeGoFixture(branch,gateway,staff,final,args);await separate.go().expect(200);
+  expect((await handles()).find(r=>r.id===receipt[key])?.newValues).toMatchObject({used:true});
+},120000);
+
+test.each(['existing_attachment','generated','uploaded'] as const)('draft versions branch %s: native source identity, saved GO atomicity and replay',async mode=>{
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const employee=randomUUID();
+  await db.insert(schema.users).values({id:employee,email:`${employee}@example.invalid`,role:'employee'});
+  await db.insert(schema.userOrganizations).values({userId:employee,organizationId:org,role:'member'});
+  const staff={organizationId:org,userId:employee,organizationRole:'member',permissions:['assistant.internal_staff']};
+  const branchApp=express();branchApp.use(express.json());
+  const pass=(req:any,_res:any,next:any)=>{Object.assign(req,{organizationId:org,orgRole:'member',user:{id:employee,role:'employee'}});next();};
+  const {registerProofingRoutes}=await import('../routes/proofing.routes');
+  registerProofingRoutes(branchApp,{isAuthenticated:pass,tenantContext:pass,isAdmin:(_req:any,res:any)=>res.sendStatus(403),assertInternalUser:(req:any)=>req.orgRole==='member'});
+  registerAssistantExecutionRoutes(branchApp,{isAuthenticated:pass,tenantContext:pass});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(branchApp)});
+  const other=await fixture();
+  for(const transport of ['staff','GO'] as const){
+    const f=await fixture(), lineItemId=f.line.id, route=`/api/proofing/line-item/${lineItemId}`;
+    const source=mode==='uploaded'?await manualPdf(f):f.stored;
+    const originalId=source.linkedRecord.id, recordId=source.fileRecord.id;
+    const eligible=(await request(branchApp).get(`${route}/eligible-artwork`).expect(200)).body.data.sources[0].id;
+    const choose=(id:string)=>mode==='generated'?{mode,artworkSourceIds:[id]}:mode==='uploaded'?{mode,proofFileId:id}:{mode,attachmentId:id};
+    const payload={...choose(mode==='generated'?eligible:originalId),internalNotes:'Private production note',customerMessage:'Please check placement'};
+    const rows=()=>db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId,lineItemId));
+    const history=()=>db.select().from(schema.orderAuditLog).where(eq(schema.orderAuditLog.orderLineItemId,lineItemId));
+    const foreign=mode==='generated'?(await request(branchApp).get(`/api/proofing/line-item/${other.line.id}/eligible-artwork`).expect(200)).body.data.sources[0].id:other.stored.linkedRecord.id;
+    const rejected=await request(branchApp).post(`${route}/${transport==='staff'?'versions':'staged-render'}`).set('Idempotency-Key',randomUUID()).send(choose(foreign));
+    expect([400,404,409]).toContain(rejected.status);expect(await rows()).toHaveLength(0);
+
+    let replay:()=>PromiseLike<unknown>;
+    if(transport==='staff'){
+      const key=randomUUID(), post=()=>request(branchApp).post(`${route}/versions`).set('Idempotency-Key',key).send(payload);
+      const created=await post().expect(200);replay=async()=>expect((await post().expect(200)).body.data.proofVersion.id).toBe(created.body.data.proofVersion.id);
+    }else{
+      const stage=async()=>{const r=await request(branchApp).post(`${route}/staged-render`).send(payload).expect(201);const sourceId=r.body.data.sourceId as string;return {sourceId,review:await dispatchNativeGoFixture(branchApp,gateway,staff,'proofing.publishSingleDraft',{lineItemId,sourceId})};};
+      const stale=await stage();
+      if(mode==='generated')await db.update(schema.orderLineItems).set({width:'3'}).where(eq(schema.orderLineItems.id,lineItemId));
+      else await db.update(schema.orderAttachments).set({fileRecordId:other.stored.fileRecord.id}).where(eq(schema.orderAttachments.id,originalId));
+      expect((await stale.review.go()).status).toBe(409);expect(await rows()).toHaveLength(0);
+      if(mode!=='generated')await db.update(schema.orderAttachments).set({fileRecordId:recordId}).where(eq(schema.orderAttachments.id,originalId));
+      const {sourceId,review}=await stage();
+      // Fail the final handle-consumption write, after the version, native history and audit inserts.
+      const trigger='qa_draft_'+randomUUID().replace(/-/g,'');
+      const historyBefore=await history();
+      // nextval survives rollback: it distinguishes our late failure from an earlier denial.
+      await pool.query(`CREATE SEQUENCE ${trigger}_hits`);
+      try{
+        await pool.query(`CREATE FUNCTION ${trigger}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('${trigger}_hits'); RAISE EXCEPTION 'synthetic final handle failure'; END $$`);
+        await pool.query(`CREATE TRIGGER ${trigger} BEFORE UPDATE ON audit_logs FOR EACH ROW WHEN (OLD.id='${sourceId}') EXECUTE FUNCTION ${trigger}()`);
+        expect((await review.go()).status).toBeGreaterThanOrEqual(400);
+        expect((await pool.query(`SELECT is_called FROM ${trigger}_hits`)).rows[0].is_called).toBe(true);
+        expect(await rows()).toHaveLength(0);expect(await history()).toEqual(historyBefore);
+        expect((await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.id,sourceId)))[0].newValues).toMatchObject({used:false});
+        expect((await pool.query('SELECT id FROM audit_logs WHERE organization_id=$1 AND entity_type=$2 AND new_values->>\'lineItemId\'=$3',[org,'line_item_proof_version',lineItemId])).rows).toHaveLength(0);
+      }finally{await pool.query(`DROP FUNCTION IF EXISTS ${trigger}() CASCADE`);await pool.query(`DROP SEQUENCE ${trigger}_hits`);}
+      const fresh=await dispatchNativeGoFixture(branchApp,gateway,staff,'proofing.publishSingleDraft',{lineItemId,sourceId});
+      await fresh.go().expect(200);replay=()=>fresh.go().expect(200);
+    }
+    const versions=await rows();expect(versions).toHaveLength(1);const [draft]=versions;
+    expect(draft).toMatchObject({organizationId:org,orderId:f.order.id,lineItemId,createdByUserId:employee,status:'draft',versionNumber:1,sentAt:null,internalNotes:payload.internalNotes,customerMessage:payload.customerMessage});
+    expect((await history()).find(e=>e.actionType==='proof_draft_created')?.metadata).toMatchObject({proofVersionId:draft.id,proofFileId:draft.proofFileId,manualSourceAttachmentId:mode==='generated'?null:originalId});
+    const [artifact]=await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.id,draft.proofFileId));
+    expect(artifact).toMatchObject({orderId:f.order.id,orderLineItemId:lineItemId,role:'proof'});
+    if(mode==='existing_attachment'){expect(artifact.id).not.toBe(originalId);expect(artifact.fileRecordId).toBe(recordId);expect(artifact.mimeType).toBe('image/png');}
+    if(mode==='generated'){expect(artifact.id).not.toBe(originalId);expect(artifact.fileRecordId).not.toBe(recordId);expect(artifact.mimeType).toBe('application/pdf');}
+    if(mode==='uploaded'){expect(artifact.id).toBe(originalId);expect(artifact.fileRecordId).toBe(recordId);}
+    const [unchanged]=await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.id,originalId));expect(unchanged).toMatchObject({fileRecordId:recordId,role:mode==='uploaded'?'proof':'artwork'});
+    const artifactBytes=await request(branchApp).get(`/api/proofing/versions/${draft.id}/file/content`).expect(200);
+    expect(Buffer.isBuffer(artifactBytes.body)).toBe(true);
+    if(mode==='existing_attachment')expect((await sharp(artifactBytes.body).metadata()).format).toBe('png');else expect((await PDFDocument.load(artifactBytes.body)).getPageCount()).toBeGreaterThan(0);
+    const audit=()=>db.select().from(schema.auditLogs).where(and(eq(schema.auditLogs.entityId,draft.id),eq(schema.auditLogs.organizationId,org)));
+    const events=await history(),a=await audit();expect(a).toHaveLength(1);expect(a[0]).toMatchObject({entityType:'line_item_proof_version',actionType:'CREATE',userId:employee,newValues:{mode,lineItemId,versionNumber:1,status:'draft',proofFileId:artifact.id}});
+    expect(events.map(e=>e.actionType).sort()).toEqual(['proof_draft_created',mode==='generated'?'proof_file_generated':'proof_file_uploaded'].sort());
+    await replay();expect(await rows()).toEqual(versions);expect(await audit()).toEqual(a);expect(await history()).toEqual(events);
+  }
+},120000);
+
+test('single proof and final artwork decisions share mounted HTTP, saved GO, reference guards and post-commit repair',async()=>{
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const pass=(req:any,_res:any,next:any)=>{Object.assign(req,{organizationId:org,orgRole:'admin',user:{id:actor,role:'admin'}});next();};
+  registerAssistantExecutionRoutes(app,{isAuthenticated:pass,tenantContext:pass});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const single=await fixture(),operator={organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const stageSingle=await request(app).post(`/api/proofing/line-item/${single.line.id}/staged-render`).send({mode:'generated',pdfNotes:'Check the crop marks'}).expect(201);
+  const handle={sourceId:stageSingle.body.data.sourceId,lineItemId:single.line.id};
+  await expect(registry.preview('proofing.publishSingleDraft',{...operator,userId:randomUUID()},handle)).rejects.toThrow();
+  const publish=await dispatchNativeGoFixture(app,gateway,operator,'proofing.publishSingleDraft',handle);await publish.go().expect(200);await publish.go().expect(200);
+  const singles=await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId,single.line.id));expect(singles).toHaveLength(1);
+  const cancel=await dispatchNativeGoFixture(app,gateway,operator,'proofing.cancelVersion',{proofVersionId:singles[0].id,reason:'Replace print notes'});await cancel.go().expect(200);await cancel.go().expect(200);
+  expect((await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.id,singles[0].id)))[0].status).toBe('cancelled');
+  for(const mode of ['uploaded','existing_attachment'] as const){
+    const body={mode,...(mode==='uploaded'?{proofFileId:singles[0].proofFileId}:{attachmentId:singles[0].proofFileId}),pdfNotes:`New ${mode} instructions`};
+    const staged=await request(app).post(`/api/proofing/line-item/${single.line.id}/staged-render`).send(body).expect(201);
+    const review=await dispatchNativeGoFixture(app,gateway,operator,'proofing.publishSingleDraft',{lineItemId:single.line.id,sourceId:staged.body.data.sourceId});await review.go().expect(200);
+    const versions=await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId,single.line.id));const draft=versions.find(v=>v.status==='draft')!;expect(draft.proofFileId).not.toBe(singles[0].proofFileId);
+    await request(app).post(`/api/proofing/versions/${draft.id}/cancel`).send({reason:'Replaced by operator'}).expect(200);
+  }
+
+  const {registerPrepressFileRoutes}=await import('../routes/prepressFiles.routes');
+  registerPrepressFileRoutes(app,{isAuthenticated:pass,tenantContext:pass,assertInternalUser:()=>true});
+  const input={lineItemId:single.line.id,sourceKind:'order_attachment',sourceId:single.stored.linkedRecord.id,tag:'final_print',artworkSide:'front'};
+  const assigned=await dispatchNativeGoFixture(app,gateway,operator,'prepress.assignCustomerArtwork',input);await assigned.go().expect(200);await assigned.go().expect(200);
+  const nativeAssign=await request(app).post(`/api/prepress/line-item/${single.line.id}/assign-customer-artwork`).send(input).expect(200);expect(nativeAssign.body.data.created).toBe(false);
+  const fileId=nativeAssign.body.data.file.id;expect(nativeAssign.body.data.file.fileRecordId).toBe(single.stored.fileRecord.id);
+  const stagedCopy=await request(app).post(`/api/prepress/line-item/${single.line.id}/staged-production-copy`).send(input).expect(201);
+  const promoted=await dispatchNativeGoFixture(app,gateway,operator,'prepress.promoteCustomerArtwork',{...input,copyId:stagedCopy.body.data.copyId});await promoted.go().expect(200);await promoted.go().expect(200);
+  const nativePromotion=await request(app).post(`/api/prepress/line-item/${single.line.id}/promote-customer-artwork`).send(input).expect(200);expect(nativePromotion.body.data.created).toBe(false);expect(nativePromotion.body.data.file.fileRecordId).not.toBe(single.stored.fileRecord.id);
+  await expect(registry.preview('prepress.assignCustomerArtwork',operator,{...input,lineItemId:randomUUID()})).rejects.toThrow();
+  const inventory=await registry.readWithReceipt('prepress.fileInventory',operator,{lineItemId:single.line.id});expect(JSON.stringify(inventory.data)).not.toMatch(/storagePath|storageKey|signedUrl|supabase|fileUrl/);
+  expect((await request(app).get(`/api/prepress/line-item/${single.line.id}/files`).expect(200)).body.data.finals).toHaveLength(2);
+  expect(await registry.read('prepress.fileDownload',operator,{fileId})).toMatchObject({hasStorageReference:true});
+  const verify=jest.spyOn(storageRegistry.getAdapter('local_filesystem'),'verifyObject').mockRejectedValueOnce(new Error('Synthetic provider outage'));
+  try {const failure=await request(app).post(`/api/prepress/line-item/${single.line.id}/staged-production-copy`).send({...input,tag:'alternate'});expect(failure.status).toBeGreaterThanOrEqual(400);expect(failure.body.data).toBeUndefined();}finally{verify.mockRestore();}
+  await expect(registry.read('prepress.jobFileDownload',operator,{fileId,jobId:randomUUID()})).rejects.toThrow();
+  const repair=await dispatchNativeGoFixture(app,gateway,operator,'prepress.repairPreview',{fileId});await repair.go().expect(200);await repair.go().expect(200);
+  await db.update(schema.orderLineItems).set({workflowState:'completed'}).where(eq(schema.orderLineItems.id,single.line.id));
+  await expect(registry.preview('prepress.removeFinal',{...operator,organizationRole:'manager'},{fileId,reason:'Use verified copy'})).rejects.toMatchObject({status:403});
+  await expect(registry.preview('prepress.removeFinal',operator,{fileId})).rejects.toMatchObject({status:400});
+  const retired=await dispatchNativeGoFixture(app,gateway,operator,'prepress.removeFinal',{fileId,reason:'Use verified copy'});await retired.go().expect(200);await retired.go().expect(200);
+  expect((await request(app).post(`/api/prepress/files/${fileId}/remove`).send({reason:'Use verified copy'}).expect(200)).body.data.alreadyRemoved).toBe(true);
+  expect((await db.select().from(schema.fileRecords).where(eq(schema.fileRecords.id,single.stored.fileRecord.id)))).toHaveLength(1);
 
 }, 120000);
 test("upload failure publishes no version and the same request can safely retry", async () => {

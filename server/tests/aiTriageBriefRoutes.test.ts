@@ -1,12 +1,15 @@
 import { jest, beforeAll, beforeEach, describe, expect, test } from "@jest/globals";
 import express from "express";
 import request from "supertest";
+import {staffOperationsFor} from '../operations';
 
 const listBriefs = jest.fn<(...args: any[]) => Promise<any>>();
 const getBrief = jest.fn<(...args: any[]) => Promise<any>>();
 const requestTriageBrief = jest.fn<(...args: any[]) => Promise<any>>();
 const enqueue = jest.fn();
 const getCapabilities = jest.fn<(...args: any[]) => Promise<any>>();
+jest.unstable_mockModule('../db',()=>({db:{transaction:async(fn:any)=>fn({})}}));
+jest.unstable_mockModule('../services/assistant/assistantToolAdapters',()=>({createStage2AssistantToolAdapters:()=>({})}));
 
 class MockAiTriageBriefServiceError extends Error {
   statusCode: number;
@@ -26,6 +29,8 @@ jest.unstable_mockModule("../tenantContext", () => ({
 jest.unstable_mockModule("../services/ai/aiTriageBriefService", () => ({
   AiTriageBriefServiceError: MockAiTriageBriefServiceError,
   aiTriageBriefService: {
+    inTransaction:()=>({requestTriageBrief}),
+    briefTargets:async()=>[{id:'bug_1'}],
     listBriefs,
     getBrief,
     requestTriageBrief,
@@ -143,6 +148,17 @@ describe("AI triage brief routes", () => {
     expect(response.status).toBe(200);
     expect(response.body.data.canGenerate).toBe(true);
     expect(listBriefs).toHaveBeenCalledWith("org_2");
+  });
+
+  test('gateway returns only an authenticated PDF handoff and never queues a preview',async()=>{
+    const ops=staffOperationsFor(buildApp()),{createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+    const gateway=createCleanCapabilityGateway({vision:false,staffOperations:ops});
+    const dispatch=(operation:string,args:Record<string,unknown>,role:string)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope:{organizationId:'org_1',userId:'user_1'},actor:{userId:'user_1',organizationRole:role},permissions:['assistant.internal_staff'],conversationId:'brief'} as any});
+    expect(await dispatch('support.triageBriefPdf',{id:'brief_1'},'admin')).toMatchObject({status:'succeeded',result:{data:{href:'/api/bug-reports/ai-triage-briefs/brief_1/pdf',requiresAuthentication:true}}});
+    expect((await dispatch('support.triageBriefPdf',{id:'brief_1'},'member')).status).not.toBe('succeeded');
+    expect((await dispatch('support.generateTriageBrief',{filters:{}},'member')).status).not.toBe('succeeded');
+    expect((await dispatch('support.generateTriageBrief',{filters:{}},'admin')).status).toBe('succeeded');
+    expect(requestTriageBrief).not.toHaveBeenCalled();expect(enqueue).not.toHaveBeenCalled();
   });
 
   test.each(["manager", "member"])("list denies org %s", async (orgRole) => {

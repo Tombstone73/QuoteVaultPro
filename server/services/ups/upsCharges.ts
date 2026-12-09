@@ -7,6 +7,7 @@ import { effectiveOrderFulfillmentMethod } from '@shared/orderFulfillmentMethod'
 import { isCanceledOrder } from '@shared/operationalState';
 import { upsCustomerChargeCents } from '@shared/upsCustomerCharge';
 import { db } from '../../db';
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { createInvoiceFromOrderInTransaction, lockInvoiceOrderCreation } from '../../invoicesService';
 import { OrdersRepository } from '../../storage/orders.repo';
 import { recalculateEditableOrderFinancialsInTransaction } from '../orders/orderTaxCalculationService';
@@ -15,8 +16,8 @@ import { FulfillmentHttpError } from '../fulfillment/types';
 import { upsRateCredentials } from './upsConnection';
 import { resolveUpsShippingContext, selectedUpsQuoteRate, upsShippingFingerprint } from './upsRates';
 
-export async function getUpsCustomerCharges(organizationId: string, shipmentId: string) {
-  const charges = await db.select({ orderId: orders.id, orderNumber: orders.displayNumber,
+export async function getUpsCustomerCharges(organizationId: string, shipmentId: string, runner: Pick<typeof db, 'select'> = db) {
+  const charges = await runner.select({ orderId: orders.id, orderNumber: orders.displayNumber,
     shippingCents: orders.shippingCents, shippingChargeDecision: orders.shippingChargeDecision,
     shippingChargeRateQuoteId: orders.shippingChargeRateQuoteId,
     shippingChargeRateServiceCode: orders.shippingChargeRateServiceCode,
@@ -25,7 +26,7 @@ export async function getUpsCustomerCharges(organizationId: string, shipmentId: 
       eq(orders.organizationId, organizationId)))
     .where(and(eq(shipmentOrders.organizationId, organizationId), eq(shipmentOrders.shipmentId, shipmentId)));
   if (!charges.length) return [];
-  const linked = await db.select({ id: invoices.id, orderId: invoices.orderId, invoiceNumber: invoices.invoiceNumber,
+  const linked = await runner.select({ id: invoices.id, orderId: invoices.orderId, invoiceNumber: invoices.invoiceNumber,
     displayNumber: invoices.displayNumber, status: invoices.status, billingMilestone: invoices.billingMilestone,
     shippingCents: invoices.shippingCents }).from(invoices).where(and(eq(invoices.organizationId, organizationId),
     inArray(invoices.orderId, charges.map(row => row.orderId))));
@@ -165,12 +166,12 @@ export async function billShipmentCustomerCharge(input: {
       : base ? 'Shipping added to the existing Invoice. Review accounting approval before sending the updated Invoice.'
       : 'Customer shipping charge saved. It will be included when the Order is invoiced.' };
   };
-  return transaction ? bill(transaction) : db.transaction(bill);
+  return transaction ? bill(transaction) : withOperationalEventScope(() => db.transaction(bill), { origin: 'staff' });
 }
 
 /** Changes only the single linked Order. Combined shipments require an explicit allocation policy. */
 export async function applyUpsRateToCustomerCharge(input: { organizationId: string; shipmentId: string;
-  quoteId: string; optionId: string; intent: 'default_if_unset' | 'use_ups_rate'; actorUserId: string; expectedShippingCents?: number }) {
+  quoteId: string; optionId: string; intent: 'default_if_unset' | 'use_ups_rate'; actorUserId: string; expectedShippingCents?: number }, transaction?: BillingTransaction) {
   const charges = await getUpsCustomerCharges(input.organizationId, input.shipmentId);
   if (charges.length !== 1) throw new FulfillmentHttpError(409,
     'This combined shipment has multiple Orders. Set each customer shipping charge through its Order; the full UPS rate cannot be applied to every Order.', 'UPS_COMBINED_CHARGE_ALLOCATION_REQUIRED');
@@ -195,7 +196,7 @@ export async function applyUpsRateToCustomerCharge(input: { organizationId: stri
   const rate = quote ? selectedUpsQuoteRate(quote.rates, input.optionId) : null;
   if (!quote || quote.environment !== credentials.row.mode || !rate || quote.expiresAt.getTime() <= Date.now() || quote.requestFingerprint !== fingerprint)
     throw new FulfillmentHttpError(409, 'UPS rate is stale. Get fresh rates before changing the customer charge.', 'UPS_RATE_STALE');
-  return db.transaction(async tx => {
+  const bill = async (tx: BillingTransaction) => {
     const handlingFeeCents = await readUpsShippingHandlingFeeCents(tx, input.organizationId);
     if (quote.expiresAt.getTime() <= Date.now()) throw new FulfillmentHttpError(409,
       'UPS rate expired. Get fresh rates before changing the customer charge.', 'UPS_RATE_STALE');
@@ -204,5 +205,6 @@ export async function applyUpsRateToCustomerCharge(input: { organizationId: stri
     return billShipmentCustomerCharge({ organizationId: input.organizationId, shipmentId: input.shipmentId,
       actorUserId: input.actorUserId, expectedOrderUpdatedAt: order.updatedAt, expectedShipmentUpdatedAt: details.shipment.updatedAt,
       charge }, tx);
-  });
+  };
+  return transaction ? bill(transaction) : withOperationalEventScope(() => db.transaction(bill), { origin: 'staff' });
 }

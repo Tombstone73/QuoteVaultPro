@@ -16,9 +16,10 @@ describe("customer upload promotion route guards", () => {
       expect(source).toContain("customer-upload-promotion");
       expect(source).toContain("isAuthenticated, tenantContext");
       expect(source).toContain("assertInternalStaffUser(req, res)");
-      expect(source).toContain("confirmPromotion: z.literal(true)");
       expect(source).toContain("promoteCustomerUpload({");
     }
+    expect(orderRoutes).toContain('confirmPromotion: z.literal(true)');
+    expect(read('server/operations/quoteUploads.ts')).toContain('confirmPromotion: z.literal(true)');
   });
 
   test("promotion service keeps the attachment scoped to an accepted customer upload", () => {

@@ -1,12 +1,18 @@
 import * as React from "react";
 import { AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { presentNativeReview, type NativeReviewPresentation } from '@shared/nativeReviewPresentation';
+import { NativeReviewDetails } from './NativeReviewDetails';
+import { isPurchasingCommand, purchasingCommandNames } from "@shared/purchasingAssistantCommands";
 
 type UnknownRecord = Record<string, unknown>;
 type SourceLink = { label: string; href: string };
 
 /** Presentation allowlist only; the execution route remains authoritative. */
 const genericActionCommands = new Set([
+  ...purchasingCommandNames,
+  "fulfillment.adjust_physical_readiness",
+  "production.complete_job",
   "customers.create", "customers.update_profile", "customers.update_commercial_terms", "contacts.create", "contacts.update",
   "orders.create", "orders.update_editable", "quotes.convert_to_order",
   "production.intake_line_items", "production.send_to_prepress", "production.update_job_status", "production.add_job_note",
@@ -18,6 +24,7 @@ const genericActionCommands = new Set([
 ] as const);
 
 export type GenericActionProposal = {
+  review?: NativeReviewPresentation;
   turnId: string; command: string; humanAction: string; title: string; summary: string | null;
   sourceLinks: SourceLink[]; affectedEntities: Array<{ label: string; href: string | null }>;
   parameters: Array<{ label: string; value: string }>; riskLevel: string | null; warnings: string[];
@@ -37,11 +44,11 @@ function proposalDetails(command: string, cards: unknown[]) {
   })[0] ?? null;
 }
 
-function parameters(value: UnknownRecord | null) {
+function parameters(value: UnknownRecord | null, command: string) {
   if (!value) return [];
   const changes = Array.isArray(value.changes) ? value.changes.flatMap((entry) => { const change = record(entry); const label = text(change?.label) ?? text(change?.field) ?? text(change?.name); const after = displayValue(change?.after) ?? displayValue(change?.value) ?? displayValue(change?.next); return label && after ? [{ label, value: after }] : []; }) : [];
   const supplied = Array.isArray(value.parameters) ? value.parameters.flatMap((entry) => { const parameter = record(entry); const label = text(parameter?.label) ?? text(parameter?.name) ?? text(parameter?.field); const parameterValue = displayValue(parameter?.value); return label && parameterValue ? [{ label, value: parameterValue }] : []; }) : [];
-  return [...changes, ...supplied].slice(0, 12);
+  return isPurchasingCommand(command) ? [...changes,...supplied] : [...changes,...supplied].slice(0, command === "production.intake_line_items" ? 25 : 12);
 }
 
 function affected(value: UnknownRecord | null, sourceLinks: SourceLink[]) {
@@ -51,15 +58,26 @@ function affected(value: UnknownRecord | null, sourceLinks: SourceLink[]) {
 
 export function toGenericActionProposal(card: unknown, supportingCards: unknown[] = []): GenericActionProposal | null {
   const cardRecord = record(card); if (!cardRecord || text(cardRecord.kind) !== "action_proposal") return null;
-  const proposal = record(cardRecord.proposal) ?? record(cardRecord.plan) ?? cardRecord;
-  const command = text(proposal.action); const turnId = text(proposal.turnId) ?? text(cardRecord.turnId);
+  const stored = record(cardRecord.plan), hydrated = record(cardRecord.proposal);
+  const proposal = stored?.action === 'native.reviewed_operation' ? stored : hydrated ?? stored ?? cardRecord;
+  const command = text(proposal.action); const turnId = text(proposal.turnId) ?? text(cardRecord.turnId) ?? text(hydrated?.turnId);
+  if (command === 'native.reviewed_operation' && turnId && /^[a-f0-9]{64}$/.test(text(proposal.proposalFingerprint) ?? '')) {
+    const operation = text(proposal.operation); const snapshot = record(proposal.snapshot);
+    if (!operation || !snapshot || !record(snapshot.input) || !record(record(snapshot.preview)?.details)) return null;
+    const review = presentNativeReview(operation, snapshot);
+    if (!review) return null;
+    return {turnId, command, humanAction: review.title, title: review.title, summary: null, review, sourceLinks: [], affectedEntities: [], parameters: [], riskLevel: null, warnings: []};
+  }
   if (!command || !turnId || !genericActionCommands.has(command as never)) return null;
   const sessionKey = command === "products.update_existing_product" ? "productId" : command.startsWith("materials.") ? "proposalFingerprint" : command.startsWith("customers.") || command.startsWith("contacts.") ? "crmIntakeSessionId" : command.startsWith("orders.") || command === "quotes.convert_to_order" ? "orderIntakeSessionId" : command.startsWith("production.") ? "productionIntakeSessionId" : command.startsWith("fulfillment.") ? "fulfillmentIntakeSessionId" : command.startsWith("billing.") ? "billingIntakeSessionId" : "paymentIntakeSessionId";
   const fingerprint = text(proposal.proposalFingerprint);
-  if (!text(proposal[sessionKey]) || !fingerprint || !/^[a-f0-9]{64}$/i.test(fingerprint)) return null;
+  if (!fingerprint || !/^[a-f0-9]{64}$/i.test(fingerprint)) return null;
+  if (isPurchasingCommand(command)) {
+    if (!text(proposal.proposalId) || !text(command === "purchasing.attach_vendor_document" ? proposal.purchaseOrderId : proposal.vendorId)) return null;
+  } else if (!['fulfillment.adjust_physical_readiness', 'production.complete_job'].includes(command) && !text(proposal[sessionKey])) return null;
   const related = proposalDetails(command, supportingCards); const details = record(cardRecord.details) ?? related?.details ?? null;
   const directLinks = links(cardRecord.sourceLinks); const sourceLinks = directLinks.length ? directLinks : links(related?.card.sourceLinks ?? details?.sourceLinks);
-  return { turnId, command, humanAction: actionLabel(command), title: text(cardRecord.title) ?? actionLabel(command), summary: text(cardRecord.summary) ?? text(details?.summary), sourceLinks, affectedEntities: affected(details, sourceLinks), parameters: parameters(details), riskLevel: text(cardRecord.riskLevel) ?? text(proposal.riskLevel) ?? text(details?.riskLevel), warnings: Array.from(new Set([...strings(cardRecord.warnings), ...strings(details?.warnings)])) };
+  return { turnId, command, humanAction: actionLabel(command), title: text(cardRecord.title) ?? actionLabel(command), summary: text(cardRecord.summary) ?? text(details?.summary), sourceLinks, affectedEntities: affected(details, sourceLinks), parameters: parameters(details, command), riskLevel: text(cardRecord.riskLevel) ?? text(proposal.riskLevel) ?? text(details?.riskLevel), warnings: Array.from(new Set([...strings(cardRecord.warnings), ...strings(details?.warnings)])) };
 }
 
 export function AssistantGenericActionProposalCard({ proposal, onCreatePlan, creating, error }: { proposal: GenericActionProposal; onCreatePlan: (turnId: string) => Promise<unknown> | void; creating?: boolean; error?: string | null }) {
@@ -69,8 +87,9 @@ export function AssistantGenericActionProposalCard({ proposal, onCreatePlan, cre
     autoPrepareStarted.current = true;
     void onCreatePlan(proposal.turnId);
   }, [onCreatePlan, proposal.turnId]);
-  return <section className="mt-2 rounded-md border border-primary/25 bg-background/80 p-3 text-xs" aria-label={`Action proposal: ${proposal.command}`}>
-    <p className="font-semibold">{proposal.title}</p><p className="mt-1 text-muted-foreground">Command: {proposal.command}</p><p className="mt-1"><span className="font-medium">Action: </span>{proposal.humanAction}</p>
+  return <section className="mt-2 rounded-md border border-primary/25 bg-background/80 p-3 text-xs" aria-label={`Action proposal: ${proposal.title}`}>
+    <p className="font-semibold">{proposal.title}</p>
+    {proposal.review && <NativeReviewDetails review={proposal.review}/>}
     {proposal.summary ? <p className="mt-2 text-muted-foreground">{proposal.summary}</p> : null}{proposal.riskLevel ? <p className="mt-2"><span className="font-medium">Risk: </span>{proposal.riskLevel}</p> : null}
     {proposal.affectedEntities.length ? <div className="mt-2"><p className="font-medium">Affected records</p><ul className="mt-1 space-y-1">{proposal.affectedEntities.map((entity) => <li key={`${entity.label}-${entity.href ?? ""}`}>{entity.href ? <a className="text-primary underline-offset-2 hover:underline" href={entity.href}>{entity.label}</a> : entity.label}</li>)}</ul></div> : null}
     {proposal.parameters.length ? <dl className="mt-2 grid gap-1 sm:grid-cols-2">{proposal.parameters.map((parameter) => <div key={`${parameter.label}-${parameter.value}`}><dt className="inline font-medium">{parameter.label}: </dt><dd className="inline">{parameter.value}</dd></div>)}</dl> : null}

@@ -8,8 +8,9 @@ import { FulfillmentDashboardRepo } from "../services/fulfillment/repository";
 import { FulfillmentService } from "../services/fulfillment/service";
 import { canonicalFulfillmentOperations } from "../services/fulfillment/canonicalFulfillmentOperations";
 import { registerFulfillmentRoutes } from "../routes/fulfillment.routes";
+import { db } from '../db';
 
-afterEach(() => jest.restoreAllMocks());
+afterEach(() => { jest.restoreAllMocks(); });
 
 test("accepts a real historical calendar date and rejects invalid or distant future dates", () => {
   expect(effectivePickupDateSchema.parse("2026-10-02")).toBe("2026-10-02");
@@ -99,12 +100,14 @@ test("historical date edit requires Owner/Admin; ordinary fulfillment staff can 
 test("HTTP scopes date correction to the authenticated organization role and rejects quantity in the edit body", async () => {
   const updatePickupDetails = jest.fn(async () => ({ ok: true as const }));
   const service = new FulfillmentService({ dashboardRepo: { updatePickupDetails } as any, dbInstance: {} as any, shipmentRepo: {} as any, pickupRepo: {} as any, billingAutomationService: {} as any, autoCloseReconciler: jest.fn() as any });
-  jest.spyOn(canonicalFulfillmentOperations, "updatePickupDetails").mockImplementation((...args) => service.updatePickupDetails(...args));
+  jest.spyOn(db,'transaction').mockImplementation(async run=>run({} as never));
+  jest.spyOn(canonicalFulfillmentOperations,'inTransaction').mockReturnValue(service);
   const app = express();
   app.use(express.json());
   registerFulfillmentRoutes(app, {
     isAuthenticated: (req: any, res: any, next: any) => { req.user = { id: "staff" }; next(); },
     tenantContext: (req: any, _res: any, next: any) => { req.organizationId = "org"; req.orgRole = String(req.get("Test-Role") || "employee"); next(); },
+    requireOrgOwnerAdmin: (_req: express.Request, res: express.Response) => res.sendStatus(403),
   });
   const url = "/api/fulfillment/orders/11111111-1111-4111-8111-111111111111/pickup-handoffs/22222222-2222-4222-8222-222222222222/details";
   expect((await request(app).patch(url).set("Test-Role", "employee").send({ effectivePickupDate: "2026-10-02" })).status).toBe(403);

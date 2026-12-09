@@ -7,6 +7,8 @@ import { inboundParentOrderIdSql, inboundQueueBucketSql, inboundLinkedOrderNumbe
 import { assertInboundImportClaim, assertInboundImportComplete, bindInboundImportRecord, unresolvedInboundAttachments } from "../services/inboundOrders/inboundEmailImportContext";
 import { scheduleGmailAcknowledgement, acknowledgementSourceSnapshot } from './inboundGmailAcknowledgement.repo';
 import { reconcileDismissedImportJobs } from '../services/inboundOrders/inboundEmailImportDisposition';
+import { hasOperationalEventScope, withOperationalEventScope, type OperationalEventOrigin } from '../services/operationalDependencyEvents';
+import { stageInboundQueueTransition } from '../services/inboundQueueOperationalDependencies';
 
 import { db } from "../db";
 import {
@@ -70,6 +72,7 @@ import { inboundEmailProcessingJobs } from "@shared/schema";
 import { eligibleForAutomaticInboundDraft, type InboundEmailProcessingClaim } from "@shared/inboundEmailProcessing";
 import { defaultNewProductionArtworkAllocation } from "@shared/artworkAllocation";
 import { buildInboundQuoteCreatedAuditLogValues } from "../services/inboundOrders/inboundQuoteProvenance";
+import { canonicalQuoteOperations } from '../services/quotes/canonicalQuoteOperations';
 import {
   allocateJobNumber,
   isDocumentNumberUniqueViolation,
@@ -348,6 +351,16 @@ export type ResolveInboundDecisionFlagInput = {
 export class InboundOrdersRepository {
   constructor(private readonly dbInstance = db) {}
 
+  classificationTransaction<T>(run:(repo:InboundOrdersRepository)=>Promise<T>):Promise<T> {
+    return this.dbInstance.transaction(tx=>run(new InboundOrdersRepository(tx as unknown as typeof db)));
+  }
+
+  private badgeTransaction<T>(work: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>, origin: OperationalEventOrigin = 'staff'): Promise<T> {
+    const run = () => (this.dbInstance.transaction as any)(work) as Promise<T>;
+    // A borrowed executor is owned by its caller; never publish before that caller commits.
+    return this.dbInstance === db || hasOperationalEventScope() ? withOperationalEventScope(run, { origin }) : run();
+  }
+
   // Use the existing transaction-scoped advisory-lock convention. The tenant
   // scope also serializes combined-record membership/file changes without a
   // parent/child lock-order race. Never call external providers inside this lock.
@@ -385,6 +398,8 @@ export class InboundOrdersRepository {
         ...(unresolved ? { archivedAt: null, reviewOutcome: "new_evidence_requires_review" } : {}),
       } : {}),
     }).where(and(eq(inboundOrderRecords.organizationId, organizationId), eq(inboundOrderRecords.id, inboundRecordId))).returning();
+    stageInboundQueueTransition({ organizationId, recordId: inboundRecordId,
+      previousStatus: record.status, nextStatus: updated?.status, origin: 'worker' });
     if (changed) await tx.insert(inboundOrderEvents).values({ organizationId, inboundRecordId,
       actorType: "system", eventType: "evidence.reopened", fromStatus: record.status, toStatus: "needs_review",
       message: "New evidence requires staff review. Existing links, prior decisions and draft edits are preserved.",
@@ -396,17 +411,17 @@ export class InboundOrdersRepository {
   }
 
   async completeEmailImport(organizationId: string, inboundRecordId: string, actorUserId: string): Promise<void> {
-    await this.dbInstance.transaction(async tx => {
+    await this.badgeTransaction(async tx => {
       if (!await this.lockEvidence(organizationId, inboundRecordId, tx)) throw new InboundEvidenceConflictError("Imported record was not found for this organization.");
       const state = await this.synchronizeEvidence(organizationId, inboundRecordId, tx);
       const snapshots = await new InboundOrdersRepository(tx as unknown as typeof db).listReviewSnapshots(organizationId, inboundRecordId);
       await synchronizeInboundEmailProcessing(tx, { ...state,
         draft: snapshots.find(snapshot => (snapshot.payloadJson as any)?.metadata?.snapshotKind === "editable_review_draft") ?? null, importedByUserId: actorUserId });
-    });
+    }, 'worker');
   }
 
   async retryEmailProcessing(organizationId: string, inboundRecordId: string, actorUserId: string): Promise<void> {
-    await this.dbInstance.transaction(async tx => {
+    await this.badgeTransaction(async tx => {
       if (!await this.lockEvidence(organizationId, inboundRecordId, tx)) throw new InboundEvidenceConflictError("Inbound record not found for this organization.");
       const state = await this.synchronizeEvidence(organizationId, inboundRecordId, tx);
       if (!eligibleForAutomaticInboundDraft(state.record)) throw new InboundEvidenceConflictError("Linked or dismissed records cannot be queued for an automatic draft.");
@@ -418,11 +433,18 @@ export class InboundOrdersRepository {
         eq(inboundEmailProcessingJobs.status, "failed"))).returning({ id: inboundEmailProcessingJobs.id });
       if (!changed.length) throw new InboundEvidenceConflictError("Only failed draft preparation can be retried; active work is already durable.");
       await tx.insert(inboundOrderEvents).values({ organizationId, inboundRecordId, actorUserId, actorType: "user", eventType: "email.automatic_processing_retry", message: "Staff queued a bounded draft-preparation retry; no business disposition changed." });
-    });
+    }, 'staff');
+  }
+
+  async readEvidenceState(organizationId: string, inboundRecordId: string) {
+    const record=await this.getRecord(organizationId,inboundRecordId);
+    if(!record)throw new InboundEvidenceConflictError('Inbound record not found for this organization.');
+    const files=await this.listFiles(organizationId,inboundRecordId);
+    return {record,files,fingerprint:fingerprintInboundEmailEvidence(record,files)};
   }
 
   async getEvidenceState(organizationId: string, inboundRecordId: string): Promise<{ record: InboundOrderRecord; files: InboundOrderFile[]; fingerprint: string }> {
-    return this.dbInstance.transaction(async (tx) => {
+    return this.badgeTransaction(async (tx) => {
       if (!await this.lockEvidence(organizationId, inboundRecordId, tx)) throw new InboundEvidenceConflictError("Inbound record not found for this organization.");
       return this.synchronizeEvidence(organizationId, inboundRecordId, tx);
     });
@@ -469,7 +491,7 @@ export class InboundOrdersRepository {
   }
 
   async transaction<T>(callback: (tx: any, repository: InboundOrdersRepository) => Promise<T>): Promise<T> {
-    return this.dbInstance.transaction(async (tx: any) => callback(tx, new InboundOrdersRepository(tx as typeof db)));
+    return this.badgeTransaction(async (tx: any) => callback(tx, new InboundOrdersRepository(tx as typeof db)));
   }
 
   async listInboundOrders(
@@ -1409,7 +1431,7 @@ export class InboundOrdersRepository {
     actorUserId: string;
     combinedSources: Array<Record<string, unknown>>;
   }): Promise<InboundOrderRecord | null> {
-    return this.dbInstance.transaction(async (tx) => {
+    return this.badgeTransaction(async (tx) => {
       const now = new Date();
       await this.lockEvidence(args.organizationId, args.primaryRecordId, tx);
       const [primary] = await tx
@@ -1441,6 +1463,8 @@ export class InboundOrdersRepository {
         })
         .where(and(eq(inboundOrderRecords.organizationId, args.organizationId), eq(inboundOrderRecords.id, args.primaryRecordId)))
         .returning();
+      stageInboundQueueTransition({ organizationId: args.organizationId, recordId: args.primaryRecordId,
+        previousStatus: primary.status, nextStatus: updatedPrimary?.status, origin: 'staff' });
 
       await tx.insert(inboundOrderEvents).values({
         organizationId: args.organizationId,
@@ -1472,6 +1496,8 @@ export class InboundOrdersRepository {
           },
           updatedAt: now,
         }).where(and(eq(inboundOrderRecords.organizationId, args.organizationId), eq(inboundOrderRecords.id, childRecordId)));
+        stageInboundQueueTransition({ organizationId: args.organizationId, recordId: childRecordId,
+          previousStatus: child.status, nextStatus: 'ignored', origin: 'staff' });
         await tx.insert(inboundOrderEvents).values({
           organizationId: args.organizationId,
           inboundRecordId: childRecordId,
@@ -2232,7 +2258,7 @@ export class InboundOrdersRepository {
     record: CreateInboundOrderRecordValues;
     event: Omit<CreateInboundOrderEventValues, "inboundRecordId">;
   }): Promise<{ record: InboundOrderRecord; event: InboundOrderEvent }> {
-    return this.dbInstance.transaction(async (tx) => {
+    return this.badgeTransaction(async (tx) => {
       const [record] = await tx
         .insert(inboundOrderRecords)
         .values(args.record)
@@ -2241,6 +2267,8 @@ export class InboundOrdersRepository {
       if (!record) {
         throw new Error("Failed to create inbound order record");
       }
+      stageInboundQueueTransition({ organizationId: record.organizationId, recordId: record.id,
+        previousStatus: null, nextStatus: record.status, origin: 'staff' });
 
       const [event] = await tx
         .insert(inboundOrderEvents)
@@ -2609,7 +2637,7 @@ export class InboundOrdersRepository {
     expectedEvidenceFingerprint?: string | null;
     automaticProcessing?: InboundEmailProcessingClaim;
   }): Promise<{ record: InboundOrderRecord; event: InboundOrderEvent } | null> {
-    return this.dbInstance.transaction(async (tx) => {
+    return this.badgeTransaction(async (tx) => {
       let current = await this.lockEvidence(args.organizationId, args.inboundRecordId, tx);
       if (!current) return null;
       const evidence = await this.synchronizeEvidenceAndParent(args.organizationId, args.inboundRecordId, tx);
@@ -2713,6 +2741,9 @@ export class InboundOrdersRepository {
       }
       const persistedRecord = current.sourceType === "email"
         ? (await this.synchronizeEvidenceAndParent(args.organizationId, args.inboundRecordId, tx)).record : record;
+      stageInboundQueueTransition({ organizationId: args.organizationId, recordId: record.id,
+        previousStatus: current.status, nextStatus: persistedRecord.status,
+        origin: args.automaticProcessing ? 'worker' : 'staff' });
 
       if (attachedOrder) await scheduleGmailAcknowledgement(tx, evidence.record, attachedOrder, evidence.fingerprint);
 
@@ -2734,7 +2765,7 @@ export class InboundOrdersRepository {
 
       if (staffDismissal) await reconcileDismissedImportJobs(tx, args.organizationId, args.inboundRecordId);
       return { record: persistedRecord, event };
-    });
+    }, args.automaticProcessing ? 'worker' : 'staff');
   }
 
   async claimInboundOrderForOrderConversion(args: {
@@ -2743,7 +2774,7 @@ export class InboundOrdersRepository {
     actorUserId: string;
     snapshotId?: string;
   }): Promise<InboundOrderRecord | null> {
-    return this.dbInstance.transaction(async (tx) => {
+    return this.badgeTransaction(async (tx) => {
       const current = await this.lockEvidence(args.organizationId, args.inboundRecordId, tx);
       if (!current || current.createdOrderId || current.createdQuoteId) return null;
       await this.assertCurrentEvidence(args.organizationId, args.inboundRecordId, tx, args.snapshotId);
@@ -2769,6 +2800,8 @@ export class InboundOrdersRepository {
         .returning();
 
       if (!record) return null;
+      stageInboundQueueTransition({ organizationId: args.organizationId, recordId: record.id,
+        previousStatus: current.status, nextStatus: record.status, origin: 'staff' });
 
       await tx.insert(inboundOrderEvents).values({
         organizationId: args.organizationId,
@@ -2802,7 +2835,7 @@ export class InboundOrdersRepository {
     orderNumber?: string | number | null;
     lineItemLinks: Array<{ inboundLineItemId: string | null; orderLineItemId: string }>;
   }): Promise<InboundOrderRecord | null> {
-    return this.dbInstance.transaction(async (tx) => {
+    return this.badgeTransaction(async (tx) => {
       const record = await this.lockEvidence(args.organizationId, args.inboundRecordId, tx);
       if (!record) return null;
       if (record.createdOrderId) {
@@ -2837,6 +2870,9 @@ export class InboundOrdersRepository {
           ),
         )
         .returning();
+
+      if (updated) stageInboundQueueTransition({ organizationId: args.organizationId, recordId: updated.id,
+        previousStatus: state.record.status, nextStatus: updated.status, origin: 'staff' });
 
       for (const link of args.lineItemLinks) {
         if (!link.inboundLineItemId) continue;
@@ -2889,7 +2925,7 @@ export class InboundOrdersRepository {
     message: string;
     errors?: string[];
   }): Promise<InboundOrderRecord | null> {
-    return this.dbInstance.transaction(async (tx) => {
+    return this.badgeTransaction(async (tx) => {
       const current = await this.lockEvidence(args.organizationId, args.inboundRecordId, tx);
       if (!current) return null;
       if (current.createdOrderId || current.createdQuoteId) return current;
@@ -2910,6 +2946,9 @@ export class InboundOrdersRepository {
           ),
         )
         .returning();
+
+      if (updated) stageInboundQueueTransition({ organizationId: args.organizationId, recordId: updated.id,
+        previousStatus: current.status, nextStatus: updated.status, origin: 'staff' });
 
       await tx.insert(inboundOrderEvents).values({
         organizationId: args.organizationId,
@@ -2941,7 +2980,7 @@ export class InboundOrdersRepository {
     recordPatch?: UpdateInboundOrderRecordValues;
     automaticProcessing?: InboundEmailProcessingClaim;
   }): Promise<{ snapshot: InboundOrderReviewSnapshot; event: InboundOrderEvent }> {
-    return this.dbInstance.transaction(async (tx) => {
+    return this.badgeTransaction(async (tx) => {
       const { organizationId, inboundRecordId } = args.snapshot;
       const current = await this.lockEvidence(organizationId, inboundRecordId, tx);
       if (!current) throw new InboundEvidenceConflictError("Inbound record not found for this organization.");
@@ -3024,17 +3063,19 @@ export class InboundOrdersRepository {
       if (args.recordPatch) await tx.update(inboundOrderRecords).set({ ...args.recordPatch,
         ...(args.recordPatch.status === "ready" && !current.createdQuoteId && !inboundLinkedOrderId(current) ? { normalizedPayloadJson: { ...(current.normalizedPayloadJson ?? {}), unresolvedEvidenceFingerprint: null, evidenceResolution: null } } : {}), updatedAt: new Date() })
         .where(and(eq(inboundOrderRecords.organizationId, organizationId), eq(inboundOrderRecords.id, inboundRecordId)));
+      if (args.recordPatch?.status) stageInboundQueueTransition({ organizationId, recordId: inboundRecordId,
+        previousStatus: current.status, nextStatus: args.recordPatch.status, origin: args.automaticProcessing ? 'worker' : 'staff' });
       if (current.sourceType === "email") await this.synchronizeEvidence(organizationId, inboundRecordId, tx);
 
       return { snapshot, event };
-    });
+    }, args.automaticProcessing ? 'worker' : 'staff');
   }
 
   async createQuoteDraftFromInboundReview(
     organizationId: string,
     input: InboundQuoteDraftInput,
   ): Promise<InboundQuoteDraftResult | null> {
-    return this.dbInstance.transaction(async (tx) => {
+    return this.badgeTransaction(async (tx) => {
       await this.lockEvidence(organizationId, input.inboundRecordId, tx);
       const currentReview = await new InboundOrdersRepository(tx as unknown as typeof db).getLatestReviewSnapshot(organizationId, input.inboundRecordId);
       if (!currentReview || currentReview.id !== input.snapshotId) throw new InboundEvidenceConflictError('Saved draft changed during quote preparation. Your work is retained; review the current draft before retrying.');
@@ -3055,50 +3096,11 @@ export class InboundOrdersRepository {
         return null;
       }
 
-      const jobNumber = await allocateJobNumber(organizationId, tx);
-      const quoteNumber = jobNumber;
-      const displayNumber = String(jobNumber);
-      const numberCore = jobNumber;
       const now = new Date();
-      const subtotalCents = input.lineItems.reduce(
-        (sum, lineItem) => sum + Math.max(0, Math.round(lineItem.pricing.lineTotalCents)),
-        0,
-      );
-      const subtotal = (subtotalCents / 100).toFixed(2);
 
       // Keep quote.source aligned with normal staff-created quotes so internal quote lists and permissions include it.
       // Inbound provenance stays on the tenant-scoped inbound relationship,
       // line item specs, and the inbound review event metadata.
-      const [quote] = await tx
-        .insert(quotes)
-        .values({
-          organizationId,
-          userId: input.actorUserId,
-          quoteNumber,
-          jobNumber,
-          displayNumber,
-          numberCore,
-          status: "draft",
-          source: "internal",
-          label: input.label,
-          deadlineJson: input.header?.deadlineJson ?? null,
-          requestedDueDate: input.header?.requestedDueDate ?? null,
-          shippingMethod: input.header?.shippingMethod ?? null,
-          customerId: input.customerId ?? null,
-          contactId: input.contactId ?? null,
-          customerName: input.customerName ?? null,
-          billToName: input.contactName ?? input.customerName ?? null,
-          billToCompany: input.customerName ?? null,
-          billToPhone: input.contactPhone ?? null,
-          billToEmail: input.contactEmail ?? null,
-          subtotal,
-          taxAmount: "0",
-          taxableSubtotal: subtotal,
-          marginPercentage: "0",
-          discountAmount: "0",
-          totalPrice: subtotal,
-        })
-        .returning();
 
       const lineItemRows = input.lineItems.map((lineItem, index) => {
         const hasPriceOverride = lineItem.pricing.priceOverrideMode !== null
@@ -3130,15 +3132,14 @@ export class InboundOrdersRepository {
             }
           : null;
         return ({
-        quoteId: quote.id,
         status: "active" as const,
         productId: lineItem.productId,
         productName: lineItem.productName,
         variantId: lineItem.variantId ?? null,
         variantName: null,
         productType: lineItem.productType || "wide_roll",
-        width: lineItem.width.toString(),
-        height: lineItem.height.toString(),
+        width: lineItem.width,
+        height: lineItem.height,
         quantity: lineItem.quantity,
         specsJson: {
           inboundRecordId: input.inboundRecordId,
@@ -3150,10 +3151,12 @@ export class InboundOrdersRepository {
         },
         pbv2TreeVersionId: lineItem.pricing.pbv2TreeVersionId,
         pbv2SnapshotJson: lineItem.pricing.pbv2SnapshotJson,
-        optionSelectionsJson: lineItem.pricing.optionSelectionsJson,
+        // The canonical writer persists the PBV2 keyed object as JSONB; its legacy
+        // public insert type still describes the array form of the same column.
+        optionSelectionsJson: lineItem.pricing.optionSelectionsJson as unknown as import('@shared/schema').InsertQuoteLineItem['optionSelectionsJson'],
         selectedOptions: lineItem.pricing.selectedOptions,
         pricedAt: now,
-        linePrice: (lineItem.pricing.lineTotalCents / 100).toFixed(2),
+        linePrice: lineItem.pricing.lineTotalCents / 100,
         formulaLinePrice: (lineItem.pricing.calculatedLineTotalCents / 100).toFixed(2),
         priceOverride,
         overridePriceCents: hasPriceOverride ? lineItem.pricing.lineTotalCents : null,
@@ -3188,9 +3191,20 @@ export class InboundOrdersRepository {
         });
       });
 
-      const createdLineItems = lineItemRows.length
-        ? await tx.insert(quoteLineItems).values(lineItemRows).returning()
-        : [];
+      const quote=await canonicalQuoteOperations.createDraft({organizationId,actorUserId:input.actorUserId,transaction:tx,
+        auditDescription:'Created draft quote from reviewed inbound evidence.',payload:{userId:input.actorUserId,source:'internal',label:input.label,
+          deadlineJson:input.header?.deadlineJson??null,requestedDueDate:input.header?.requestedDueDate??null,shippingMethod:input.header?.shippingMethod??null,
+          customerId:input.customerId??null,contactId:input.contactId??null,customerName:input.customerName??undefined,billToName:input.contactName??input.customerName??null,
+          billToCompany:input.customerName??null,billToEmail:input.contactEmail??null,billToPhone:input.contactPhone??null,lineItems:lineItemRows}});
+      const createdLineItems=[...quote.lineItems].sort((a,b)=>(a.displayOrder??0)-(b.displayOrder??0));
+      // Retain staff-reviewed production notes and the original-vs-override evidence;
+      // numbering, totals, proof and design policy belong to the canonical writer.
+      for(const [index,line] of createdLineItems.entries()){
+        const source=lineItemRows[index];
+        await tx.update(quoteLineItems).set({productionNotes:source.productionNotes,formulaLinePrice:source.formulaLinePrice,
+          priceOverride:source.priceOverride,overrideAt:source.overrideAt,overrideByUserId:source.overrideByUserId,createdByUserId:input.actorUserId})
+          .where(and(eq(quoteLineItems.quoteId,quote.id),eq(quoteLineItems.id,line.id)));
+      }
 
       // Reviewed inbound artwork is stored as a file record. Materialize every
       // requested file as a quote line-item attachment so the normal
@@ -3308,6 +3322,8 @@ export class InboundOrdersRepository {
             eq(inboundOrderRecords.id, input.inboundRecordId),
           ),
         );
+      stageInboundQueueTransition({ organizationId, recordId: input.inboundRecordId,
+        previousStatus: record.status, nextStatus: 'waiting_on_customer', origin: 'staff' });
 
       await tx
         .insert(inboundOrderEvents)
@@ -3363,7 +3379,7 @@ export class InboundOrdersRepository {
     organizationId: string; quoteId: string; actorUserId?: string | null;
     quoteStatus: string; completionSource: "quote_status" | "quote_staff_approval";
   }): Promise<InboundOrderRecord | null> {
-    return this.dbInstance.transaction(async tx => {
+    return this.badgeTransaction(async tx => {
       const repository = new InboundOrdersRepository(tx as unknown as typeof db);
       await repository.lockQuoteLinkage(args.organizationId);
       const records = await tx.select().from(inboundOrderRecords).where(and(eq(inboundOrderRecords.organizationId, args.organizationId), eq(inboundOrderRecords.createdQuoteId, args.quoteId))).orderBy(asc(inboundOrderRecords.id));
@@ -3373,6 +3389,8 @@ export class InboundOrdersRepository {
         // Quote approval/status is not evidence of an Order. Keep it waiting.
         await tx.update(inboundOrderRecords).set({ status: "waiting_on_customer", reviewRequiredReason: "Awaiting quote acceptance and Order creation.", updatedAt: new Date() })
           .where(and(eq(inboundOrderRecords.organizationId, args.organizationId), eq(inboundOrderRecords.id, record.id)));
+        stageInboundQueueTransition({ organizationId: args.organizationId, recordId: record.id,
+          previousStatus: record.status, nextStatus: 'waiting_on_customer', origin: 'staff' });
       }
       return records[0] ?? null;
     });
@@ -3412,6 +3430,8 @@ export class InboundOrdersRepository {
           ...(dismissed ? {} : { unresolvedEvidenceFingerprint: resolves ? null : fingerprint,
             ...(resolves ? { evidenceResolution: { kind: "order", fingerprint: covered, orderId: order.id, actorUserId: args.actorUserId, at: now.toISOString() } } : {}) }) }, updatedAt: now,
       }).where(and(eq(inboundOrderRecords.organizationId, args.organizationId), eq(inboundOrderRecords.id, record.id)));
+      stageInboundQueueTransition({ organizationId: args.organizationId, recordId: record.id,
+        previousStatus: record.status, nextStatus: dismissed ? record.status : resolves ? 'submitted' : 'needs_review', origin: 'staff' });
       if (resolves) await scheduleGmailAcknowledgement(this.dbInstance, record, order.id, fingerprint);
       else if (!dismissed && covered && !((record.normalizedPayloadJson as any)?.evidenceResolution?.kind === 'dismissed'
         && (record.normalizedPayloadJson as any)?.evidenceResolution?.fingerprint === covered)

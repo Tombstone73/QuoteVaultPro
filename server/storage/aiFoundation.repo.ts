@@ -91,8 +91,9 @@ export function toSafeAiSettingsDto(orgId: string, row: OrganizationAiSettings |
 }
 
 export class DrizzleAiFoundationRepository implements AiFoundationRepository {
+  constructor(private readonly connection: Pick<typeof db, 'select' | 'insert'> = db) {}
   async getSettings(orgId: string): Promise<OrganizationAiSettings | null> {
-    const [row] = await db
+    const [row] = await this.connection
       .select()
       .from(organizationAiSettings)
       .where(eq(organizationAiSettings.orgId, orgId))
@@ -110,7 +111,7 @@ export class DrizzleAiFoundationRepository implements AiFoundationRepository {
       updatedAt: sql`now()`,
     };
 
-    const [row] = await db
+    const [row] = await this.connection
       .insert(organizationAiSettings)
       .values(insertData as typeof organizationAiSettings.$inferInsert)
       .onConflictDoUpdate({
@@ -127,7 +128,7 @@ export class DrizzleAiFoundationRepository implements AiFoundationRepository {
 
   async recordUsage(data: InsertAiUsage): Promise<AiUsage> {
     const parsed = insertAiUsageSchema.parse(data);
-    const [row] = await db
+    const [row] = await this.connection
       .insert(aiUsage)
       .values(parsed as InsertAiUsage)
       .returning();

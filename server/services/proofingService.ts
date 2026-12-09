@@ -4,6 +4,7 @@ import { FulfillmentDashboardRepo } from "./fulfillment/repository";
 import { findActiveJobForLineItem } from "./productionOwnership";
 import { lockWorkflowLines, lockProofWorkflowLines } from "./workflowMutationLock";
 import { getOrderCreditHold } from "./orderCreditHoldService";
+import { hasOperationalEventScope, recordOperationalDependency } from './operationalDependencyEvents';
 import { and, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { PDFDocument } from "pdf-lib";
 
@@ -72,6 +73,13 @@ import {
 import { resolveProofArtworkLayout } from "@shared/proofArtwork";
 import { buildArtworkAllocationStatus } from "@shared/artworkAllocation";
 import { lineItemArtworkReadResolver } from "./artwork/LineItemArtworkReadResolver";
+
+function stageProofQueueMutation(organizationId: string,
+  lines: readonly { lineItemId: string; requiresPrepress?: boolean | null }[]) {
+  if (!hasOperationalEventScope()) return;
+  for (const line of lines) recordOperationalDependency({ organizationId, entityId: line.lineItemId,
+    dependencies: line.requiresPrepress ? ['proofing.queue', 'prepress.queue'] : ['proofing.queue'], origin: 'staff' });
+}
 
 type ProofDecision = "approved" | "rejected" | "revision_requested";
 type ProofVersionStatus = "draft" | "awaiting_response" | "approved" | "rejected" | "revision_requested" | "cancelled" | "superseded";
@@ -1491,7 +1499,7 @@ export async function ensureGeneratedProofCanonicalDerivatives(args: {
   }
 }
 
-export async function createGeneratedCombinedProofVersion(tx: any, args: {
+async function combinedProofMembers(tx: any, args: {
   organizationId: string;
   lineItemIds: string[];
   actorUserId: string;
@@ -1539,12 +1547,29 @@ export async function createGeneratedCombinedProofVersion(tx: any, args: {
     throwProofingConflict("Combined proof line items must belong to the same order");
   }
 
+  return members;
+}
+
+type CombinedInput = Parameters<typeof combinedProofMembers>[1];
+type CombinedMembers = Awaited<ReturnType<typeof combinedProofMembers>>;
+export async function renderCombinedProof(tx:any,args:CombinedInput) {
+  const members = await combinedProofMembers(tx,args);
   const artifact = await createGeneratedCombinedProofAttachment(tx, {
     organizationId: args.organizationId,
     actorUserId: args.actorUserId,
     items: members.map((member) => ({ snapshot: member.snapshot, sources: member.sources })),
   });
-  await lockWorkflowLines(tx, args.organizationId, lineItemIds);
+  return {members,artifact};
+}
+
+export async function createGeneratedCombinedProofVersion(tx:any,args:CombinedInput) {
+  const {members,artifact}=await renderCombinedProof(tx,args);
+  return publishCombinedProof(tx,args,members,artifact);
+}
+
+export async function currentCombinedProofMembers(tx:any,args:CombinedInput) { return combinedProofMembers(tx,args); }
+export async function publishCombinedProof(tx:any,args:CombinedInput,members:CombinedMembers,artifact:ProofArtifactSummary) {
+  await lockWorkflowLines(tx, args.organizationId, members.map(m=>m.snapshot.lineItemId));
   for (const member of members) await assertGeneratedProofInputCurrent(tx, args.organizationId, member.snapshot);
   const primary = members[0].snapshot;
   const proofVersion = await createLineItemProofVersion(tx, {
@@ -1566,6 +1591,11 @@ export async function createGeneratedCombinedProofVersion(tx: any, args: {
     displaySizeSnapshot: item.snapshot.displaySizeLabel,
     quantitySnapshot: item.snapshot.quantity == null ? null : String(item.snapshot.quantity),
   }))).onConflictDoNothing();
+
+  if (hasOperationalEventScope()) for (const member of members) {
+    recordOperationalDependency({ organizationId: args.organizationId, entityId: member.snapshot.lineItemId,
+      dependencies: ['proofing.queue'], origin: 'staff' });
+  }
 
   return {
     proofVersion,
@@ -1596,17 +1626,17 @@ export async function createAndSendProofVersion(tx: any, args: {
   sentToEmail?: string | null;
   customerMessage?: string | null;
   customerVisibleDisclaimer?: string | null;
-}) {
+}, preparedGeneratedAttachmentId?:string) {
   const snapshot = await buildProofInputSnapshot(tx, {
     organizationId: args.organizationId,
     lineItemId: args.lineItemId,
     selectedArtworkSourceIds: args.artworkSourceIds ?? null,
   });
 
-  let proofFileId = trimNullable(args.proofFileId);
+  let proofFileId = preparedGeneratedAttachmentId ?? trimNullable(args.proofFileId);
   let artifact: ProofArtifactSummary;
 
-  if (args.mode === "generated") {
+  if (args.mode === "generated" && !preparedGeneratedAttachmentId) {
     const sources = await loadProofArtworkSources(tx, {
       organizationId: args.organizationId,
       lineItemId: args.lineItemId,
@@ -1688,7 +1718,7 @@ async function assertGeneratedProofInputCurrent(tx: any, organizationId: string,
   }
 }
 
-export async function createGeneratedDraftProofVersion(tx: any, args: {
+export async function generatedDraftInputs(tx: any, args: {
   organizationId: string;
   lineItemId: string;
   actorUserId: string;
@@ -1723,20 +1753,25 @@ export async function createGeneratedDraftProofVersion(tx: any, args: {
     );
   }
 
-  const artifact = await createGeneratedProofAttachment(tx, {
-    organizationId: args.organizationId,
-    actorUserId: args.actorUserId,
-    snapshot,
-    sources,
-    pdfNotes: args.pdfNotes,
-  });
-
+  return {snapshot,sources};
+}
+type GeneratedDraftArgs=Parameters<typeof generatedDraftInputs>[1];
+export async function renderSingleDraft(tx:any,args:GeneratedDraftArgs){
+  const {snapshot,sources}=await generatedDraftInputs(tx,args);
+  const artifact=await createGeneratedProofAttachment(tx,{organizationId:args.organizationId,actorUserId:args.actorUserId,snapshot,sources,pdfNotes:args.pdfNotes});
+  return {snapshot,sources,artifact};
+}
+export async function createGeneratedDraftProofVersion(tx:any,args:GeneratedDraftArgs){
+  const {snapshot,artifact}=await renderSingleDraft(tx,args);
+  return publishGeneratedDraft(tx,args,snapshot,artifact.attachmentId);
+}
+export async function publishGeneratedDraft(tx:any,args:GeneratedDraftArgs,snapshot:ProofInputSnapshot,attachmentId:string){
   await lockWorkflowLines(tx, args.organizationId, [args.lineItemId]);
   await assertGeneratedProofInputCurrent(tx, args.organizationId, snapshot, args.artworkSourceIds);
   const createdVersion = await createLineItemProofVersion(tx, {
     organizationId: args.organizationId,
     lineItemId: args.lineItemId,
-    proofFileId: artifact.attachmentId,
+    proofFileId: attachmentId,
     createdByUserId: args.actorUserId,
     internalNotes: args.internalNotes ?? null,
     customerMessage: args.customerMessage,
@@ -2383,7 +2418,7 @@ export async function buildEligibleProofArtworkDebugSummary(tx: any, args: {
   };
 }
 
-async function loadLatestArtworkProofSource(tx: any, args: {
+export async function loadLatestArtworkProofSource(tx: any, args: {
   organizationId: string;
   lineItemId: string;
   selectedSourceIds?: string[] | null;
@@ -2800,6 +2835,7 @@ export async function retireProofAuthorityForUpstream(tx: any, args: {
   actorUserId: string;
   reason: string;
   destination: "design" | "proofing";
+  previewOnly?: boolean;
 }) {
   const line = await loadProofLineItem(tx, args);
   if (line.orderId !== args.orderId) throw Object.assign(new Error("Proof order context changed"), { statusCode: 409 });
@@ -2817,11 +2853,18 @@ export async function retireProofAuthorityForUpstream(tx: any, args: {
   if (actionable.some((version: any) => version.lineItemId !== args.lineItemId || memberships.some((member: any) => member.proofVersionId === version.id && member.lineItemId !== args.lineItemId))) {
     throw Object.assign(new Error("This line belongs to an active combined proof. Resolve the combined proof before returning an individual line upstream."), { statusCode: 409, code: "UPSTREAM_SHARED_PROOF" });
   }
+  if (args.previewOnly) return {
+    priorApprovedProofVersionId:line.approvedProofVersionId,
+    priorProofs:related.map((v:any)=>({id:v.id,status:v.status,versionNumber:v.versionNumber})).sort((a:any,b:any)=>a.id.localeCompare(b.id)),
+    supersededProofVersionIds:args.destination==='design'?actionable.map((v:any)=>v.id).sort():[],
+    resumedProofVersionId:args.destination==='proofing'?actionable[0]?.id??null:null,
+  };
   const superseded = args.destination === "design"
     ? await supersedeActionableProofVersions(tx, args)
     : [];
   await tx.update(orderLineItems).set({ approvedProofVersionId: null, updatedAt: new Date() })
     .where(and(eq(orderLineItems.id, args.lineItemId), eq(orderLineItems.orderId, args.orderId)));
+  if (line.approvedProofVersionId || superseded.length) stageProofQueueMutation(args.organizationId, [line]);
   return {
     priorApprovedProofVersionId: line.approvedProofVersionId,
     priorProofs: related.map((version: any) => ({ id: version.id, status: version.status, versionNumber: version.versionNumber })),
@@ -2922,6 +2965,7 @@ export async function autoSyncCanonicalProofForLineItem(tx: any, args: {
           toState: workflowTransition.toState,
         });
 
+        stageProofQueueMutation(args.organizationId, [lineItem]);
         return { status: "invalidated", toState: workflowTransition.toState };
       }
 
@@ -2932,6 +2976,7 @@ export async function autoSyncCanonicalProofForLineItem(tx: any, args: {
         toState: lineItem.workflowState,
       });
 
+      stageProofQueueMutation(args.organizationId, [lineItem]);
       return { status: "invalidated", toState: lineItem.workflowState };
     }
 
@@ -3095,6 +3140,7 @@ export async function cancelProofVersion(tx: any, args: {
         });
       }
 
+      stageProofQueueMutation(args.organizationId, packageLineItems);
       return {
         proofVersion: updatedDraft,
         lineItem: packageLineItems[0],
@@ -3163,6 +3209,7 @@ export async function cancelProofVersion(tx: any, args: {
       });
     }
 
+    stageProofQueueMutation(args.organizationId, packageLineItems);
     return {
       proofVersion: updatedVersion,
       lineItem,
@@ -3839,6 +3886,7 @@ export async function createLineItemProofVersion(tx: any, args: {
       });
     }
 
+    stageProofQueueMutation(args.organizationId, revisionMembers.length ? revisionMembers : [lineItem]);
     return created;
   } catch (error: any) {
     normalizeProofingWriteError(error);
@@ -3987,6 +4035,7 @@ export async function markProofVersionSent(tx: any, args: {
       });
     }
 
+    stageProofQueueMutation(args.organizationId, packageLineItems);
     return { proofVersion: updatedVersion, workflowTransition: workflowTransitions[0], workflowTransitions };
   } catch (error: any) {
     normalizeProofingWriteError(error);
@@ -4130,6 +4179,7 @@ export async function recordProofResponse(tx: any, args: {
       });
     }
 
+    stageProofQueueMutation(args.organizationId, packageLineItems);
     return {
       approval,
       workflowTransition: workflowTransitions[0],
@@ -4328,6 +4378,7 @@ export async function recordManualProofApprovalOverride(tx: any, args: {
       },
     });
 
+    stageProofQueueMutation(args.organizationId, [lineItem]);
     return {
       manualApprovalOverride,
       workflowTransition,
@@ -4441,6 +4492,7 @@ export async function markLineItemProofNotRequired(tx: any, args: {
     },
   });
 
+  stageProofQueueMutation(args.organizationId, [lineItem]);
   return {
     lineItemId: lineItem.lineItemId,
     workflowTransition,

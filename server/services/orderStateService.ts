@@ -9,6 +9,8 @@ import { db } from '../db';
 import { orders, orderLineItems, orderAuditLog } from '@shared/schema';
 import { eq, and, sql } from 'drizzle-orm';
 import type { Order } from '@shared/schema';
+import { recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
+import { orderLifecycleDependencies } from './orderOperationalDependencies';
 
 export type OrderState = 'open' | 'production_complete' | 'closed' | 'canceled';
 
@@ -180,16 +182,17 @@ export async function transitionOrderState(args: {
   actorUserName?: string;
   notes?: string;
   metadata?: Record<string, any>;
-}): Promise<Order> {
+}, tx?: import('../operations').StaffOperationTransaction): Promise<Order> {
+  if (!tx) return withOperationalEventScope(() => db.transaction(executor => transitionOrderState(args, executor)));
   const { organizationId, orderId, nextState, actorUserId, actorUserName, notes, metadata } = args;
   if (['canceled', 'cancelled'].includes(String(nextState || '').toLowerCase())) throw new Error('USE_CANONICAL_CANCELLATION');
 
   // Load order with org scope
-  const [order] = await db
+  const [order] = await tx
     .select()
     .from(orders)
     .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-    .limit(1);
+    .limit(1).for('update');
 
   if (!order) {
     throw new Error('Order not found');
@@ -222,15 +225,19 @@ export async function transitionOrderState(args: {
   updateData.status = mapStateToLegacyStatus(nextState) as any;
 
   // Execute update in transaction
-  const [updatedOrder] = await db
+  const [updatedOrder] = await tx
     .update(orders)
     .set(updateData)
     .where(eq(orders.id, orderId))
     .returning();
 
+  if (currentState !== nextState && updatedOrder) {
+    const dependencies = orderLifecycleDependencies(currentState, nextState);
+    recordOperationalDependency({ organizationId, dependencies, entityId: orderId, origin: 'staff' });
+  }
+
   // Create audit log entry
-  try {
-    await db.insert(orderAuditLog).values({
+    await tx.insert(orderAuditLog).values({
       orderId,
       userId: actorUserId,
       userName: actorUserName || 'System',
@@ -244,10 +251,6 @@ export async function transitionOrderState(args: {
         timestamp: now,
       },
     });
-  } catch (auditError) {
-    console.error('[OrderStateService] Failed to create audit log:', auditError);
-    // Don't fail the transition if audit fails
-  }
 
   return updatedOrder;
 }
@@ -265,7 +268,8 @@ export async function reopenOrder(args: {
   actorUserName?: string;
   reason: string; // REQUIRED
   targetState?: OrderState; // Optional, defaults to 'production_complete'
-}): Promise<Order> {
+}, transaction?: Parameters<Parameters<typeof db.transaction>[0]>[0]): Promise<Order> {
+  const persist = async (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
   const { organizationId, orderId, actorUserId, actorUserName, reason, targetState = 'production_complete' } = args;
 
   if (!reason || reason.trim().length === 0) {
@@ -273,11 +277,11 @@ export async function reopenOrder(args: {
   }
 
   // Load order with org scope
-  const [order] = await db
+  const [order] = await tx
     .select()
     .from(orders)
     .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
-    .limit(1);
+    .limit(1).for('update');
 
   if (!order) {
     throw new Error('Order not found');
@@ -306,15 +310,19 @@ export async function reopenOrder(args: {
   // Store reopen metadata in audit log only for now
 
   // Execute update
-  const [updatedOrder] = await db
+  const [updatedOrder] = await tx
     .update(orders)
     .set(updateData)
     .where(eq(orders.id, orderId))
     .returning();
 
+  if (updatedOrder) {
+    recordOperationalDependency({ organizationId, dependencies: orderLifecycleDependencies('closed', targetState),
+      entityId: orderId, origin: 'staff' });
+  }
+
   // Create audit log entry with reopen context
-  try {
-    await db.insert(orderAuditLog).values({
+    await tx.insert(orderAuditLog).values({
       orderId,
       userId: actorUserId,
       userName: actorUserName || 'System',
@@ -329,10 +337,8 @@ export async function reopenOrder(args: {
         previousClosedAt: order.closedAt,
       },
     });
-  } catch (auditError) {
-    console.error('[OrderStateService] Failed to create reopen audit log:', auditError);
-    // Don't fail the reopen if audit fails
-  }
 
   return updatedOrder;
+  };
+  return transaction ? persist(transaction) : withOperationalEventScope(() => db.transaction(persist));
 }

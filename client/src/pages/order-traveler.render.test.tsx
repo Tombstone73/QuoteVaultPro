@@ -32,6 +32,7 @@ import { buildPickupTravelerProgressSnapshot } from "@shared/pickupTravelerProgr
 import type { OrderTravelerSource } from "@shared/productionTicket";
 import type { ClaimedItemTag } from "@shared/itemTagDirectPrint";
 import OrderTravelerPage from "./order-traveler";
+import { logTravelerPrint } from '@/hooks/useProduction';
 import { travelerBrowserPrintUrl } from "@/components/production/TravelerPrintDialog";
 
 const useQueryMock = mockUseQuery;
@@ -69,6 +70,20 @@ beforeEach(() => {
   mockUseStationPrinter.mockReturnValue({ profiles: [], selectedProfile: null });
   mockUseFulfillmentOrderDetailQuery.mockReturnValue({ data: undefined, isLoading: false, error: null });
   mockUseTicketArtworkThumbnails.mockReturnValue({ images: {}, loading: false, unavailable: false, retry: jest.fn() });
+});
+
+test('only a staff print click opens the dialog; telemetry is sent afterwards and need not finish', async () => {
+  const events:string[]=[];
+  const print=jest.spyOn(window,'print').mockImplementation(()=>{events.push('print');});
+  const log=jest.mocked(logTravelerPrint).mockImplementationOnce(()=>{events.push('audit');return new Promise<void>(()=>{});});
+  try {
+    await renderTraveler();
+    expect(events).toEqual([]);
+    const button=Array.from(container.querySelectorAll('button')).find(b=>b.textContent?.includes('Print Traveler'))!;
+    await act(async()=>button.click());
+    expect(events).toEqual(['print','audit']);
+    expect(log).toHaveBeenCalledWith('order-xyz');
+  } finally {print.mockRestore();}
 });
 
 describe("OrderTravelerPage selected-line item tags", () => {

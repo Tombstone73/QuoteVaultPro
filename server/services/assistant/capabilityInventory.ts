@@ -12,7 +12,7 @@ import { canonicalCapabilityRegistry, getCanonicalCapabilityForCommand } from ".
 export const capabilityInventoryDomainValues = [
   "products", "pbv2_pricing", "quotes", "orders", "proofing", "prepress",
   "production", "fulfillment", "invoicing", "payments", "customers", "contacts",
-  "materials", "settings_permissions", "public_research",
+  "materials", "purchasing", "settings_permissions", "public_research",
 ] as const;
 export type CapabilityInventoryDomain = (typeof capabilityInventoryDomainValues)[number];
 
@@ -136,6 +136,7 @@ const commandSourceByName: Partial<Record<(typeof assistantProductionCommandAllo
   "production.intake_line_items": source("server/services/assistant/execution/productionOperationsCommands.ts", "createProductionOperationCommandDefinition"),
   "production.send_to_prepress": source("server/services/assistant/execution/productionOperationsCommands.ts", "createProductionOperationCommandDefinition"),
   "production.update_job_status": source("server/services/assistant/execution/productionOperationsCommands.ts", "createProductionOperationCommandDefinition"),
+  "production.complete_job": source("server/services/assistant/execution/productionCompletionCommand.ts", "createProductionCompletionCommandDefinition"),
   "production.add_job_note": source("server/services/assistant/execution/productionOperationsCommands.ts", "createProductionOperationCommandDefinition"),
   "fulfillment.create_shipment": source("server/services/assistant/execution/fulfillmentOperationsCommands.ts", "createFulfillmentOperationCommandDefinition"),
   "fulfillment.update_shipment_details": source("server/services/assistant/execution/fulfillmentOperationsCommands.ts", "createFulfillmentOperationCommandDefinition"),
@@ -143,6 +144,7 @@ const commandSourceByName: Partial<Record<(typeof assistantProductionCommandAllo
   "fulfillment.create_pickup_ticket": source("server/services/assistant/execution/fulfillmentOperationsCommands.ts", "createFulfillmentOperationCommandDefinition"),
   "fulfillment.record_pickup": source("server/services/assistant/execution/fulfillmentOperationsCommands.ts", "createFulfillmentOperationCommandDefinition"),
   "fulfillment.add_note": source("server/services/assistant/execution/fulfillmentOperationsCommands.ts", "createFulfillmentOperationCommandDefinition"),
+  "fulfillment.adjust_physical_readiness": source("server/services/assistant/execution/physicalReadinessCommand.ts", "createPhysicalReadinessCommandDefinition"),
   "billing.create_invoice": source("server/services/assistant/execution/billingInvoiceOperationsCommands.ts", "createBillingInvoiceOperationCommandDefinition"),
   "billing.update_invoice_draft": source("server/services/assistant/execution/billingInvoiceOperationsCommands.ts", "createBillingInvoiceOperationCommandDefinition"),
   "billing.send_invoice": source("server/services/assistant/execution/billingInvoiceOperationsCommands.ts", "createBillingInvoiceOperationCommandDefinition"),
@@ -159,6 +161,8 @@ const sharedCanonicalPricingCommands = new Set([
 ]);
 
 const sharedCanonicalOperationalCommands = new Set([
+  "production.complete_job",
+  "fulfillment.adjust_physical_readiness",
   "production.intake_line_items",
   "production.send_to_prepress",
   "production.update_job_status",
@@ -227,7 +231,7 @@ const commandInventory: CapabilityInventoryItem[] = assistantProductionCommandAl
 
 const readToolInventory: CapabilityInventoryItem[] = Array.from(assistantToolRegistry.values()).map((tool) => ({
   id: `ai.read.${tool.name}`,
-  domain: tool.name.startsWith("products.") ? "products" : tool.name.startsWith("quotes.") ? "quotes" : tool.name.startsWith("orders.") ? "orders" : tool.name.startsWith("customers.") || tool.name.startsWith("analytics.") ? "customers" : tool.name.startsWith("production.") ? "production" : "settings_permissions",
+  domain: tool.name.startsWith("products.") ? "products" : tool.name.startsWith("vendors.") || tool.name.startsWith("purchase_orders.") ? "purchasing" : tool.name.startsWith("quotes.") ? "quotes" : tool.name.startsWith("orders.") ? "orders" : tool.name.startsWith("customers.") || tool.name.startsWith("analytics.") ? "customers" : tool.name.startsWith("production.") ? "production" : "settings_permissions",
   operation: tool.name,
   mode: "read",
   uiExposure: "unknown",
@@ -266,7 +270,7 @@ const uiOnlyInventory: CapabilityInventoryItem[] = [
   { id: "ui.prepress.manage_sessions_and_files", domain: "prepress", operation: "manage prepress sessions, files, routing, and material overrides", mode: "mutation", uiExposure: "page_and_route", aiExposure: "command_plan_only", readToolName: null, commandName: null, inputSchemaSource: source("server/routes/prepress.routes.ts", "registerPrepressQueueRoutes"), resultContractSource: source("server/services/canonicalPrepressOperations.ts", "CanonicalPrepressOperations"), permissionSource: source("server/routes/prepress.routes.ts", "tenantContext"), permissionRequirement: "route_specific_or_unknown", tenantScopingSource: source("server/services/canonicalPrepressOperations.ts", "CanonicalPrepressOperations"), confirmation: "go_required", idempotency: "server_generated_with_request_hash", lifecycleValidationSource: source("server/services/productionReturnToPrepressService.ts", "returnProductionJobsToPrepressInTransaction"), canonicalCandidate: source("server/services/canonicalPrepressOperations.ts", "CanonicalPrepressOperations"), routes: [source("server/routes/prepress.routes.ts", undefined, "POST /api/prepress/session/start")], audit: source("server/services/productionReturnToPrepressService.ts", "returnProductionJobsToPrepressInTransaction"), parity: "partial_or_indirect", migrationNotes: "The reviewed Assistant return-to-Prepress command shares the active-run-safe return operation. Session/file/artwork, destination, and material override editing remain UI-only." },
   { id: "ui.materials.manage_inventory", domain: "materials", operation: "create, update, adjust, reorder, receive material inventory", mode: "mutation", uiExposure: "page_and_route", aiExposure: "none", readToolName: null, commandName: null, inputSchemaSource: source("server/routes/orders.routes.ts", "registerOrderRoutes"), resultContractSource: "unknown", permissionSource: source("server/routes.ts", "isAdminOrOwner"), permissionRequirement: "owner_or_admin", tenantScopingSource: source("server/routes/orders.routes.ts", "tenantContext"), confirmation: "unknown", idempotency: "unknown", lifecycleValidationSource: source("server/routes/orders.routes.ts", "registerOrderRoutes"), canonicalCandidate: "needs_extraction", routes: [source("server/routes/orders.routes.ts", undefined, "POST/PATCH /api/materials")], audit: "unknown", parity: "ui_supported_ai_adapter_missing", migrationNotes: "Product drafting reads material candidates but does not expose inventory operations." },
   { id: "ui.settings.organization_preferences", domain: "settings_permissions", operation: "update organization preferences and settings", mode: "mutation", uiExposure: "page_and_route", aiExposure: "none", readToolName: null, commandName: null, inputSchemaSource: source("server/routes/organization.routes.ts", undefined, "PUT /api/organization/preferences"), resultContractSource: "unknown", permissionSource: source("server/routes.ts", "requireOrgOwnerAdmin"), permissionRequirement: "owner_or_admin", tenantScopingSource: source("server/routes/organization.routes.ts", "tenantContext"), confirmation: "unknown", idempotency: "unknown", lifecycleValidationSource: source("server/routes/organization.routes.ts", undefined, "PUT /api/organization/preferences"), canonicalCandidate: "needs_extraction", routes: [source("server/routes/organization.routes.ts", undefined, "PUT /api/organization/preferences")], audit: "unknown", parity: "ui_supported_ai_adapter_missing", migrationNotes: "System Guide can explain settings but does not mutate them." },
-  { id: "ai.public_research", domain: "public_research", operation: "research public products, materials, supplier items, or concepts", mode: "read", uiExposure: "none", aiExposure: "provider_native_tool", readToolName: null, commandName: null, inputSchemaSource: source("server/services/assistant/operatorDecisionProvider.ts", "ConfiguredAssistantOperatorDecisionProvider"), resultContractSource: source("server/services/assistant/operatorDecisionProvider.ts", "withNativeSources"), permissionSource: source("server/services/assistant/assistantCapabilities.ts", "OrganizationAssistantCapabilityResolver"), permissionRequirement: "assistant_enabled_and_provider_capability", tenantScopingSource: source("server/services/assistant/operatorDecisionProvider.ts", "ConfiguredAssistantOperatorDecisionProvider"), confirmation: "not_applicable", idempotency: "not_applicable", lifecycleValidationSource: "unknown", canonicalCandidate: "unknown", routes: [source(assistantRoute, undefined, "/api/assistant/conversations/:conversationId/turns")], audit: source("shared/aiDiagnostics.ts", "aiDiagnosticEnvelopeSchema"), parity: "partial_or_indirect", migrationNotes: "Native DeepSeek web search or server fallback is selected by provider capability." },
+  { id: "ai.public_research", domain: "public_research", operation: "research public products, materials, supplier items, or concepts", mode: "read", uiExposure: "none", aiExposure: "none", readToolName: null, commandName: null, inputSchemaSource: "unknown", resultContractSource: "unknown", permissionSource: source("server/services/assistant/assistantCapabilities.ts", "OrganizationAssistantCapabilityResolver"), permissionRequirement: "not_available", tenantScopingSource: "unknown", confirmation: "not_applicable", idempotency: "not_applicable", lifecycleValidationSource: "unknown", canonicalCandidate: "unknown", routes: [], audit: "unknown", parity: "deliberately_ai_ineligible", migrationNotes: "The ordinary staff gateway does not offer external research." },
 ];
 
 export const capabilityInventory = Object.freeze([...readToolInventory, ...commandInventory, ...uiOnlyInventory] as const);

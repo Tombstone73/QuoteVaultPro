@@ -20,7 +20,9 @@
 import type { Express } from "express";
 import { fromZodError } from "zod-validation-error";
 import { getRequestOrganizationId } from "../tenantContext";
-import { organizationStorageSettingsService } from "../services/storage/OrganizationStorageSettingsService";
+import { db } from '../db';
+import { staffActorFromRequest, staffOperationsFor } from '../operations';
+import { nativeBrowserData, registerStorageOperations, storageDrafts } from '../operations/storageMedia';
 
 export function registerAdminStorageRoutes(
   app: Express,
@@ -32,6 +34,8 @@ export function registerAdminStorageRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdmin, requireOrgOwnerAdmin } = middleware;
+  const ops = staffOperationsFor(app);
+  registerStorageOperations(ops);
 
   const getSettings = async (req: any, res: any) => {
     try {
@@ -40,7 +44,7 @@ export function registerAdminStorageRoutes(
         return res.status(403).json({ success: false, error: 'No organization context' });
       }
 
-      const settings = await organizationStorageSettingsService.getSettings(organizationId);
+      const settings = nativeBrowserData(await ops.read('storage.settings',staffActorFromRequest(req),{}));
       return res.json({ success: true, data: settings });
     } catch (error: any) {
       console.error('[StorageSettings:GET] Error:', error);
@@ -55,7 +59,12 @@ export function registerAdminStorageRoutes(
         return res.status(403).json({ success: false, error: 'No organization context' });
       }
 
-      const validation = await organizationStorageSettingsService.validateRequest(organizationId, req.body ?? {});
+      const actor = staffActorFromRequest(req);
+      const capture = storageDrafts.capture(actor,req.body);
+      if (req.get('X-Native-Input-Mode') === 'capture') return res.set('Cache-Control','no-store').json({success:true,data:capture});
+      let validation;
+      try { validation = nativeBrowserData(await ops.read('storage.validate',actor,capture)); }
+      finally { storageDrafts.discard(capture.handle); }
       return res.json({ success: true, data: validation });
     } catch (error: any) {
       console.error('[StorageSettings:VALIDATE] Error:', error);
@@ -73,7 +82,10 @@ export function registerAdminStorageRoutes(
         return res.status(403).json({ success: false, error: 'No organization context' });
       }
 
-      const settings = await organizationStorageSettingsService.saveRequest(organizationId, req.body ?? {});
+      const actor = staffActorFromRequest(req);
+      const capture = storageDrafts.capture(actor,req.body);
+      if (req.get('X-Native-Input-Mode') === 'capture') return res.set('Cache-Control','no-store').json({success:true,data:capture});
+      const settings = nativeBrowserData(await db.transaction(tx => ops.execute('storage.save',actor,capture,tx)));
       return res.json({ success: true, data: settings });
     } catch (error: any) {
       console.error('[StorageSettings:PUT] Error:', error);
@@ -96,7 +108,8 @@ export function registerAdminStorageRoutes(
         return res.status(400).json({ success: false, error: 'providerConfigId is required' });
       }
 
-      const settings = await organizationStorageSettingsService.activateProvider(organizationId, providerConfigId);
+      const actor = staffActorFromRequest(req);
+      const settings = nativeBrowserData(await db.transaction(tx => ops.execute('storage.activate',actor,{providerConfigId},tx)));
       return res.json({ success: true, data: settings });
     } catch (error: any) {
       console.error('[StorageSettings:ACTIVATE] Error:', error);

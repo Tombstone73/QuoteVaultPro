@@ -25,16 +25,20 @@ import type {
   InvestigationResourceReference,
   InvestigationResourceType,
   InvestigationSnapshot,
+  InvestigationRelationship,
 } from "@shared/investigationContracts";
-import { investigationResourceTypeValues } from "@shared/investigationContracts";
+import { investigationResourceTypeValues, investigationRelationshipValues } from "@shared/investigationContracts";
 import { canonicalOrderNumberLookup } from "@shared/documentNumbering";
 import { fulfillmentShipmentDetailHref, fulfillmentWorkspaceHref } from "@shared/fulfillmentNavigation";
 import { projectPickupActivity, type PickupActivityProjection } from "@shared/pickupTravelerProgress";
 import type { FulfillmentDetailDto } from "../fulfillment/types";
 import { db } from "../../db";
+import { canonicalInvoiceCustomerId } from "../invoiceCustomerProjection";
+import { getInvoiceInvestigationReceiptReferences, getPaymentInvestigationReceipt, paymentReceiptReference, searchPaymentInvestigationReceipts, toPaymentInvestigationSnapshot } from "./paymentInvestigationRead";
 
-export type InvestigationScope = { organizationId: string; permissions: readonly string[] };
-export type InvestigationRelationship = "belongs_to_customer" | "contains_line" | "has_production_job" | "has_fulfillment_workspace" | "has_pickup_activity" | "fulfills_order" | "invoices_order" | "has_contact" | "originated_from_quote" | "has_artwork" | "supersedes_artwork";
+export type { InvestigationRelationship } from "@shared/investigationContracts";
+export type InvestigationAccessPolicy = { readonly resourceTypes: readonly InvestigationResourceType[]; readonly relationships: readonly InvestigationRelationship[] };
+export type InvestigationScope = { organizationId: string; permissions: readonly string[]; investigationAccess?: InvestigationAccessPolicy };
 export type InvestigationEdge = { from: InvestigationResourceReference; to: InvestigationResourceReference; relationship: InvestigationRelationship };
 export type InvestigationHistoryEvent = {
   eventId: string;
@@ -56,10 +60,11 @@ export const investigationResourceDescriptors: Readonly<Record<InvestigationReso
   fulfillment: { relations: ["has_fulfillment_workspace", "has_pickup_activity", "fulfills_order"] },
   pickup_activity: { relations: ["has_pickup_activity"] },
   shipment: { relations: ["fulfills_order"] },
-  invoice: { relations: ["invoices_order", "belongs_to_customer"] },
+  invoice: { relations: ["invoices_order", "belongs_to_customer", "applies_to_invoice"] },
   contact: { relations: ["belongs_to_customer"] },
   quote: { relations: ["belongs_to_customer", "originated_from_quote"] },
   artwork: { relations: ["contains_line", "has_artwork", "supersedes_artwork"] },
+  payment: { relations: ["applies_to_invoice", "belongs_to_customer"] },
 });
 
 export interface InvestigationRepository {
@@ -80,7 +85,11 @@ const iso = (value: Date | string | null | undefined): string | undefined => {
 };
 const number = (value: string | number | null | undefined) => Number(value ?? 0);
 const ref = (type: InvestigationResourceType, id: string, label: string, href: string): InvestigationResourceReference => ({ type, id, label, href });
-const orderRef = (id: string, displayNumber: string | number | null, orderNumber?: string | number | null) => ref("order", id, String(displayNumber ?? orderNumber ?? id), `/orders/${id}`);
+const orderRef = (id: string, displayNumber: string | number | null, orderNumber?: string | number | null): InvestigationResourceReference => ({
+  ...ref("order", id, String(displayNumber ?? orderNumber ?? id), `/orders/${id}`),
+  ...(displayNumber != null && { displayNumber: String(displayNumber) }),
+  ...(orderNumber != null && { canonicalOrderNumber: String(orderNumber) }),
+});
 const customerRef = (id: string, name: string) => ref("customer", id, name, `/customers/${id}`);
 const lineRef = (id: string, description: string, orderId: string) => ref("order_line", id, description, `/orders/${orderId}`);
 const jobRef = (id: string, orderId: string) => ref("production_job", id, `Production job ${id.slice(0, 8)}`, `/production?jobId=${id}`);
@@ -164,11 +173,16 @@ async function getCanonicalFulfillmentDetail(organizationId: string, orderId: st
 
 /** Locate a handoff only to find its Order owner; all activity contents and
  * totals still come from the canonical fulfillment workspace read. */
-async function getCanonicalPickupActivity(organizationId: string, handoffId: string): Promise<{ detail: FulfillmentDetailDto; activity: PickupActivityProjection } | null> {
+export async function pickupActivityOwner(organizationId: string, handoffId: string) {
   const [handoff] = await db.select({ orderId: pickupHandoffs.orderId }).from(pickupHandoffs)
     .where(and(eq(pickupHandoffs.organizationId, organizationId), eq(pickupHandoffs.id, handoffId))).limit(1);
-  if (!handoff) return null;
-  const detail = await getCanonicalFulfillmentDetail(organizationId, handoff.orderId);
+  return handoff?.orderId ?? null;
+}
+
+async function getCanonicalPickupActivity(organizationId: string, handoffId: string): Promise<{ detail: FulfillmentDetailDto; activity: PickupActivityProjection } | null> {
+  const orderId = await pickupActivityOwner(organizationId,handoffId);
+  if (!orderId) return null;
+  const detail = await getCanonicalFulfillmentDetail(organizationId, orderId);
   if (!detail) return null;
   const activity = detail.pickupHandoffs.map((entry) => projectPickupActivity(entry, detail.events)).find((entry) => entry.handoffId === handoffId);
   return activity ? { detail, activity } : null;
@@ -238,10 +252,18 @@ export class DrizzleInvestigationRepository implements InvestigationRepository {
         .orderBy(desc(lineItemArtwork.createdAt)).limit(limit - rows.length);
       records.forEach((record) => add(artworkRef(record.id, record.orderId, record.filename), `${record.role} · ${record.status}`, [record.id, record.filename]));
     }
+    if (requested.has("payment") && rows.length < limit) {
+      const receipts = await searchPaymentInvestigationReceipts(organizationId, query, limit - rows.length);
+      receipts.forEach((receipt) => add(paymentReceiptReference(receipt), `${receipt.status} · ${receipt.method}`, [receipt.id, receipt.reference]));
+    }
     return rows;
   }
 
   async get(organizationId: string, resource: InvestigationResourceInput): Promise<InvestigationSnapshot | null> {
+    if (resource.type === "payment") {
+      const receipt = await getPaymentInvestigationReceipt(organizationId, resource.id);
+      return receipt ? toPaymentInvestigationSnapshot(receipt) : null;
+    }
     if (resource.type === "order") {
       const [record] = await db.select({ id: orders.id, orderNumber: orders.orderNumber, displayNumber: orders.displayNumber, status: orders.status, statusPillValue: sql<string | null>`coalesce(${orderStatusPills.name}, ${orders.statusPillValue})`, state: orders.state, fulfillmentStatus: orders.fulfillmentStatus, dueDate: orders.dueDate, updatedAt: orders.updatedAt, customerId: customers.id, customerName: customers.companyName }).from(orders).leftJoin(customers, and(eq(customers.id, orders.customerId), eq(customers.organizationId, organizationId))).leftJoin(orderStatusPills, and(eq(orderStatusPills.id, orders.statusPillId), eq(orderStatusPills.organizationId, organizationId))).where(and(eq(orders.organizationId, organizationId), eq(orders.id, resource.id))).limit(1);
       return record ? { type: "order", resource: orderRef(record.id, record.displayNumber, record.orderNumber), current: { status: record.state === "closed" || record.status === "operationally_complete" ? record.status : record.statusPillValue?.trim() || record.status, ...(iso(record.updatedAt) ? { updatedAt: iso(record.updatedAt)! } : {}) }, orderNumber: String(record.displayNumber ?? record.orderNumber), ...(record.customerId && record.customerName ? { customer: customerRef(record.customerId, record.customerName) } : {}), state: record.state, legacyStatus: record.status, fulfillmentStatus: record.fulfillmentStatus, ...(iso(record.dueDate) ? { dueDate: iso(record.dueDate)! } : {}) } : null;
@@ -255,7 +277,7 @@ export class DrizzleInvestigationRepository implements InvestigationRepository {
       return record ? { type: "order_line", resource: lineRef(record.id, record.description, record.orderId), current: { status: record.status, ...(iso(record.updatedAt) ? { updatedAt: iso(record.updatedAt)! } : {}) }, description: record.description, quantity: record.quantity, order: orderRef(record.orderId, record.displayNumber, record.orderNumber), workflowState: record.workflowState } : null;
     }
     if (resource.type === "production_job") {
-      const [record] = await db.select({ id: productionJobs.id, orderId: productionJobs.orderId, lineItemId: productionJobs.lineItemId, stationKey: productionJobs.stationKey, stepKey: productionJobs.stepKey, status: productionJobs.status, updatedAt: productionJobs.updatedAt, orderNumber: orders.orderNumber, displayNumber: orders.displayNumber, lineDescription: orderLineItems.description }).from(productionJobs).innerJoin(orders, and(eq(orders.id, productionJobs.orderId), eq(orders.organizationId, organizationId))).leftJoin(orderLineItems, eq(orderLineItems.id, productionJobs.lineItemId)).where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, resource.id))).limit(1);
+      const [record] = await db.select({ id: productionJobs.id, orderId: productionJobs.orderId, lineItemId: orderLineItems.id, stationKey: productionJobs.stationKey, stepKey: productionJobs.stepKey, status: productionJobs.status, updatedAt: productionJobs.updatedAt, orderNumber: orders.orderNumber, displayNumber: orders.displayNumber, lineDescription: orderLineItems.description }).from(productionJobs).innerJoin(orders, and(eq(orders.id, productionJobs.orderId), eq(orders.organizationId, organizationId))).leftJoin(orderLineItems, and(eq(orderLineItems.id, productionJobs.lineItemId), eq(orderLineItems.orderId, orders.id))).where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.id, resource.id))).limit(1);
       return record ? { type: "production_job", resource: jobRef(record.id, record.orderId), current: { status: record.status, ...(iso(record.updatedAt) ? { updatedAt: iso(record.updatedAt)! } : {}) }, order: orderRef(record.orderId, record.displayNumber, record.orderNumber), line: record.lineItemId && record.lineDescription ? lineRef(record.lineItemId, record.lineDescription, record.orderId) : null, station: record.stationKey, step: record.stepKey, status: record.status } : null;
     }
     if (resource.type === "fulfillment") {
@@ -294,14 +316,25 @@ export class DrizzleInvestigationRepository implements InvestigationRepository {
         .where(and(eq(lineItemArtwork.organizationId, organizationId), eq(lineItemArtwork.id, resource.id))).limit(1);
       return record ? { type: "artwork", resource: artworkRef(record.id, record.orderId, record.filename), current: { status: record.status, ...(iso(record.createdAt) ? { updatedAt: iso(record.createdAt)! } : {}) }, order: orderRef(record.orderId, record.orderDisplayNumber, record.orderNumber), line: lineRef(record.lineItemId, record.lineDescription, record.orderId), fileRecordId: record.fileRecordId, filename: record.filename, mimeType: record.mimeType, storageState: record.lifecycleState, originalAvailable: ["stored_hot", "stored_warm", "stored_cold"].includes(record.lifecycleState), previewAvailable: record.thumbStatus === "thumb_ready", role: record.role, artworkStatus: record.status, side: record.side, supersedesArtwork: record.supersedesArtworkId ? artworkRef(record.supersedesArtworkId, record.orderId, "Superseded artwork") : null } : null;
     }
-    const [record] = await db.select({ id: invoices.id, invoiceNumber: invoices.invoiceNumber, displayNumber: invoices.displayNumber, status: invoices.status, total: invoices.total, updatedAt: invoices.updatedAt, orderId: invoices.orderId, customerId: invoices.customerId, customerName: customers.companyName, orderNumber: orders.orderNumber, orderDisplayNumber: orders.displayNumber, qbSyncStatus: invoices.qbSyncStatus, lastSentAt: invoices.lastSentAt }).from(invoices).leftJoin(customers, and(eq(customers.id, invoices.customerId), eq(customers.organizationId, organizationId))).leftJoin(orders, and(eq(orders.id, invoices.orderId), eq(orders.organizationId, organizationId))).where(and(eq(invoices.organizationId, organizationId), eq(invoices.id, resource.id))).limit(1);
+    const [record] = await db.select({ id: invoices.id, invoiceNumber: invoices.invoiceNumber, displayNumber: invoices.displayNumber, status: invoices.status, total: invoices.total, updatedAt: invoices.updatedAt, orderId: orders.id, customerId: customers.id, customerName: customers.companyName, orderNumber: orders.orderNumber, orderDisplayNumber: orders.displayNumber, qbSyncStatus: invoices.qbSyncStatus, lastSentAt: invoices.lastSentAt }).from(invoices).leftJoin(orders, and(eq(orders.id, invoices.orderId), eq(orders.organizationId, organizationId))).leftJoin(customers, and(eq(customers.id, canonicalInvoiceCustomerId), eq(customers.organizationId, organizationId))).where(and(eq(invoices.organizationId, organizationId), eq(invoices.id, resource.id))).limit(1);
     return record ? { type: "invoice", resource: invoiceRef(record.id, record.displayNumber, record.invoiceNumber), current: { status: record.status, ...(iso(record.updatedAt) ? { updatedAt: iso(record.updatedAt)! } : {}) }, order: record.orderId ? orderRef(record.orderId, record.orderDisplayNumber, record.orderNumber) : null, customer: record.customerId && record.customerName ? customerRef(record.customerId, record.customerName) : null, invoiceNumber: String(record.displayNumber ?? `Invoice #${record.invoiceNumber}`), status: record.status, total: number(record.total), quickbooksSyncStatus: record.qbSyncStatus ?? null, emailStatus: record.lastSentAt ? "sent" : null } : null;
   }
 
   async related(organizationId: string, resource: InvestigationResourceInput, selected?: readonly InvestigationRelationship[]): Promise<InvestigationEdge[]> {
-    const allow = (relationship: InvestigationRelationship) => !selected?.length || selected.includes(relationship);
+    const allow = (relationship: InvestigationRelationship) => selected === undefined || selected.includes(relationship);
     const edges: InvestigationEdge[] = [];
     const add = (from: InvestigationResourceReference, to: InvestigationResourceReference, relationship: InvestigationRelationship) => { if (allow(relationship)) edges.push({ from, to, relationship }); };
+    if (resource.type === "payment") {
+      const receipt = await getPaymentInvestigationReceipt(organizationId, resource.id);
+      if (!receipt) return [];
+      const root = paymentReceiptReference(receipt);
+      if (allow("applies_to_invoice")) {
+        const invoices = new Map(receipt.allocations.map(a => [a.invoiceId, a.invoiceNumber]));
+        invoices.forEach((label, id) => add(root, { type: "invoice", id, label, href: `/invoices/${id}` }, "applies_to_invoice"));
+      }
+      if (receipt.customerId && receipt.customerName) add(root, customerRef(receipt.customerId, receipt.customerName), "belongs_to_customer");
+      return edges;
+    }
     const snapshot = await this.get(organizationId, resource); if (!snapshot) return [];
     const root = snapshot.resource;
     if (resource.type === "order") {
@@ -345,7 +378,11 @@ export class DrizzleInvestigationRepository implements InvestigationRepository {
     } else if (resource.type === "pickup_activity" && snapshot.type === "pickup_activity") {
       add(root, snapshot.fulfillment, "has_pickup_activity");
     } else if (resource.type === "shipment" && snapshot.type === "shipment") add(root, snapshot.order, "fulfills_order");
-    else if (resource.type === "invoice" && snapshot.type === "invoice") { if (snapshot.order) add(root, snapshot.order, "invoices_order"); if (snapshot.customer) add(root, snapshot.customer, "belongs_to_customer"); }
+    else if (resource.type === "invoice" && snapshot.type === "invoice") {
+      if (snapshot.order) add(root, snapshot.order, "invoices_order");
+      if (snapshot.customer) add(root, snapshot.customer, "belongs_to_customer");
+      if (allow("applies_to_invoice")) (await getInvoiceInvestigationReceiptReferences(organizationId, resource.id)).forEach((receipt) => add(root, receipt, "applies_to_invoice"));
+    }
     else if (resource.type === "contact" && snapshot.type === "contact") {
       const records = await db.select({ id: customers.id, companyName: customers.companyName }).from(customerContactLinks).innerJoin(customers, and(eq(customers.id, customerContactLinks.customerId), eq(customers.organizationId, organizationId))).where(and(eq(customerContactLinks.organizationId, organizationId), eq(customerContactLinks.contactId, resource.id), eq(customerContactLinks.status, "active"))).limit(20);
       records.forEach((customer) => add(root, customerRef(customer.id, customer.companyName), "belongs_to_customer"));
@@ -416,26 +453,39 @@ export class DrizzleInvestigationRepository implements InvestigationRepository {
 export class InvestigationService {
   constructor(private readonly repository: InvestigationRepository = new DrizzleInvestigationRepository()) {}
   private authorize(scope: InvestigationScope) { if (!scope.permissions.includes("assistant.internal_staff")) throw new InvestigationAccessError(); }
+  // Like GET /api/payments/receipts/:id, embedded receipt reads require staff
+  // in the active tenant. External surfaces can only narrow that access.
+  private canReadType(scope: InvestigationScope, type: InvestigationResourceType) { return scope.investigationAccess?.resourceTypes.includes(type) ?? true; }
+  private authorizeResource(scope: InvestigationScope, resource: InvestigationResourceInput) { this.authorize(scope); if (!this.canReadType(scope, resource.type)) throw new InvestigationAccessError(); }
   async search(scope: InvestigationScope, input: { query: string; resourceTypes?: readonly InvestigationResourceType[]; limit: number }) {
-    this.authorize(scope); const matches = await this.repository.search(scope.organizationId, input.query, input.resourceTypes ?? investigationResourceTypeValues, input.limit);
+    this.authorize(scope);
+    if (input.resourceTypes?.some((type) => !this.canReadType(scope, type))) throw new InvestigationAccessError();
+    const types = (input.resourceTypes ?? investigationResourceTypeValues.filter(type => type !== "payment")).filter((type) => this.canReadType(scope, type));
+    const matches = (await this.repository.search(scope.organizationId, input.query, types, input.limit)).filter(({ resource }) => types.includes(resource.type));
     return matches.length ? { status: "succeeded" as const, data: { resolution: matches.length === 1 ? "resolved" as const : "ambiguous" as const, matches, limit: input.limit } } : { status: "not_found" as const, data: null };
   }
   async get(scope: InvestigationScope, resource: InvestigationResourceInput) {
-    this.authorize(scope); const snapshot = await this.repository.get(scope.organizationId, resource); return snapshot ? { status: "succeeded" as const, data: { snapshot } } : { status: "not_found" as const, data: null };
+    this.authorizeResource(scope, resource); const snapshot = await this.repository.get(scope.organizationId, resource); return snapshot ? { status: "succeeded" as const, data: { snapshot } } : { status: "not_found" as const, data: null };
   }
   async related(scope: InvestigationScope, input: { resource: InvestigationResourceInput; relationships?: readonly InvestigationRelationship[]; depth: number; limit: number }) {
-    this.authorize(scope); const root = await this.repository.get(scope.organizationId, input.resource); if (!root) return { status: "not_found" as const, data: null };
+    this.authorizeResource(scope, input.resource);
+    const allowed = (relation: InvestigationRelationship) => (scope.investigationAccess?.relationships.includes(relation) ?? true) && (relation !== "applies_to_invoice" || this.canReadType(scope, "payment"));
+    if (input.relationships?.some((relation) => !allowed(relation))) throw new InvestigationAccessError();
+    const relationships = input.relationships ?? investigationRelationshipValues.filter(allowed);
+    const root = await this.repository.get(scope.organizationId, input.resource); if (!root) return { status: "not_found" as const, data: null };
     const queue = [{ resource: input.resource, depth: 0 }]; const visited = new Set([`${input.resource.type}:${input.resource.id}`]); const edges: Array<InvestigationEdge & { depth: number }> = []; let truncated = false;
     while (queue.length && edges.length < input.limit) {
       const current = queue.shift()!; if (current.depth >= input.depth) continue;
-      const next = await this.repository.related(scope.organizationId, current.resource, input.relationships);
-      for (const edge of next) { if (edges.length >= input.limit) { truncated = true; break; } const key = `${edge.to.type}:${edge.to.id}`; if (visited.has(key)) continue; visited.add(key); edges.push({ ...edge, depth: current.depth + 1 }); queue.push({ resource: { type: edge.to.type, id: edge.to.id }, depth: current.depth + 1 }); }
+      const next = await this.repository.related(scope.organizationId, current.resource, relationships);
+      // Defense in depth for injected repositories and future graph edges.
+      const visible = next.filter((edge) => relationships.includes(edge.relationship) && this.canReadType(scope, edge.from.type) && this.canReadType(scope, edge.to.type));
+      for (const edge of visible) { if (edges.length >= input.limit) { truncated = true; break; } const key = `${edge.to.type}:${edge.to.id}`; if (visited.has(key)) continue; visited.add(key); edges.push({ ...edge, depth: current.depth + 1 }); queue.push({ resource: { type: edge.to.type, id: edge.to.id }, depth: current.depth + 1 }); }
     }
     truncated ||= edges.length >= input.limit && queue.some((item) => item.depth < input.depth);
     return { status: truncated ? "partial" as const : "succeeded" as const, data: { root: root.resource, edges, returnedDepth: input.depth, truncated } };
   }
   async history(scope: InvestigationScope, input: { resource: InvestigationResourceInput; limit: number }) {
-    this.authorize(scope); const snapshot = await this.repository.get(scope.organizationId, input.resource); if (!snapshot) return { status: "not_found" as const, data: null };
+    this.authorizeResource(scope, input.resource); const snapshot = await this.repository.get(scope.organizationId, input.resource); if (!snapshot) return { status: "not_found" as const, data: null };
     const recorded = await this.repository.history(scope.organizationId, input.resource, input.limit);
     const currentAt = snapshot.current.updatedAt;
     const current = currentAt ? [{ eventId: `current:${snapshot.resource.type}:${snapshot.resource.id}`, occurredAt: currentAt, kind: "current_snapshot" as const, summary: `Current ${snapshot.resource.type.replace("_", " ")} snapshot`, resource: snapshot.resource, provenance: { source: "current_record" as const, recorded: false } }] : [];

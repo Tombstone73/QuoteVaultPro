@@ -23,4 +23,19 @@ describe("Orders status-pill multi-select contract", () => {
     expect(filterIndex).toBeLessThan(countIndex);
     expect(filterIndex).toBeLessThan(paginationIndex);
   });
+
+  it("applies explicit persisted lifecycle selection to the same native count and page population", () => {
+    const repository = read("server/storage/orders.repo.ts");
+    const filterIndex = repository.indexOf("if (opts.states !== undefined)");
+    const countIndex = repository.indexOf("const [{ totalCount }]");
+    const paginationIndex = repository.indexOf(".limit(pageSize)");
+    expect(repository).toContain("opts.states.length > 0 ? inArray(orders.state, opts.states) : sql`false`");
+    expect(filterIndex).toBeGreaterThan(-1);
+    expect(filterIndex).toBeLessThan(countIndex);
+    expect(filterIndex).toBeLessThan(paginationIndex);
+    // The existing tenant predicate and native bucket semantics remain intact.
+    expect(repository).toContain("const conditions = [eq(orders.organizationId, organizationId)]");
+    expect(repository).toContain("conditions.push(canonicalOpenOrderBucketPredicate(organizationId))");
+    expect(repository).toContain("conditions.push(productionCompleteOrderBucketPredicate(organizationId))");
+  });
 });

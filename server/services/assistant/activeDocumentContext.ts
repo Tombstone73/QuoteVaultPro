@@ -3,7 +3,7 @@ type AttachmentMessage = { role: string; attachmentIds?: readonly string[] };
 /** A later upload replaces the active document set. Clarifications after that
  * upload retain its evidence, while earlier document conclusions stay out of
  * the model's active history. Multiple files attached in one turn stay together. */
-export function activeDocumentContext<T extends AttachmentMessage>(history: readonly T[], currentAttachmentIds: readonly string[]) {
+export function activeDocumentContext<T extends AttachmentMessage>(history: readonly T[], currentAttachmentIds: readonly string[], verifiedReviewSource?: string) {
   const sources = history.flatMap((message, index) => message.role === "user" && message.attachmentIds?.length
     ? [{ index, ids: [...message.attachmentIds] }] : []);
   const latest = sources.at(-1);
@@ -17,7 +17,7 @@ export function activeDocumentContext<T extends AttachmentMessage>(history: read
     const replacesPrior = Boolean(latest && !sameSet(latest.ids, currentAttachmentIds));
     return { history: replacesPrior ? [] as T[] : priorSourceChanged ? history.slice(latest!.index) : [...history], priorAttachmentIds: [] as string[], activeAttachmentIds: [...currentAttachmentIds], replacesPrior, priorSourceChanged };
   }
-  if (!latest) return { history: [...history], priorAttachmentIds: [] as string[], activeAttachmentIds: [] as string[], replacesPrior: false, priorSourceChanged: false };
+  if (!latest) return { history: [...history], priorAttachmentIds: [] as string[], activeAttachmentIds: verifiedReviewSource ? [verifiedReviewSource] : [], replacesPrior: false, priorSourceChanged: false };
   return {
     history: priorSourceChanged ? history.slice(latest.index) : [...history],
     priorAttachmentIds: latest.ids,

@@ -4,6 +4,10 @@ import { integrationConnections, invoices, payments, paymentWebhookEvents, strip
 import { resolveStripePaymentLineage } from "./stripePaymentLineage.service";
 import { finalizeStripeCustomerPaymentBatch } from "./stripeCustomerPaymentBatchFinalization.service";
 import { reconcileInvoicePaymentStateInTransaction } from "../invoicesService";
+import { afterOperationalCommit, withOperationalEventScope } from './operationalDependencyEvents';
+import type { StaffOperationTransaction } from '../operations';
+import {lockAndValidateStripeInvoices,StripeInvoiceClaimError} from './stripeInvoicePaymentClaims.service';
+import {lockInvoicePaymentContext} from './invoicePaymentSession.service';
 
 /**
  * The route boundary must verify Stripe's signature before constructing this
@@ -12,6 +16,7 @@ import { reconcileInvoicePaymentStateInTransaction } from "../invoicesService";
  * durable event ledger.
  */
 export type StripePaymentObservationInput = {
+  providerPayerId?:string|null;
   eventId: string;
   type: string;
   organizationId?: string | null;
@@ -29,6 +34,7 @@ export type StripePaymentObservationInput = {
 };
 
 type SanitizedStripeObservation = {
+  providerPayerId:string|null;
   schemaVersion: 1;
   provider: "stripe";
   eventId: string;
@@ -51,6 +57,7 @@ export type StripePaymentReconciliationResult = {
   eventId: string;
   processed: boolean;
   alreadyProcessed: boolean;
+  reconciliationRequired?:boolean;
   effect: "succeeded" | "failed" | "canceled" | "refunded" | "ignored" | "missing_payment";
   paymentId: string | null;
   invoiceId: string | null;
@@ -85,6 +92,7 @@ function sanitizeObservation(input: StripePaymentObservationInput): SanitizedStr
 
   return {
     schemaVersion: 1,
+    providerPayerId:textOrNull(input.providerPayerId),
     provider: "stripe",
     eventId,
     type,
@@ -106,6 +114,7 @@ function sanitizeObservation(input: StripePaymentObservationInput): SanitizedStr
 function readStoredObservation(value: unknown): SanitizedStripeObservation {
   const payload = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
   return sanitizeObservation({
+    providerPayerId:payload.providerPayerId as string|null,
     eventId: payload.eventId as string,
     type: payload.type as string,
     organizationId: payload.organizationId as string | null,
@@ -170,9 +179,10 @@ async function markProcessed(tx: any, eventId: string, now: Date): Promise<void>
  * financial effect. Capture is intentionally outside the processing
  * transaction so a transient processing failure remains recoverable.
  */
-export async function captureAndApply(input: StripePaymentObservationInput): Promise<StripePaymentReconciliationResult> {
+export async function captureAndApply(input: StripePaymentObservationInput, transaction?: StaffOperationTransaction): Promise<StripePaymentReconciliationResult> {
+  const runner = transaction ?? db;
   const observation = sanitizeObservation(input);
-  await db.insert(paymentWebhookEvents).values({
+  await runner.insert(paymentWebhookEvents).values({
     provider: "stripe",
     eventId: observation.eventId,
     type: observation.type,
@@ -184,13 +194,13 @@ export async function captureAndApply(input: StripePaymentObservationInput): Pro
     target: [paymentWebhookEvents.provider, paymentWebhookEvents.eventId],
   });
 
-  const [stored] = await db.select({ payload: paymentWebhookEvents.payload, status: paymentWebhookEvents.status }).from(paymentWebhookEvents).where(and(
+  const [stored] = await runner.select({ payload: paymentWebhookEvents.payload, status: paymentWebhookEvents.status }).from(paymentWebhookEvents).where(and(
     eq(paymentWebhookEvents.provider, "stripe"),
     eq(paymentWebhookEvents.eventId, observation.eventId),
   )).limit(1);
   const rawPayload = stored?.payload as any;
   if (stored && rawPayload?.schemaVersion !== 1 && String(stored.status || "").toLowerCase() !== "processed") {
-    await db.update(paymentWebhookEvents).set({
+    await runner.update(paymentWebhookEvents).set({
       type: observation.type,
       organizationId: observation.organizationId,
       payload: observation as any,
@@ -209,14 +219,15 @@ export async function captureAndApply(input: StripePaymentObservationInput): Pro
     throw Object.assign(new Error("Stripe event identity was reused with a conflicting payment observation."), { code: "STRIPE_EVENT_CONFLICT" });
   }
 
-  return retryByEvent(observation.eventId);
+  return retryByEvent(observation.eventId, transaction);
 }
 
 /** Reapply a captured observation. Safe for Stripe retries and recovery jobs. */
-export async function retryByEvent(eventId: string): Promise<StripePaymentReconciliationResult> {
+export async function retryByEvent(eventId: string, transaction?: StaffOperationTransaction): Promise<StripePaymentReconciliationResult> {
+  const runner = transaction ?? db;
   const normalizedEventId = required(textOrNull(eventId), "STRIPE_EVENT_ID_REQUIRED", "Stripe event id is required.");
   try {
-    const result = await db.transaction(async (tx): Promise<StripePaymentReconciliationResult> => {
+    const result = await withOperationalEventScope(() => runner.transaction(async (tx): Promise<StripePaymentReconciliationResult> => {
       await lock(tx, `stripe-webhook:${normalizedEventId}`);
       const [event] = await tx.select().from(paymentWebhookEvents).where(and(
         eq(paymentWebhookEvents.provider, "stripe"),
@@ -228,7 +239,7 @@ export async function retryByEvent(eventId: string): Promise<StripePaymentReconc
       if (String((event as any).status).toLowerCase() === "processed" && (event as any).processedAt) {
         return {
           eventId: normalizedEventId, processed: true, alreadyProcessed: true,
-          effect: eventEffect(observation.type), paymentId: null, invoiceId: observation.invoiceId,
+          effect: eventEffect(observation.type), reconciliationRequired:(event.payload as any)?.allocationStatus==='held',paymentId: null, invoiceId: observation.invoiceId,
         };
       }
 
@@ -257,7 +268,7 @@ export async function retryByEvent(eventId: string): Promise<StripePaymentReconc
           occurredAt: new Date(observation.occurredAt),
           actorUserId: (lineage.batch as any).createdByUserId || null,
           source: "stripe_webhook",
-        });
+         }, transaction ? tx : undefined);
         await markProcessed(tx, normalizedEventId, now);
         return {
           eventId: normalizedEventId,
@@ -300,9 +311,7 @@ export async function retryByEvent(eventId: string): Promise<StripePaymentReconc
       if (attempt && ((attempt.stripePaymentIntentId && attempt.stripePaymentIntentId !== paymentIntentId) ||
         (observation.invoiceId && attempt.invoiceId !== observation.invoiceId) ||
         (payment && attempt.invoiceId !== payment.invoiceId) ||
-        (observation.stripeAccountId && attempt.stripeAccountId !== observation.stripeAccountId) ||
-        (effect === "succeeded" && (Number(attempt.amountCents) !== observation.amountCents ||
-          String(attempt.currency).toUpperCase() !== observation.currency)))) {
+       (observation.stripeAccountId && attempt.stripeAccountId !== observation.stripeAccountId))) {
         throw Object.assign(new Error("Stripe observation conflicts with its durable attempt."), { code: "STRIPE_EVENT_ATTEMPT_MISMATCH" });
       }
       if (payment && observation.invoiceId && String(payment.invoiceId) !== observation.invoiceId) {
@@ -322,6 +331,7 @@ export async function retryByEvent(eventId: string): Promise<StripePaymentReconc
       if (!connection || String(connection.organizationId) !== organizationId) {
         throw Object.assign(new Error("Stripe connected account does not belong to the observation organization."), { code: "STRIPE_EVENT_ACCOUNT_MISMATCH" });
       }
+      await lockInvoicePaymentContext(tx,organizationId,[invoiceId]);
       await lock(tx, `invoice-rollup:${invoiceId}`);
       const [invoice] = await tx.select({ id: invoices.id }).from(invoices).where(and(
         eq(invoices.id, invoiceId), eq(invoices.organizationId, organizationId),
@@ -352,6 +362,19 @@ export async function retryByEvent(eventId: string): Promise<StripePaymentReconc
         const amountCents = observation.amountCents ?? 0;
         if (!Number.isSafeInteger(amountCents) || amountCents <= 0 || !observation.currency) {
           throw Object.assign(new Error("Stripe success requires positive settled funds and currency."), { code: "STRIPE_EVENT_AMOUNT_INVALID" });
+        }
+        if(!payment||['pending','failed','canceled'].includes(String(payment.status))){
+          const expected=attempt??payment, payer=textOrNull(expected?.metadata?.customerId);
+          let hold=payment?.metadata?.reconciliationRequired===true||!payer||!!(observation.providerPayerId&&observation.providerPayerId!==payer)||expected?.amountCents!==amountCents||expected?.currency?.toUpperCase()!==observation.currency;
+          if(!hold){try {await lockAndValidateStripeInvoices(tx,organizationId,[{invoiceId,customerId:payer,remainingCents:amountCents,currency:observation.currency,allowApprovedImportedQuickBooks:attempt?.channel==='staff'||expected?.metadata?.importedQuickBooksInvoice===true}]);}
+            catch(e){if(!(e instanceof StripeInvoiceClaimError))throw e;hold=true;}}
+          if(hold){
+            const metadata={...(payment?.metadata??attempt?.metadata??{}),stripeAccountId:requiredStripeAccountId,reconciliationRequired:true,receivedAmountCents:amountCents,receivedCurrency:observation.currency,receivedAt:observation.occurredAt};
+            const [held]=payment?await tx.update(payments).set({metadata,status:'pending',syncStatus:'skipped'}).where(and(eq(payments.organizationId,organizationId),eq(payments.id,payment.id))).returning():await tx.insert(payments).values({organizationId,invoiceId,provider:'stripe',method:'credit_card',status:'pending',syncStatus:'skipped',amount:(amountCents/100).toFixed(2),amountCents,currency:observation.currency,stripePaymentIntentId:paymentIntentId,metadata}).returning();
+            if(attempt)await tx.update(stripePaymentAttempts).set({status:'succeeded',stripePaymentIntentId:paymentIntentId,paymentId:held.id,updatedAt:now}).where(and(eq(stripePaymentAttempts.id,attempt.id),eq(stripePaymentAttempts.organizationId,organizationId)));
+            await tx.update(paymentWebhookEvents).set({payload:{...observation,allocationStatus:'held'},status:'processed',processedAt:now,error:null}).where(and(eq(paymentWebhookEvents.provider,'stripe'),eq(paymentWebhookEvents.eventId,normalizedEventId)));
+            return {eventId:normalizedEventId,processed:true,alreadyProcessed:false,effect,paymentId:held.id,invoiceId,reconciliationRequired:true};
+          }
         }
         if (!payment) {
           financialStateChanged = true;
@@ -405,7 +428,7 @@ export async function retryByEvent(eventId: string): Promise<StripePaymentReconc
         const currentStatus = String(payment.status).toLowerCase();
         // Terminal failure events can arrive after a successful event. They
         // describe an older attempt and must never undo collected money.
-        if (currentStatus !== "succeeded" && currentStatus !== "captured" && currentStatus !== targetStatus &&
+        if (!payment.metadata?.reconciliationRequired && currentStatus !== "succeeded" && currentStatus !== "captured" && currentStatus !== targetStatus &&
           !["refunded", "partially_refunded"].includes(currentStatus) && !payment.paidAt && !payment.succeededAt && !payment.refundedAt) {
           const [updated] = await tx.update(payments).set({
             status: targetStatus,
@@ -519,13 +542,13 @@ export async function retryByEvent(eventId: string): Promise<StripePaymentReconc
         paymentId: payment?.id ? String(payment.id) : null,
         invoiceId: reconciled?.updated?.id ? String(reconciled.updated.id) : invoiceId,
       };
-    });
+    }), { origin: 'integration' });
     // This is the shared durable Stripe-payment boundary. Skip duplicate
     // webhook deliveries so a later staff reopen is never immediately undone.
-    if (!result.alreadyProcessed && result.effect === "succeeded" && result.invoiceId) {
-      const [invoice] = await db.select({ organizationId: invoices.organizationId, orderId: invoices.orderId })
+    if (!result.alreadyProcessed && !result.reconciliationRequired && result.effect === "succeeded" && result.invoiceId) {
+      const reconcile = async () => { const [invoice] = await db.select({ organizationId: invoices.organizationId, orderId: invoices.orderId })
         .from(invoices)
-        .where(eq(invoices.id, result.invoiceId))
+        .where(eq(invoices.id, result.invoiceId!))
         .limit(1);
       if (invoice?.orderId) {
         const { reconcileOrderAutoCloseFailSoft } = await import("./orderAutoCloseService");
@@ -536,12 +559,13 @@ export async function retryByEvent(eventId: string): Promise<StripePaymentReconc
           metadata: { eventId: normalizedEventId, invoiceId: result.invoiceId, paymentId: result.paymentId },
         });
       }
+      }; if (transaction) afterOperationalCommit(reconcile); else await reconcile();
     }
     return result;
   } catch (error: any) {
     // Keep the captured observation retryable. The error update is intentionally
     // outside the failed transaction, while the financial effect itself never is.
-    await db.update(paymentWebhookEvents).set({
+    await runner.update(paymentWebhookEvents).set({
       status: "error",
       error: String(error?.message || error).slice(0, 2000),
       processedAt: null,

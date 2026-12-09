@@ -12,6 +12,7 @@ import { apiFetch } from "@/lib/queryClient";
 import { HERO_LOGO_SRC, SHIELD_LOGO_SRC, SPLASH_STATIC_SRC } from "@/lib/branding";
 import { sanitizePortalReturnTarget } from "@shared/portalReturnTarget";
 import { NotificationArea } from "@/components/layout/NotificationArea";
+import { employeeOAuthReturnTo } from "@/lib/chatGptOAuthReturn";
 
 export default function Login() {
   const [email, setEmail] = useState("");
@@ -24,13 +25,15 @@ export default function Login() {
   const queryClient = useQueryClient();
   const { isAuthenticated, isLoading: authLoading, isPortalCustomer } = useAuth();
   const returnTo = sanitizePortalReturnTarget(new URLSearchParams(location.search).get("returnTo"));
+  const employeeReturnTo = employeeOAuthReturnTo(new URLSearchParams(location.search).get("returnTo"));
 
   // Redirect if already authenticated
   useEffect(() => {
     if (!authLoading && isAuthenticated) {
-      navigate(isPortalCustomer ? returnTo : "/dashboard", { replace: true });
+      if (employeeReturnTo && !isPortalCustomer) window.location.assign(employeeReturnTo);
+      else navigate(isPortalCustomer ? returnTo : "/dashboard", { replace: true });
     }
-  }, [isAuthenticated, authLoading, navigate, isPortalCustomer, returnTo]);
+  }, [isAuthenticated, authLoading, navigate, isPortalCustomer, returnTo, employeeReturnTo]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -67,7 +70,7 @@ export default function Login() {
         // This bypasses React Router and guarantees we enter the app
         const loginUser = sessionData.user;
         const portalLogin = loginUser?.accountType === "PORTAL_CUSTOMER" || loginUser?.role === "customer";
-        window.location.assign(portalLogin ? returnTo : "/dashboard");
+        window.location.assign(portalLogin ? returnTo : employeeReturnTo ?? "/dashboard");
       } else {
         throw new Error("Login failed");
       }

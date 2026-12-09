@@ -125,7 +125,7 @@ export function useJobs(filters?: { status?: string; assignedToUserId?: string; 
     queryKey: ["/api/jobs", filters],
     queryFn: async () => {
       const params = new URLSearchParams();
-      if (filters?.status) params.set("status", filters.status);
+      if (filters?.status) params.set("statusKey", filters.status);
       if (filters?.assignedToUserId) params.set("assignedToUserId", filters.assignedToUserId);
       if (filters?.orderId) params.set("orderId", filters.orderId);
       const url = `/api/jobs${params.toString() ? `?${params.toString()}` : ""}`;
@@ -155,7 +155,7 @@ export function useUpdateJob(id: string) {
   const qc = useQueryClient();
   const { toast } = useToast();
   return useMutation({
-    mutationFn: async (data: { statusKey?: string; assignedToUserId?: string; assignedTo?: string; notes?: string; rollWidthUsedInches?: number | null; materialId?: string | null }) => {
+    mutationFn: async (data: { statusKey?: string; assignedToUserId?: string | null; assignedTo?: string; notes?: string; rollWidthUsedInches?: number | null; materialId?: string | null }) => {
       const res = await fetch(`/api/jobs/${id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },

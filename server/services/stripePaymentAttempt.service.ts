@@ -60,17 +60,20 @@ export async function reserveStripePaymentAttempt(input: {
   expectedInvoiceVersion?: number;
   checkoutRequestKey?: string;
   restartUnsubmitted?: boolean;
+  newCheckoutOnly?: boolean;
 }): Promise<{ attempt: ReservedStripePaymentAttempt; reused: boolean }> {
-  await recoverStripeInvoiceClaims({ organizationId: input.organizationId, invoiceIds: [input.invoiceId], retireInactive: true,
+  if(!input.newCheckoutOnly)await recoverStripeInvoiceClaims({ organizationId: input.organizationId, invoiceIds: [input.invoiceId], retireInactive: true,
     restartUnsubmitted: input.restartUnsubmitted, requestKey: input.checkoutRequestKey });
   return db.transaction(async tx => {
     await lockAndValidateStripeInvoices(tx, input.organizationId, [{ invoiceId: input.invoiceId, remainingCents: input.amountCents,
       currency: input.currency, customerId: input.expectedCustomerId, invoiceVersion: input.expectedInvoiceVersion, allowApprovedImportedQuickBooks: input.channel === "staff" }]);
     const current = await findActiveStripePaymentAttempt(input.organizationId, input.invoiceId, tx);
+    if(current && input.newCheckoutOnly)throw new StripeInvoiceClaimError('An existing attempt requires separate review.');
     await assertStripeClaimAvailable(tx, input.organizationId, [input.invoiceId], current ? { attemptId: current.id, intentId: current.stripePaymentIntentId } : undefined);
     if (current) {
       if (Date.parse(current.metadata?.checkoutRecoveryUntil || "") > Date.now()) throw new StripeInvoiceClaimError("Checkout is being restarted. Retry shortly.", "STRIPE_PAYMENT_INITIALIZING");
       if (current.channel !== input.channel || current.createdByUserId !== (input.createdByUserId || null) ||
+          (input.channel==='staff'&&input.expectedCustomerId&&(current.metadata?.customerId!==input.expectedCustomerId||current.metadata?.invoiceVersion!==input.expectedInvoiceVersion))||
           current.amountCents !== input.amountCents || current.currency !== input.currency.toUpperCase() || current.stripeAccountId !== input.stripeAccountId) {
         throw new StripeInvoiceClaimError("A different Stripe checkout is already pending for this invoice.");
       }
@@ -98,7 +101,7 @@ export async function reserveStripePaymentAttempt(input: {
       idempotencyKey,
       status: "reserved",
       createdByUserId: input.createdByUserId || null,
-      metadata: { ...input.metadata, checkoutLastActivityAt: now.toISOString(), ...(input.checkoutRequestKey ? { checkoutRequestKey: input.checkoutRequestKey } : {}) },
+      metadata: { ...input.metadata,...(input.expectedCustomerId?{customerId:input.expectedCustomerId,invoiceVersion:input.expectedInvoiceVersion}:{}),checkoutLastActivityAt: now.toISOString(), ...(input.checkoutRequestKey ? { checkoutRequestKey: input.checkoutRequestKey } : {}) },
       createdAt: now,
       updatedAt: now,
     } as any).onConflictDoNothing().returning();
@@ -106,13 +109,13 @@ export async function reserveStripePaymentAttempt(input: {
     if (created) return { attempt: created as ReservedStripePaymentAttempt, reused: false };
 
     const raced = await findActiveStripePaymentAttempt(input.organizationId, input.invoiceId, tx);
-    if (!raced) throw new Error("Unable to reserve Stripe payment attempt");
+    if (!raced || input.newCheckoutOnly) throw new Error("Unable to reserve Stripe payment attempt");
     return { attempt: raced, reused: true };
   });
 }
 
-export async function findStripePaymentAttempt(organizationId: string, invoiceId: string, paymentIntentId: string) {
-  const [attempt] = await db.select().from(stripePaymentAttempts).where(and(
+export async function findStripePaymentAttempt(organizationId: string, invoiceId: string, paymentIntentId: string, store:Pick<typeof db,'select'>=db) {
+  const [attempt] = await store.select().from(stripePaymentAttempts).where(and(
     eq(stripePaymentAttempts.organizationId, organizationId),
     eq(stripePaymentAttempts.invoiceId, invoiceId),
     eq(stripePaymentAttempts.stripePaymentIntentId, paymentIntentId),

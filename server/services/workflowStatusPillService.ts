@@ -126,10 +126,11 @@ export async function upsertWorkflowStatusPillMapping(args: {
   source?: WorkflowStatusPillAssignmentSource;
   isActive?: boolean;
   overwriteExceptionStatus?: boolean;
-}) {
+}, transaction?: import('../operations').StaffOperationTransaction): Promise<WorkflowStatusPillMapping> {
+  if (!transaction) return db.transaction(tx => upsertWorkflowStatusPillMapping(args, tx));
   const triggerKey = workflowStatusPillTriggerSchema.parse(args.triggerKey);
   const source = workflowStatusPillAssignmentSourceSchema.parse(args.source ?? "system");
-  const [target] = await db
+  const [target] = await transaction
     .select({ key: orderStatusPills.key, isActive: orderStatusPills.isActive })
     .from(orderStatusPills)
     .where(and(
@@ -142,7 +143,7 @@ export async function upsertWorkflowStatusPillMapping(args: {
     throw new Error("Enabled workflow automation can only target an active status pill");
   }
 
-  const [mapping] = await db
+  const [mapping] = await transaction
     .insert(workflowStatusPillMappings)
     .values({
       organizationId: args.organizationId,
@@ -240,9 +241,10 @@ export async function applyWorkflowStatusPill(args: {
   source?: WorkflowStatusPillAssignmentSource;
   reason?: string | null;
   metadata?: Record<string, unknown>;
-}): Promise<WorkflowStatusPillApplicationResult> {
+}, transaction?: import('../operations').StaffOperationTransaction): Promise<WorkflowStatusPillApplicationResult> {
+  const executor = transaction ?? db;
   const triggerKey = workflowStatusPillTriggerSchema.parse(args.triggerKey);
-  const [mapping] = await db
+  const [mapping] = await executor
     .select()
     .from(workflowStatusPillMappings)
     .where(and(
@@ -257,11 +259,11 @@ export async function applyWorkflowStatusPill(args: {
     return result;
   }
   const [[order], [targetPill]] = await Promise.all([
-    db.select({ statusPillId: orders.statusPillId, state: orders.state })
+    executor.select({ statusPillId: orders.statusPillId, state: orders.state })
       .from(orders)
       .where(and(eq(orders.organizationId, args.organizationId), eq(orders.id, args.orderId)))
       .limit(1),
-    db.select()
+    executor.select()
       .from(orderStatusPills)
       .where(and(
         eq(orderStatusPills.organizationId, args.organizationId),
@@ -278,7 +280,7 @@ export async function applyWorkflowStatusPill(args: {
   };
 
   const [currentPill] = order.statusPillId
-    ? await db
+    ? await executor
       .select({ key: orderStatusPills.key })
       .from(orderStatusPills)
       .where(and(
@@ -308,6 +310,7 @@ export async function applyWorkflowStatusPill(args: {
     source: args.source,
     reason: args.reason,
     metadata: args.metadata,
+    assignFn: transaction ? (input) => assignOrderStatusPill(input, transaction) : undefined,
   });
 }
 

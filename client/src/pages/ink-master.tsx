@@ -92,6 +92,11 @@ export default function InkMasterPage() {
     queryFn: () => request<InkMasterPrinter[]>("/printers"),
     enabled: Boolean(activeOrgId),
   });
+  const initializePrinters = useMutation({
+    mutationFn: () => request<InkMasterPrinter[]>('/printers/initialize', 'POST'),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: [apiBase, 'printers'] }),
+    onError: (error: Error) => toast({ title: 'Could not initialize printers', description: error.message, variant: 'destructive' }),
+  });
   const specsQuery = useQuery({
     queryKey: [apiBase, "specs", activeOrgId],
     queryFn: () => request<InkMasterSavedSpec[]>("/specs"),
@@ -233,6 +238,7 @@ export default function InkMasterPage() {
         <TabsContent value="calculator" className="mt-3">
           {(printersQuery.isLoading || specsQuery.isLoading) && <p className="text-sm text-muted-foreground">Loading Ink Master…</p>}
           {(printersQuery.isError || specsQuery.isError) && <Card className="mb-3"><CardContent className="flex items-center justify-between gap-3 p-3"><span className="text-sm text-destructive">{printersQuery.error?.message || specsQuery.error?.message || "Could not load Ink Master"}</span><Button size="sm" variant="outline" onClick={() => { printersQuery.refetch(); specsQuery.refetch(); }}>Retry</Button></CardContent></Card>}
+          {printersQuery.isSuccess && !printers.length && <Button disabled={initializePrinters.isPending} onClick={() => initializePrinters.mutate()}>Set up default printers</Button>}
           {!printersQuery.isError && !specsQuery.isError && <div className="grid min-w-0 items-start gap-3 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
             <div className="min-w-0 space-y-3">
               <Card><CardHeader className="p-3 pb-2"><CardTitle className="text-sm">Job Configuration</CardTitle></CardHeader><CardContent className="grid gap-2 p-3 pt-0 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,0.7fr)]">

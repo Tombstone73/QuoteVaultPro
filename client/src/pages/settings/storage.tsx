@@ -465,6 +465,7 @@ export default function StorageSettingsPage() {
     draftValidation,
     clearDraftValidation,
     validateRequest,
+    captureDraft,
     isValidating,
     saveRequest,
     isSaving,
@@ -582,6 +583,14 @@ export default function StorageSettingsPage() {
         variant: "destructive",
       });
     }
+  };
+
+  const captureForReview = async (kind: 'provider' | 'orchestration') => {
+    try {
+      const payload = kind === 'provider' ? buildProviderRequest(providerForm) : buildOrchestrationRequest(orchestrationForm);
+      const {handle} = await captureDraft(payload);
+      window.prompt('Share only this reference with the assistant to validate or save this exact draft. It expires in 10 minutes. Nothing has been saved.', handle);
+    } catch { toast({title:'Could not capture draft',description:'Check the form and try again.',variant:'destructive'}); }
   };
 
   const handleSaveOrchestration = async () => {
@@ -808,6 +817,7 @@ export default function StorageSettingsPage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
+                <Button type="button" variant="outline" onClick={() => captureForReview('orchestration')}>Get review reference</Button>
                 <Button type="button" variant="outline" onClick={handleValidateOrchestration} disabled={isValidating || isSaving}>
                   {isValidating ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <CheckCircle2 className="mr-2 h-4 w-4" />}Validate orchestration
                 </Button>
@@ -1026,6 +1036,7 @@ export default function StorageSettingsPage() {
               ) : null}
 
               <div className="flex flex-wrap items-center gap-3">
+                <Button type="button" variant="outline" onClick={() => captureForReview('provider')}>Get review reference</Button>
                 <Button type="button" variant="outline" onClick={handleValidateProvider} disabled={isValidating || isSaving}>
                   {isValidating ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <CheckCircle2 className="mr-2 h-4 w-4" />}Validate provider
                 </Button>

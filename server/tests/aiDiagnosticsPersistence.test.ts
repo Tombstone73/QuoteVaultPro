@@ -7,7 +7,6 @@ jest.unstable_mockModule("@shared/schema", () => ({ aiAuditEvents: {} }));
 
 let persistAiDiagnostic: typeof import("../services/aiDiagnosticsService").persistAiDiagnostic;
 let resolveAiDiagnosticDeploymentFingerprint: typeof import("../services/aiDiagnosticsService").resolveAiDiagnosticDeploymentFingerprint;
-let ConfiguredAssistantIntentPlannerProvider: typeof import("../services/assistant/intentPlannerProvider").ConfiguredAssistantIntentPlannerProvider;
 
 const diagnostic = (referenceId = "aip-11111111-1111-4111-8111-111111111111") => ({
   version: 1 as const, referenceId, correlationId: referenceId, diagnosticType: "ai_planner" as const, tenantId: "org_1", actorId: null, conversationId: null,
@@ -16,20 +15,11 @@ const diagnostic = (referenceId = "aip-11111111-1111-4111-8111-111111111111") =>
 
 beforeAll(async () => {
   ({ persistAiDiagnostic, resolveAiDiagnosticDeploymentFingerprint } = await import("../services/aiDiagnosticsService"));
-  ({ ConfiguredAssistantIntentPlannerProvider } = await import("../services/assistant/intentPlannerProvider"));
 });
 
 describe("AI diagnostic persistence", () => {
   beforeEach(() => { inserted.splice(0); jest.clearAllMocks(); });
 
-  test("persists the planner's exact public aip reference as both metadata reference and correlation", async () => {
-    const planner = new ConfiguredAssistantIntentPlannerProvider({ generateJson: jest.fn(async () => ({ rawText: "{}", provider: "openai_compatible", model: "test", requestMetadata: {} })) } as any, { resolveProvider: jest.fn(async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://example.test", apiKey: "test", model: "test" })) } as any);
-    const result = await planner.plan({ organizationId: "org_1", system: "strict", user: "safe", promptVersion: "test" });
-
-    expect(result).toMatchObject({ ok: false, error: { correlationId: expect.stringMatching(/^aip-/) } });
-    expect(inserted).toHaveLength(1);
-    expect(inserted[0]).toEqual(expect.objectContaining({ orgId: "org_1", correlationId: result.ok ? "" : result.error.correlationId, metadata: expect.objectContaining({ referenceId: result.ok ? "" : result.error.correlationId, correlationId: result.ok ? "" : result.error.correlationId, diagnosticType: "ai_planner" }) }));
-  });
 
   test("persists the displayed Operator failure reference with safe runtime-stage metadata", async () => {
     const referenceId = "opr-22222222-2222-4222-8222-222222222222";

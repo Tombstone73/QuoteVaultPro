@@ -68,6 +68,23 @@ async function invoice(label:string, owner=customer, organizationId=org){return 
 async function payment(invoiceId:string,cents:number,extra:Partial<typeof payments.$inferInsert>={}){return (await db.insert(payments).values({organizationId:org,invoiceId,amount:(cents/100).toFixed(2),amountCents:cents,method:'other',provider:'manual',status:'succeeded',paidAt:date,appliedAt:date,notes:'Cash App',...extra}).returning())[0];}
 async function batch(amount=50000,extra:Partial<typeof customerPaymentBatches.$inferInsert>={}){return (await db.insert(customerPaymentBatches).values({organizationId:org,customerId:customer,amountCents:amount,method:'other',allocationMode:'custom',status:'succeeded',provider:'manual',idempotencyKey:randomUUID(),reference:'CashApp-500-REF',appliedAt:date,...extra}).returning())[0];}
 async function grouped(){const b=await batch();const inv=await Promise.all(['INV-A','INV-B','INV-C'].map(label=>invoice(label)));const p=await Promise.all(inv.map((row,i)=>payment(row.id,[20000,17500,12500][i],{customerPaymentBatchId:b.id})));return {b,inv,p};}
+
+test('ordinary employee membership can list and open staff receipts; a portal identity with that membership cannot', async () => {
+ const [employee] = await db.insert(users).values({ email: randomUUID() + '@example.invalid', role: 'employee' }).returning();
+ additionalUsers.push(employee.id);
+ await db.insert(userOrganizations).values({ userId: employee.id, organizationId: org, role: 'member' });
+ const { b } = await grouped();
+ const headers = { 'X-Fixture-Membership': 'true', 'X-Fixture-User': employee.id, 'X-Organization-Id': org };
+ const paths = ['/api/payments', '/api/payments/receipts/batch-' + b.id];
+ const list = await request(app).get(paths[0]).set(headers).expect(200);
+ expect(list.body.data.rows).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'batch-' + b.id })]));
+ const detail = await request(app).get(paths[1]).set(headers).expect(200);
+ expect(detail.body.data.receipt.id).toBe('batch-' + b.id);
+ for (const path of paths) {
+  const denied = await request(app).get(path).set(headers).set('X-Fixture-Auth', 'portal').expect(403);
+  expect(denied.body.code).toBe('PORTAL_CUSTOMER_INTERNAL_ACCESS_DENIED');
+ }
+});
 const read=(extra:Partial<Parameters<typeof readPaymentReceiptHistory>[0]>={})=>readPaymentReceiptHistory({organizationId:org,customerId:customer,...extra});
 async function snapshot(){return {p:await db.select().from(payments).where(eq(payments.organizationId,org)),b:await db.select().from(customerPaymentBatches).where(eq(customerPaymentBatches.organizationId,org)),i:await db.select().from(invoices).where(eq(invoices.organizationId,org)),a:await db.select().from(auditLogs).where(eq(auditLogs.organizationId,org))};}
 

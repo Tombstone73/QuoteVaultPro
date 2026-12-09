@@ -15,7 +15,9 @@ import type { Express } from "express";
 import { eq, and, desc, inArray, or } from "drizzle-orm";
 import { db } from "../db";
 import { storage } from "../storage";
-import { getRequestOrganizationId } from "../tenantContext";
+import { z } from 'zod';
+import { defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { scopedReadEvidence, tenantProjectionEvidence } from '../operations/readEvidence';
 import {
   quotes,
   orders,
@@ -49,32 +51,28 @@ export function registerTimelineRoutes(
   // ---------------------------------------------------------------------------
   // Unified Timeline API (read-only)
   // ---------------------------------------------------------------------------
-  app.get("/api/timeline", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const quoteId = (req.query.quoteId as string | undefined) || undefined;
-      const orderId = (req.query.orderId as string | undefined) || undefined;
-      const invoiceId = (req.query.invoiceId as string | undefined) || undefined;
-
-      if (!quoteId && !orderId && !invoiceId) {
-        return res.status(400).json({ message: "Provide quoteId, orderId, and/or invoiceId" });
-      }
-
-      const rawLimit = req.query.limit ? parseInt(String(req.query.limit), 10) : 50;
-      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 200) : 50;
-
-      type TimelineDto = {
-        id: string;
-        occurredAt: string;
-        actorName: string | null;
-        actorUserId: string | null;
-        entityType: string;
-        eventType: string;
-        message: string;
-        metadata: any;
-      };
+  const registry = staffOperationsFor(app);
+  const timeline = defineStaffRead({id:'timeline.events',description:'List chronological events linked to a quote, order or invoice, newest first.',
+    transports:[{method:'GET',path:'/api/timeline'}], available:()=>true, authorize:()=>{},
+    input:z.object({quoteId:z.string().optional(),orderId:z.string().optional(),invoiceId:z.string().optional(),limit:z.number().int().min(1).max(200).default(50)}).strict(),
+    projectForDispatch(_actor, data) {
+      // Ledger metadata, audit diffs and free-form notes may carry credentials, signed URLs or raw payment details.
+      // Never forward opaque payloads. Only release messages synthesized from known fields by this reader.
+      return (data as TimelineDto[]).map(row=>{
+        const source=row.id.split(':',1)[0];
+        const eventType=/^[\w.-]{1,100}$/.test(row.eventType)?row.eventType:'event';
+        const fields:Record<string,string[]>={audit:['entityId'],order_audit:['orderId','orderLineItemId','fromStatus','toStatus'],
+          production_event:['productionJobId','orderId','orderLineItemId','station','step','previousStatus','newStatus'],
+          quote_workflow:['quoteId','status'],fulfillment_event:['fulfillmentEntityType','fulfillmentEntityId'],
+          shipment_shipped:['shipmentId','orderId'],shipment_delivered:['shipmentId','orderId'],
+          invoice:['invoiceId','invoiceNumber','orderId','status','total'],payment:['paymentId','invoiceId','amount','method'],job_status:['jobId','oldStatusKey','newStatusKey']};
+        const metadata=Object.fromEntries((fields[source]??[]).filter(k=>['string','number'].includes(typeof row.metadata[k])).map(k=>[k,row.metadata[k]]));
+        return {id:row.id,occurredAt:row.occurredAt,entityType:row.entityType,eventType,actorName:row.actorName,metadata,
+          message:['payment','invoice','quote_workflow','job_status','fulfillment_event'].includes(source) && eventType===row.eventType ? row.message : eventType.replace(/_/g,' ')};
+      });
+    },
+    async read({organizationId}, {quoteId,orderId,invoiceId,limit}) {
+      if (!quoteId && !orderId && !invoiceId) throw new StaffOperationError(400,'Provide quoteId, orderId, and/or invoiceId');
 
       const toIso = (value: any): string => {
         if (!value) return new Date(0).toISOString();
@@ -99,7 +97,7 @@ export function registerTimelineRoutes(
           .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)))
           .limit(1)
           .then((rows) => rows[0]);
-        if (!q) return res.status(404).json({ message: "Quote not found" });
+        if (!q) throw new StaffOperationError(404,'Quote not found');
         quoteIds.add(q.id);
 
         const convertedToOrderId = (q as any)?.convertedToOrderId as string | null | undefined;
@@ -128,9 +126,12 @@ export function registerTimelineRoutes(
           .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)))
           .limit(1)
           .then((rows) => rows[0]);
-        if (!o) return res.status(404).json({ message: "Order not found" });
+        if (!o) throw new StaffOperationError(404,'Order not found');
         orderIds.add(o.id);
-        if (o.quoteId) quoteIds.add(o.quoteId);
+        if (o.quoteId) {
+          const [linked]=await db.select({id:quotes.id}).from(quotes).where(and(eq(quotes.id,o.quoteId),eq(quotes.organizationId,organizationId))).limit(1);
+          if(linked)quoteIds.add(linked.id);
+        }
       }
 
       if (invoiceId) {
@@ -140,9 +141,12 @@ export function registerTimelineRoutes(
           .where(and(eq(invoices.id, invoiceId), eq(invoices.organizationId, organizationId)))
           .limit(1)
           .then((rows) => rows[0]);
-        if (!invoice) return res.status(404).json({ message: "Invoice not found" });
+        if (!invoice) throw new StaffOperationError(404,'Invoice not found');
         invoiceIds.add(invoice.id);
-        if (invoice.orderId) orderIds.add(invoice.orderId);
+        if (invoice.orderId) {
+          const [linked]=await db.select({id:orders.id}).from(orders).where(and(eq(orders.id,invoice.orderId),eq(orders.organizationId,organizationId))).limit(1);
+          if(linked)orderIds.add(linked.id);
+        }
       }
 
       // Helper: best-effort user name lookup (fail-soft)
@@ -813,31 +817,39 @@ export function registerTimelineRoutes(
       events.sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime());
       const sliced = events.slice(0, limit);
 
-      return res.json({ success: true, data: sliced });
+      return sliced;
+    }
+  });
+  registry.register(timeline);
+  app.get('/api/timeline',isAuthenticated,tenantContext,async(req,res)=>{
+    try {
+      const {quoteId,orderId} = req.query;
+      const invoiceId = (req.query.invoiceId as string | undefined) || undefined;
+      const n=parseInt(String(req.query.limit),10);
+      const data=await registry.read(timeline.id,staffActorFromRequest(req),{quoteId,orderId,invoiceId,limit:Number.isFinite(n)?Math.min(200,Math.max(1,n)):50});
+      return res.json({success:true,data});
     } catch (error) {
       console.error('[Timeline] Error:', error);
-      return res.status(500).json({ message: 'Failed to fetch timeline' });
+      return res.status(error instanceof StaffOperationError?error.status:500).json({ message: error instanceof StaffOperationError?error.message:'Failed to fetch timeline' });
     }
   });
 
   // ---------------------------------------------------------------------------
   // Audit Logs routes (owner only)
   // ---------------------------------------------------------------------------
+  const audit=defineStaffRead({id:'timeline.audit_logs',description:'Inspect the organization owner audit log by action, entity, user or date.',
+    transports:[{method:'GET',path:'/api/audit-logs'}],available:a=>a.organizationRole==='owner',authorize:()=>{},
+    evidence:scopedReadEvidence(tenantProjectionEvidence(), rows=>(rows as {id:string}[]).map(row=>row.id), async (actor,ids)=>
+      ids.length ? (await db.select({id:auditLogs.id}).from(auditLogs).where(and(eq(auditLogs.organizationId,actor.organizationId),inArray(auditLogs.id,ids)))).map(row=>row.id) : []),
+    input:z.object({userId:z.string().optional(),actionType:z.string().optional(),entityType:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional(),limit:z.number().int().optional()}).strict(),
+    read:(a,{startDate,endDate,...filters})=>storage.getAuditLogs(a.organizationId,{...filters,...(startDate && {startDate:new Date(startDate)}),...(endDate && {endDate:new Date(endDate)})}),
+    projectForDispatch:(_a,rows)=>(rows as any[]).map(({id,createdAt,actionType,entityType,entityId})=>({id,createdAt,actionType,entityType,entityId})),
+  });
+  registry.register(audit);
   app.get("/api/audit-logs", isAuthenticated, tenantContext, isOwner, async (req, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      const filters: any = {};
-
-      if (req.query.userId) filters.userId = req.query.userId as string;
-      if (req.query.actionType) filters.actionType = req.query.actionType as string;
-      if (req.query.entityType) filters.entityType = req.query.entityType as string;
-      if (req.query.startDate) filters.startDate = new Date(req.query.startDate as string);
-      if (req.query.endDate) filters.endDate = new Date(req.query.endDate as string);
-      if (req.query.limit) filters.limit = parseInt(req.query.limit as string, 10);
-
-      const logs = await storage.getAuditLogs(organizationId, filters);
+      const {userId,actionType,entityType,startDate,endDate,limit}=req.query;
+      const logs=await registry.read(audit.id,staffActorFromRequest(req),{userId,actionType,entityType,startDate,endDate,limit:limit?parseInt(String(limit),10):undefined});
       res.json(logs);
     } catch (error) {
       console.error("Error fetching audit logs:", error);
@@ -845,3 +857,5 @@ export function registerTimelineRoutes(
     }
   });
 }
+
+type TimelineDto = {id:string; occurredAt:string; actorName:string|null;actorUserId:string|null;entityType:string; eventType:string; message:string;metadata:Record<string,unknown>};

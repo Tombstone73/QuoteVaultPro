@@ -1391,6 +1391,7 @@ export default function InvoiceDetailPage() {
           onOpenChange={setStripePayOpen}
           invoiceId={invoiceId ?? ''}
           apiBasePath="/api/invoices"
+          review={{customerId:String(invoice?.customerId??''),currency:String(invoice?.currency||'USD').toUpperCase(),amountCents:remainingCents}}
           onSettled={async ({ serverConfirmed, paymentIntentId }) => {
             const refreshAuthoritativePaymentState = async () => {
               await Promise.all([
@@ -3161,7 +3162,7 @@ export default function InvoiceDetailPage() {
                               if (!invoiceId) return;
                               sendReminder.mutate(invoiceId, {
                                 onSuccess: () => {
-                                  toast({ title: "Reminder sent", description: "The customer has been emailed." });
+                                  toast({ title: "Reminder queued", description: "Delivery will appear in reminder history after the email is sent." });
                                 },
                                 onError: (err: any) => {
                                   toast({ title: "Could not send reminder", description: err?.message || "An error occurred.", variant: "destructive" });

@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef } from "react";
+import { PricingReviewInput } from '@/components/PricingReviewInput';
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { submitReviewedEmail } from '@/lib/reviewedEmail';
 import { Link } from "wouter";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -119,6 +121,7 @@ function SelectChoicesInput({ value, onChange }: { value: string; onChange: (val
 
 export function MediaLibraryTab() {
   const { toast } = useToast();
+  const [captureForReview, setCaptureForReview] = useState(false);
 
   const { data: mediaAssets, isLoading } = useQuery<MediaAsset[]>({
     queryKey: ["/api/media"],
@@ -165,6 +168,16 @@ export function MediaLibraryTab() {
   });
 
   const handleUploadedImages = async (files: Array<{ url: string; filename: string; fileSize: number; mimeType: string }>) => {
+    if (captureForReview) {
+      try {
+        for (const file of files) {
+          const response = await apiRequest('POST', '/api/media', file, { headers: { 'X-Native-Input-Mode': 'capture' } });
+          const {data} = await response.json();
+          window.prompt('Share only this reference with the assistant to add this upload to the media library. It expires in 10 minutes.', data.handle);
+        }
+      } catch { toast({ title:'Could not capture upload', variant:'destructive' }); }
+      return;
+    }
     for (const file of files) await saveAssetMutation.mutateAsync(file);
   };
 
@@ -193,6 +206,7 @@ export function MediaLibraryTab() {
           </CardDescription>
         </CardHeader>
         <CardContent>
+          <label className="mb-3 flex items-center gap-2 text-sm"><input type="checkbox" checked={captureForReview} onChange={e => setCaptureForReview(e.target.checked)} />Get a review reference instead of adding the next upload directly</label>
           <ObjectUploader
             value={mediaAssets?.map(a => a.url) || []}
             onChange={() => {}}
@@ -390,7 +404,7 @@ function GmailConnectionCard() {
   const handleConnect = async () => {
     setIsConnecting(true);
     try {
-      const res = await apiRequest("GET", "/api/email/google/start");
+      const res = await apiRequest("GET", "/api/email/google/start", undefined, {headers:{'X-PH-Gmail-Consent':'start'}});
       const { url } = await res.json();
       window.location.href = url;
     } catch (err: any) {
@@ -430,9 +444,9 @@ function GmailConnectionCard() {
 
   // Send test email
   const testMutation = useMutation({
-    mutationFn: (recipient: string) => apiRequest("POST", "/api/email/test", { recipientEmail: recipient }),
+    mutationFn: (recipient: string) => submitReviewedEmail('/api/email/test', { recipientEmail: recipient }),
     onSuccess: () => {
-      toast({ title: "Test sent", description: "Check your inbox for the test email." });
+      toast({ title: "Test email queued", description: "Delivery requested." });
       setTestEmail("");
     },
     onError: (err: Error) => {
@@ -1079,6 +1093,7 @@ export default function AdminSettings() {
   const [searchTerm, setSearchTerm] = useState("");
   const [templateSearchTerm, setTemplateSearchTerm] = useState("");
   const [csvFile, setCsvFile] = useState<File | null>(null);
+  const [csvBatches,setCsvBatches]=useState<Array<{sourceId:string;counts:{products:number;variants:number;options:number};groups:Array<{name:string}>}>>([]);
   const [viewMode, setViewMode] = useState<"table" | "grid">("table");
   const [productStatusFilter, setProductStatusFilter] = useState<"all" | "active" | "inactive">("all");
   const [isMediaPickerOpen, setIsMediaPickerOpen] = useState(false);
@@ -1303,10 +1318,12 @@ export default function AdminSettings() {
   });
 
   const importProductsMutation = useMutation({
-    mutationFn: async (csvData: string) => {
-      return await apiRequest("POST", "/api/products/import", { csvData });
+    mutationFn: async (input: {csvData:string}|{sourceId:string}) => {
+      return (await apiRequest("POST", "/api/products/import", input)).json();
     },
-    onSuccess: (data: any) => {
+    onSuccess: (data: any,input) => {
+      if(data.approvalRequired){setCsvBatches(data.batches);setCsvFile(null);toast({title:'Review import batches',description:'No products have been created. Approve each batch to import it.'});return;}
+      if('sourceId' in input)setCsvBatches(rows=>rows.filter(row=>row.sourceId!==input.sourceId));else setCsvBatches([]);
       toast({
         title: "Products Imported",
         description: `Successfully imported ${data.imported.products} products, ${data.imported.variants} variants, and ${data.imported.options} options.`,
@@ -1336,7 +1353,7 @@ export default function AdminSettings() {
     const reader = new FileReader();
     reader.onload = (e) => {
       const csvData = e.target?.result as string;
-      importProductsMutation.mutate(csvData);
+      importProductsMutation.mutate({csvData});
     };
     reader.readAsText(csvFile);
   };
@@ -1985,6 +2002,11 @@ export default function AdminSettings() {
                       </Button>
                     </div>
                   </div>
+                  {csvBatches.map(batch=>(<details key={batch.sourceId} className="rounded border p-3">
+                    <summary>Review {batch.counts.products} products, {batch.counts.variants} variants and {batch.counts.options} options</summary>
+                    <p className="my-2 text-sm">{batch.groups.map(group=>group.name).join(', ')}</p>
+                    <Button disabled={importProductsMutation.isPending} onClick={()=>importProductsMutation.mutate({sourceId:batch.sourceId})}>Approve and import this batch</Button>
+                  </details>))}
                   {csvFile && (
                     <p className="text-sm text-muted-foreground" data-testid="text-selected-file">
                       Selected file: {csvFile.name}
@@ -5009,6 +5031,7 @@ export default function AdminSettings() {
                           )}
                         />
                         <DialogFooter>
+                          <PricingReviewInput kind="template" fields={()=>formulaTemplateForm.getValues()} />
                           <Button type="submit" disabled={addFormulaTemplateMutation.isPending}>
                             {addFormulaTemplateMutation.isPending ? "Adding..." : "Add Template"}
                           </Button>
@@ -5146,6 +5169,7 @@ export default function AdminSettings() {
                                           )}
                                         />
                                         <DialogFooter>
+                                          <PricingReviewInput kind="template" id={template.id} fields={()=>editFormulaTemplateForm.getValues()} />
                                           <Button type="submit" disabled={updateFormulaTemplateMutation.isPending}>
                                             {updateFormulaTemplateMutation.isPending ? "Updating..." : "Update Template"}
                                           </Button>

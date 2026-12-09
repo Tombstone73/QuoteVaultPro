@@ -2,7 +2,9 @@ import type { Express } from "express";
 import { and, desc, eq, ilike, or } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db";
-import { getRequestOrganizationId } from "../tenantContext";
+import { boundedStaffDocument } from '../operations/boundedStaffDocument';
+import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
+import { fingerprint } from '../operations/readEvidence';
 import { pbv2OptionGroupTemplates } from "@shared/schema";
 import {
   cloneTemplateIntoTree,
@@ -18,6 +20,7 @@ type RouteDeps = {
   isAdmin: any;
 };
 
+const document = boundedStaffDocument(z.record(z.unknown()));
 const metadataSchema = z.object({
   name: z.string().min(1).max(160).optional(),
   category: z.string().min(1).max(120).optional(),
@@ -28,28 +31,28 @@ const metadataSchema = z.object({
   recommendedProductTypes: z.array(z.string()).optional(),
   recommendedIndustries: z.array(z.string()).optional(),
   recommendedPairings: z.array(z.string()).optional(),
-  compatibilityMetadata: z.record(z.unknown()).optional(),
-  workflowMetadata: z.record(z.unknown()).optional(),
-  pricingMetadata: z.record(z.unknown()).optional(),
-  intentMetadata: z.record(z.unknown()).optional(),
-  previewConfig: z.record(z.unknown()).optional(),
-});
+  compatibilityMetadata: document.optional(),
+  workflowMetadata: document.optional(),
+  pricingMetadata: document.optional(),
+  intentMetadata: document.optional(),
+  previewConfig: document.optional(),
+}).strict();
 
 const fromGroupSchema = metadataSchema.extend({
-  treeJson: z.record(z.unknown()),
+  treeJson: document,
   groupId: z.string().min(1),
   name: z.string().min(1).max(160),
   category: z.string().min(1).max(120),
 });
 
 const patchSchema = metadataSchema.extend({
-  templateTree: z.record(z.unknown()).optional(),
+  templateTree: document.optional(),
 });
 
 const cloneSchema = z.object({
-  currentTreeJson: z.record(z.unknown()).default({}),
+  currentTreeJson: document.default({}),
   importInstanceId: z.string().min(1).max(120).optional(),
-});
+}).strict();
 
 function success(res: any, data: unknown, message?: string, status = 200) {
   return res.status(status).json({ success: true, data, message });
@@ -59,9 +62,6 @@ function failure(res: any, status: number, message: string, errors?: unknown) {
   return res.status(status).json({ success: false, message, errors });
 }
 
-function getUserId(user: any): string | undefined {
-  return user?.claims?.sub || user?.id;
-}
 
 function slugify(value: string): string {
   return value
@@ -95,8 +95,8 @@ function metadataToInsert(parsed: z.infer<typeof metadataSchema>) {
   };
 }
 
-async function getAccessibleTemplate(id: string, organizationId: string) {
-  const rows = await db
+async function getAccessibleTemplate(id: string, organizationId: string, executor: typeof db | StaffOperationTransaction = db) {
+  const rows = await executor
     .select()
     .from(pbv2OptionGroupTemplates)
     .where(
@@ -115,11 +115,11 @@ async function getAccessibleTemplate(id: string, organizationId: string) {
   return rows[0] ?? null;
 }
 
-async function makeUniqueOrgSlug(organizationId: string, baseSlug: string, ignoreId?: string): Promise<string> {
+async function makeUniqueOrgSlug(executor: typeof db | StaffOperationTransaction,organizationId: string, baseSlug: string, ignoreId?: string): Promise<string> {
   let slug = slugify(baseSlug);
   let attempt = 2;
   while (true) {
-    const rows = await db
+    const rows = await executor
       .select({ id: pbv2OptionGroupTemplates.id })
       .from(pbv2OptionGroupTemplates)
       .where(
@@ -135,17 +135,15 @@ async function makeUniqueOrgSlug(organizationId: string, baseSlug: string, ignor
   }
 }
 
-function validationFailure(res: any, errors: OptionGroupTemplateValidationError[]) {
-  return failure(res, 422, "Template tree is not self-contained.", errors);
+class TreeError extends StaffOperationError {
+  constructor(readonly errors:OptionGroupTemplateValidationError[]) {super(422,'Template tree is not self-contained.');}
 }
 
 export function registerPbv2OptionGroupTemplateRoutes(app: Express, { isAuthenticated, tenantContext, isAdmin }: RouteDeps) {
-  app.get("/api/pbv2/option-group-templates", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const scope = String(req.query.scope ?? "all");
-      const category = typeof req.query.category === "string" ? req.query.category.trim() : "";
-      const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  const registry=staffOperationsFor(app), path='/api/pbv2/option-group-templates';
+  const staff={available:()=>true,authorize:()=>{}}, target=z.object({id:z.string().min(1)}).strict();
+  const filters=z.object({scope:z.string().optional(),category:z.string().trim().optional(),q:z.string().trim().optional()}).strict();
+  async function listTemplates({organizationId}:StaffOperationActor,{scope,category,q}:z.infer<typeof filters>) {
 
       const conditions: any[] = [eq(pbv2OptionGroupTemplates.state, "active")];
       if (scope === "system") {
@@ -185,49 +183,45 @@ export function registerPbv2OptionGroupTemplateRoutes(app: Express, { isAuthenti
         .where(and(...conditions))
         .orderBy(desc(pbv2OptionGroupTemplates.isSystemTemplate), pbv2OptionGroupTemplates.category, pbv2OptionGroupTemplates.name);
 
-      return success(res, { templates });
-    } catch (error: any) {
-      console.error("[pbv2-option-group-templates:list]", error);
-      return failure(res, 500, "Failed to load option group templates.");
-    }
+      return {templates};
+  }
+  const list=defineStaffRead({...staff,id:'pbv2.option_templates.list',description:'Find active reusable option group templates by scope, category or search.',transports:[{method:'GET',path}],
+    input:filters,read:listTemplates,choices:()=>({scope:['all','system','organization']})
   });
 
-  app.get("/api/pbv2/option-group-templates/:id", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const template = await getAccessibleTemplate(req.params.id, organizationId);
-      if (!template || template.state !== "active") return failure(res, 404, "Template not found.");
-      return success(res, { template });
-    } catch (error: any) {
-      console.error("[pbv2-option-group-templates:get]", error);
-      return failure(res, 500, "Failed to load option group template.");
-    }
-  });
+  const choices=async(a:StaffOperationActor)=>({templates:(await listTemplates(a,{})).templates.map(({id,name,isSystemTemplate,category})=>({id,name,isSystemTemplate,category}))});
+  async function activeTemplate(a:StaffOperationActor,{id}:z.infer<typeof target>){
+    const template=await getAccessibleTemplate(id,a.organizationId);
+    if(!template || template.state!=='active') throw new StaffOperationError(404,'Template not found.');
+    return {template};
+  }
+  const detail=defineStaffRead({...staff,id:'pbv2.option_templates.get',description:'Inspect an active system or organization option group template.',input:target,choices,transports:[{method:'GET',path:path+'/:id'}],read:activeTemplate});
+  const admin={available:(a:StaffOperationActor)=>['admin','owner'].includes(a.organizationRole??''),authorize:()=>{},version:'1',choices:async(a:StaffOperationActor)=>({templates:(await choices(a)).templates.filter(t=>!t.isSystemTemplate)})};
+  async function mutable(a:StaffOperationActor,id:string,archive:boolean,tx?:StaffOperationTransaction){
+    const template=await getAccessibleTemplate(id,a.organizationId,tx);
+    if(!template) throw new StaffOperationError(404,'Template not found.');
+    if(template.isSystemTemplate) throw new StaffOperationError(403,archive?'System templates cannot be archived by organization users.':'System templates are read-only.');
+    return template;
+  }
 
-  app.post("/api/pbv2/option-group-templates/from-group", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const parsed = fromGroupSchema.safeParse(req.body);
-      if (!parsed.success) return failure(res, 400, "Invalid template request.", parsed.error.flatten());
-
-      const organizationId = getRequestOrganizationId(req);
+  async function prepareCreation(executor:typeof db|StaffOperationTransaction,{organizationId,userId}:StaffOperationActor,data:z.infer<typeof fromGroupSchema>){
+      const parsed={data};
       const extraction = extractOptionGroupTemplateTree(parsed.data.treeJson, parsed.data.groupId);
-      if (!extraction.ok) return validationFailure(res, extraction.errors);
+      if (!extraction.ok) throw new TreeError(extraction.errors);
 
       const validation = validateOptionGroupTemplateTree(extraction.templateTree);
-      if (!validation.ok) return validationFailure(res, validation.errors);
+      if (!validation.ok) throw new TreeError(validation.errors);
 
-      const slug = await makeUniqueOrgSlug(organizationId, parsed.data.slug ?? parsed.data.name);
+      const slug = await makeUniqueOrgSlug(executor,organizationId, parsed.data.slug ?? parsed.data.name);
       const previewConfig = {
         ...(parsed.data.previewConfig ?? {}),
         ...(parsed.data.previewConfig?.usedFor ? {} : { usedFor: parsed.data.description ?? `Reusable ${parsed.data.name} option group.` }),
       };
 
-      const inserted = await db
-        .insert(pbv2OptionGroupTemplates)
-        .values({
+      return {
           organizationId,
           isSystemTemplate: false,
-          state: "active",
+          state: "active" as const,
           name: parsed.data.name,
           category: parsed.data.category,
           slug,
@@ -243,46 +237,41 @@ export function registerPbv2OptionGroupTemplateRoutes(app: Express, { isAuthenti
           intentMetadata: parsed.data.intentMetadata ?? {},
           previewConfig,
           templateTree: validation.templateTree,
-          createdBy: getUserId(req.user) ?? null,
-        })
-        .returning();
-
-      return success(res, { template: inserted[0] }, "Template saved.", 201);
-    } catch (error: any) {
-      console.error("[pbv2-option-group-templates:from-group]", error);
-      return failure(res, 500, "Failed to save option group template.");
-    }
+          createdBy:userId,
+      };
+  }
+  const create=defineStaffProtected({...admin,id:'pbv2.option_templates.create',description:'Save a reusable organization template from a self-contained group.',transports:[{method:'POST',path:path+'/from-group'}],input:fromGroupSchema,effects:['Create organization template'],
+    async preview(a,i,tx){const after=await prepareCreation(tx??db,a,i);return {summary:`Save option group template ${after.name}`,details:{after},revision:fingerprint(after)};},
+    async execute(a,i,tx){const [template]=await tx.insert(pbv2OptionGroupTemplates).values(await prepareCreation(tx,a,i)).returning();return {template};}
   });
 
-  app.patch("/api/pbv2/option-group-templates/:id", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const parsed = patchSchema.safeParse(req.body);
-      if (!parsed.success) return failure(res, 400, "Invalid template update.", parsed.error.flatten());
-
-      const organizationId = getRequestOrganizationId(req);
-      const template = await getAccessibleTemplate(req.params.id, organizationId);
-      if (!template) return failure(res, 404, "Template not found.");
-      if (template.isSystemTemplate) return failure(res, 403, "System templates are read-only.");
+  async function prepareUpdate(a:StaffOperationActor,id:string,data:z.infer<typeof patchSchema>,tx?:StaffOperationTransaction){
+      const parsed={data}, organizationId=a.organizationId;
+      const template=await mutable(a,id,false,tx);
 
       let templateTree = parsed.data.templateTree;
       if (templateTree) {
         const validation = validateOptionGroupTemplateTree(templateTree);
-        if (!validation.ok) return validationFailure(res, validation.errors);
+        if (!validation.ok) throw new TreeError(validation.errors);
         templateTree = validation.templateTree;
       }
 
       const updates: any = {
         ...metadataToInsert(parsed.data),
         ...(templateTree ? { templateTree } : {}),
-        updatedAt: new Date(),
       };
       if (updates.slug) {
-        updates.slug = await makeUniqueOrgSlug(organizationId, updates.slug, template.id);
+        updates.slug = await makeUniqueOrgSlug(tx??db,organizationId, updates.slug, template.id);
       }
 
-      const updated = await db
+      return {template,updates};
+  }
+  const update=defineStaffProtected({...admin,id:'pbv2.option_templates.update',description:'Edit an organization option group template.',input:target.extend({patch:patchSchema}),transports:[{method:'PATCH',path:path+'/:id'}],effects:['Update organization template'],
+    async preview(a,{id,patch},tx){const {template,updates}=await prepareUpdate(a,id,patch,tx);return {summary:`Edit option group template ${template.name}`,details:{id,updates},revision:fingerprint({template,updates})};},
+    async execute(a,{id,patch},tx){const {template,updates}=await prepareUpdate(a,id,patch,tx), organizationId=a.organizationId;
+      const updated = await tx
         .update(pbv2OptionGroupTemplates)
-        .set(updates)
+        .set({...updates,updatedAt:new Date()})
         .where(
           and(
             eq(pbv2OptionGroupTemplates.id, template.id),
@@ -292,21 +281,13 @@ export function registerPbv2OptionGroupTemplateRoutes(app: Express, { isAuthenti
         )
         .returning();
 
-      return success(res, { template: updated[0] }, "Template updated.");
-    } catch (error: any) {
-      console.error("[pbv2-option-group-templates:patch]", error);
-      return failure(res, 500, "Failed to update option group template.");
-    }
-  });
+      return {template:updated[0]};
+    }});
 
-  app.post("/api/pbv2/option-group-templates/:id/archive", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const template = await getAccessibleTemplate(req.params.id, organizationId);
-      if (!template) return failure(res, 404, "Template not found.");
-      if (template.isSystemTemplate) return failure(res, 403, "System templates cannot be archived by organization users.");
-
-      const archived = await db
+  const archive=defineStaffProtected({...admin,id:'pbv2.option_templates.archive',description:'Archive an organization option group template.',input:target,transports:[{method:'POST',path:path+'/:id/archive'}],effects:['Archive organization template'],
+    async preview(a,{id},tx){const template=await mutable(a,id,true,tx);return {summary:`Archive option group template ${template.name}`,details:{id,name:template.name,state:template.state},revision:fingerprint(template)};},
+    async execute(a,{id},tx){const organizationId=a.organizationId,template=await mutable(a,id,true,tx);
+      const archived = await tx
         .update(pbv2OptionGroupTemplates)
         .set({ state: "archived", archivedAt: new Date(), updatedAt: new Date() })
         .where(
@@ -318,38 +299,38 @@ export function registerPbv2OptionGroupTemplateRoutes(app: Express, { isAuthenti
         )
         .returning();
 
-      return success(res, { template: archived[0] }, "Template archived.");
-    } catch (error: any) {
-      console.error("[pbv2-option-group-templates:archive]", error);
-      return failure(res, 500, "Failed to archive option group template.");
-    }
-  });
+      return {template:archived[0]};
+    }});
 
-  app.post("/api/pbv2/option-group-templates/:id/clone", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const parsed = cloneSchema.safeParse(req.body);
-      if (!parsed.success) return failure(res, 400, "Invalid clone request.", parsed.error.flatten());
+  const clone=defineStaffRead({...staff,id:'pbv2.option_templates.clone_preview',description:'Clone a template into a draft tree preview without saving anything.',choices,input:target.extend({draft:cloneSchema}),transports:[{method:'POST',path:path+'/:id/clone'}],async read(a,{id,draft}){
+      const {template}=await activeTemplate(a,{id});
 
-      const organizationId = getRequestOrganizationId(req);
-      const template = await getAccessibleTemplate(req.params.id, organizationId);
-      if (!template || template.state !== "active") return failure(res, 404, "Template not found.");
-
-      const cloned = cloneTemplateIntoTree(parsed.data.currentTreeJson, template.templateTree, {
-        importInstanceId: parsed.data.importInstanceId,
+      const cloned = cloneTemplateIntoTree(draft.currentTreeJson, template.templateTree, {
+        importInstanceId: draft.importInstanceId,
         sourceTemplateId: template.id,
       });
-      if (!cloned.ok) return validationFailure(res, cloned.errors);
+      if (!cloned.ok) throw new TreeError(cloned.errors);
 
       const sanitized = sanitizePbv2PricingMatrix(cloned.tree).tree;
-      return success(res, {
+      return {
         treeJson: sanitized,
         importedGroupId: cloned.importedGroupId,
         idMap: cloned.idMap,
         selectionKeyMap: cloned.selectionKeyMap,
-      }, "Template cloned into draft preview.");
-    } catch (error: any) {
-      console.error("[pbv2-option-group-templates:clone]", error);
-      return failure(res, 500, "Failed to clone option group template.");
-    }
-  });
+      };
+    }});
+  for(const op of [list,detail,clone,create,update,archive]) {
+    registry.register(op);
+    const transport=op.transports[0];
+    app[transport.method.toLowerCase() as 'post'|'get'|'patch'](transport.path,isAuthenticated,tenantContext,...(op.kind==='protected'?[isAdmin]:[]),async(req:any,res:any)=>{
+      try {
+        const actor=staffActorFromRequest(req), {id}=req.params;
+        const raw=op===list?{scope:req.query.scope,category:req.query.category,q:req.query.q}:op===create?req.body:op===update?{id,patch:req.body}:op===clone?{id,draft:req.body}:{id};
+        const parsed=op.input.safeParse(raw);
+        if(!parsed.success) return failure(res,400,op===clone?'Invalid clone request.':op===update?'Invalid template update.':'Invalid template request.',parsed.error.flatten());
+        const data=op.kind==='protected'?await db.transaction(tx=>registry.execute(op.id,actor,parsed.data,tx)):await registry.read(op.id,actor,parsed.data);
+        return success(res,data,op===create?'Template saved.':op===update?'Template updated.':op===archive?'Template archived.':op===clone?'Template cloned into draft preview.':undefined,op===create?201:200);
+      } catch(e){return failure(res,e instanceof StaffOperationError?e.status:500,e instanceof StaffOperationError?e.message:`Failed to ${op===list?'load option group templates':op===create?'save option group template':op===detail?'load option group template':op===update?'update option group template':op===archive?'archive option group template':'clone option group template'}.`,e instanceof TreeError?e.errors:undefined);}
+    });
+  }
 }

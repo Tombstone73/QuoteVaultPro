@@ -38,7 +38,7 @@ export function MultiInvoicePaymentDialog({ open, onOpenChange, invoiceIds, onSu
   const [returnChangeKey, setReturnChangeKey] = useState<string | null>(null);
   const [cardAvailability, setCardAvailability] = useState<CardAvailability | null>(null);
   const { isAdminOrOwner } = useActiveOrganizationRole({ enabled: open });
-  const [cardScope, setCardScope] = useState<{ ids: string[]; key: string; summaries: Array<{ invoiceNumber: string; amountDue: number; currency: string }> } | null>(null);
+  const [cardScope, setCardScope] = useState<{ customerId:string;ids: string[]; key: string; summaries: Array<{ invoiceNumber: string; amountDue: number; currency: string }> } | null>(null);
   const queryClient = useQueryClient();
   const isCard = method === 'credit_card';
   const [mode, setMode] = useState<CustomerPaymentAllocationMode>('oldest_first');
@@ -138,7 +138,7 @@ export function MultiInvoicePaymentDialog({ open, onOpenChange, invoiceIds, onSu
       if (!window.confirm(`Confirm one card payment\nCustomer: ${preview.customerName || preview.customerId} (${preview.customerId})\nPayment: ${money(preview.totalOutstandingCents)}\nMethod: Credit Card\nDate and reference: assigned when Stripe confirms\n${preview.invoices.map(invoice => `Invoice ${invoiceLabel(invoice)}: ${money(invoice.remainingCents)}`).join('\n')}\nTotal applied: ${money(preview.totalOutstandingCents)}\nUnapplied credit: $0.00 · Change: $0.00\nContinue to secure card entry?`)) return;
       const signature = JSON.stringify(['stripe-full', preview.customerId, preview.invoices]);
       if (request.current?.signature !== signature) request.current = { signature, key: crypto.randomUUID() };
-      setCardScope({ ids: preview.invoices.map(row => row.invoiceId), key: request.current.key,
+      setCardScope({ customerId:preview.customerId,ids: preview.invoices.map(row => row.invoiceId), key: request.current.key,
         summaries: preview.invoices.map(row => ({ invoiceNumber: invoiceLabel(row), amountDue: row.remainingCents / 100, currency: row.currency || 'USD' })) });
       return;
     }
@@ -232,7 +232,7 @@ export function MultiInvoicePaymentDialog({ open, onOpenChange, invoiceIds, onSu
     </DialogContent>
   </Dialog>
   {open && cardScope && <StripePayDialog open invoiceId={cardScope.ids[0]} invoiceIds={cardScope.ids} invoiceSummaries={cardScope.summaries}
-    apiBasePath="/api/invoices" groupedInitiation groupedApiBasePath="/api/invoices/customer-payment/stripe" checkoutKey={cardScope.key}
+    apiBasePath="/api/invoices" groupedInitiation groupedApiBasePath="/api/invoices/customer-payment/stripe" checkoutKey={cardScope.key} review={{customerId:cardScope.customerId,currency:cardScope.summaries[0].currency,amountCents:cardScope.summaries.reduce((sum,x)=>sum+Math.round(x.amountDue*100),0)}}
     onOpenChange={value => { if (!value) setCardScope(null); }}
     onRecovery={() => { request.current = null; setRefresh(value => value + 1); }}
     onSettled={async ({ paymentIntentId }) => {

@@ -1,9 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, jest, test } from "@jest/globals";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { organizationAiSettings, userOrganizations, orders, stations } from '@shared/schema';
+import { assistantStructuredCardSchema, assistantContextEnvelopeSchema } from '@shared/assistantContracts';
+import { saveNativeGoFixture } from './helpers/nativeGoFixture';
+import { readNativeReview } from '../services/assistant/execution/nativeOperationReview';
+import { runNativeReview } from '../services/assistant/execution/nativeOperationExecution';
+import { deliverQueuedQuoteEmail } from '../services/quotes/quoteEmailQueue';
 import type { PgSelectBase } from "drizzle-orm/pg-core";
 import express from "express";
 import request from "supertest";
+import { Client } from "pg";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 import { assistantQuoteIntakeSessions, auditLogs, customerContacts, customers, organizations, pbv2TreeVersions, products, quoteLineItems, quotes, users } from "@shared/schema";
@@ -12,9 +19,13 @@ import { registerQuoteRoutes } from "../routes/quotes.routes";
 import { registerEmailRoutes } from "../routes/email.routes";
 import { emailService } from "../emailService";
 import { quoteDraftIntakeService } from "../services/assistant/quoteDraftIntakeService";
+import { quoteEditorOperationService } from "../services/assistant/quoteEditorOperationService";
 import { snapshotCustomerData } from "../services/quotes/quoteCustomerSnapshot";
 import type { ProofingPolicy } from "@shared/proofApprovalLock";
 import { QuotesRepository } from "../storage/quotes.repo";
+import { staffOperationsFor } from '../operations';
+import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
+import type { AssistantOperatorTrustedContext } from '../services/assistant/operatorRuntime';
 
 const created: Array<{ organizationId: string; userId: string }> = [];
 
@@ -99,6 +110,50 @@ afterEach(async () => {
   }
 });
 
+test('stale stored totals are projected without writes by quote reads and persisted by an explicit native save', async () => {
+  const { app, organization, user, quote } = await fixture();
+  // $10 taxable line, $2 discount, 10% tax, $5 shipping.
+  await db.update(quotes).set({ subtotal: '90.00', taxableSubtotal: '90.00', taxAmount: '9.00', totalPrice: '99.00', discountAmount: '2.00', taxRate: '0.10' }).where(eq(quotes.id, quote.id));
+  const snapshot = async () => {
+    const [row] = await db.select({ subtotal: quotes.subtotal, taxableSubtotal: quotes.taxableSubtotal, taxAmount: quotes.taxAmount, totalPrice: quotes.totalPrice, revision: quotes.revision,
+      updatedAt: sql<string>`cast(${quotes.updatedAt} as text)` }).from(quotes).where(eq(quotes.id, quote.id));
+    const audits = await db.select().from(auditLogs).where(eq(auditLogs.organizationId, organization.id)).orderBy(auditLogs.id);
+    return { row, audits };
+  };
+  const before = await snapshot();
+  expect(before.row).toMatchObject({ totalPrice: '99.00', taxableSubtotal: '90.00' });
+  const totals = { subtotal: '10.00', taxableSubtotal: '8.00', taxAmount: '0.80', totalPrice: '13.80' };
+  const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: staffOperationsFor(app) });
+  const context = { scope: { organizationId: organization.id, userId: user.id }, actor: { userId: user.id, organizationRole: 'admin', email: null }, permissions: ['assistant.internal_staff'], correlationId: randomUUID(), conversationId: randomUUID(), goal: 'read quote', context: assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/quotes',pageTitle:'Quotes',capturedAt:new Date().toISOString(),unsavedChanges:false}) } satisfies AssistantOperatorTrustedContext;
+  const path = `/api/quotes/${quote.id}`;
+  for (const view of [undefined, 'summary'] as const) {
+    const expected = view ? { total: '13.80' } : totals;
+    const native = await request(app).get(view ? `${path}?view=summary` : path).expect(200);
+    expect(native.body).toMatchObject(expected);
+    expect(await snapshot()).toEqual(before);
+    const dispatch = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: 'quotes.detail', arguments: { quoteId: quote.id, ...(view && { view }) } }, context });
+    expect(dispatch.result?.data).toMatchObject(expected);
+    expect(await snapshot()).toEqual(before);
+  }
+  const download = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: 'quotes.pdf', arguments: { quoteId: quote.id } }, context });
+  expect(download.result?.data).toMatchObject({ authenticatedUrl: `${path}/pdf?disposition=inline` });
+  expect(await snapshot()).toEqual(before);
+  const response = await request(app).get(`${path}/pdf?disposition=inline`).expect(200).expect('Content-Type', /application\/pdf/);
+  const pdf = await getDocument({ data: new Uint8Array(response.body), useSystemFonts: true }).promise;
+  try {
+    const text = (await (await pdf.getPage(1)).getTextContent()).items.map(item => 'str' in item ? item.str : '').join(' ');
+    expect(text).toMatch(/Total\s+\$13\.80/);
+    expect(text).not.toContain('$99.00');
+  } finally { await pdf.destroy(); }
+  expect(await snapshot()).toEqual(before);
+
+  await request(app).patch(`${path}/editor-save`).send({ expectedRevision: before.row.revision, header: { label: 'Explicit save' }, lines: { create: [], update: [], delete: [] } }).expect(200);
+  const after = await snapshot();
+  expect(after.row).toMatchObject(totals);
+  expect(after.row.revision).toBeGreaterThan(before.row.revision);
+  expect(after.audits.length).toBeGreaterThan(before.audits.length);
+});
+
 describe("Quote customer snapshot contracts", () => {
   async function identity(organizationId: string, alwaysRequireProof = false) {
     const [customer] = await db.insert(customers).values({
@@ -115,6 +170,38 @@ describe("Quote customer snapshot contracts", () => {
     }).returning();
     return { customer, contact };
   }
+
+  test('staff composition prices draft creation and editor changes, and rolls back the actual save with its outer transaction', async () => {
+    const f = await fixture();
+    const { customer } = await identity(f.organization.id);
+    const ops = staffOperationsFor(f.app);
+    const actor = { organizationId: f.organization.id, userId: f.user.id, organizationRole: 'admin', permissions: [] };
+    const input = { customerId: customer.id, lines: [{ productId: f.product.id, width: 1, height: 1, quantity: 1, overridePriceCents: 1000, overrideReason: 'Reviewed staff total' }] };
+    const preview = await ops.preview('quotes.prepare_create', actor, input);
+    expect(preview.preview.details).toMatchObject({ totalCents: 1000 });
+    const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: ops });
+    const context = { scope: { organizationId: actor.organizationId, userId: actor.userId }, actor: { userId: actor.userId, organizationRole: 'admin', email: null }, permissions: ['assistant.internal_staff'], correlationId: randomUUID(), conversationId: randomUUID(), goal: 'quote', context: assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/quotes',pageTitle:'Quotes',capturedAt:new Date().toISOString(),unsavedChanges:false}) } as AssistantOperatorTrustedContext;
+    const proposal = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: 'quotes.prepare_create', arguments: input }, context });
+    expect(proposal.presentation?.cards).toEqual([expect.objectContaining({ kind: 'action_proposal', plan: expect.objectContaining({ action: 'native.reviewed_operation', operation: 'quotes.prepare_create' }) })]);
+    expect(await db.select({ id: quotes.id }).from(quotes).where(eq(quotes.organizationId, actor.organizationId))).toHaveLength(1);
+    expect(await db.select({ id: assistantQuoteIntakeSessions.id }).from(assistantQuoteIntakeSessions).where(eq(assistantQuoteIntakeSessions.organizationId, actor.organizationId))).toHaveLength(0);
+    const created = await request(f.app).post('/api/quotes').send(input);
+    expect(created.status).toBe(200);
+    const quoteId = created.body.data.id;
+    const edits = { quoteId, header: { customerNotes: 'Reviewed text' } };
+    const original = (await stored(quoteId)).quote;
+    await expect(db.transaction(async tx => {
+      const edit = await ops.preview('quotes.editor_save', actor, edits, tx);
+      expect(edit.preview.details.expectedRevision).toBe(original.revision);
+      await ops.execute('quotes.editor_save', actor, edits, tx);
+      throw new Error('rollback reviewed save');
+    })).rejects.toThrow('rollback reviewed save');
+    expect((await stored(quoteId)).quote.revision).toBe(original.revision);
+    const saved = await request(f.app).patch(`/api/quotes/${quoteId}/editor-save`).send({ changes: edits });
+    expect(saved.status).toBe(200);
+    expect((await stored(quoteId)).quote.customerNotes).toBe('Reviewed text');
+    await expect(ops.preview('quotes.editor_save', { ...actor, organizationRole: 'member' }, edits)).rejects.toMatchObject({ status: 404 });
+  });
 
   test.each([
     ["pickup", "1 Billing Lane", "Suite B", "Billing City", "IN", "46001"],
@@ -182,6 +269,127 @@ describe("Quote customer snapshot contracts", () => {
       })],
     };
   }
+
+  async function lifecycleFixture(){
+    const f=await fixture(), {customer}=await identity(f.organization.id);
+    const pass=(req:any,_res:any,next:any)=>{req.organizationId=f.organization.id;req.orgRole='admin';req.user={id:f.user.id,claims:{sub:f.user.id}};next();};
+    const actor={organizationId:f.organization.id,userId:f.user.id,organizationRole:'admin',permissions:['assistant.internal_staff']};
+    await db.insert(userOrganizations).values({organizationId:actor.organizationId,userId:actor.userId,role:'admin'});
+    await db.insert(organizationAiSettings).values({orgId:actor.organizationId,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+    const ops=staffOperationsFor(f.app),gw=createCleanCapabilityGateway({vision:false,staffOperations:ops});
+    async function prepare(op:string,args:Record<string,unknown>){
+      const {turn,context}=await saveNativeGoFixture(f.app,gw,actor,op,args), conversationId=turn.assistantMessage.conversationId;
+      const card=turn.assistantMessage.structuredCards?.map(c=>assistantStructuredCardSchema.parse(c)).find(c=>c.kind==='action_proposal');
+      if(!card || card.kind!=='action_proposal')throw Error('No immutable review');
+      const review=readNativeReview(card.plan,{...actor,conversationId,turnId:turn.turnId});
+      const confirmed=await runNativeReview(ops,actor,conversationId,turn.turnId,review,context);
+      if(confirmed.kind!=='prepared')throw Error('No confirmation');
+      expect(confirmed.plan.sanitizedArguments).toEqual(review);
+      expect(confirmed.plan.preview).toMatchObject({title:op,summary:review.snapshot.preview.summary,nativeReview:{operation:op,input:review.snapshot.input,details:review.snapshot.preview.details},sideEffects:review.snapshot.effects,affectedRecords:[]});
+      return async()=>{try{return await runNativeReview(ops,actor,conversationId,turn.turnId,review,context,{planId:confirmed.plan.id,expectedVersion:confirmed.plan.version,token:confirmed.token});}catch(error){throw Error(`${op}: ${String(error)}`);}};
+    }
+    return {f,customer,ops,actor,prepare,pass};
+  }
+
+  test('remaining quote lifecycle: native HTTP and persisted GO bind revision, list flags, copy state and rollback',async()=>{
+    const {f,customer,ops,actor,prepare}=await lifecycleFixture();
+    const form=staffPayload(f,customer.id);
+    const native=(await request(f.app).post('/api/quotes').send(form).expect(200)).body.data;
+    const chat=(await request(f.app).post('/api/quotes').send(form).expect(200)).body.data;
+    const denied={...actor,organizationRole:'member',userId:randomUUID()};
+    for(const op of ['quotes.delete','quotes.duplicate','quotes.header_update'])await expect(ops.preview(op,denied,{quoteId:chat.id,...(op==='quotes.duplicate'?{mode:'quote_only'}:op==='quotes.header_update'?{changes:{label:'no'}}:{})})).rejects.toMatchObject({status:404});
+    await expect(ops.preview('quotes.set_list_note',denied,{quoteId:chat.id,listLabel:'tenant annotation'})).resolves.toBeDefined();
+    await expect(ops.preview('quotes.revise',actor,{quoteId:chat.id})).rejects.toMatchObject({status:409});
+    const header={label:'Reviewed header',tags:['new','flag']}; const input={quoteId:chat.id,changes:header};
+    const rollback=async(op:string,i:Record<string,unknown>)=>expect(db.transaction(async tx=>{await ops.execute(op,actor,i,tx);throw Error('rollback proof');})).rejects.toThrow('rollback proof');
+    await rollback('quotes.header_update',input);
+    expect((await stored(chat.id)).quote.label).not.toBe(header.label);
+    const stale=await prepare('quotes.header_update',input);
+    await request(f.app).put(`/api/quotes/${chat.id}/list-note`).send({listLabel:'concurrent'}).expect(200);
+    await expect(stale()).rejects.toThrow(/stale|changed/i);
+    const save=await prepare('quotes.header_update',input);
+    await request(f.app).patch(`/api/quotes/${native.id}`).send(header).expect(200);await save();
+    expect((await stored(chat.id)).quote.label).toBe((await stored(native.id)).quote.label);
+    const put=await prepare('quotes.set_list_note',{quoteId:chat.id,listLabel:'Parity'});await put();
+    const note=await request(f.app).put(`/api/quotes/${native.id}/list-note`).send({listLabel:'Parity'}).expect(200);
+    expect(await ops.read('quotes.list_note',actor,{quoteId:chat.id})).toEqual({listLabel:note.body.listLabel});
+    const temporary={productId:f.product.id,quantity:1,width:1,height:1,description:'Temp comparison'};
+    const tmp=await prepare('quotes.temporary_line',temporary);
+    const tmpHttp=await request(f.app).post('/api/line-items/temp').set('Idempotency-Key',`${Date.now()}:${randomUUID()}`).send(temporary).expect(200);
+    await tmp();await tmp();const temporaryRows=await db.select().from(quoteLineItems).where(and(eq(quoteLineItems.createdByUserId,actor.userId),eq(quoteLineItems.isTemporary,true)));
+    expect(temporaryRows).toHaveLength(2);expect(temporaryRows.map(l=>Number(l.linePrice))).toEqual([Number(tmpHttp.body.data.linePrice),Number(tmpHttp.body.data.linePrice)]);
+    await db.delete(quoteLineItems).where(and(eq(quoteLineItems.createdByUserId,actor.userId),eq(quoteLineItems.isTemporary,true)));
+    const copies=async()=>db.select().from(quotes).where(and(eq(quotes.organizationId,actor.organizationId),eq(quotes.customerId,customer.id)));
+    for(const action of ['duplicate','revise']){
+      if(action==='revise'){
+        const tr={toState:'sent'};const go=await prepare('quotes.transition',{quoteId:chat.id,...tr});await rollback('quotes.transition',{quoteId:chat.id,...tr});await go();
+        await request(f.app).post(`/api/quotes/${native.id}/transition`).send(tr).expect(200);
+        await expect(ops.preview('quotes.transition',denied,{quoteId:chat.id,toState:'approved'})).rejects.toMatchObject({status:403});
+        for(const id of [native.id,chat.id])await request(f.app).post(`/api/quotes/${id}/transition`).send({toState:'approved'}).expect(200);
+      }
+      const args=action==='duplicate'?{mode:'quote_with_artwork'}:{};const start=await copies();
+      const go=await prepare(`quotes.${action}`,{quoteId:chat.id,...args});await rollback(`quotes.${action}`,{quoteId:chat.id,...args});expect(await copies()).toHaveLength(start.length);
+      const copy=await request(f.app).post(`/api/quotes/${native.id}/${action}`).send(args).expect(200);await go();await go();
+      const newRows=(await copies()).filter(q=>!start.some(s=>s.id===q.id));expect(newRows).toHaveLength(2);
+      const newChat=newRows.find(q=>q.id!==copy.body.id)!;
+      if(action==='duplicate'){
+        const staleDelete=await prepare('quotes.delete',{quoteId:newChat.id});
+        await db.execute(sql`insert into quote_internal_notes(organization_id,quote_id,note_text) values (${actor.organizationId},${newChat.id},'Concurrent annotation')`);
+        await expect(staleDelete()).rejects.toThrow(/stale|changed/i);
+      }
+      const del=await prepare('quotes.delete',{quoteId:newChat.id});await rollback('quotes.delete',{quoteId:newChat.id});
+      await del();await del();await request(f.app).delete(`/api/quotes/${copy.body.id}`).expect(200);expect(await copies()).toHaveLength(start.length);
+    }
+  });
+
+  test('original forms, conversion and delivery use mounted gateway review and transactional GO', async () => {
+    const {f,customer,ops,actor,prepare,pass}=await lifecycleFixture();
+    const {registerOrderRoutes}=await import('../routes/orders.routes');
+    await registerOrderRoutes(f.app,{isAuthenticated:pass,tenantContext:pass,isAdmin:pass,isAdminOrOwner:pass});
+    const {status:_ignored, ...form}=staffPayload(f,customer.id);
+    const create=await prepare('quotes.create_form',form);
+    const http=await request(f.app).post('/api/quotes').send(form).expect(200);
+    await create(); await create();
+    const rows=await db.select().from(quotes).where(and(eq(quotes.organizationId,actor.organizationId),eq(quotes.customerId,customer.id)));
+    expect(rows).toHaveLength(2);
+    const native=rows.find(q=>q.id===http.body.data.id)!, chat=rows.find(q=>q.id!==native.id)!;
+    expect(chat).toMatchObject({totalPrice:native.totalPrice,shippingCents:native.shippingCents,shipToName:native.shipToName,status:native.status});
+    const edit=(revision:number)=>({expectedRevision:revision,header:{label:'Parity edit'},lines:{create:[],update:[],delete:[]}});
+    await expect(ops.preview('quotes.editor_form',{...actor,organizationRole:'member'},{quoteId:chat.id,form:edit(chat.revision)})).rejects.toMatchObject({status:404});
+    const save=await prepare('quotes.editor_form',{quoteId:chat.id,form:edit(chat.revision)});
+    await request(f.app).patch(`/api/quotes/${native.id}/editor-save`).send(edit(native.revision)).expect(200);
+    await save();expect((await stored(chat.id)).quote.label).toBe((await stored(native.id)).quote.label);
+    const chatLine=(await stored(chat.id)).lines[0],nativeLine=(await stored(native.id)).lines[0];
+    const change={quoteId:chat.id,lineItemId:chatLine.id,changes:{description:'Reviewed individual line'}};
+    const lineGo=await prepare('quotes.line_update',change);
+    await expect(db.transaction(async tx=>{await ops.execute('quotes.line_update',actor,change,tx);throw Error('rollback line');})).rejects.toThrow('rollback line');
+    expect((await stored(chat.id)).lines[0].description).toBe(chatLine.description);
+    await request(f.app).delete(`/api/quotes/${native.id}/line-items/${chatLine.id}`).expect(404);
+    await request(f.app).patch(`/api/quotes/${native.id}/line-items/${nativeLine.id}`).send(change.changes).expect(200);
+    await lineGo();expect((await stored(chat.id)).lines[0].description).toBe((await stored(native.id)).lines[0].description);
+    const message={recipientEmail:'quote@example.test',attachPdf:false,subject:'Reviewed subject',body:'Synthetic content'};
+    const args={quoteId:chat.id,requestKey:randomUUID(),message};
+    const jobs=async()=>(await db.execute(sql`select id,status from quote_email_queue where quote_id=${chat.id}`)).rows;
+    const provider=jest.spyOn(emailService,'sendQuoteEmail').mockResolvedValue('mock-receipt');
+    try {
+      const go=await prepare('quotes.email',args);expect(await jobs()).toHaveLength(0);
+      await expect(db.transaction(async tx=>{await ops.execute('quotes.email',actor,args,tx);throw Error('rollback enqueue');})).rejects.toThrow('rollback enqueue');
+      expect(await jobs()).toHaveLength(0);await go();await go();
+      const queued=await jobs();expect(queued).toHaveLength(1);expect(provider).not.toHaveBeenCalled();
+      await Promise.all([deliverQueuedQuoteEmail(String(queued[0].id)),deliverQueuedQuoteEmail(String(queued[0].id))]);
+      expect(provider).toHaveBeenCalledTimes(1);
+      await request(f.app).post(`/api/quotes/${chat.id}/email`).set('Idempotency-Key',args.requestKey).send(message).expect(200);
+      expect(provider).toHaveBeenCalledTimes(1);
+    } finally { provider.mockRestore(); }
+    const conversion={quoteId:chat.id,poNumber:'reviewed-PO'};
+    await db.insert(stations).values(['prepress','design','roll','flatbed'].map(key=>({id:randomUUID(),organizationId:actor.organizationId,key,name:key,active:true})));
+    const convert=await prepare('quotes.convert_to_order',conversion);
+    await expect(db.transaction(async tx=>{await ops.execute('quotes.convert_to_order',actor,conversion,tx);throw Error('rollback conversion');})).rejects.toThrow('rollback conversion');
+    expect(await db.select().from(orders).where(eq(orders.quoteId,chat.id))).toHaveLength(0);
+    const order=await request(f.app).post(`/api/quotes/${native.id}/convert-to-order`).send({poNumber:conversion.poNumber}).expect(201);
+    await convert();await convert();
+    expect(await db.select().from(orders).where(eq(orders.quoteId,chat.id))).toEqual([expect.objectContaining({poNumber:conversion.poNumber,customerId:customer.id,total:order.body.data.order.total})]);
+  });
 
   test("mounted staff POST persists the draft and commercial fields with explicit Ship To precedence", async () => {
     const f = await fixture({ policy: "manual_requested_only", productDefault: true });
@@ -494,6 +702,56 @@ test("concurrent explicit Quote contact saves create only one non-primary contac
 });
 
 describe("normal Quote editor save on isolated PostgreSQL", () => {
+  test("reviewed native save commits; unreviewed line drift rolls back the entire edit", async () => {
+    const f = await fixture();
+    const prepare = (notes: string, quantity: number) => quoteEditorOperationService.prepare({
+      organizationId: f.organization.id, userId: f.user.id, conversationId: randomUUID(),
+      request: { quoteId: f.quote.id, header: { customerNotes: notes }, lines: { create:[], delete:[], update: [{ id: f.line.id, changes: { quantity } }] } },
+    });
+    const execute = (review: Awaited<ReturnType<typeof prepare>>) => quoteEditorOperationService.execute({
+      organizationId: f.organization.id, actorUserId: f.user.id, quoteId: f.quote.id,
+      quoteIntakeSessionId: review.quoteIntakeSessionId, proposalFingerprint: review.proposalFingerprint,
+      expectedQuoteFingerprint: review.expectedQuoteFingerprint,
+    });
+    const observer = new Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await observer.connect();
+    const snapshot = async () => (await observer.query(`SELECT to_jsonb(q) AS quote,
+      (SELECT jsonb_agg(l ORDER BY l.id) FROM quote_line_items l WHERE l.quote_id=q.id) AS lines,
+      (SELECT jsonb_agg(s ORDER BY s.id) FROM assistant_quote_intake_sessions s WHERE s.quote_id=q.id) AS proposals,
+      (SELECT jsonb_agg(a ORDER BY a.id) FROM audit_logs a WHERE a.organization_id=q.organization_id) AS audits
+      FROM quotes q WHERE q.id=$1`, [f.quote.id])).rows[0];
+    try {
+      // Start from a line with workflow and pricing snapshots written by the editor.
+      const seeded = await request(f.app).patch(`/api/quotes/${f.quote.id}/editor-save`).send({
+        expectedRevision: (await snapshot()).quote.revision, header: {},
+        lines: { create: [], delete: [], update: [{ id: f.line.id, data: lineData(f.product.id, { quantity: 4 }) }] },
+      });
+      expect(seeded.status).toBe(200);
+      const baseline = await snapshot();
+      const first = await prepare("Reviewed", 2);
+      await execute(first);
+      const committed = await snapshot();
+      expect(committed.quote.customer_notes).toBe("Reviewed");
+      expect(committed.quote.revision).toBeGreaterThan(first.expectedRevision);
+      expect(committed.lines).toMatchObject([{ id: f.line.id, quantity: 2 }]);
+      expect(committed.proposals).toMatchObject([{ id: first.quoteIntakeSessionId, status: "created" }]);
+      expect(committed.audits).toHaveLength(baseline.audits.length + 1);
+
+      const next = await prepare("Must not persist", 3);
+      const before = await snapshot();
+      expect(before.proposals).toContainEqual(expect.objectContaining({ id: next.quoteIntakeSessionId, status: "preview_ready" }));
+      const update = QuotesRepository.prototype.updateLineItem;
+      const drift = jest.spyOn(QuotesRepository.prototype, "updateLineItem").mockImplementation(function (this: QuotesRepository, id, data) {
+        return update.call(this, id, { ...data, description: "Not reviewed" });
+      });
+      try {
+        await expect(execute(next)).rejects.toMatchObject({ code: "QUOTE_READBACK_MISMATCH" });
+        expect(drift).toHaveBeenCalled();
+      } finally { drift.mockRestore(); }
+      expect(await snapshot()).toEqual(before);
+    } finally { await observer.end(); }
+  });
+
   test("required-option products reject premature draft creation but configured additions persist and reload", async () => {
     const f = await fixture();
     const treeJson = {

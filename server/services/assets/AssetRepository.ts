@@ -1,4 +1,6 @@
 import { db } from '../../db';
+import type { StaffOperationTransaction } from '../../operations';
+import { afterOperationalCommit } from '../operationalDependencyEvents';
 import { EPS_PREVIEW_UNSUPPORTED, isEpsArtwork, isVectorArtwork } from '@shared/artworkPreview';
 import { assets, assetVariants, assetLinks } from '../../../shared/schema';
 import { eq, and, inArray } from 'drizzle-orm';
@@ -68,9 +70,10 @@ export class AssetRepository {
    */
   async createAsset(
     organizationId: string,
-    data: Omit<InsertAsset, 'organizationId'>
+    data: Omit<InsertAsset, 'organizationId'>,
+    tx?: StaffOperationTransaction
   ): Promise<Asset> {
-    const [asset] = await db
+    const [asset] = await (tx ?? db)
       .insert(assets)
       .values({
         ...data,
@@ -85,7 +88,7 @@ export class AssetRepository {
       throw new Error('Failed to create asset');
     }
 
-    void import('../../workers/assetPreviewWorker')
+    const preview = () => import('../../workers/assetPreviewWorker')
       .then(({ triggerAssetPreviewGeneration }) => {
         triggerAssetPreviewGeneration(asset, 'asset-repository-create');
       })
@@ -93,6 +96,8 @@ export class AssetRepository {
         console.error('[AssetRepository] Failed to trigger asset preview generation:', error);
       });
 
+    if (tx) afterOperationalCommit(preview);
+    else void preview();
     return asset;
   }
 
@@ -196,9 +201,10 @@ export class AssetRepository {
     assetId: string,
     parentType: 'quote_line_item' | 'order' | 'order_line_item' | 'invoice' | 'note',
     parentId: string,
-    role: 'primary' | 'attachment' | 'proof' | 'reference' | 'other' = 'other'
+    role: 'primary' | 'attachment' | 'proof' | 'reference' | 'other' = 'other',
+    tx?: StaffOperationTransaction
   ): Promise<AssetLink> {
-    const [link] = await db
+    const [link] = await (tx ?? db)
       .insert(assetLinks)
       .values({
         organizationId,

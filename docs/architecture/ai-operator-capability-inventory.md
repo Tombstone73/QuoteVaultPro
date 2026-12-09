@@ -88,13 +88,15 @@ None.
 | ai.command.quotes.update_draft | mutation | unknown | command_plan_only | quotes.update_draft | assistant.quotes.update_draft | partial_or_indirect |
 | ai.command.quotes.convert_to_order | mutation | unknown | command_plan_only | quotes.convert_to_order | assistant.quotes.convert_to_order | partial_or_indirect |
 | ui.quotes.create_draft | mutation | page_and_route | operator_semantic_tool | quotes.create_draft | assistant.quotes.create_draft and assistant.internal_staff | shared_canonical_today |
-| ui.quotes.edit_and_lifecycle | mutation | page_and_route | command_plan_only | quotes.update_draft | staff role and tenant | partial_or_indirect |
+| ui.quotes.edit_and_lifecycle | mutation | page_and_route | operator_semantic_tool | quotes.update_draft | assistant.quotes.update_draft and assistant.internal_staff | partial_or_indirect |
 
 ### orders
 
 | Provisional capability | Mode | UI | AI | Tool / command | Permission | Parity |
 |---|---|---|---|---|---|---|
 | ai.read.orders.search | read | unknown | read_tool | orders.search | internal_staff | partial_or_indirect |
+| ai.read.orders.current_status | read | unknown | read_tool | orders.current_status | internal_staff | partial_or_indirect |
+| ai.read.orders.current_readiness | read | unknown | read_tool | orders.current_readiness | internal_staff | partial_or_indirect |
 | ai.read.orders.get_summary | read | unknown | read_tool | orders.get_summary | internal_staff | partial_or_indirect |
 | ai.read.orders.get_due_summary | read | unknown | read_tool | orders.get_due_summary | internal_staff | partial_or_indirect |
 | ai.command.orders.create | mutation | unknown | command_plan_only | orders.create | assistant.orders.create | partial_or_indirect |
@@ -118,10 +120,12 @@ None.
 | Provisional capability | Mode | UI | AI | Tool / command | Permission | Parity |
 |---|---|---|---|---|---|---|
 | ai.read.production.get_queue_summary | read | unknown | read_tool | production.get_queue_summary | internal_staff | partial_or_indirect |
+| ai.read.production.list_jobs | read | unknown | read_tool | production.list_jobs | internal_staff | partial_or_indirect |
 | ai.read.production.get_completed_jobs | read | unknown | read_tool | production.get_completed_jobs | internal_staff | partial_or_indirect |
 | ai.command.production.intake_line_items | mutation | unknown | command_plan_only | production.intake_line_items | assistant.production.intake_line_items | shared_canonical_today |
 | ai.command.production.send_to_prepress | mutation | unknown | command_plan_only | production.send_to_prepress | assistant.production.send_to_prepress | shared_canonical_today |
 | ai.command.production.update_job_status | mutation | unknown | command_plan_only | production.update_job_status | assistant.production.update_job_status | shared_canonical_today |
+| ai.command.production.complete_job | mutation | unknown | command_plan_only | production.complete_job | assistant.production.update_job_status | shared_canonical_today |
 | ai.command.production.add_job_note | mutation | unknown | command_plan_only | production.add_job_note | assistant.production.add_job_note | shared_canonical_today |
 | ui.production.manage_jobs | mutation | page_and_route | command_plan_only | — | authenticated_tenant_user (UI); reviewed GO command subset (AI) | partial_or_indirect |
 
@@ -135,6 +139,7 @@ None.
 | ai.command.fulfillment.create_pickup_ticket | mutation | unknown | command_plan_only | fulfillment.create_pickup_ticket | assistant.fulfillment.create_pickup_ticket | shared_canonical_today |
 | ai.command.fulfillment.record_pickup | mutation | unknown | command_plan_only | fulfillment.record_pickup | assistant.fulfillment.record_pickup | shared_canonical_today |
 | ai.command.fulfillment.add_note | mutation | unknown | command_plan_only | fulfillment.add_note | assistant.fulfillment.add_note | shared_canonical_today |
+| ai.command.fulfillment.adjust_physical_readiness | mutation | unknown | command_plan_only | fulfillment.adjust_physical_readiness | assistant.fulfillment.add_note | shared_canonical_today |
 | ui.fulfillment.manage_orders_shipments_pickups | mutation | page_and_route | command_plan_only | — | authenticated_tenant_user (UI); reviewed GO command subset (AI) | partial_or_indirect |
 
 ### invoicing
@@ -151,6 +156,8 @@ None.
 
 | Provisional capability | Mode | UI | AI | Tool / command | Permission | Parity |
 |---|---|---|---|---|---|---|
+| ai.command.purchasing.attach_vendor_document | mutation | unknown | command_plan_only | purchasing.attach_vendor_document | assistant.purchasing.attach_vendor_document | partial_or_indirect |
+| ai.command.purchasing.create_draft_from_vendor_document | mutation | unknown | command_plan_only | purchasing.create_draft_from_vendor_document | assistant.purchasing.create_draft_from_vendor_document | partial_or_indirect |
 | ai.command.payments.record_manual_payment | mutation | unknown | command_plan_only | payments.record_manual_payment | assistant.payments.record_manual_payment | shared_canonical_today |
 | ai.command.payments.add_payment_note | mutation | unknown | command_plan_only | payments.add_payment_note | assistant.payments.add_payment_note | shared_canonical_today |
 | ui.payments.record_and_manage | mutation | page_and_route | command_plan_only | — | authenticated_tenant_user (UI); reviewed GO command subset (AI) | partial_or_indirect |
@@ -189,6 +196,15 @@ None.
 | ai.command.materials.assign_family | mutation | unknown | command_plan_only | materials.assign_family | assistant.materials.assign_family | partial_or_indirect |
 | ui.materials.manage_inventory | mutation | page_and_route | none | — | owner_or_admin | ui_supported_ai_adapter_missing |
 
+### purchasing
+
+| Provisional capability | Mode | UI | AI | Tool / command | Permission | Parity |
+|---|---|---|---|---|---|---|
+| ai.read.vendors.search | read | unknown | read_tool | vendors.search | internal_staff | partial_or_indirect |
+| ai.read.vendors.get | read | unknown | read_tool | vendors.get | internal_staff | partial_or_indirect |
+| ai.read.purchase_orders.search | read | unknown | read_tool | purchase_orders.search | finance_read | partial_or_indirect |
+| ai.read.purchase_orders.get | read | unknown | read_tool | purchase_orders.get | finance_read | partial_or_indirect |
+
 ### settings_permissions
 
 | Provisional capability | Mode | UI | AI | Tool / command | Permission | Parity |
@@ -207,4 +223,4 @@ None.
 
 | Provisional capability | Mode | UI | AI | Tool / command | Permission | Parity |
 |---|---|---|---|---|---|---|
-| ai.public_research | read | none | provider_native_tool | — | assistant_enabled_and_provider_capability | partial_or_indirect |
+| ai.public_research | read | none | none | — | not_available | deliberately_ai_ineligible |

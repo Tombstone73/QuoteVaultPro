@@ -3,6 +3,7 @@ import { randomUUID } from "crypto";
 import { buildArtworkAllocationStatus } from "@shared/artworkAllocation";
 import { lineItemArtwork, lineItemFiles, orderAttachments, orderAuditLog, orderLineItems, orders } from "@shared/schema";
 import { db } from "../../db";
+import type { StaffOperationTransaction } from '../../operations';
 
 export class ArtworkSetOperationError extends Error {
   constructor(message: string, readonly statusCode = 400, readonly code = "ARTWORK_SET_INVALID") {
@@ -33,7 +34,7 @@ function newArtworkSetId() {
   return `artwork-set:${randomUUID()}`;
 }
 
-async function resolveArtworkSetMembers(tx: any, input: ApplyArtworkSetInput) {
+export async function resolveArtworkSetMembers(tx: any, input: ApplyArtworkSetInput) {
   const requestedIds = Array.from(new Set(input.artworkIds.map((id) => String(id).trim()).filter(Boolean)));
   if (requestedIds.length === 0) {
     throw new ArtworkSetOperationError("Select at least one production artwork file.");
@@ -178,17 +179,18 @@ async function applyArtworkSetInTransaction(tx: any, input: ApplyArtworkSetInput
   return { productionGroupId: groupId, productionQuantity, allocation, artworkIds: canonicalIds };
 }
 
-export async function createArtworkSet(input: ApplyArtworkSetInput) {
-  if (input.artworkIds.length < 2) {
+export async function createArtworkSet(input: ApplyArtworkSetInput, transaction?: StaffOperationTransaction) {
+  if (new Set(input.artworkIds).size < 2) {
     throw new ArtworkSetOperationError("Select two or more files to group as the same finished output.");
   }
+  if (transaction) return applyArtworkSetInTransaction(transaction, input);
   return db.transaction((tx) => applyArtworkSetInTransaction(tx, input));
 }
 
-export async function updateArtworkSetQuantity(input: Omit<ApplyArtworkSetInput, "artworkIds" | "productionGroupId"> & { productionGroupId: string }) {
+export async function updateArtworkSetQuantity(input: Omit<ApplyArtworkSetInput, "artworkIds" | "productionGroupId"> & { productionGroupId: string }, transaction?: StaffOperationTransaction) {
   const groupId = input.productionGroupId.trim();
   if (!groupId) throw new ArtworkSetOperationError("Artwork Set not found.", 404, "ARTWORK_SET_NOT_FOUND");
-  return db.transaction(async (tx) => {
+  const run = async (tx: StaffOperationTransaction) => {
     const members = await tx.select({ id: lineItemArtwork.id }).from(lineItemArtwork).where(and(
       eq(lineItemArtwork.organizationId, input.organizationId),
       eq(lineItemArtwork.orderId, input.orderId),
@@ -198,5 +200,6 @@ export async function updateArtworkSetQuantity(input: Omit<ApplyArtworkSetInput,
     ));
     if (members.length === 0) throw new ArtworkSetOperationError("Artwork Set not found.", 404, "ARTWORK_SET_NOT_FOUND");
     return applyArtworkSetInTransaction(tx, { ...input, artworkIds: members.map((member: any) => member.id), productionGroupId: groupId });
-  });
+  };
+  return transaction ? run(transaction) : db.transaction(run);
 }

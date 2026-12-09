@@ -48,7 +48,6 @@ function render(props: Partial<React.ComponentProps<typeof AssistantConversation
     conversations: [conversation("conversation-1", "Original title")],
     archivedConversations: [conversation("conversation-2", "Archived chat", "archived")],
     activeConversationId: "conversation-1",
-    onCreate: jest.fn(),
     onSelect: jest.fn(),
     onRename: jest.fn(async () => undefined),
     onArchive: jest.fn(async () => undefined),
@@ -130,14 +129,13 @@ describe("assistant conversation management", () => {
     act(() => view.root.unmount());
   });
 
-  it("collapses to a compact persisted rail while keeping New chat available", async () => {
+  it("collapses to a compact persisted rail", async () => {
     const view = render();
     const rail = view.container.querySelector('[aria-label="Assistant conversations"]') as HTMLElement;
     const collapse = view.container.querySelector('[aria-label="Collapse conversations"]') as HTMLButtonElement;
     await act(async () => collapse.click());
     expect(rail.className).toContain("w-12");
     expect(view.container.querySelector('[data-testid="assistant-conversation-list"]')).toBeNull();
-    expect(view.container.querySelector('[aria-label="New chat"]')).toBeTruthy();
     expect(window.localStorage.getItem("titan.assistant.conversations.collapsed")).toBe("true");
     act(() => view.root.unmount());
 

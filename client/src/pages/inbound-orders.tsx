@@ -9841,6 +9841,7 @@ export default function InboundOrdersPage() {
     if (inboundEmailFeatureDisabled || inboundEmailPullPaused || pullLatestEmailsMutation.isPending) return;
     try {
       const result = await pullLatestEmailsMutation.mutateAsync();
+      if('pending' in result){toast({title:'Email pull queued',description:'Import progress will update as the mailbox finishes.'});return;}
       toast({
         title: "Email pull complete",
         description: `${result.summary.created} created, ${result.summary.skippedDuplicates} duplicate(s) skipped, ${result.summary.ignored} ignored, ${result.summary.failed} failed.`,

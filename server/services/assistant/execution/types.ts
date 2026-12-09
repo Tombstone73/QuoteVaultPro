@@ -40,6 +40,8 @@ export interface ExecutionAffectedRecord {
 }
 
 export interface ExecutionPlanPreview {
+  nativeReview?: {operation: string; input: Record<string, unknown>; details: Record<string, unknown>; revision?: string; humanChallenge?: import('@shared/nativeHumanChallenge').NativeHumanChallenge};
+  purchasingReview?: {label:string; value:string}[];
   title: string;
   summary: string;
   sideEffects: readonly string[];
@@ -230,6 +232,7 @@ export interface ExecutionConfirmationRecord {
 }
 
 export interface ExecutionStepResult {
+  commandVersion?: string;
   commandName: string;
   status: "succeeded" | "failed" | "skipped";
   summary: string;
@@ -242,6 +245,8 @@ export interface ExecutionCommandResult {
   steps: readonly ExecutionStepResult[];
   /** Bounded post-execution presentation data. This never feeds another command. */
   details?: {
+    purchaseOrder?: {action:string; number:string; href:string};
+    purchasing?: { outcome: "associated" | "created" | "duplicate"; purchaseOrderId: string; poNumber: string; documentId: string };
     quote?: { id: string; displayNumber: string; totalCents: number; sourceLink: string };
     order?: { id: string; displayNumber: string; sourceLink: string };
     productDraft?: { id: string; name: string; sourceLink: string; pbv2TreeVersionId?: string; inactive?: boolean; published?: boolean };

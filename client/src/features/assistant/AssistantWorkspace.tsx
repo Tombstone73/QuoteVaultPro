@@ -1,17 +1,18 @@
 import * as React from "react";
+import MarkdownIt from "markdown-it";
 import { Bot, Expand, Maximize2, Minus, PanelBottom, PanelLeft, PanelRight, RefreshCw, Send, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
-import { useArchiveAssistantConversations, useAssistantConversation, useAssistantConversationPlans, useAssistantConversations, useCancelAssistantPlan, useCancelAssistantReportResolution, useCanonicalProductIntentInteraction, useConfirmAssistantQuoteInternalNote, useCreateAssistantConversation, useCreateAssistantExecutionPlan, useSelectAssistantReportResolution, useSubmitAssistantOrderOptionSelections, useUpdateAssistantConversation } from "@/hooks/useAssistantApi";
+import { useArchiveAssistantConversations, useAssistantConversation, useAssistantConversationPlans, useAssistantConversations, useCancelAssistantPlan, useConfirmAssistantQuoteInternalNote, useCreateAssistantConversation, useCreateAssistantExecutionPlan, useUpdateAssistantConversation } from "@/hooks/useAssistantApi";
 import { useAssistantWorkspace } from "./AssistantWorkspaceProvider";
+import { useConversationSelection } from "./useConversationSelection";
 import type { AssistantPresentation } from "./types";
 import type { AssistantContextEnvelope } from "./types";
 import type { AssistantStructuredCard } from "@shared/assistantContracts";
 import { formatAssistantDisplayValue } from "@shared/assistantDisplay";
 import { formatCustomerPoReference } from "@shared/quoteProposalPresentation";
+import { isPurchasingCommand } from "@shared/purchasingAssistantCommands";
 import { AssistantPlanCard, AssistantProductDraftProposalCard, AssistantProductPricingProposalCard, AssistantQuoteDraftProposalCard, AssistantQuoteNoteProposalCard, toAssistantPlanCardModel, toAssistantProductDraftProposal, toAssistantProductPricingProposal, toAssistantQuoteDraftProposal, toAssistantQuoteNoteProposal } from "./AssistantPlanCard";
 import { AssistantProductManagementCardView, toAssistantProductManagementCard } from "./AssistantProductManagementCards";
 import { ConfigurableProductConfirmationCardView, toConfigurableProductConfirmation, toConfigurableProductProposal } from "./AssistantConfigurableProductCards";
@@ -21,9 +22,10 @@ import { assistantComposerHelper, assistantConversationLabel, visibleAssistantCo
 import { AssistantFloatingFrame } from "./AssistantFloatingFrame";
 import { useAssistantConversationScroll } from "./useAssistantConversationScroll";
 import { AssistantConversationSidebar } from "./AssistantConversationManagement";
-import { AssistantWorkingIndicator, resolveAssistantWorkingState } from "./AssistantWorkingIndicator";
+import { AssistantWorkingIndicator, resolveAssistantWorkingState, TurnElapsed } from "./AssistantWorkingIndicator";
 import { AssistantComposerInputs, AssistantImagePreviews } from "./AssistantComposerInputs";
-import type { AssistantDraftImage } from "./useAssistantDraftImages";
+import { assistantImageUrl, type AssistantDraftImage } from "./useAssistantDraftImages";
+import { apiFetchBlob, apiRequest, ApiRequestError } from "@/lib/queryClient";
 import type { AssistantResponseState } from "@shared/assistantContracts";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
 
@@ -35,6 +37,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function isPurchasingClarification(card: AssistantStructuredCard) {
+  return card.kind === "missing_information" && card.details?.reviewKind === "vendor_purchasing" && !card.plan;
+}
+
+function PurchasingOriginal({ conversationId, attachmentId, fileName }: { conversationId: string; attachmentId: string; fileName: string }) {
+  const [failed, setFailed] = React.useState(false);
+  async function download() {
+    try {
+      const blob = await apiFetchBlob(assistantImageUrl(conversationId, attachmentId), { method: "GET" });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob); link.download = fileName; link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
+      setFailed(false);
+    } catch { setFailed(true); }
+  }
+  return <><button type="button" className="text-primary underline" onClick={download}>Download original: {fileName}</button>{failed && <p role="alert">Original unavailable. Do not verify until you can compare it.</p>}</>;
+}
+
+function clarificationView(card: AssistantStructuredCard) {
+  if (card.kind !== "missing_information" || card.plan) return null;
+  const purchasing = isPurchasingClarification(card);
+  const missing = Array.isArray(card.details?.missing) ? card.details.missing.filter((item): item is string => !!text(item)) : [];
+  const parameters = card.details?.parameters;
+  const rows = (purchasing && Array.isArray(parameters) ? parameters : []).flatMap(row => {
+    if (!isRecord(row)) return [];
+    const label = text(row.label), value = text(row.value);
+    return label && value ? [{ label, value }] : [];
+  });
+  const question = purchasing ? text(card.details?.question) ?? rows.find(row => row.label === "Still needed")?.value : missing[0] && `Still needed: ${missing[0]}`;
+  const incomplete = purchasing && (!Array.isArray(parameters) || !rows.length || rows.length !== parameters.length);
+  const unverified = rows.some(row => row.label === "Transcription" && row.value.startsWith("Unverified"));
+  return purchasing || question ? { purchasing, question, incomplete, unverified, rows, missing } : null;
 }
 
 function diagnosticLabel(card: AssistantStructuredCard): string {
@@ -67,31 +103,48 @@ function actionErrorMessage(error: unknown, fallback: string) {
 
 /** A typed "yes" can only consume the one server-issued confirmation token
  * for the exact pending pickup plan. It never creates or selects a command. */
-export function pendingPickupConfirmationForReply(message: string, executionPlans: Record<string, { turnId: string; plan: unknown; confirmationToken: string | null }>) {
-  if (!/^\s*(?:yes|yep|yeah|confirm|confirmed|correct)\b[\s.!]*$/i.test(message)) return null;
-  const candidates = Object.values(executionPlans).flatMap((entry) => {
-    const plan = isRecord(entry.plan) ? entry.plan : null;
-    const planId = text(plan?.id);
-    const action = text(plan?.action);
-    const expectedPlanVersion = typeof plan?.planVersion === "number" ? plan.planVersion : null;
-    return planId && action === "fulfillment.record_pickup" && plan?.status === "awaiting_confirmation" && expectedPlanVersion !== null && entry.confirmationToken
-      ? [{ planId, expectedPlanVersion, confirmationToken: entry.confirmationToken }]
-      : [];
-  });
-  return candidates.length === 1 ? candidates[0]! : null;
-}
-
 export function responsePresentationForCards(presentation: AssistantResponsePresentation | undefined): AssistantResponsePresentation {
   return presentation === "collection" || presentation === "record_summary" || presentation === "analytical" || presentation === "proposed_action" || presentation === "execution_result" || presentation === "diagnostic"
     ? presentation
     : "conversational";
 }
 
-function SourceActions({ sources }: { sources: Array<{ href: string; label: string }> }) {
-  const uniqueSources = Array.from(new Map(sources.map((source) => [source.href, source])).values());
-  if (!uniqueSources.length) return null;
-  return <div className="mt-3 flex flex-wrap gap-x-3 gap-y-1 text-sm">
-    {uniqueSources.map((source) => <a key={`${source.href}-${source.label}`} className="font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" href={source.href}>{source.label}</a>)}
+/** Source metadata belongs to the reply, even when several operations return
+ * the same record. Walk only presented card details, never proposal internals. */
+function replySourceLinks(cards: AssistantStructuredCard[]): AssistantSourceLink[] {
+  const found: Array<AssistantSourceLink | null> = [];
+  const visitDetails = (value: unknown, depth: number) => {
+    if (depth > 8) return;
+    if (Array.isArray(value)) { value.forEach(item => visitDetails(item, depth + 1)); return; }
+    if (!isRecord(value)) return;
+    for (const [key, item] of Object.entries(value)) {
+      if (key === "sourceLinks" || key === "sources") {
+        if (Array.isArray(item)) found.push(...item.map(sourceLink));
+      } else if (key === "sourceLink" || key.endsWith("SourceLink")) {
+        found.push(sourceLink(item));
+      } else {
+        visitDetails(item, depth + 1);
+      }
+    }
+  };
+  for (const card of cards) {
+    if (card.kind === "source") found.push(...card.sources.map(sourceLink));
+    if ("sourceLinks" in card) found.push(...card.sourceLinks.map(sourceLink));
+    if ("details" in card) visitDetails(card.details, 0);
+  }
+  return uniqueLinks(found).filter(link => /^\/(?![\\/])/.test(link.href));
+}
+
+export function AssistantReplySources({ cards }: { cards: AssistantStructuredCard[] }) {
+  const [expanded, setExpanded] = React.useState(false);
+  const listId = React.useId();
+  const sources = replySourceLinks(cards);
+  if (!sources.length) return null;
+  const labelCounts = new Map<string, number>();
+  sources.forEach(source => labelCounts.set(source.label, (labelCounts.get(source.label) ?? 0) + 1));
+  return <div className="text-[11px] text-muted-foreground">
+    <button type="button" className="font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-expanded={expanded} aria-controls={expanded ? listId : undefined} onClick={() => setExpanded(value => !value)}>Sources ({sources.length})</button>
+    {expanded ? <ul id={listId} className="mt-1 space-y-0.5 text-xs">{sources.map(source => <li key={source.href}><a href={source.href} className="text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{source.label}{(labelCounts.get(source.label) ?? 0) > 1 ? <span className="ml-1 text-muted-foreground">{source.href}</span> : null}</a></li>)}</ul> : null}
   </div>;
 }
 
@@ -120,35 +173,13 @@ function AnalyticalDetails({ details }: { details: unknown }) {
   })}</div>;
 }
 
-type SuggestedPrompt = { id: string; label: string; prompt: string; presentationPriority: number };
-
-function suggestedPrompts(details: unknown): SuggestedPrompt[] {
-  if (!isRecord(details) || !Array.isArray(details.suggestedPrompts)) return [];
-  return details.suggestedPrompts.flatMap((candidate) => {
-    if (!isRecord(candidate)) return [];
-    const id = text(candidate.id);
-    const label = text(candidate.label);
-    const prompt = text(candidate.prompt);
-    const priority = numericValue(candidate.presentationPriority);
-    return id && label && prompt && priority !== null ? [{ id, label, prompt, presentationPriority: priority }] : [];
-  }).sort((left, right) => left.presentationPriority - right.presentationPriority).slice(0, 4);
-}
-
-function SuggestedPromptChips({ details, onSubmit }: { details: unknown; onSubmit?: (prompt: string) => void }) {
-  const prompts = suggestedPrompts(details);
-  if (!prompts.length || !onSubmit) return null;
-  return <div className="mt-3 flex flex-wrap gap-2" aria-label="Suggested follow-up questions">
-    {prompts.map((suggestion) => <Button key={suggestion.id} type="button" variant="outline" size="sm" className="h-auto min-h-8 whitespace-normal px-2.5 py-1.5 text-left text-xs" onClick={() => onSubmit(suggestion.prompt)}>{suggestion.label}</Button>)}
-  </div>;
-}
-
 function formatSquareFeet(value: unknown): string | null {
   const squareFeet = numericValue(value);
   return squareFeet === null ? null : `${new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(squareFeet)} finished sq ft`;
 }
 
-function OperationalOrderSummaryDetails({ details, sources, onSubmitSuggestion }: { details: unknown; sources: Array<{ href: string; label: string }>; onSubmitSuggestion?: (prompt: string) => void }) {
-  if (!isRecord(details) || !isRecord(details.operational)) return <><SourceActions sources={sources} /><SuggestedPromptChips details={details} onSubmit={onSubmitSuggestion} /></>;
+function OperationalOrderSummaryDetails({ details }: { details: unknown }) {
+  if (!isRecord(details) || !isRecord(details.operational)) return null;
   const operational = details.operational;
   const lineItems = Array.isArray(operational.lineItems) ? operational.lineItems.filter(isRecord) : [];
   const production = isRecord(operational.production) ? operational.production : null;
@@ -177,27 +208,21 @@ function OperationalOrderSummaryDetails({ details, sources, onSubmitSuggestion }
       return <div key={`${sequence}-${label}-${index}`} className="px-3 py-2.5 text-sm"><p className="font-medium">Line {sequence} · {label}</p><p className="mt-0.5 text-xs text-muted-foreground">{[product, pieces === null ? null : `${new Intl.NumberFormat().format(pieces)} ordered pieces`, size, formatSquareFeet(line.finishedSquareFeet), sidedness === "unavailable" ? "Sidedness unavailable" : sidedness ? formatAssistantDisplayValue(sidedness) : null, stationsForLine.length ? stationsForLine.join(", ") : null].filter(Boolean).join(" · ")}</p></div>;
     })}</div></section> : null}
     {production ? <section className="rounded-lg border border-border/60 bg-card/30 px-3 py-2.5 text-sm"><p className="font-medium">Production</p><p className="mt-0.5 text-xs text-muted-foreground">{[`${numericValue(production.totalJobs) ?? 0} jobs`, `${numericValue(production.queuedJobs) ?? 0} queued`, `${numericValue(production.inProductionJobs) ?? 0} in production`, `${numericValue(production.completedJobs) ?? 0} completed`].join(" · ")}</p>{stations.length ? <p className="mt-1 text-xs text-muted-foreground">{stations.map((station) => `${text(station.stationLabel) ?? "Station"}: ${numericValue(station.jobCount) ?? 0}`).join(" · ")}</p> : null}{printProgressWarning ? <p className="mt-1 text-xs text-muted-foreground">{printProgressWarning}</p> : null}</section> : null}
-    <SourceActions sources={sources} />
-    <SuggestedPromptChips details={details} onSubmit={onSubmitSuggestion} />
   </div>;
 }
 
-function CustomerProductSalesDetails({ details, sources }: { details: unknown; sources: Array<{ href: string; label: string }> }) {
-  if (!isRecord(details)) return <SourceActions sources={sources} />;
+function CustomerProductSalesDetails({ details }: { details: unknown }) {
+  if (!isRecord(details)) return null;
   const rows = Array.isArray(details.rows) ? details.rows.filter(isRecord) : [];
-  if (!rows.length) return <SourceActions sources={sources} />;
+  if (!rows.length) return null;
   const money = (value: unknown) => typeof value === "number" ? new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format(value / 100) : "—";
-  return <div className="mt-3 space-y-2"><div className="overflow-x-auto rounded-lg border border-border/60 bg-card/30"><table className="w-full text-left text-sm"><thead className="border-b text-xs text-muted-foreground"><tr><th className="px-3 py-2">Product</th><th className="px-3 py-2 text-right">Revenue</th><th className="px-3 py-2 text-right">Qty.</th><th className="px-3 py-2 text-right">Invoices</th></tr></thead><tbody>{rows.slice(0, 25).map((row, index) => <tr key={`${text(row.label) ?? "product"}-${index}`} className="border-b last:border-0"><td className="px-3 py-2 font-medium">{text(row.label) ?? "Unnamed product"}</td><td className="px-3 py-2 text-right tabular-nums">{money(row.revenueCents)}</td><td className="px-3 py-2 text-right tabular-nums">{typeof row.quantity === "number" ? row.quantity : "—"}</td><td className="px-3 py-2 text-right tabular-nums">{typeof row.invoiceCount === "number" ? row.invoiceCount : "—"}</td></tr>)}</tbody></table></div>{Array.isArray(details.warnings) ? <p className="text-xs text-muted-foreground">{details.warnings.filter((warning): warning is string => typeof warning === "string").join(" ")}</p> : null}<SourceActions sources={sources} /></div>;
+  return <div className="mt-3 space-y-2"><div className="overflow-x-auto rounded-lg border border-border/60 bg-card/30"><table className="w-full text-left text-sm"><thead className="border-b text-xs text-muted-foreground"><tr><th className="px-3 py-2">Product</th><th className="px-3 py-2 text-right">Revenue</th><th className="px-3 py-2 text-right">Qty.</th><th className="px-3 py-2 text-right">Invoices</th></tr></thead><tbody>{rows.slice(0, 25).map((row, index) => <tr key={`${text(row.label) ?? "product"}-${index}`} className="border-b last:border-0"><td className="px-3 py-2 font-medium">{text(row.label) ?? "Unnamed product"}</td><td className="px-3 py-2 text-right tabular-nums">{money(row.revenueCents)}</td><td className="px-3 py-2 text-right tabular-nums">{typeof row.quantity === "number" ? row.quantity : "—"}</td><td className="px-3 py-2 text-right tabular-nums">{typeof row.invoiceCount === "number" ? row.invoiceCount : "—"}</td></tr>)}</tbody></table></div>{Array.isArray(details.warnings) ? <p className="text-xs text-muted-foreground">{details.warnings.filter((warning): warning is string => typeof warning === "string").join(" ")}</p> : null}</div>;
 }
 
 /** Dedicated UI for a paused analytical report. The card treats every value
  * as presentation text; selection sends only the opaque candidate ID and the
  * optimistic resolution version back to the server. */
 function CustomerResolutionSelectionCard({ card }: { card: AssistantStructuredCard }) {
-  const [selectedCandidateId, setSelectedCandidateId] = React.useState<string | null>(null);
-  const [cancelled, setCancelled] = React.useState(false);
-  const selectResolution = useSelectAssistantReportResolution();
-  const cancelResolution = useCancelAssistantReportResolution();
   const rawCard = card as unknown as Record<string, unknown>;
   const details = isRecord(rawCard.details) ? rawCard.details : null;
   const resolution = details && isRecord(details.resolution)
@@ -209,9 +234,7 @@ function CustomerResolutionSelectionCard({ card }: { card: AssistantStructuredCa
       : null;
   const resolutionId = text(resolution?.resolutionId);
   const version = numericValue(resolution?.version);
-  const status = text(resolution?.status) ?? "awaiting_entity_resolution";
   const candidates: Record<string, unknown>[] = Array.isArray(resolution?.candidates) ? resolution.candidates.filter(isRecord) : [];
-  const isSelectable = !cancelled && status === "awaiting_entity_resolution" && Boolean(resolutionId) && version !== null;
   if (!resolutionId || version === null || !candidates.length) return null;
 
   return <section className="rounded-xl border border-border/70 bg-card/45 px-3 py-3 text-sm shadow-sm" data-testid="assistant-customer-resolution-card">
@@ -231,67 +254,36 @@ function CustomerResolutionSelectionCard({ card }: { card: AssistantStructuredCa
             : null;
         const relatedContacts = Array.isArray(candidate.relatedContactNames) ? candidate.relatedContactNames.map(text).filter((name: string | null): name is string => Boolean(name)) : [];
         if (!candidateId) return null;
-        const pending = selectResolution.isPending && selectedCandidateId === candidateId;
         return <div key={candidateId} className="rounded-lg border border-border/60 bg-background/30 px-3 py-2.5">
           <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><p className="font-medium">{companyName}</p><p className="mt-0.5 text-xs text-muted-foreground">{[companyStatus, location].filter(Boolean).join(" · ")}</p></div></div>
           {reason ? <p className="mt-1 text-xs text-muted-foreground">{reason}</p> : null}
           {relatedContacts.length ? <p className="mt-1 text-xs text-muted-foreground">Related contacts: {relatedContacts.join(", ")}</p> : null}
           <div className="mt-2 flex flex-wrap gap-2">
-            <Button type="button" size="sm" disabled={!isSelectable || Boolean(selectedCandidateId) || selectResolution.isPending} onClick={() => {
-              setSelectedCandidateId(candidateId);
-              selectResolution.mutate({ resolutionId, candidateId, expectedVersion: version }, { onError: () => setSelectedCandidateId(null) });
-            }}>{pending ? "Selecting…" : selectedCandidateId ? "Selected" : "Select company"}</Button>
             {companyLink ? <Button asChild type="button" size="sm" variant="outline"><a href={companyLink.href}>Open company</a></Button> : null}
           </div>
         </div>;
       })}
     </div>
-    {isSelectable ? <Button type="button" size="sm" variant="ghost" className="mt-2 text-muted-foreground" disabled={cancelResolution.isPending || Boolean(selectedCandidateId)} onClick={() => {
-      setCancelled(true);
-      cancelResolution.mutate({ resolutionId, expectedVersion: version }, { onError: () => setCancelled(false) });
-    }}>{cancelResolution.isPending ? "Cancelling…" : "Cancel report"}</Button> : null}
-    {!isSelectable || selectedCandidateId ? <p className="mt-3 text-xs text-muted-foreground">{selectedCandidateId || status === "resuming" ? "Continuing the saved report…" : status === "resumed" ? "Report continued." : "This selection is no longer available."}</p> : null}
   </section>;
 }
 
-function OrderOptionSelectionCard({ card, conversationId, context }: { card: AssistantStructuredCard; conversationId: string | null; context: AssistantContextEnvelope }) {
-  const submitSelection = useSubmitAssistantOrderOptionSelections();
+function OrderOptionSelectionCard({ card }: { card: AssistantStructuredCard }) {
   const raw = card as unknown as Record<string, unknown>;
   const details = isRecord(raw.details) ? raw.details : null;
   const payload = details && isRecord(details.orderOptionSelection) ? details.orderOptionSelection : null;
-  const sessionId = text(payload?.orderIntakeSessionId); const productId = text(payload?.productId); const productName = text(payload?.productName); const treeId = text(payload?.pbv2TreeVersionId);
-  const expectedIntakeVersion = text(payload?.expectedIntakeVersion);
+  const productName = text(payload?.productName);
   const quantity = numericValue(payload?.quantity); const dimensions = isRecord(payload?.dimensions) ? payload.dimensions : null;
   const width = numericValue(dimensions?.widthIn); const height = numericValue(dimensions?.heightIn); const unit = text(dimensions?.unit) ?? "in";
   const groups = Array.isArray(payload?.groups) ? payload.groups.filter(isRecord) : [];
-  const [values, setValues] = React.useState<Record<string, string>>({});
-  const [useDefaults, setUseDefaults] = React.useState(false);
-  if (!conversationId || !sessionId || !productId || !productName || !treeId || !groups.length) return null;
-  const complete = groups.every((group) => Boolean(values[text(group.nodeId) ?? ""]));
-  const locked = submitSelection.isPending || submitSelection.isSuccess || !expectedIntakeVersion;
-  const submit = (selected = values) => {
-    if (locked || !expectedIntakeVersion) return;
-    submitSelection.mutate({ conversationId, orderIntakeSessionId: sessionId, expectedIntakeVersion, ...(Number.isInteger(payload?.lineIndex) ? { lineIndex: Number(payload?.lineIndex) } : {}), productId, pbv2TreeVersionId: treeId, selections: Object.entries(selected).map(([nodeId, valueId]) => ({ nodeId, valueId })), useRemainingDefaults: useDefaults, context });
-  };
-  const choose = (nodeId: string, valueId: string) => {
-    if (locked) return;
-    const next = { ...values, [nodeId]: valueId }; setValues(next);
-    if (groups.every(group => Boolean(next[text(group.nodeId) ?? ""]))) submit(next);
-  };
   return <section className="mt-3 rounded-xl border border-primary/30 bg-primary/5 px-3 py-3 text-sm shadow-sm" data-testid="assistant-order-option-selection-card">
     <p className="font-medium text-foreground">{text(raw.title) ?? "Order options needed"}</p>
     <p className="mt-1 text-muted-foreground">{productName}{quantity !== null ? ` · Quantity: ${quantity}` : ""}{width !== null && height !== null ? ` · ${width} × ${height} ${unit}` : ""}</p>
     <p className="mt-2 text-foreground">{text(raw.summary)}</p>
-    <p className="mt-1 text-xs text-muted-foreground">{text(payload?.helperText)}</p>
     <div className="mt-3 space-y-3">{groups.map((group) => {
       const nodeId = text(group.nodeId); const label = text(group.label) ?? "Option"; const choices = Array.isArray(group.choices) ? group.choices.filter(isRecord) : [];
       if (!nodeId || !choices.length) return null;
-      const value = values[nodeId] ?? "";
-      return <fieldset key={nodeId} disabled={locked} className="rounded-lg border border-border/60 bg-background/70 p-3"><legend className="px-1 font-medium">{text(group.question) ?? label}</legend>{choices.length <= 4 ? <RadioGroup disabled={locked} value={value} onValueChange={(next) => choose(nodeId, next)} className="mt-2 gap-2">{choices.map((choice) => { const valueId = text(choice.valueId); const choiceLabel = text(choice.label); if (!valueId || !choiceLabel) return null; return <label key={valueId} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-muted/60"><RadioGroupItem value={valueId} /><span>{choiceLabel}</span>{choice.isDefault === true ? <span className="text-xs text-muted-foreground">Default</span> : null}</label>; })}</RadioGroup> : <Select disabled={locked} value={value} onValueChange={(next) => choose(nodeId, next)}><SelectTrigger className="mt-2"><SelectValue placeholder={`Choose ${label}`} /></SelectTrigger><SelectContent>{choices.map((choice) => { const valueId = text(choice.valueId); const choiceLabel = text(choice.label); return valueId && choiceLabel ? <SelectItem key={valueId} value={valueId}>{choiceLabel}{choice.isDefault === true ? " (Default)" : ""}</SelectItem> : null; })}</SelectContent></Select>}</fieldset>;
+      return <div key={nodeId}><p>{text(group.question) ?? label}</p><ul>{choices.map(choice => <li key={text(choice.valueId)}>{text(choice.label)}{choice.isDefault === true ? " (Default)" : ""}</li>)}</ul></div>;
     })}</div>
-    <div className="mt-3 flex flex-wrap gap-2">{payload?.allowDefaults !== false ? <Button type="button" size="sm" variant={useDefaults ? "secondary" : "outline"} disabled={locked} onClick={() => setUseDefaults((value) => !value)}>{useDefaults ? "Remaining defaults will be used" : "Use remaining defaults"}</Button> : null}<Button type="button" size="sm" disabled={locked || (!complete && !useDefaults)} onClick={() => submit()}>{submitSelection.isPending ? "Continuing…" : submitSelection.isSuccess ? "Continued" : "Continue"}</Button></div>
-    {!expectedIntakeVersion ? <p className="mt-2 text-muted-foreground">This older question has no current proposal version. Ask the Assistant to show the current options before choosing.</p> : null}
-    {submitSelection.isError ? <p role="status" className="mt-2 text-xs text-destructive">These choices changed or could not be saved. Continue from the latest question; your existing PO proposal is retained.</p> : null}
   </section>;
 }
 
@@ -340,8 +332,8 @@ function uniqueLinks(links: Array<AssistantSourceLink | null>): AssistantSourceL
   return Array.from(unique.values());
 }
 
-function ProductionReportingDetails({ details, sources }: { details: unknown; sources: Array<{ href: string; label: string }> }) {
-  if (!isRecord(details)) return <SourceActions sources={sources} />;
+function ProductionReportingDetails({ details }: { details: unknown }) {
+  if (!isRecord(details)) return null;
   const stations = Array.isArray(details.stations) ? details.stations.filter(isRecord) : [];
   const categories = Array.isArray(details.categories) ? details.categories.filter(isRecord) : [];
   const urgentJobs = Array.isArray(details.urgentJobs) ? details.urgentJobs.filter(isRecord) : Array.isArray(details.attentionItems) ? details.attentionItems.filter(isRecord) : [];
@@ -369,11 +361,6 @@ function ProductionReportingDetails({ details, sources }: { details: unknown; so
     groups.set(key, group);
   });
   const orderGroups = Array.from(groups.values());
-  const linkedHrefs = new Set(orderGroups.flatMap((group) => group.items.flatMap((item) => [
-    sourceLink(item.orderSourceLink)?.href,
-    sourceLink(item.productionJobSourceLink)?.href,
-    sourceLink(item.sourceLink)?.href,
-  ].filter((href): href is string => Boolean(href)))));
   return <div className="mt-3 space-y-3">
     {metrics.length ? <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">{metrics.slice(0, 12).map((metric) => <div key={metric.label} className="rounded-lg border border-border/70 bg-card/40 px-3 py-2"><p className="text-lg font-semibold tabular-nums">{metric.value}</p><p className="text-xs leading-4 text-muted-foreground">{metric.label}</p><p className="text-[11px] text-muted-foreground">{metric.detail}</p></div>)}</div> : null}
     {categories.length ? <div className="grid grid-cols-2 gap-2">{categories.map((category) => {
@@ -411,8 +398,20 @@ function ProductionReportingDetails({ details, sources }: { details: unknown; so
         })}</div>
       </section>;
     })}</div> : null}
-    <SourceActions sources={sources.filter((source) => !linkedHrefs.has(source.href))} />
   </div>;
+}
+
+// Only known lookup results belong in the disclosure. New card kinds may require input.
+const lookupKinds = new Set(["search_results", "customer_summary", "order_summary", "product_summary", "operational_metrics", "current_context", "production_queue_summary", "station_comparison", "attention_summary", "urgent_job_list", "order_due_summary", "completed_job_summary", "customer_product_sales", "uninvoiced_order_summary", "revenue_gap_explanation"]);
+
+function isLookupCard(card: AssistantStructuredCard) {
+  if (card.kind === "source") return true;
+  if (card.kind === "tool_status") return card.status === "succeeded";
+  if (card.kind === "notice") return card.tone === "info";
+  if (card.plan || card.details?.configurableProduct) return false;
+  // The operator uses partial_result for successful reads without a dedicated renderer.
+  if (card.kind === "partial_result") return card.toolStatus === "succeeded";
+  return lookupKinds.has(card.kind) && (!card.toolStatus || card.toolStatus === "succeeded");
 }
 
 export function ResultCards({
@@ -421,7 +420,8 @@ export function ResultCards({
   onCancelPlan,
   onConfirmPlan,
   onCreatePlan,
-  onCanonicalInteraction,
+  onMatchMaterial,
+  supersededProposalIds,
   executionPlans,
   cancellingPlanId,
   confirmingPlanId,
@@ -430,15 +430,17 @@ export function ResultCards({
   presentation: serverPresentation,
   responseState,
   onRetry,
-  onSubmitSuggestion,
   conversationId,
+  historical = false,
+  narrativeContent,
 }: {
   cards: AssistantStructuredCard[];
   context: AssistantContextEnvelope;
   onCancelPlan: (planId: string, expectedPlanVersion: number) => Promise<unknown>;
   onConfirmPlan: (input: { planId: string; expectedPlanVersion: number; confirmationToken: string; context: AssistantContextEnvelope }) => Promise<unknown>;
   onCreatePlan: (turnId: string) => Promise<unknown>;
-  onCanonicalInteraction?: (input: { proposalId: string; action: "accept_recommendation" | "dismiss_recommendation" | "apply_candidate"; actionId: string; newProductName?: string }) => Promise<unknown>;
+  onMatchMaterial?: (selection:{turnId:string;lineIndex:number;materialId:string})=>Promise<unknown>;
+  supersededProposalIds?: ReadonlySet<string>;
   executionPlans: Record<string, { turnId: string; plan: unknown; confirmationToken: string | null }>;
   cancellingPlanId?: string;
   confirmingPlanId?: string;
@@ -448,17 +450,24 @@ export function ResultCards({
   presentation?: AssistantResponsePresentation;
   responseState?: AssistantResponseState;
   onRetry?: () => void;
-  onSubmitSuggestion?: (prompt: string) => void;
   conversationId?: string | null;
+  historical?: boolean;
+  narrativeContent?: string;
 }) {
   const [diagnosticsOpen, setDiagnosticsOpen] = React.useState(false);
+  const [lookupsOpen, setLookupsOpen] = React.useState(false);
   const [technicalDiagnostics, setTechnicalDiagnostics] = React.useState<any[] | null>(null);
   const [technicalDiagnosticsError, setTechnicalDiagnosticsErrorState] = React.useState<string | null>(null);
   const [technicalDiagnosticsLoading, setTechnicalDiagnosticsLoading] = React.useState(false);
   const [technicalDiagnosticsCopyStatus, setTechnicalDiagnosticsCopyStatus] = React.useState<"copied" | "failed" | null>(null);
   // A turn correlation ID is not proof that a diagnostic record was saved.
   const publicDiagnosticReference = cards.map((card: any) => card.details?.diagnosticReference).find((value) => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{7,159}$/.test(value)) ?? null;
-  const correlationId = diagnosticReference ?? publicDiagnosticReference;
+  // Historical planner cards carried their diagnostic reference in the saved
+  // error text instead of a dedicated field. Accept only that bounded format.
+  const historicalDiagnosticReference = cards.flatMap(card => card.kind === "provider_unavailable" ? [card.summary]
+    : card.kind === "product_validation_errors" && Array.isArray(card.details?.errors) ? card.details.errors : [])
+    .flatMap(value => typeof value === "string" ? value.match(/\b(?:aip|pic|pso)-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\b/i)?.[0] ?? [] : [])[0];
+  const correlationId = diagnosticReference ?? publicDiagnosticReference ?? historicalDiagnosticReference;
   const diagnosticLookupReference = correlationId;
   const setTechnicalDiagnosticsError = (message: string | null) => setTechnicalDiagnosticsErrorState(message ? (message.includes("Reference:") ? message : `${message} Reference: ${diagnosticLookupReference ?? "Unavailable"}`) : null);
   const fetch = ((input: RequestInfo | URL, init?: RequestInit) => Promise.race([
@@ -472,7 +481,10 @@ export function ResultCards({
   const genericConfirmationsInFlight = React.useRef(new Map<string, Promise<unknown>>());
   const presentation = responsePresentationForCards(serverPresentation);
   // Defense in depth for turns persisted before the response-contract fix.
-  const visibleCards = cards.filter((card) => (card as { kind: string }).kind !== "response_presentation");
+  const visibleCards = cards.filter((card) => (card as { kind: string }).kind !== "response_presentation" && card.kind !== "source"
+    && !(card.kind === "tool_warning" && card.title === "Operator did not finish" && card.summary === narrativeContent)
+    && !(card.kind === "partial_result" && card.sourceLinks.length > 0 && card.summary === "Sources used in this response."));
+  const cardList = React.useRef<HTMLDivElement>(null);
   const latestCanonicalRevision = new Map<string, { revision: number; fingerprint: string }>();
   for (const card of visibleCards) {
     const canonical = toCanonicalProductIntentCard(card);
@@ -480,7 +492,8 @@ export function ResultCards({
     const current = latestCanonicalRevision.get(canonical.proposalId);
     if (!current || canonical.revision > current.revision) latestCanonicalRevision.set(canonical.proposalId, { revision: canonical.revision, fingerprint: canonical.fingerprint });
   }
-  if (!visibleCards.length) return null;
+  if (!visibleCards.length && !responseState?.retryable) return null;
+  const lookups = visibleCards.filter(isLookupCard);
   const diagnosticCards = visibleCards.filter((card: any) => ["tool_warning", "provider_unavailable", "permission_denied", "not_found", "partial_result"].includes(card.kind)
     || (card.kind === "product_validation_errors" && Array.isArray(card.details?.errors) && card.details.errors.some((value: unknown) => typeof value === "string" && /\b(?:pic|pso)-[0-9a-f-]{36}\b/i.test(value))));
   const createGenericPlan = async (turnId: string) => {
@@ -521,7 +534,27 @@ export function ResultCards({
     genericConfirmationsInFlight.current.set(input.planId, confirmation);
     return confirmation;
   };
-  return <div className="mt-3 space-y-3">{visibleCards.map((card, index) => {
+  const renderCard = (card: AssistantStructuredCard, index: number) => {
+    const clarification = clarificationView(card);
+    if (clarification && card.kind === "missing_information" && clarification.purchasing) {
+      if (card.details?.continuePreparation === true) return <p key={index} role="status" className="text-sm">{card.summary}</p>;
+      const { rows, incomplete, unverified, question } = clarification;
+      const original = rows.find(row => row.label === "Original")?.value;
+      const attachmentId = text(card.details?.sourceAttachmentId);
+      const acknowledgement = text(card.details?.acknowledgement);
+      const fields = <dl className="divide-y">{rows.filter(row => !incomplete || row.label !== "Still needed").map(({ label, value }, i) => <div key={i} className="py-1">
+        <dt className="break-words font-medium">{label}</dt><dd className="whitespace-pre-wrap break-words">{value}</dd>
+      </div>)}</dl>;
+      return <section key={index} className="space-y-2 rounded-xl border border-border/70 bg-card px-3 py-3 text-sm">
+        <h3 className="font-semibold">{card.title}</h3>
+        {acknowledgement && <p role="status" className="text-sm">{acknowledgement}</p>}
+        <p>{incomplete ? "The full transcription is unavailable. Request a fresh review before verifying it." : question ?? card.summary}</p>
+        <details><summary className="cursor-pointer font-medium">Review original and all document fields</summary>
+          {unverified && <p>Compare the entries below with every page, including fields marked not supplied. Checking the transcription is not GO.</p>}
+          {conversationId && attachmentId && original ? <PurchasingOriginal conversationId={conversationId} attachmentId={attachmentId} fileName={original} /> : <p>Use the original attachment in this conversation for comparison.</p>}
+          {fields}</details>
+      </section>;
+    }
     const configurableProposal = toConfigurableProductProposal(card);
     if (configurableProposal) {
       const created = executionPlans[configurableProposal.turnId];
@@ -535,7 +568,7 @@ export function ResultCards({
     const configurableBlocked = toConfigurableProductConfirmation((card as any)?.details?.configurableProduct);
     if (configurableBlocked && !configurableBlocked.ready) return <ConfigurableProductConfirmationCardView key={`configurable-blocked-${index}`} confirmation={configurableBlocked} />;
     const canonicalProductIntent = toCanonicalProductIntentCard(card);
-    if (canonicalProductIntent) return <CanonicalProductIntentCardView key={`canonical-product-intent-${canonicalProductIntent.revision}-${index}`} card={canonicalProductIntent} onInteraction={onCanonicalInteraction} onCreatePlan={createGenericPlan} />;
+    if (canonicalProductIntent) return <CanonicalProductIntentCardView key={`canonical-product-intent-${canonicalProductIntent.revision}-${index}`} card={canonicalProductIntent} />;
     const canonicalProductIntentProposal = toCanonicalProductIntentProposal(card);
     if (canonicalProductIntentProposal) {
       const created = executionPlans[canonicalProductIntentProposal.turnId];
@@ -593,16 +626,25 @@ export function ResultCards({
     const genericProposal = toGenericActionProposal(card, visibleCards);
     if (genericProposal) {
       const created = executionPlans[genericProposal.turnId];
+      const savedProposalId=(card as {plan?:{proposalId?:string}}).plan?.proposalId;
+      const retired = (historical && isPurchasingCommand(genericProposal.command)) || Boolean(savedProposalId && supersededProposalIds?.has(savedProposalId));
       if (created) {
         const planCard = { kind: "action_plan", title: genericProposal.title, plan: { ...(created.plan as object), confirmationToken: created.confirmationToken } };
         const plan = toAssistantPlanCardModel(planCard);
-        return plan ? <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={planCard} context={context} onCancel={onCancelPlan} onConfirm={confirmGenericPlan} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} allowGenericConfirmation genericActionLabel={genericProposal.humanAction} confirmationError={genericConfirmErrors[plan.id]} /> : null;
+        return plan ? <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={planCard} context={context} onCancel={retired ? undefined : onCancelPlan} onConfirm={retired ? undefined : confirmGenericPlan} onMatchMaterial={retired?undefined:onMatchMaterial} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} allowGenericConfirmation genericActionLabel={genericProposal.humanAction} confirmationError={genericConfirmErrors[plan.id]} /> : null;
       }
+      if (retired) return <p key={index} className="text-sm text-muted-foreground">Earlier review: {genericProposal.title}</p>;
       return <AssistantGenericActionProposalCard key={`proposal-${genericProposal.turnId}-${index}`} proposal={genericProposal} onCreatePlan={createGenericPlan} creating={genericCreatingTurns[genericProposal.turnId]} error={genericCreateErrors[genericProposal.turnId]} />;
     }
     const plan = toAssistantPlanCardModel(card);
     if (plan) return <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={card} context={context} onCancel={onCancelPlan} onConfirm={onConfirmPlan} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} />;
-    if (card.kind === "notice" || card.kind === "tool_status" || card.kind === "source" || diagnosticCards.includes(card)) return null;
+    if (card.kind === "notice") return <p key={index} className="text-sm">{card.body}</p>;
+    if (card.kind === "tool_status") return <p key={index} className="text-sm">{card.detail || `Lookup: ${card.status.replace(/_/g, " ")}`}</p>;
+    if (card.kind === "source") return null;
+    if (diagnosticCards.includes(card) || (lookupKinds.has(card.kind) && card.toolStatus && card.toolStatus !== "succeeded")) {
+      if (card.kind === "tool_warning" && card.title === "Technical diagnostic available" && card.details?.diagnosticReference && !card.toolStatus) return null;
+      return <div key={index} className="text-sm"><p>{card.summary}</p></div>;
+    }
     if (card.kind === "customer_resolution") return <CustomerResolutionSelectionCard key={`${card.kind}-${index}`} card={card} />;
     if (card.kind === "quote_intake_summary") {
       const preview = (card.details ?? {}) as Record<string, any>;
@@ -645,23 +687,43 @@ export function ResultCards({
         {Array.isArray(preview.warnings) && preview.warnings.length ? <p className="mt-2 text-muted-foreground">{preview.warnings.join(" ")}</p> : null}
       </section>;
     }
-    if (card.kind === "order_option_selection") return <OrderOptionSelectionCard key={`${card.kind}-${index}`} card={card} conversationId={conversationId ?? null} context={context} />;
-    if (["production_queue_summary", "station_comparison", "attention_summary", "urgent_job_list"].includes(card.kind)) return <ProductionReportingDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
-    if (card.kind === "customer_product_sales") return <CustomerProductSalesDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
-    if (card.kind === "order_summary") return <OperationalOrderSummaryDetails key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} onSubmitSuggestion={onSubmitSuggestion} />;
-    if (presentation === "collection" && card.kind === "search_results") return <CollectionRows key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
-    if (presentation === "analytical" && card.kind === "operational_metrics") return <AnalyticalDetails key={`${card.kind}-${index}`} details={card.details} />;
-    if (["conversational", "record_summary"].includes(presentation) && ["current_context", "customer_summary", "order_summary", "product_summary"].includes(card.kind)) return <SourceActions key={`${card.kind}-${index}`} sources={card.sourceLinks} />;
+    if (card.kind === "order_option_selection") return <OrderOptionSelectionCard key={`${card.kind}-${index}`} card={card} />;
+    if (["production_queue_summary", "station_comparison", "attention_summary", "urgent_job_list"].includes(card.kind)) return <ProductionReportingDetails key={`${card.kind}-${index}`} details={card.details} />;
+    if (card.kind === "customer_product_sales") return <CustomerProductSalesDetails key={`${card.kind}-${index}`} details={card.details} />;
+    if (card.kind === "order_summary") return <OperationalOrderSummaryDetails key={`${card.kind}-${index}`} details={card.details} />;
+    if (card.kind === "search_results") return <CollectionRows key={`${card.kind}-${index}`} details={card.details} sources={card.sourceLinks} />;
+    if (card.kind === "operational_metrics") return <AnalyticalDetails key={`${card.kind}-${index}`} details={card.details} />;
+    if (["conversational", "record_summary"].includes(presentation) && ["current_context", "customer_summary", "order_summary", "product_summary"].includes(card.kind)) return null;
     return <section key={`${card.kind}-${index}`} className="rounded-xl border border-border/70 bg-card/45 px-3 py-3 text-sm shadow-sm">
       <p className="font-medium text-foreground">{card.title}</p>
-      <SourceActions sources={card.sourceLinks} />
-      <SuggestedPromptChips details={card.details} onSubmit={onSubmitSuggestion} />
+      {clarification?.question ? <><p>{clarification.question}</p><details><summary className="cursor-pointer font-medium">Review all requested information</summary><ul className="list-disc pl-5">{clarification.missing.map((item, i) => <li key={i}>{item}</li>)}</ul><p>{card.summary}</p></details></> : !isLookupCard(card) && <p>{card.summary}</p>}
       {card.freshness ? <p className="mt-2 text-xs text-muted-foreground">Updated {new Date(card.freshness).toLocaleString()}</p> : null}
     </section>;
-  })}
+  };
+  return <div ref={cardList} className="mt-3 space-y-3">
+  {visibleCards.map((card, index) => isLookupCard(card) ? null : renderCard(card, index))}
+  {lookups.length > 0 && <div>
+    <Button type="button" variant="ghost" size="sm" className="h-7 px-1 text-xs text-muted-foreground" aria-expanded={lookupsOpen} onClick={() => setLookupsOpen(!lookupsOpen)}>{lookupsOpen ? "Hide lookup details" : "Show lookup details"} ({lookups.length})</Button>
+    {lookupsOpen && <div className="mt-2 space-y-3 border-l pl-3 text-sm">{lookups.map((card, index) => <div key={index}>
+      {"summary" in card && card.kind !== "partial_result" && <p>{card.summary}</p>}
+      {renderCard(card, index)}
+    </div>)}</div>}
+  </div>}
   {responseState?.retryable && onRetry ? <Button type="button" variant="outline" size="sm" onClick={onRetry}>Try again</Button> : null}
-  {diagnosticsEnabled && correlationId && diagnosticCards.length ? <div className="pt-1"><Button type="button" variant="ghost" size="sm" className="h-7 px-1 text-xs text-muted-foreground" onClick={() => { const open = !diagnosticsOpen; const reference = correlationId ?? publicDiagnosticReference; setDiagnosticsOpen(open); if (open && reference && !technicalDiagnostics && !technicalDiagnosticsLoading) { setTechnicalDiagnosticsLoading(true); setTechnicalDiagnosticsError(null); fetch(`/api/assistant/diagnostics/${encodeURIComponent(reference)}`, { credentials: "include" }).then(async (response) => { const body = await response.json(); if (!response.ok || !body.success) { const code = body?.error?.code; throw new Error(response.status === 403 ? "You do not have permission to view technical diagnostics." : code === "DIAGNOSTIC_NOT_FOUND" ? "No diagnostic record was persisted for this reference." : "Technical diagnostics could not be loaded."); } setTechnicalDiagnostics(Array.isArray(body.data) ? body.data : [body.data]); }).catch((error) => setTechnicalDiagnosticsError(error instanceof Error ? error.message : "Technical diagnostics could not be loaded.")).finally(() => setTechnicalDiagnosticsLoading(false)); } }} aria-expanded={diagnosticsOpen}>{diagnosticsOpen ? "Hide diagnostics" : "Technical diagnostics"}</Button>{diagnosticsOpen ? <div className="mt-1 rounded-md border border-border/60 bg-muted/20 p-2 text-xs text-muted-foreground"><p>Reference: {correlationId ?? publicDiagnosticReference ?? "Unavailable"}</p>{technicalDiagnosticsLoading ? <p>Loading technical diagnostics…</p> : null}{technicalDiagnosticsError ? <p>{technicalDiagnosticsError}</p> : null}{technicalDiagnostics?.map((item, index) => { const runtime = item.operatorRuntime; const shape = runtime?.providerDecisionShape; const deployment = item.deployment; const semanticBatch = item.semanticBatch; const semanticFailure = semanticBatch?.failingOperation; return <div key={`${item.referenceId}-${index}`} className="mt-2 border-t border-border/40 pt-2"><p className="font-medium text-foreground">{item.diagnosticType}: {item.stage}</p><p>Provider/model: {item.provider ?? "Unavailable"} / {item.model ?? "Unavailable"}</p>{deployment ? <p>Build: SHA {deployment.gitSha ?? "Unavailable"}; {deployment.buildId ?? "no build ID"}; {deployment.operatorArchitectureVersion ?? "operator version unavailable"}</p> : null}<p>Parse / repair: {item.parseMethod} / {item.repairResult}</p>{runtime ? <><p>Operator: step {runtime.step}; tool {runtime.toolName ?? "none"}; argument validation {runtime.argumentValidationSucceeded ? "succeeded" : "failed"}; handler {runtime.handlerEntered ? "entered" : "not entered"}; observation {runtime.observationReturned ? "returned" : "not returned"}; continuation {runtime.continuationStarted ? "started" : "not started"}; final result {runtime.finalResultAccepted ? "accepted" : "not accepted"}; failure {runtime.failureKind ?? "None"}</p><p>Tool observations: {(runtime.toolObservations ?? []).map((observation: any) => `${observation.toolName}:${observation.status}`).join(", ") || "none"}; first failed {runtime.firstFailedTool ? `${runtime.firstFailedTool.toolName}:${runtime.firstFailedTool.status}` : "none"}</p></> : null}{shape ? <><p>Response shape: items {shape.responseItemCount ?? "unknown"} [{(shape.responseItemTypes ?? []).join(", ") || "none"}]; function calls {shape.functionCallCount ?? "unknown"}/{shape.functionCallItemCount ?? "unknown"}; text fragments {shape.outputTextItemCount ?? "unknown"} [{(shape.outputTextLengths ?? []).join(", ") || "none"}]</p><p>Decision shape: {shape.decisionDiscriminator ?? "none"}; parsed {shape.structuredDecisionPresent ? "yes" : "no"}; terminal {shape.terminalClassification ?? "none"}; parser {shape.parseClassification ?? "none"}; markers {shape.textBeginsKnownTransportMarker ? "start" : ""}{shape.textEndsKnownTransportMarker ? " end" : ""}{shape.finalTextRemainingAfterTransportStripping ? " text-after-strip" : ""}</p></> : null}{semanticBatch ? <p>Semantic batch: {semanticBatch.operationCount} operations [{(semanticBatch.operationTypes ?? []).join(", ") || "none"}]; failed operation {semanticFailure?.index ?? "unknown"} ({semanticFailure?.type ?? "unknown"}) targeting {(semanticFailure?.targetLabels ?? []).join(" / ") || "none"}; rejection {semanticFailure?.failureCode ?? "None"}; prior revision unchanged {semanticBatch.originalRevisionUnchanged ? "yes" : "no"}</p> : null}<p>Validation schema: {item.validationSchema ?? "None"}</p><p>Validation paths: {(item.validationIssuePaths ?? []).join(", ") || "None"}</p><p>Validation codes: {(item.validationIssueCodes ?? []).join(", ") || "None"}</p><p>Capability: {item.selectedCapability ?? "None"}</p><p>Persistence: {item.persistenceResult}</p></div>; })}{technicalDiagnostics?.length ? <Button type="button" variant="outline" size="sm" className="mt-2" onClick={() => void navigator.clipboard?.writeText(technicalDiagnostics.map((item) => `Reference: ${item.referenceId}\nCorrelation: ${item.correlationId}\nType: ${item.diagnosticType}\nStage: ${item.stage}\nError: ${item.errorCode ?? "None"}\nProvider/model: ${item.provider ?? "Unavailable"} / ${item.model ?? "Unavailable"}\nBuild SHA: ${item.deployment?.gitSha ?? "Unavailable"}\nParse/repair: ${item.parseMethod} / ${item.repairResult}\nOperator failure: ${item.operatorRuntime?.failureKind ?? "None"}\nSelected tool: ${item.operatorRuntime?.toolName ?? "None"}\nArgument validation: ${item.operatorRuntime?.argumentValidationSucceeded ? "succeeded" : "failed"}\nTool observations: ${(item.operatorRuntime?.toolObservations ?? []).map((observation: any) => `${observation.toolName}:${observation.status}`).join(", ") || "None"}\nFirst failed tool: ${item.operatorRuntime?.firstFailedTool ? `${item.operatorRuntime.firstFailedTool.toolName}:${item.operatorRuntime.firstFailedTool.status}` : "None"}\nResponse items: ${item.operatorRuntime?.providerDecisionShape?.responseItemCount ?? "None"}\nResponse types: ${(item.operatorRuntime?.providerDecisionShape?.responseItemTypes ?? []).join(", ") || "None"}\nFunction calls: ${item.operatorRuntime?.providerDecisionShape?.functionCallCount ?? "None"}\nText fragments: ${(item.operatorRuntime?.providerDecisionShape?.outputTextLengths ?? []).join(", ") || "None"}\nDecision discriminator: ${item.operatorRuntime?.providerDecisionShape?.decisionDiscriminator ?? "None"}\nSemantic operation count: ${item.semanticBatch?.operationCount ?? "None"}\nSemantic operation types: ${(item.semanticBatch?.operationTypes ?? []).join(", ") || "None"}\nSemantic failing operation: ${item.semanticBatch?.failingOperation ? `${item.semanticBatch.failingOperation.index}:${item.semanticBatch.failingOperation.type}` : "None"}\nSemantic target labels: ${(item.semanticBatch?.failingOperation?.targetLabels ?? []).join(", ") || "None"}\nSemantic rejection: ${item.semanticBatch?.failingOperation?.failureCode ?? "None"}\nOriginal revision unchanged: ${item.semanticBatch?.originalRevisionUnchanged ? "yes" : "no"}\nValidation schema: ${item.validationSchema ?? "None"}\nValidation paths: ${(item.validationIssuePaths ?? []).join(", ") || "None"}\nValidation codes: ${(item.validationIssueCodes ?? []).join(", ") || "None"}\nCapability: ${item.selectedCapability ?? "None"}\nSpecialist: ${item.specialistName ?? "None"}\nPersistence: ${item.persistenceResult}\nCreated: ${item.createdAt}`).join("\n\n") )}>Copy diagnostics</Button> : null}</div> : null}</div> : null}
+  {diagnosticsEnabled && correlationId && diagnosticCards.length ? <div className="pt-1"><Button type="button" variant="ghost" size="sm" className="h-7 px-1 text-xs text-muted-foreground" onClick={() => { const open = !diagnosticsOpen; const reference = correlationId ?? publicDiagnosticReference; setDiagnosticsOpen(open); if (open && reference && !technicalDiagnostics && !technicalDiagnosticsLoading) { setTechnicalDiagnosticsLoading(true); setTechnicalDiagnosticsError(null); fetch(`/api/assistant/diagnostics/${encodeURIComponent(reference)}`, { credentials: "include" }).then(async (response) => { const body = await response.json(); if (!response.ok || !body.success) { const code = body?.error?.code; throw new Error(response.status === 403 ? "You do not have permission to view technical diagnostics." : code === "DIAGNOSTIC_NOT_FOUND" ? "No diagnostic record was persisted for this reference." : "Technical diagnostics could not be loaded."); } setTechnicalDiagnostics(Array.isArray(body.data) ? body.data : [body.data]); }).catch((error) => setTechnicalDiagnosticsError(error instanceof Error ? error.message : "Technical diagnostics could not be loaded.")).finally(() => setTechnicalDiagnosticsLoading(false)); } }} aria-expanded={diagnosticsOpen}>{diagnosticsOpen ? "Hide diagnostics" : "Technical diagnostics"}</Button>{diagnosticsOpen ? <div className="mt-1 rounded-md border border-border/60 bg-muted/20 p-2 text-xs text-muted-foreground"><p>Reference: {correlationId ?? publicDiagnosticReference ?? "Unavailable"}</p>{technicalDiagnosticsLoading ? <p>Loading technical diagnostics…</p> : null}{technicalDiagnosticsError ? <p>{technicalDiagnosticsError}</p> : null}{technicalDiagnostics?.map((item, index) => { const runtime = item.operatorRuntime; const shape = runtime?.providerDecisionShape; const deployment = item.deployment; const semanticBatch = item.semanticBatch; const semanticFailure = semanticBatch?.failingOperation; return <div key={`${item.referenceId}-${index}`} className="mt-2 border-t border-border/40 pt-2"><p className="font-medium text-foreground">{item.diagnosticType}: {item.stage}</p><p>Provider/model: {item.provider ?? "Unavailable"} / {item.model ?? "Unavailable"}</p>{deployment ? <p>Build: SHA {deployment.gitSha ?? "Unavailable"}; {deployment.buildId ?? "no build ID"}; {deployment.operatorArchitectureVersion ?? "operator version unavailable"}</p> : null}<p>Parse / repair: {item.parseMethod} / {item.repairResult}</p>{runtime ? <><p>Operator: step {runtime.step}; tool {runtime.toolName ?? "none"}; argument validation {argumentValidationLabel(runtime)}; handler {runtime.handlerEntered ? "entered" : "not entered"}; observation {runtime.observationReturned ? "returned" : "not returned"}; continuation {runtime.continuationStarted ? "started" : "not started"}; final result {runtime.finalResultAccepted ? "accepted" : "not accepted"}; failure {runtime.failureKind ?? "None"}</p><p>Tool observations: {(runtime.toolObservations ?? []).map((observation: any) => `${observation.toolName}:${observation.status}`).join(", ") || "none"}; first failed {runtime.firstFailedTool ? `${runtime.firstFailedTool.toolName}:${runtime.firstFailedTool.status}` : "none"}</p></> : null}{shape ? <><p>Response shape: items {shape.responseItemCount ?? "unknown"} [{(shape.responseItemTypes ?? []).join(", ") || "none"}]; function calls {shape.functionCallCount ?? "unknown"}/{shape.functionCallItemCount ?? "unknown"}; text fragments {shape.outputTextItemCount ?? "unknown"} [{(shape.outputTextLengths ?? []).join(", ") || "none"}]</p><p>Decision shape: {shape.decisionDiscriminator ?? "none"}; parsed {shape.structuredDecisionPresent ? "yes" : "no"}; terminal {shape.terminalClassification ?? "none"}; parser {shape.parseClassification ?? "none"}; markers {shape.textBeginsKnownTransportMarker ? "start" : ""}{shape.textEndsKnownTransportMarker ? " end" : ""}{shape.finalTextRemainingAfterTransportStripping ? " text-after-strip" : ""}</p></> : null}{semanticBatch ? <p>Semantic batch: {semanticBatch.operationCount} operations [{(semanticBatch.operationTypes ?? []).join(", ") || "none"}]; failed operation {semanticFailure?.index ?? "unknown"} ({semanticFailure?.type ?? "unknown"}) targeting {(semanticFailure?.targetLabels ?? []).join(" / ") || "none"}; rejection {semanticFailure?.failureCode ?? "None"}; prior revision unchanged {semanticBatch.originalRevisionUnchanged ? "yes" : "no"}</p> : null}<p>Validation schema: {item.validationSchema ?? "None"}</p><p>Validation paths: {(item.validationIssuePaths ?? []).join(", ") || "None"}</p><p>Validation codes: {(item.validationIssueCodes ?? []).join(", ") || "None"}</p><p>Capability: {item.selectedCapability ?? "None"}</p><p>Persistence: {item.persistenceResult}</p></div>; })}{technicalDiagnostics?.length ? <Button type="button" variant="outline" size="sm" className="mt-2" onClick={() => void navigator.clipboard?.writeText(technicalDiagnostics.map((item) => `Reference: ${item.referenceId}\nCorrelation: ${item.correlationId}\nType: ${item.diagnosticType}\nStage: ${item.stage}\nError: ${item.errorCode ?? "None"}\nProvider/model: ${item.provider ?? "Unavailable"} / ${item.model ?? "Unavailable"}\nBuild SHA: ${item.deployment?.gitSha ?? "Unavailable"}\nParse/repair: ${item.parseMethod} / ${item.repairResult}\nOperator failure: ${item.operatorRuntime?.failureKind ?? "None"}\nSelected tool: ${item.operatorRuntime?.toolName ?? "None"}\nArgument validation: ${argumentValidationLabel(item.operatorRuntime)}\nTool observations: ${(item.operatorRuntime?.toolObservations ?? []).map((observation: any) => `${observation.toolName}:${observation.status}`).join(", ") || "None"}\nFirst failed tool: ${item.operatorRuntime?.firstFailedTool ? `${item.operatorRuntime.firstFailedTool.toolName}:${item.operatorRuntime.firstFailedTool.status}` : "None"}\nResponse items: ${item.operatorRuntime?.providerDecisionShape?.responseItemCount ?? "None"}\nResponse types: ${(item.operatorRuntime?.providerDecisionShape?.responseItemTypes ?? []).join(", ") || "None"}\nFunction calls: ${item.operatorRuntime?.providerDecisionShape?.functionCallCount ?? "None"}\nText fragments: ${(item.operatorRuntime?.providerDecisionShape?.outputTextLengths ?? []).join(", ") || "None"}\nDecision discriminator: ${item.operatorRuntime?.providerDecisionShape?.decisionDiscriminator ?? "None"}\nSemantic operation count: ${item.semanticBatch?.operationCount ?? "None"}\nSemantic operation types: ${(item.semanticBatch?.operationTypes ?? []).join(", ") || "None"}\nSemantic failing operation: ${item.semanticBatch?.failingOperation ? `${item.semanticBatch.failingOperation.index}:${item.semanticBatch.failingOperation.type}` : "None"}\nSemantic target labels: ${(item.semanticBatch?.failingOperation?.targetLabels ?? []).join(" / ") || "None"}\nSemantic rejection: ${item.semanticBatch?.failingOperation?.failureCode ?? "None"}\nOriginal revision unchanged: ${item.semanticBatch?.originalRevisionUnchanged ? "yes" : "no"}\nValidation schema: ${item.validationSchema ?? "None"}\nValidation paths: ${(item.validationIssuePaths ?? []).join(", ") || "None"}\nValidation codes: ${(item.validationIssueCodes ?? []).join(", ") || "None"}\nCapability: ${item.selectedCapability ?? "None"}\nSpecialist: ${item.specialistName ?? "None"}\nPersistence: ${item.persistenceResult}\nCreated: ${item.createdAt}`).join("\n\n") )}>Copy diagnostics</Button> : null}</div> : null}</div> : null}
   </div>;
+}
+
+function argumentValidationLabel(runtime?: {
+  toolName?: string | null;
+  argumentValidationSucceeded?: boolean;
+  firstFailedTool?: { failureCategory?: string | null } | null;
+  toolObservations?: { failureCategory?: string | null }[];
+} | null) {
+  if (runtime?.firstFailedTool?.failureCategory === "argument_validation" ||
+      runtime?.toolObservations?.some((observation) => observation.failureCategory === "argument_validation")) return "failed";
+  if (runtime?.argumentValidationSucceeded === true) return "succeeded";
+  return runtime?.toolName && runtime.argumentValidationSucceeded === false ? "failed" : "not run";
 }
 
 export function AssistantLauncher() {
@@ -713,13 +775,14 @@ function PresentationControls() {
 
 export function AssistantComposer({
   value, onChange, onRequestSend, onStop, turnPending = false, disabled, placeholder,
-  images = [], onAddImages, onRemoveImage, onRetryImage,
+  images = [], onAddImages, onRemoveImage, onRetryImage, onInspectImage,
 }: {
   value: string; onChange: (value: string) => void; onRequestSend: () => void;
   onStop?: () => void; turnPending?: boolean; disabled: boolean; placeholder: string;
   images?: AssistantDraftImage[];
   onAddImages?: (files: FileList | readonly File[]) => string | null;
   onRemoveImage?: (key: string) => void; onRetryImage?: (key: string) => void;
+  onInspectImage?: (attachmentId:string)=>void;
 }) {
   const [fileError, setFileError] = React.useState<string | null>(null);
   const addImages = (files: FileList | readonly File[]) => {
@@ -765,14 +828,18 @@ export function AssistantComposer({
     </div>
     {messageTooLong ? <p id={sizeErrorId} role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">{ASSISTANT_MESSAGE_TOO_LONG_MESSAGE} Your full draft and attachments are retained.</p> : null}
     <AssistantComposerInputs value={value} onChange={onChange} disabled={disabled} images={images}
-      onAddImages={addImages} onRemoveImage={onRemoveImage} onRetryImage={onRetryImage} fileError={fileError} />
+      onAddImages={addImages} onRemoveImage={onRemoveImage} onRetryImage={onRetryImage} onInspectImage={onInspectImage} fileError={fileError} />
   </div>;
 }
-/** Assistant content is trusted text from the server, not raw HTML. Preserve
- * intentional provider line breaks while leaving the existing text-only
- * rendering boundary intact. */
+const assistantMarkdown = new MarkdownIt({ html: false, breaks: true, linkify: false });
+assistantMarkdown.renderer.rules.image = (tokens, index, options, _env, renderer) =>
+  assistantMarkdown.utils.escapeHtml(renderer.renderInlineAsText(tokens[index].children ?? [], options, _env));
+
 export function AssistantMessageContent({ content }: { content: string }) {
-  return <div data-testid="assistant-message-content" className="whitespace-pre-wrap break-words text-[15px] leading-7 text-foreground sm:text-base">{content}</div>;
+  // Only render parser output: raw HTML and auto-loading images are disabled.
+  return <div data-testid="assistant-message-content"
+    className="break-words text-[15px] leading-7 text-foreground sm:text-base [&_a]:underline [&_ol]:list-decimal [&_ol]:ps-6 [&_ul]:list-disc [&_ul]:ps-6 [&_p+p]:mt-2 [&_pre]:overflow-x-auto"
+    dangerouslySetInnerHTML={{ __html: assistantMarkdown.render(content) }} />;
 }
 
 function ConversationContent() {
@@ -787,7 +854,11 @@ function ConversationContent() {
   const detail = useAssistantConversation(activeConversationId, enabled);
   const persistedPlans = useAssistantConversationPlans(activeConversationId, enabled);
   const cancelPlan = useCancelAssistantPlan();
-  const confirmPlan = useConfirmAssistantQuoteInternalNote();
+  const [privateLink, setPrivateLink] = React.useState<{ conversationId: string; url: string } | null>(null);
+  React.useEffect(() => { setPrivateLink(null); }, [activeConversationId, enabled]);
+  const confirmPlan = useConfirmAssistantQuoteInternalNote(url => {
+    if (activeConversationId) setPrivateLink({ conversationId: activeConversationId, url });
+  });
   const createExecutionPlan = useCreateAssistantExecutionPlan();
   const restoredExecutionPlans = React.useMemo(() => {
     const restored: typeof executionPlans = {};
@@ -797,18 +868,25 @@ function ConversationContent() {
     for (const [turnId, entry] of Object.entries(executionPlans)) {
       const current = restored[turnId]?.plan as { id?: unknown; status?: unknown } | undefined;
       const local = entry.plan as { id?: unknown; status?: unknown } | undefined;
-      if (current?.id === local?.id && ["succeeded", "failed", "cancelled", "expired", "invalidated"].includes(String(current?.status))) continue;
+      if (current?.id === local?.id && (["succeeded", "partially_failed", "failed", "cancelled", "expired", "invalidated"].includes(String(current?.status)) || (current?.status === "executing" && local?.status === "awaiting_confirmation"))) continue;
       restored[turnId] = entry;
     }
     return restored;
   }, [executionPlans, persistedPlans.data]);
-  const canonicalInteraction = useCanonicalProductIntentInteraction();
-  React.useEffect(() => {
-    if (!activeConversationId && conversations.data?.[0]) setActiveConversationId(conversations.data[0].id);
-  }, [activeConversationId, conversations.data]);
+  // A pending click does not follow the user to another chat, another turn,
+  // or a remounted workspace. Persisted markers are display-only.
+  useConversationSelection(capabilities?.actorScope, enabled ? conversations.data : undefined, activeConversationId, setActiveConversationId);
 
+  const [createError, setCreateError] = React.useState("");
   const createNew = async () => {
-    const conversation = await createConversation.mutateAsync();
+    setCreateError("");
+    let conversation;
+    try {
+      conversation = await createConversation.mutateAsync();
+    } catch {
+      setCreateError("Could not start a new chat. Your current chat has not changed.");
+      return;
+    }
     setActiveConversationId(conversation.id);
     setDraft("");
     clearDraftImages();
@@ -818,18 +896,12 @@ function ConversationContent() {
     const message = draft;
     const attachmentIds = draftImages.filter(image => image.state === "ready" && image.attachment).map(image => image.attachment!.id);
     if ((!message.trim() && !attachmentIds.length) || message.length > ASSISTANT_MESSAGE_MAX_CONTENT_CHARS || draftImages.some(image => image.state !== "ready") || activeTurn || !toolsEnabled) return;
-    const pickupConfirmation = pendingPickupConfirmationForReply(message, executionPlans);
-    if (pickupConfirmation && !attachmentIds.length) {
-      try {
-        await confirmQuoteNotePlan({ ...pickupConfirmation, context });
-        setDraft("");
-      } catch {
-        // The server result preserves the plan state and reports stale,
-        // expired, or authorization failures through the normal plan card.
-      }
-      return;
-    }
     await sendOrdinaryTurn(message, true, attachmentIds);
+  };
+  const inspectSelectedAttachment = (attachmentId:string, pending=false) => {
+    if (activeTurn || !toolsEnabled) return;
+    const attachmentIds = pending ? draftImages.filter(image=>image.state==='ready' && image.attachment).map(image=>image.attachment!.id) : [];
+    void sendOrdinaryTurn('Inspect the selected attachment and summarize what is readable.',pending,attachmentIds,{kind:'inspect',attachmentId});
   };
 
   const submit = (event: React.FormEvent) => {
@@ -837,27 +909,19 @@ function ConversationContent() {
     void submitCurrentDraft();
   };
 
-  const submitSuggestedPrompt = async (prompt: string) => {
-    const message = prompt.trim();
-    if (!message || activeTurn || !toolsEnabled) return;
-    // Suggestions intentionally travel through the same normal-message path
-    // as typed text. They cannot call a tool, confirm a plan, or bypass the
-    // server's tenant, authorization, and planning checks.
-    await sendOrdinaryTurn(message, false);
-  };
-
   const createPlanFromProposal = async (turnId: string) => {
     if (!activeConversationId) return;
     const result = await createExecutionPlan.mutateAsync({ conversationId: activeConversationId, turnId, context });
     saveExecutionPlan({ turnId, plan: result.plan, confirmationToken: result.confirmationToken });
   };
-  const applyCanonicalInteraction = async (input: { proposalId: string; action: "accept_recommendation" | "dismiss_recommendation" | "apply_candidate"; actionId: string; newProductName?: string }) => {
-    if (!activeConversationId) return;
-    const result = await canonicalInteraction.mutateAsync({ conversationId: activeConversationId, ...input });
-    if (result.navigation?.href) window.location.assign(result.navigation.href);
-    return result;
+  const matchPurchaseMaterial = async (selection:{turnId:string;lineIndex:number;materialId:string}) => {
+    if (!activeConversationId) throw new Error('Open the purchase review conversation first.');
+    const response=await apiRequest('POST',`/api/assistant/conversations/${encodeURIComponent(activeConversationId)}/purchase-review/material`,{...selection,context});
+    const body=await response.json() as {data?:{turnId:string;plan:unknown;confirmationToken:string}};
+    if(!body.data)throw new Error('The revised purchase review was not returned.');
+    saveExecutionPlan({turnId:body.data.turnId,plan:body.data.plan,confirmationToken:body.data.confirmationToken});
+    await Promise.all([detail.refetch(),persistedPlans.refetch()]);
   };
-
   const confirmQuoteNotePlan = async (input: { planId: string; expectedPlanVersion: number; confirmationToken: string; context: AssistantContextEnvelope }) => {
     const result = await confirmPlan.mutateAsync(input);
     const data = result && typeof result === "object" ? result as { plan?: unknown; result?: unknown } : null;
@@ -869,7 +933,13 @@ function ConversationContent() {
     if (!activeConversationId || activeTurn) return;
     await sendOrdinaryTurn(message, false);
   };
-  const persistedMessages = detail.data?.messages ?? [];
+  const recheckingHistory = detail.isFetching || detail.isError || detail.isPaused;
+  const historyStatus = detail.error instanceof ApiRequestError ? detail.error.status : null;
+  const historyHelp = detail.isPaused ? "Reconnect to the internet to reload history."
+    : historyStatus === 401 ? "Sign in again to reload history."
+    : historyStatus === 403 ? "You do not have access to this history. Contact your administrator if you need access."
+    : "Retry loading history before sending another message.";
+  const persistedMessages = recheckingHistory ? [] : detail.data?.messages ?? [];
   const visibleTurnNotice = turnNotice?.conversationId === activeConversationId ? turnNotice?.message : null;
   const visibleOptimisticMessage = optimisticConversationId === activeConversationId ? optimisticUserMessage : null;
   const optimisticMessagePersisted = Boolean(visibleOptimisticMessage && persistedMessages.some((message) => message.role === "user"
@@ -877,25 +947,26 @@ function ConversationContent() {
       ? message.correlationId === visibleOptimisticMessage.correlationId
       : message.content === visibleOptimisticMessage.content && new Date(message.createdAt).getTime() >= new Date(visibleOptimisticMessage.createdAt).getTime() - 5_000)));
   const messages = visibleOptimisticMessage && !optimisticMessagePersisted ? [...persistedMessages, visibleOptimisticMessage] : persistedMessages;
+  const supersededProposalIds=new Set(messages.flatMap(message=>(message.structuredCards??[]).flatMap(card=>{
+    const id=(card as {plan?:{supersedesProposalId?:unknown}}).plan?.supersedesProposalId;
+    return typeof id==='string'?[id]:[];
+  })));
   React.useEffect(() => {
     if (optimisticMessagePersisted) {
       clearOptimisticMessage();
     }
   }, [optimisticMessagePersisted, clearOptimisticMessage]);
-  const latestMessage = messages.at(-1) ?? null;
-  const latestAssistantMessage = [...messages].reverse().find((message) => message.role === "assistant") ?? null;
   const conversationScroll = useAssistantConversationScroll({
     conversationId: activeConversationId,
-    latestMessageId: latestMessage?.id ?? null,
-    latestAssistantMessageId: latestAssistantMessage?.id ?? null,
-    pendingUserMessageId: visibleOptimisticMessage?.id ?? null,
-    completionKey: visibleTurnNotice ? "send-notice" : activeTurn ? "sending" : latestMessage?.id ?? "",
+    latestMessageId: messages.at(-1)?.id ?? null,
   });
   const conversationItems = visibleAssistantConversations(conversations.data, activeConversationId);
   // These are real client request lifecycles. The server does not publish
   // safe per-tool progress, so ordinary Operator turns remain truthfully
   // generic rather than inventing stages or exposing reasoning.
-  const assistantWorking = resolveAssistantWorkingState({ turnPending: Boolean(activeTurn), planPreparationPending: createExecutionPlan.isPending, planExecutionPending: confirmPlan.isPending });
+  const { turnTimings } = useAssistantWorkspace();
+  const visibleTurn = activeTurn?.conversationId === activeConversationId ? activeTurn : null;
+  const assistantWorking = resolveAssistantWorkingState({ turnPending: Boolean(visibleTurn), planPreparationPending: createExecutionPlan.isPending, planExecutionPending: confirmPlan.isPending });
   const fullComposerHelper = capabilities?.composerHelperText || capabilities?.unavailableReason || "Business questions are unavailable until AI configuration is complete.";
   const composerHelper = assistantComposerHelper(fullComposerHelper, presentation);
 
@@ -904,15 +975,13 @@ function ConversationContent() {
   }
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+    <div className="flex min-h-0 min-w-0 flex-1 overflow-clip">
       <AssistantConversationSidebar
         conversations={conversationItems}
         archivedConversations={archivedConversations.data ?? []}
         activeConversationId={activeConversationId}
-        creating={createConversation.isPending}
         updatingConversationId={updateConversation.isPending ? updateConversation.variables.conversationId : null}
         archivedLoading={archivedConversations.isLoading}
-        onCreate={() => void createNew()}
         onSelect={setActiveConversationId}
         onRename={(conversationId, title) => updateConversation.mutateAsync({ conversationId, patch: { title } })}
         onArchive={(conversationId) => updateConversation.mutateAsync({ conversationId, patch: { status: "archived" } })}
@@ -933,35 +1002,53 @@ function ConversationContent() {
           ))}
         </div>
       */}
-      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-clip">
+        {privateLink && privateLink.conversationId === activeConversationId && <aside aria-label="Private link" className="border-b bg-card px-3 py-2 text-sm">
+          <label>{privateLink.url.startsWith('/accept-invite?')?'Owner invitation':'Public report link'} (shown once)<input readOnly className="mt-1 block w-full rounded border p-1" value={new URL(privateLink.url, window.location.origin).href} onFocus={event => event.currentTarget.select()} /></label>
+          <p>{privateLink.url.startsWith('/accept-invite?')?'Share this invitation only with the intended organization owner.':'Anyone with this link can open the report until it expires or is revoked.'} It is not saved in this chat.</p>
+          <Button type="button" variant="outline" size="sm" onClick={() => setPrivateLink(null)}>Dismiss link</Button>
+        </aside>}
+        {createError ? <p role="alert" className="px-3 py-1 text-sm text-destructive">{createError}</p> : null}
         <div className="flex shrink-0 items-center justify-between border-b px-3 py-2 text-xs text-muted-foreground">
+          <Button type="button" variant="outline" size="sm" className="h-7 shrink-0" disabled={Boolean(activeTurn) || createConversation.isPending} onClick={() => void createNew()} aria-label="New chat">New chat</Button>
           <span className="truncate">Context: {context.pageTitle}{context.entityType ? ` · ${context.entityType}${context.entityId ? ` ${context.entityId}` : ""}` : ""}</span>
           <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 px-2" onClick={refreshContext} title="Refresh page context">
             <RefreshCw className="h-3.5 w-3.5" /> Refresh
           </Button>
         </div>
-        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div ref={conversationScroll.containerRef} onScroll={conversationScroll.onScroll} className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-5 sm:px-6" aria-live="polite" data-testid="assistant-message-history">
-          {detail.isLoading ? <p className="text-sm text-muted-foreground">Loading conversation…</p> : null}
-          {!messages.length && !detail.isLoading ? (
-            <div className="mx-auto mt-8 max-w-sm text-center">
-              <Bot className="mx-auto mb-3 h-8 w-8 text-primary" />
-              <h3 className="text-sm font-medium">PrintersHero assistant</h3>
-              <p className="mt-1 text-sm leading-6 text-muted-foreground">Ask about the record you’re viewing, your production work, or what needs attention.</p>
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-clip">
+          <div ref={conversationScroll.containerRef} onScroll={conversationScroll.onScroll} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain" aria-live="polite" data-review-history data-testid="assistant-message-history">
+            <div ref={conversationScroll.contentRef} className="flow-root space-y-5 px-4 py-5 sm:px-6">
+              {detail.isLoading ? <p className="text-sm text-muted-foreground">Loading conversation…</p> : null}
+              {recheckingHistory && <div className="space-y-2 text-sm text-muted-foreground">
+                <p role="status">{detail.isFetching ? "Checking access to chat history..." : `Chat history is unavailable. ${historyHelp}`}</p>
+                {!detail.isFetching && <Button type="button" variant="outline" size="sm" onClick={() => void detail.refetch()}>Retry history</Button>}
+              </div>}
+              {!messages.length && !detail.isLoading && !recheckingHistory ? (
+                <div className="mx-auto mt-8 max-w-sm text-center">
+                  <Bot className="mx-auto mb-3 h-8 w-8 text-primary" />
+                  <h3 className="text-sm font-medium">PrintersHero assistant</h3>
+                  <p className="mt-1 text-sm leading-6 text-muted-foreground">Ask about the record you’re viewing, your production work, or what needs attention.</p>
+                </div>
+              ) : messages.map((message, index) => {
+                const previousUserMessage = [...messages.slice(0, index)].reverse().find((candidate) => candidate.role === "user")?.content;
+                if (message.role === "user") return <article key={message.id} className="ml-auto max-w-[85%]"><div className="break-words rounded-2xl rounded-br-md bg-primary px-4 py-2.5 text-[15px] leading-6 text-primary-foreground shadow-sm">{message.content || "File attached"}{activeConversationId && message.attachments?.length ? <AssistantImagePreviews conversationId={activeConversationId} attachments={message.attachments} onInspect={id=>inspectSelectedAttachment(id)} /> : null}</div><time className="mt-1 block text-right text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></article>;
+                const clarifications = message.structuredCards?.map(clarificationView).filter(view => view !== null) ?? [];
+                const reviewFirst = clarifications.length > 0;
+                const narrative = <AssistantMessageContent content={message.content} />;
+                const content = clarifications.some(view => view.incomplete || (view.purchasing && message.content === view.question)) ? null : reviewFirst && message.content ? <details className="mt-2 text-sm"><summary className="cursor-pointer font-medium">Full assistant response</summary>{narrative}</details> : narrative;
+                return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId} narrativeContent={message.content}
+                  onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onMatchMaterial={matchPurchaseMaterial} supersededProposalIds={supersededProposalIds} historical={index !== messages.length - 1} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} />{reviewFirst && content}<div className="mt-2 flex flex-wrap items-start gap-x-2 gap-y-1"><time className="text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /><AssistantReplySources cards={message.structuredCards ?? []} /></div></article>;
+              })}
+              <AssistantWorkingIndicator active={assistantWorking.active} label={visibleTurn?.loadingReply ? 'Loading saved reply…' : assistantWorking.label} startedAt={visibleTurn?.startedAt} />
+              {visibleTurnNotice ? <p role="status" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{visibleTurnNotice}<TurnElapsed timing={turnNotice?.timing} /></p> : null}
             </div>
-          ) : messages.map((message, index) => {
-            const previousUserMessage = [...messages.slice(0, index)].reverse().find((candidate) => candidate.role === "user")?.content;
-            if (message.role === "user") return <article key={message.id} ref={message.id === latestMessage?.id ? conversationScroll.latestUserRef : undefined} className="ml-auto max-w-[85%]"><div className="rounded-2xl rounded-br-md bg-primary px-4 py-2.5 text-[15px] leading-6 text-primary-foreground shadow-sm">{message.content || "File attached"}{activeConversationId && message.attachments?.length ? <AssistantImagePreviews conversationId={activeConversationId} attachments={message.attachments} /> : null}</div><time className="mt-1 block text-right text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></article>;
-            return <article key={message.id} ref={message.id === latestAssistantMessage?.id ? conversationScroll.latestAssistantRef : undefined} className="max-w-3xl"><AssistantMessageContent content={message.content} /><ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId} onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onCanonicalInteraction={applyCanonicalInteraction} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} onSubmitSuggestion={(prompt) => void submitSuggestedPrompt(prompt)} /><time className="mt-2 block text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></article>;
-          })}
-          <AssistantWorkingIndicator active={assistantWorking.active} label={assistantWorking.label} />
-          {visibleTurnNotice ? <p role="status" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{visibleTurnNotice}</p> : null}
           </div>
-          {conversationScroll.showJumpToLatest ? <Button type="button" variant="secondary" size="sm" className="absolute bottom-3 left-1/2 -translate-x-1/2 shadow-md" onClick={() => conversationScroll.scrollToLatest("assistant", true)}>Jump to latest</Button> : null}
+          {conversationScroll.showJumpToLatest ? <Button type="button" variant="secondary" size="sm" className="absolute bottom-3 left-1/2 -translate-x-1/2 shadow-md" onClick={conversationScroll.scrollToLatest}>Jump to latest</Button> : null}
         </div>
-        <form className="shrink-0 border-t bg-background/95 p-3 sm:px-4" onSubmit={(event) => void submit(event)} data-testid="assistant-composer">
+        <form className="relative max-h-[65%] shrink-0 overflow-y-auto overscroll-contain border-t bg-background/95 p-3 sm:px-4" onSubmit={(event) => void submit(event)} data-testid="assistant-composer">
           <label className="sr-only" htmlFor="assistant-message">Message the assistant</label>
-          <AssistantComposer value={draft} onChange={setDraft} onRequestSend={() => void submitCurrentDraft()} onStop={() => stopTurn(activeTurn)} turnPending={Boolean(activeTurn)} disabled={Boolean(activeTurn) || !toolsEnabled || createConversation.isPending} placeholder={toolsEnabled ? "Ask about this workspace" : "Business questions unavailable"} images={draftImages} onAddImages={createConversation.isPending ? undefined : addDraftImages} onRemoveImage={key => { void removeDraftImage(key); }} onRetryImage={key => { void retryDraftImage(key); }} />
+          <AssistantComposer value={draft} onChange={setDraft} onRequestSend={() => void submitCurrentDraft()} onInspectImage={id=>inspectSelectedAttachment(id,true)} onStop={() => stopTurn(activeTurn)} turnPending={Boolean(activeTurn && !activeTurn.loadingReply)} disabled={Boolean(activeTurn) || !toolsEnabled || createConversation.isPending} placeholder={toolsEnabled ? "Ask about this workspace" : "Business questions unavailable"} images={draftImages} onAddImages={createConversation.isPending ? undefined : addDraftImages} onRemoveImage={key => { void removeDraftImage(key); }} onRetryImage={key => { void retryDraftImage(key); }} />
           <p className={cn("mt-2 text-xs leading-5 text-muted-foreground", composerHelper.compact && "truncate")} title={composerHelper.compact ? composerHelper.fullText : undefined} aria-label={composerHelper.compact ? composerHelper.fullText : undefined}>{composerHelper.text}</p>
         </form>
       </section>
@@ -994,7 +1081,7 @@ export function AssistantDock({ side }: { side: "left" | "right" | "bottom" }) {
     const finish = () => { persistLayout(); window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", finish); };
     window.addEventListener("pointermove", move); window.addEventListener("pointerup", finish, { once: true });
   };
-  return <div className={cn("relative flex min-h-0 min-w-0 shrink-0 overflow-hidden", horizontal ? "h-[var(--assistant-dock-size)] w-full flex-col" : "h-full w-[var(--assistant-dock-size)]")} style={{ ["--assistant-dock-size" as string]: `${layout.dockSize}px` }}>
+  return <div className={cn("relative flex min-h-0 min-w-0 shrink-0 overflow-clip", horizontal ? "h-[var(--assistant-dock-size)] max-h-[75%] w-full flex-col" : "h-full w-[var(--assistant-dock-size)] max-w-[75%]")} style={{ ["--assistant-dock-size" as string]: `${layout.dockSize}px` }}>
     <div onPointerDown={resizeStart} className={cn("z-10 shrink-0 touch-none bg-border hover:bg-primary/50", horizontal ? "h-1 cursor-row-resize" : "w-1 cursor-col-resize", side === "left" && "order-last", side === "bottom" && "order-first")} aria-label="Resize assistant workspace" role="separator" />
     <WorkspacePanel className="min-h-0 flex-1 border-0 shadow-none" />
   </div>;

@@ -9,13 +9,13 @@ type Identity = { carrier: string; trackingNumber: string };
 const identityKey = (entry: Identity) => `${entry.carrier}:${normalizeTrackingNumber(entry.trackingNumber)}`;
 
 /** Manual entry and live UPS persistence take the same tenant/number locks. */
-export async function assertUnusedPackageTracking(tx: Executor, orgId: string, entries: Identity[], editedPackageIds: string[] = []) {
+export async function assertUnusedPackageTracking(tx: Executor, orgId: string, entries: Identity[], editedPackageIds: string[] = [], lock = true) {
   if (!entries.length) return;
   const keys = new Set(entries.map(identityKey));
   const duplicate = () => new FulfillmentHttpError(409, 'A tracking number is already assigned to another package or belongs to a recorded UPS label. Use the tracking number for this box.', 'DUPLICATE_PACKAGE_TRACKING');
   if (keys.size !== entries.length) throw duplicate();
-  for (const key of [...keys].sort()) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`package-tracking:${orgId}:${key}`}))`);
-  const numbers = [...new Set(entries.map(entry => normalizeTrackingNumber(entry.trackingNumber)))];
+  if (lock) for (const key of Array.from(keys).sort()) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`package-tracking:${orgId}:${key}`}))`);
+  const numbers = Array.from(new Set(entries.map(entry => normalizeTrackingNumber(entry.trackingNumber))));
   const existing = await tx.select({ id: shipmentPackages.id, carrier: shipmentPackages.manualTrackingCarrier, number: shipmentPackages.manualTrackingNumber })
     .from(shipmentPackages).where(and(eq(shipmentPackages.organizationId, orgId), inArray(shipmentPackages.manualTrackingNumber, numbers)));
   if (existing.some(row => !editedPackageIds.includes(row.id) && keys.has(`${row.carrier}:${row.number}`))) throw duplicate();
@@ -30,7 +30,7 @@ export async function assertUnusedPackageTracking(tx: Executor, orgId: string, e
 }
 
 /** Called from the existing draft-save transaction with the shipment locked. */
-export async function patchPackageTracking(tx: Executor, orgId: string, shipmentId: string, entries: ManualPackageTracking[], actorUserId: string | null) {
+export async function planPackageTracking(tx: Executor, orgId: string, shipmentId: string, entries: ManualPackageTracking[], lock = false) {
   const saved = await tx.select().from(shipmentPackages).where(and(eq(shipmentPackages.organizationId, orgId), eq(shipmentPackages.shipmentId, shipmentId)));
   const byId = new Map(saved.map(pkg => [pkg.id, pkg]));
   if (!entries.length || new Set(entries.map(entry => entry.packageId)).size !== entries.length || entries.some(entry => !byId.has(entry.packageId))) {
@@ -51,9 +51,14 @@ export async function patchPackageTracking(tx: Executor, orgId: string, shipment
   if (purchase && updates.some(row => !row.before.trackingNumber || !row.after.trackingNumber)) {
     throw new FulfillmentHttpError(409, 'The purchased UPS box set is locked. You can correct an existing external number. Void the purchased labels before changing which boxes need labels.', 'UPS_LABEL_LOCKED');
   }
-  if (!updates.length) return;
   await assertUnusedPackageTracking(tx, orgId, updates.flatMap(row => row.after.carrier && row.after.trackingNumber
-    ? [{ carrier: row.after.carrier, trackingNumber: row.after.trackingNumber }] : []), updates.map(row => row.packageId));
+    ? [{ carrier: row.after.carrier, trackingNumber: row.after.trackingNumber }] : []), updates.map(row => row.packageId), lock);
+  return updates;
+}
+
+export async function patchPackageTracking(tx: Executor, orgId: string, shipmentId: string, entries: ManualPackageTracking[], actorUserId: string | null) {
+  const updates = await planPackageTracking(tx, orgId, shipmentId, entries, true);
+  if (!updates.length) return;
   const where = (packageId: string) => and(eq(shipmentPackages.organizationId, orgId), eq(shipmentPackages.shipmentId, shipmentId), eq(shipmentPackages.id, packageId));
   // Release edited identities first so two boxes can exchange numbers atomically.
   await tx.update(shipmentPackages).set({ manualTrackingCarrier: null, manualTrackingNumber: null })

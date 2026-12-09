@@ -68,6 +68,61 @@ async function command(lineId: string) {
 async function release(lineId: string, body?: any) { return request(app).post('/api/proofing/line-item/' + lineId + '/early-production-release').send(body ?? await command(lineId)); }
 async function owners(lineId: string) { return (await db.select().from(productionJobs).where(eq(productionJobs.lineItemId, lineId))).filter(j => !['done','canceled','cancelled','void'].includes(j.status)); }
 
+test('staff proof exceptions: mounted HTTP and persisted GO share the native transitions', async () => {
+  const { registerAssistantExecutionRoutes } = await import('../routes/assistantExecution.routes');
+  const { staffOperationsFor } = await import('../operations');
+  const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
+  const { dispatchNativeGoFixture } = await import('./helpers/nativeGoFixture');
+  const { organizationAiSettings } = await import('@shared/schema');
+  await db.insert(organizationAiSettings).values({ orgId: org, mode: 'printershero_managed', isEnabled: true, assistantEnabled: true });
+  const pass = (req: any, _res: any, next: any) => { Object.assign(req,{organizationId:org, orgRole:'admin',user:{id:actor,role:'admin'}}); next(); };
+  registerAssistantExecutionRoutes(app,{ isAuthenticated:pass, tenantContext:pass });
+  const registry = staffOperationsFor(app), gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const admin = {organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const review = (id:string,i:Record<string,unknown>) => dispatchNativeGoFixture(app,gateway,admin,id,i);
+  const f = await fixture(), i = {lineItemId:f.line.id, reason:'Customer requested an expedited release'};
+  await expect(registry.preview('proofing.earlyRelease',{...admin,organizationRole:'employee'},i)).rejects.toMatchObject({status:404});
+  const r = await review('proofing.earlyRelease',i);
+  expect(await db.select().from(lineItemProofEarlyReleases).where(eq(lineItemProofEarlyReleases.lineItemId,f.line.id))).toHaveLength(0);
+  await r.go().expect(200); await r.go().expect(200);
+  expect(await db.select().from(lineItemProofEarlyReleases).where(eq(lineItemProofEarlyReleases.lineItemId,f.line.id))).toHaveLength(1);
+  const manual = await fixture(), single = {lineItemId:manual.line.id,proofVersionId:manual.version.id,overrideReason:'Signed off by phone'};
+  const stale = await review('proofing.manualApprovalOverride',single);
+  await request(app).post(`/api/proofing/line-item/${manual.line.id}/manual-approval-override`).send(single).expect(200);
+  expect((await stale.go()).status).not.toBe(200);
+  const bulk = await fixture(); await (await review('proofing.bulkManualApprovalOverride',{lineItemIds:[bulk.line.id],overrideReason:'Signed off by phone'})).go().expect(200);
+  const waived = await fixture(); await (await review('proofing.markNotRequired',{lineItemId:waived.line.id,reason:'No proof requested'})).go().expect(200);
+  expect((await request(app).get(`/api/proofing/line-item/${waived.line.id}`).expect(200)).body.data.requiresProofApproval).toBe(false);
+  const timeline = await request(app).get(`/api/prepress/line-item/${waived.line.id}/history`).expect(200);
+  expect(JSON.parse(JSON.stringify(await registry.read('prepress.history',admin,{lineItemId:waived.line.id})))).toEqual(timeline.body.data);
+  await request(app).get('/api/prepress/queue').query({lineItemId:waived.line.id}).expect(200);
+  const {materials} = await import('@shared/schema');
+  const [material] = await db.insert(materials).values({organizationId:org,name:'Synthetic proof stock',sku:randomUUID(),type:'sheet',costPerUnit:'1'}).returning();
+  const materialInput = {lineItemId:waived.line.id,op:{op:'add',materialId:material.id,qty:2,uom:'each',reasonNote:'Additional test sheets'}};
+  const beforeMaterial = await review('prepress.materialOverride',materialInput);
+  await request(app).post(`/api/prepress/line-items/${waived.line.id}/material-overrides`).send({op:materialInput.op}).expect(200);
+  expect((await beforeMaterial.go()).status).not.toBe(200);
+  const freshMaterial=await review('prepress.materialOverride',{...materialInput,op:{...materialInput.op,op:'adjust_qty',qty:4}});
+  await freshMaterial.go().expect(200); await freshMaterial.go().expect(200);
+  const effective=await request(app).get(`/api/prepress/line-items/${waived.line.id}/materials-effective`).expect(200);
+  expect(effective.body.data.overrides).toHaveLength(2);
+  const {registerPrepressFileRoutes}=await import('../routes/prepressFiles.routes');
+  registerPrepressFileRoutes(app,{isAuthenticated:pass,tenantContext:pass,assertInternalUser:()=>true});
+  const [job]=await owners(f.line.id);
+  const handle=await registry.read('prepress.jobArchive',admin,{jobId:job.id,scope:'production'});
+  expect(handle).toMatchObject({authenticatedUrl:`/api/production/jobs/${job.id}/files/download-all?scope=production`});
+  await request(app).get(`/api/production/jobs/${randomUUID()}/files/download-all?scope=production`).expect(404);
+  const selection={lineItemIds:[bulk.line.id,f.line.id]};
+  await request(app).post('/api/proofing/combined/review').send(selection).expect(200);
+  expect(JSON.stringify((await registry.readWithReceipt('proofing.combinedReview',admin,selection)).data)).not.toMatch(/storagePath|signedUrl|storageBucket|fileUrl/);
+  await expect(registry.preview('proofing.createCombinedDraft',admin,selection)).rejects.toThrow();
+  for(const transport of ['native','go']){
+    const target=await fixture();await release(target.line.id).then(result=>expect(result.status).toBe(200));const input={lineItemId:target.line.id,note:'Repair trim before printing',noPrintsCompletedYet:true};
+    if(transport==='native')await request(app).post(`/api/production/line-item/${target.line.id}/send-to-prepress`).send(input).expect(200);else{const saved=await review('prepress.requestProductionCorrection',input);await saved.go().expect(200);await saved.go().expect(200);}
+    const active=await owners(target.line.id);expect(active).toHaveLength(1);expect(active[0].stationKey).toBe('prepress');const {prepressSessions}=await import('@shared/schema');const sessions=await db.select().from(prepressSessions).where(eq(prepressSessions.lineItemId,target.line.id));expect(sessions).toHaveLength(1);expect(sessions[0]).toMatchObject({issueType:'production_edit_request',notesText:expect.stringContaining(input.note)});
+  }
+},120000);
+
 test('pending Proofing and Prepress share exactly one physical owner; disabled proof has no actionable history entry', async () => {
   const f = await fixture(true);
   const { resolvePrepressQueueEligibility } = await import('../services/prepressQueueEligibility');
@@ -196,6 +251,35 @@ test('Prepress prepares and completes pending proof work before explicit release
   expect((await resolvePrepressQueueEligibility(db, { organizationId: org })).lineItemIds).not.toContain(f.line.id);
   expect((await release(f.line.id)).status).toBe(200);
   expect((await owners(f.line.id))[0].stationKey).toBe('flatbed');
+});
+
+test('reviewed prepress start and completion roll back together with line ownership and audit', async () => {
+  const { staffOperationsFor } = await import('../operations');
+  const { withOperationalEventScope } = await import('../services/operationalDependencyEvents');
+  const registry = staffOperationsFor(app), staff = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [] };
+  const f = await fixture(true);
+  await db.insert(lineItemFiles).values({ organizationId: org, orderId: f.order.id, lineItemId: f.line.id, fileRecordId: f.file.id,
+    role: 'final', sourceArtworkSide: 'front', productionQuantity: 1, storagePath: 'synthetic/art.pdf', originalFilename: 'art.pdf', mimeType: 'application/pdf', sizeBytes: 10, createdByUserId: actor });
+  async function reviewed(op: string, input: Record<string,string>, rollback: boolean) {
+    const snapshot = await registry.preview(op, staff, input);
+    return withOperationalEventScope(() => db.transaction(async tx => {
+      expect(await registry.preview(op, staff, input, tx)).toEqual(snapshot);
+      const result = await registry.execute(op, staff, input, tx);
+      if (rollback) throw Error('synthetic receipt rollback');
+      return result;
+    }));
+  }
+  const sessions = () => db.select().from(prepressSessions).where(eq(prepressSessions.lineItemId, f.line.id));
+  const input = { lineItemId: f.line.id };
+  await expect(reviewed('prepress.startSession', input, true)).rejects.toThrow('synthetic receipt rollback');
+  expect(await sessions()).toHaveLength(0);
+  await reviewed('prepress.startSession', input, false);
+  const [session] = await sessions();
+  await expect(reviewed('prepress.completeSession', { sessionId: session.id }, true)).rejects.toThrow('synthetic receipt rollback');
+  expect((await sessions())[0].status).toBe('active');
+  await reviewed('prepress.completeSession', { sessionId: session.id }, false);
+  expect((await sessions())[0].status).toBe('complete');
+  expect((await db.select().from(orderLineItems).where(eq(orderLineItems.id, f.line.id)))[0].workflowState).toBe('awaiting_proof_approval');
 });
 
 test('release racing with approval neither reroutes twice nor loses approval', async () => {

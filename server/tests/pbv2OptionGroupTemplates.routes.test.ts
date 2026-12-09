@@ -3,6 +3,7 @@ import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, jest, test } from "@jest/globals";
 
 const dbMock = {
+  transaction: async (run:(tx:unknown)=>Promise<unknown>):Promise<unknown>=>run(dbMock),
   select: jest.fn(),
   insert: jest.fn(),
   update: jest.fn(),
@@ -54,6 +55,7 @@ function buildApp(canManageTemplates = true) {
     },
     tenantContext: (req: any, _res: any, next: any) => {
       req.organizationId = "org_1";
+      req.orgRole=canManageTemplates?'admin':'member';
       next();
     },
     isAdmin: (_req: any, res: any, next: any) => {

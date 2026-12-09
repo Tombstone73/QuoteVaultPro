@@ -57,6 +57,7 @@ import {
   useShipmentRepackAvailability,
   useReopenShipmentForShipping,
   type ShipmentDetail,
+  type FulfillmentReadyQuantityAdjustment,
 } from "@/hooks/useFulfillment";
 import { formatDistanceToNowStrict } from "date-fns";
 import { ROUTES } from "@/config/routes";
@@ -105,13 +106,14 @@ type UpsQuoteResponse = { rates: UpsRateView[]; quoteId: string;
   environment: 'test' | 'live'; expiresAt: string;
   customerShippingHandlingFeeCents?: number;
   addressVerification?: { origin: UpsAddressVerification; destination: UpsAddressVerification } };
-export function matchRefreshedUpsOption(previous: UpsRateView, rates: UpsRateView[]): UpsRateView | null {
+export function matchRefreshedUpsOption(previous: UpsRateView, rates: UpsRateView[], payerChanged = false): UpsRateView | null {
   const sameService = rates.filter(rate => rate.serviceCode === previous.serviceCode &&
-    rate.currency === previous.currency && rate.negotiated === previous.negotiated);
+    (payerChanged || (rate.currency === previous.currency && rate.negotiated === previous.negotiated)));
   if (sameService.length === 1) return sameService[0];
   const sameDelivery = sameService.filter(rate => rate.estimatedArrival === previous.estimatedArrival &&
     rate.estimatedDeliveryTime === previous.estimatedDeliveryTime && rate.deliveryCommitment === previous.deliveryCommitment);
   if (sameDelivery.length === 1) return sameDelivery[0];
+  if (payerChanged) return null;
   const exact = sameDelivery.filter(rate => rate.total === previous.total);
   return exact.length === 1 ? exact[0] : null;
 }
@@ -279,6 +281,10 @@ function ShipmentEditor({
   const [readyReasonInput, setReadyReasonInput] = useState<Record<string, string>>({});
   const [readyPendingLineId, setReadyPendingLineId] = useState<string | null>(null);
   const [readyErrorByLineId, setReadyErrorByLineId] = useState<Record<string, string>>({});
+  const readyReviews = useRef<Record<string, { orderId: string; expected: number; maximum: number }>>({});
+  const readyRequests = useRef<Record<string, FulfillmentReadyQuantityAdjustment>>({});
+  const [readyRetryByLineId, setReadyRetryByLineId] = useState<Record<string, boolean>>({});
+  const [readyReviewRequired, setReadyReviewRequired] = useState<Record<string, boolean>>({});
   const [packageByLineItemId, setPackageByLineItemId] = useState<Record<string, string>>({});
   const [packageFieldsById, setPackageFieldsById] = useState<Record<string, { weight: string | number; length: string | number; width: string | number; height: string | number; notes: string }>>({});
   const [ordersById, setOrdersById] = useState<Record<string, OrderDetailLite>>({});
@@ -361,6 +367,9 @@ function ShipmentEditor({
   const upsRatePresented = useRef(false);
   const upsRateEpoch = useRef(0);
   const upsRateKeyRef = useRef('');
+  const upsPayerKeyRef = useRef<string | undefined>(undefined);
+  const payerRatePreference = useRef<{ shipmentId: string; rate: UpsRateView } | null>(null);
+  const [upsRateSelectionNotice, setUpsRateSelectionNotice] = useState<string | null>(null);
   const customSenderDraft = useRef<ShippingParty | null>(null);
   const [editingDestination, setEditingDestination] = useState(false);
   const [editingSender, setEditingSender] = useState(false);
@@ -701,26 +710,75 @@ function ShipmentEditor({
     (shipment?.lineAvailability ?? []).map(line => [line.orderLineItemId, line]),
   ), [shipment?.lineAvailability]);
 
-  const confirmPhysicalReady = async (orderId: string, lineItemId: string) => {
-    const quantity = Number(readyQuantityInput[lineItemId]);
-    const reason = (readyReasonInput[lineItemId] ?? '').trim();
+  const captureReadyReview = (orderId: string, lineItemId: string) => {
     const availability = availabilityByLineItemId.get(lineItemId);
-    const maximum = availability ? availability.remainingQuantity - availability.readyQuantity : 0;
-    if (!Number.isInteger(quantity) || quantity <= 0 || quantity > maximum || reason.length < 10) {
-      setReadyErrorByLineId(previous => ({ ...previous, [lineItemId]: `Enter a whole quantity from 1 to ${maximum} and a reason of at least 10 characters.` }));
-      return;
+    if (!readyReviews.current[lineItemId] && availability) readyReviews.current[lineItemId] = {
+      orderId, expected: availability.readyQuantity, maximum: availability.remainingQuantity - availability.readyQuantity,
+    };
+  };
+
+  const refreshReadyInspection = async (orderId: string, lineItemId: string) => {
+    if (readyPendingLineId !== null || !readyReviewRequired[lineItemId]) return;
+    setReadyPendingLineId(lineItemId);
+    try {
+      const [detail, refreshed] = await Promise.all([getFulfillmentOrderDetail(orderId), shipmentQuery.refetch()]);
+      if (refreshed.isError) throw new Error('Could not refresh readiness. Keep the existing inspection until refresh succeeds.');
+      setFulfillmentByOrderId(previous => ({ ...previous, [orderId]: detail }));
+      delete readyReviews.current[lineItemId]; delete readyRequests.current[lineItemId];
+      setReadyQuantityInput(previous => ({ ...previous, [lineItemId]: '' }));
+      setReadyReasonInput(previous => ({ ...previous, [lineItemId]: '' }));
+      setReadyRetryByLineId(previous => ({ ...previous, [lineItemId]: false }));
+      setReadyReviewRequired(previous => ({ ...previous, [lineItemId]: false }));
+      setReadyErrorByLineId(previous => ({ ...previous, [lineItemId]: '' }));
+    } catch (error) {
+      setReadyErrorByLineId(previous => ({ ...previous, [lineItemId]: toFulfillmentError(error).message }));
+    } finally { setReadyPendingLineId(null); }
+  };
+
+  const confirmPhysicalReady = async (orderId: string, lineItemId: string) => {
+    if (readyPendingLineId !== null || readyReviewRequired[lineItemId]) return;
+    captureReadyReview(orderId, lineItemId);
+    const review = readyReviews.current[lineItemId];
+    let request = readyRequests.current[lineItemId];
+    if (!request) {
+      const quantity = Number(readyQuantityInput[lineItemId]);
+      const reason = (readyReasonInput[lineItemId] ?? '').trim();
+      if (!review || review.orderId !== orderId || !Number.isSafeInteger(review.expected) || review.expected < 0
+        || review.expected > 2147483647 || !Number.isSafeInteger(quantity) || quantity <= 0 || quantity > review.maximum
+        || quantity > 2147483647 || reason.length < 10 || reason.length > 500) {
+        setReadyErrorByLineId(previous => ({ ...previous, [lineItemId]: `Enter a whole quantity from 1 to ${review?.maximum ?? 0} and an inspection reason of 10–500 characters.` }));
+        return;
+      }
+      if (!globalThis.crypto?.randomUUID) {
+        setReadyErrorByLineId(previous => ({ ...previous, [lineItemId]: 'Secure retry identity is unavailable. No confirmation was sent.' }));
+        return;
+      }
+      request = { items: [{ orderLineItemId: lineItemId, quantityDelta: quantity }], reason,
+        expectedReadyByLine: { [lineItemId]: review.expected }, clientRequestId: crypto.randomUUID() };
+      readyRequests.current[lineItemId] = request;
     }
+    // Retain the entire original inspection across network/readback failures;
+    // a refreshed ready pool must never silently rebase its CAS or retry key.
+    setReadyRetryByLineId(previous => ({ ...previous, [lineItemId]: true }));
     setReadyPendingLineId(lineItemId);
     setReadyErrorByLineId(previous => ({ ...previous, [lineItemId]: '' }));
     try {
       await apiCall(`/api/fulfillment/orders/${orderId}/ready-quantities`, { method: 'POST',
-        body: JSON.stringify({ items: [{ orderLineItemId: lineItemId, quantityDelta: quantity }], reason }) });
-      const [detail] = await Promise.all([getFulfillmentOrderDetail(orderId), shipmentQuery.refetch()]);
+        body: JSON.stringify(request) });
+      const [detail, refreshed] = await Promise.all([getFulfillmentOrderDetail(orderId), shipmentQuery.refetch()]);
+      if (refreshed.isError) throw new Error('Confirmation returned, but refresh failed. Retry the same confirmation; do not enter another quantity.');
       setFulfillmentByOrderId(previous => ({ ...previous, [orderId]: detail }));
+      delete readyReviews.current[lineItemId]; delete readyRequests.current[lineItemId];
       setReadyQuantityInput(previous => ({ ...previous, [lineItemId]: '' }));
       setReadyReasonInput(previous => ({ ...previous, [lineItemId]: '' }));
+      setReadyRetryByLineId(previous => ({ ...previous, [lineItemId]: false }));
     } catch (error) {
-      setReadyErrorByLineId(previous => ({ ...previous, [lineItemId]: toFulfillmentError(error).message }));
+      const failure = toFulfillmentError(error);
+      const rejected = ['READINESS_CHANGED', 'READY_REQUEST_CONFLICT', 'QTY_RESERVED', 'QTY_EXCEEDS_ORDER', 'QTY_BELOW_FULFILLED'].includes(failure.code ?? '');
+      if (rejected) setReadyReviewRequired(previous => ({ ...previous, [lineItemId]: true }));
+      setReadyErrorByLineId(previous => ({ ...previous, [lineItemId]: `${failure.message} ${rejected
+        ? 'Refresh and inspect again before entering another confirmation.'
+        : 'Retry this same confirmation to verify its outcome; do not enter another quantity.'}` }));
     } finally { setReadyPendingLineId(null); }
   };
 
@@ -805,7 +863,8 @@ function ShipmentEditor({
     }
   }, [draftKey]);
   const documentActionsDisabled = trackingDirty || trackingBusy || !!hasUnsavedChanges || validationErrors.size > 0 || draftSaveState === 'saving' || draftSaveState === 'failed' || loadingOrders || updateShipment.isPending;
-  const upsRateKey = JSON.stringify({ shipmentId: shipment?.id, payer: upsPayer, carrier: selectedCarrier, carrierSelectionRequired,
+  const upsPayerKey = JSON.stringify(upsPayer);
+  const upsRateKey = JSON.stringify({ shipmentId: shipment?.id, carrier: selectedCarrier, carrierSelectionRequired,
     destination: addressKey(shippingContext?.destination),
     sender: shippingContext?.blindShipping ? addressKey(shippingContext.blindSender) : null,
     packages: shipment?.packages.map((pkg, index) => [pkg.id, pkg.manualTrackingNumber ?? null, upsPackageTypes[pkg.id] ?? pkg.upsPackagingType,
@@ -814,39 +873,39 @@ function ShipmentEditor({
           packageFieldsById[pkg.id]?.width, packageFieldsById[pkg.id]?.height])]), shipDate: form.shipDate });
   const quoteExpired = Boolean(upsQuoteExpiresAt && Date.parse(upsQuoteExpiresAt) <= quoteClock);
   useEffect(() => {
+    if (upsRateKeyRef.current === upsRateKey && upsPayerKeyRef.current === upsPayerKey) return;
     upsRateEpoch.current += 1;
     upsRateKeyRef.current = upsRateKey;
+    upsPayerKeyRef.current = upsPayerKey;
     if (upsRatePresented.current) setUpsRatesStale(true);
     setUpsQuoteId(null); setUpsQuoteExpiresAt(null); setUpsRateError(null); setSelectedUpsOptionId(null);
-  }, [upsRateKey]);
+    setUpsRateSelectionNotice(null);
+  }, [upsRateKey, upsPayerKey]);
 
-  const requestUpsRates = async (): Promise<UpsQuoteResponse | null> => {
-    if (!upsCarrierPermitted || !shipment || shipment.status !== 'DRAFT' || payerBlocksUps ||
+  const requestUpsRates = async (savedPayer?: UpsPayerView): Promise<UpsQuoteResponse | null> => {
+    if (!upsCarrierPermitted || !shipment || shipment.status !== 'DRAFT' || (payerBlocksUps && (!savedPayer || savedPayer.mode === 'conflict')) ||
       upsRequestInFlight.current || trackingDirty || trackingBusy) return null;
     const ratedShipmentId = shipment.id;
     upsRequestInFlight.current = true;
     setUpsRatesLoading(true);
     setUpsRateError(null);
-    const saved = await flushDraft();
-    if (!saved) {
-      setUpsRateError('Could not save the current draft. Correct the issue or retry saving before requesting rates.');
-      setUpsRatesLoading(false); upsRequestInFlight.current = false; return null;
-    }
-    const requestedKey = upsRateKeyRef.current;
-    const requestedEpoch = upsRateEpoch.current;
-    const current = latestDraft.current;
-    if (!mounted.current || current.shipment?.id !== ratedShipmentId || !allowsUpsShipping(current.form.carrier)) {
-      setUpsRatesLoading(false); upsRequestInFlight.current = false; return null;
-    }
-    const packages = readUpsPackages(current.shipment.packages, current.form, current.packageFieldsById, current.upsPackageTypes);
-    if (!packages.length || packages.some(pkg => pkg.invalid.length > 0)) {
-      setUpsRateError('Enter a positive weight and length, width, and height for every package.');
-      setUpsRatesLoading(false); upsRequestInFlight.current = false; return null;
-    }
+    let requestedEpoch = upsRateEpoch.current;
     try {
+      if (!await flushDraft()) {
+        setUpsRateError('Could not save the current draft. Correct the issue or retry saving before requesting rates.');
+        return null;
+      }
+      const current = latestDraft.current;
+      if (!mounted.current || current.shipment?.id !== ratedShipmentId || !allowsUpsShipping(current.form.carrier)) return null;
+      requestedEpoch = upsRateEpoch.current;
+      const packages = readUpsPackages(current.shipment.packages, current.form, current.packageFieldsById, current.upsPackageTypes);
+      if (!packages.length || packages.some(pkg => pkg.invalid.length > 0)) {
+        setUpsRateError('Enter a positive weight and length, width, and height for every package.');
+        return null;
+      }
       const result = await apiCall<UpsQuoteResponse>(`/api/fulfillment/shipments/${ratedShipmentId}/ups-rates`,
         { method: 'POST', body: JSON.stringify({ packages: packages.map(pkg => pkg.body) }) });
-      if (requestedKey === upsRateKeyRef.current && requestedEpoch === upsRateEpoch.current) {
+      if (mounted.current && latestDraft.current.shipment?.id === ratedShipmentId && requestedEpoch === upsRateEpoch.current) {
         upsRatePresented.current = true; setUpsRatesStale(false); setUpsRates(result.rates); setUpsQuoteId(result.quoteId);
         setUpsPurchaseError(null);
         setUpsQuoteExpiresAt(result.expiresAt); setQuoteClock(Date.now()); setUpsEnvironment(result.environment);
@@ -854,12 +913,18 @@ function ShipmentEditor({
         setDestinationVerification(result.addressVerification?.destination
           ? { key: addressKey(current.shippingContext?.destination), result: result.addressVerification.destination } : null);
         setOriginVerification(result.addressVerification?.origin ?? null);
-        const previousRate = upsRates?.find(rate => rate.optionId === selectedUpsOptionId);
-        setSelectedUpsOptionId(previousRate ? matchRefreshedUpsOption(previousRate, result.rates)?.optionId ?? null : null);
+        const payerPreference = payerRatePreference.current?.shipmentId === ratedShipmentId ? payerRatePreference.current.rate : null;
+        const previousRate = payerPreference ?? selectedUpsRate;
+        const nextRate = previousRate && matchRefreshedUpsOption(previousRate, result.rates, Boolean(payerPreference));
+        setSelectedUpsOptionId(nextRate?.optionId ?? null);
+        setUpsRateSelectionNotice(payerPreference && !nextRate
+          ? `Choose a new UPS option. The previous ${payerPreference.serviceName} option could not be matched for this payer.`
+          : null);
+        payerRatePreference.current = null;
         return result;
       }
     } catch (error) {
-      if (requestedKey === upsRateKeyRef.current && requestedEpoch === upsRateEpoch.current) {
+      if (mounted.current && latestDraft.current.shipment?.id === ratedShipmentId && requestedEpoch === upsRateEpoch.current) {
         const failure = toFulfillmentError(error);
         const reference = failure.payload && typeof failure.payload === 'object' && 'requestReference' in failure.payload
           ? String(failure.payload.requestReference) : null;
@@ -982,11 +1047,12 @@ function ShipmentEditor({
     if (upsRatesLoading) purchaseBlockers.push({ key: 'rates-loading', text: 'Waiting for UPS rates.' });
     else if (upsRatesStale || !upsQuoteId) purchaseBlockers.push({ key: 'rate-needed',
       text: upsRateError || (upsRatesStale ? 'Previous UPS rates are for different shipping details. Get fresh rates before buying.' : 'Get UPS rates before buying a label.') });
-    else if (!selectedUpsRate) purchaseBlockers.push({ key: 'rate-selection', text: 'Select a UPS service from the available rates.' });
+    else if (!selectedUpsRate) purchaseBlockers.push({ key: 'rate-selection', text: upsRateSelectionNotice ?? 'Select a UPS service from the available rates.' });
   }
 
   const saveUpsPayer = async () => {
-    if (!shipmentId || !payerDraft || payerDraft === "choose" || upsDraftLocked || payerSaveInFlight.current || upsPurchaseInFlight.current) return;
+    if (!shipmentId || !payerDraft || payerDraft === "choose" || upsDraftLocked || payerSaveInFlight.current ||
+      upsPurchaseInFlight.current || upsRequestInFlight.current || billingInFlight.current) return;
     const parsed = upsTransportationPayerInputSchema.safeParse(payerDraft);
     if (!parsed.success || (payerDraft.mode !== 'company' && !payerDraft.accountNumber && !externalPayer)) {
       setPayerError('Enter the six-character account number and its registered postal code and country.');
@@ -999,16 +1065,29 @@ function ShipmentEditor({
       if (!await flushDraft()) throw new Error('Save the current shipment draft before changing the UPS payer.');
       if (!mounted.current || latestDraft.current.shipment?.id !== shipmentId) return;
       const next = await apiCall<UpsPayerView>(upsPayerPath, { method: 'PATCH', body: JSON.stringify(parsed.data) });
+      await queryClient.cancelQueries({ queryKey: upsPayerQueryKey, exact: true });
+      const isCurrentDraft = () => mounted.current && latestDraft.current.shipment?.id === shipmentId;
+      if (isCurrentDraft()) upsPayerKeyRef.current = JSON.stringify(next);
       queryClient.setQueryData(upsPayerQueryKey, next);
-      if (!mounted.current || latestDraft.current.shipment?.id !== shipmentId) return;
-      // Different accounts can share the same visible last four characters.
+      if (!isCurrentDraft()) return;
+
+      // Saving can invalidate the quote even when the masked account looks unchanged.
+      const refreshRates = Boolean(upsQuoteId) || payerRatePreference.current?.shipmentId === shipmentId;
+      if (upsQuoteId) payerRatePreference.current = selectedUpsRate ? { shipmentId, rate: selectedUpsRate } : null;
       upsRateEpoch.current += 1;
+      upsRatePresented.current = false;
       setUpsRates(null); setUpsQuoteId(null); setUpsQuoteExpiresAt(null); setSelectedUpsOptionId(null);
-      setUpsRatesStale(false); setUpsRateError(null); setCustomerChargeInput(null);
+      setUpsRatesStale(false); setUpsRateError(null); setUpsRateSelectionNotice(null);
+      setUpsPurchaseError(null); setCustomerChargeInput(null);
+      setPayerDraft(null);
+
       const refreshed = await shipmentQuery.refetch();
-      if (mounted.current && latestDraft.current.shipment?.id === shipmentId) {
-        if (refreshed.data && !refreshed.isError) savedShipmentRevision.current = new Date(refreshed.data.updatedAt).toISOString();
-        setPayerDraft(null);
+      if (!isCurrentDraft()) return;
+      if (refreshed.data && !refreshed.isError) {
+        savedShipmentRevision.current = new Date(refreshed.data.updatedAt).toISOString();
+        if (refreshRates) await requestUpsRates(next);
+      } else if (refreshRates) {
+        setUpsRateError('UPS payer saved. Reload the shipment before getting rates.');
       }
     } catch (error) {
       setPayerError(toFulfillmentError(error).message);
@@ -1876,8 +1955,8 @@ function ShipmentEditor({
                                   canConfirm={isDraft && !upsDraftLocked && fulfillmentByOrderId[group.orderId]?.permissions?.canConfirmPhysicalReadiness === true}
                                   onConfirmed={async () => { await shipmentQuery.refetch(); await onMutationComplete?.(); }} />
                                   : availability && <p className="mt-1 text-xs font-normal text-muted-foreground">Ready {availability.readyQuantity} · Available unreserved {availableForThisDraft} · Reserved here {availability.reservedHere} · Other drafts {availability.reservedElsewhere}</p>}
-                                {availability && !availability.stock && item.production.productionRequired && availability.readyQuantity < availability.remainingQuantity && <div className="mt-2 space-y-2 rounded border border-amber-500/40 bg-amber-500/5 p-2 text-xs font-normal">
-                                  <p className="font-semibold">Remaining readiness: {!productionOutstanding
+                                {availability && !availability.stock && item.production.productionRequired && (availability.readyQuantity < availability.remainingQuantity || readyRetryByLineId[item.id]) && <div className="mt-2 space-y-2 rounded border border-amber-500/40 bg-amber-500/5 p-2 text-xs font-normal">
+                                  <p className="font-semibold">{readyRetryByLineId[item.id] ? 'Inspection confirmation needs verification: ' : 'Remaining readiness: '}{!productionOutstanding
                                     ? 'Use Production Completion Override to confirm the remaining physical units.'
                                     : item.production.activeOwnerJobId ? `${item.production.stationLabel ?? 'Production'} work remains outstanding.`
                                       : item.production.jobId ? 'A prior production job exists, but it is not the active owner. Review its routing before creating another job.'
@@ -1887,16 +1966,21 @@ function ShipmentEditor({
                                     onClick={event => { event.preventDefault(); navigate(`/production/jobs/${item.production.jobId}`); }}>Open {item.production.activeOwnerJobId ? 'current' : 'prior'} production job{item.production.stationLabel ? ` · ${item.production.stationLabel}` : ''}</a>}
                                   {productionOutstanding && !item.production.activeOwnerJobId && <a className="block font-semibold underline" href={`/orders/${group.orderId}`}
                                     onClick={event => { event.preventDefault(); navigate(`/orders/${group.orderId}`); }}>Open Order to review routing, then Save &amp; Route Jobs or Send Selected to Production</a>}
-                                  {isDraft && productionOutstanding && fulfillmentByOrderId[group.orderId]?.permissions?.canConfirmPhysicalReadiness && <div className="space-y-1 border-t pt-2">
+                                  {isDraft && (productionOutstanding || readyRetryByLineId[item.id]) && fulfillmentByOrderId[group.orderId]?.permissions?.canConfirmPhysicalReadiness && <div className="space-y-1 border-t pt-2">
                                     <p>Physically ready despite outstanding tracking? Confirm only the units you inspected. Production jobs stay open.</p>
+                                    {readyReviews.current[item.id] && <p>Reviewed ready quantity: {readyReviews.current[item.id].expected}. A changed quantity requires a fresh inspection.</p>}
                                     <input type="text" inputMode="numeric" aria-label={`Ready quantity for ${item.label}`} placeholder={`1–${Math.max(0, availability.remainingQuantity - availability.readyQuantity)}`}
-                                      value={readyQuantityInput[item.id] ?? ''} onChange={event => setReadyQuantityInput(previous => ({ ...previous, [item.id]: event.target.value }))}
+                                      disabled={!!readyRetryByLineId[item.id]} value={readyQuantityInput[item.id] ?? ''} onChange={event => {
+                                        captureReadyReview(group.orderId, item.id); setReadyQuantityInput(previous => ({ ...previous, [item.id]: event.target.value })); }}
                                       className="h-8 w-24 rounded border bg-background px-2" />
                                     <input type="text" aria-label={`Physical readiness reason for ${item.label}`} placeholder="Why are these units physically ready?"
-                                      value={readyReasonInput[item.id] ?? ''} onChange={event => setReadyReasonInput(previous => ({ ...previous, [item.id]: event.target.value }))}
+                                      disabled={!!readyRetryByLineId[item.id]} value={readyReasonInput[item.id] ?? ''} onChange={event => {
+                                        captureReadyReview(group.orderId, item.id); setReadyReasonInput(previous => ({ ...previous, [item.id]: event.target.value })); }}
                                       className="h-8 w-full rounded border bg-background px-2" />
-                                    <button type="button" className="rounded border px-2 py-1 font-semibold hover:bg-muted disabled:opacity-50" disabled={readyPendingLineId !== null}
-                                      onClick={() => void confirmPhysicalReady(group.orderId, item.id)}>{readyPendingLineId === item.id ? 'Confirming…' : 'Confirm items ready'}</button>
+                                    <button type="button" className="rounded border px-2 py-1 font-semibold hover:bg-muted disabled:opacity-50" disabled={readyPendingLineId !== null || readyReviewRequired[item.id]}
+                                      onClick={() => void confirmPhysicalReady(group.orderId, item.id)}>{readyPendingLineId === item.id ? 'Confirming…' : readyRetryByLineId[item.id] ? 'Retry same confirmation' : 'Confirm items ready'}</button>
+                                    {readyReviewRequired[item.id] && <button type="button" className="rounded border px-2 py-1 font-semibold" disabled={readyPendingLineId !== null}
+                                      onClick={() => void refreshReadyInspection(group.orderId, item.id)}>Refresh readiness and inspect again</button>}
                                     {readyErrorByLineId[item.id] && <p role="alert" className="text-destructive">{readyErrorByLineId[item.id]}</p>}
                                   </div>}
                                 </div>}
@@ -2055,8 +2139,7 @@ function ShipmentEditor({
                 {!form.shipDate && <p className="mt-1 text-xs text-muted-foreground">Set a planned Ship Date to ask UPS for delivery estimates.</p>}
               </div>
               <div className="space-y-2 rounded-md border border-border p-3 text-sm">
-                <p className="font-medium">UPS transportation payer</p>
-                {upsPayer && <p>{upsPayerLabel(upsPayer)}</p>}
+                {upsPayer && <p><strong>UPS Billing</strong> · {upsPayerLabel(upsPayer)}</p>}
                 {upsPayerQuery.isPending && <p className="text-muted-foreground">Loading UPS payer…</p>}
                 {upsPayerQuery.isError && <div className="flex flex-wrap items-center gap-2">
                   <p role="alert">{upsPayerQuery.error.message}</p>
@@ -2073,7 +2156,7 @@ function ShipmentEditor({
                 </> : upsPayer && !upsDraftLocked && upsStateLoaded && !upsPayerQuery.isError && (
                   <Button type="button" size="sm" variant="outline" disabled={upsRatesLoading || upsChargePending || dispatchPending || upsPurchaseInFlight.current}
                     onClick={() => { setPayerError(null); setPayerDraft(upsPayer.mode === "conflict" ? "choose" : upsPayerDraft(upsPayer)); }}>
-                    {upsPayer.mode === 'conflict' ? "Choose UPS payer" : "Change UPS payer"}
+                    {upsPayer.mode === 'conflict' ? "Choose UPS payer" : externalPayer ? "Edit UPS payer" : "Change UPS payer"}
                   </Button>
                 )}
                 {payerError && <p role="alert" className="text-destructive">{payerError}</p>}
@@ -2081,6 +2164,9 @@ function ShipmentEditor({
               <Button type="button" size="sm" variant={selectedUpsRate && upsQuoteId && !upsRatesStale ? 'secondary' : 'default'}
                 aria-busy={upsRatesLoading} disabled={payerBlocksUps || upsDraftLocked || !upsPackages.length || upsRatesLoading || trackingDirty || trackingBusy || addingPackage || initializingAllocations}
                 onClick={() => void requestUpsRates()}>{upsRatesLoading ? 'Getting UPS rates…' : 'Get UPS Rates'}</Button>
+              {externalPayer && upsQuoteId && !upsRatesStale && upsRates?.some(rate => !rate.negotiated) && <p className="text-xs text-muted-foreground">
+                For options marked published, UPS did not return the customer's negotiated rates. The final UPS charge may differ.
+              </p>}
               {upsRateError && upsQuoteId && !upsRatesStale && <p role="alert" className="text-sm text-destructive">{upsRateError}</p>}
               {!upsDraftLocked && !upsRatesStale && upsQuoteId && <p role="status" className="text-xs text-muted-foreground">{quoteExpired
                 ? 'UPS quote expired; displayed rates are for reference. Buy will refresh the selected service first.'
@@ -2090,7 +2176,7 @@ function ShipmentEditor({
                 <p className="text-xs text-muted-foreground">Ship To verification: {destinationVerification.result.message}</p>}
               {upsRates && <div className="space-y-2" role="status">{upsRates.map(rate => <label key={rate.optionId} className="flex items-start gap-2 rounded border p-2 text-sm">
                 <input type="radio" name="ups-rate" checked={selectedUpsOptionId === rate.optionId} disabled={upsDraftLocked || upsChargePending || upsRatesStale || !upsQuoteId} onChange={() => setSelectedUpsOptionId(rate.optionId)} aria-label={`Select ${rate.serviceName} ${rate.currency} ${rate.total} estimate${rate.estimatedArrival ? ` arriving ${rate.estimatedArrival}` : ''}`} />
-                <span><strong>{rate.serviceName}</strong> · {rate.currency} {rate.total} {rate.negotiated ? 'negotiated account rate' : 'UPS returned rate'}
+                <span><strong>{rate.serviceName}</strong> · {rate.currency} {rate.total} {externalPayer ? (rate.negotiated ? 'customer UPS account estimate' : 'published UPS estimate') : rate.negotiated ? 'negotiated account rate' : 'UPS returned rate'}
                   <span className="block text-xs text-muted-foreground">{rate.estimatedArrival && /^\d{4}-\d{2}-\d{2}$/.test(rate.estimatedArrival)
                     ? `${rate.deliveryCommitment === 'guaranteed' ? 'UPS committed arrival' : 'Estimated arrival'}: ${new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${rate.estimatedArrival}T12:00:00Z`))}${rate.estimatedDeliveryTime ? ` by ${formatUpsDeliveryTime(rate.estimatedDeliveryTime)}` : ''}`
                     : `Delivery estimate unavailable${!form.shipDate ? ' — set a planned Ship Date and request rates again' : ' — UPS did not return an arrival date for this service'}`}</span></span>
@@ -2103,7 +2189,7 @@ function ShipmentEditor({
                 <span><strong>UPS TEST MODE.</strong> Label purchases here are simulated. Test labels and tracking cannot be used for real shipping.</span>
               </p>}
               <div className="space-y-2 rounded border p-3 text-sm">
-                {selectedUpsRate && upsQuoteId && <p>Selected service: <strong>{selectedUpsRate.serviceName}</strong> · {externalPayer ? 'UPS transportation estimate for customer account' : 'Estimated UPS carrier cost'}: <strong>{selectedUpsRate.currency} {selectedUpsRate.total}</strong>{selectedUpsRate.estimatedArrival && <> · Arrival {selectedUpsRate.estimatedArrival}</>}</p>}
+                {selectedUpsRate && upsQuoteId && <p>Selected service: <strong>{selectedUpsRate.serviceName}</strong> · {externalPayer ? (selectedUpsRate.negotiated ? 'Customer UPS account estimate' : 'Published UPS estimate') : 'Estimated UPS carrier cost'}: <strong>{selectedUpsRate.currency} {selectedUpsRate.total}</strong>{selectedUpsRate.estimatedArrival && <> · Arrival {selectedUpsRate.estimatedArrival}</>}</p>}
                 {singleCustomerCharge && selectedUpsRate && upsQuoteId && displayedCustomerCharge !== null && <p>
                   Customer charge: <strong>${(displayedCustomerCharge / 100).toFixed(2)}</strong>{customerChargeMode && <> ({customerChargeMode})</>}
                   {useAutomaticCharge && customerShippingHandlingFeeCents > 0 &&

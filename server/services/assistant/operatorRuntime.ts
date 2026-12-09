@@ -1,11 +1,6 @@
 import { z } from "zod";
-import type { AiConversationMessage } from "../ai/providers/AiProviderAdapter";
+import type { AiConversationMessage, AiProviderFailureKind } from "../ai/providers/AiProviderAdapter";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, type AssistantContextEnvelope, type AssistantStructuredCard, type AssistantToolResultEnvelope } from "@shared/assistantContracts";
-import type { ActiveSemanticProductDraftContext } from "./productManagementSkill";
-import { currentTurnProductResolution, isProductResolutionObservation, taskForCurrentProductEvidence } from "./trustedProductState";
-import { existingProductEditOperationsSchema } from "./existingProductEditContract";
-import type { OperatorConversationResourceContext, PendingOperatorActionContext } from "./operatorConversationContext";
-import { materialPartialCandidateSchema, validateMaterialPartialCandidate, type MaterialPartialCandidate } from "./materialPendingReview";
 
 /**
  * The operator loop is intentionally separate from provider transport and
@@ -55,16 +50,16 @@ const providerDecisionShapeSchema = z.object({
 }).strict();
 export type ProviderDecisionShape = z.infer<typeof providerDecisionShapeSchema>;
 
-export const assistantOperatorDecisionSchema = z.discriminatedUnion("kind", [
+export const cleanOperatorDecisionSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("call_tools"), calls: z.array(operatorToolCallSchema).min(1).max(ASSISTANT_OPERATOR_MAX_TOOL_CALLS_PER_DECISION), workingSummary: z.string().trim().min(1).max(2_000).optional() }).strict(),
   /** A provider-native capability made progress but needs another Responses
    * request before it can produce a user-visible decision. */
   z.object({ kind: z.literal("continue"), workingSummary: z.string().trim().min(1).max(2_000).optional() }).strict(),
-  z.object({ kind: z.literal("ask_user"), question: z.string().trim().min(1).max(1_000), missingInformation: z.array(z.string().trim().min(1).max(160)).min(1).max(12), clarification: z.object({ kind: z.enum(["binary_confirmation", "single_field"]) }).strict().optional(), materialCandidate: materialPartialCandidateSchema.optional(), workingSummary: z.string().trim().min(1).max(2_000).optional() }).strict(),
+  z.object({ kind: z.literal("ask_user"), question: z.string().trim().min(1).max(1_000), missingInformation: z.array(z.string().trim().min(1).max(160)).min(1).max(12), clarification: z.object({ kind: z.enum(["binary_confirmation", "single_field"]) }).strict().optional(), workingSummary: z.string().trim().min(1).max(2_000).optional() }).strict(),
   z.object({ kind: z.literal("complete"), response: z.string().trim().min(1).max(ASSISTANT_MESSAGE_MAX_CONTENT_CHARS), workingSummary: z.string().trim().min(1).max(2_000).optional() }).strict(),
   z.object({ kind: z.literal("fail"), response: z.string().trim().min(1).max(1_000), recoverySummary: z.string().trim().min(1).max(2_000).optional(), providerDecisionShape: providerDecisionShapeSchema.optional() }).strict(),
 ]);
-export type AssistantOperatorDecision = z.infer<typeof assistantOperatorDecisionSchema>;
+export type AssistantOperatorDecision = z.infer<typeof cleanOperatorDecisionSchema>;
 
 /**
  * Parse only a complete, schema-valid Operator control message.  This is
@@ -80,7 +75,7 @@ export function parseAssistantOperatorDecisionText(value: string): AssistantOper
     // string value. Accept exactly one additional layer, never an unbounded
     // recursive decoder, and only consume a schema-valid control message.
     const normalized = typeof first === "string" ? JSON.parse(first) : first;
-    const parsed = assistantOperatorDecisionSchema.safeParse(normalized);
+    const parsed = cleanOperatorDecisionSchema.safeParse(normalized);
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
@@ -90,6 +85,10 @@ export function parseAssistantOperatorDecisionText(value: string): AssistantOper
 export type AssistantOperatorObservation = {
   step: number;
   toolName: string;
+  diagnosticToolName?: string;
+  gatewayToolName?: string;
+  durationMs?: number;
+  recoveredInputError?: boolean;
   status: "succeeded" | "not_found" | "permission_denied" | "partial" | "failed" | "rejected" | "timed_out";
   result?: AssistantToolResultEnvelope;
   warning?: string;
@@ -100,8 +99,11 @@ export type AssistantOperatorObservation = {
   failingStep?: string;
   validationSchema?: string;
   validationIssuePaths?: string[];
+  inputIssues?: { path: string; code: string; reason?: string }[];
   validationIssueCodes?: string[];
   operationType?: string;
+  /** Trusted handler determined that staff input, not another model step, is needed. */
+  pendingQuestion?: { subject: string; question: string };
   /** Server-to-browser presentation only. It is intentionally excluded from
    * subsequent provider decisions so the model never receives GO tokens,
    * plan identifiers, fingerprints, or command payloads. */
@@ -114,6 +116,7 @@ export type AssistantOperatorTrustedObservation = {
   toolName: string;
   data: unknown;
   capturedAt: string;
+  warning?: string;
 };
 
 /** The durable, reduced task contract supplied on every Operator turn. It is
@@ -135,14 +138,22 @@ export type AssistantOperatorBusinessContext = {
 };
 
 export interface AssistantOperatorToolExecutor {
+  initialCatalog?(context: AssistantOperatorTrustedContext): Promise<readonly { id:string; kind:'read'|'preparation'; description:string; input:string }[]>;
+  replayIdentity?(input: { toolName: string; arguments: Record<string, unknown> }): { kind: "preparation" | "tool"; name: string; arguments: Record<string, unknown> };
+  verifiedTargetArguments?(input: { toolName: string; arguments: Record<string, unknown>; context: AssistantOperatorTrustedContext }): Record<string, unknown> | null;
   catalog(context?: AssistantOperatorTrustedContext): ReadonlyArray<{ name: string; description: string; inputSchema?: Record<string, unknown> }>;
   execute(input: { toolName: string; arguments: Record<string, unknown>; context: AssistantOperatorTrustedContext }): Promise<Omit<AssistantOperatorObservation, "step">>;
 }
 
 export interface AssistantOperatorTrustedContext {
+  readOnly?: boolean;
+  priorReplyUnavailable?: boolean;
+  activeAttachmentIds?: readonly string[];
+  /** Scoped staff text from the interrupted request, for preparing (never executing) the same operation. */
+  recoveredStaffInstruction?: { operation: string; attachmentId: string; message: string };
   scope: { organizationId: string; userId: string };
   conversationId: string;
-  actor: { userId: string; email: string | null };
+  actor: { userId: string; email: string | null; organizationRole?: string | null; previewReads?: import('../staffPreviewReadAuthority').PreviewReadAuthority; platformSession?: import('../platformSessionAuthority').PlatformSessionAuthority; previewLifecycle?:ReturnType<typeof import('../previewLifecycleAuthority').bindPreviewLifecycle>; diagnosticCart?: ReturnType<typeof import('../diagnosticCartAuthority').bindDiagnosticCart> };
   permissions: readonly string[];
   context: AssistantContextEnvelope;
   correlationId: string;
@@ -154,36 +165,34 @@ export interface AssistantOperatorTrustedContext {
     id: string;
     domain: string | null;
     canonicalProductIntentProposalId: string | null;
-    /** Server-derived business state for an active direct Product Builder
-     * draft. It is enough for a capable provider to answer outstanding
-     * decisions without regenerating or re-reading the product. */
-    activeSemanticProductDraft?: ActiveSemanticProductDraftContext | null;
-    /** Safe task context common to every domain. It is regenerated from
-     * durable state at the start of each turn, never model-written state. */
-    businessContext?: AssistantOperatorBusinessContext;
     /** Reduced, server-derived references from prior observations in this
      * conversation. They support unambiguous follow-ups, never authorization. */
     entityReferences: Array<{ type: string; id: string; label?: string }>;
-    /** Current typed conversation subject, derived only from validated tool
-     * observations and scoped by the durable Operator task. */
-    activeResourceContext?: OperatorConversationResourceContext | null;
-    /** Non-executable action preparation. It cannot authorize or invoke a
-     * mutation and is retained only while its canonical target remains active. */
-    pendingAction?: PendingOperatorActionContext | null;
     /** Validated read data from recent turns. It lets the provider answer a
      * harmless transformation directly without refetching changing state. */
     trustedObservations?: AssistantOperatorTrustedObservation[];
-    /** A repeated identical clarification is a recovery signal, not a reason
-     * to keep asking the same question after a user replies. */
-    missingInformation?: string[];
   };
   /** Prior tool observations in this runtime only. Semantic tools may inspect
    * these released facts, never ambient services or untrusted model state. */
   analysisObservations?: readonly AssistantOperatorObservation[];
 }
 
+export type OperatorDecisionFailure = {
+  kind: AiProviderFailureKind | "provider_timeout" | "provider_config_resolution_failed" | "provider_unavailable" | "operator_internal_failure" | "invalid_operator_decision";
+  responseState: "unknown" | "received" | "not_received" | "empty" | "parse_failed" | "contract_failed";
+};
+
 export interface AssistantOperatorDecisionProvider {
   decide(input: {
+    readOnly?: boolean;
+    operationCatalog?: readonly { id:string; kind:'read'|'preparation'; description:string; input:string }[];
+    priorReplyUnavailable?: boolean;
+    activeAttachmentIds?: readonly string[];
+    pageContext?: AssistantContextEnvelope;
+    correlationId?: string;
+    trustedObservations?: readonly AssistantOperatorTrustedObservation[];
+    // Server adapter callback, intentionally outside the model's decision schema.
+    onTerminalFailure?: (failure: OperatorDecisionFailure) => void;
     signal?: AbortSignal;
     goal: string;
     conversationMessages?: readonly AiConversationMessage[];
@@ -208,7 +217,6 @@ export type AssistantOperatorRunResult = {
   safeWorkingSummary: string | null;
   missingInformation: string[];
   clarification?: "binary_confirmation" | "single_field" | null;
-  materialCandidate?: MaterialPartialCandidate;
   diagnostics: {
     configuredMaxSteps: number;
     stepsConsumed: number;
@@ -216,309 +224,11 @@ export type AssistantOperatorRunResult = {
     printersHeroToolDecisionCount: number;
     continuationCount: number;
     finalSynthesisUsed: boolean;
+    terminalFailure?: "operator_tool_selection_missing" | "operator_decision_schema_rejected" | "operator_fail_decision" | "operator_decision_unavailable";
     providerDecisionShape?: ProviderDecisionShape;
+    decisionFailure?: OperatorDecisionFailure;
     decisionValidation?: { toolName: string | null; paths: string[]; codes: string[] };
   };
 };
 
-function runtimeDiagnostics(input: AssistantOperatorRunResult["diagnostics"]) { return input; }
-
-function safeFailureResponse(observations: readonly AssistantOperatorObservation[]): string {
-  const last = observations.at(-1);
-  if (last?.status === "permission_denied") return "I don't have permission to inspect the information needed to complete that request.";
-  if (last?.status === "rejected") return `I couldn't complete the requested operation${last.failureCode ? ` (${last.failureCode})` : ""}. Review the validation result before retrying.`;
-  const retainedEvidence = observations.some((observation) => observation.status === "succeeded" || observation.status === "partial" || observation.status === "not_found");
-  if (last?.status === "failed" || last?.status === "timed_out") {
-    return retainedEvidence
-      ? "I completed part of the request, but a later operation was unavailable. The completed results remain available above."
-      : "I couldn't complete the requested operation because it was unavailable.";
-  }
-  return retainedEvidence
-    ? "I completed part of the request, but could not finish a later step. The completed results remain available above."
-    : "I couldn't complete the request because the assistant could not finish its next step.";
-}
-
-function repeatsPriorClarification(previous: readonly string[], next: readonly string[]): boolean {
-  if (!previous.length || previous.length !== next.length) return false;
-  const normalize = (value: string) => value.trim().toLocaleLowerCase().replace(/\s+/g, " ");
-  const prior = [...previous].map(normalize).sort();
-  const requested = [...next].map(normalize).sort();
-  return prior.every((value, index) => value === requested[index]);
-}
-
-function answersOutstandingChoice(goal: string, task: AssistantOperatorTrustedContext["task"], missing: string): boolean {
-  const answer = goal.trim().normalize("NFKC").toLocaleLowerCase().replace(/\s+/g, " ");
-  const item = missing.trim().toLocaleLowerCase();
-  const decisions = task?.businessContext?.unresolvedDecisions ?? task?.activeSemanticProductDraft?.outstandingDecisions.map((decision) => ({ item: decision.path, question: decision.question, choices: decision.choices })) ?? [];
-  return decisions.some((decision) => {
-    if (![decision.item, decision.question].some((value) => value?.toLocaleLowerCase().includes(item) || item.includes(value?.toLocaleLowerCase() ?? "\u0000"))) return false;
-    return decision.choices?.some((choice) => choice.trim().normalize("NFKC").toLocaleLowerCase().replace(/\s+/g, " ") === answer) ?? false;
-  });
-}
-
-/** Runtime-only equivalence for loop prevention. It is never logged or
- * persisted, and normalizes object key order so semantically identical model
- * calls cannot consume the full investigation budget after one deterministic
- * failure. */
-function equivalentToolCallKey(toolName: string, argumentsValue: Record<string, unknown>, productResolutionEpoch = 0): string {
-  const normalize = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(normalize);
-    if (!value || typeof value !== "object") return value;
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right)).map(([key, child]) => [key, normalize(child)]));
-  };
-  const existingProductCall = toolName === "products.apply_existing_operations"
-    || toolName === "application.prepare_change" && argumentsValue.operation === "products.apply_existing_operations";
-  const businessArguments = existingProductCall && toolName === "application.prepare_change" && argumentsValue.arguments
-    && typeof argumentsValue.arguments === "object" && !Array.isArray(argumentsValue.arguments)
-    ? argumentsValue.arguments as Record<string, unknown> : argumentsValue;
-  const canonicalArguments = existingProductCall
-    ? (() => {
-      const parsed = existingProductEditOperationsSchema.safeParse({ operations: businessArguments.operations });
-      return parsed.success ? parsed.data : businessArguments;
-    })()
-    : businessArguments;
-  return `${productResolutionEpoch}:${toolName}:${JSON.stringify(normalize(canonicalArguments))}`;
-}
-
-function isDeterministicToolFailure(observation: Pick<AssistantOperatorObservation, "status" | "failureCode">): boolean {
-  return observation.status === "rejected"
-    || observation.failureCode === "draft_already_active"
-    || observation.failureCode === "initial_operations_required"
-    || observation.failureCode === "invalid_arguments"
-    || observation.failureCode === "core_query_failed"
-    || observation.failureCode === "adapter_failed"
-    || observation.failureCode === "result_validation_failed";
-}
-
-function latestRecoverableProductValidation(observations: readonly AssistantOperatorObservation[]): AssistantOperatorObservation | null {
-  for (let index = observations.length - 1; index >= 0; index -= 1) {
-    const observation = observations[index]!;
-    if (observation.toolName === "products.apply_operations" && observation.status === "rejected" && observation.failureCategory === "recoverable_validation") return observation;
-    if (observation.toolName === "products.apply_operations" && observation.status === "succeeded") return null;
-  }
-  return null;
-}
-
-/** Keep diagnostics useful without recording provider text, arguments, or
- * business data. These facts identify the boundary that rejected a decision. */
-function decisionDiagnosticShape(value: unknown): { decisionKind: string | null; toolCallCount: number | null } {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return { decisionKind: null, toolCallCount: null };
-  const record = value as Record<string, unknown>;
-  return {
-    decisionKind: typeof record.kind === "string" ? record.kind : null,
-    toolCallCount: Array.isArray(record.calls) ? record.calls.length : null,
-  };
-}
-
-/** A bounded sequential tool loop. It deliberately has no mutation executor:
- * protected work remains a proposal/confirmation/GO responsibility of the
- * existing deterministic command layer. */
-export class AssistantOperatorRuntime {
-  constructor(
-    private readonly provider: AssistantOperatorDecisionProvider,
-    private readonly tools: AssistantOperatorToolExecutor,
-    private readonly maxSteps = resolveAiOperatorMaxSteps(),
-  ) {}
-
-  async run(input: { goal: string; taskId: string; trustedContext: AssistantOperatorTrustedContext; initialWorkingSummary?: string | null; conversationMessages?: readonly AiConversationMessage[]; currentImages?: readonly { mimeType: string; dataUrl: string }[]; signal?: AbortSignal }): Promise<AssistantOperatorRunResult> {
-    input.signal?.throwIfAborted();
-    const observations: AssistantOperatorObservation[] = [];
-    let safeWorkingSummary = input.initialWorkingSummary ?? null;
-    const boundedSteps = Math.max(1, Math.min(ASSISTANT_OPERATOR_MAX_STEPS, this.maxSteps));
-    let providerDecisionCount = 0;
-    let printersHeroToolDecisionCount = 0;
-    let continuationCount = 0;
-    const deterministicFailureKeys = new Set<string>();
-    let productResolutionEpoch = 0;
-    // A rejected semantic product operation is often a correct canonical
-    // safety result, not a terminal workflow failure.  Require one explicit
-    // reconsideration per rejected observation before accepting a terminal
-    // provider decision; the finite step budget still bounds bad providers.
-    let forcedProductReplanForObservationStep = -1;
-    let clarifiedChoiceReplanUsed = false;
-
-    for (let step = 1; step <= boundedSteps; step += 1) {
-      input.signal?.throwIfAborted();
-      let decision: AssistantOperatorDecision;
-      try {
-        providerDecisionCount += 1;
-        if (observations.length) console.info("[AI_OPERATOR_TRACE]", { stage: "provider_continuation_started", taskId: input.taskId, step, observationCount: observations.length });
-        const productEvidence = currentTurnProductResolution(observations);
-        const received = await this.provider.decide({
-          signal: input.signal,
-          goal: input.goal, taskId: input.taskId, step, remainingSteps: boundedSteps - step,
-          conversationMessages: input.conversationMessages,
-          currentImages: input.currentImages,
-          toolCatalog: this.tools.catalog(input.trustedContext), observations, safeWorkingSummary: productEvidence.attempted ? null : safeWorkingSummary, task: taskForCurrentProductEvidence(input.trustedContext.task, observations),
-        });
-        input.signal?.throwIfAborted();
-        const parsed = assistantOperatorDecisionSchema.safeParse(received);
-        const shape = decisionDiagnosticShape(received);
-        console.info("[AI_OPERATOR_TRACE]", { stage: "runtime_schema_validation", taskId: input.taskId, step, succeeded: parsed.success, ...shape });
-        if (!parsed.success) {
-          console.warn("[AI_OPERATOR_TRACE]", { stage: "final_result_validation", taskId: input.taskId, step, succeeded: false, reason: "operator_decision_schema" });
-          const candidate = received && typeof received === "object" && "calls" in received && Array.isArray(received.calls) ? received.calls[0] : null;
-          const name = candidate && typeof candidate === "object" && "toolName" in candidate ? candidate.toolName : null;
-          const toolName = typeof name === "string" && this.tools.catalog(input.trustedContext).some(tool => tool.name === name) ? name : null;
-          const decisionValidation = { toolName, paths: parsed.error.issues.slice(0, 20).map(issue => issue.path.join(".").slice(0, 160)), codes: parsed.error.issues.slice(0, 20).map(issue => issue.code) };
-          return { status: "failed", response: "The Assistant produced an invalid tool request before execution. No tool was run for that decision. Retry with the current proposal; previous successful results are retained.", observations, safeWorkingSummary, missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false, decisionValidation }) };
-        }
-        decision = parsed.data;
-      } catch {
-        input.signal?.throwIfAborted();
-        console.warn("[AI_OPERATOR_TRACE]", { stage: "runtime_schema_validation", taskId: input.taskId, step, succeeded: false, reason: "provider_decision_unavailable" });
-        return { status: "failed", response: safeFailureResponse(observations), observations, safeWorkingSummary, missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }) };
-      }
-      safeWorkingSummary = decision.kind === "fail" ? decision.recoverySummary ?? safeWorkingSummary : decision.workingSummary ?? safeWorkingSummary;
-      if (decision.kind === "continue") { continuationCount += 1; continue; }
-      const recoverableProductValidation = latestRecoverableProductValidation(observations);
-      if ((decision.kind === "complete" || decision.kind === "fail")
-        && recoverableProductValidation
-        && recoverableProductValidation.step !== forcedProductReplanForObservationStep
-        && step < boundedSteps) {
-        forcedProductReplanForObservationStep = recoverableProductValidation.step;
-        observations.push({
-          step,
-          toolName: "operator.replan_required",
-          status: "partial",
-          warning: "A product operation was rejected by recoverable canonical validation. Inspect its safe validation feedback and refreshed draft context, then use a changed products.apply_operations plan or ask only for a genuinely missing business choice.",
-          failureCategory: "recoverable_validation",
-          failureCode: "product_plan_revision_required",
-          failingStep: recoverableProductValidation.failingStep,
-        });
-        console.info("[AI_OPERATOR_TRACE]", { stage: "recoverable_product_replan_required", taskId: input.taskId, step, failedStep: recoverableProductValidation.failingStep ?? null });
-        continue;
-      }
-      if (decision.kind === "complete") {
-        console.info("[AI_OPERATOR_TRACE]", { stage: "final_result_validation", taskId: input.taskId, step, succeeded: true });
-        return { status: "completed", response: decision.response, observations, safeWorkingSummary, missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }) };
-      }
-      if (decision.kind === "ask_user") {
-        const capabilityGap = [...observations].reverse().find((observation) => observation.status === "rejected" && observation.failureCode === "PBV2_UNSUPPORTED_MODEL");
-        if (capabilityGap) return { status: "failed", response: `${capabilityGap.warning ?? "The current Product pricing model has no supported Assistant adapter for this choice."} No Product change was made.`, observations, safeWorkingSummary, missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }) };
-        if (input.trustedContext.task?.domain === "materials" && input.trustedContext.task.pendingAction?.action !== "fulfillment_pickup"
-          && decision.missingInformation.length === 1 && decision.missingInformation[0] === "confirmation") {
-          const materialCandidate = validateMaterialPartialCandidate(decision.materialCandidate, input.goal);
-          if (!materialCandidate) return { status: "failed", response: "I couldn't verify the proposed Material details against your message. No Material proposal was prepared. Please provide the Material details again.", observations, safeWorkingSummary, missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }) };
-          return { status: "awaiting_input", response: decision.question, observations, safeWorkingSummary, missingInformation: ["confirmation"], clarification: "binary_confirmation", materialCandidate, diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }) };
-        }
-        // A multi-field question makes a plain-language answer such as "yes"
-        // impossible to interpret safely. Keep known task state and request
-        // only the first genuinely unresolved field instead.
-        if (decision.missingInformation.length > 1) {
-          const item = decision.missingInformation[0]!;
-          return {
-            status: "awaiting_input",
-            response: `Please provide the ${item}.`,
-            observations,
-            safeWorkingSummary,
-            missingInformation: [item],
-            clarification: "single_field",
-            diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }),
-          };
-        }
-        // Compare against the task context actually given to this provider
-        // step. Fresh tenant Product evidence supersedes an older task's
-        // clarification, including one from an unrelated subject.
-        if (repeatsPriorClarification(taskForCurrentProductEvidence(input.trustedContext.task, observations)?.missingInformation ?? [], decision.missingInformation)) {
-          if (!clarifiedChoiceReplanUsed && step < boundedSteps && answersOutstandingChoice(input.goal, input.trustedContext.task, decision.missingInformation[0]!)) {
-            clarifiedChoiceReplanUsed = true;
-            observations.push({ step, toolName: "operator.replan_required", status: "partial", warning: "The user's reply exactly matches an allowed answer to the outstanding question. Reconcile that supplied choice against current task state before asking again; do not infer any other answers.", failureCategory: "clarification_reconciliation", failureCode: "supplied_choice_requires_replan" });
-            continue;
-          }
-          if (input.trustedContext.task?.pendingAction?.confirmation === "confirmed") {
-            return {
-              status: "completed",
-              response: "Your confirmation applies to the prepared fulfillment pickup. Review and use the protected GO control for that exact preview.",
-              observations,
-              safeWorkingSummary,
-              missingInformation: [],
-              diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }),
-            };
-          }
-          if (input.trustedContext.task?.activeSemanticProductDraft) {
-            return {
-              status: "awaiting_input",
-              response: decision.question,
-              observations,
-              safeWorkingSummary,
-              missingInformation: decision.missingInformation,
-              clarification: decision.clarification?.kind ?? null,
-              diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }),
-            };
-          }
-          return {
-            status: "failed",
-            response: "I couldn't reconcile the information already provided with the outstanding request. I won't repeat the same clarification.",
-            observations,
-            safeWorkingSummary,
-            missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }),
-          };
-        }
-        return { status: "awaiting_input", response: decision.question, observations, safeWorkingSummary, missingInformation: decision.missingInformation, clarification: decision.clarification?.kind ?? null, diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }) };
-      }
-      if (decision.kind === "fail") return { status: "failed", response: decision.response, observations, safeWorkingSummary, missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false, ...(decision.providerDecisionShape ? { providerDecisionShape: decision.providerDecisionShape } : {}) }) };
-
-      printersHeroToolDecisionCount += 1;
-      for (const call of decision.calls) {
-        input.signal?.throwIfAborted();
-        const callKey = equivalentToolCallKey(call.toolName, call.arguments, productResolutionEpoch);
-        if (deterministicFailureKeys.has(callKey)) {
-          const prior = [...observations].reverse().find((observation) => observation.toolName === call.toolName && isDeterministicToolFailure(observation));
-          observations.push({ step, toolName: call.toolName, status: "rejected", warning: "This equivalent operation already failed deterministically; it was not attempted again.", failureCategory: prior?.failureCategory ?? "deterministic_rejection", failureCode: prior?.failureCode ?? "equivalent_operation_rejected", failingStep: prior?.failingStep });
-          console.warn("[AI_OPERATOR_TRACE]", { stage: "duplicate_deterministic_tool_failure_blocked", taskId: input.taskId, step, toolName: call.toolName });
-          if (call.toolName !== "products.apply_existing_operations"
-            && !(call.toolName === "application.prepare_change" && call.arguments.operation === "products.apply_existing_operations")) continue;
-          return {
-            status: "failed",
-            response: prior?.warning ?? "The requested business operation was rejected and was not retried without new evidence or a changed proposal.",
-            observations,
-            safeWorkingSummary,
-            missingInformation: [],
-            diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: step, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: false }),
-          };
-        }
-        try {
-          console.info("[AI_OPERATOR_TRACE]", { stage: "handler_entered", taskId: input.taskId, step, toolName: call.toolName });
-          const execution = await this.tools.execute({ toolName: call.toolName, arguments: call.arguments, context: { ...input.trustedContext, analysisObservations: observations } });
-          input.signal?.throwIfAborted();
-          observations.push({ step, ...execution });
-          if (isProductResolutionObservation(execution as AssistantOperatorObservation) && execution.status === "succeeded") productResolutionEpoch += 1;
-          if (isDeterministicToolFailure(execution)) deterministicFailureKeys.add(callKey);
-          console.info("[AI_OPERATOR_TRACE]", { stage: "observation_returned", taskId: input.taskId, step, toolName: call.toolName, status: execution.status });
-        } catch {
-          input.signal?.throwIfAborted();
-          // Provider/model execution faults are still bounded observations.
-          // Returning them to the model lets it choose a safe alternative or
-          // a truthful partial answer without exposing implementation detail.
-          observations.push({ step, toolName: call.toolName, status: "failed", warning: "The requested capability was temporarily unavailable." });
-          console.warn("[AI_OPERATOR_TRACE]", { stage: "observation_returned", taskId: input.taskId, step, toolName: call.toolName, status: "failed" });
-        }
-      }
-    }
-    // This is intentionally not another investigation step: it has existing
-    // evidence only and an empty catalog, so it cannot create more work.
-    try {
-      input.signal?.throwIfAborted();
-      providerDecisionCount += 1;
-      const productEvidence = currentTurnProductResolution(observations);
-      const synthesis = assistantOperatorDecisionSchema.parse(await this.provider.decide({
-        signal: input.signal,
-        goal: input.goal, taskId: input.taskId, step: boundedSteps + 1, remainingSteps: 0,
-        conversationMessages: input.conversationMessages,
-        currentImages: input.currentImages,
-        toolCatalog: [], observations, safeWorkingSummary: productEvidence.attempted ? null : safeWorkingSummary, task: taskForCurrentProductEvidence(input.trustedContext.task, observations), finalSynthesis: true,
-      }));
-      input.signal?.throwIfAborted();
-      safeWorkingSummary = synthesis.kind === "fail" ? synthesis.recoverySummary ?? safeWorkingSummary : synthesis.workingSummary ?? safeWorkingSummary;
-      if (synthesis.kind === "complete") return { status: "completed", response: synthesis.response, observations, safeWorkingSummary, missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: boundedSteps, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: true }) };
-      if (synthesis.kind === "fail") return { status: "failed", response: synthesis.response, observations, safeWorkingSummary, missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: boundedSteps, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: true }) };
-    } catch {
-      input.signal?.throwIfAborted();
-      // The completed observations remain persisted and available in cards.
-    }
-    return { status: "step_limit", response: observations.length
-      ? "I completed the available steps but could not safely summarize the results. The completed results remain available above."
-      : "I could not complete the request within the configured step limit.", observations, safeWorkingSummary, missingInformation: [], diagnostics: runtimeDiagnostics({ configuredMaxSteps: boundedSteps, stepsConsumed: boundedSteps, providerDecisionCount, printersHeroToolDecisionCount, continuationCount, finalSynthesisUsed: true }) };
-  }
-}
+export type AssistantOperatorRunInput = { goal: string; taskId: string; trustedContext: AssistantOperatorTrustedContext; initialCalls?: readonly {toolName:string;arguments:Record<string,unknown>}[]; initialWorkingSummary?: string | null; conversationMessages?: readonly AiConversationMessage[]; currentImages?: readonly { mimeType: string; dataUrl: string }[]; signal?: AbortSignal };

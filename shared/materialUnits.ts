@@ -91,6 +91,14 @@ export function calculateUsableRollCapacity(input: RollGeometryInput):
   return { ok: true, value: { usableWidthInches, usableLengthFeet, usableSquareFeet } };
 }
 
+/** Physical inventory in a whole purchased roll, before any production waste. */
+export function grossInventoryPerRoll(input: Pick<RollGeometryInput, 'width' | 'rollLengthFt'>, unit: MaterialInventoryUnit | null): number | null {
+  const width = finiteNumber(input.width), length = finiteNumber(input.rollLengthFt);
+  if (width === null || length === null || width <= 0 || length <= 0) return null;
+  const quantity = unit === 'square_foot' ? width / 12 * length : unit === 'linear_foot' ? length : unit === 'each' ? 1 : null;
+  return quantity !== null && Number.isFinite(quantity) ? roundMaterialQuantity(quantity) : null;
+}
+
 export function roundMaterialQuantity(value: number): number {
   return Number.isFinite(value) ? Math.round(value * 1000000) / 1000000 : 0;
 }

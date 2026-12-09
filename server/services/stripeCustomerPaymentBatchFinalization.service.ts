@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 
 import { customerPaymentBatches, integrationConnections, payments } from "../../shared/schema";
 import { db } from "../db";
+import type { StaffOperationTransaction } from '../operations';
 import { recordCustomerPayment } from "./billing/customerPaymentOperations";
 import { stripeBatchExpectedBalances } from "../../shared/stripeBatchExpectedBalances";
 import { resolveStripePaymentLineage } from "./stripePaymentLineage.service";
@@ -51,18 +52,22 @@ function allocationsFromEvidence(value: unknown): StoredAllocation[] {
  * provider success evidence durably, so a later retry can safely finish local
  * allocation without issuing another provider charge.
  */
-export async function finalizeStripeCustomerPaymentBatch(input: ProviderSuccessInput) {
+export async function finalizeStripeCustomerPaymentBatch(input: ProviderSuccessInput, transaction?: StaffOperationTransaction) {
+  const runner = transaction ?? db;
   const now = input.occurredAt || new Date();
   const currency = String(input.currency || "").toUpperCase();
   if (!input.organizationId || !input.paymentIntentId || !Number.isInteger(input.amountCents) || input.amountCents <= 0 || !currency) {
     failure("STRIPE_BATCH_PROVIDER_EVIDENCE_INVALID", "Stripe success evidence is incomplete.");
   }
 
-  const prepared = await db.transaction(async (tx) => {
+  const prepared = await runner.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`stripe-batch:${input.organizationId}:${input.paymentIntentId}`}))`);
     const lineage = await resolveStripePaymentLineage(tx, {
       organizationId: input.organizationId,
       stripePaymentIntentId: input.paymentIntentId,
+      // Allocation commits in a separate transaction. Serialize this status read
+      // with its batch update, not just with other evidence writers.
+      lockBatch: true,
     });
     if (lineage?.source !== "customer_payment_batch" || !lineage.batch) {
       failure("STRIPE_BATCH_NOT_FOUND", "No pending customer payment batch owns this Stripe PaymentIntent.");
@@ -124,7 +129,7 @@ export async function finalizeStripeCustomerPaymentBatch(input: ProviderSuccessI
   });
 
   if (prepared.discrepancy) {
-    await db.update(customerPaymentBatches).set({
+    await runner.update(customerPaymentBatches).set({
       providerEvidence: {
         ...(prepared.batch.providerEvidence as Record<string, unknown>),
         stripeSuccessMismatch: {
@@ -145,7 +150,7 @@ export async function finalizeStripeCustomerPaymentBatch(input: ProviderSuccessI
   }
 
   if (prepared.alreadyFinalized) {
-    const children = await db.select().from(payments).where(and(
+    const children = await runner.select().from(payments).where(and(
       eq(payments.organizationId, input.organizationId),
       eq(payments.customerPaymentBatchId, prepared.batch.id),
     ));
@@ -173,11 +178,11 @@ export async function finalizeStripeCustomerPaymentBatch(input: ProviderSuccessI
       expectedCustomerId: prepared.batch.customerId,
       reference: input.paymentIntentId,
       notes: "Portal Stripe payment",
-    });
+    }, transaction);
   } catch (error: any) {
     // This runs after the provider-success evidence transaction, preserving a
     // retryable pending batch even if the allocator's transaction rolls back.
-    await db.update(customerPaymentBatches).set({
+    await runner.update(customerPaymentBatches).set({
       providerEvidence: {
         ...(prepared.batch.providerEvidence as Record<string, unknown>),
         reconciliationRequired: true,

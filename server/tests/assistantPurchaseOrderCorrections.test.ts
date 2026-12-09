@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { getTableColumns, getTableName } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import * as schema from "@shared/schema";
-import { purchaseOrderCorrection, purchaseOrderLineTotal } from "../services/assistant/purchaseOrderCorrections";
+import { purchaseOrderLineTotal } from "../services/assistant/purchaseOrderCorrections";
 import { resolvePersistedLineItemPricing } from "../lib/lineItemPricingPersistence";
 
 // No database or Order write: exercise real intake, selection, fingerprint,
@@ -109,33 +109,17 @@ beforeEach(() => {
 });
 
 describe("persisted PO corrections (mock repositories, no actual orders)", () => {
-  it("recognizes the supplied multi-turn corrections and distinguishes monetary bases", () => {
-    expect(purchaseOrderCorrection("product should be yard signs").productName).toBe("yard signs");
-    expect(purchaseOrderCorrection("1. use the product ‘yard signs’ 2. use the PO pricing")).toMatchObject({ productName: "yard signs", usePoPricing: true });
+  it("distinguishes monetary bases", () => {
     expect(purchaseOrderLineTotal({ basis: "line_total", amountCents: 16500 }, 28)).toBe(16500);
     expect(purchaseOrderLineTotal({ basis: "unit", amountCents: 16500 }, 28)).toBe(462000);
     expect(purchaseOrderLineTotal({ basis: "order_total", amountCents: 16500 }, 28)).toBeNull();
   });
 
-  it("persists incomplete intake, resets product schema, and carries exact PO pricing through GO payload", async () => {
+  it("carries exact structured PO pricing through GO payload", async () => {
     const input = request(); input.lines[0].options = "Prints4/4";
-    const originalTree = rows(schema.pbv2TreeVersions)[0].treeJson;
-    originalTree.rootNodeIds.push("finish");
-    originalTree.nodes.finish = { id: "finish", kind: "question", label: "Finish", input: { type: "select" }, choices: [{ value: "matte", label: "Matte" }] };
-    const initial = await service.prepareFromPurchaseOrder(input);
-    expect(initial.cards[0].kind).toBe("order_option_selection");
-    const original = pending();
-    const corrected = await service.continuePurchaseOrder({ ...scope, message: "product should be yard signs" });
-    expect(original.status).toBe("abandoned");
-    expect(plan(corrected)).toBeDefined();
-    expect(pending().intakeJson.lines[0]).toMatchObject({ productId: "yard", pbv2TreeVersionId: "yard_tree", pbv2Selections: { selected: { yard_sides: { value: "double" } } } });
-    expect(pending().intakeJson.lines[0].pbv2Selections.selected).not.toHaveProperty("coro_sides");
-    expect(pending().intakeJson.lines[0].pbv2Selections.selected).not.toHaveProperty("finish");
-    const stale = plan(corrected);
-    const paid = await service.continuePurchaseOrder({ ...scope, message: "1. use the product ‘yard signs’ 2. use the PO pricing" });
-    const latest = plan(paid);
+    input.lines[0].productName = "Yard Signs";
+    const latest = plan(await service.prepareFromPurchaseOrder({ ...input, source: { ...input.source, pricingChoice: "po" } }));
     expect(latest).toBeDefined();
-    await expect(service.createConfirmedOrder({ organizationId: "org", actorUserId: "staff", ...stale })).rejects.toMatchObject({ code: "ORDER_PROPOSAL_STALE" });
     const validation = await service.revalidateCreateProposal({ organizationId: "org", orderIntakeSessionId: latest.orderIntakeSessionId, expectedProposalFingerprint: latest.proposalFingerprint });
     expect(validation).toMatchObject({ valid: true, proposal: { taxCents: 1155, totalCents: 17655, lines: [{ productId: "yard", quantity: 28, totalCents: 16500, pricingSource: "po", versionCount: 28 }] } });
     const command = createDeferredOrderExecutionCommand("orders.create", service);
@@ -154,25 +138,9 @@ describe("persisted PO corrections (mock repositories, no actual orders)", () =>
     expect(locks.some(value => value.includes("pg_advisory_xact_lock"))).toBe(true);
   });
 
-  it.each(["absent", "ambiguous"])("invalidates old GO and clarifies %s requested products", async kind => {
-    const input = request(); input.lines[0].options = "Single Sided";
-    const old = plan(await service.prepareFromPurchaseOrder(input));
-    if (kind === "ambiguous") tables.get("products")!.push({ ...rows(schema.products)[1], id: "yard_duplicate" });
-    const result = await service.continuePurchaseOrder({ ...scope, message: `product should be ${kind === "absent" ? "Missing Product" : "Yard Signs"}` });
-    expect(result.cards[0].kind).toBe("missing_information"); expect(plan(result)).toBeUndefined();
-    expect(pending().intakeJson.lines).toEqual([]);
-    await expect(service.createConfirmedOrder({ organizationId: "org", actorUserId: "staff", ...old })).rejects.toMatchObject({ code: "ORDER_PROPOSAL_STALE" });
-    expect(create).not.toHaveBeenCalled();
-  });
-
   it("rejects unauthorized PO override, including permission loss after preview", async () => {
     const input = request(); input.lines[0].options = "Prints 4/4";
-    await service.prepareFromPurchaseOrder(input);
-    tables.get("user_organizations")![0].role = "manager";
-    const denied = await service.continuePurchaseOrder({ ...scope, message: "use the PO pricing" });
-    expect(plan(denied)).toBeUndefined(); expect(denied.response).toContain("pricing override permission");
-    tables.get("user_organizations")![0].role = "admin";
-    const allowed = plan(await service.continuePurchaseOrder({ ...scope, message: "use the PO pricing" }));
+    const allowed = plan(await service.prepareFromPurchaseOrder({ ...input, source: { ...input.source, pricingChoice: "po" } }));
     tables.get("user_organizations")![0].role = "member";
     await expect(service.createConfirmedOrder({ organizationId: "org", actorUserId: "staff", ...allowed })).rejects.toMatchObject({ code: "ORDER_PRICE_OVERRIDE_FORBIDDEN" });
     expect(create).not.toHaveBeenCalled();
@@ -189,7 +157,7 @@ describe("persisted PO corrections (mock repositories, no actual orders)", () =>
     // Attach the rejection handler immediately to avoid an unhandled rejection.
     const rejected = expect(older).rejects.toMatchObject({ code: "ORDER_PROPOSAL_STALE" });
     await entered;
-    const corrected = await service.continuePurchaseOrder({ ...scope, message: "product should be Yard Signs" });
+    const corrected = await service.prepareFromPurchaseOrder({ ...input, lines: [{ ...input.lines[0], productName: "Yard Signs" }] });
     expect(plan(corrected)).toBeDefined();
     release(); await rejected;
     expect(pending().intakeJson.lines[0].productId).toBe("yard");
@@ -200,7 +168,6 @@ describe("persisted PO corrections (mock repositories, no actual orders)", () =>
   it("keeps duplicate-PO and tenant/user boundaries enforced", async () => {
     const input = request(); input.lines[0].options = "Prints 4/4";
     const current = plan(await service.prepareFromPurchaseOrder(input));
-    expect(await service.continuePurchaseOrder({ ...scope, organizationId: "other", message: "use the PO pricing" })).toMatchObject({ handled: false });
     await expect(service.createConfirmedOrder({ organizationId: "org", actorUserId: "other_user", ...current })).rejects.toMatchObject({ code: "SESSION_FORBIDDEN" });
     tables.set("orders", [{ id: "existing", organizationId: "org", poNumber: "152918" }]);
     await expect(service.createConfirmedOrder({ organizationId: "org", actorUserId: "staff", ...current })).rejects.toMatchObject({ code: "CUSTOMER_PO_DUPLICATE" });
@@ -220,8 +187,7 @@ describe("persisted PO corrections (mock repositories, no actual orders)", () =>
 
   it("retains the PO price decision through the existing option selection interface", async () => {
     const missingSides = request(); missingSides.source.instructions = "28 versions, one each";
-    await service.prepareFromPurchaseOrder(missingSides);
-    const response = await service.continuePurchaseOrder({ ...scope, message: "use the PO pricing" });
+    const response = await service.prepareFromPurchaseOrder({ ...missingSides, source: { ...missingSides.source, pricingChoice: "po" } });
     expect(response.cards[0].kind).toBe("order_option_selection");
     const session = pending();
     const selected = await service.submitOptionSelections({ ...scope, orderIntakeSessionId: session.id, expectedIntakeVersion: (response.cards[0].details as any).orderOptionSelection.expectedIntakeVersion, productId: "coro", pbv2TreeVersionId: "coro_tree", selections: [{ nodeId: "coro_sides", valueId: "double" }], useRemainingDefaults: false });
@@ -229,20 +195,6 @@ describe("persisted PO corrections (mock repositories, no actual orders)", () =>
     expect(session.intakeJson.purchaseOrder.pricingChoice).toBe("po");
     const reviewed = selected.cards.find(card => card.kind === "order_intake_summary");
     expect(reviewed?.details).toMatchObject({ lines: [{ totalCents: 16500, pricingSource: "po" }] });
-    expect(create).not.toHaveBeenCalled();
-  });
-
-  it("requires reinspection before using legacy prices without an explicit monetary basis", async () => {
-    const input = request(); input.lines[0].options = "Prints 4/4";
-    const old = plan(await service.prepareFromPurchaseOrder(input));
-    const source = pending().intakeJson.purchaseOrder;
-    delete source.linePrices; delete source.requestedLines; source.linePricesCents = [16500];
-    const result = await service.continuePurchaseOrder({ ...scope, message: "use the PO pricing" });
-    expect(plan(result)).toBeUndefined();
-    expect(result.response).toContain("unit price or line total");
-    await expect(service.createConfirmedOrder({ organizationId: "org", actorUserId: "staff", ...old })).rejects.toMatchObject({ code: "ORDER_PROPOSAL_STALE" });
-    const product = await service.continuePurchaseOrder({ ...scope, message: "product should be Yard Signs" });
-    expect(plan(product)).toBeUndefined(); expect(product.response).toContain("Reinspect the attached PO");
     expect(create).not.toHaveBeenCalled();
   });
 
@@ -266,7 +218,7 @@ describe("persisted PO corrections (mock repositories, no actual orders)", () =>
     const ambiguous = await service.prepareFromPurchaseOrder(input);
     expect(plan(ambiguous)).toBeUndefined(); expect(ambiguous.response).toContain("order total");
   });
-  it.each(["click", "type"])("clarifies missing sides by %s on the same PO proposal and preserves all evidence and price decisions", async mode => {
+  it("clarifies missing sides by structured selection and preserves all evidence and price decisions", async () => {
     const input = request(); input.source.instructions = "28 versions, one each. MUST EOD 11/5"; input.lines[0].productName = "Yard Signs"; (input.source as any).pricingChoice = "po";
     const question = await service.prepareFromPurchaseOrder(input);
     expect(question.response).toContain("Should these signs be single-sided or double-sided?");
@@ -275,8 +227,7 @@ describe("persisted PO corrections (mock repositories, no actual orders)", () =>
     expect(pending().intakeJson.lines[0].pbv2SelectionSources?.yard_sides).toBeUndefined();
     expect(plan(question)).toBeUndefined();
     const before = structuredClone(pending());
-    const answer = mode === "click" ? await service.submitOptionSelections({ ...scope, ...payload, selections: [{ nodeId: "yard_sides", valueId: "double" }], useRemainingDefaults: false })
-      : await service.continuePurchaseOrder({ ...scope, message: "Double-sided" });
+    const answer = await service.submitOptionSelections({ ...scope, ...payload, selections: [{ nodeId: "yard_sides", valueId: "double" }], useRemainingDefaults: false });
     expect(pending().id).toBe(before.id);
     expect(pending().intakeJson).toMatchObject({ customerId: "customer", dueDate: input.dueDate, purchaseOrder: before.intakeJson.purchaseOrder, lines: [{ productId: "yard", quantity: 28, width: 24, height: 18, versionCount: 28, pbv2Selections: { selected: { yard_sides: { value: "double" } } } }] });
     expect(plan(answer)).toBeDefined();
@@ -321,8 +272,7 @@ describe("persisted PO corrections (mock repositories, no actual orders)", () =>
     expect(conflict.cards[0].kind).toBe("order_option_selection");
     expect(conflict.response).toContain("no unique compatible");
     expect((conflict.cards[0].details as any).orderOptionSelection.allowDefaults).toBe(false);
-    expect(plan(await service.continuePurchaseOrder({ ...scope, message: "use defaults" }))).toBeUndefined();
-    const resolved = await service.continuePurchaseOrder({ ...scope, message: "Single-sided" });
+    const resolved = await service.submitOptionSelections({ ...scope, ...(conflict.cards[0].details as any).orderOptionSelection, selections: [{ nodeId: "coro_sides", valueId: "single" }], useRemainingDefaults: false });
     expect(plan(resolved)).toBeDefined();
     expect(pending().intakeJson.purchaseOrder.instructions).toBe(input.source.instructions);
     expect(pending().intakeJson.purchaseOrder.warnings.join(" ")).toContain("Staff explicitly resolved");

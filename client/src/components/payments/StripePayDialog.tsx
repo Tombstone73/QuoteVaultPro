@@ -315,6 +315,7 @@ function StripePayInner(props: {
  *   Stripe.js with same stripeAccount context or Elements session will 400.
  */
 export default function StripePayDialog(props: {
+  review?:{customerId:string;currency:string;amountCents:number};
   open: boolean;
   onOpenChange: (open: boolean) => void;
   invoiceId: string;
@@ -483,9 +484,10 @@ export default function StripePayDialog(props: {
           body: props.groupedInitiation ? JSON.stringify({
             invoiceIds: props.invoiceIds || [props.invoiceId],
             expectedRemainingCents,
+            expectedCustomerId:props.review?.customerId,expectedCurrency:props.review?.currency,
             idempotencyKey: checkoutIdempotencyKeyRef.current,
             restartCheckout: restartCheckoutRef.current,
-          }) : JSON.stringify({ checkoutKey: checkoutIdempotencyKeyRef.current, restartCheckout: restartCheckoutRef.current }),
+          }) : JSON.stringify({ review:props.review,checkoutKey: checkoutIdempotencyKeyRef.current, restartCheckout: restartCheckoutRef.current }),
         });
         const json = await res.json().catch(() => ({}));
         if (generation !== initializationGenerationRef.current) return;

@@ -12,6 +12,16 @@ import {
 const DEFAULT_SHARE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const MAX_SHARE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
+/** Identical eligibility for preview and issuance. Preview never allocates a token. */
+export function reportShareEligibility(report: AssistantReportRecord | null, input: { actorUserId: string; canManageOrganizationReports?: boolean; expiresAt?: Date }, now: Date) {
+  if (!report || report.archivedAt || report.status !== 'ready') return { kind: 'not_found' } as const;
+  if (report.ownerUserId !== input.actorUserId && !input.canManageOrganizationReports) return { kind: 'forbidden' } as const;
+  if (report.audience !== 'customer_safe' || report.definition.audience !== 'customer_safe') return { kind: 'not_customer_safe' } as const;
+  const expiresAt = input.expiresAt ?? new Date(now.getTime() + DEFAULT_SHARE_TTL_MS);
+  if (!(expiresAt > now) || expiresAt.getTime() - now.getTime() > MAX_SHARE_TTL_MS) return { kind: 'invalid_expiration' } as const;
+  return { kind: 'eligible', expiresAt, validity: input.expiresAt ? expiresAt.toISOString() : `${DEFAULT_SHARE_TTL_MS / 86400000} days from issuance` } as const;
+}
+
 export interface ReportShareRepository {
   get(organizationId: string, reportId: string): Promise<AssistantReportRecord | null>;
   createShare(input: {
@@ -91,19 +101,9 @@ export class ReportSharingService {
     downloadAllowed?: boolean;
   }): Promise<IssueReportShareResult> {
     const report = await this.repository.get(input.organizationId, input.reportId);
-    if (!report || report.archivedAt || report.status !== "ready") return { kind: "not_found" };
-    if (report.ownerUserId !== input.actorUserId && !input.canManageOrganizationReports) return { kind: "forbidden" };
-
-    // A public link is only issued for a customer-safe persisted variant. This
-    // prevents publishing an internal report and attempting redaction at view time.
-    if (report.audience !== "customer_safe" || report.definition.audience !== "customer_safe") {
-      return { kind: "not_customer_safe" };
-    }
-    const now = this.now();
-    const expiresAt = input.expiresAt ?? new Date(now.getTime() + DEFAULT_SHARE_TTL_MS);
-    if (expiresAt.getTime() <= now.getTime() || expiresAt.getTime() - now.getTime() > MAX_SHARE_TTL_MS) {
-      return { kind: "invalid_expiration" };
-    }
+    const policy = reportShareEligibility(report, input, this.now());
+    if (policy.kind !== 'eligible') return policy;
+    const { expiresAt } = policy;
 
     // The uniqueness index is a final guard. Retrying makes an astronomically
     // unlikely token collision harmless without ever persisting plaintext.
@@ -111,7 +111,7 @@ export class ReportSharingService {
       const token = this.generateToken();
       if (!isOpaqueToken(token)) throw new Error("Report share token generator returned an unsafe token.");
       const share = await this.repository.createShare({
-        organizationId: input.organizationId, reportId: report.id, tokenHash: hashReportShareToken(token),
+        organizationId: input.organizationId, reportId: input.reportId, tokenHash: hashReportShareToken(token),
         audience: "customer_safe", expiresAt, downloadAllowed: input.downloadAllowed === true,
         createdByUserId: input.actorUserId,
       });

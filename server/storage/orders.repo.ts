@@ -3,6 +3,8 @@ import { dateOnlyDeadline, type OrderDeadlineState } from "@shared/orderDeadline
 import { InboundOrdersRepository } from "./inboundOrders.repo";
 import { getOrderCreditHold } from "../services/orderCreditHoldService";
 import { db } from "../db";
+import { hasOperationalEventScope, withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { stageCreatedOrderDependency, stageDeletedOrderDependencies } from '../services/orderOperationalDependencies';
 import {
     orders,
     orderLineItems,
@@ -866,9 +868,12 @@ export class OrdersRepository {
     }
 
     async getAllOrdersPaginated(organizationId: string, opts: {
+        onlyIds?: string[];
         search?: string;
         status?: string;
         state?: string;
+        // Explicit persisted lifecycle selection, distinct from UI bucket `state`.
+        states?: Array<"open" | "production_complete" | "closed" | "canceled">;
         statusPillId?: string;
         statusPillIds?: string[];
         priority?: string;
@@ -912,6 +917,8 @@ export class OrdersRepository {
 
         const conditions = [eq(orders.organizationId, organizationId)] as any[];
         conditions.push(...buildOrderSearchConditions(organizationId, opts.search));
+        if (opts.onlyIds) conditions.push(inArray(orders.id, opts.onlyIds));
+        if (opts.states !== undefined) conditions.push(opts.states.length > 0 ? inArray(orders.state, opts.states) : sql`false`);
         if (opts.status) conditions.push(eq(orders.status, opts.status));
         if (opts.state === "open") {
             conditions.push(canonicalOpenOrderBucketPredicate(organizationId));
@@ -1044,7 +1051,7 @@ export class OrdersRepository {
                         : sql`coalesce(${customers.companyName}, nullif(trim(concat_ws(' ', ${customerContacts.firstName}, ${customerContacts.lastName})), '')) DESC NULLS LAST`;
                     break;
                 case 'total':
-                    orderByClause = dir === 'asc' ? sql`${orders.total}::numeric ASC` : sql`${orders.total}::numeric DESC`;
+                    orderByClause = dir === 'asc' ? sql`${orders.total}::numeric ASC NULLS LAST, ${orders.id} ASC` : sql`${orders.total}::numeric DESC NULLS LAST, ${orders.id} ASC`;
                     break;
                 case 'dueDate':
                     orderByClause = dir === 'asc' ? sql`${orders.dueDate} ASC NULLS LAST` : sql`${orders.dueDate} DESC NULLS LAST`;
@@ -1271,6 +1278,7 @@ export class OrdersRepository {
     }
 
     async getAllOrders(organizationId: string, filters?: {
+        onlyIds?: string[];
         search?: string;
         status?: string;
         priority?: string;
@@ -1280,6 +1288,7 @@ export class OrdersRepository {
         invoice?: "no_invoice" | "has_invoice";
     }): Promise<Array<OrderWithProofSummary & { productionSummary?: OrderProductionSummary }>> {
         const conditions = [eq(orders.organizationId, organizationId)] as any[];
+        if (filters?.onlyIds) conditions.push(inArray(orders.id, filters.onlyIds));
         if (filters?.search) {
             const pattern = `%${filters.search}%`;
             conditions.push(or(
@@ -1679,9 +1688,9 @@ export class OrdersRepository {
         // transaction-scoped repository, so this outer transaction safely
         // composes with those workflows as a savepoint.
         if (!this.atomicConversionScoped) {
-            return this.dbInstance.transaction(async (tx) => {
+            return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
                 return this.withExecutor(tx, true).createOrder(organizationId, data);
-            });
+            }));
         }
         await this.validateOrderIdentity(organizationId, data.customerId ?? null, data.contactId ?? null);
         if (!data.lineItems || data.lineItems.length === 0) throw new Error('At least one line item required');
@@ -2105,7 +2114,7 @@ export class OrdersRepository {
             }
         }));
 
-        await ensureOrderBackedInvoiceForOrderInTransaction(this.dbInstance, {
+        const linkedInvoice = await ensureOrderBackedInvoiceForOrderInTransaction(this.dbInstance, {
             organizationId,
             orderId: created.order.id,
             actorUserId: data.createdByUserId,
@@ -2131,6 +2140,11 @@ export class OrdersRepository {
                 return { ...li, product, productVariant } as any;
             })
         );
+        if (hasOperationalEventScope()) {
+            stageCreatedOrderDependency({ organizationId, order: created.order, lineItems: created.lineItems,
+                createdInvoice: linkedInvoice.created ? linkedInvoice.invoice : null,
+                origin: data.invoiceAuditSource === 'inbound_order' ? 'integration' : 'staff' });
+        }
         return {
             ...created.order,
             lineItems: enrichedLineItems,
@@ -2242,16 +2256,15 @@ export class OrdersRepository {
         }
     }
 
-    async deleteOrder(organizationId: string, id: string): Promise<void> {
-        // Keep the guard and delete in one transaction. The row lock prevents
-        // a concurrent production insert from appearing between the history
-        // check and the hard delete, which could otherwise reintroduce the
-        // cascade-loss race this policy is meant to prevent.
-        await this.dbInstance.transaction(async (tx) => {
-            const [order] = await tx.select({ id: orders.id }).from(orders).where(and(
+    async lockDeletableOrder(organizationId: string, id: string) {
+            const tx = this.dbInstance;
+            const [order] = await tx.select({ id: orders.id, orderNumber: orders.orderNumber, updatedAt: orders.updatedAt, status: orders.status, state: orders.state, statusPillValue: orders.statusPillValue,
+                statusPillKey: orderStatusPills.key }).from(orders)
+                .leftJoin(orderStatusPills, and(eq(orderStatusPills.id, orders.statusPillId), eq(orderStatusPills.organizationId, organizationId)))
+                .where(and(
                 eq(orders.id, id),
                 eq(orders.organizationId, organizationId),
-            )).for("update");
+            )).for("update", { of: orders });
             if (!order) return;
 
             // Keep this guard at the repository boundary so every current and
@@ -2288,8 +2301,16 @@ export class OrdersRepository {
                 });
             }
 
+            return order;
+    }
+
+    async deleteOrder(organizationId: string, id: string): Promise<void> {
+        await withOperationalEventScope(() => this.dbInstance.transaction(async tx => {
+            const order = await this.withExecutor(tx).lockDeletableOrder(organizationId,id);
+            if (!order) return;
             await tx.delete(orders).where(and(eq(orders.id, id), eq(orders.organizationId, organizationId)));
-        });
+            stageDeletedOrderDependencies({ organizationId, order, origin: 'staff' });
+        }));
     }
 
     async convertQuoteToOrder(organizationId: string, quoteId: string, createdByUserId: string, options?: {
@@ -2304,9 +2325,9 @@ export class OrdersRepository {
         contactId?: string | null;
     }): Promise<OrderWithRelations> {
         if (!this.atomicConversionScoped) {
-            return this.dbInstance.transaction(async (tx) => {
+            return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
                 return this.withExecutor(tx, true).convertQuoteToOrder(organizationId, quoteId, createdByUserId, options);
-            });
+            }));
         }
 
         // Evidence writers and inbound resolution use tenant advisory -> Quote

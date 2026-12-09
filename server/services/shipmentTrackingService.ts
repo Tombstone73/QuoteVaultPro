@@ -14,7 +14,7 @@ const iso = (value: Date | null) => value?.toISOString() ?? null;
 const key = (carrier: string, number: string) => `${trackingCarrier(carrier) ?? carrier}:${normalizeTrackingNumber(number)}`;
 
 /** Internal read: callers must first establish tenant/customer access. Never makes carrier requests. */
-export async function loadShipmentTrackingSources(organizationId: string, shipmentIds: string[], connection: Connection = db) {
+export async function loadShipmentTrackingSources(organizationId: string, shipmentIds: string[], connection: Pick<Connection,'select'> = db) {
   if (!shipmentIds.length) return [];
   const rows = await connection.select().from(shipments).where(and(eq(shipments.organizationId, organizationId), inArray(shipments.id, shipmentIds)));
   const [purchases, labels, packages, cached] = await Promise.all([

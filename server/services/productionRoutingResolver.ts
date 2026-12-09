@@ -17,6 +17,24 @@ type ProductTypeRoutingSnapshot = {
 
 const DEFAULT_ROUTE_STEP_KEY = "queued";
 
+function inferStationKeyFromProductTypeName(productTypeName?: string | null): string | null {
+  const value = String(productTypeName ?? "").trim().toLowerCase();
+  if (!value) return null;
+
+  const canonical = normalizeProductionStationKey(value);
+  if (canonical) return canonical;
+  if (value.includes("prepress")) return "prepress";
+  if (value.includes("roll")) return "roll";
+  if (value.includes("flatbed") || value.includes("sheet")) return "flatbed";
+  if (value.includes("cnc")) return "cnc";
+  if (value.includes("laminat")) return "lamination";
+  if (value.includes("fabricat")) return "fabrication";
+  if (value.includes("design")) return "design";
+  if (value.includes("finish")) return "finishing";
+
+  return null;
+}
+
 function normalizeManagedStepKey(value: unknown): string {
   return String(value ?? "")
     .trim()
@@ -64,24 +82,6 @@ async function resolveManagedStepKeyOrFallback(args: {
   });
 
   return DEFAULT_ROUTE_STEP_KEY;
-}
-
-function inferStationKeyFromProductTypeName(productTypeName?: string | null): string | null {
-  const value = String(productTypeName ?? "").trim().toLowerCase();
-  if (!value) return null;
-
-  const canonical = normalizeProductionStationKey(value);
-  if (canonical) return canonical;
-  if (value.includes("prepress")) return "prepress";
-  if (value.includes("roll")) return "roll";
-  if (value.includes("flatbed") || value.includes("sheet")) return "flatbed";
-  if (value.includes("cnc")) return "cnc";
-  if (value.includes("laminat")) return "lamination";
-  if (value.includes("fabricat")) return "fabrication";
-  if (value.includes("design")) return "design";
-  if (value.includes("finish")) return "finishing";
-
-  return null;
 }
 
 function buildNonPrepressRoute(productType?: ProductTypeRoutingSnapshot): InitialProductionRoute {
@@ -151,6 +151,7 @@ export async function resolvePostPrepressProductionRoute(args: {
 }
 
 export async function resolveInitialProductionRoute(args: {
+  executor?: Pick<typeof db, "select" | "execute">;
   organizationId: string;
   productTypeId?: string | null;
   lineItemRequiresDesignSnapshot?: boolean;
@@ -169,7 +170,7 @@ export async function resolveInitialProductionRoute(args: {
     return { stationKey: "flatbed", stepKey: DEFAULT_ROUTE_STEP_KEY, reason: "unprinted_coroplast_flatbed" };
   }
 
-  const [org] = await db
+  const [org] = await (args.executor ?? db)
     .select({ prepressDefaultEnabled: organizations.prepressDefaultEnabled })
     .from(organizations)
     .where(eq(organizations.id, organizationId))
@@ -178,7 +179,7 @@ export async function resolveInitialProductionRoute(args: {
   const orgPrepressDefaultEnabled = org?.prepressDefaultEnabled ?? true;
 
   const [productType] = productTypeId
-    ? await db
+    ? await (args.executor ?? db)
         .select({
           defaultStationKey: productTypes.defaultStationKey,
           defaultStepKey: productTypes.defaultStepKey,
@@ -233,6 +234,7 @@ export async function resolveInitialProductionRoute(args: {
       stationKey: nonPrepressRoute.stationKey,
       stepKey: nonPrepressRoute.stepKey,
       context: "resolveInitialProductionRoute",
+      executor: args.executor,
     }),
     reason,
   };

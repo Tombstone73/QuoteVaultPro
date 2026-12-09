@@ -1,7 +1,9 @@
-import { getShipmentUpsPayerView, parseUpsPayerInput, saveShipmentUpsPayer } from '../services/ups/upsPayers';
-import { hasAdminOrOwnerOperationalRole } from "@shared/roleAccess";
+import * as evidence from '../operations/upsEvidence';
+import * as ups from '../operations/upsShipping';
 import { renderUpsLabelImage, renderUpsLabelPdf } from "../services/ups/upsLabelRendering";
-import { loadOrderTrackingSummaries } from "../services/shipmentTrackingService";
+import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
+import * as staff from '../services/fulfillment/staffOperations';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { fulfillmentHistoryNoteSchema } from "@shared/fulfillmentHistoryNote";
 import { saveShipmentCustomerAddressSchema } from '@shared/fulfillmentCustomerAddress';
 import { CanonicalCustomerContactError } from '../services/customers/canonicalCustomerContactOperations';
@@ -37,13 +39,12 @@ import { z } from "zod";
 import { and, eq } from "drizzle-orm";
 import { orders } from "@shared/schema";
 import { db } from "../db";
-import { getRequestOrganizationId } from "../tenantContext";
-import { storage } from "../storage";
-import { updateOrderFulfillmentStatus, sendShipmentEmail } from "../fulfillmentService";
+import { existingTenantContext, getRequestOrganizationId } from "../tenantContext";
+import { registerManualFulfillmentStatus, shipmentEmail } from '../services/fulfillment/orderStaffActions';
 import {
   createShipmentSchema as createFulfillmentShipmentSchema,
   fulfillmentChecklistItemSchema,
-  fulfillmentReadyQuantityAdjustmentSchema,
+  fulfillmentReadyQuantityAdjustmentHttpSchema,
   fulfillmentProductionCompletionSchema,
   fulfillmentOrderIdSchema,
   fulfillmentNoteSchema,
@@ -59,21 +60,18 @@ import { canonicalFulfillmentOperations } from "../services/fulfillment/canonica
 import { methodChangeAccountingBlock } from "../services/fulfillment/methodChangePolicy";
 import { shippingDocumentTypeSchema } from '@shared/shippingDocuments';
 import { fulfillmentProductionOverrideSchema } from '@shared/fulfillmentProductionOverride';
-import { getUpsRates, UpsRateRejection, verifyUpsShipmentDestination } from '../services/ups/upsRates';
-import { getOrganizationTimezone } from '../services/orderDueDateService';
-import { organizationBusinessToday } from '../lib/orderDueDate';
+import { UpsRateRejection } from '../services/ups/upsRates';
 import archiver from 'archiver';
-import { trackingCarriers } from '@shared/shipmentTracking';
-import { buyUpsLabel, getUpsLabelHistory, readUpsLabelArchive, readUpsLabelEvidence, readUpsPackageLabel,
-  recoverRecordedUpsPurchase, retireUpsSampleLabel, UpsPurchaseRejectedError, verifyUpsPackageLabelMapping, voidUpsLabel } from '../services/ups/upsLabels';
-import { reportExternalUpsCancellation } from '../services/ups/upsLabels';
-import { applyUpsRateToCustomerCharge, billShipmentCustomerCharge, getUpsCustomerCharges, manualCustomerShippingCharge } from '../services/ups/upsCharges';
-import { getUpsProfitabilityReport, recordUpsCarrierAdjustment, upsProfitabilityCsv } from '../services/ups/upsProfitability';
-import { completeUpsAuthorization, disconnectUps, startUpsAuthorization, upsConnectionStatus,
-  upsEnvironmentMode, validUpsAuthorizationState, type UpsPendingAuthorization } from '../services/ups/upsConnection';
+import { attendedUpsResult } from '../services/ups/upsStaffSubmissions';
+import { readUpsLabelArchive, readUpsLabelEvidence, readUpsPackageLabel,
+  UpsPurchaseRejectedError } from '../services/ups/upsLabels';
+import { getUpsProfitabilityReport, upsProfitabilityCsv } from '../services/ups/upsProfitability';
+import { completeUpsAuthorization, startUpsAuthorization,
+  validUpsAuthorizationState, type UpsPendingAuthorization } from '../services/ups/upsConnection';
 
 // Handles both Replit auth (claims.sub) and local auth (id) formats
 const getUserId = (user: any): string | undefined => user?.claims?.sub || user?.id;
+
 
 function requireTerminalFulfillmentReversalAuthority(req: any): void {
   const role = String(req.actorOrgRole ?? req.orgRole ?? req.user?.orgRole ?? req.user?.role ?? '').trim().toLowerCase();
@@ -103,19 +101,47 @@ export function registerFulfillmentRoutes(
 ): void {
   const { isAuthenticated, tenantContext, requireOrgOwnerAdmin } = middleware;
   registerBulkFulfillmentRoutes(app, { isAuthenticated, tenantContext });
+  const operations = staffOperationsFor(app);
+  staff.registerFulfillmentOperations(operations);
+  registerManualFulfillmentStatus(app,isAuthenticated,tenantContext);
+  operations.register(shipmentEmail);
+  for (const op of Object.values(ups)) operations.register(op);
+  for(const op of [evidence.connect,evidence.disconnect,evidence.image,evidence.evidence,evidence.zip])operations.register(op);
+  for(const form of Object.values(evidence.forms)){
+    operations.register(form.op);
+    app.post(`${form.path}/capture`,isAuthenticated,existingTenantContext,...(form.adminOnly?[requireOrgOwnerAdmin]:[]),async(req:any,res:any)=>{
+      try{res.set('Cache-Control','private, no-store');return res.json({success:true,data:await form.capture(staffActorFromRequest(req),req.params.shipmentId,req.params.purchaseId??'',req.body)});}catch(error){return upsFailure(res,error,'Could not capture UPS input.');}
+    });
+  }
+  async function applyForm(req:any,form:(typeof evidence.forms)[keyof typeof evidence.forms]){
+    return invoke(req,form.op,await form.capture(staffActorFromRequest(req),req.params.shipmentId,req.params.purchaseId??'',req.body));
+  }
+  async function invoke(req: any, op: { id: string; kind: 'read' | 'protected' }, input: unknown) {
+    try {
+      const actor = staffActorFromRequest(req);
+      return op.kind === 'read' ? await operations.read(op.id, actor, input) :
+        await withOperationalEventScope(() => db.transaction(tx => operations.execute(op.id, actor, input, tx)), { origin: 'staff' });
+    } catch (error) {
+      if (error instanceof StaffOperationError) throw new FulfillmentHttpError(error.status === 404 ? 403 : error.status, error.message, error.status === 400 ? 'VALIDATION_ERROR' : 'FULFILLMENT_OPERATION_UNAVAILABLE');
+      throw error;
+    }
+  }
 
   app.get('/api/fulfillment/ups-environment', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { return res.json({ success: true, data: { mode: upsEnvironmentMode(),
-      businessDate: organizationBusinessToday(new Date(), await getOrganizationTimezone(getRequestOrganizationId(req))) } }); }
+    try { return res.json({ success: true, data: await invoke(req, ups.environment, {}) }); }
     catch { return res.status(500).json({ success: false, message: 'Could not read the shop business date.' }); }
   });
 
   app.get('/api/integrations/ups/status', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try { return res.json({ success: true, data: await upsConnectionStatus(getRequestOrganizationId(req)) }); }
+    try { return res.json({ success: true, data: await invoke(req, ups.connection, {}) }); }
     catch { return res.status(500).json({ success: false, message: 'Could not read UPS connection status.' }); }
+  });
+  app.get('/api/integrations/ups/connect-handoff',isAuthenticated,tenantContext,requireOrgOwnerAdmin,async(req:any,res)=>{
+    try{return res.json({success:true,data:await invoke(req,evidence.connect,{})});}catch(error){return upsFailure(res,error,'UPS connection unavailable.');}
   });
   app.post('/api/integrations/ups/connect', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
+      await invoke(req,evidence.connect,{}); // Enter the same authorized handoff before creating session-bound PKCE state.
       const { accountNumber } = z.object({ accountNumber: z.string().trim().min(6).max(10) }).strict().parse(req.body);
       const actorId = getUserId(req.user);
       if (!actorId || !req.session) return res.status(401).json({ success: false, message: 'Sign in again to connect UPS.' });
@@ -148,7 +174,7 @@ export function registerFulfillmentRoutes(
     catch { return redirect('failed'); }
   });
   app.post('/api/integrations/ups/disconnect', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try { return res.json({ success: true, data: await disconnectUps(getRequestOrganizationId(req)) }); }
+    try { return res.json({ success: true, data: await invoke(req,evidence.disconnect,{}) }); }
     catch { return res.status(500).json({ success: false, message: 'Could not disconnect UPS.' }); }
   });
   const upsPackageSchema = z.object({ id: z.string().min(1), packagingType: z.enum(['02', '21']),
@@ -156,7 +182,7 @@ export function registerFulfillmentRoutes(
   app.post('/api/fulfillment/shipments/:shipmentId/ups-rates', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const { packages } = z.object({ packages: z.array(upsPackageSchema).min(1).max(20) }).strict().parse(req.body);
-      return res.json({ success: true, data: await getUpsRates(getRequestOrganizationId(req), req.params.shipmentId, packages) });
+      return res.json({ success: true, data: await invoke(req,ups.rate,{shipmentId:req.params.shipmentId,packages}) });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: 'Enter a supported package type and positive weight and dimensions for every package.', code: 'UPS_INVALID_PACKAGE' });
       if (error instanceof UpsRateRejection) return res.status(error.status).json({ success: false, message: error.message,
@@ -167,14 +193,14 @@ export function registerFulfillmentRoutes(
     }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-verify-address', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { return res.json({ success: true, data: await verifyUpsShipmentDestination(getRequestOrganizationId(req), req.params.shipmentId) }); }
+    try { return res.json({ success: true, data: await invoke(req,ups.verify,{shipmentId:req.params.shipmentId}) }); }
     catch (error) {
       if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
       return res.status(503).json({ success: false, code: 'UPS_VERIFY_UNAVAILABLE', message: 'Address verification is unavailable. You can still request rates.' });
     }
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-customer-charges', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { return res.json({ success: true, data: await getUpsCustomerCharges(getRequestOrganizationId(req), req.params.shipmentId) }); }
+    try { return res.json({ success: true, data: await invoke(req, ups.charges, { shipmentId: req.params.shipmentId }) }); }
     catch (error) { return upsFailure(res, error, 'Could not load customer shipping charges.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-customer-charge', isAuthenticated, tenantContext, async (req: any, res) => {
@@ -188,11 +214,9 @@ export function registerFulfillmentRoutes(
       ]).parse(req.body);
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      const context = { organizationId: getRequestOrganizationId(req), shipmentId: req.params.shipmentId, actorUserId };
       const data = input.intent === 'bill_manual'
-        ? await billShipmentCustomerCharge({ ...context, expectedOrderUpdatedAt: input.expectedOrderUpdatedAt,
-          charge: manualCustomerShippingCharge(input.shippingCents) })
-        : await applyUpsRateToCustomerCharge({ ...context, ...input });
+        ? await invoke(req, ups.manualCharge, { shipmentId: req.params.shipmentId, ...input })
+        : await invoke(req, ups.selectRate, { shipmentId:req.params.shipmentId,...input });
       return res.json({ success: true, data });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, code: 'SHIPPING_CHARGE_INVALID',
@@ -211,6 +235,7 @@ export function registerFulfillmentRoutes(
     ]).optional(),
   }).strict();
   const upsFailure = (res: any, error: unknown, fallback: string) => {
+    if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
     if (error instanceof UpsPurchaseRejectedError) return res.status(error.status).json({
       success: false, code: error.code, message: error.message, rejection: error.rejection,
     });
@@ -223,93 +248,68 @@ export function registerFulfillmentRoutes(
   };
   app.get('/api/fulfillment/shipments/:shipmentId/ups-payer', isAuthenticated, tenantContext, async (req: any, res) => {
     res.set('Cache-Control', 'private, no-store');
-    try { return res.json({ success: true, data: await getShipmentUpsPayerView(getRequestOrganizationId(req), req.params.shipmentId) }); }
+    try { return res.json({ success: true, data: await invoke(req, ups.payer, { shipmentId: req.params.shipmentId }) }); }
     catch (error) { return upsFailure(res, error, 'Could not load the shipment UPS payer.'); }
   });
   app.patch('/api/fulfillment/shipments/:shipmentId/ups-payer', isAuthenticated, tenantContext, async (req: any, res) => {
     const actor = getUserId(req.user);
     if (!actor) return res.status(401).json({ success: false, message: 'User not authenticated.' });
     try {
-      const input = parseUpsPayerInput(req.body);
-      return res.json({ success: true, data: await saveShipmentUpsPayer(getRequestOrganizationId(req), req.params.shipmentId, actor, input) });
+      return res.json({ success: true, data: await applyForm(req,evidence.forms.payer) });
     } catch (error) { return upsFailure(res, error, 'Could not save the shipment UPS payer.'); }
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-labels', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const history = await getUpsLabelHistory(getRequestOrganizationId(req), req.params.shipmentId);
-      const canRecoverRecordedPurchase = hasAdminOrOwnerOperationalRole(req.actorOrgRole ?? req.orgRole ?? req.user?.orgRole ?? req.user?.role);
-      return res.json({ success: true, data: history.map(row => ({ ...row, canRecoverRecordedPurchase })) });
+      return res.json({ success: true, data: await invoke(req, ups.history, { shipmentId: req.params.shipmentId }) });
     }
     catch (error) { return upsFailure(res, error, 'Could not load UPS label history.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/purchase', isAuthenticated, tenantContext, async (req: any, res) => {
     try { const input = upsPurchaseBody.parse(req.body); return res.status(201).json({ success: true,
-      data: await buyUpsLabel(getRequestOrganizationId(req), req.params.shipmentId, input, getUserId(req.user)) }); }
+      data: await attendedUpsResult('ups.purchaseLabel',()=>invoke(req,ups.purchase,{shipmentId:req.params.shipmentId,...input})) }); }
     catch (error) { return upsFailure(res, error, 'UPS label purchase needs investigation. Refresh the attempt history before taking another action.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/map-packages', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const input = z.object({ assignments: z.array(z.object({ labelId: z.string().uuid(),
-        packageId: z.string().uuid() }).strict()).min(2).max(100), operatorConfirmed: z.literal(true) }).strict().parse(req.body);
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      return res.json({ success: true, data: await verifyUpsPackageLabelMapping(getRequestOrganizationId(req),
-        req.params.shipmentId, req.params.purchaseId, actorUserId, input.assignments) });
+      return res.json({ success: true, data: await applyForm(req,evidence.forms.mapping) });
     } catch (error) { return upsFailure(res, error, 'Could not verify UPS box labels.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/recover', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try { return res.json({ success: true, data: await recoverRecordedUpsPurchase(getRequestOrganizationId(req),
-      req.params.shipmentId, req.params.purchaseId, getUserId(req.user)) }); }
+    try { return res.json({ success: true, data: await invoke(req, ups.recover, { shipmentId: req.params.shipmentId, purchaseId: req.params.purchaseId }) }); }
     catch (error) { return upsFailure(res, error, 'UPS attempt recovery requires review.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/retire-sample', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const input = z.object({ reason: z.string().trim().min(10).max(500),
-        evidenceReference: z.string().trim().min(8).max(300).optional() }).strict().parse(req.body);
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      return res.json({ success: true, data: await retireUpsSampleLabel(getRequestOrganizationId(req),
-        req.params.shipmentId, req.params.purchaseId, actorUserId, input) });
+      return res.json({ success: true, data: await applyForm(req,evidence.forms.retire) });
     } catch (error) { return upsFailure(res, error, 'Could not retire the sample label.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/void', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try { const history = await getUpsLabelHistory(getRequestOrganizationId(req), req.params.shipmentId);
-      if (!history.some(row => row.id === req.params.purchaseId)) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'UPS label not found.' });
-      return res.json({ success: true, data: await voidUpsLabel(getRequestOrganizationId(req), req.params.purchaseId, getUserId(req.user)) }); }
+    try { return res.json({success:true,data:await attendedUpsResult('ups.voidLabel',()=>invoke(req,ups.voidLabel,{shipmentId:req.params.shipmentId,purchaseId:req.params.purchaseId}))}); }
     catch (error) { return upsFailure(res, error, 'UPS void outcome needs investigation.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/external-cancellation', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const input = z.object({ reason: z.string().trim().min(3).max(2000), reference: z.string().trim().max(160).optional(),
-        confirmedTrackingNumbers: z.array(z.string().trim().min(8).max(80)).max(200).optional() }).strict().parse(req.body);
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      return res.json({ success: true, data: await reportExternalUpsCancellation(getRequestOrganizationId(req),
-        req.params.shipmentId, req.params.purchaseId, actorUserId, input) });
+      return res.json({ success: true, data: await applyForm(req,evidence.forms.cancellation) });
     } catch (error) { return upsFailure(res, error, 'Could not record external cancellation.'); }
   });
   app.post('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/carrier-adjustments', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const input = z.object({ kind: z.enum(['CONFIRMED_CREDIT', 'CARRIER_ADJUSTMENT']),
-        amountCents: z.number().int().refine(value => value !== 0), currency: z.string().regex(/^[A-Z]{3}$/),
-        providerReference: z.string().trim().min(1).max(160), note: z.string().trim().max(2000).optional() }).strict().parse(req.body);
-      if (input.kind === 'CONFIRMED_CREDIT' && input.amountCents <= 0) return res.status(400).json({ success: false, message: 'A confirmed carrier credit must be positive.' });
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      const history = await getUpsLabelHistory(getRequestOrganizationId(req), req.params.shipmentId);
-      if (!history.some(row => row.id === req.params.purchaseId)) return res.status(404).json({ success: false, message: 'UPS purchase not found.' });
-      return res.json({ success: true, data: await recordUpsCarrierAdjustment({ ...input,
-        organizationId: getRequestOrganizationId(req), purchaseId: req.params.purchaseId, actorUserId }) });
+      return res.json({ success: true, data: await applyForm(req,evidence.forms.adjustment) });
     } catch (error) { return upsFailure(res, error, 'Could not record carrier adjustment.'); }
   });
   app.get('/api/reports/ups-shipping-profitability', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
       const query = z.object({ from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
         format: z.enum(['json', 'csv']).optional() }).parse(req.query);
-      const from = new Date(`${query.from}T00:00:00.000Z`);
-      const toExclusive = new Date(new Date(`${query.to}T00:00:00.000Z`).getTime() + 86_400_000);
-      if (Number.isNaN(from.getTime()) || Number.isNaN(toExclusive.getTime())) return res.status(400).json({ success: false, message: 'Invalid date range.' });
-      const report = await getUpsProfitabilityReport(getRequestOrganizationId(req), from, toExclusive);
+      const report = await invoke(req, ups.profitability, { from: query.from, to: query.to }) as Awaited<ReturnType<typeof getUpsProfitabilityReport>>;
       if (query.format === 'csv') {
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="ups-shipping-profitability-${query.from}-${query.to}.csv"`);
@@ -320,8 +320,7 @@ export function registerFulfillmentRoutes(
     } catch (error) { return upsFailure(res, error, 'Could not load UPS profitability report.'); }
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/packages/:packageId/image', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { const label = await readUpsPackageLabel(getRequestOrganizationId(req), req.params.shipmentId,
-      req.params.purchaseId, req.params.packageId);
+    try { const {label} = await operations.read(evidence.image.id,staffActorFromRequest(req),req.params) as {label:Awaited<ReturnType<typeof readUpsPackageLabel>>};
       const pdf = req.query.format === 'pdf';
       const printable = req.query.view === 'print';
       const rendered = pdf ? { bytes: await renderUpsLabelPdf(label.bytes), mimeType: 'application/pdf' }
@@ -333,8 +332,7 @@ export function registerFulfillmentRoutes(
     catch (error) { return upsFailure(res, error, 'Could not retrieve UPS label.'); }
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/labels/:labelId/image', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { const label = await readUpsLabelEvidence(getRequestOrganizationId(req), req.params.shipmentId,
-      req.params.purchaseId, req.params.labelId);
+    try { const {label} = await operations.read(evidence.evidence.id,staffActorFromRequest(req),req.params) as {label:Awaited<ReturnType<typeof readUpsLabelEvidence>>};
       res.setHeader('Content-Type', label.mimeType); res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Disposition', `inline; filename="UPS-${label.trackingNumber}.gif"`);
@@ -343,7 +341,7 @@ export function registerFulfillmentRoutes(
   });
   app.get('/api/fulfillment/shipments/:shipmentId/ups-labels/:purchaseId/all-labels.zip', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const labels = await readUpsLabelArchive(getRequestOrganizationId(req), req.params.shipmentId, req.params.purchaseId);
+      const {labels} = await operations.read(evidence.zip.id,staffActorFromRequest(req),req.params) as {labels:Awaited<ReturnType<typeof readUpsLabelArchive>>};
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', `attachment; filename="UPS-${req.params.purchaseId}.zip"`);
       res.setHeader('Cache-Control', 'private, no-store');
@@ -362,9 +360,7 @@ export function registerFulfillmentRoutes(
   app.post('/api/fulfillment/orders/:orderId/reopen-administrative', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       requireTerminalFulfillmentReversalAuthority(req);
-      const data = await canonicalFulfillmentOperations.reopenAdministrativeFulfillment(
-        getRequestOrganizationId(req), fulfillmentOrderIdSchema.parse(req.params.orderId), req.body,
-        getUserId(req.user), req.actorOrgRole ?? req.orgRole ?? req.user?.orgRole ?? req.user?.role);
+      const data = await invoke(req,staff.reopen,{ ...req.body,orderId:fulfillmentOrderIdSchema.parse(req.params.orderId) });
       return res.json({ success: true, data });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: 'A reason and valid correction quantities are required.' });
@@ -380,7 +376,7 @@ export function registerFulfillmentRoutes(
       const { method } = z.object({ method: z.enum(['pickup', 'deliver', 'ship']) }).parse(req.body);
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      const data = await canonicalFulfillmentOperations.changeFulfillmentMethod(getRequestOrganizationId(req), orderId, method, actorUserId);
+      const data = await invoke(req,staff.methodChange,{orderId,method});
       return res.json({ success: true, data });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: 'Choose Pickup, Delivery, or Shipping.' });
@@ -394,23 +390,8 @@ export function registerFulfillmentRoutes(
   // Fulfillment Queue Dashboard (backend-only; UI wiring follows separately)
   app.get('/api/fulfillment/queue', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
       const parsed = listQueueQuerySchema.parse(req.query || {});
-
-      const data = await canonicalFulfillmentOperations.listQueue(organizationId, {
-        type: parsed.type,
-        status: parsed.status,
-        showArchived: parsed.showArchived,
-        overdueOnly: parsed.overdueOnly,
-        search: parsed.search,
-        printer: parsed.printer,
-        page: parsed.page,
-        pageSize: parsed.pageSize,
-        sortBy: parsed.sortBy,
-        sortDirection: parsed.sortDirection,
-      });
-
-      return res.json({ success: true, data: { rows: data.rows, total: data.total } });
+      return res.json({ success: true, data: await invoke(req, staff.queue, parsed) });
     } catch (error: any) {
       if (error?.name === 'ZodError') {
         return res.status(400).json({ success: false, message: 'Invalid query params', code: 'VALIDATION_ERROR' });
@@ -428,10 +409,7 @@ export function registerFulfillmentRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, message: 'Missing organization context' });
       const orderId = fulfillmentOrderIdSchema.parse(req.params.orderId);
-      const actorOrgRole = req.orgRole || (req.user as any)?.orgRole || (req.user as any)?.role || null;
-      const data = await canonicalFulfillmentOperations.getOrderDetail(organizationId, orderId, actorOrgRole);
-      const tracking = await loadOrderTrackingSummaries(organizationId, [orderId]);
-      return res.json({ success: true, data: { ...data, shipmentTracking: tracking.get(orderId) ?? null } });
+      return res.json({ success: true, data: await invoke(req, staff.detail, { orderId }) });
     } catch (error: any) {
       if (error?.name === 'ZodError') {
         return res.status(400).json({ success: false, message: 'Invalid order ID', code: 'VALIDATION_ERROR' });
@@ -458,7 +436,7 @@ export function registerFulfillmentRoutes(
       const actorUserId = getUserId(req.user) || null;
       const actorUserRole = req.orgRole || (req.user as any)?.orgRole || (req.user as any)?.role || null;
       const parsed = pickupReadySchema.parse(req.body || {});
-      const data = await canonicalFulfillmentOperations.markOrderReadyForPickup(organizationId, req.params.orderId, parsed, actorUserId, actorUserRole);
+      const data = await invoke(req,staff.readyByOrder,{targetId:req.params.orderId,contact:parsed});
       return res.json({ success: true, data, message: 'Pickup marked ready' });
     } catch (error: any) {
       if (error?.name === 'ZodError') {
@@ -480,10 +458,8 @@ export function registerFulfillmentRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, message: 'Missing organization context' });
-      const parsed = fulfillmentReadyQuantityAdjustmentSchema.parse(req.body || {});
-      const actorUserId = getUserId(req.user) || null;
-      const actorOrgRole = req.orgRole || (req.user as any)?.orgRole || (req.user as any)?.role || null;
-      const data = await canonicalFulfillmentOperations.adjustReadyQuantities(organizationId, req.params.orderId, parsed, actorUserId, actorOrgRole);
+      fulfillmentReadyQuantityAdjustmentHttpSchema.parse(req.body || {});
+      const data = await invoke(req, staff.readiness, { orderId: req.params.orderId, adjustment: req.body });
       return res.json({ success: true, data, message: 'Fulfillment ready quantities updated' });
     } catch (error: any) {
       if (error?.name === 'ZodError') return res.status(400).json({ success: false, message: 'Invalid ready quantity payload', code: 'VALIDATION_ERROR' });
@@ -500,13 +476,10 @@ export function registerFulfillmentRoutes(
       if (!organizationId || !actorUserId) return res.status(401).json({ success: false, message: 'Missing staff context' });
       const context = { organizationId, orderId: req.params.orderId, actorOrgRole: req.orgRole || null };
       if (req.method === 'GET') {
-        return res.json({ success: true, data: await canonicalFulfillmentOperations.previewProductionOverride(context) });
+        return res.json({ success: true, data: await invoke(req,staff.productionOptions,{orderId:context.orderId}) });
       }
       const parsed = fulfillmentProductionOverrideSchema.parse(req.body);
-      const data = await canonicalFulfillmentOperations.completeSelectedProduction({
-        ...context, ...parsed, actorUserId, actorUserName: req.user?.email || req.user?.name || null,
-        ipAddress: req.ip || null, userAgent: req.headers['user-agent'] || null,
-      });
+      const data = await invoke(req,staff.productionOverride,{orderId:context.orderId,selection:parsed});
       return res.json({ success: true, data });
     } catch (error: any) {
       if (error?.name === 'ZodError') return res.status(400).json({ success: false, message: 'Invalid production completion payload', code: 'VALIDATION_ERROR' });
@@ -528,12 +501,7 @@ export function registerFulfillmentRoutes(
       if (!actorUserId) return res.status(401).json({ success: false, message: 'User ID not found' });
       const parsed = fulfillmentProductionCompletionSchema.parse(req.body || {});
       const actorOrgRole = req.orgRole || null;
-      const outcome = await canonicalFulfillmentOperations.completeProductionFromFulfillment({
-        organizationId, orderId: req.params.orderId, lineItemId: req.params.lineItemId,
-        jobId: parsed.jobId, quantity: parsed.quantity, clientRequestId: parsed.clientRequestId,
-        actorUserId, actorOrgRole, actorUserName: req.user?.email || req.user?.name || null,
-        ipAddress: req.ip || null, userAgent: req.headers['user-agent'] || null,
-      });
+      const outcome = await invoke(req,staff.completeProduction,{orderId:req.params.orderId,lineItemId:req.params.lineItemId,...parsed}) as {replayed:boolean};
       const data = await canonicalFulfillmentOperations.getOrderDetail(organizationId, req.params.orderId, actorOrgRole);
       return res.json({ success: true, data, replayed: outcome.replayed,
         message: outcome.replayed ? 'Production completion already recorded' : 'Production completed and ready for fulfillment' });
@@ -554,7 +522,7 @@ export function registerFulfillmentRoutes(
       if (!['owner', 'admin', 'manager'].includes(String(req.actorOrgRole ?? req.orgRole ?? '').toLowerCase())) {
         return res.status(403).json({ success: false, message: 'Manager, Admin, or Owner role required' });
       }
-      const data = await canonicalFulfillmentOperations.reconcileTerminalBilling(organizationId, req.params.orderId, getUserId(req.user) || null);
+      const data = await invoke(req,staff.billingReconcile,{orderId:req.params.orderId});
       return res.json({ success: true, data });
     } catch (error: any) {
       if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, message: error.message, code: error.code });
@@ -565,11 +533,10 @@ export function registerFulfillmentRoutes(
 
   app.put('/api/fulfillment/orders/:orderId/pickup-handoffs/:handoffId/note', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
       const orderId = fulfillmentOrderIdSchema.parse(req.params.orderId);
       const handoffId = fulfillmentOrderIdSchema.parse(req.params.handoffId);
       const { note } = fulfillmentHistoryNoteSchema.parse(req.body);
-      const data = await canonicalFulfillmentOperations.updatePickupHistoryNote(organizationId, orderId, handoffId, note, getUserId(req.user), req.orgRole);
+      const data = await invoke(req, staff.pickupNote, { orderId, handoffId, note });
       res.json({ success: true, data, message: 'Pickup history note saved' });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: 'Invalid pickup history note', errors: error.errors });
@@ -581,11 +548,7 @@ export function registerFulfillmentRoutes(
 
   app.patch('/api/fulfillment/orders/:orderId/pickup-handoffs/:handoffId/details', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const data = await canonicalFulfillmentOperations.updatePickupDetails(
-        getRequestOrganizationId(req), fulfillmentOrderIdSchema.parse(req.params.orderId),
-        fulfillmentOrderIdSchema.parse(req.params.handoffId), pickupDetailsSchema.parse(req.body || {}),
-        getUserId(req.user) || null, req.actorOrgRole ?? req.orgRole ?? null,
-      );
+      const data = await invoke(req,staff.pickupCorrection,{orderId:fulfillmentOrderIdSchema.parse(req.params.orderId),handoffId:fulfillmentOrderIdSchema.parse(req.params.handoffId),changes:pickupDetailsSchema.parse(req.body||{})});
       return res.json({ success: true, data });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: 'Invalid pickup details', code: 'VALIDATION_ERROR' });
@@ -600,8 +563,7 @@ export function registerFulfillmentRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, message: 'Missing organization context' });
       const parsed = fulfillmentNoteSchema.parse(req.body || {});
-      const actorUserId = getUserId(req.user) || null;
-      const data = await canonicalFulfillmentOperations.addOrderNote(organizationId, req.params.orderId, parsed.note, actorUserId);
+      const data = await invoke(req, staff.orderNote, { orderId: req.params.orderId, note: parsed.note });
       return res.json({ success: true, data, message: 'Fulfillment note added' });
     } catch (error: any) {
       if (error?.name === 'ZodError') {
@@ -626,14 +588,7 @@ export function registerFulfillmentRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, message: 'Missing organization context' });
       const parsed = fulfillmentChecklistItemSchema.parse(req.body || {});
-      const actorUserId = getUserId(req.user) || null;
-      const data = await canonicalFulfillmentOperations.updateChecklistItem(
-        organizationId,
-        req.params.orderId,
-        req.params.lineItemId,
-        parsed,
-        actorUserId,
-      );
+      const data = await invoke(req, staff.checklist, { orderId: req.params.orderId, lineItemId: req.params.lineItemId, ...parsed });
       return res.json({ success: true, data, message: 'Fulfillment checklist updated' });
     } catch (error: any) {
       if (error?.name === 'ZodError') {
@@ -654,17 +609,8 @@ export function registerFulfillmentRoutes(
 
   app.post('/api/fulfillment/shipments', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) || null;
       const parsed = createFulfillmentShipmentSchema.parse(req.body || {});
-
-      const shipment = await canonicalFulfillmentOperations.createShipment(organizationId, {
-        scope: parsed.scope,
-        orderIds: parsed.orderIds,
-        primaryOrderId: parsed.primaryOrderId,
-        allocateReady: true,
-        actorUserId,
-      });
+      const shipment = await invoke(req, staff.createDraft, parsed) as Awaited<ReturnType<typeof canonicalFulfillmentOperations.createShipment>>;
 
       return res.json({ success: true, data: { shipmentId: shipment.id, shipment } });
     } catch (error: any) {
@@ -681,12 +627,7 @@ export function registerFulfillmentRoutes(
 
   app.get('/api/fulfillment/shipments/:shipmentId', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const shipment = await canonicalFulfillmentOperations.getShipment(organizationId, req.params.shipmentId);
-
-      if (!shipment) {
-        return res.status(404).json({ success: false, message: 'Shipment not found', code: 'NOT_FOUND' });
-      }
+      const shipment = await invoke(req, staff.shipmentDetail, { shipmentId: req.params.shipmentId });
 
       return res.json({ success: true, data: shipment });
     } catch (error) {
@@ -698,7 +639,7 @@ export function registerFulfillmentRoutes(
 
   app.get('/api/fulfillment/shipments/:shipmentId/current-order-destination', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const data = await canonicalFulfillmentOperations.getCurrentOrderDestination(getRequestOrganizationId(req), req.params.shipmentId);
+      const data = await invoke(req, staff.destination, { shipmentId: req.params.shipmentId });
       return res.json({ success: true, data });
     } catch (error) {
       if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, message: error.message, code: error.code });
@@ -713,7 +654,7 @@ export function registerFulfillmentRoutes(
       if (!organizationId) return res.status(400).json({ success: false, message: 'Organization context is required' });
       const documentType = shippingDocumentTypeSchema.parse(req.params.documentType);
       const { packageId } = z.object({ packageId: z.string().trim().min(1).optional() }).strict().parse(req.query || {});
-      const data = await canonicalFulfillmentOperations.getShipmentDocument(organizationId, req.params.shipmentId, documentType, packageId);
+      const data = await invoke(req, staff.documentSource, { shipmentId: req.params.shipmentId, documentType, packageId });
       return res.json({ success: true, data });
     } catch (error: any) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: 'Invalid shipping document type or package selection', code: 'VALIDATION_ERROR' });
@@ -731,8 +672,8 @@ export function registerFulfillmentRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({success:false,message:'Authenticated staff access is required.'});
       const data = method === 'get'
-        ? await canonicalFulfillmentOperations.getShipmentCustomerAddressTarget(organizationId,req.params.shipmentId,actorUserId)
-        : await canonicalFulfillmentOperations.saveShipmentDestinationToCustomer(organizationId,req.params.shipmentId,actorUserId,saveShipmentCustomerAddressSchema.parse(req.body));
+        ? await invoke(req,staff.customerTarget,{shipmentId:req.params.shipmentId})
+        : await invoke(req,staff.customerAddress,{shipmentId:req.params.shipmentId,...saveShipmentCustomerAddressSchema.parse(req.body)});
       return res.json({success:true,data});
     } catch(error) {
       if (error instanceof FulfillmentHttpError) return res.status(error.status).json({success:false,message:error.message,code:error.code});
@@ -749,23 +690,7 @@ export function registerFulfillmentRoutes(
       const actorUserId = getUserId(req.user) || null;
       const parsed = patchFulfillmentShipmentSchema.parse(req.body || {});
 
-      const shipment = await canonicalFulfillmentOperations.patchShipment(organizationId, req.params.shipmentId, {
-        expectedUpdatedAt: parsed.expectedUpdatedAt,
-        clientRequestId: parsed.clientRequestId,
-        initializeAllocations: parsed.initializeAllocations,
-        carrier: parsed.carrier,
-        shippingContext: parsed.shippingContext,
-        serviceLevel: parsed.serviceLevel,
-        trackingNumber: parsed.trackingNumber,
-        shipDate: parsed.shipDate,
-        boxCount: parsed.boxCount,
-        weight: parsed.weight,
-        dims: parsed.dims,
-        internalNotes: parsed.internalNotes,
-        shipmentItems: parsed.shipmentItems,
-        packages: parsed.packages,
-        actorUserId,
-      });
+      const shipment = await invoke(req, staff.packing, { shipmentId:req.params.shipmentId, changes:parsed });
 
       return res.json({ success: true, data: shipment });
     } catch (error: any) {
@@ -781,16 +706,12 @@ export function registerFulfillmentRoutes(
   });
 
   app.patch('/api/fulfillment/shipments/:shipmentId/package-tracking', isAuthenticated, tenantContext, async (req: any, res) => {
-    const parsed = z.object({ expectedUpdatedAt: z.string().datetime({ offset: true }), clientRequestId: z.string().uuid(),
-      packages: z.array(z.object({ packageId: z.string().min(1), carrier: z.enum(trackingCarriers).nullable(),
-        trackingNumber: z.string().trim().min(1).max(160).nullable() }).strict()).min(1),
-    }).strict().safeParse(req.body);
+    const parsed = staff.trackingInput.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ success: false, code: 'INVALID_PACKAGE_TRACKING', message: 'Enter the carrier and tracking number for each saved box.' });
     const actorUserId = getUserId(req.user);
     if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
     try {
-      const data = await canonicalFulfillmentOperations.savePackageTracking(getRequestOrganizationId(req), req.params.shipmentId,
-        { ...parsed.data, actorUserId });
+      const data = await invoke(req, staff.tracking, { ...parsed.data, shipmentId: req.params.shipmentId });
       return res.json({ success: true, data });
     } catch (error) {
       if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
@@ -810,7 +731,7 @@ export function registerFulfillmentRoutes(
         allocateReady: z.boolean().optional(),
         expectedUpdatedAt: z.string().datetime().optional(),
       }).parse(req.body || {});
-      const shipmentPackage = await canonicalFulfillmentOperations.createShipmentPackage(organizationId, req.params.shipmentId, { ...parsed, actorUserId });
+      const shipmentPackage = await invoke(req, staff.addBox, { shipmentId:req.params.shipmentId, ...parsed });
       return res.status(201).json({ success: true, data: shipmentPackage });
     } catch (error: any) {
       if (error?.name === 'ZodError') return res.status(400).json({ success: false, message: 'Invalid package payload', code: 'VALIDATION_ERROR' });
@@ -822,7 +743,7 @@ export function registerFulfillmentRoutes(
 
   app.delete('/api/fulfillment/shipments/:shipmentId/packages/:packageId', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const deleted = await canonicalFulfillmentOperations.deleteShipmentPackage(getRequestOrganizationId(req), req.params.shipmentId, req.params.packageId, getUserId(req.user) || null);
+      const deleted = await invoke(req, staff.removePackage, { shipmentId: req.params.shipmentId, packageId: req.params.packageId });
       return res.json({ success: true, data: deleted });
     } catch (error: any) {
       if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, message: error.message, code: error.code });
@@ -833,10 +754,7 @@ export function registerFulfillmentRoutes(
 
   app.post('/api/fulfillment/shipments/:shipmentId/mark-shipped', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) || null;
-
-      const shipment = await canonicalFulfillmentOperations.markShipmentShipped(organizationId, req.params.shipmentId, actorUserId);
+      const shipment = await invoke(req, staff.dispatch, { shipmentId: req.params.shipmentId });
       return res.json({ success: true, data: shipment });
     } catch (error: any) {
       if (error instanceof FulfillmentHttpError) {
@@ -856,7 +774,7 @@ export function registerFulfillmentRoutes(
       const organizationId = getRequestOrganizationId(req);
       const actorUserId = getUserId(req.user) || null;
 
-      const shipment = await canonicalFulfillmentOperations.voidShipment(organizationId, req.params.shipmentId, actorUserId);
+      const shipment = await invoke(req,staff.voidDraft,{shipmentId:req.params.shipmentId});
       return res.json({ success: true, data: shipment });
     } catch (error: any) {
       if (error instanceof FulfillmentHttpError) {
@@ -869,7 +787,7 @@ export function registerFulfillmentRoutes(
 
   app.get('/api/fulfillment/shipments/:shipmentId/reopen-for-shipping', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     try {
-      const data = await canonicalFulfillmentOperations.getShipmentRepackAvailability(getRequestOrganizationId(req), req.params.shipmentId);
+      const data = await invoke(req,staff.repackAvailability,{shipmentId:req.params.shipmentId});
       return res.json({ success: true, data });
     } catch (error) { return upsFailure(res, error, 'Could not check whether this shipment can be reopened.'); }
   });
@@ -881,9 +799,7 @@ export function registerFulfillmentRoutes(
         message: 'Confirm all packages stayed at the shop and provide a reason (10–500 characters).' });
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: 'Authentication required.' });
-      const data = await canonicalFulfillmentOperations.reopenShipmentForShipping(getRequestOrganizationId(req), {
-        ...input.data, shipmentId: req.params.shipmentId, actorUserId, actorOrgRole: req.actorOrgRole,
-      });
+      const data = await invoke(req,staff.repack,{...input.data,shipmentId:req.params.shipmentId});
       return res.json({ success: true, data });
     } catch (error) { return upsFailure(res, error, 'Could not reopen this shipment for shipping.'); }
   });
@@ -893,11 +809,7 @@ export function registerFulfillmentRoutes(
       requireTerminalFulfillmentReversalAuthority(req);
       const parsed = terminalFulfillmentReversalSchema.parse(req.body || {});
       const clientRequestId = String(req.get('Idempotency-Key') || '').trim() || parsed.clientRequestId;
-      const data = await canonicalFulfillmentOperations.reverseTerminalFulfillment(getRequestOrganizationId(req), {
-        sourceType: 'SHIPMENT', sourceId: req.params.shipmentId, items: parsed.items, reason: parsed.reason,
-        clientRequestId: clientRequestId || null, actorUserId: getUserId(req.user) || null,
-        actorOrgRole: req.actorOrgRole ?? req.orgRole ?? null,
-      });
+      const data = await invoke(req, staff.reverseShipment, { ...parsed, sourceId: req.params.shipmentId, clientRequestId }) as { replayed: boolean };
       return res.json({ success: true, data, message: data.replayed ? 'Shipment reversal already recorded' : 'Shipment reversal recorded' });
     } catch (error: any) {
       if (error?.name === 'ZodError') return res.status(400).json({ success: false, message: 'A reason and valid reversal quantities are required.', code: 'VALIDATION_ERROR' });
@@ -909,10 +821,7 @@ export function registerFulfillmentRoutes(
 
   app.post('/api/fulfillment/pickup/:orderId', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) || null;
-
-      const ticket = await canonicalFulfillmentOperations.createOrGetPickupTicket(organizationId, req.params.orderId, actorUserId);
+      const ticket = await invoke(req, staff.pickupTicket, { orderId: req.params.orderId });
       return res.json({ success: true, data: ticket });
     } catch (error: any) {
       if (error instanceof FulfillmentHttpError) {
@@ -923,6 +832,17 @@ export function registerFulfillmentRoutes(
     }
   });
 
+  for (const [path, operation] of [['/api/fulfillment/orders/:orderId/confirm-delivery', staff.delivery], ['/api/fulfillment/orders/:orderId/archive-completed', staff.completedArchive]] as const) {
+    app.post(path, isAuthenticated, tenantContext, async (req: any, res, next) => {
+      try { res.json({ success: true, data: await invoke(req, operation, { ...req.body, orderId: req.params.orderId }) }); }
+      catch (error) { if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, message: error.message, code: error.code }); next(error); }
+    });
+  }
+  app.post('/api/fulfillment/pickup/:ticketId/record-retention', isAuthenticated, tenantContext, async (req: any, res, next) => {
+    try { res.json({ success: true, data: await invoke(req, staff.archivePickup, { ticketId: req.params.ticketId }) }); }
+    catch (error) { if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, code: error.code, message: error.message }); next(error); }
+  });
+
   app.post('/api/fulfillment/pickup/:ticketId/ready', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
@@ -930,7 +850,7 @@ export function registerFulfillmentRoutes(
       const actorUserRole = req.orgRole || (req.user as any)?.orgRole || (req.user as any)?.role || null;
       const parsed = pickupReadySchema.parse(req.body || {});
 
-      const result = await canonicalFulfillmentOperations.markPickupReady(organizationId, req.params.ticketId, parsed, actorUserId, actorUserRole);
+      const result = await invoke(req,staff.readyByTicket,{targetId:req.params.ticketId,contact:parsed}) as Awaited<ReturnType<typeof canonicalFulfillmentOperations.markPickupReady>>;
       return res.json({
         success: true,
         data: {
@@ -950,20 +870,8 @@ export function registerFulfillmentRoutes(
     }
   });
 
-  app.post('/api/fulfillment/pickup/:ticketId/picked-up', isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const actorUserId = getUserId(req.user) || null;
-
-      const ticket = await canonicalFulfillmentOperations.markPickupPickedUp(organizationId, req.params.ticketId, actorUserId);
-      return res.json({ success: true, data: ticket });
-    } catch (error: any) {
-      if (error instanceof FulfillmentHttpError) {
-        return res.status(error.status).json({ success: false, message: error.message, code: error.code });
-      }
-      console.error('[fulfillment] mark pickup picked-up error:', error);
-      return res.status(500).json({ success: false, message: 'Failed to mark pickup picked-up' });
-    }
+  app.post('/api/fulfillment/pickup/:ticketId/picked-up', isAuthenticated, tenantContext, (_req, res) => {
+    return res.status(409).json({ success: false, message: 'Use the quantity-aware pickup handoff action; whole-order pickup is no longer permitted.', code: 'PICKUP_QUANTITY_REQUIRED' });
   });
 
   app.post('/api/fulfillment/pickup/:ticketId/handoffs', isAuthenticated, tenantContext, async (req: any, res) => {
@@ -975,7 +883,7 @@ export function registerFulfillmentRoutes(
         ...parsed,
         clientRequestId: idempotencyHeader || parsed.clientRequestId,
       });
-      const data = await canonicalFulfillmentOperations.recordPickupHandoff(organizationId, req.params.ticketId, handoff, getUserId(req.user) || null);
+      const data = await invoke(req, staff.handoff, { ticketId: req.params.ticketId, ...handoff }) as { terminal: boolean };
       return res.json({ success: true, data, message: data.terminal ? 'Pickup completed' : 'Partial pickup recorded' });
     } catch (error: any) {
       if (error?.name === 'ZodError') {
@@ -996,11 +904,7 @@ export function registerFulfillmentRoutes(
       requireTerminalFulfillmentReversalAuthority(req);
       const parsed = terminalFulfillmentReversalSchema.parse(req.body || {});
       const clientRequestId = String(req.get('Idempotency-Key') || '').trim() || parsed.clientRequestId;
-      const data = await canonicalFulfillmentOperations.reverseTerminalFulfillment(getRequestOrganizationId(req), {
-        sourceType: 'PICKUP_HANDOFF', sourceId: req.params.handoffId, items: parsed.items, reason: parsed.reason,
-        clientRequestId: clientRequestId || null, actorUserId: getUserId(req.user) || null,
-        actorOrgRole: req.actorOrgRole ?? req.orgRole ?? null,
-      });
+      const data = await invoke(req, staff.reverseHandoff, { ...parsed, sourceId: req.params.handoffId, clientRequestId }) as { replayed: boolean };
       return res.json({ success: true, data, message: data.replayed ? 'Pickup reversal already recorded' : 'Pickup reversal recorded' });
     } catch (error: any) {
       if (error?.name === 'ZodError') return res.status(400).json({ success: false, message: 'A reason and valid reversal quantities are required.', code: 'VALIDATION_ERROR' });
@@ -1013,13 +917,25 @@ export function registerFulfillmentRoutes(
   // Get all shipments for an order
   app.get('/api/orders/:id/shipments', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const shipmentList = await storage.getShipmentsByOrder(organizationId, req.params.id);
+      const shipmentList = await invoke(req, ups.orderShipments, { orderId: req.params.id });
       res.json({ success: true, data: shipmentList });
     } catch (error) {
       console.error('Error fetching shipments:', error);
       res.status(500).json({ error: 'Failed to fetch shipments' });
     }
+  });
+
+  app.get('/api/fulfillment/shipments/:shipmentId/ups-handoff', isAuthenticated, existingTenantContext, async (req: any, res) => {
+    try { return res.json({ success: true, data: await invoke(req, ups.handoff, { shipmentId: req.params.shipmentId, action:req.query.action }) }); }
+    catch (error) { return upsFailure(res, error, 'Shipment unavailable.'); }
+  });
+  app.get('/api/fulfillment/shipments/:shipmentId/ups-rates', isAuthenticated, tenantContext, async (req: any, res) => {
+    try { return res.json({ success:true,data:await invoke(req,ups.savedRates,{shipmentId:req.params.shipmentId}) }); }
+    catch(error){return upsFailure(res,error,'Could not load saved UPS rates.');}
+  });
+  app.get('/api/fulfillment/ups-submissions/:submissionId', isAuthenticated, tenantContext, async (req:any,res)=>{
+    try{return res.json({success:true,data:await invoke(req,ups.submissionStatus,{submissionId:req.params.submissionId})});}
+    catch(error){return upsFailure(res,error,'Could not load UPS submission.');}
   });
 
   // Legacy shipment mutation path is intentionally blocked during fulfillment contract tightening.
@@ -1047,56 +963,6 @@ export function registerFulfillmentRoutes(
     });
   });
 
-  // Manually update order fulfillment status (override auto-status - manager+ only)
-  app.patch('/api/orders/:id/fulfillment-status', isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-
-      if (!['owner', 'admin', 'manager'].includes(String(req.actorOrgRole ?? req.orgRole ?? '').toLowerCase())) {
-        return res.status(403).json({ error: 'Manager, Admin, or Owner role required' });
-      }
-
-      const [order] = await db
-        .select({
-          id: orders.id,
-          state: orders.state,
-        })
-        .from(orders)
-        .where(and(eq(orders.id, req.params.id), eq(orders.organizationId, organizationId)))
-        .limit(1);
-
-      if (!order) {
-        return res.status(404).json({ error: 'Order not found' });
-      }
-
-      if (order.state === 'production_complete') {
-        return res.status(409).json({
-          error: 'Manual fulfillment status overrides are disabled for fulfillment-managed orders. Use shipment or pickup actions.',
-          code: 'FULFILLMENT_ARTIFACT_SYNC_REQUIRED',
-        });
-      }
-
-      const { status } = req.body;
-
-      if (!['pending', 'packed', 'shipped', 'delivered'].includes(status)) {
-        return res.status(400).json({ error: 'Invalid fulfillment status' });
-      }
-      if (['shipped', 'delivered'].includes(status)) {
-        return res.status(409).json({
-          error: 'Terminal fulfillment status must be recorded through shipment or pickup actions.',
-          code: 'FULFILLMENT_TERMINAL_ACTION_REQUIRED',
-        });
-      }
-
-      await updateOrderFulfillmentStatus(organizationId, req.params.id, status);
-
-      res.json({ success: true, message: 'Fulfillment status updated successfully' });
-    } catch (error) {
-      console.error('Error updating fulfillment status:', error);
-      res.status(500).json({ error: 'Failed to update fulfillment status' });
-    }
-  });
-
   // Send shipment notification email
   app.post('/api/orders/:id/send-shipping-email', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
@@ -1112,8 +978,8 @@ export function registerFulfillmentRoutes(
         return res.status(400).json({ error: 'shipmentId is required' });
       }
 
-      await sendShipmentEmail(organizationId, orderId, shipmentId.toString(), subject, customMessage);
-      res.json({ success: true, message: 'Shipment email sent successfully' });
+      const data=await invoke(req,shipmentEmail,{orderId,shipmentId,subject,customMessage,requestKey:req.get('Idempotency-Key')??undefined});
+      res.status(202).json({success:true,data,message:'Shipment email request recorded'});
     } catch (error) {
       if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, error: error.message, code: error.code });
       console.error('Error sending shipment email:', error);

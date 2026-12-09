@@ -108,8 +108,9 @@ export function toAiReviewDto(row: FeedbackAiReview): AiReviewDto {
 }
 
 export class DrizzleAiReviewsRepository implements AiReviewsRepository {
+  constructor(private readonly connection: typeof db | import("../operations").StaffOperationTransaction = db) {}
   async getBugReportForReview(orgId: string, bugReportId: string) {
-    const [row] = await db
+    const [row] = await this.connection
       .select({
         id: bugReports.id,
         orgId: bugReports.orgId,
@@ -132,7 +133,7 @@ export class DrizzleAiReviewsRepository implements AiReviewsRepository {
   }
 
   async getCurrentReviewForBugReport(orgId: string, bugReportId: string): Promise<FeedbackAiReview | null> {
-    const [row] = await db
+    const [row] = await this.connection
       .select()
       .from(feedbackAiReviews)
       .where(and(
@@ -147,7 +148,7 @@ export class DrizzleAiReviewsRepository implements AiReviewsRepository {
   }
 
   async getReviewById(orgId: string, reviewId: string): Promise<FeedbackAiReview | null> {
-    const [row] = await db
+    const [row] = await this.connection
       .select()
       .from(feedbackAiReviews)
       .where(and(eq(feedbackAiReviews.orgId, orgId), eq(feedbackAiReviews.id, reviewId)))
@@ -156,7 +157,7 @@ export class DrizzleAiReviewsRepository implements AiReviewsRepository {
   }
 
   async createPendingReview(input: CreatePendingAiReviewInput): Promise<FeedbackAiReview> {
-    const [created] = await db.transaction(async (tx) => {
+    const [created] = await this.connection.transaction(async (tx) => {
       await tx
         .update(feedbackAiReviews)
         .set({ isCurrent: false, updatedAt: new Date() })
@@ -188,7 +189,7 @@ export class DrizzleAiReviewsRepository implements AiReviewsRepository {
   }
 
   async markProcessing(orgId: string, reviewId: string, provider: string, model: string): Promise<FeedbackAiReview | null> {
-    const [updated] = await db
+    const [updated] = await this.connection
       .update(feedbackAiReviews)
       .set({
         status: "processing",
@@ -207,7 +208,7 @@ export class DrizzleAiReviewsRepository implements AiReviewsRepository {
   }
 
   async completeReview(input: CompleteAiReviewInput): Promise<FeedbackAiReview | null> {
-    const [updated] = await db
+    const [updated] = await this.connection
       .update(feedbackAiReviews)
       .set({
         status: "completed",
@@ -236,7 +237,7 @@ export class DrizzleAiReviewsRepository implements AiReviewsRepository {
   }
 
   async failReview(input: FailAiReviewInput): Promise<FeedbackAiReview | null> {
-    const [updated] = await db
+    const [updated] = await this.connection
       .update(feedbackAiReviews)
       .set({
         status: "failed",
@@ -263,7 +264,7 @@ export class DrizzleAiReviewsRepository implements AiReviewsRepository {
     staleBefore: Date,
     reason: string,
   ): Promise<FeedbackAiReview[]> {
-    const rows = await db
+    const rows = await this.connection
       .update(feedbackAiReviews)
       .set({
         status: "failed",
@@ -299,7 +300,7 @@ export class DrizzleAiReviewsRepository implements AiReviewsRepository {
   }
 
   async createAuditLog(input: AuditAiReviewInput): Promise<void> {
-    await db.insert(auditLogs).values({
+    await this.connection.insert(auditLogs).values({
       organizationId: input.orgId,
       userId: input.userId ?? undefined,
       userName: input.userEmail,

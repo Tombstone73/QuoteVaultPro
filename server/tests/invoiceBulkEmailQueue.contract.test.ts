@@ -143,8 +143,8 @@ describe("bulk invoice email delivery queue contract", () => {
   test("starts durable recovery and wakes new work after commit without an empty one-minute sweep", () => {
     expect(server).toContain("startBulkInvoiceEmailQueueWorker(bulkInvoiceEmailRecoveryInterval, bulkInvoiceEmailActiveInterval)");
     expect(server).not.toContain("setInterval(runBulkInvoiceEmailTick, bulkInvoiceEmailInterval)");
-    expect(queue).toContain("if (campaign.queued > 0) wakeBulkInvoiceEmailQueueWorker()");
-    expect(queue).toContain("if (result.queued > 0) wakeBulkInvoiceEmailQueueWorker()");
+    expect(queue).toContain("if (campaign.queued > 0) wakeAfterCommittedEmailEnqueue(runner)");
+    expect(queue).toContain("if (result.queued > 0) wakeAfterCommittedEmailEnqueue(connection)");
     expect(queue).toContain("getInvoiceEmailDeliveryStates");
     expect(queue).toContain("invoiceEmailDeliveryJobs.failureReason");
     expect(presentation).toContain("Durable queue states are delivery-operation history");

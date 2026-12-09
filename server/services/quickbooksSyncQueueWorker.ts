@@ -2,7 +2,11 @@ import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { resolveHistoricalArState } from '@shared/historicalArAuthority';
 import { importedHistoricalInvoiceSql } from '../lib/historicalArAuthoritySql';
 import { randomUUID } from "node:crypto";
-import { db } from "../db";
+import { db as defaultDb } from "../db";
+import type { StaffOperationTransaction } from '../operations';
+const db = defaultDb;
+import { withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInvoiceTimestampChange } from './invoiceOperationalDependencies';
 import { paymentMethodFilterKey, staffPaymentMethodDefinitions } from '@shared/paymentMethodCatalog';
 import { auditLogs, customers, invoices, oauthConnections, payments } from "../../shared/schema";
 import { getInvoiceQuickBooksApprovalEligibility, isInvoiceApprovedForAccounting } from '../lib/invoiceAccountingApproval';
@@ -102,7 +106,8 @@ function isQuickBooksInvoiceExportableStatus(status: unknown): boolean {
  * pending initial sync is meaningful only while its Invoice remains approved.
  */
 async function dequeueUnapprovedInitialInvoiceSyncs(organizationId: string): Promise<number> {
-  const retired = await db
+  const retired = await withOperationalEventScope(async () => {
+  const rows = await db
     .update(invoices)
     .set({ qbSyncStatus: 'not_synced', qbLastError: null, syncStatus: 'pending', syncError: null, updatedAt: new Date() } as any)
     .where(and(
@@ -112,7 +117,12 @@ async function dequeueUnapprovedInitialInvoiceSyncs(organizationId: string): Pro
       sql`coalesce(${invoices.externalAccountingId}, '') = ''`,
       sql`(${invoices.accountingApprovedAt} is null or ${invoices.accountingApprovalRevokedAt} is not null or ${invoices.accountingApprovedVersion} is distinct from ${invoices.invoiceVersion})`,
     ))
-    .returning({ id: invoices.id, displayNumber: invoices.displayNumber, invoiceNumber: invoices.invoiceNumber });
+    .returning({ id: invoices.id, displayNumber: invoices.displayNumber, invoiceNumber: invoices.invoiceNumber,
+      status: invoices.status, isHistorical: invoices.isHistorical });
+  rows.forEach(row => stageInvoiceTimestampChange({ organizationId, invoiceId: row.id,
+    status: row.status, isHistorical: row.isHistorical, origin: 'worker' }));
+  return rows;
+  }, { origin: 'worker' });
 
   if (retired.length) {
     await db.insert(auditLogs).values(retired.map((invoice) => ({
@@ -384,7 +394,8 @@ export async function runQuickBooksSyncWorkerForOrg(params: {
 
     try {
       const qb = await syncSingleInvoiceToQuickBooksForOrganization(organizationId, invoiceId);
-      const committed = await db
+      const committed = await withOperationalEventScope(async () => {
+      const rows = await db
         .update(invoices)
         .set({
           qbInvoiceId: qb.qbInvoiceId,
@@ -398,7 +409,11 @@ export async function runQuickBooksSyncWorkerForOrg(params: {
           updatedAt: new Date(),
         } as any)
         .where(and(eq(invoices.organizationId, organizationId), eq(invoices.id, invoiceId), eq(invoices.invoiceVersion, qb.invoiceVersion)))
-        .returning({ id: invoices.id });
+        .returning({ id: invoices.id, status: invoices.status, isHistorical: invoices.isHistorical });
+      rows.forEach(row => stageInvoiceTimestampChange({ organizationId, invoiceId: row.id,
+        status: row.status, isHistorical: row.isHistorical, origin: 'worker' }));
+      return rows;
+      }, { origin: 'worker' });
       if (!committed.length) throw new Error('Invoice changed during QuickBooks reconciliation. Review and approve the current revision before retrying.');
 
       try {
@@ -419,7 +434,8 @@ export async function runQuickBooksSyncWorkerForOrg(params: {
       result.invoices.succeeded += 1;
     } catch (e: any) {
       const msg = toOneLineHumanMessage(e?.message || e);
-      await db
+      await withOperationalEventScope(async () => {
+      const rows = await db
         .update(invoices)
         .set({
           qbSyncStatus: e?.code === 'QB_ZERO_INVOICE_READBACK_PENDING' ? "verification_pending" : "failed",
@@ -428,7 +444,11 @@ export async function runQuickBooksSyncWorkerForOrg(params: {
           syncError: msg,
           updatedAt: new Date(),
         } as any)
-        .where(and(eq(invoices.organizationId, organizationId), eq(invoices.id, invoiceId), eq(invoices.invoiceVersion, row.invoiceVersion)));
+        .where(and(eq(invoices.organizationId, organizationId), eq(invoices.id, invoiceId), eq(invoices.invoiceVersion, row.invoiceVersion)))
+        .returning({ id: invoices.id, status: invoices.status, isHistorical: invoices.isHistorical });
+      rows.forEach(changed => stageInvoiceTimestampChange({ organizationId, invoiceId: changed.id,
+        status: changed.status, isHistorical: changed.isHistorical, origin: 'worker' }));
+      }, { origin: 'worker' });
 
       try {
         await db.insert(auditLogs).values({
@@ -885,13 +905,22 @@ export async function runSelectedQuickBooksSyncForOrg(params: {
         const qb = invoice.qbSyncStatus === 'verification_pending'
           ? await verifyPendingZeroDollarQuickBooksInvoice(params.organizationId, item.id)
           : await syncSingleInvoiceToQuickBooksForOrganization(params.organizationId, item.id);
-        const committed = await db.update(invoices).set({ qbInvoiceId: qb.qbInvoiceId, externalAccountingId: qb.qbInvoiceId, qbSyncStatus: 'synced', qbLastError: null, syncStatus: 'synced', syncError: null, syncedAt: new Date(), lastQbSyncedVersion: qb.invoiceVersion, updatedAt: new Date() } as any).where(and(eq(invoices.id, item.id), eq(invoices.organizationId, params.organizationId), eq(invoices.invoiceVersion, qb.invoiceVersion))).returning({ id: invoices.id });
+        const committed = await withOperationalEventScope(async () => {
+          const rows = await db.update(invoices).set({ qbInvoiceId: qb.qbInvoiceId, externalAccountingId: qb.qbInvoiceId, qbSyncStatus: 'synced', qbLastError: null, syncStatus: 'synced', syncError: null, syncedAt: new Date(), lastQbSyncedVersion: qb.invoiceVersion, updatedAt: new Date() } as any).where(and(eq(invoices.id, item.id), eq(invoices.organizationId, params.organizationId), eq(invoices.invoiceVersion, qb.invoiceVersion))).returning({ id: invoices.id });
+          rows.forEach(row => stageInvoiceTimestampChange({ organizationId: params.organizationId, invoiceId: row.id,
+            status: invoice.status, isHistorical: invoice.isHistorical, origin: 'staff' }));
+          return rows;
+        }, { origin: 'staff' });
         if (!committed.length) throw new Error('Invoice changed during QuickBooks reconciliation. Review and approve the current revision before retrying.');
         result.synced++; result.results.push({ ...item, outcome: 'synced', reason: null }); await auditForce(item, 'synced', null, wasStabilityBlocked, { qbInvoiceId: qb.qbInvoiceId, invoiceVersion: qb.invoiceVersion, localTotalCents: invoice.totalCents, previousQbInvoiceId: invoice.qbInvoiceId, previousSyncedAt: invoice.syncedAt, previousQbSyncedVersion: invoice.lastQbSyncedVersion, verifiedQuickBooks: qb.verifiedQuickBooks ?? null });
       } catch (error: any) {
         const reason = toOneLineHumanMessage(error?.message || error);
         const pendingVerification = invoice.qbSyncStatus === 'verification_pending' || error?.code === 'QB_ZERO_INVOICE_READBACK_PENDING';
-        await db.update(invoices).set({ qbSyncStatus: pendingVerification ? 'verification_pending' : 'failed', qbLastError: reason, syncStatus: pendingVerification ? 'pending' : 'error', syncError: reason, updatedAt: new Date() } as any).where(and(eq(invoices.id, item.id), eq(invoices.organizationId, params.organizationId), eq(invoices.invoiceVersion, invoice.invoiceVersion)));
+        await withOperationalEventScope(async () => {
+          const rows = await db.update(invoices).set({ qbSyncStatus: pendingVerification ? 'verification_pending' : 'failed', qbLastError: reason, syncStatus: pendingVerification ? 'pending' : 'error', syncError: reason, updatedAt: new Date() } as any).where(and(eq(invoices.id, item.id), eq(invoices.organizationId, params.organizationId), eq(invoices.invoiceVersion, invoice.invoiceVersion))).returning({ id: invoices.id });
+          rows.forEach(row => stageInvoiceTimestampChange({ organizationId: params.organizationId, invoiceId: row.id,
+            status: invoice.status, isHistorical: invoice.isHistorical, origin: 'staff' }));
+        }, { origin: 'staff' });
         result.failed++; result.results.push({ ...item, outcome: 'failed', reason }); await auditForce(item, 'failed', reason, wasStabilityBlocked);
       } finally {
         await releaseQuickBooksSyncLease({ organizationId: params.organizationId, resourceType: 'invoice', resourceId: item.id, leaseOwner }).catch(() => undefined);
@@ -934,7 +963,7 @@ export async function runSelectedQuickBooksSyncForOrg(params: {
 export async function enqueueSelectedQuickBooksSyncForOrg(params: {
   organizationId: string;
   items: Array<{ id: string; resourceType: 'invoice' | 'payment' }>;
-}): Promise<QuickBooksEnqueueSelectedResult> {
+}, db: typeof defaultDb | StaffOperationTransaction = defaultDb): Promise<QuickBooksEnqueueSelectedResult> {
   const unique = Array.from(new Map(params.items.map((item) => [`${item.resourceType}:${item.id}`, item])).values());
   const result: QuickBooksEnqueueSelectedResult = { requested: unique.length, queued: 0, skipped: 0, rejected: 0, results: [] };
 
@@ -949,7 +978,11 @@ export async function enqueueSelectedQuickBooksSyncForOrg(params: {
       const state = invoiceQueueState(invoice.qbSyncStatus);
       if (invoice.qbSyncStatus === 'verification_pending') { result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason: 'Verify the existing QuickBooks transaction before queueing another update.' }); continue; }
       if (state === 'synced') { result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason: 'Invoice is already synchronized.' }); continue; }
-      await db.update(invoices).set({ qbSyncStatus: 'pending', qbLastError: null, syncStatus: 'pending', syncError: null, updatedAt: new Date() } as any).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, params.organizationId)));
+      await withOperationalEventScope(async () => {
+        const rows = await db.update(invoices).set({ qbSyncStatus: 'pending', qbLastError: null, syncStatus: 'pending', syncError: null, updatedAt: new Date() } as any).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, params.organizationId))).returning({ id: invoices.id });
+        rows.forEach(row => stageInvoiceTimestampChange({ organizationId: params.organizationId, invoiceId: row.id,
+          status: invoice.status, isHistorical: invoice.isHistorical, origin: 'staff' }));
+      }, { origin: 'staff' });
       result.queued++; result.results.push({ ...item, outcome: 'queued', reason: null });
       continue;
     }

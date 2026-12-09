@@ -219,9 +219,16 @@ interface Props {
   familyAssignment?: { familyId: string; familyName: string; values: Array<{ dimensionId: string; label: string; value: string }> };
   initialValues?: Partial<MaterialFormValues>;
   onVariantSaved?: (material: Material, addAnother: boolean) => void;
+  onReviewPurchasingUnits?: (draft: PurchasingUnitDraft) => void;
 }
 
-export function MaterialForm({ open, onOpenChange, material, isDuplicate, familyAssignment, initialValues, onVariantSaved }: Props) {
+export interface PurchasingUnitDraft {
+  expectedUpdatedAt: string;
+  vendorCostUnit: (typeof MATERIAL_PURCHASE_UNITS)[number];
+  inventoryUnitsPerPurchaseUnit: string;
+}
+
+export function MaterialForm({ open, onOpenChange, material, isDuplicate, familyAssignment, initialValues, onVariantSaved, onReviewPurchasingUnits }: Props) {
   const { toast } = useToast();
   const createMutation = useCreateMaterial();
   const createVariantMutation = useCreateMaterialVariant();
@@ -343,7 +350,7 @@ export function MaterialForm({ open, onOpenChange, material, isDuplicate, family
         }))
         .filter((product: LinkableProduct) => product.id && product.name);
     },
-    enabled: open,
+    enabled: open && !onReviewPurchasingUnits,
   });
 
   const baseline = useRef(form.getValues());
@@ -479,6 +486,19 @@ export function MaterialForm({ open, onOpenChange, material, isDuplicate, family
     clearErrors();
     setFieldToFocus(undefined);
     const values = form.getValues();
+    if (onReviewPurchasingUnits) {
+      const unit = z.enum(MATERIAL_PURCHASE_UNITS).safeParse(values.vendorCostUnit);
+      const ratio = z.number().finite().positive().safeParse(values.inventoryUnitsPerPurchaseUnit);
+      if (!unit.success) return showError("Choose a purchase unit.", "vendorCostUnit");
+      if (!ratio.success) return showError("Enter a positive number of inventory units per purchase unit.", "inventoryUnitsPerPurchaseUnit");
+      // Match the native decimal(14,6) column so the reviewed value is not rounded on save.
+      if (!/^\d{1,8}(\.\d{1,6})?$/.test(String(ratio.data))) return showError("Use at most eight whole digits and six decimal places.", "inventoryUnitsPerPurchaseUnit");
+      if (!material || !version.current) return showError("Reopen the Material to load its current version.");
+      if (unit.data === baseline.current.vendorCostUnit && ratio.data === baseline.current.inventoryUnitsPerPurchaseUnit) return showError("Change the purchase unit or conversion before reviewing.");
+      setSaveError(null);
+      onReviewPurchasingUnits({ vendorCostUnit: unit.data, inventoryUnitsPerPurchaseUnit: String(ratio.data), expectedUpdatedAt: version.current });
+      return;
+    }
     const changed = (Object.keys(values) as MaterialField[]).filter((field) => {
       const value = values[field];
       const original = baseline.current[field];
@@ -589,13 +609,30 @@ export function MaterialForm({ open, onOpenChange, material, isDuplicate, family
     }
   }, [form, isRoll, isCreateMode, materialType, unitsPerPurchase, vendorPurchasePrice]);
 
+  const purchaseUnitField = <div>
+    <label className="text-sm font-medium">Purchase Unit</label>
+    <Select onValueChange={v => form.setValue("vendorCostUnit", v === "__none__" ? undefined : v as MaterialFormValues["vendorCostUnit"], { shouldDirty: true })} value={form.watch("vendorCostUnit") || "__none__"}>
+      <SelectTrigger data-material-field="vendorCostUnit" aria-label="Purchase unit"><SelectValue/></SelectTrigger>
+      <SelectContent>
+        <SelectItem value="__none__">Not specified</SelectItem>
+        {MATERIAL_PURCHASE_UNITS.map(unit => <SelectItem key={unit} value={unit}>{unit.replaceAll("_", " ")}</SelectItem>)}
+      </SelectContent>
+    </Select>
+    <p className="text-xs text-muted-foreground mt-1">The unit the vendor sells, such as a lot, pack, roll, or sheet.</p>
+  </div>;
+  const conversionField = <div>
+    <label className="text-sm font-medium">Inventory units per purchase unit ({inventoryUnit.replaceAll("_", " ")})</label>
+    <Input aria-label="Inventory units per purchase unit" type="number" min="0.000001" step="0.000001" {...form.register("inventoryUnitsPerPurchaseUnit", {valueAsNumber:true})}/>
+    <p className="text-xs text-muted-foreground mt-1">For example, 15 sheets in one lot.</p>
+  </div>;
+
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => { if (!saving) onOpenChange(nextOpen); }}>
       <DialogContent className="flex h-[90dvh] max-h-[calc(100dvh-1rem)] w-[calc(100vw-2rem)] max-w-[1200px] flex-col overflow-clip p-0 sm:max-w-[90vw]">
         <DialogHeader className="shrink-0 border-b px-6 py-5 pr-12">
           <DialogTitle>{familyAssignment ? `Add variant to ${familyAssignment.familyName}` : isDuplicate ? "Duplicate Material" : material ? "Edit Material" : "Create Material"}</DialogTitle>
           <DialogDescription>
-            {familyAssignment ? familyAssignment.values.map(({ label, value }) => `${label}: ${value}`).join(" · ") || "Enter the new variant’s material settings." : isDuplicate
+            {onReviewPurchasingUnits ? `${material?.name} (${material?.sku}). Review changes to this Material's purchasing setup. Stock quantities and the purchase order will not be changed.` : familyAssignment ? familyAssignment.values.map(({ label, value }) => `${label}: ${value}`).join(" · ") || "Enter the new variant’s material settings." : isDuplicate
               ? `Creating a copy of "${material?.name}". Modify the details below and save.`
               : "Manage full material metadata, supplier data, and inventory thresholds."}
           </DialogDescription>
@@ -603,7 +640,7 @@ export function MaterialForm({ open, onOpenChange, material, isDuplicate, family
         <form ref={formElement} noValidate onSubmit={submitForm} className="flex min-h-0 flex-1 flex-col">
           <div data-material-form-scroll className="min-h-0 min-w-0 flex-1 overflow-y-auto px-6 py-5">
           <fieldset ref={formFields} disabled={saving} className="min-w-0">
-            <div className="space-y-5">
+            {onReviewPurchasingUnits ? <div className="grid gap-5 sm:grid-cols-2">{purchaseUnitField}{conversionField}</div> : <div className="space-y-5">
               <Card>
                 <CardHeader className="pb-3">
                   <CardTitle className="text-base">Basic Material Info</CardTitle>
@@ -678,19 +715,7 @@ export function MaterialForm({ open, onOpenChange, material, isDuplicate, family
                       </Select>
                       <p className="text-xs text-muted-foreground mt-1">The unit production requirements use. Product sell units and pricing are separate.</p>
                     </div>
-                    <div>
-                      <label className="text-sm font-medium">Purchase Unit</label>
-                      <Select onValueChange={v=> form.setValue("vendorCostUnit", v === "__none__" ? undefined : v as any, { shouldDirty: true })} value={form.watch("vendorCostUnit") || "__none__"}>
-                        <SelectTrigger data-material-field="vendorCostUnit" aria-label="Purchase unit"><SelectValue/></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="__none__">Not specified</SelectItem>
-                          {MATERIAL_PURCHASE_UNITS.map((unit) => (
-                            <SelectItem key={unit} value={unit}>{unit.replaceAll("_", " ")}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <p className="text-xs text-muted-foreground mt-1">The unit the vendor sells, such as a lot, pack, roll, or sheet.</p>
-                    </div>
+                    {purchaseUnitField}
                   </div>
 
                   <Collapsible open={advancedOpen.linked} onOpenChange={(open) => setAdvancedOpen((current) => ({ ...current, linked: open }))} className="rounded-md border p-3">
@@ -829,11 +854,7 @@ export function MaterialForm({ open, onOpenChange, material, isDuplicate, family
                       <Input aria-label="Vendor purchase price" type="number" step="0.0001" placeholder="What the vendor charges" {...form.register("vendorCostPerUnit", {valueAsNumber:true})}/>
                       <p className="text-xs text-muted-foreground mt-1">Price for one Purchase Unit.</p>
                     </div>
-                    <div>
-                      <label className="text-sm font-medium">{inventoryUnit.replaceAll("_", " ")}s per Purchase Unit</label>
-                      <Input aria-label="Inventory units per purchase unit" type="number" min="0.000001" step="0.000001" {...form.register("inventoryUnitsPerPurchaseUnit", {valueAsNumber:true})}/>
-                      <p className="text-xs text-muted-foreground mt-1">For example, 15 sheets in one lot. Defaults to 1 for legacy records.</p>
-                    </div>
+                    {conversionField}
                   </div>
 
                 </CardContent>
@@ -1093,7 +1114,7 @@ export function MaterialForm({ open, onOpenChange, material, isDuplicate, family
                 </CollapsibleContent>
               </Card>
               </Collapsible>
-            </div>
+            </div>}
           </fieldset>
           </div>
 
@@ -1101,7 +1122,7 @@ export function MaterialForm({ open, onOpenChange, material, isDuplicate, family
             {saveError ? <p role="alert" className="w-full text-sm text-destructive">Save failed. {saveError}</p> : !isCreateMode && (saving || isDirty) && <p role="status" className="mr-auto text-sm text-muted-foreground">{saving ? "Saving…" : "Unsaved changes"}</p>}
             <Button type="button" variant="outline" disabled={saving} onClick={()=> onOpenChange(false)}>Cancel</Button>
             <Button type="submit" disabled={saving}>
-              {saving ? "Saving…" : familyAssignment ? "Save & Finish" : isDuplicate ? "Duplicate" : material ? "Save" : "Create"}
+              {saving ? "Saving…" : onReviewPurchasingUnits ? "Review Material changes" : familyAssignment ? "Save & Finish" : isDuplicate ? "Duplicate" : material ? "Save" : "Create"}
             </Button>
             {familyAssignment && <Button type="submit" value="another" variant="outline" disabled={saving}>Save & Add Another</Button>}
           </div>

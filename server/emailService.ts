@@ -297,7 +297,7 @@ class EmailService {
   /**
    * Send a test email to verify configuration
    */
-  async sendTestEmail(organizationId: string, recipientEmail: string): Promise<void> {
+  async sendTestEmail(organizationId: string, recipientEmail: string, beforeProviderSubmission?:()=>Promise<void>): Promise<void> {
     console.log('[EmailService] [STAGE: load-config] Loading email config for test email:', {
       organizationId,
       recipientEmail,
@@ -330,11 +330,13 @@ class EmailService {
       </div>
     `;
 
-    await this.sendOrMarkRevoked(organizationId, config, {
+    const receipt = await this.sendOrMarkRevoked(organizationId, config, {
       to: recipientEmail,
       subject: `Test Email from ${config.fromName}`,
       html,
+      beforeProviderSubmission,
     });
+    if(beforeProviderSubmission && receipt==='no-message-id') throw new Error('Missing delivery receipt');
   }
 
   /**
@@ -351,6 +353,7 @@ class EmailService {
       cc?: string[];
       bcc?: string[];
       quoteSnapshot?: QuoteEmailDocument;
+      beforeProviderSubmission?: () => Promise<void>;
       attachments?: Array<{ filename: string; content: Buffer; contentType: string }>;
     } = {},
   ): Promise<string> {
@@ -414,6 +417,7 @@ class EmailService {
       subject,
       html: htmlContent,
       replyTo: templates.replyToEmail,
+      beforeProviderSubmission: options.beforeProviderSubmission,
       attachments: options.attachments,
     });
     if (providerMessageId === 'no-message-id') {
@@ -429,7 +433,7 @@ class EmailService {
     organizationId: string,
     orderId: string,
     recipientEmail: string,
-    options: { attachments?: Array<{ filename: string; content: Buffer; contentType: string }> } = {},
+    options: { attachments?: Array<{ filename: string; content: Buffer; contentType: string }>; orderSnapshot?: Awaited<ReturnType<typeof storage.getOrderById>>; beforeProviderSubmission?:()=>Promise<void> } = {},
   ): Promise<void> {
     console.log('[EmailService] [STAGE: load-config] Loading config for order email:', {
       organizationId,
@@ -449,7 +453,7 @@ class EmailService {
       throw new Error('Gmail OAuth app is not configured. Please contact your platform administrator.');
     }
 
-    const order = await storage.getOrderById(organizationId, orderId);
+    const order = options.orderSnapshot ?? await storage.getOrderById(organizationId, orderId);
     if (!order) {
       throw new Error("Order not found");
     }
@@ -470,13 +474,15 @@ class EmailService {
     const bodyHtml = bodyText.split('\n').map(line => line || '<br>').join('<br>');
     const htmlContent = this.generateOrderEmailHTML(order, bodyHtml);
 
-    await this.sendOrMarkRevoked(organizationId, config, {
+    const receipt = await this.sendOrMarkRevoked(organizationId, config, {
       to: recipientEmail,
       subject,
       html: htmlContent,
       replyTo: templates.replyToEmail,
       attachments: options.attachments,
+      beforeProviderSubmission:options.beforeProviderSubmission,
     });
+    if(options.beforeProviderSubmission && receipt==='no-message-id') throw new Error('Missing delivery receipt');
   }
 
   /**

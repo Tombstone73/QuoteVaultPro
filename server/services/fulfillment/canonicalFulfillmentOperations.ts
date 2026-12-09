@@ -1,4 +1,6 @@
-import { fulfillmentServiceV2 } from "./service";
+import { FulfillmentService, fulfillmentServiceV2 } from "./service";
+import type { StaffOperationTransaction } from '../../operations';
+import type { db } from '../../db';
 
 /**
  * Named application boundary for fulfillment mutations.  FulfillmentService
@@ -6,6 +8,20 @@ import { fulfillmentServiceV2 } from "./service";
  * this façade instead of carrying their own workflow logic.
  */
 export class CanonicalFulfillmentOperations {
+  previewAdministrativeReopen(...args: Parameters<typeof fulfillmentServiceV2.previewAdministrativeReopen>) { return fulfillmentServiceV2.previewAdministrativeReopen(...args); }
+  previewVoidDraft(...args: Parameters<typeof fulfillmentServiceV2.previewVoidDraft>) { return fulfillmentServiceV2.previewVoidDraft(...args); }
+  previewBox(...args: Parameters<typeof fulfillmentServiceV2.previewBox>) { return fulfillmentServiceV2.previewBox(...args); }
+  previewPacking(...args: Parameters<typeof fulfillmentServiceV2.previewPacking>) { return fulfillmentServiceV2.previewPacking(...args); }
+  previewHandoff(...args: Parameters<typeof fulfillmentServiceV2.previewHandoff>) { return fulfillmentServiceV2.previewHandoff(...args); }
+  previewReversal(...args: Parameters<typeof fulfillmentServiceV2.previewReversal>) { return fulfillmentServiceV2.previewReversal(...args); }
+  previewReadiness(...args: Parameters<typeof fulfillmentServiceV2.previewReadiness>) { return fulfillmentServiceV2.previewReadiness(...args); }
+  previewChecklist(...args: Parameters<typeof fulfillmentServiceV2.previewChecklist>) { return fulfillmentServiceV2.previewChecklist(...args); }
+  previewPackageTracking(...args: Parameters<typeof fulfillmentServiceV2.previewPackageTracking>) { return fulfillmentServiceV2.previewPackageTracking(...args); }
+  pickupArchiveEvidence(...args: Parameters<typeof fulfillmentServiceV2.pickupArchiveEvidence>) { return fulfillmentServiceV2.pickupArchiveEvidence(...args); }
+  inTransaction(tx: StaffOperationTransaction) { return new FulfillmentService({ dbInstance: tx as unknown as typeof db, postCommitOwner: fulfillmentServiceV2 }); }
+  previewDispatch(...args: Parameters<typeof fulfillmentServiceV2.previewDispatch>) { return fulfillmentServiceV2.previewDispatch(...args); }
+  getEligiblePickupOrder(...args: Parameters<typeof fulfillmentServiceV2.getEligiblePickupOrder>) { return fulfillmentServiceV2.getEligiblePickupOrder(...args); }
+  previewShipmentDraft(...args: Parameters<typeof fulfillmentServiceV2.previewShipmentDraft>) { return fulfillmentServiceV2.previewShipmentDraft(...args); }
   getBulkOrderContext(...args: Parameters<typeof fulfillmentServiceV2.getBulkOrderContext>) { return fulfillmentServiceV2.getBulkOrderContext(...args); }
   getDeliveryProgress(...args: Parameters<typeof fulfillmentServiceV2.getDeliveryProgress>) { return fulfillmentServiceV2.getDeliveryProgress(...args); }
   recordDelivery(...args: Parameters<typeof fulfillmentServiceV2.recordDelivery>) { return fulfillmentServiceV2.recordDelivery(...args); }

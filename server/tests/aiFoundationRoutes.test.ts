@@ -8,6 +8,8 @@ const updateSettings = jest.fn<(...args: any[]) => Promise<any>>();
 
 jest.unstable_mockModule("../db", () => ({
   db: {
+    execute: async () => ({ rows: [{}] }),
+    transaction: async (fn: Function) => fn({ execute: async () => ({ rows: [{}] }), insert: () => ({ values: async () => undefined }) }),
     insert: () => ({
       values: async () => undefined,
     }),
@@ -15,6 +17,7 @@ jest.unstable_mockModule("../db", () => ({
 }));
 
 jest.unstable_mockModule("../tenantContext", () => ({
+  existingTenantContext: (_req:any,_res:any,next:Function)=>next(),
   getRequestOrganizationId: (req: any) => req.organizationId,
 }));
 
@@ -33,6 +36,7 @@ jest.unstable_mockModule("../services/ai/aiSettingsService", () => ({
     }
   },
   aiSettingsService: { getSettings, updateSettings },
+  AiSettingsService: class { getSettings = getSettings; updateSettings = updateSettings; },
 }));
 
 let registerAiFoundationRoutes: any;
@@ -47,6 +51,8 @@ function buildApp(options: { orgRole?: string; orgId?: string } = {}) {
   app.use(express.json());
   const isAuthenticated = (req: any, _res: any, next: any) => {
     req.user = { id: "user_1", email: "admin@example.test", role: "admin" };
+    req.organizationId = options.orgId ?? 'org_1';
+    req.orgRole = options.orgRole ?? 'admin';
     next();
   };
   const tenantContext = (req: any, _res: any, next: any) => {
@@ -122,6 +128,26 @@ describe("AI foundation routes", () => {
 
     expect(response.status).toBe(403);
     expect(getSettings).not.toHaveBeenCalled();
+  });
+
+  test('only a captured handle enters review; it cannot be retargeted or reused', async () => {
+    const app = buildApp();
+    const { staffOperationsFor } = await import('../operations');
+    const registry = staffOperationsFor(app);
+    const actor = { userId: 'user_1', organizationId: 'org_1', organizationRole: 'admin', permissions: [] };
+    const response = await request(app).post('/api/ai/settings/input').send({ apiKey: 'synthetic-marker', assistantEnabled: false });
+    expect(response.status).toBe(200);
+    const input = response.body.data;
+    expect(Object.keys(input)).toEqual(['handle']);
+    const review = await registry.preview('ai.edit_settings', actor, input);
+    expect(JSON.stringify(review)).not.toContain('synthetic-marker');
+    expect(review.preview.details.credentialEffect).toBe('replace');
+    await expect(registry.preview('ai.edit_settings', { ...actor, organizationId: 'other' }, input)).rejects.toThrow();
+    await expect(registry.preview('ai.edit_settings', actor, { apiKey: 'synthetic-marker' })).rejects.toThrow();
+    expect(updateSettings).not.toHaveBeenCalled();
+    const { db } = await import('../db');
+    await db.transaction(tx => registry.execute('ai.edit_settings', actor, input, tx));
+    await expect(registry.preview('ai.edit_settings', actor, input)).rejects.toThrow();
   });
 
   test("settings PATCH requires owner/admin and never returns submitted API key", async () => {

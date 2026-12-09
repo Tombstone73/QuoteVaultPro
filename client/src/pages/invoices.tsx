@@ -988,6 +988,7 @@ export default function InvoicesListPage() {
     <>
       <div className="text-sm text-muted-foreground" aria-live="polite">
         {totalCount === 0 ? "0 invoices" : `${(currentPage - 1) * (pagination?.pageSize ?? pageSize) + 1}–${Math.min(currentPage * (pagination?.pageSize ?? pageSize), totalCount)} of ${totalCount} invoices`}
+        {invoiceResponse?.totalsByCurrency?.map(t => <span className="ml-2" key={t.currency}>Filtered total: {(t.totalCents / 100).toFixed(2)} {t.currency}</span>)}
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <Select value={String(pageSize)} onValueChange={(value) => setPageSize(Number(value))}>

@@ -9,7 +9,6 @@ import {
   projectCanonicalProductIntentStateToV1Draft,
   renderProductIntentCompilerMigrationMarkdown,
 } from "../services/productIntentCompiler/productIntentCanonicalProposal";
-import { compileSemanticProductOperations } from "../services/productIntentCompiler/semanticProductOperations";
 import { projectProductDraftIntentToProductBuilderDraft } from "../services/productIntentCompiler/productIntentProjection";
 
 const draft = productDraftIntentSchema.parse({
@@ -62,29 +61,6 @@ describe("thin canonical Product intent proposal", () => {
     expect(proposal.pbv2OptionConfiguration).toEqual([{ kind: "update_input", input: "placement", changes: { visibilityRules: [{ type: "equals", selectionKey: "grommets", value: "custom" }] } }]);
   });
 
-  test("preserves a conditional textarea through multi-turn draft state and final PBV2 projection", () => {
-    const current = productDraftIntentSchema.parse({ ...draft, optionGroups: [
-      { key: "grommets", label: "Grommets", required: false, selectionMode: "single", values: [{ key: "custom", label: "Custom", isDefault: false }] },
-    ] });
-    const patch = compileSemanticProductOperations(current, { kind: "semantic_operations", operations: [
-      { op: "add_text_input", optionGroup: "Grommets", label: "Where should we put them?", multiline: true, required: true, whenOptionGroup: "Grommets", whenValue: "Custom" },
-    ] }, 3, "When Grommets is Custom, show a text box asking where to put them.");
-    const next = applyProductDraftIntentPatch(current, patch);
-    expect(next.optionGroups.find((group) => group.key === "where_should_we_put_them")!).toMatchObject({
-      inputType: "textarea", parentGroupKey: "grommets", required: true, values: [], availableWhen: { optionGroupKey: "grommets", optionValueKey: "custom" },
-    });
-    const ready = productDraftIntentSchema.parse({
-      ...next, state: "ready_for_review", identity: { ...next.identity, name: "Banner", category: { state: "resolved", id: "roll", label: "Roll Printing" } },
-      pricing: { model: "scalar", unit: "per_piece", priceCents: 100 }, unresolvedFields: [],
-    });
-    const projected = projectProductDraftIntentToProductBuilderDraft(ready);
-    const node = Object.values(projected.treeJson.nodes as Record<string, any>).find((candidate: any) => candidate.input?.selectionKey === "where_should_we_put_them") as any;
-    expect(node).toMatchObject({ input: { type: "textarea", required: true }, visibility: { rules: [{ type: "equals", selectionKey: "grommets", value: "custom" }] } });
-    const edge = (projected.treeJson.edges as any[]).find((candidate) => candidate.toNodeId === node.id);
-    const parent = (projected.treeJson.nodes as Record<string, any>)[edge.fromNodeId];
-    expect(parent).toMatchObject({ type: "GROUP", key: "grommets_group", label: "Grommets" });
-  });
-
   test("routes pricing canonically while keeping deletion compatibility-only and unsupported detail", () => {
     const proposal = buildCanonicalProductIntentProposal(draft, [
       { op: "set_product_description", description: "Supported description" },
@@ -101,16 +77,6 @@ describe("thin canonical Product intent proposal", () => {
     });
     expect(proposal.compatibilityOperations).toEqual([{ index: 2, op: "remove_option_group" }]);
     expect(proposal.unsupportedDetails).toEqual([{ code: "customer_specific_availability", blocking: false }]);
-  });
-
-  test("does not manufacture grommet choices from request vocabulary", () => {
-    const patch = compileSemanticProductOperations(draft, { kind: "semantic_operations", operations: [
-      { op: "add_option_group", optionGroup: "Grommets", required: false, selectionMode: "single" },
-      { op: "record_unsupported_detail", detail: "grommet_quantity" },
-    ] }, 3, "Grommets are top and bottom, one each.");
-    const next = applyProductDraftIntentPatch(draft, patch);
-    expect(next.optionGroups[0]?.values).toEqual([]);
-    expect(next.unresolvedFields).toEqual(expect.arrayContaining([expect.objectContaining({ code: "GROMMET_QUANTITY_UNRESOLVED" })]));
   });
 
   test("canonical proposal schemas and revision checks fail closed", () => {
@@ -150,32 +116,6 @@ describe("thin canonical Product intent proposal", () => {
       material: source.material,
     });
     expect(projected.optionGroups).toEqual(source.optionGroups);
-  });
-
-  test("initial complete-intent import and equivalent continuation produce the same canonical proposal state", () => {
-    const operations = { kind: "semantic_operations", operations: [
-      { op: "set_product_name", name: "Conditional Banner" },
-      { op: "set_product_description", description: "Outdoor banner" },
-      { op: "set_category", category: "Roll Printing" },
-      { op: "set_material", material: "13oz Banner" },
-      { op: "set_measurement_mode", mode: "dimensions_required" },
-      { op: "set_proof_requirement", requiresProofApproval: true },
-      { op: "add_option_group", optionGroup: "Grommets", required: true, selectionMode: "single" },
-      { op: "add_option_value", optionGroup: "Grommets", value: "None" },
-      { op: "add_option_value", optionGroup: "Grommets", value: "Custom" },
-      { op: "set_option_default", optionGroup: "Grommets", value: "None" },
-      { op: "set_option_rate", optionGroup: "Grommets", value: "None", priceCents: 0, basis: "per_piece" },
-      { op: "set_option_rate", optionGroup: "Grommets", value: "Custom", priceCents: 250, basis: "per_piece" },
-      { op: "add_text_input", optionGroup: "Grommets", label: "Placement notes", multiline: true, required: false, whenOptionGroup: "Grommets", whenValue: "Custom" },
-    ] } as const;
-    const request = "Create Conditional Banner in Roll Printing. Outdoor banner, dimensions required, proof required. Add required Grommets with None at $0 and Custom at $2.50 per piece, default None; when Custom show a Placement notes textarea.";
-    const continuation = applyProductDraftIntentPatch(draft, compileSemanticProductOperations(draft, operations, draft.revision, request, { categoryLabels: ["Roll Printing"] }));
-    const initialCompleteIntent = productDraftIntentSchema.parse({ ...continuation, revision: 0, revisionMetadata: { parentRevision: null } });
-    expect(canonicalProductIntentStateFromV1Draft(initialCompleteIntent)).toEqual(canonicalProductIntentStateFromV1Draft(continuation));
-    expect(canonicalProductIntentStateFromV1Draft(continuation).productMaterial).toEqual({
-      operationReference: "products.update_material_configuration.v1",
-      material: { state: "unresolved", requestedLabel: "13oz Banner", candidates: [] },
-    });
   });
 
   test("imports a large historical V1 option set in command-sized canonical PBV2 batches", () => {
@@ -222,6 +162,6 @@ describe("thin canonical Product intent proposal", () => {
     const report = renderProductIntentCompilerMigrationMarkdown();
     expect(report).toContain("products.update_configuration.v1");
     expect(report).toContain("Compatibility only");
-    expect(fs.readFileSync(path.resolve(process.cwd(), "docs/architecture/product-intent-compiler-migration.md"), "utf8")).toBe(report);
+    expect(fs.readFileSync(path.resolve(process.cwd(), "docs/architecture/product-intent-compiler-migration.md"), "utf8").replace(/\r\n/g, "\n")).toBe(report);
   });
 });

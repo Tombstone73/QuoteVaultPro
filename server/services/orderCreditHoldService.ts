@@ -76,17 +76,19 @@ export async function assertProductionCredit(runner: any, input: { organizationI
   if (creditHold.held) throw new ProductionCreditHoldError(creditHold);
 }
 
-export async function overrideOrderProductionCredit(input: { organizationId: string; orderId: string; actorUserId: string; actorOrgRole: unknown; reason: string; confirmed: boolean }) {
+export async function overrideOrderProductionCredit(input: { organizationId: string; orderId: string; actorUserId: string; actorOrgRole: unknown; reason: string; confirmed: boolean }, transaction?: import('../operations').StaffOperationTransaction, expectedPosition?: string) {
   if (!canOverrideCustomerCredit(input.actorOrgRole)) throw Object.assign(new Error('Only an Organization Owner or Admin can override a customer credit limit.'), { statusCode: 403 });
   const reason = String(input.reason ?? '').trim();
   if (!input.confirmed || !reason || reason.length > 2000) throw Object.assign(new Error('Confirm the credit override and provide a reason (up to 2000 characters).'), { statusCode: 400 });
-  return db.transaction(async tx => {
+  const apply = async (tx: import('../operations').StaffOperationTransaction) => {
     const order = await getOrderCreditHold(tx, input);
+    if (expectedPosition !== undefined && JSON.stringify(order) !== expectedPosition) throw Object.assign(new Error('Credit position changed. Review the new position.'), { statusCode: 409 });
     if (!order.creditHold.held) return order.creditHold;
     await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId,
       actionType: OVERRIDE_ACTION, entityType: 'order', entityId: input.orderId,
       description: 'Authorized credit override for physical production release at the reviewed financial position.',
       newValues: { ...evidence(order, order.creditHold), reason, confirmed: true } });
     return { ...order.creditHold, held: false, overrideApplied: true };
-  });
+  };
+  return transaction ? apply(transaction) : db.transaction(apply);
 }

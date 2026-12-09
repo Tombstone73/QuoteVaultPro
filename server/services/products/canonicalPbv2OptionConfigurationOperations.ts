@@ -31,6 +31,7 @@ export const pbv2OptionConfigurationMutationSchema = z.discriminatedUnion("kind"
   /** Business-level priced choice. The canonical tree supplies the existing
    * pricing model; callers cannot choose a PBV2 override mode or node shape. */
   z.object({ kind: z.literal("add_priced_choice"), input: referenceSchema, label: referenceSchema, priceCents: z.number().int().positive(), basis: z.literal("per_square_foot") }).strict(),
+  z.object({ kind: z.literal("update_choice_selling_rate"), input: referenceSchema, choice: referenceSchema, priceCents: z.number().int().positive().safe(), basis: z.literal("per_square_foot") }).strict(),
   z.object({ kind: z.literal("update_choice"), input: referenceSchema, choice: referenceSchema, changes: choiceChangesSchema }).strict(),
   z.object({ kind: z.literal("reorder_groups"), orderedGroups: z.array(referenceSchema).min(1).max(100) }).strict(),
   z.object({ kind: z.literal("reorder_choices"), input: referenceSchema, orderedValues: z.array(referenceSchema).min(1).max(100) }).strict(),
@@ -46,12 +47,13 @@ export class CanonicalPbv2OptionConfigurationError extends Error {
 }
 
 type TreeRow = typeof pbv2TreeVersions.$inferSelect;
+type DraftTransaction = Parameters<Parameters<typeof import('../../db').db.transaction>[0]>[0];
 type ProductRow = Pick<typeof products.$inferSelect, "id" | "organizationId" | "name" | "isActive" | "pbv2ActiveTreeVersionId">;
 type Store = {
   getProduct(input: { organizationId: string; productId: string }): Promise<ProductRow | null>;
   getLatestDraft(input: { organizationId: string; productId: string }): Promise<TreeRow | null>;
   getTree(input: { organizationId: string; productId: string; treeId: string }): Promise<TreeRow | null>;
-  saveEditorDraft(input: { organizationId: string; productId: string; actorUserId: string; treeJson: Record<string, any>; draftId?: string; createDraft?: boolean }): Promise<TreeRow>;
+  saveEditorDraft(input: { organizationId: string; productId: string; actorUserId: string; treeJson: Record<string, any>; draftId?: string; createDraft?: boolean; transaction?:DraftTransaction }): Promise<TreeRow>;
   saveOptionMutation(input: { organizationId: string; productId: string; actorUserId: string; source: TreeRow; treeJson: Record<string, any> }): Promise<TreeRow | null>;
 };
 
@@ -71,9 +73,9 @@ const store: Store = {
     const [row] = await db.select().from(pbv2TreeVersions).where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.productId, productId), eq(pbv2TreeVersions.id, treeId))).limit(1);
     return row ?? null;
   },
-  async saveEditorDraft({ organizationId, productId, actorUserId, treeJson, draftId, createDraft }) {
+  async saveEditorDraft({ organizationId, productId, actorUserId, treeJson, draftId, createDraft, transaction }) {
     const { db } = await import("../../db");
-    return db.transaction(async (tx) => {
+    const apply = async (tx:DraftTransaction) => {
       const [existing] = createDraft ? [] : await tx.select().from(pbv2TreeVersions).where(and(
         eq(pbv2TreeVersions.organizationId, organizationId),
         eq(pbv2TreeVersions.productId, productId),
@@ -91,7 +93,8 @@ const store: Store = {
       const [created] = await tx.insert(pbv2TreeVersions).values({ organizationId, productId, status: "DRAFT", schemaVersion: Number(treeJson.schemaVersion ?? 2), treeJson, createdByUserId: actorUserId, updatedByUserId: actorUserId }).returning();
       if (!created) throw new CanonicalPbv2OptionConfigurationError("PBV2_DRAFT_INVALID", "The PBV2 DRAFT could not be created.");
       return created;
-    });
+    };
+    return transaction ? apply(transaction) : db.transaction(apply);
   },
   async saveOptionMutation({ organizationId, productId, actorUserId, source, treeJson }) {
     const { db } = await import("../../db");
@@ -170,6 +173,12 @@ function change(changes: Array<{ field: string; before: string; after: string }>
   if (left !== right) changes.push({ field, before: left, after: right });
 }
 
+/** Only report a selling rate for this editor override, never for a surcharge. */
+export function readChoiceAreaSellingRate(choice: any): number | null {
+  const rate = choice?.pricingOverride;
+  return rate?.mode === "set_base_rate" && rate.unit === "perSqft" && rate.appliesTo === "area" && Number.isSafeInteger(rate.amount) && rate.amount >= 0 ? rate.amount : null;
+}
+
 export function applyPbv2OptionConfigurationMutations(treeValue: unknown, rawMutations: unknown): { tree: Record<string, any>; changes: Array<{ field: string; before: string; after: string }> } {
   const mutations = pbv2OptionConfigurationMutationsSchema.parse(rawMutations);
   const tree = cloneTree(treeValue); const changes: Array<{ field: string; before: string; after: string }> = [];
@@ -206,6 +215,17 @@ export function applyPbv2OptionConfigurationMutations(treeValue: unknown, rawMut
       changes.push({ field: `Input ${mutation.input.label}`, before: "(missing)", after: `${mutation.input.type} created` }); continue;
     }
     const input = uniqueNode(tree, mutation.input, "INPUT"); const label = input.label ?? mutation.input;
+    if (mutation.kind === "update_choice_selling_rate") {
+      const choice = uniqueChoice(input, mutation.choice);
+      const before = readChoiceAreaSellingRate(choice);
+      if (input.input?.type !== "select" || before === null || !Number.isFinite(tree.meta?.pricingV2?.base?.perSqftCents)) {
+        throw new CanonicalPbv2OptionConfigurationError("PBV2_UNSUPPORTED_MODEL", "The selected choice does not use an established per-square-foot selling base rate.");
+      }
+      const rateLabel = (cents: number) => `$${(cents / 100).toFixed(2)} per square foot`;
+      change(changes, `${label} / ${choice.label ?? choice.value} selling base rate`, rateLabel(before), rateLabel(mutation.priceCents));
+      choice.pricingOverride.amount = mutation.priceCents;
+      continue;
+    }
     if (mutation.kind === "add_priced_choice") {
       if (input.input?.type !== "select") throw new CanonicalPbv2OptionConfigurationError("PBV2_UNSUPPORTED_MODEL", `The '${label}' option does not use single-select choices.`);
       const existing = Array.isArray(input.choices) ? input.choices : [];
@@ -326,10 +346,8 @@ export class CanonicalPbv2OptionConfigurationOperations {
     if (!active || active.status !== "ACTIVE") throw new CanonicalPbv2OptionConfigurationError("PBV2_LIFECYCLE_RESTRICTED", "The current active PBV2 configuration is unavailable for draft creation.");
     return { product, tree: active };
   }
-  async saveEditorDraft(input: { organizationId: string; actorUserId: string; productId: string; treeJson: unknown; draftId?: string; createDraft?: boolean }): Promise<{ draft: TreeRow; sanitizerChanges: readonly unknown[] }> {
-    if (!input.actorUserId) throw new CanonicalPbv2OptionConfigurationError("ACTOR_REQUIRED", "An authenticated actor is required.");
-    if (!await this.repository.getProduct(input)) throw new CanonicalPbv2OptionConfigurationError("PRODUCT_NOT_FOUND", "The product is no longer available.");
-    const candidate = cloneTree(input.treeJson);
+  prepareEditorDraft(treeJson:unknown) {
+    const candidate = cloneTree(treeJson);
     const materialAuthority = normalizePbv2ChoiceConsumptionMaterialAuthority(candidate);
     const sanitized = sanitizePbv2PricingMatrix(materialAuthority.tree, { allowIncompleteMatrix: true });
     const pricingFindings = validateTreeForPublish(sanitized.tree as any, DEFAULT_VALIDATE_OPTS).errors.filter((finding: any) => {
@@ -341,7 +359,14 @@ export class CanonicalPbv2OptionConfigurationOperations {
     if (pricingFindings.length) throw new CanonicalPbv2OptionConfigurationError("PBV2_CONFIGURATION_INVALID", "PBV2 pricing matrix still has invalid references after cleanup.", pricingFindings);
     const findings = validateOptionConfiguration(sanitized.tree, false); if (findings.length) throw new CanonicalPbv2OptionConfigurationError("PBV2_CONFIGURATION_INVALID", "The PBV2 DRAFT option structure is invalid.", findings);
     const pricing = normalizeCanonicalProductPricingTree(sanitized.tree, { allowIncompleteMatrix: true });
-    return { draft: await this.repository.saveEditorDraft({ ...input, treeJson: pricing.tree }), sanitizerChanges: [...materialAuthority.changes, ...sanitized.changes, ...pricing.sanitizerChanges] };
+    return {tree:pricing.tree, sanitizerChanges: [...materialAuthority.changes, ...sanitized.changes, ...pricing.sanitizerChanges]};
+  }
+  async saveEditorDraft(input: { organizationId: string; actorUserId: string; productId: string; treeJson: unknown; draftId?: string; createDraft?: boolean; transaction?:DraftTransaction }): Promise<{ draft: TreeRow; sanitizerChanges: readonly unknown[] }> {
+    if (!input.actorUserId) throw new CanonicalPbv2OptionConfigurationError("ACTOR_REQUIRED", "An authenticated actor is required.");
+    const product = input.transaction ? (await input.transaction.select({id:products.id}).from(products).where(and(eq(products.organizationId,input.organizationId),eq(products.id,input.productId))).limit(1))[0] : await this.repository.getProduct(input);
+    if (!product) throw new CanonicalPbv2OptionConfigurationError("PRODUCT_NOT_FOUND", "The product is no longer available.");
+    const {tree,sanitizerChanges}=this.prepareEditorDraft(input.treeJson);
+    return { draft: await this.repository.saveEditorDraft({ ...input, treeJson:tree }), sanitizerChanges };
   }
   async propose(input: { organizationId: string; productId: string; mutations: unknown }): Promise<CanonicalPbv2OptionConfigurationProposal> {
     const source = await this.source(input); const applied = applyPbv2OptionConfigurationMutations(source.tree.treeJson, input.mutations); const findings = validateOptionConfiguration(applied.tree, true);

@@ -8,7 +8,14 @@ describe("existing Product provider transport contract", () => {
     expect(existingProductEditOperationsSchema.parse({ operations: [operation] })).toEqual({ operations: [operation] });
     const provider = existingProductEditProviderInputSchema as any;
     const option = provider.properties.operations.items.oneOf.find((item: any) => item.properties.op?.const === "update_pbv2_option_configuration");
-    expect(option.properties.mutations.items.properties).toMatchObject({ priceCents: { type: "integer", minimum: 1 }, basis: { const: "per_square_foot" } });
+    const variants = option.properties.mutations.items.oneOf;
+    expect(variants.find((item: any) => item.properties.kind.const === "add_priced_choice").properties).toMatchObject({ priceCents: { type: "integer", minimum: 1 }, basis: { const: "per_square_foot" } });
+    expect(variants.find((item: any) => item.properties.kind.const === "update_choice_selling_rate").required).toEqual(["kind", "input", "choice", "priceCents", "basis"]);
+    const update = { kind: "update_choice_selling_rate", input: "Banner Weight", choice: "15oz Flex Face", priceCents: 350, basis: "per_square_foot" };
+    expect(existingProductEditOperationsSchema.safeParse({ operations: [{ ...operation, mutations: [update] }] }).success).toBe(true);
+    for (const extra of [{ go: true }, { productId: "untrusted" }, { expectedTreeId: "untrusted" }, { pricingOverride: {} }]) {
+      expect(existingProductEditOperationsSchema.safeParse({ operations: [{ ...operation, mutations: [{ ...update, ...extra }] }] }).success).toBe(false);
+    }
     expect(existingProductEditOperationsSchema.safeParse({ operations: [{ ...operation, mutations: [{ ...operation.mutations[0], priceCents: -1 }] }] }).success).toBe(false);
   });
 

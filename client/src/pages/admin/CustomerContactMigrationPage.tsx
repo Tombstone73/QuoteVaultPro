@@ -210,7 +210,9 @@ export default function CustomerContactMigrationPage() {
     listPlatformSeedOrganizations().then(({ body }) => {
       if (cancelled || !body.success) return;
       setOrganizations(body.data ?? []);
-      if (!organizationId && body.data?.[0]?.id) setOrganizationId(body.data[0].id);
+      const requested=new URLSearchParams(window.location.search).get('organizationId');
+      if(requested){if(body.data?.some(o=>o.id===requested)){setOrganizationId(requested);setShowQbFallback(new URLSearchParams(window.location.search).get('sourceAction')==='upload');}else setOrganizationId('');}
+      else if (!organizationId && body.data?.[0]?.id) setOrganizationId(body.data[0].id);
     });
     return () => {
       cancelled = true;

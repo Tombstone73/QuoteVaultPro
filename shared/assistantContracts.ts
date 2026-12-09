@@ -1,4 +1,9 @@
+import { purchaseOrderCompletionSchema } from './purchaseOrderCompletion';
 import { z } from "zod";
+import { nativeHumanChallengeMaxLength, nativeHumanChallengeSchema } from './nativeHumanChallenge';
+import { purchasingReviewSchema } from "./purchasingAssistantCommands";
+import { purchaseChargeAmount } from './purchaseOrderWorkflow';
+export { productionJobListInputSchema, productionJobListResultSchema } from "./productionJobList";
 export {
   analyticsCustomerBalanceInputSchema,
   analyticsCustomerBalanceResultSchema,
@@ -64,12 +69,15 @@ export const assistantToolNameValues = [
   "quotes.get_detail",
   "customers.get_summary",
   "orders.search",
+  "orders.current_status",
+  "orders.current_readiness",
   "orders.get_summary",
   "products.get_summary",
   "products.get_pricing",
   "reports.operational_summary",
   "navigation.get_current_context",
   "production.get_queue_summary",
+  "production.list_jobs",
   "operations.get_attention_summary",
   "orders.get_due_summary",
   "production.get_completed_jobs",
@@ -79,6 +87,10 @@ export const assistantToolNameValues = [
   "analytics.invoice_activity",
   "analytics.invoice_filter_total",
   "analytics.customer_balance",
+  "vendors.search",
+  "vendors.get",
+  "purchase_orders.search",
+  "purchase_orders.get",
 ] as const;
 export const assistantPlannerIntentValues = ["lookup", "operational_summary", "production_reporting", "analytical_reporting", "navigation", "unsupported_write", "clarification"] as const;
 /** Reporting scope is independent from tool selection. Keeping it typed avoids
@@ -124,7 +136,8 @@ export const assistantCapabilitySchema = z.object({
   /** True only when the configured provider can serve the internal assistant. */
   providerConfigured: z.boolean(),
   readToolsEnabled: z.boolean(),
-  registeredReadTools: z.array(z.enum(assistantToolNameValues)).max(32),
+  registeredReadTools: z.array(z.string().min(1).max(120)).max(128),
+  preparationTools: z.array(z.string().min(1).max(120)).max(128).optional(),
   /** Whether the reviewed confirmation framework is available to this organization. */
   writeFrameworkEnabled: z.boolean(),
   // Stage 4 enables a server-owned, explicitly allowlisted write action. The
@@ -209,6 +222,8 @@ export const assistantPresentationStateSchema = z.object({
 export type AssistantPresentationState = z.infer<typeof assistantPresentationStateSchema>;
 
 export const assistantEntityTypeValues = [
+  "purchase_order",
+  "vendor",
   "customer",
   "contact",
   "order",
@@ -235,6 +250,8 @@ export const assistantContextEnvelopeSchema = z.object({
   entityType: z.enum(assistantEntityTypeValues).optional(),
   entityId: assistantSafeIdentifierSchema.optional(),
   selectedRecordIds: z.array(assistantSafeIdentifierSchema).max(100).default([]),
+  displayedFulfillmentLineIds: z.array(assistantSafeIdentifierSchema).max(25).optional(),
+  displayedOrderLineIds: z.array(assistantSafeIdentifierSchema).max(100).optional(),
   activeFilters: z.array(assistantActiveFilterSchema).max(40).default([]),
   capturedAt: assistantIsoDateTimeSchema,
   unsavedChanges: z.boolean(),
@@ -364,6 +381,7 @@ export const assistantCustomerSummaryResultSchema = z.object({
  * name when that is part of the question, but tenant-wide reads deliberately
  * require no customer identifier. */
 export const assistantQuoteSearchInputSchema = z.object({
+  source: z.enum(["internal", "customer_quick_quote"]).optional(),
   customer: z.string().trim().min(1).max(240).optional(),
   quoteNumber: z.string().trim().min(1).max(64).optional(),
   lifecycle: z.enum(["open", "closed"]).optional(),
@@ -373,6 +391,7 @@ export const assistantQuoteSearchInputSchema = z.object({
     end: assistantIsoDateTimeSchema,
   }).strict().optional(),
   sort: z.enum(["newest", "oldest", "total_desc", "total_asc"]).optional(),
+  offset: z.number().int().min(0).max(2147483647).optional(),
   limit: z.number().int().min(1).max(20).optional(),
 }).strict().superRefine((value, ctx) => {
   if (value.lifecycle && value.status) {
@@ -443,33 +462,97 @@ export const assistantOrderSummaryInputSchema = z.object({
   message: "orderId or orderNumber is required",
 });
 
+export const assistantCurrentOrderStatusInputSchema = z.object({}).strict();
+export const assistantCurrentOrderStatusResultSchema = z.object({
+  orderNumber: z.string(), state: z.string(), statusPillValue: z.string().nullable(),
+}).strict();
+
 export const assistantOrderSearchInputSchema = z.object({
   query: z.string().trim().min(1).max(160).optional(),
   status: z.string().trim().min(1).max(80).optional(),
+  state: z.enum(["open", "production_complete", "closed", "canceled"]).optional(),
+  states: z.array(z.enum(["open", "production_complete", "closed", "canceled"])).max(4).optional(),
+  statusPillId: assistantSafeIdentifierSchema.optional(),
+  statusPillIds: z.array(assistantSafeIdentifierSchema).optional(),
   priority: z.string().trim().min(1).max(80).optional(),
   customerId: assistantSafeIdentifierSchema.optional(),
   createdAtRange: z.object({ start: assistantIsoDateTimeSchema, end: assistantIsoDateTimeSchema }).strict().optional(),
+  due: z.enum(["today", "tomorrow", "overdue"]).optional(),
   sort: z.enum(["newest", "order_number_asc", "order_number_desc", "customer_asc", "customer_desc", "total_asc", "total_desc", "due_date_asc", "due_date_desc", "status_asc", "status_desc", "priority_asc", "priority_desc"]).default("newest"),
+  page: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).default(1),
   limit: z.number().int().min(1).max(20).default(5),
 }).strict().superRefine((value, ctx) => {
+  if (value.state !== undefined && value.states !== undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["states"], message: "Use state for one work-queue bucket OR states for persisted lifecycle values, not both" });
   if (value.createdAtRange && value.createdAtRange.start > value.createdAtRange.end) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["createdAtRange", "end"], message: "created date range end must not precede start" });
+});
+const assistantOrderSearchSavedStatusSchema = z.object({
+  status: z.string().trim().min(1).max(120),
+  statusSource: z.enum(["saved_pill_value", "legacy_status"]),
+  statusPillId: assistantSafeIdentifierSchema.nullable(),
+  statusPillValue: z.string().max(100).nullable(),
 });
 export const assistantOrderSearchResultSchema = z.object({
   totalMatchingOrders: z.number().int().nonnegative(),
+  returnedOrders: z.number().int().nonnegative().max(20),
   orders: z.array(z.object({
     orderId: assistantSafeIdentifierSchema,
     orderNumber: z.string().trim().min(1).max(80),
+    canonicalOrderNumber: z.string().trim().min(1).max(80).optional(),
+    displayNumber: z.string().trim().min(1).max(80).optional(),
     customer: z.object({ id: assistantSafeIdentifierSchema.optional(), name: z.string().trim().min(1).max(240), sourceLink: assistantSourceLinkSchema.optional() }).strict(),
     status: z.string().trim().min(1).max(120),
-    state: z.string().trim().min(1).max(120),
+    statusSource: assistantOrderSearchSavedStatusSchema.shape.statusSource,
+    statusPillId: assistantOrderSearchSavedStatusSchema.shape.statusPillId,
+    statusPillValue: assistantOrderSearchSavedStatusSchema.shape.statusPillValue,
+    legacyStatus: z.string().trim().min(1).max(120),
+    state: z.string().trim().min(1).max(120).nullable(),
     total: z.number().finite().nonnegative(),
     createdAt: assistantIsoDateTimeSchema,
     dueDate: assistantIsoDateTimeSchema.optional(),
     priority: z.string().trim().min(1).max(120),
+    summary: z.object({
+      label: z.string().nullable().optional(),
+      listLabel: z.string().nullable().optional(),
+      lineItemsCount: z.number().int().nonnegative().optional(),
+      proofStatus: z.string().optional(),
+      proofStatusLabel: z.string().optional(),
+      proofActionRequired: z.boolean().optional(),
+      production: z.object({
+        requiredCount: z.number().int().nonnegative(), handedOffCount: z.number().int().nonnegative(),
+        pendingHandoffCount: z.number().int().nonnegative(), inProductionCount: z.number().int().nonnegative(),
+        completeCount: z.number().int().nonnegative(), status: z.string(),
+        printerNames: z.array(z.string()), stationKeys: z.array(z.string()), stationLabel: z.string(),
+      }).strict().optional(),
+    }).strict().optional(),
     sourceLink: assistantSourceLinkSchema,
   }).strict()).max(20),
-  appliedFilters: z.object({ sort: z.string().trim().min(1).max(40), limit: z.number().int().min(1).max(20) }).strict(),
-}).strict();
+  statusGrouping: z.object({
+    scope: z.literal("returned_page"),
+    groups: z.array(assistantOrderSearchSavedStatusSchema.extend({
+      returnedOrders: z.number().int().positive().max(20),
+      orderIds: z.array(assistantSafeIdentifierSchema).min(1).max(20),
+    }).strict()).max(20),
+  }).strict(),
+  appliedFilters: assistantOrderSearchInputSchema,
+  pagination: z.object({
+    page: z.number().int().positive(), pageSize: z.number().int().positive(),
+    totalPages: z.number().int().nonnegative(), hasNext: z.boolean(), hasPrev: z.boolean(),
+  }).strict(),
+}).strict().superRefine((value, ctx) => {
+  if (value.returnedOrders !== value.orders.length) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["returnedOrders"], message: "Returned count must equal this page's rows" });
+  const groupedIds: string[] = [];
+  for (const group of value.statusGrouping.groups) {
+    if (group.returnedOrders !== group.orderIds.length) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["statusGrouping"], message: "Group count must equal its returned Order IDs" });
+    for (const id of group.orderIds) {
+      const row = value.orders.find(order => order.orderId === id);
+      if (!row || row.status !== group.status || row.statusSource !== group.statusSource || row.statusPillId !== group.statusPillId || row.statusPillValue !== group.statusPillValue) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["statusGrouping"], message: "Groups must match observed saved status evidence from this page" });
+      }
+      groupedIds.push(id);
+    }
+  }
+  if (groupedIds.length !== value.orders.length || new Set(groupedIds).size !== value.orders.length) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["statusGrouping"], message: "Groups must cover each returned Order exactly once" });
+});
 
 /** A suggestion is a text-only continuation. It never carries an executable
  * tool call, confirmation token, or implicit authority. The backend receives
@@ -488,11 +571,12 @@ export const assistantSuggestedPromptSchema = z.object({
 export type AssistantSuggestedPrompt = z.infer<typeof assistantSuggestedPromptSchema>;
 
 export const assistantOperationalOrderLineSchema = z.object({
+  lineItemId: assistantSafeIdentifierSchema.optional(),
   sequence: z.number().int().positive(),
   label: z.string().trim().min(1).max(500),
   productName: z.string().trim().min(1).max(255).nullable(),
   materialName: z.string().trim().min(1).max(255).nullable(),
-  orderedPieces: z.number().int().nonnegative(),
+  orderedPieces: z.number().int().nonnegative().nullable(),
   dimensions: z.object({ widthInches: z.number().positive(), heightInches: z.number().positive() }).strict().nullable(),
   finishedSquareFeet: z.number().finite().nonnegative().nullable(),
   sidedness: z.enum(["single_sided", "double_sided", "unavailable"]),
@@ -507,6 +591,7 @@ export const assistantOperationalOrderSummarySchema = z.object({
   poNumber: z.string().trim().min(1).max(120).nullable(),
   jobLabel: z.string().trim().min(1).max(500).nullable(),
   lineItems: z.array(assistantOperationalOrderLineSchema).max(25),
+  coverage: z.object({ lineItems: z.enum(["complete", "partial", "unavailable"]), production: z.enum(["complete", "partial", "unavailable"]), invoices: z.enum(["complete", "partial", "unavailable"]), artwork: z.literal("unavailable"), proof: z.literal("unavailable"), prepress: z.literal("unavailable") }).strict().optional(),
   production: z.object({
     totalJobs: z.number().int().nonnegative(),
     queuedJobs: z.number().int().nonnegative(),
@@ -515,7 +600,7 @@ export const assistantOperationalOrderSummarySchema = z.object({
     stations: z.array(z.object({ stationLabel: z.string().trim().min(1).max(160), jobCount: z.number().int().nonnegative() }).strict()).max(10),
     printProgressAvailable: z.boolean(),
     printProgressWarning: z.string().trim().min(1).max(300).optional(),
-  }).strict(),
+  }).strict().nullable(),
   fulfillmentStatus: z.string().trim().min(1).max(160),
   billingStatus: z.string().trim().min(1).max(160),
   orderTotal: z.number().finite().nonnegative().optional(),
@@ -523,6 +608,8 @@ export const assistantOperationalOrderSummarySchema = z.object({
 
 export const assistantOrderSummaryResultSchema = z.object({
   order: assistantEntitySummarySchema,
+  canonicalOrderNumber: z.string().trim().min(1).max(80).optional(),
+  displayNumber: z.string().trim().min(1).max(80).optional(),
   customer: assistantEntitySummarySchema.optional(),
   dueDate: assistantIsoDateTimeSchema.optional(),
   lineItemSummary: z.string().trim().min(1).max(1_000).optional(),
@@ -900,26 +987,6 @@ export const assistantNavigationCurrentContextResultSchema = z.object({
   contextFreshness: assistantIsoDateTimeSchema,
 }).strict();
 
-export const assistantPlannerToolCallSchema = z.object({
-  toolName: z.enum(assistantToolNameValues),
-  arguments: z.record(z.unknown()),
-}).strict();
-export const assistantProviderPlanSchema = z.object({
-  intent: z.enum(assistantPlannerIntentValues),
-  selectedSkill: z.string().trim().min(1).max(120).nullable(),
-  toolCalls: z.array(assistantPlannerToolCallSchema).max(5),
-  clarificationRequired: z.boolean(),
-  clarificationQuestion: z.string().trim().min(1).max(500).nullable(),
-  responseStyle: z.enum(["concise", "standard"]).default("standard"),
-}).strict().superRefine((plan, ctx) => {
-  if (plan.clarificationRequired && !plan.clarificationQuestion) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["clarificationQuestion"], message: "Clarification question is required." });
-  }
-  if (plan.intent === "unsupported_write" && plan.toolCalls.length > 0) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["toolCalls"], message: "Write intent cannot invoke tools." });
-  }
-});
-export type AssistantProviderPlan = z.infer<typeof assistantProviderPlanSchema>;
 
 const assistantStage1StructuredCardSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -1012,6 +1079,34 @@ export const assistantStructuredCardSchema = z.union([
 ]);
 export type AssistantStructuredCard = z.infer<typeof assistantStructuredCardSchema>;
 
+const purchasingChoiceIdentity = {
+  reviewId: z.string().min(1).max(128), expectedVersion: z.number().int().positive(), sourceAttachmentId: z.string().uuid(),
+};
+const purchasingLineIndex = z.number().int().min(0).max(99);
+export const purchasingMaterialChoiceSchema = z.object({ materialId: z.string().min(1).max(128), label: z.string().min(1).max(1000), dimensionConflict: z.boolean() }).strict();
+export const purchasingMaterialSelectionSchema = z.object({ ...purchasingChoiceIdentity,
+  lines: z.array(z.object({ lineIndex: purchasingLineIndex, candidates: z.array(purchasingMaterialChoiceSchema).max(12) }).strict()).max(100),
+}).strict();
+const purchasingLineIdentity = { ...purchasingChoiceIdentity, lineIndex: purchasingLineIndex };
+const purchasingUnitIdentity = { ...purchasingLineIdentity, materialId: purchasingMaterialChoiceSchema.shape.materialId };
+export const purchasingUnitDecisionSchema = z.object({ ...purchasingUnitIdentity, question: z.string().min(1),
+  stage: z.enum(['question', 'correction']), canConfirm: z.boolean(),
+}).strict();
+export type PurchasingUnitDecision = z.infer<typeof purchasingUnitDecisionSchema>;
+export const purchasingFieldDecisionSchema = z.object({ ...purchasingChoiceIdentity, field:z.enum(['currency','tax','separate']), question:z.string().min(1) }).strict();
+export type PurchasingFieldDecision = z.infer<typeof purchasingFieldDecisionSchema>;
+export const vendorPurchasingInteractionSchema = z.discriminatedUnion('action', [
+  z.object({ ...purchasingChoiceIdentity, action:z.literal('separate') }).strict(),
+  z.object({ ...purchasingChoiceIdentity, action:z.literal('currency'), decision:z.enum(['yes','no']) }).strict(),
+  z.object({ ...purchasingChoiceIdentity, action:z.literal('tax'), amount:z.string().pipe(purchaseChargeAmount) }).strict(),
+  z.object({ ...purchasingUnitIdentity, action: z.literal('unit'), decision: z.enum(['yes', 'no', 'correct', 'resume']) }).strict(),
+  z.object({ ...purchasingLineIdentity, action: z.literal('select'), materialId: purchasingMaterialChoiceSchema.shape.materialId }).strict(),
+  z.object({ ...purchasingLineIdentity, action: z.literal('dismiss'), materialId: purchasingMaterialChoiceSchema.shape.materialId }).strict(),
+  z.object({ ...purchasingLineIdentity, action: z.literal('search'), query: z.string().trim().min(2).max(80) }).strict(),
+]);
+export type VendorPurchasingInteraction = z.infer<typeof vendorPurchasingInteractionSchema>;
+export type PurchasingMaterialSelection = z.infer<typeof purchasingMaterialSelectionSchema>;
+
 // Stage 8.2 reporting entity selection is deliberately separate from the
 // mutation-plan framework above.  The browser receives a short-lived opaque
 // candidate identifier, never a customer primary key or a report plan.
@@ -1057,16 +1152,6 @@ export const assistantCustomerResolutionSelectionCardSchema = z.object({
 }).strict();
 export type AssistantCustomerResolutionSelectionCard = z.infer<typeof assistantCustomerResolutionSelectionCardSchema>;
 
-export const assistantReportResolutionSelectionRequestSchema = z.object({
-  candidateId: assistantSafeIdentifierSchema,
-  expectedVersion: z.number().int().positive(),
-}).strict();
-export type AssistantReportResolutionSelectionRequest = z.infer<typeof assistantReportResolutionSelectionRequestSchema>;
-
-export const assistantReportResolutionCancelRequestSchema = z.object({
-  expectedVersion: z.number().int().positive(),
-}).strict();
-export type AssistantReportResolutionCancelRequest = z.infer<typeof assistantReportResolutionCancelRequestSchema>;
 
 
 export const assistantUsageCorrelationSchema = z.object({
@@ -1120,11 +1205,6 @@ export const assistantReportResolutionContinuationResultSchema = z.object({
 }).strict();
 export type AssistantReportResolutionContinuationResult = z.infer<typeof assistantReportResolutionContinuationResultSchema>;
 
-export const assistantReportResolutionSelectionResponseSchema = z.object({
-  resolution: assistantPendingReportResolutionSchema,
-  continuation: assistantReportResolutionContinuationResultSchema.optional(),
-}).strict();
-export type AssistantReportResolutionSelectionResponse = z.infer<typeof assistantReportResolutionSelectionResponseSchema>;
 
 export const assistantConversationSummarySchema = z.object({
   id: assistantSafeIdentifierSchema,
@@ -1170,6 +1250,7 @@ export type AssistantBulkArchiveConversationsRequest = z.infer<typeof assistantB
 export const assistantTurnRequestSchema = z.object({
   message: z.string().max(ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE),
   attachmentIds: z.array(assistantSafeIdentifierSchema).max(4).default([]),
+  attachmentAction: z.object({ kind: z.literal('inspect'), attachmentId: assistantSafeIdentifierSchema }).strict().optional(),
   context: assistantContextEnvelopeSchema,
   clientRequestId: assistantSafeIdentifierSchema.optional(),
 }).strict().refine(value => value.message.trim().length > 0 || value.attachmentIds.length > 0, {
@@ -1220,6 +1301,8 @@ export const assistantUndoAvailabilitySchema = z.object({
   expiresAt: assistantIsoDateTimeSchema.nullable(),
 }).strict();
 export const assistantExecutionPreviewSchema = z.object({
+  nativeReview: z.object({operation: z.string(), input: z.record(z.unknown()), details: z.record(z.unknown()), revision:z.string().optional(), humanChallenge:nativeHumanChallengeSchema.optional()}).strict().optional(),
+  purchasingReview: purchasingReviewSchema.optional(),
   title: z.string().trim().min(1).max(240),
   summary: z.string().trim().min(1).max(2_000),
   affectedEntities: z.array(assistantAffectedEntityReferenceSchema).max(100),
@@ -1313,6 +1396,14 @@ export const assistantExecutionPlanSchema = z.object({
   staleReason: z.string().trim().min(1).max(500).nullable(),
   failureSummary: z.string().trim().min(1).max(1_000).nullable(),
   steps: z.array(assistantExecutionStepResultSchema).max(20),
+  executionResult: z.discriminatedUnion("status", [z.object({
+    status: z.enum(["succeeded", "partially_failed", "failed"]), summary: z.string().max(1_000),
+    details: z.object({purchaseOrder:purchaseOrderCompletionSchema}).optional(),
+    steps: z.array(z.object({ commandName: z.string().max(120), status: z.enum(assistantExecutionStepStatusValues), summary: z.string().max(1_000) }).strict()).max(25),
+  }).strict(), z.object({
+    status: z.enum(["executing", "observed"]), summary: z.string().max(1_000),
+    steps: z.array(z.object({ commandName: z.literal("production.intake_line_items"), status: z.enum(["succeeded", "failed", "skipped", "unknown"]), summary: z.string().max(1_000) }).strict()).max(25),
+  }).strict()]).optional(),
   correlationId: assistantSafeIdentifierSchema,
   createdAt: assistantIsoDateTimeSchema,
   updatedAt: assistantIsoDateTimeSchema,
@@ -1327,6 +1418,7 @@ export const assistantCancelExecutionPlanRequestSchema = z.object({
   expectedPlanVersion: z.number().int().positive(),
 }).strict();
 export const assistantConfirmationRequestSchema = z.object({
+  humanChallenge: z.string().max(nativeHumanChallengeMaxLength).optional(),
   confirmationToken: z.string().trim().min(32).max(256),
   expectedPlanVersion: z.number().int().positive(),
   context: assistantContextEnvelopeSchema,
@@ -1360,6 +1452,17 @@ export const assistantErrorCodeValues = [
   "assistant_unavailable",
   "assistant_disabled",
   "conversation_not_found",
+  "assistant_image_error",
+  "new_chat_required",
+  "turn_busy",
+  "turn_stale",
+  "history_forbidden",
+  "replay_unavailable",
+  "reservation_unavailable",
+  "request_id_conflict",
+  "message_persistence_failed",
+  "task_persistence_failed",
+  "message_too_long",
   "context_invalid",
   "turn_failed",
   "plan_not_found",
@@ -1370,11 +1473,6 @@ export const assistantErrorCodeValues = [
   "confirmation_expired",
   "confirmation_used",
   "plan_transition_invalid",
-  "report_resolution_not_found",
-  "report_resolution_expired",
-  "report_resolution_cancelled",
-  "report_resolution_stale",
-  "report_resolution_invalid_candidate",
 ] as const;
 
 export const assistantErrorResponseSchema = z.object({

@@ -3,6 +3,7 @@ import { buildArtworkAllocationStatus } from "@shared/artworkAllocation";
 import { orderAttachments, orderAuditLog, orderLineItems, orders, products } from "@shared/schema";
 import { normalizeOrderSaveRoutingMode, resolveOrderSaveRouteTarget, type OrderSaveRoutingMode } from "@shared/orderSaveRouting";
 import { transitionLineItemWorkflowState } from "./lineItemWorkflowService";
+import { findAllActiveJobsForLineItem } from './productionOwnership';
 
 export { normalizeOrderSaveRoutingMode, resolveOrderSaveRouteTarget, type OrderSaveRoutingMode } from "@shared/orderSaveRouting";
 
@@ -25,22 +26,27 @@ export async function routeEligibleOrderLineItems(tx: any, args: {
   actorUserId: string;
   actorName: string;
   mode: OrderSaveRoutingMode;
+  review?: (facts: Record<string, unknown>) => void;
 }): Promise<OrderSaveRoutingLineResult[]> {
   const lines = await tx
     .select({
       id: orderLineItems.id,
       quantity: orderLineItems.quantity,
       workflowState: orderLineItems.workflowState,
+      status: orderLineItems.status,
+      designStatus: orderLineItems.designStatus,
+      approvedProofVersionId: orderLineItems.approvedProofVersionId,
       requiresDesign: orderLineItems.requiresDesign,
       requiresProofApproval: orderLineItems.requiresProofApproval,
       requiresPrepress: orderLineItems.requiresPrepress,
       productId: orderLineItems.productId,
       artworkPolicy: products.artworkPolicy,
+      workflowIntent: products.workflowIntent,
     })
     .from(orderLineItems)
     .innerJoin(orders, and(eq(orders.id, orderLineItems.orderId), eq(orders.organizationId, args.organizationId)))
-    .leftJoin(products, eq(products.id, orderLineItems.productId))
-    .where(eq(orderLineItems.orderId, args.orderId));
+    .leftJoin(products, and(eq(products.id, orderLineItems.productId), eq(products.organizationId, args.organizationId)))
+    .where(eq(orderLineItems.orderId, args.orderId)).orderBy(orderLineItems.id);
 
   if (args.mode !== "route_eligible") {
     return lines.map((line: any) => ({ lineItemId: String(line.id), status: "skipped" as const, reason: "Save only was selected." }));
@@ -57,7 +63,7 @@ export async function routeEligibleOrderLineItems(tx: any, args: {
       productionGroupId: orderAttachments.productionGroupId,
     })
     .from(orderAttachments)
-    .where(and(eq(orderAttachments.orderId, args.orderId), inArray(orderAttachments.orderLineItemId, lineIds)));
+    .where(and(eq(orderAttachments.orderId, args.orderId), inArray(orderAttachments.orderLineItemId, lineIds))).orderBy(orderAttachments.id);
   const artworkByLine = new Map<string, any[]>();
   for (const file of artwork) {
     if (!file.lineItemId || !["artwork", "output"].includes(String(file.role))) continue;
@@ -74,6 +80,10 @@ export async function routeEligibleOrderLineItems(tx: any, args: {
       requiresProofApproval: Boolean(line.requiresProofApproval),
       requiresPrepress: Boolean(line.requiresPrepress),
     });
+    if (args.review) {
+      const owners = await findAllActiveJobsForLineItem(tx,{organizationId:args.organizationId,lineItemId});
+      args.review({line, artwork:artworkByLine.get(lineItemId) ?? [], target, previousOwners:owners.sort((a,b)=>a.id.localeCompare(b.id))});
+    }
     if (!target) {
       results.push({ lineItemId, status: "skipped", reason: "No Proofing or Prepress route is required." });
       continue;
@@ -108,9 +118,11 @@ export async function routeEligibleOrderLineItems(tx: any, args: {
         actorUserId: args.actorUserId,
         note: "Routed after order save.",
         metadata: { source: "order_save_routing", destination: target.destination },
+        previewWorkflow: Boolean(args.review),
       });
       const alreadyRouted = transition.fromState === target.state && transition.ownershipAction === "none";
-      await tx.insert(orderAuditLog).values({
+      if (args.review) args.review({lineItemId, transition});
+      else await tx.insert(orderAuditLog).values({
         orderId: args.orderId,
         orderLineItemId: lineItemId,
         userId: args.actorUserId,

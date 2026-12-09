@@ -3,4 +3,5 @@
 import pg from 'pg';
 
 export const Pool = pg.Pool;
+export const Client = pg.Client;
 export const neonConfig = {};

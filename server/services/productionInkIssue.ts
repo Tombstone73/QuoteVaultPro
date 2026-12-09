@@ -38,7 +38,7 @@ export async function listProductionInkOptions(organizationId: string, station: 
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-async function availableInkStock(tx: Transaction, material: typeof materials.$inferSelect, unit: "each" | "milliliter") {
+async function availableInkStock(tx: Pick<Transaction,'select'>, material: typeof materials.$inferSelect, unit: "each" | "milliliter") {
   const { organizationId, id, sku } = material;
   if (unit === "each") {
     const stock = (await readStockAvailability(tx, organizationId, [{ id, materialId: id }])).get(id);
@@ -55,10 +55,8 @@ async function availableInkStock(tx: Transaction, material: typeof materials.$in
   return roundMaterialQuantity(Number(material.stockQuantity) - reservations.reduce((total, row) => total + Number(row.quantity), 0));
 }
 
-export async function recordProductionInkIssue(organizationId: string, userId: string, input: ProductionInkIssue) {
+async function inspectInkIssue(tx: Pick<Transaction,'select'>, organizationId:string,userId:string,input:ProductionInkIssue, lock:boolean) {
   const fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("hex");
-  return db.transaction(async tx => {
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`production-ink:${organizationId}:${input.requestId}`}, 0))`);
     const [prior] = await tx.select({ userId: auditLogs.userId, values: auditLogs.newValues }).from(auditLogs).where(and(
       eq(auditLogs.organizationId, organizationId), eq(auditLogs.entityType, "production_ink_issue"),
       eq(auditLogs.entityId, input.requestId), eq(auditLogs.actionType, "CREATE"),
@@ -67,22 +65,39 @@ export async function recordProductionInkIssue(organizationId: string, userId: s
       const saved = prior.values as { fingerprint: string; receipt: ProductionInkIssueReceipt };
       if (prior.userId !== userId || saved?.fingerprint !== fingerprint || !saved.receipt)
         throw new ProductionInkIssueError(409, "This request belongs to a different ink issue.");
-      return { ...saved.receipt, duplicate: true };
+      return { receipt:saved.receipt, duplicate:true as const };
     }
 
     if (!(await inkMachines(organizationId, input.station, tx)).includes(input.machine))
       throw new ProductionInkIssueError(400, "Choose a configured machine for this production station.");
 
-    const [material] = await tx.select().from(materials)
-      .where(and(inkMaterials(organizationId), eq(materials.id, input.materialId))).for("update").limit(1);
+    const selection=tx.select().from(materials).where(and(inkMaterials(organizationId),eq(materials.id,input.materialId))).limit(1);
+    const [material]=await (lock?selection.for('update'):selection);
     if (!material) throw new ProductionInkIssueError(404, "Choose an active ink Material or SKU from this organization.");
     const units = inkIssueUnits(material);
     if (!units) throw new ProductionInkIssueError(409, "Configure the ink's inventory and consumption units before issuing it.");
     const inventoryQuantity = inkIssueInventoryQuantity(units, input.quantity, input.unit);
     if (inventoryQuantity === null)
       throw new ProductionInkIssueError(400, "Enter a whole container count or a quantity in the ink's configured inventory unit.");
-    if (inventoryQuantity > await availableInkStock(tx, material, units.unit))
+    const available=await availableInkStock(tx,material,units.unit);
+    if (inventoryQuantity > available)
       throw new ProductionInkIssueError(409, "Available, unreserved ink stock is insufficient. Refresh stock or reduce the quantity.");
+
+    return {duplicate:false as const,material,units,inventoryQuantity,available,fingerprint};
+}
+
+export async function reviewProductionInkIssue(org:string,user:string,input:ProductionInkIssue,tx?:Transaction){
+  const state=await inspectInkIssue(tx??db,org,user,input,!!tx);
+  const details=state.duplicate?{alreadyRecorded:true,stockAfter:state.receipt.stockAfter}:{material:state.material.name,sku:state.material.sku,stock:state.material.stockQuantity,available:state.available,inventoryQuantity:state.inventoryQuantity,unit:state.units.unit,machine:input.machine};
+  return {summary:state.duplicate?'This inventory issue was already recorded.':'Decrease available ink stock and record a production issue.',details,revision:createHash('sha256').update(JSON.stringify(details)).digest('hex')};
+}
+
+export function recordProductionInkIssue(organizationId:string,userId:string,input:ProductionInkIssue){return db.transaction(tx=>recordProductionInkIssueInTransaction(tx,organizationId,userId,input));}
+export async function recordProductionInkIssueInTransaction(tx:Transaction,organizationId:string,userId:string,input:ProductionInkIssue){
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`production-ink:${organizationId}:${input.requestId}`}, 0))`);
+    const state=await inspectInkIssue(tx,organizationId,userId,input,true);
+    if(state.duplicate)return {...state.receipt,duplicate:true};
+    const {material,units,inventoryQuantity,fingerprint}=state;
 
     const activity = input.action === "ink_refill" ? "Ink refill" : "Cartridge replacement";
     const notes = [input.lot && `Lot ${input.lot}`, input.notes].filter(Boolean).join(" · ");
@@ -99,5 +114,4 @@ export async function recordProductionInkIssue(organizationId: string, userId: s
       newValues: { ...input, materialSku: material.sku, materialColor: material.color, units, fingerprint, receipt },
     });
     return { ...receipt, duplicate: false };
-  });
 }

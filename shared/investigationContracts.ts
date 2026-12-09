@@ -17,6 +17,7 @@ export const investigationResourceTypeValues = [
   "contact",
   "quote",
   "artwork",
+  "payment",
 ] as const;
 export type InvestigationResourceType = (typeof investigationResourceTypeValues)[number];
 
@@ -28,6 +29,8 @@ export const investigationResourceReferenceSchema = z.object({
   type: z.enum(investigationResourceTypeValues),
   id: identifier,
   label: shortText,
+  canonicalOrderNumber: shortText.optional(),
+  displayNumber: shortText.optional(),
   href: z.string().startsWith("/").max(300),
 }).strict();
 export type InvestigationResourceReference = z.infer<typeof investigationResourceReferenceSchema>;
@@ -38,7 +41,7 @@ export const investigationResourceInputSchema = z.object({
 }).strict();
 export type InvestigationResourceInput = z.infer<typeof investigationResourceInputSchema>;
 
-const relationshipValues = [
+export const investigationRelationshipValues = [
   "belongs_to_customer",
   "contains_line",
   "has_production_job",
@@ -50,8 +53,9 @@ const relationshipValues = [
   "originated_from_quote",
   "has_artwork",
   "supersedes_artwork",
+  "applies_to_invoice",
 ] as const;
-export type InvestigationRelationship = (typeof relationshipValues)[number];
+export type InvestigationRelationship = (typeof investigationRelationshipValues)[number];
 
 export const investigationSearchInputSchema = z.object({
   query: z.string().trim().min(1).max(160),
@@ -63,7 +67,7 @@ export const investigationGetInputSchema = z.object({ resource: investigationRes
 
 export const investigationRelatedInputSchema = z.object({
   resource: investigationResourceInputSchema,
-  relationships: z.array(z.enum(relationshipValues)).min(1).max(5).optional(),
+  relationships: z.array(z.enum(investigationRelationshipValues)).min(1).max(5).optional(),
   depth: z.number().int().min(1).max(2).default(1),
   limit: z.number().int().min(1).max(20).default(12),
 }).strict();
@@ -78,7 +82,19 @@ const currentSchema = z.object({
   updatedAt: isoDateTime.optional(),
 }).strict();
 
+const cents = z.number().int().nonnegative();
 export const investigationSnapshotSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("payment"), resource: investigationResourceReferenceSchema.extend({ type: z.literal("payment") }), current: currentSchema,
+    appliedAt: isoDateTime, amountCents: cents, retainedCents: cents, method: shortText, provider: shortText, status: shortText, reference: z.string().max(255).nullable(),
+    customer: investigationResourceReferenceSchema.extend({ type: z.literal("customer") }).nullable(),
+    allocatedCents: cents, refundedCents: cents, unappliedCents: cents.nullable(), linkageWarning: shortText.nullable(),
+    allocationCount: z.number().int().nonnegative(), allocationsTruncated: z.boolean(),
+    allocations: z.array(z.object({ paymentId: identifier, invoice: investigationResourceReferenceSchema.extend({ type: z.literal("invoice") }),
+      amountCents: cents, status: shortText, originalPaymentId: identifier.nullable(), appliedAt: isoDateTime.nullable(),
+      order: investigationResourceReferenceSchema.extend({ type: z.literal("order") }).nullable(),
+    }).strict()).max(20),
+  }).strict(),
   z.object({ type: z.literal("order"), resource: investigationResourceReferenceSchema, current: currentSchema, orderNumber: shortText, customer: investigationResourceReferenceSchema.optional(), state: shortText, legacyStatus: shortText.optional(), fulfillmentStatus: shortText, dueDate: isoDateTime.optional() }).strict(),
   z.object({ type: z.literal("customer"), resource: investigationResourceReferenceSchema, current: currentSchema, companyName: shortText, active: z.boolean().nullable() }).strict(),
   z.object({ type: z.literal("order_line"), resource: investigationResourceReferenceSchema, current: currentSchema, description: shortText, quantity: z.number().int().nonnegative(), order: investigationResourceReferenceSchema, workflowState: shortText }).strict(),
@@ -114,7 +130,7 @@ export const investigationRelatedResultSchema = z.object({
   edges: z.array(z.object({
     from: investigationResourceReferenceSchema,
     to: investigationResourceReferenceSchema,
-    relationship: z.enum(relationshipValues),
+    relationship: z.enum(investigationRelationshipValues),
     depth: z.number().int().min(1).max(2),
   }).strict()).max(40),
   returnedDepth: z.number().int().min(1).max(2),

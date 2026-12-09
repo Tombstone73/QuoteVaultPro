@@ -12,6 +12,7 @@ import type { OrderStatusPill, InsertOrderStatusPill } from '@shared/schema';
 import type { OrderState } from './orderStateService';
 import { scheduleOrderStatusNotifications } from './orderStatusNotifications';
 import { isCanonicalOpenOrder } from '@shared/openOrderBadgePolicy';
+import { recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
 
 type DbExecutor = any;
 export type StatusChangeSource = 'user' | 'system' | 'automation';
@@ -187,10 +188,11 @@ export async function getDefaultPill(
  */
 export async function createStatusPill(
   organizationId: string,
-  data: Omit<InsertOrderStatusPill, 'organizationId' | 'key'> & { key?: string }
+  data: Omit<InsertOrderStatusPill, 'organizationId' | 'key'> & { key?: string },
+  executor: typeof db | import('../operations').StaffOperationTransaction = db,
 ): Promise<OrderStatusPill> {
   const baseKey = slugifyStatusPillKey(data.key || data.name);
-  const existingKeys = await db
+  const existingKeys = await executor
     .select({ key: orderStatusPills.key })
     .from(orderStatusPills)
     .where(eq(orderStatusPills.organizationId, organizationId));
@@ -200,7 +202,7 @@ export async function createStatusPill(
 
   // If this pill is marked as default, unset other defaults in the same state scope
   if (data.isDefault) {
-    await db
+    await executor
       .update(orderStatusPills)
       .set({ isDefault: false, updatedAt: sql`now()` })
       .where(
@@ -213,7 +215,7 @@ export async function createStatusPill(
   }
 
   // Create the new pill
-  const [pill] = await db
+  const [pill] = await executor
     .insert(orderStatusPills)
     .values({
       ...data,
@@ -231,13 +233,14 @@ export async function createStatusPill(
 export async function updateStatusPill(
   organizationId: string,
   pillId: string,
-  data: Partial<Omit<InsertOrderStatusPill, 'organizationId' | 'key'>>
+  data: Partial<Omit<InsertOrderStatusPill, 'organizationId' | 'key'>>,
+  transaction?: import('../operations').StaffOperationTransaction,
 ): Promise<OrderStatusPill> {
   if ('key' in (data as object)) {
     throw new Error('Status pill keys are immutable. Change the label instead.');
   }
   // Load existing pill to verify org ownership
-  const [existing] = await db
+  const [existing] = await (transaction ?? db)
     .select()
     .from(orderStatusPills)
     .where(and(eq(orderStatusPills.id, pillId), eq(orderStatusPills.organizationId, organizationId)))
@@ -251,7 +254,7 @@ export async function updateStatusPill(
   }
   const safeData = buildStatusPillUpdateData(data);
 
-  return db.transaction(async (tx) => {
+  const write = async (tx: import('../operations').StaffOperationTransaction) => {
     if (data.isDefault === true) {
       await tx
         .update(orderStatusPills)
@@ -273,21 +276,26 @@ export async function updateStatusPill(
 
     if (!updated) throw new Error('Status pill not found');
     if (data.name && data.name !== existing.name) {
-      await tx
+      const affectedOrders = await tx
         .update(orders)
         .set({ statusPillValue: data.name, updatedAt: sql`now()` })
-        .where(and(eq(orders.organizationId, organizationId), eq(orders.statusPillId, pillId)));
+        .where(and(eq(orders.organizationId, organizationId), eq(orders.statusPillId, pillId)))
+        .returning({ id: orders.id });
+      if (affectedOrders.length && ['complete', 'fulfillment complete'].includes(existing.name.toLowerCase()) !==
+          ['complete', 'fulfillment complete'].includes(data.name.toLowerCase()))
+        recordOperationalDependency({ organizationId, dependencies: ['invoices.ready'], origin: 'staff' });
     }
     return updated;
-  });
+  };
+  return transaction ? write(transaction) : withOperationalEventScope(() => db.transaction(write), {origin:'staff'});
 }
 
 /**
  * Soft delete (deactivate) a status pill
  */
-export async function deleteStatusPill(organizationId: string, pillId: string): Promise<void> {
+export async function deleteStatusPill(organizationId: string, pillId: string, executor: typeof db | import('../operations').StaffOperationTransaction = db): Promise<void> {
   // Load existing pill to verify org ownership
-  const [existing] = await db
+  const [existing] = await executor
     .select()
     .from(orderStatusPills)
     .where(and(eq(orderStatusPills.id, pillId), eq(orderStatusPills.organizationId, organizationId)))
@@ -303,7 +311,7 @@ export async function deleteStatusPill(organizationId: string, pillId: string): 
   }
 
   // Check if any orders are using this pill
-  const [ordersUsingPill] = await db
+  const [ordersUsingPill] = await executor
     .select({ count: sql<number>`count(*)::int` })
     .from(orders)
     .where(
@@ -318,7 +326,7 @@ export async function deleteStatusPill(organizationId: string, pillId: string): 
   }
 
   // Soft delete by setting is_active = false
-  await db
+  await executor
     .update(orderStatusPills)
     .set({ isActive: false, updatedAt: sql`now()` })
     .where(eq(orderStatusPills.id, pillId));
@@ -327,9 +335,9 @@ export async function deleteStatusPill(organizationId: string, pillId: string): 
 /**
  * Set a pill as the default for its state scope
  */
-export async function setDefaultPill(organizationId: string, pillId: string): Promise<OrderStatusPill> {
+export async function setDefaultPill(organizationId: string, pillId: string, executor: typeof db | import('../operations').StaffOperationTransaction = db): Promise<OrderStatusPill> {
   // Load existing pill to verify org ownership and get state scope
-  const [existing] = await db
+  const [existing] = await executor
     .select()
     .from(orderStatusPills)
     .where(and(eq(orderStatusPills.id, pillId), eq(orderStatusPills.organizationId, organizationId)))
@@ -340,7 +348,7 @@ export async function setDefaultPill(organizationId: string, pillId: string): Pr
   }
 
   // Unset other defaults in the same state scope
-  await db
+  await executor
     .update(orderStatusPills)
     .set({ isDefault: false, updatedAt: sql`now()` })
     .where(
@@ -352,7 +360,7 @@ export async function setDefaultPill(organizationId: string, pillId: string): Pr
     );
 
   // Set this pill as default
-  const [updated] = await db
+  const [updated] = await executor
     .update(orderStatusPills)
     .set({ isDefault: true, updatedAt: sql`now()` })
     .where(eq(orderStatusPills.id, pillId))
@@ -400,13 +408,16 @@ export async function assignOrderStatusPill(args: {
   reason?: string | null;
   metadata?: Record<string, unknown>;
   scheduleProductionJobs?: boolean;
-}): Promise<{ eventId: string | null; statusPill: OrderStatusPill | null; openCountChanged: boolean }> {
+}, transaction?: import('../operations').StaffOperationTransaction): Promise<{ eventId: string | null; statusPill: OrderStatusPill | null; openCountChanged: boolean }> {
   const {
     organizationId, orderId, statusPillId, statusPillKey, statusPillValue, actorUserId, actorUserName,
     source = 'user', reason = null, metadata = {}, scheduleProductionJobs = true,
   } = args;
 
-  const change = await db.transaction(async (tx) => {
+  // Caller-owned transactions are used for workflow mappings only. The manual
+  // production scheduler below is intentionally not a transactional adapter.
+  if (transaction && scheduleProductionJobs) throw new Error('Transactional pill assignment requires scheduling to be disabled');
+  const assign = async (tx: import('../operations').StaffOperationTransaction) => {
     const [order] = await tx
       .select()
       .from(orders)
@@ -463,7 +474,10 @@ export async function assignOrderStatusPill(args: {
 
     const previousIdentity = order.statusPillId ?? previousPill?.id ?? (previousPillValue ? `legacy:${previousPillValue}` : null);
     const sameAssignment = previousIdentity === (targetPill?.id ?? null);
-    const context = { previousPill, targetPill, currentState, previousPillValue, nextPillValue, shouldScheduleProductionJobs };
+    const openCountChanged = !sameAssignment &&
+      isCanonicalOpenOrder({ state: currentState, statusPillKey: previousPill?.key, statusPillValue: previousPillValue }) !==
+      isCanonicalOpenOrder({ state: currentState, statusPillKey: targetPill?.key, statusPillValue: nextPillValue });
+    const context = { previousPill, targetPill, currentState, previousPillValue, nextPillValue, shouldScheduleProductionJobs, openCountChanged };
     // Serialize with closure so late billing events cannot replace Closed.
     if (order.state === 'closed' && targetPill?.key !== 'closed') {
       return { ...context, eventId: null, blocked: true };
@@ -491,21 +505,26 @@ export async function assignOrderStatusPill(args: {
       }))
       .returning({ id: orderStatusEvents.id });
     if (!event) throw new Error('Failed to record status pill change event');
-    const notificationDueAt = await scheduleOrderStatusNotifications(tx, organizationId, orderId, event.id);
-    return { ...context, eventId: event.id, blocked: false, notificationDueAt };
-  });
-
-  if ('notificationDueAt' in change && change.notificationDueAt) {
-    const { wakeBulkInvoiceEmailQueueWorker } = await import('./invoiceBulkEmailQueue.service');
-    wakeBulkInvoiceEmailQueueWorker();
-  }
+    await scheduleOrderStatusNotifications(tx, organizationId, orderId, event.id);
+    if (openCountChanged) recordOperationalDependency({ organizationId, dependencies: ['orders.open'], entityId: orderId,
+      origin: source === 'user' ? 'staff' : source === 'automation' ? 'worker' : 'system', correlationId: event.id });
+    const readyPill = (value: string | null) => {
+      if (['canceled', 'closed', 'production_complete'].includes(String(currentState)) ||
+          ['shipped', 'delivered'].includes(String(order.fulfillmentStatus ?? '').toLowerCase())) return false;
+      return ['complete', 'fulfillment complete'].includes(String(value ?? order.status ?? currentState).toLowerCase());
+    };
+    if (readyPill(previousPillValue) !== readyPill(nextPillValue)) recordOperationalDependency({
+      organizationId, dependencies: ['invoices.ready'], entityId: orderId,
+      origin: source === 'user' ? 'staff' : source === 'automation' ? 'worker' : 'system', correlationId: event.id,
+    });
+    return { ...context, eventId: event.id, blocked: false };
+  };
+  const change = transaction ? await assign(transaction) : await withOperationalEventScope(() => db.transaction(assign));
 
   const { previousPill, targetPill, currentState, previousPillValue, nextPillValue, shouldScheduleProductionJobs } = change;
   if (change.blocked) return { eventId: null, statusPill: previousPill ?? null, openCountChanged: false };
 
-  const openCountChanged = Boolean(change.eventId) &&
-    isCanonicalOpenOrder({ state: currentState, statusPillKey: previousPill?.key, statusPillValue: previousPillValue }) !==
-    isCanonicalOpenOrder({ state: currentState, statusPillKey: targetPill?.key, statusPillValue: nextPillValue });
+  const openCountChanged = Boolean(change.eventId) && change.openCountChanged;
 
   if (shouldScheduleProductionJobs) {
     const [{ scheduleOrderLineItemsForProduction }, { loadProductionLineItemStatusRulesForOrganization, appendEvent }] =
@@ -525,7 +544,7 @@ export async function assignOrderStatusPill(args: {
   // Keep the human-readable audit ledger aligned with the durable event stream.
   if (change.eventId) {
     try {
-      await db.insert(orderAuditLog).values({
+      await (transaction ?? db).insert(orderAuditLog).values({
       orderId,
       userId: actorUserId,
       userName: actorUserName || 'System',
@@ -547,6 +566,7 @@ export async function assignOrderStatusPill(args: {
       },
       });
     } catch (auditError) {
+      if (transaction) throw auditError;
       console.error('[OrderStatusPillService] Failed to create audit log:', auditError);
       // Don't fail the assignment if audit fails
     }

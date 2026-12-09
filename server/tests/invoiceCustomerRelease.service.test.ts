@@ -21,11 +21,12 @@ const database: any = {
         : [{ paymentTerms: 'due_on_receipt' }],
     }; return q;
   },
-  update: () => ({ set: (patch: any) => ({ where: async (where: any) => {
+  update: () => ({ set: (patch: any) => ({ where: (where: any) => ({ returning: async () => {
     const params = dialect.sqlToQuery(where).params;
     expect(params).toContain(invoice.organizationId); expect(params).toContain(invoice.id);
     updates.push(patch); Object.assign(invoice, patch);
-  } }) }),
+    return [{ ...invoice }];
+  } }) }) }),
   insert: () => ({ values: async (event: any) => { audits.push(event); } }),
 };
 jest.unstable_mockModule('../db', () => ({ db: database }));
@@ -72,7 +73,7 @@ function app(role = 'owner', preview = false, withPermission = true) {
   const app = express();
   registerInvoiceCustomerReleaseRoutes(app, {
     isAuthenticated: (req: any, _res, next) => { req.user = { id: 'operator' }; next(); },
-    tenantContext: (req: any, _res, next) => { req.organizationId = 'org'; req.staffPortalPreview = preview; next(); },
+    tenantContext: (req: any, _res, next) => { req.organizationId = 'org'; req.orgRole = role; req.staffPortalPreview = preview; next(); },
     ...(withPermission ? { requireOrgOwnerAdmin: (_req: any, res: any, next: any) => ['owner', 'admin'].includes(role) ? next() : res.sendStatus(403) } : {}),
   }); return app;
 }
@@ -88,8 +89,17 @@ test('preview and missing permission middleware fail closed', async () => {
 });
 test('list/detail release endpoint is idempotent and ignores body approval/queue injection', async () => {
   const server = app('admin');
+  const { staffOperationsFor } = await import('../operations');
+  const registry = staffOperationsFor(server);
+  const invoked = jest.spyOn(registry, 'execute');
+  const actor = { organizationId: 'org', userId: 'operator', permissions: [], organizationRole: 'admin' };
+  const preview = await registry.preview('invoices.releaseToCustomer', actor, { invoiceId: 'invoice' });
+  expect(preview.preview.details).toMatchObject({ customerId: 'customer', alreadyReleased: false });
+  expect(updates).toHaveLength(0);
+  await expect(registry.preview('invoices.releaseToCustomer', { ...actor, organizationRole: 'member' }, { invoiceId: 'invoice' })).rejects.toThrow();
   expect((await request(server).post('/api/invoices/invoice/release-to-customer').send({ accountingApprovedAt: 'now', qbSyncStatus: 'pending' })).status).toBe(200);
   expect((await request(server).post('/api/invoices/invoice/release-to-customer')).body.data.alreadyReleased).toBe(true);
   expect(invoice.accountingApprovedAt).toBeNull(); expect(invoice.qbSyncStatus).toBe('not_synced');
   expect(audits).toHaveLength(1);
+  expect(invoked).toHaveBeenCalledTimes(2);
 });

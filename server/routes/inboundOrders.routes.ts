@@ -1,4 +1,4 @@
-import { InboundParseDeadline, InboundParseFailure } from '../services/inboundOrders/inboundParseDeadline';
+import { InboundParseFailure } from '../services/inboundOrders/inboundParseDeadline';
 /**
  * inboundOrders.routes.ts
  *
@@ -7,7 +7,15 @@ import { InboundParseDeadline, InboundParseFailure } from '../services/inboundOr
  * and quote draft conversion. Order conversion, production, and automation stay out of scope here.
  */
 
-import crypto from "crypto";
+import { inboundGmailSetup, type GmailSetup } from '../operations/gmailSetup';
+import { startGmailBrowserState, consumeGmailBrowserState } from '../services/gmailBrowserState';
+import { staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
+import { db } from '../db';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { resolveInboundDownload } from '../services/inboundOrders/inboundDownload';
+import { mountInboundReviewWorkflows } from '../services/inboundOrders/inboundReviewWorkflows';
+import { mountInboundStagedWork } from '../services/inboundOrders/inboundStagedWork';
+import { registerInboundStaffOperations, inboundCustomerCreateFields, takeInboundIgnoreDetail } from '../services/inboundOrders/inboundStaffOperations';
 import { inboundEmailProcessingRepository } from "../storage/inboundEmailProcessing.repo";
 import { InboundEvidenceConflictError } from "../services/inboundOrders/inboundEmailEvidenceFingerprint";
 import fsPromises from "fs/promises";
@@ -37,11 +45,10 @@ import {
   normalizeInboundOrderStatusForStorage,
 } from "@shared/inboundOrdersApi";
 import type { InboundEmailIgnoreRule, InboundEmailTrustRule } from "@shared/schema";
-import { InboundEmailImportRepository, isInboundImportRecoveryEnabled } from "../storage/inboundEmailImport.repo";
+import { InboundEmailImportRepository } from "../storage/inboundEmailImport.repo";
 import { getInboundGmailRedirectUri, getEmailSettingsRedirectUrl } from "../lib/inboundGmailOAuthUrls";
-import { gmailAcknowledgementRollout } from '../services/inboundOrders/inboundGmailAcknowledgementPolicy';
 import { GMAIL_MODIFY_SCOPE } from '@shared/inboundGmailAcknowledgement';
-import { inboundGmailAcknowledgementRepository, isGmailAcknowledgementEnabled } from '../storage/inboundGmailAcknowledgement.repo';
+import { inboundGmailAcknowledgementRepository } from '../storage/inboundGmailAcknowledgement.repo';
 import { inboundAttachmentClassificationRuleMatchTypeSchema } from "@shared/schema";
 import { inboundAttachmentClassificationValues } from "@shared/inboundAttachmentClassification";
 import {
@@ -91,11 +98,6 @@ const archiveUploadSchema = z.object({
   expectedEvidenceFingerprint: z.string().min(1).max(100),
   role: z.enum(["artwork", "po", "reference", "other"]),
 });
-const archiveResolutionSchema = z.object({
-  expectedEvidenceFingerprint: z.string().min(1).max(100),
-  fileIds: z.array(z.string().uuid()).min(1).max(100),
-  contentsReviewed: z.literal(true),
-});
 const archiveInspectSchema = z.object({ expectedEvidenceFingerprint: z.string().min(1).max(100) });
 const archiveImportSchema = archiveInspectSchema.extend({
   archiveSha256: z.string().regex(/^[a-f0-9]{64}$/),
@@ -111,7 +113,8 @@ function readArchiveUpload(req: any): Promise<{ fields: Record<string, string>; 
     const fields: Record<string, string> = {};
     const chunks: Buffer[] = [];
     let filename = "", mimeType = "", oversized = false, unexpectedFile = false;
-    parser.on("field", (name, value) => { if (name === "role" || name === "expectedEvidenceFingerprint") fields[name] = value; });
+    parser.on("field", (name, value, info) => { if ((name !== "role" && name !== "expectedEvidenceFingerprint") || Object.hasOwn(fields,name) || info.valueTruncated) unexpectedFile=true; else fields[name]=value; });
+    parser.on("fieldsLimit", () => { unexpectedFile=true; });
     parser.on("file", (name, stream, info) => {
       if (name !== "file") unexpectedFile = true;
       filename = info.filename; mimeType = info.mimeType;
@@ -200,21 +203,6 @@ const decisionFlagResolutionSchema = z.object({
   decisionNote: z.string().trim().max(2000).optional().nullable(),
 });
 
-const inboundCustomerSearchQuerySchema = z.object({
-  search: z.string().trim().max(255).optional(),
-  limit: z.coerce.number().int().min(1).max(50).default(20),
-});
-
-const inboundContactSearchQuerySchema = z.object({
-  customerId: z.string().trim().min(1).optional(),
-  search: z.string().trim().max(255).optional(),
-  limit: z.coerce.number().int().min(1).max(50).default(20),
-});
-
-const inboundProductSearchQuerySchema = z.object({
-  search: z.string().trim().max(255).optional(),
-  limit: z.coerce.number().int().min(1).max(50).default(20),
-});
 
 const customerMatchSchema = z.object({
   customerId: z.string().trim().min(1).optional().nullable(),
@@ -225,24 +213,12 @@ const customerMatchSchema = z.object({
   path: ["customerId"],
 });
 
-const inboundCustomerCreateSchema = z.object({
-  companyName: z.string().trim().min(1).max(255),
-  customerEmail: z.string().trim().email().optional().nullable(),
-  customerPhone: z.string().trim().max(80).optional().nullable(),
-  contactFirstName: z.string().trim().max(120).optional().nullable(),
-  contactLastName: z.string().trim().max(120).optional().nullable(),
-  contactEmail: z.string().trim().email().optional().nullable(),
-  contactPhone: z.string().trim().max(80).optional().nullable(),
-  staffNote: z.string().trim().max(2000).optional().nullable(),
-});
+const inboundCustomerCreateSchema = inboundCustomerCreateFields;
 
 const inboundEmailPullLatestSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional(),
 });
 
-const inboundEmailPullDiagnosticsQuerySchema = z.object({
-  subject: z.string().trim().max(500).optional(),
-});
 
 const inboundEmailMailboxParamsSchema = z.object({
   id: z.string().trim().min(1),
@@ -291,78 +267,6 @@ const inboundEmailReprocessActionSchema = z.object({
   action: z.enum(["reprocess_email", "backfill_attachments", "rerun_trust_attachment_download"]),
 });
 
-const inboundGmailStartQuerySchema = z.object({
-  reconnectMailboxId: z.string().trim().min(1).optional(),
-});
-
-type InboundGmailOAuthState = {
-  organizationId: string;
-  reconnectMailboxId?: string | null;
-  actorUserId?: string | null;
-};
-
-function base64UrlEncode(value: string): string {
-  return Buffer.from(value, "utf8").toString("base64url");
-}
-
-function base64UrlDecode(value: string): string {
-  return Buffer.from(value, "base64url").toString("utf8");
-}
-
-function buildInboundGmailOAuthState(payload: InboundGmailOAuthState): string {
-  const secret = String(process.env.SESSION_SECRET || "").trim();
-  if (!secret) throw new Error("SESSION_SECRET is not configured");
-  const ts = Date.now();
-  const encodedPayload = base64UrlEncode(JSON.stringify(payload));
-  const signature = crypto
-    .createHmac("sha256", secret)
-    .update(`${encodedPayload}:${ts}`)
-    .digest("hex")
-    .slice(0, 32);
-  return `inbound_gmail:${encodedPayload}:${ts}:${signature}`;
-}
-
-function parseInboundGmailOAuthState(state: string | undefined | null): InboundGmailOAuthState | null {
-  if (!state || typeof state !== "string") return null;
-  const parts = state.split(":");
-  if (parts.length !== 4) return null;
-  const [prefix, encodedPayload, tsRaw, signature] = parts;
-  if (prefix !== "inbound_gmail" || !encodedPayload) return null;
-
-  const ts = Number(tsRaw);
-  if (!Number.isFinite(ts) || ts <= 0) return null;
-  const ageMs = Date.now() - ts;
-  if (ageMs < 0 || ageMs > 30 * 60 * 1000) {
-    console.warn("[Inbound Gmail OAuth] State token expired", { ageSeconds: Math.round(ageMs / 1000) });
-    return null;
-  }
-
-  const secret = String(process.env.SESSION_SECRET || "").trim();
-  if (!secret) return null;
-
-  const expected = crypto
-    .createHmac("sha256", secret)
-    .update(`${encodedPayload}:${ts}`)
-    .digest("hex")
-    .slice(0, 32);
-  if (!/^[a-f0-9]{32}$/.test(signature) || !crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature))) {
-    console.warn("[Inbound Gmail OAuth] State token signature mismatch");
-    return null;
-  }
-
-  try {
-    const parsed = JSON.parse(base64UrlDecode(encodedPayload));
-    if (!parsed?.organizationId || typeof parsed.organizationId !== "string") return null;
-    return {
-      organizationId: parsed.organizationId,
-      reconnectMailboxId: typeof parsed.reconnectMailboxId === "string" ? parsed.reconnectMailboxId : null,
-      actorUserId: typeof parsed.actorUserId === "string" ? parsed.actorUserId : null,
-    };
-  } catch {
-    return null;
-  }
-}
-
 function assertOwnerOrAdmin(req: any, res: any): boolean {
   if (!hasAdminOrOwnerOperationalRole(String(req.actorOrgRole ?? req.orgRole ?? ""))) {
     res.status(403).json({ success: false, message: "Only owners and admins can manage inbound mailboxes" });
@@ -389,13 +293,6 @@ function formatInboundEmailTrustRule(rule: InboundEmailTrustRule) {
   };
 }
 
-function stripDiagnosticSecrets(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stripDiagnosticSecrets);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
-    .filter(([key]) => !/(auth|token|secret|credential|password)/i.test(key))
-    .map(([key, entry]) => [key, stripDiagnosticSecrets(entry)]));
-}
 
 export function registerInboundOrderRoutes(
   app: Express,
@@ -425,46 +322,61 @@ export function registerInboundOrderRoutes(
 
   const importRepository = middleware.inboundEmailImportRepository ?? new InboundEmailImportRepository();
   const acknowledgements = middleware.inboundGmailAcknowledgementRepository ?? inboundGmailAcknowledgementRepository;
+  registerInboundStaffOperations(app, {service, parsing:parsingService, imports:importRepository,ingestion:emailIngestionService, acknowledgements, repository:eventRepository,processing:processingRepository,settings:emailSettingsService, mailboxes:emailMailboxSettingsService});
+  const operations = staffOperationsFor(app);
+  operations.register(inboundGmailSetup);
+  const reviewWorkflows=mountInboundReviewWorkflows(app,service);
+  const staged=mountInboundStagedWork(app,emailIngestionService,service,parsingService,eventRepository);
+  const historyInput = (query: Record<string, unknown>) => ({ ...query,
+    ...(query.history === 'true' ? {history:true} : query.history === 'false' ? {history:false} : {}) });
+  // A browser click already expresses staff intent. Validate against the same live state
+  // as GO inside the writer transaction, without giving browser requests an AI grant.
+  const write = async (id:string,req:any,input:unknown) => {
+    const actor=staffActorFromRequest(req);
+    await operations.preview(id,actor,input);
+    return withOperationalEventScope(()=>db.transaction(async tx=>{
+      await operations.preview(id,actor,input,tx);
+      return operations.execute(id,actor,input,tx);
+    },{isolationLevel:'serializable'}),{origin:'staff'});
+  };
   app.get('/api/inbound-orders/gmail-acknowledgements/overview', isAuthenticated, tenantContext, async (req: any, res) => {
     if (!assertInternalUser(req,res)) return;
     const organizationId = getRequestOrganizationId(req);
     if (!organizationId) return res.status(400).json({message:'Missing organization context'});
-    try { res.json({ rollout: gmailAcknowledgementRollout(organizationId), mailboxes: await acknowledgements.mailboxSummaries(organizationId) }); }
-    catch { res.status(503).json({message:'Gmail activation status is unavailable. Mailbox preferences and pending updates are unchanged.'}); }
+    try { res.json(await operations.read('inbound.acknowledgement_overview',staffActorFromRequest(req),req.query)); }
+    catch (error) { res.status(error instanceof StaffOperationError?error.status:503).json({message:'Gmail activation status is unavailable. Mailbox preferences and pending updates are unchanged.'}); }
   });
   app.get('/api/inbound-orders/gmail-acknowledgements', isAuthenticated, tenantContext, async (req: any, res) => {
     if (!assertInternalUser(req,res)) return;
     const organizationId=getRequestOrganizationId(req);
     if (!organizationId) return res.status(400).json({message:'Missing organization context'});
     try {
-      const summaries = await acknowledgements.mailboxSummaries(organizationId);
-      const counts = summaries.reduce((total, item) => ({ pending: total.pending + item.pendingCount, failed: total.failed + item.failedCount }), { pending: 0, failed: 0 });
-      res.json({enabled:isGmailAcknowledgementEnabled(organizationId),rollout:gmailAcknowledgementRollout(organizationId),counts,jobs: req.query.history === 'true' ? await acknowledgements.list(organizationId, true) : await acknowledgements.list(organizationId)});}
-    catch {res.status(503).json({message:'Gmail update status is unavailable. Committed Orders are unchanged.'});}
+      res.json(await operations.read('inbound.acknowledgements',staffActorFromRequest(req),historyInput(req.query)));}
+    catch(error){res.status(error instanceof StaffOperationError?error.status:503).json({message:'Gmail update status is unavailable. Committed Orders are unchanged.'});}
   });
   app.post('/api/inbound-orders/gmail-acknowledgements/:jobId/retry', isAuthenticated, tenantContext, async (req: any, res) => {
     if (!assertInternalUser(req,res)) return;
     const organizationId=getRequestOrganizationId(req),actorUserId=getUserId(req.user);
     if (!organizationId||!actorUserId) return res.status(401).json({message:'Missing staff or organization context'});
-    try {await acknowledgements.retry(organizationId,String(req.params.jobId),actorUserId);res.json({success:true});}
-    catch(error){res.status(error instanceof InboundEvidenceConflictError?409:503).json({message:'Gmail retry could not be queued. Refresh its state; the Order is unchanged.'});}
+    try {const data=await write('inbound.retry_acknowledgement',req,{...req.body,jobId:req.params.jobId});res.json({success:true,data});}
+    catch(error){res.status(error instanceof StaffOperationError?error.status:error instanceof InboundEvidenceConflictError?409:503).json({message:'Gmail retry could not be queued. Refresh its state; the Order is unchanged.'});}
   });
   app.get('/api/inbound-orders/email-imports', isAuthenticated, tenantContext, async (req: any, res) => {
     if (!assertInternalUser(req, res)) return;
     const organizationId = getRequestOrganizationId(req);
     if (!organizationId) return res.status(400).json({ message: 'Missing organization context' });
-    try { res.json({ success: true, data: { enabled: isInboundImportRecoveryEnabled(organizationId), jobs: await importRepository.list(organizationId, req.query.history === 'true') } }); }
-    catch { res.status(503).json({ message: 'Import recovery status is unavailable. Source identities are retained.' }); }
+    try { res.json({success:true,data:await operations.read('inbound.imports',staffActorFromRequest(req),historyInput(req.query))}); }
+    catch(error) { res.status(error instanceof StaffOperationError?error.status:503).json({ message: 'Import recovery status is unavailable. Source identities are retained.' }); }
   });
   app.post('/api/inbound-orders/email-imports/:jobId/retry', isAuthenticated, tenantContext, async (req: any, res) => {
     if (!assertInternalUser(req, res)) return;
     const organizationId = getRequestOrganizationId(req), actorUserId = getUserId(req.user);
     if (!organizationId || !actorUserId) return res.status(401).json({ message: 'Missing tenant or staff identity' });
     try {
-      await importRepository.retry(organizationId, String(req.params.jobId), actorUserId);
-      res.json({ success: true });
+      const data=await write('inbound.retry_import',req,{...req.body,jobId:req.params.jobId});
+      res.json({ success: true,data });
     } catch (error) {
-      res.status(error instanceof InboundEvidenceConflictError ? 409 : 503).json({ message: 'Import retry could not be queued. Refresh its state before trying again.' });
+      res.status(error instanceof StaffOperationError?error.status:error instanceof InboundEvidenceConflictError ? 409 : 503).json({ message: 'Import retry could not be queued. Refresh its state before trying again.' });
     }
   });
 
@@ -475,9 +387,10 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
 
-      const settings = await emailSettingsService.getSettings(organizationId);
+      const settings = await operations.read('inbound.email_settings',staffActorFromRequest(req),req.query);
       res.json({ success: true, data: settings });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       if (error?.statusCode === 404) {
         return res.status(404).json({ success: false, message: "Organization not found" });
       }
@@ -507,14 +420,10 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: "User ID not found" });
 
-      const input = inboundEmailPullLatestSchema.parse(req.body ?? {});
-      const result = await emailIngestionService.pullLatestEmails({
-        organizationId,
-        actorUserId,
-        limit: input.limit,
-      });
-
-      res.json({ success: true, data: result });
+      const {submissionIds}=await write('inbound.pull_latest',req,req.body??{}) as {submissionIds:string[]};
+      const result=await emailIngestionService.staffPullResult(organizationId,submissionIds);
+      if(!result)return res.status(202).json({success:true,data:{pending:true,submissionIds}});
+      res.json({success:true,data:result});
     } catch (error: any) {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ success: false, message: fromZodError(error).message });
@@ -523,6 +432,9 @@ export function registerInboundOrderRoutes(
       if (error instanceof InboundEmailIngestionError) {
         return res.status(error.statusCode).json({ success: false, code: error.code, message: error.message });
       }
+
+      if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
+      if(error instanceof InboundEvidenceConflictError)return res.status(409).json({success:false,message:error.message});
 
       if (error?.statusCode === 404) {
         return res.status(404).json({ success: false, message: "Organization not found" });
@@ -541,23 +453,12 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
 
-      const input = inboundEmailPullDiagnosticsQuerySchema.parse(req.query ?? {});
-      const diagnostics = await service.getEmailPullDiagnostics({
-        organizationId,
-        subject: input.subject ?? null,
-      });
-      if (input.subject && typeof emailIngestionService.getGmailPayloadDiagnosticsForSubject === "function") {
-        (diagnostics as any).subjectSearch.gmailPayloadDiagnostics = await emailIngestionService.getGmailPayloadDiagnosticsForSubject({
-          organizationId,
-          subject: input.subject,
-          limit: 3,
-        });
-      }
-      res.json({ success: true, data: stripDiagnosticSecrets(diagnostics) });
+      res.json({success:true,data:await operations.read('inbound.pull_diagnostics',staffActorFromRequest(req),req.query)});
     } catch (error: any) {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ success: false, message: fromZodError(error).message });
       }
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error loading inbound email pull diagnostics:", error);
       res.status(500).json({ success: false, message: "Failed to load inbound email pull diagnostics" });
     }
@@ -570,10 +471,9 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
 
-      const mailboxes = (await emailMailboxSettingsService.listMailboxes(organizationId))
-        .map((mailbox) => inboundEmailMailboxViewSchema.parse(mailbox));
-      res.json({ success: true, data: { mailboxes } });
+      res.json({success:true,data:await operations.read('inbound.mailboxes',staffActorFromRequest(req),req.query)});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Error listing inbound email mailboxes:", error);
       res.status(500).json({ success: false, message: "Failed to list inbound email mailboxes" });
     }
@@ -792,11 +692,14 @@ export function registerInboundOrderRoutes(
   });
 
   app.get("/api/inbound-orders/email/mailboxes/gmail/start", isAuthenticated, tenantContext, async (req: any, res) => {
-    res.set("Cache-Control", "no-store");
+    res.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer'});
     try {
       if (!assertInternalUser(req, res)) return;
       if (!assertOwnerOrAdmin(req, res)) return;
 
+      const actor=staffActorFromRequest(req);
+      const setup=await operations.read(inboundGmailSetup.id,actor,req.query) as GmailSetup;
+      if(req.get('X-PH-Gmail-Consent')!=='start') return res.json({success:true,data:setup});
       const clientId = process.env.GOOGLE_CLIENT_ID;
       const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
       if (!clientId || !clientSecret) {
@@ -806,16 +709,8 @@ export function registerInboundOrderRoutes(
         });
       }
 
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
-
-      const query = inboundGmailStartQuerySchema.parse(req.query ?? {});
       const redirectUri = getInboundGmailRedirectUri(req);
-      const state = buildInboundGmailOAuthState({
-        organizationId,
-        reconnectMailboxId: query.reconnectMailboxId ?? null,
-        actorUserId: getUserId(req.user) ?? null,
-      });
+      const state = await startGmailBrowserState(req.sessionID,actor,setup);
 
       const oauth2Client = new google.auth.OAuth2(clientId, clientSecret, redirectUri);
       const url = oauth2Client.generateAuthUrl({
@@ -836,6 +731,7 @@ export function registerInboundOrderRoutes(
       }
 
       console.warn("[Inbound Gmail OAuth] start_failed");
+      if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
       res.status(503).json({ success: false, message: "Inbound Gmail connection could not start. Check this environment's callback URL and OAuth configuration." });
     }
   });
@@ -856,7 +752,7 @@ export function registerInboundOrderRoutes(
     if (!query.success) return failed("invalid_callback");
     const { code, state, error: oauthError } = query.data;
 
-    const parsed = parseInboundGmailOAuthState(state);
+    const parsed = await consumeGmailBrowserState('inbound',req,state).catch(()=>null);
     if (!parsed) {
       return failed("invalid_state");
     }
@@ -930,14 +826,7 @@ export function registerInboundOrderRoutes(
       if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
 
       const { id } = inboundEmailMailboxParamsSchema.parse(req.params);
-      const input = inboundEmailMailboxUpdateSchema.parse(req.body ?? {});
-      let updated = input.enabled !== undefined
-        ? await emailMailboxSettingsService.updateMailboxEnabled(organizationId, id, input.enabled)
-        : null;
-      if (input.settings) {
-        updated = await emailMailboxSettingsService.updateMailboxSettings(organizationId, id, input.settings);
-      }
-      const mailbox = inboundEmailMailboxViewSchema.parse(updated);
+      const mailbox=await write('inbound.configure_mailbox',req,{...req.body,mailboxId:id});
       res.json({ success: true, data: mailbox });
     } catch (error: any) {
       if (error instanceof z.ZodError) {
@@ -947,6 +836,7 @@ export function registerInboundOrderRoutes(
         return res.status(404).json({ success: false, message: "Inbound mailbox not found" });
       }
 
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error updating inbound email mailbox:", error);
       res.status(500).json({ success: false, message: "Failed to update inbound email mailbox" });
     }
@@ -961,9 +851,7 @@ export function registerInboundOrderRoutes(
       if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
 
       const { id } = inboundEmailMailboxParamsSchema.parse(req.params);
-      const mailbox = inboundEmailMailboxViewSchema.parse(
-        await emailMailboxSettingsService.setDefaultMailbox(organizationId, id),
-      );
+      const mailbox=await write('inbound.set_default_mailbox',req,{...req.body,mailboxId:id});
       res.json({ success: true, data: mailbox });
     } catch (error: any) {
       if (error instanceof z.ZodError) {
@@ -973,6 +861,7 @@ export function registerInboundOrderRoutes(
         return res.status(404).json({ success: false, message: "Inbound mailbox not found" });
       }
 
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error setting default inbound email mailbox:", error);
       res.status(500).json({ success: false, message: "Failed to set default inbound email mailbox" });
     }
@@ -987,7 +876,7 @@ export function registerInboundOrderRoutes(
       if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
 
       const { id } = inboundEmailMailboxParamsSchema.parse(req.params);
-      const result = await emailMailboxSettingsService.deleteMailbox(organizationId, id);
+      const result=await write('inbound.delete_mailbox',req,{...req.body,mailboxId:id});
       res.json({ success: true, data: result });
     } catch (error: any) {
       if (error instanceof z.ZodError) {
@@ -1000,6 +889,7 @@ export function registerInboundOrderRoutes(
       if (error?.code === '23503' || error?.cause?.code === '23503') {
         return res.status(409).json({success:false,message:'This mailbox has retained workflow history. Disable it to pause access; deleting retained Gmail update history requires deliberate reconciliation.'});
       }
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error deleting inbound email mailbox:", error);
       res.status(500).json({ success: false, message: "Failed to delete inbound email mailbox" });
     }
@@ -1048,12 +938,7 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const query = inboundCustomerSearchQuerySchema.parse(req.query);
-      const customers = await service.searchCustomers({
-        organizationId,
-        search: query.search ?? null,
-        limit: query.limit,
-      });
+      const customers = await operations.read('inbound.customer_search',staffActorFromRequest(req),req.query);
 
       res.json({ success: true, data: customers });
     } catch (error) {
@@ -1061,6 +946,7 @@ export function registerInboundOrderRoutes(
         return res.status(400).json({ message: fromZodError(error).message });
       }
 
+      if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Error searching inbound customer matches:", error);
       res.status(500).json({ message: "Failed to search inbound customer matches" });
     }
@@ -1073,13 +959,7 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const query = inboundContactSearchQuerySchema.parse(req.query);
-      const contacts = await service.searchCustomerContacts({
-        organizationId,
-        customerId: query.customerId ?? null,
-        search: query.search ?? null,
-        limit: query.limit,
-      });
+      const contacts = await operations.read('inbound.contact_search',staffActorFromRequest(req),req.query);
 
       res.json({ success: true, data: contacts });
     } catch (error) {
@@ -1091,6 +971,7 @@ export function registerInboundOrderRoutes(
         return res.status(error.statusCode).json({ message: error.message });
       }
 
+      if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Error searching inbound contact matches:", error);
       res.status(500).json({ message: "Failed to search inbound contact matches" });
     }
@@ -1103,12 +984,7 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const query = inboundProductSearchQuerySchema.parse(req.query);
-      const products = await service.searchProducts({
-        organizationId,
-        search: query.search ?? null,
-        limit: query.limit,
-      });
+      const products = await operations.read('inbound.product_search',staffActorFromRequest(req),req.query);
 
       res.json({ success: true, data: products });
     } catch (error) {
@@ -1116,6 +992,7 @@ export function registerInboundOrderRoutes(
         return res.status(400).json({ message: fromZodError(error).message });
       }
 
+      if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Error searching inbound product catalog:", error);
       res.status(500).json({ message: "Failed to search inbound product catalog" });
     }
@@ -1152,10 +1029,7 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const pricingReviewJson = await service.priceReviewLine({
-        organizationId,
-        lineItem: req.body?.lineItem ?? null,
-      });
+      const pricingReviewJson = await operations.read('inbound.line_pricing',staffActorFromRequest(req),req.body??{});
 
       res.json({ success: true, data: { pricingReviewJson } });
     } catch (error) {
@@ -1166,6 +1040,7 @@ export function registerInboundOrderRoutes(
         return res.status(error.statusCode).json({ message: error.message });
       }
 
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error pricing inbound review line:", error);
       res.status(500).json({ message: "Failed to calculate inbound review line pricing" });
     }
@@ -1221,6 +1096,11 @@ export function registerInboundOrderRoutes(
     }
   });
 
+  app.post('/api/inbound-orders/:id/submissions/:submissionId/resume',isAuthenticated,tenantContext,async(req:any,res)=>{
+    try{if(!assertInternalUser(req,res))return;const data=await write('inbound.resume_submission',req,{...req.body,inboundRecordId:req.params.id,submissionId:req.params.submissionId});return res.status(202).json({success:true,data});}
+    catch(error){return res.status(error instanceof StaffOperationError?error.status:503).json({success:false,message:'Submission could not be resumed.'});}
+  });
+
   app.post("/api/inbound-orders/:id/trust-action", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!assertInternalUser(req, res)) return;
@@ -1231,15 +1111,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: "User ID not found" });
 
-      const input = inboundRecordTrustActionSchema.parse(req.body ?? {});
-      const result = await emailIngestionService.approveRecordTrustAction({
-        organizationId,
-        actorUserId,
-        inboundRecordId: String(req.params.id),
-        action: input.action,
-        note: input.note ?? null,
-        resolveConflict: input.resolveConflict,
-      });
+      const result=await staged.trust(staffActorFromRequest(req),{...req.body,inboundRecordId:req.params.id});
       const detail = await service.getInboundOrder({
         organizationId,
         inboundRecordId: String(req.params.id),
@@ -1267,13 +1139,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ success: false, message: "User ID not found" });
 
-      const input = inboundEmailReprocessActionSchema.parse(req.body ?? {});
-      const result = await emailIngestionService.manuallyReprocessInboundEmailRecord({
-        organizationId,
-        actorUserId,
-        inboundRecordId: String(req.params.id),
-        action: input.action,
-      });
+      const result=await staged.reprocess(staffActorFromRequest(req),{...req.body,inboundRecordId:req.params.id});
       const detail = await service.getInboundOrder({
         organizationId,
         inboundRecordId: String(req.params.id),
@@ -1302,15 +1168,7 @@ export function registerInboundOrderRoutes(
       if (!actorUserId) return res.status(401).json({ success: false, message: "User ID not found" });
 
       const params = inboundAttachmentParamsSchema.parse(req.params);
-      const input = inboundAttachmentTrustActionSchema.parse(req.body ?? {});
-      const file = await emailIngestionService.approveAttachmentTrustAction({
-        organizationId,
-        actorUserId,
-        inboundRecordId: params.id,
-        fileId: params.fileId,
-        action: input.action,
-        note: input.note ?? null,
-      });
+      const file=await staged.fileTrust(staffActorFromRequest(req),{...req.body,inboundRecordId:params.id,fileId:params.fileId});
       res.json({ success: true, data: file });
     } catch (error: any) {
       if (error instanceof z.ZodError) {
@@ -1392,16 +1250,13 @@ export function registerInboundOrderRoutes(
       if (!assertInternalUser(req, res)) return;
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(401).json({ success: false, message: "Organization context is required." });
-      const input = archiveInspectSchema.parse(req.body ?? {});
-      const data = await inboundArchiveResolutionService.inspectArchive({
-        organizationId, inboundRecordId: z.string().uuid().parse(req.params.id),
-        archiveFileId: z.string().uuid().parse(req.params.archiveFileId), ...input,
-      });
+      const data=await operations.read('inbound.inspect_archive',staffActorFromRequest(req),{...req.body,inboundRecordId:req.params.id,archiveFileId:req.params.archiveFileId});
       return res.json({ success: true, data });
     } catch (error: any) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: fromZodError(error).message });
       if (error instanceof InboundEvidenceConflictError) return res.status(409).json({ success: false, message: error.message });
       if (error instanceof InboundZipInspectionError) return res.status(error.statusCode).json({ success: false, message: error.message });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Inbound ZIP inspection failed:", error);
       return res.status(500).json({ success: false, message: "Unable to inspect stored ZIP." });
     }
@@ -1413,11 +1268,7 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       const actorUserId = getUserId(req.user);
       if (!organizationId || !actorUserId) return res.status(401).json({ success: false, message: "Organization and staff identity are required." });
-      const input = archiveImportSchema.parse(req.body ?? {});
-      const data = await inboundArchiveResolutionService.importArchiveEntries({
-        organizationId, actorUserId, inboundRecordId: z.string().uuid().parse(req.params.id),
-        archiveFileId: z.string().uuid().parse(req.params.archiveFileId), ...input,
-      });
+      const data=await staged.archive(staffActorFromRequest(req),{...req.body,inboundRecordId:z.string().uuid().parse(req.params.id),archiveFileId:req.params.archiveFileId});
       return res.json({ success: true, data });
     } catch (error: any) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: fromZodError(error).message });
@@ -1458,15 +1309,12 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       const actorUserId = getUserId(req.user);
       if (!organizationId || !actorUserId) return res.status(401).json({ success: false, message: "Organization and staff identity are required." });
-      const input = archiveResolutionSchema.parse(req.body ?? {});
-      const result = await inboundArchiveResolutionService.resolveArchive({
-        organizationId, actorUserId, inboundRecordId: z.string().uuid().parse(req.params.id),
-        archiveFileId: z.string().uuid().parse(req.params.archiveFileId), ...input,
-      });
+      const result=await write('inbound.resolve_archive',req,{...req.body,inboundRecordId:req.params.id,archiveFileId:req.params.archiveFileId});
       return res.json({ success: true, data: result });
     } catch (error: any) {
       if (error instanceof z.ZodError) return res.status(400).json({ success: false, message: fromZodError(error).message });
       if (error instanceof InboundEvidenceConflictError) return res.status(409).json({ success: false, message: error.message });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Inbound archive resolution failed:", error);
       return res.status(500).json({ success: false, message: "Unable to resolve archive evidence." });
     }
@@ -1478,37 +1326,10 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
       const params = inboundAttachmentParamsSchema.parse(req.params);
-      const file = await eventRepository.getFile(organizationId, params.id, params.fileId);
-      if (!file) return res.status(404).json({ success: false, message: "Inbound attachment not found" });
-      const metadata = file.metadataJson && typeof file.metadataJson === "object" && !Array.isArray(file.metadataJson)
-        ? file.metadataJson as Record<string, unknown>
-        : {};
-      if (!file.fileRecordId || file.status === "rejected" || metadata.attachmentState === "blocked_file_type") {
-        return res.status(409).json({ success: false, code: "PDF_SIZE_UNAVAILABLE", message: "This attachment is not available for PDF size detection." });
-      }
-      if (typeof file.sizeBytes === "number" && file.sizeBytes > 25 * 1024 * 1024) {
-        return res.status(413).json({ success: false, code: "PDF_SIZE_LIMIT", message: "This PDF is too large to scan for page size." });
-      }
-      const result = await inboundPdfSizeAnalysisService.scan({
-        organizationId,
-        inboundRecordId: params.id,
-        file,
-        force: req.body?.force === true,
-        readBytes: async () => {
-          const resolved = await canonicalFileReadResolver.resolveOriginal(file.fileRecordId!);
-          if (resolved.status !== "available" || !resolved.providerConfigId) throw new Error("unavailable");
-          const providerConfig = await storageProviderConfigRepository.getByIdForOrganization(organizationId, resolved.providerConfigId);
-          if (!providerConfig) throw new Error("unavailable");
-          const handle = await storageRegistry.getAdapter(providerConfig.providerType).getDownloadHandle({ providerConfig, objectKey: resolved.objectKey, localPathRef: resolved.localPathRef });
-          const bytes = handle.kind === "local_path"
-            ? await fsPromises.readFile(handle.value)
-            : Buffer.from(await (await fetch(handle.value)).arrayBuffer());
-          return new Uint8Array(bytes);
-        },
-      });
-      const updated = await eventRepository.getFile(organizationId, params.id, params.fileId);
-      res.json({ success: true, data: { analysis: result, file: updated } });
-    } catch (error) {
+      const data=await staged.scan(staffActorFromRequest(req),{...req.body,inboundRecordId:params.id,fileId:params.fileId});res.json({success:true,data});
+    } catch (error:any) {
+      if(error instanceof z.ZodError)return res.status(400).json({success:false,message:'Invalid scan request'});
+      if([404,409,413].includes(error.statusCode))return res.status(error.statusCode).json({success:false,code:error.code,message:error.message});
       console.error("Error scanning inbound PDF size:", error);
       res.status(500).json({ success: false, message: "Unable to scan PDF page size." });
     }
@@ -1521,39 +1342,13 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      const detail = await service.getInboundOrder({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-      });
-      if (!detail) return res.status(404).json({ message: "Inbound order record not found" });
-
-      const file = detail.files.find((candidate) => candidate.id === String(req.params.fileId));
-      if (!file) return res.status(404).json({ message: "Inbound attachment not found" });
-      if (!file.fileRecordId) return res.status(404).json({ message: "Inbound attachment file is not stored" });
-      const metadata = file.metadataJson && typeof file.metadataJson === "object" && !Array.isArray(file.metadataJson)
-        ? file.metadataJson as Record<string, unknown>
-        : {};
-      if (file.status === "rejected" || metadata.attachmentState === "blocked_file_type") {
-        return res.status(409).json({ message: "Inbound attachment is not available for download." });
-      }
-
-      const resolved = await canonicalFileReadResolver.resolveOriginal(file.fileRecordId);
-      if (resolved.status !== "available" || !resolved.providerConfigId) {
-        return res.status(404).json({ message: "Inbound attachment file is unavailable" });
-      }
-
-      const providerConfig = await storageProviderConfigRepository.getByIdForOrganization(organizationId, resolved.providerConfigId);
-      if (!providerConfig) return res.status(404).json({ message: "Inbound attachment storage provider not found" });
+      const {file,original:resolved,providerConfig,filename}=await resolveInboundDownload(service,staffActorFromRequest(req).organizationId,req.params.id,req.params.fileId);
 
       const handle = await storageRegistry.getAdapter(providerConfig.providerType).getDownloadHandle({
         providerConfig,
         objectKey: resolved.objectKey,
         localPathRef: resolved.localPathRef,
       });
-      const filename = (file.sourceFilename || "attachment")
-        .replace(/[\r\n\t\0]/g, " ")
-        .replace(/"/g, "'")
-        .slice(0, 240);
 
       if (handle.kind === "local_path") {
         await fsPromises.access(handle.value, fsPromises.constants.R_OK);
@@ -1568,6 +1363,7 @@ export function registerInboundOrderRoutes(
       res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
       return res.send(Buffer.from(await upstream.arrayBuffer()));
     } catch (error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error downloading inbound order attachment:", error);
       res.status(500).json({ message: "Failed to download inbound attachment" });
     }
@@ -1616,9 +1412,9 @@ export function registerInboundOrderRoutes(
       if (!assertInternalUser(req, res)) return;
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const state = await eventRepository.getEvidenceState(organizationId, String(req.params.id));
-      return res.json({ success: true, data: await processingRepository.view(organizationId, state.record.id, state.fingerprint) });
+      return res.json({success:true,data:await operations.read('inbound.processing',staffActorFromRequest(req),{...req.query,inboundRecordId:req.params.id})});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       if (error instanceof InboundEvidenceConflictError) return res.status(404).json({ message: "Inbound email not found for this organization." });
       if (isMissingInboundSchemaError(error)) return sendInboundSchemaUnavailable(res);
       return res.status(500).json({ message: "Could not load draft preparation status. Source evidence is retained." });
@@ -1641,7 +1437,6 @@ export function registerInboundOrderRoutes(
   });
 
   app.post("/api/inbound-orders/:id/parse", isAuthenticated, tenantContext, async (req: any, res) => {
-    let deadline: InboundParseDeadline | undefined;
     const controller = new AbortController();
     const onClose = () => { if (!res.writableEnded) controller.abort(); };
     res.once("close", onClose);
@@ -1654,94 +1449,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      deadline = new InboundParseDeadline({organizationId,inboundRecordId:String(req.params.id)}, 110_000, controller.signal);
-      const result = await deadline.run('parse_request', () => parsingService.parseInboundOrderRecord({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId, signal:deadline!.signal, parseOperationId:deadline!.id,
-      }));
-
-      if (!result.draft) {
-        const firstError = Array.isArray(result.latestAttempt.errors)
-          ? result.latestAttempt.errors.find((item: any) => typeof item?.message === "string")?.message
-          : null;
-        return res.status(422).json({
-          success: false,
-          message: firstError || "Parse completed but did not produce a usable review draft.",
-          data: result,
-        });
-      }
-
-      const parsedDraft = result.draft;
-      try {
-        const reviewDraft = await deadline.run('draft_reconciliation', () => (result.record.sourceType === "email"
-          ? service.getReviewDraft({
-            organizationId,
-            inboundRecordId: String(req.params.id),
-            actorUserId,
-          })
-          : service.refreshReviewDraftFromLatestParse({
-            organizationId,
-            inboundRecordId: String(req.params.id),
-            actorUserId,
-          })));
-        await deadline.run('parse_audit', () => eventRepository.createEvent({
-          organizationId,
-          inboundRecordId: String(req.params.id),
-          actorUserId,
-          actorType: "user",
-          eventType: "parse.review_draft_persisted",
-          fromStatus: result.record.status,
-          toStatus: reviewDraft.status === "ready_to_convert" ? "ready" : result.record.status,
-          message: result.record.sourceType === "email" && !reviewDraft.initializedFromParse
-            ? "Existing staff review draft retained after parse; adopting new suggestions requires explicit refresh."
-            : "Editable review draft persisted after parse.",
-          metadataJson: {
-            parseAttemptId: result.latestAttempt.id,
-            reviewDraftId: reviewDraft.id,
-            reviewDraftStatus: reviewDraft.status,
-            extractedLineItemCount: parsedDraft.lineItems.length,
-            extractedAttachmentCount: parsedDraft.artwork.length,
-            poCandidateCount: (parsedDraft.evidence?.items ?? []).filter((item) => item.type === "PDF_ATTACHMENT" && item.documentType === "purchase_order").length,
-            missingDecisionCount: parsedDraft.missingDecisions.length,
-            warningCount: parsedDraft.globalWarnings.length,
-            reviewDraftPersisted: true,
-          },
-        }));
-        res.json({ success: true, data: { ...result, reviewDraft } });
-      } catch (draftError) {
-        if (draftError instanceof InboundParseFailure) throw draftError;
-        if (draftError instanceof InboundEvidenceConflictError) {
-          return res.status(409).json({ success: false, message: draftError.message, data: result });
-        }
-        const message = "Parse completed, but the editable draft could not be prepared. Staff edits are retained; retry loading the latest parse before deliberate reconciliation.";
-        await deadline.run('parse_audit', () => eventRepository.createEvent({
-          organizationId,
-          inboundRecordId: String(req.params.id),
-          actorUserId,
-          actorType: "system",
-          eventType: "parse.review_draft_persistence_failed",
-          fromStatus: result.record.status,
-          toStatus: result.record.status,
-          message,
-          metadataJson: {
-            parseAttemptId: result.latestAttempt.id,
-            extractedLineItemCount: parsedDraft.lineItems.length,
-            extractedAttachmentCount: parsedDraft.artwork.length,
-            poCandidateCount: (parsedDraft.evidence?.items ?? []).filter((item) => item.type === "PDF_ATTACHMENT" && item.documentType === "purchase_order").length,
-            missingDecisionCount: parsedDraft.missingDecisions.length,
-            warningCount: parsedDraft.globalWarnings.length,
-            reviewDraftPersisted: false,
-            errorMessage: message,
-          },
-        }));
-        return res.status(500).json({
-          success: false,
-          code: "PARSE_REVIEW_DRAFT_UNAVAILABLE",
-          message,
-          data: result,
-        });
-      }
+      const outcome=await staged.parse(staffActorFromRequest(req),{inboundRecordId:req.params.id},controller.signal);return res.status(outcome.status).json(outcome.body);
     } catch (error) {
       if (res.destroyed) return;
       if (error instanceof InboundParseFailure) return res.status(error.code === "parse_timeout" ? 504 : 409).json({success:false,code:error.code,message:error.message});
@@ -1753,9 +1461,9 @@ export function registerInboundOrderRoutes(
         return sendInboundSchemaUnavailable(res);
       }
 
-      console.error("[InboundParse] Route failed", {organizationId:getRequestOrganizationId(req),inboundRecordId:String(req.params.id),parseAttemptId:deadline?.id,durationMs:deadline ? Date.now()-deadline.started : 0,category:"request_failed"});
+      console.error("[InboundParse] Route failed", {organizationId:getRequestOrganizationId(req),inboundRecordId:String(req.params.id),category:"request_failed"});
       res.status(500).json({ message: "Failed to parse inbound order" });
-    } finally { deadline?.dispose(); res.off("close", onClose); }
+    } finally { res.off("close", onClose); }
   });
 
   app.get("/api/inbound-orders/:id/parse-attempts", isAuthenticated, tenantContext, async (req: any, res) => {
@@ -1822,11 +1530,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const draft = await service.getReviewDraft({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId,
-      });
+      const draft = await operations.read('inbound.review_draft',staffActorFromRequest(req),{...req.query,inboundRecordId:req.params.id});
 
       res.json({ success: true, data: draft });
     } catch (error) {
@@ -1838,6 +1542,7 @@ export function registerInboundOrderRoutes(
         return sendInboundSchemaUnavailable(res);
       }
 
+      if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Error loading inbound order review draft:", error);
       res.status(500).json({ message: "Failed to load inbound order review draft" });
     }
@@ -1850,13 +1555,13 @@ export function registerInboundOrderRoutes(
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
-      const input = inboundOrderManualDraftSchema.parse(req.body ?? {});
-      const draft = await service.prepareManualReviewDraft({ organizationId, inboundRecordId: String(req.params.id), actorUserId, input });
+      const draft = await write('inbound.prepare_manual_draft',req,{...req.body,inboundRecordId:req.params.id});
       return res.json({ success: true, data: draft });
     } catch (error) {
       if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
       if (error instanceof InboundOrderTransitionError || error instanceof InboundEvidenceConflictError) return res.status(error.statusCode).json({ message: error.message });
       if (isMissingInboundSchemaError(error)) return sendInboundSchemaUnavailable(res);
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       console.error("Error preparing manual inbound review draft", error);
       return res.status(500).json({ message: "Manual draft could not be prepared. Source evidence and saved work are retained." });
     }
@@ -1872,13 +1577,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const draftInput = inboundOrderReviewDraftSaveSchema.parse(req.body ?? {});
-      const draft = await service.saveReviewDraft({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId,
-        draft: draftInput,
-      });
+      const draft=await reviewWorkflows.save(staffActorFromRequest(req),{inboundRecordId:req.params.id,draft:req.body??{}});
 
       res.json({ success: true, data: draft });
     } catch (error) {
@@ -1910,13 +1609,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const draft = inboundOrderReviewDraftSaveSchema.parse(req.body ?? {});
-      const result = await service.createOrderFromReviewDraft({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId,
-        draft,
-      });
+      const result=await reviewWorkflows.create(staffActorFromRequest(req),{inboundRecordId:req.params.id,draft:inboundOrderReviewDraftSaveSchema.parse(req.body??{})});
 
       return res.json({
         success: true,
@@ -1963,11 +1656,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const draft = await service.markReviewDraftReady({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId,
-      });
+      const draft=await reviewWorkflows.ready(staffActorFromRequest(req),{inboundRecordId:req.params.id});
 
       res.json({ success: true, data: draft });
     } catch (error) {
@@ -2029,12 +1718,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const draft = await service.refreshReviewDraftFromLatestParse({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId,
-        expectedSnapshotId: z.object({ expectedSnapshotId: z.string().min(1).nullable().optional() }).parse(req.body ?? {}).expectedSnapshotId,
-      });
+      const draft=await reviewWorkflows.refresh(staffActorFromRequest(req),{...req.body,inboundRecordId:req.params.id});
 
       res.json({ success: true, data: draft });
     } catch (error) {
@@ -2119,16 +1803,14 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const input = inboundOrderIgnoreActionSchema.parse(req.body ?? {});
-      const detail = await service.applyIgnoreAction({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId,
-        action: input.action,
-        ...(input.expectedEvidenceFingerprint !== undefined ? { expectedEvidenceFingerprint: input.expectedEvidenceFingerprint } : {}),
-        note: input.note ?? null,
-        resolveConflict: input.resolveConflict,
-      });
+      const { action, ...input } = inboundOrderIgnoreActionSchema.parse(req.body ?? {});
+      const actor = staffActorFromRequest(req);
+      // The staff click is already confirmed. Execute the mounted writer, whose locked
+      // evidence and trust checks return the original domain errors to this adapter.
+      const detail = await withOperationalEventScope(() => db.transaction(async tx => {
+        const receipt = await operations.execute(`inbound.${action}`, actor, { ...input, inboundRecordId: String(req.params.id) }, tx);
+        return takeInboundIgnoreDetail(receipt);
+      }, { isolationLevel: 'serializable' }), { origin: 'staff' });
 
       res.json({ success: true, data: detail });
     } catch (error) {
@@ -2139,6 +1821,7 @@ export function registerInboundOrderRoutes(
       if (error instanceof InboundOrderTransitionError || error instanceof InboundEvidenceConflictError) {
         return res.status(error.statusCode).json({ message: error.message });
       }
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
       console.error("Error ignoring inbound order record:", error);
       res.status(500).json({ message: "Failed to ignore inbound order record" });
     }
@@ -2186,16 +1869,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const input = inboundOrderBulkActionSchema.parse(req.body ?? {});
-      const result = await service.applyBulkQueueAction({
-        organizationId,
-        actorUserId,
-        recordIds: input.recordIds,
-        action: input.action,
-        note: input.note ?? null,
-        resolveConflict: input.resolveConflict,
-        ...(input.expectedEvidenceFingerprints !== undefined ? { expectedEvidenceFingerprints: input.expectedEvidenceFingerprints } : {}),
-      });
+      const result=await reviewWorkflows.bulk(staffActorFromRequest(req),req.body??{});
       res.json({ success: true, data: result });
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -2214,15 +1888,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const input = inboundOrderCombineSchema.parse(req.body ?? {});
-      const result = await service.combineInboundRecords({
-        organizationId,
-        actorUserId,
-        recordIds: input.recordIds,
-        primaryRecordId: input.primaryRecordId,
-        confirmCustomerMismatch: input.confirmCustomerMismatch,
-        confirmMultipleDrafts: input.confirmMultipleDrafts,
-      });
+      const result=await reviewWorkflows.combine(staffActorFromRequest(req),req.body??{});
       res.json({ success: true, data: result });
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -2244,13 +1910,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const input = inboundOrderAttachToOrderSchema.parse(req.body ?? {});
-      const result = await service.attachInboundRecordToOrder({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId,
-        ...input,
-      });
+      const result=await reviewWorkflows.attach(staffActorFromRequest(req),{inboundRecordId:req.params.id,body:req.body??{}});
       res.json({ success: true, data: result });
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -2281,18 +1941,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const draftInput = reviewDraftSnapshotSchema.parse(req.body ?? {});
-      const detail = await service.saveReviewSnapshot({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId,
-        draft: {
-          ...draftInput,
-          orderNotes: draftInput.orderNotes ?? null,
-          desiredOutputType: draftInput.desiredOutputType ?? null,
-          staffNotes: draftInput.staffNotes ?? null,
-        },
-      });
+      const detail=await reviewWorkflows.snapshot(staffActorFromRequest(req),{inboundRecordId:req.params.id,draft:req.body??{}});
 
       res.json({ success: true, data: detail });
     } catch (error) {
@@ -2316,10 +1965,7 @@ export function registerInboundOrderRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const preview = await service.getQuoteDraftPreview({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-      });
+      const preview = await operations.read('inbound.quote_draft_preview',staffActorFromRequest(req),{...req.query,inboundRecordId:req.params.id});
 
       res.json({ success: true, data: preview });
     } catch (error) {
@@ -2411,17 +2057,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const input = lineItemProductMatchSchema.parse(req.body ?? {});
-      const detail = await service.matchLineItemProduct({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        lineItemId: String(req.params.lineItemId),
-        actorUserId,
-        productId: input.productId,
-        variantId: input.variantId ?? null,
-        optionSelectionsJson: input.optionSelectionsJson ?? {},
-        staffNote: input.staffNote ?? null,
-      });
+      const detail=await reviewWorkflows.product(staffActorFromRequest(req),{...req.body,inboundRecordId:req.params.id,lineItemId:req.params.lineItemId});
 
       res.json({ success: true, data: detail });
     } catch (error) {
@@ -2519,12 +2155,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const result = await service.createQuoteDraftFromInbound({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId,
-        ...(req.body?.expectedSnapshotId !== undefined ? { expectedSnapshotId: z.string().min(1).nullable().parse(req.body.expectedSnapshotId) } : {}),
-      });
+      const result=await reviewWorkflows.quote(staffActorFromRequest(req),{inboundRecordId:req.params.id,...(req.body?.expectedSnapshotId!==undefined?{expectedSnapshotId:req.body.expectedSnapshotId}:{})});
 
       res.json({ success: true, data: result });
     } catch (error) {
@@ -2552,11 +2183,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const result = await service.convertInboundReviewDraftToOrder({
-        organizationId,
-        inboundRecordId: String(req.params.id),
-        actorUserId,
-      });
+      const result=await reviewWorkflows.convert(staffActorFromRequest(req),{inboundRecordId:req.params.id});
 
       res.json({
         success: true,

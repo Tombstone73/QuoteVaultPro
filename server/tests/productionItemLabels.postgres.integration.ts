@@ -5,7 +5,7 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { db, pool } from "../db";
 import { directPrintJobs, fulfillmentReadyQuantities, inventoryAdjustments, invoices, localBridgeAgents,
-  orders, orderLineItems, organizations, printerProfiles, productionJobs, products, shipments, users } from "@shared/schema";
+  orders, orderLineItems, organizations, printerProfiles, productionJobs, products, shipments, users, organizationAiSettings, userOrganizations } from "@shared/schema";
 import { safeTestDatabaseUrl } from "./helpers/safeTestDatabase";
 
 const url = safeTestDatabaseUrl({ TEST_DATABASE_URL: process.env.TEST_DATABASE_URL });
@@ -35,7 +35,7 @@ const middleware = {
     next();
   },
   tenantContext: (req: express.Request, _res: express.Response, next: express.NextFunction) => {
-    Object.assign(req, { organizationId: req.header("x-other-tenant") ? otherOrg : org }); next();
+    Object.assign(req, { organizationId: req.header("x-other-tenant") ? otherOrg : org, orgRole: 'member' }); next();
   },
   requireOrgOwnerAdmin: (_req: express.Request, _res: express.Response, next: express.NextFunction) => next(),
   assertInternalUser: (req: express.Request, res: express.Response) => {
@@ -177,4 +177,40 @@ test("stale preview, a changed printer after queueing, and unconfirmed large job
   const claim = await api.post(agentPath(queued.body.data.id) + "/claim").auth(token, { type: "bearer" }).send({});
   expect(claim.status).toBe(409);
   expect((await db.select().from(directPrintJobs).where(eq(directPrintJobs.id, queued.body.data.id)))[0].status).toBe("failed");
+});
+
+test('saved GO queues once, rejects changed quantity and never follows a queue remap', async () => {
+  const { registerAssistantExecutionRoutes } = await import('../routes/assistantExecution.routes');
+  const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
+  const { staffOperationsFor } = await import('../operations');
+  const { dispatchNativeGoFixture } = await import('./helpers/nativeGoFixture');
+  await db.insert(userOrganizations).values({ organizationId: org, userId: actor, role: 'member' });
+  await db.insert(organizationAiSettings).values({orgId: org, mode: 'printershero_managed', isEnabled: true, assistantEnabled: true});
+  const identity: express.RequestHandler = (req, _res, next) => { Object.assign(req, {organizationId: org, orgRole: 'member', user: {id: actor, role: 'employee', accountType: 'INTERNAL_USER'}}); next(); };
+  registerAssistantExecutionRoutes(app, {isAuthenticated: identity, tenantContext: identity});
+  const gateway = createCleanCapabilityGateway({vision: false, staffOperations: staffOperationsFor(app)});
+  const who = {organizationId: org, userId: actor, organizationRole: 'member', permissions: ['assistant.internal_staff']};
+  const key = randomUUID();
+  const jobs = () => db.select().from(directPrintJobs).where(eq(directPrintJobs.requestKey, key));
+  const review = async () => dispatchNativeGoFixture(app, gateway, who, 'printing.item_labels.queue', { orderId, options, destinationId: printProfile,
+    requestKey: key, confirmedLargeJob: false, previewFingerprint: (await preview()).body.data.previewFingerprint });
+  const stale = await review();
+  await db.update(orderLineItems).set({quantity: 17}).where(eq(orderLineItems.id, lineId)); // unchanged panel document
+  expect((await stale.go()).status).not.toBe(200);
+  const remapped = await review();
+  const remap = async (name: string) => {
+    await db.update(localBridgeAgents).set({knownWindowsQueues: [queue, queue + ' B'], connectionHealth: health()}).where(eq(localBridgeAgents.id, agent));
+    await db.update(printerProfiles).set({windowsQueueName: name}).where(eq(printerProfiles.id, printProfile));
+  };
+  await remap(queue + ' B');
+  expect((await remapped.go()).status).not.toBe(200);
+  const fresh = await review();
+  expect(await jobs()).toHaveLength(0);
+  await fresh.go().expect(200); await fresh.go().expect(200);
+  const queued = await jobs(); expect(queued).toHaveLength(1);
+  expect(queued[0].printContext).toMatchObject({queueName: queue + ' B', labelCount: 4});
+  const claim = await api.post(agentPath(queued[0].id) + '/claim').auth(token, {type: 'bearer'}).send({}).expect(200);
+  expect(claim.body.data.queueName).toBe(queue + ' B');
+  await remap(queue);
+  await api.get(agentPath(queued[0].id) + '/document').auth(token, {type: 'bearer'}).expect(409);
 });

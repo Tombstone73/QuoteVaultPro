@@ -63,6 +63,53 @@ function baseRequest(overrides: Partial<Parameters<OpenAiCompatibleBugReviewProv
 }
 
 describe("configured AI provider", () => {
+  const privateMarker = "private-adapter-fixture";
+  function operatorFixture(text: string, extra: unknown[] = [], envelope: Record<string, unknown> = {}) {
+    global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [
+      { type: "reasoning", content: [{ type: "reasoning_text", text: privateMarker }] },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text }] }, ...extra,
+    ], ...envelope })) as unknown as typeof fetch;
+    return new OpenAiCompatibleBugReviewProvider().generateOperatorDecision({ ...baseRequest(), toolCatalog: [{ name: "quotes.search", description: "Search authorized quotes." }] });
+  }
+
+  test("classifies a 1332-character incomplete control envelope as protocol, not empty", async () => {
+    const text = '{"kind":"complete","response":"Inventory inspection'.padEnd(1332, "x");
+    await expect(operatorFixture(text)).rejects.toMatchObject({ kind: "provider_protocol_failure", responseMetadata: {
+      outputItemTypes: ["reasoning", "message"], outputTextLengths: [1332], parseClassification: "invalid_control_envelope",
+    } });
+  });
+
+  test("preserves a legitimate visible answer at the same fragment length without terminal continuation", async () => {
+    const text = "The courier pickup window is 14:00 to 16:00.".padStart(1332, " ");
+    const result = await operatorFixture(text);
+    expect(JSON.parse(result.rawText)).toEqual({ kind: "complete", response: text.trim() });
+    expect(result.requestMetadata.outputTextLengths).toEqual([1332]);
+    expect(result.operatorContinuation).toBeUndefined();
+    expect(JSON.stringify(result)).not.toContain(privateMarker);
+  });
+
+
+  test("retains reasoning for live replay only, not serialized continuation diagnostics", async () => {
+    const info = jest.spyOn(console, "info").mockImplementation(() => undefined);
+    const result = await operatorFixture("", [{ type: "function_call", call_id: "dispatch", name: "ph_0_quotes_search", arguments: "{}" }]);
+    expect(result.operatorContinuation?.items[0]).toMatchObject({ type: "reasoning" });
+    expect(JSON.stringify([result, result.operatorContinuation, info.mock.calls])).not.toContain(privateMarker);
+  });
+
+  test.each([
+    { arguments: "{unfinished" }, { arguments: "[]" }, { name: "unregistered" }, { call_id: " " }, { call_id: "first" }, { status: "in_progress" },
+  ])("rejects the whole native batch despite accompanying prose: %j", async override => {
+    const call = { type: "function_call", call_id: "first", name: "ph_0_quotes_search", arguments: "{}" };
+    await expect(operatorFixture("The delivery list is ready.", [call, { ...call, call_id: "second", ...override }])).rejects.toBeInstanceOf(AiProviderResponseError);
+  });
+
+  test.each([{ status: null }, { status: "completed", incomplete_details: { reason: "max_output_tokens" } }])("rejects contradictory or missing envelope status: %j", async envelope => {
+    await expect(operatorFixture("Draft inspection complete.", [], envelope)).rejects.toBeInstanceOf(AiProviderResponseError);
+  });
+
+  test.each(['private text</think>visible', '<think>outer<think>inner</think>still private', '{"kind":"complete","response":"<think>private text"}', '{"kind":"compl', JSON.stringify('{"kind":"complete"')])("rejects incomplete protocol and reasoning markers", async text => {
+    await expect(operatorFixture(text)).rejects.toMatchObject({ kind: "provider_protocol_failure" });
+  });
   test.each(["chat", "responses"] as const)("%s sends persisted conversation as ordered user and assistant messages", async (surface) => {
     const history = [
       { role: "user" as const, content: "What is Brainstorm's balance?" },
@@ -77,7 +124,7 @@ describe("configured AI provider", () => {
     const answer = JSON.stringify({ kind: "complete", response: "That restriction is intentional AI eligibility policy, not your authorization or Product GO." });
     const fetchMock = jest.fn(async () => jsonResponse(surface === "chat"
       ? { choices: [{ message: { content: answer }, finish_reason: "stop" }] }
-      : { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: answer }] }] }));
+      : { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.parse(answer).response }] }] }));
     global.fetch = fetchMock as unknown as typeof fetch;
     const provider = new OpenAiCompatibleBugReviewProvider();
     const request = baseRequest({ conversationMessages: history, user: "Are you not promoting him because of a rule or because you don't have the ability?" });
@@ -149,8 +196,6 @@ describe("configured AI provider", () => {
       model: "deepseek-v4-flash",
       status: "completed",
       output: [{ type: "reasoning", content: [{ type: "reasoning_text", text: "private" }] }, {
-        type: "web_search_call", action: { type: "search", query: "banner prices Indianapolis" },
-      }, {
         type: "function_call", call_id: "call_1", name: "ph_0_quotes_search", arguments: '{"status":"open"}',
       }],
     }));
@@ -160,13 +205,14 @@ describe("configured AI provider", () => {
     expect(fetchMock).toHaveBeenCalledWith("https://api.deepseek.com/responses", expect.objectContaining({ method: "POST" }));
     const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
     expect(body.tool_choice).toBe("auto");
+    expect(body.text).toBeUndefined();
     expect(body.reasoning).toEqual({ effort: "low" });
     expect(body.tools).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "function", name: "ph_0_quotes_search" }),
 
     ]));
     expect(JSON.parse(result.rawText)).toMatchObject({ kind: "call_tools", calls: [{ toolName: "quotes.search", arguments: { status: "open" } }] });
-    expect(result.requestMetadata).toMatchObject({ apiSurface: "deepseek_responses", nativeWebSearch: false, responseStatus: "completed", outputItemTypes: ["reasoning", "web_search_call", "function_call"] });
+    expect(result.requestMetadata).toMatchObject({ apiSurface: "deepseek_responses", nativeWebSearch: false, responseStatus: "completed", outputItemTypes: ["reasoning", "function_call"] });
     expect(result.operatorContinuation?.functionCalls).toEqual([{ callId: "call_1", toolName: "quotes.search" }]);
     expect(JSON.stringify(result.requestMetadata)).not.toContain("private");
   });
@@ -174,7 +220,7 @@ describe("configured AI provider", () => {
   test("continues a product search into a pricing function call without leaking control text", async () => {
     const fetchMock = jest.fn()
       .mockResolvedValueOnce(jsonResponse({ status: "completed", output: [{
-        type: "message", content: [{ type: "output_text", text: JSON.stringify({ kind: "call_tools", calls: [{ toolName: "ph_0_search_global", arguments: { query: "Translucent Vinyl - backlit with multilayer printing" } }] }) }],
+        type: "function_call", call_id: "call_search", name: "ph_0_search_global", arguments: JSON.stringify({ query: "Translucent Vinyl - backlit with multilayer printing" }),
       }] }))
       .mockResolvedValueOnce(jsonResponse({ status: "completed", output: [{
         type: "function_call", call_id: "call_pricing", name: "ph_1_products_get_pricing", arguments: '{"productId":"product_translucent"}',
@@ -206,43 +252,14 @@ describe("configured AI provider", () => {
   test("returns a direct Responses API answer without exposing reasoning", async () => {
     global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [
       { type: "reasoning", content: [{ type: "reasoning_text", text: "hidden chain" }] },
-      { type: "message", content: [{ type: "output_text", text: '{"kind":"complete","response":"Ready."}', annotations: [{ title: "Example supplier", url: "https://example.com/products" }] }] },
+      { type: "message", content: [{ type: "output_text", text: 'Ready.', annotations: [{ title: "Example supplier", url: "https://example.com/products" }] }] },
     ] })) as unknown as typeof fetch;
     const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
     expect(result.rawText).toContain("Ready.");
     expect(result.rawText).not.toContain("hidden chain");
     expect(JSON.parse(result.rawText)).toEqual({ kind: "complete", response: "Ready." });
-    expect(result.requestMetadata.nativeWebSources).toEqual([{ title: "Example supplier", url: "https://example.com/products", domain: "example.com" }]);
-    expect(result.requestMetadata).toMatchObject({ terminalClassification: "operator_decision", parseClassification: "operator_decision" });
-  });
-
-  test("recovers a complete terminal envelope with literal newline controls without exposing its protocol", async () => {
-    const malformed = '{"kind":"complete","response":"First line\nSecond line"}';
-    global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: malformed }] }] })) as unknown as typeof fetch;
-
-    const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
-
-    expect(JSON.parse(result.rawText)).toEqual({ kind: "complete", response: "First line\nSecond line" });
-    expect(result.requestMetadata).toMatchObject({ terminalClassification: "operator_decision_sanitized_string_controls", parseClassification: "operator_decision" });
-  });
-
-  test("recovers literal carriage-return and tab controls only within complete-envelope strings", async () => {
-    const malformed = '{"kind":"complete","response":"First\rSecond\tIndented"}';
-    global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: malformed }] }] })) as unknown as typeof fetch;
-
-    const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
-
-    expect(JSON.parse(result.rawText)).toEqual({ kind: "complete", response: "First\rSecond\tIndented" });
-    expect(result.requestMetadata.terminalClassification).toBe("operator_decision_sanitized_string_controls");
-  });
-
-  test("keeps escaped newline controls on the strict terminal-decision path", async () => {
-    global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: '{"kind":"complete","response":"First\\nSecond"}' }] }] })) as unknown as typeof fetch;
-
-    const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
-
-    expect(JSON.parse(result.rawText)).toEqual({ kind: "complete", response: "First\nSecond" });
-    expect(result.requestMetadata.terminalClassification).toBe("operator_decision");
+    expect(result.requestMetadata.nativeWebSources).toBeUndefined();
+    expect(result.requestMetadata).toMatchObject({ terminalClassification: "provider_message", parseClassification: "terminal_completion" });
   });
 
   test("rejects unrecoverable control-shaped terminal text instead of rendering raw Operator syntax", async () => {
@@ -260,7 +277,7 @@ describe("configured AI provider", () => {
   });
 
   test("strips a complete DeepSeek reasoning block when a valid terminal decision remains", async () => {
-    global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: '<think>private provider reasoning</think>{"kind":"complete","response":"Pricing inspection complete."}' }] }] })) as unknown as typeof fetch;
+    global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: '<think>private provider reasoning</think>Pricing inspection complete.' }] }] })) as unknown as typeof fetch;
 
     const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
 
@@ -274,29 +291,6 @@ describe("configured AI provider", () => {
     expect(resolveAiOperatorMaxOutputTokens({ AI_OPERATOR_MAX_OUTPUT_TOKENS: "12000" } as NodeJS.ProcessEnv)).toBe(12000);
     expect(resolveAiOperatorMaxOutputTokens({ AI_OPERATOR_MAX_OUTPUT_TOKENS: "999999" } as NodeJS.ProcessEnv)).toBe(16384);
     expect(resolveAiOperatorMaxOutputTokens({ AI_OPERATOR_MAX_OUTPUT_TOKENS: "invalid" } as NodeJS.ProcessEnv)).toBe(8192);
-  });
-
-  test("preserves a valid Operator continue decision instead of rendering it as native prose", async () => {
-    global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [{
-      type: "message", content: [{ type: "output_text", text: '{"kind":"continue","workingSummary":"Searching the catalog for a trusted banner reference."}' }],
-    }] })) as unknown as typeof fetch;
-
-    const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
-
-    expect(JSON.parse(result.rawText)).toEqual({ kind: "continue", workingSummary: "Searching the catalog for a trusted banner reference." });
-    expect(result.requestMetadata).toMatchObject({ terminalClassification: "operator_decision", parseClassification: "operator_decision" });
-  });
-
-  test("preserves a one-level JSON-string-wrapped Operator decision instead of rendering it", async () => {
-    const wrapped = JSON.stringify(JSON.stringify({ kind: "continue", workingSummary: "Continuing to check whether the product exists and establish a trusted product reference before configuring the new product." }));
-    global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [{
-      type: "message", content: [{ type: "output_text", text: wrapped }],
-    }] })) as unknown as typeof fetch;
-
-    const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
-
-    expect(JSON.parse(result.rawText)).toEqual({ kind: "continue", workingSummary: "Continuing to check whether the product exists and establish a trusted product reference before configuring the new product." });
-    expect(result.requestMetadata).toMatchObject({ terminalClassification: "operator_decision", parseClassification: "operator_decision" });
   });
 
   test("rejects incomplete control-shaped JSON instead of rendering it as ordinary terminal content", async () => {
@@ -320,42 +314,25 @@ describe("configured AI provider", () => {
     expect(result.requestMetadata).toMatchObject({ terminalClassification: "provider_message", parseClassification: "terminal_completion" });
   });
 
-  test("normalizes a provider-native researched terminal message after web activity", async () => {
-    global.fetch = jest.fn(async () => jsonResponse({ id: "resp_sidewalk", status: "completed", output: [
-      { type: "web_search_call", status: "completed", action: { type: "search", query: "printable sidewalk vinyl" } },
-      { type: "message", status: "completed", content: [{ type: "output_text", text: "For short-term outdoor use, printable textured vinyl is the strongest commercial-print option." , annotations: [{ id: "src_1", title: "Supplier specification", url: "https://supplier.example/vinyl" }] }] },
-    ] })) as unknown as typeof fetch;
-
-    const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
-
-    expect(JSON.parse(result.rawText)).toEqual({ kind: "complete", response: "For short-term outdoor use, printable textured vinyl is the strongest commercial-print option." });
-    expect(result.requestMetadata).toMatchObject({ responseStatus: "completed", outputItemTypes: ["web_search_call", "message"], terminalClassification: "provider_message", parseClassification: "terminal_completion", nativeWebSearchCallCount: 1 });
-    expect(result.requestMetadata.nativeWebSources).toEqual([{ title: "Supplier specification", url: "https://supplier.example/vinyl", domain: "supplier.example", providerSourceReference: "src_1" }]);
+  test.each([
+    '{"kind":"dispatch","calls":[]}',
+    '```json\n{"kind":"draft_answer","response":"not a validated decision"}\n```',
+    JSON.stringify('{"kind":null,"workingSummary":"not a validated decision"}'),
+  ])("rejects an unknown discriminator paired with a reserved Operator field", async text => {
+    await expect(operatorFixture(text)).rejects.toMatchObject({ kind: "provider_protocol_failure", responseMetadata: { parseClassification: "invalid_control_envelope" } });
   });
 
-  test("continues a native web-search-only Responses result instead of treating it as empty", async () => {
-    global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [
-      { type: "reasoning", content: [{ type: "reasoning_text", text: "hidden chain" }] },
-      { type: "web_search_call", action: { type: "search", query: "printable sidewalk vinyl" } },
-    ] })) as unknown as typeof fetch;
-
-    const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
-
-    expect(JSON.parse(result.rawText)).toEqual({ kind: "continue", workingSummary: "Continuing public research." });
-    expect(result.requestMetadata).toMatchObject({ nativeWebSearch: false, responseStatus: "completed", nativeWebSearchCallCount: 1, nativeWebSearchActionCount: 1, parseClassification: "native_web_continuation" });
-    expect(result.rawText).not.toContain("hidden chain");
-    expect(JSON.stringify(result.requestMetadata)).not.toContain("hidden chain");
-  });
-
-  test("handles a completed native web item even when optional action detail is absent", async () => {
-    global.fetch = jest.fn(async () => jsonResponse({ id: "resp_web_1", status: "completed", output: [
-      { type: "web_search_call", status: "completed" },
-    ] })) as unknown as typeof fetch;
-
-    const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
-
-    expect(JSON.parse(result.rawText)).toMatchObject({ kind: "continue" });
-    expect(result.requestMetadata).toMatchObject({ responseStatus: "completed", outputItemStatuses: ["completed"], nativeWebSearchCallCount: 1, nativeWebSearchActionCount: 0 });
+  test("maps untrusted provider labels to unknown before success or failure diagnostics", async () => {
+    const info = jest.spyOn(console, "info").mockImplementation(() => undefined);
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const marker = "provider-private-label";
+    const ok = await operatorFixture("The crates are labeled.", [{ type: marker, status: "completed" }]).catch(error => error);
+    expect(ok.responseMetadata).toMatchObject({ outputItemTypes: ["reasoning", "message", "unknown"], outputItemStatuses: ["unknown", "unknown", "completed"] });
+    const failure = operatorFixture("", [{ type: marker, status: marker }], { status: marker, error: { code: marker }, incomplete_details: { reason: marker } });
+    await expect(failure).rejects.toMatchObject({ kind: "malformed_response", responseMetadata: {
+      responseStatus: "unknown", outputItemTypes: ["reasoning", "message", "unknown"], outputItemStatuses: ["unknown", "unknown", "unknown"],
+    } });
+    expect(JSON.stringify([info.mock.calls, warn.mock.calls, ok.responseMetadata, await failure.catch(error => error)])).not.toContain(marker);
   });
 
   test("rejects an incomplete Responses result instead of treating it as a usable continuation", async () => {
@@ -364,17 +341,17 @@ describe("configured AI provider", () => {
     ] })) as unknown as typeof fetch;
 
     await expect(new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] }))
-      .rejects.toMatchObject({ name: "AiProviderResponseError", kind: "truncated_output", providerRequestId: "resp_incomplete" });
+      .rejects.toMatchObject({ name: "AiProviderResponseError", kind: "truncated_output", providerRequestId: null });
   });
 
   test("keeps a valid answer when optional source annotations are malformed", async () => {
     global.fetch = jest.fn(async () => jsonResponse({ id: "resp_sources", status: "completed", output: [{
-      type: "message", status: "completed", content: [{ type: "output_text", text: '{"kind":"complete","response":"Research complete."}', annotations: [{ url: "not a url" }, { source: { url: "ftp://invalid.example" } }] }],
+      type: "message", status: "completed", content: [{ type: "output_text", text: 'Research complete.', annotations: [{ url: "not a url" }, { source: { url: "ftp://invalid.example" } }] }],
     }] })) as unknown as typeof fetch;
 
     const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
     expect(result.rawText).toContain("Research complete.");
-    expect(result.requestMetadata.nativeWebSources).toEqual([]);
+    expect(result.requestMetadata.nativeWebSources).toBeUndefined();
   });
 
   test("does not mistake prose beside a pending function call for a terminal answer", async () => {
@@ -434,16 +411,6 @@ describe("configured AI provider", () => {
     await expect(new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] })).rejects.toMatchObject({ name: "AiProviderResponseError", kind: "provider_protocol_failure" });
   });
 
-  test("normalizes DeepSeek's lone trailing parameter marker after a terminal decision", async () => {
-    const terminalDecision = { kind: "complete", response: "The persisted pricing is available.", workingSummary: "Pricing inspection complete." };
-    global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: `${JSON.stringify(terminalDecision)}</parameter>` }] }] })) as unknown as typeof fetch;
-
-    const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
-
-    expect(JSON.parse(result.rawText)).toEqual(terminalDecision);
-    expect(result.requestMetadata.terminalClassification).toBe("operator_decision_parameter_suffix");
-  });
-
   test("preserves a known native call when its arguments are structured and trailing text is a transport marker", async () => {
     global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [
       { type: "function_call", call_id: "call_pricing", name: "ph_0_products_get_pricing", arguments: { productId: "product_translucent" } },
@@ -473,20 +440,20 @@ describe("configured AI provider", () => {
 
   test("reassembles split output_text fragments before validating a terminal decision", async () => {
     global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [{ type: "message", content: [
-      { type: "output_text", text: '{"kind":"complete","response":"Pricing' },
-      { type: "output_text", text: ' ready."}' },
+      { type: "output_text", text: 'Pricing' },
+      { type: "output_text", text: ' ready.' },
     ] }] })) as unknown as typeof fetch;
 
     const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
 
     expect(JSON.parse(result.rawText)).toEqual({ kind: "complete", response: "Pricing ready." });
-    expect(result.requestMetadata).toMatchObject({ outputTextItemCount: 2, outputTextLengths: [expect.any(Number), expect.any(Number)], structuredDecisionPresent: true, decisionDiscriminator: "complete" });
+    expect(result.requestMetadata).toMatchObject({ outputTextItemCount: 2, outputTextLengths: [expect.any(Number), expect.any(Number)], structuredDecisionPresent: false, decisionDiscriminator: null });
   });
 
   test("uses top-level output_text fragments without reading provider reasoning", async () => {
     global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [
       { type: "reasoning", content: [{ type: "reasoning_text", text: "private reasoning" }] },
-      { type: "output_text", text: '{"kind":"complete","response":"Ready."}' },
+      { type: "output_text", text: 'Ready.' },
     ] })) as unknown as typeof fetch;
 
     const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] });
@@ -507,15 +474,14 @@ describe("configured AI provider", () => {
     global.fetch = jest.fn(async () => jsonResponse({ status: "completed", output: [{ type: "provider_metadata", status: "completed" }] })) as unknown as typeof fetch;
 
     await expect(new OpenAiCompatibleBugReviewProvider().generateOperatorDecision!({ ...baseRequest(), toolCatalog: [] })).rejects.toMatchObject({
-      name: "AiProviderResponseError", kind: "empty_response", responseMetadata: expect.objectContaining({ outputItemCount: 1, outputItemTypes: ["provider_metadata"], outputTextItemCount: 0, functionCallItemCount: 0 }),
+      name: "AiProviderResponseError", kind: "provider_protocol_failure", responseMetadata: expect.objectContaining({ outputItemCount: 1, outputItemTypes: ["unknown"], outputTextItemCount: 0, functionCallItemCount: 0 }),
     });
   });
 
-  test("accepts a long native-web terminal response and preserves source metadata", async () => {
+  test("accepts long plain text without treating unsolicited citations as verified sources", async () => {
     const longAnswer = `Research summary: ${"current commercial-print comparison. ".repeat(420)}`.trim();
     expect(longAnswer.length).toBeGreaterThan(8_000);
     const fetchMock = jest.fn(async () => jsonResponse({ status: "completed", output: [
-      { type: "web_search_call", status: "completed", action: { type: "search", query: "sidewalk vinyl" } },
       { type: "message", content: [{ type: "output_text", text: longAnswer, annotations: [{ id: "long_source", title: "Commercial printable vinyl", url: "https://supplier.example/long-vinyl" }] }] },
     ] }));
     global.fetch = fetchMock as unknown as typeof fetch;
@@ -525,7 +491,7 @@ describe("configured AI provider", () => {
 
     expect(body.max_output_tokens).toBe(8192);
     expect(JSON.parse(result.rawText)).toEqual({ kind: "complete", response: longAnswer });
-    expect(result.requestMetadata.nativeWebSources).toEqual([expect.objectContaining({ title: "Commercial printable vinyl", url: "https://supplier.example/long-vinyl" })]);
+    expect(result.requestMetadata.nativeWebSources).toBeUndefined();
   });
 
   test("gives pending native function calls priority over a valid Operator decision", async () => {
@@ -755,13 +721,14 @@ describe("configured AI provider", () => {
       const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
       const provider = new OpenAiCompatibleBugReviewProvider();
       const request = provider.generateOperatorDecision!({ ...baseRequest({ timeoutMs: 7, timeoutUseCase: "assistant_operator_decision" }), toolCatalog: [] }).catch((error) => error);
+      const info = jest.spyOn(console, "info").mockImplementation(() => undefined);
       await jest.advanceTimersByTimeAsync(7);
 
       const error = await request;
       expect(error).toBeInstanceOf(AiProviderTimeoutError);
       expect(error).toMatchObject({ timeoutMs: 7, provider: "openai_compatible", model: "deepseek-v4-flash", useCase: "assistant_operator_decision" });
-      expect(JSON.stringify(warn.mock.calls)).toContain("DeepSeek Responses request timed out.");
-      expect(JSON.stringify(warn.mock.calls)).not.toContain("secret-test-key");
+      expect(info).toHaveBeenCalledWith("[AI_OPERATOR_TRACE]", expect.objectContaining({ stage: "transport_attempt", outcome: "timeout", timeoutMs: 7 }));
+      expect(JSON.stringify([warn.mock.calls, info.mock.calls])).not.toContain("secret-test-key");
     } finally {
       jest.useRealTimers();
     }
@@ -819,6 +786,29 @@ describe("configured AI provider", () => {
 
 
 describe("AI modernization transport boundaries", () => {
+  const fn = { type: "function", id: "native_1", function: { name: "ph_0_orders_search", arguments: '{"page":2}' } };
+  const chatRequest = (model: string) => ({ ...baseRequest({ providerConfig: managedConfig({ provider: "openai", endpoint: "https://api.openai.com/v1", model }) }), toolCatalog: [{ name: "orders.search", description: "Read orders" }] });
+  test.each(["gpt-4o-mini", "gpt-4.1", "gpt-5-nano"])("uses native Chat tools with supported settings for %s", async model => {
+    const wire = jest.spyOn(global, "fetch").mockResolvedValue(jsonResponse({ choices: [{ finish_reason: "tool_calls", message: { role: "assistant", reasoning_content: "private", tool_calls: [fn] } }] }));
+    const result = await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision(chatRequest(model));
+    const request = JSON.parse(String(wire.mock.calls[0][1]?.body));
+    expect(request.tools).toEqual([expect.objectContaining({ type: "function", function: expect.objectContaining({ name: fn.function.name }) })]);
+    expect(request.response_format).toBeUndefined(); expect(request.reasoning_effort).toBe(model.startsWith("gpt-5") ? "low" : undefined);
+    expect(result.operatorContinuation?.items).toEqual([{ role: "assistant", content: null, tool_calls: [fn] }]);
+    expect(result.operatorContinuation?.functionCalls).toEqual([{ callId: fn.id, toolName: "orders.search" }]);
+    expect(JSON.parse(result.rawText).calls).toEqual([{ toolName: "orders.search", arguments: { page: 2 } }]);
+    expect(JSON.stringify(result)).not.toContain("private");
+  });
+  test.each([
+    ["tool_calls", { tool_calls: [fn, fn] }], ["tool_calls", { tool_calls: [{ ...fn, id: "" }] }],
+    ["tool_calls", { tool_calls: [fn, { ...fn, id: "two", function: { name: "orders.search", arguments: "{}" } }] }],
+    ["tool_calls", { tool_calls: [{ ...fn, function: { ...fn.function, arguments: "[]" } }] }],
+    ["stop", { content: "Ready", tool_calls: [fn] }], ["length", { content: "Ready" }], ["stop", { content: '{"kind":"call_tools","calls":[]}' }],
+    ["stop", { content: "<reasoning>private</reasoning>" }],
+  ])("rejects malformed native Chat response %j %j", async (finish_reason, fields) => {
+    jest.spyOn(global, "fetch").mockResolvedValue(jsonResponse({ choices: [{ finish_reason, message: { role: "assistant", ...(fields as object) } }] }));
+    await expect(new OpenAiCompatibleBugReviewProvider().generateOperatorDecision(chatRequest("gpt-4o"))).rejects.toBeInstanceOf(AiProviderResponseError);
+  });
   test("enables explicit bounded reasoning without sending native web search", async () => {
     const mocked = jest.fn(async (_url: unknown, _init?: RequestInit) => jsonResponse({ choices: [{ message: { content: "{}" }, finish_reason: "stop" }] }));
     global.fetch = mocked as unknown as typeof fetch;
@@ -836,9 +826,9 @@ describe("AI modernization transport boundaries", () => {
     expect(JSON.parse(String(mocked.mock.calls[0]?.[1]?.body)).messages[1].content).toContainEqual({ type: "image_url", image_url: { url: images[0].dataUrl, detail: "high" } });
   });
   test("Pro Responses uses existing canonical functions with native research disabled", async () => {
-    const mocked = jest.fn(async (_url: unknown, _init?: RequestInit) => jsonResponse({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: '{"kind":"complete","response":"Ready"}' }] }] }));
+    const mocked = jest.fn(async (_url: unknown, _init?: RequestInit) => jsonResponse({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: 'Ready' }] }] }));
     global.fetch = mocked as unknown as typeof fetch;
     await new OpenAiCompatibleBugReviewProvider().generateOperatorDecision({ ...baseRequest({ providerConfig: managedConfig({ model: "deepseek-v4-pro" }) }), toolCatalog: [] });
-    expect(JSON.parse(String(mocked.mock.calls[0]?.[1]?.body)).tools).toEqual([]);
+    expect(JSON.parse(String(mocked.mock.calls[0]?.[1]?.body)).tools).toBeUndefined();
   });
 });

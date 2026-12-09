@@ -283,12 +283,12 @@ export async function canPortalAccessStorefrontImage(req: Request, objectUrl: st
   return Boolean(row);
 }
 
-export async function listPortalStorefrontProducts(req: Request) {
+export async function listPortalStorefrontProducts(req: Request, filters: {search?: unknown; category?: unknown; page?: unknown} = req.query) {
   const scope = getPortalScope(req);
   if (!scope.userId) throw new PortalAccessError(403, 'Portal customer scope is required');
-  const search = String(req.query.search || '').trim().slice(0, 80);
-  const category = String(req.query.category || '').trim().slice(0, 100);
-  const requestedPage = Number(req.query.page ?? 0);
+  const search = String(filters.search || '').trim().slice(0, 80);
+  const category = String(filters.category || '').trim().slice(0, 100);
+  const requestedPage = Number(filters.page ?? 0);
   const page = Number.isSafeInteger(requestedPage) && requestedPage >= 0 && requestedPage <= 100000 ? requestedPage : 0;
   const pageSize = 100;
   const linkedOnly = scope.customer.productVisibilityMode === 'linked-only';

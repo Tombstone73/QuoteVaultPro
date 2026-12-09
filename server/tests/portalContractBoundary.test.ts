@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 
 import { getPortalScope } from "../services/portal.service";
 
@@ -9,12 +10,16 @@ function read(relativePath: string): string {
   return fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
 }
 
-function sourceForExport(source: string, exportName: string): string {
-  const start = source.indexOf(`export async function ${exportName}`);
-  if (start < 0) throw new Error(`Missing ${exportName}`);
-  const next = source.indexOf("\nexport ", start + 1);
-  return source.slice(start, next < 0 ? undefined : next);
+const parsed = new Map<string, ts.SourceFile>();
+function sourceForFunction(source: string, name: string): string {
+  const file = parsed.get(source) ?? ts.createSourceFile('portal.ts', source, ts.ScriptTarget.Latest);
+  parsed.set(source, file);
+  const fn = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
+  if (!fn) throw new Error(`Missing function ${name}`);
+  return fn.getText(file);
 }
+
+const sourceForExport = sourceForFunction;
 
 function portalRequest(overrides: Record<string, unknown> = {}) {
   return {
@@ -57,11 +62,13 @@ describe("customer portal contract boundary", () => {
     for (const line of customerRouteLines) {
       expect(line.includes("...portalMiddlewares") || line.includes("...portalPaymentMiddlewares") || line.includes("...portalPricingPreviewMiddlewares")).toBe(true);
     }
-    expect(routes).toContain("const portalMiddlewares = [isAuthenticated, portalContext, denyStaffPreviewMutations]");
-    expect(routes).toContain("const portalPricingPreviewMiddlewares = [isAuthenticated, portalContext]");
+    const mount = sourceForFunction(routes, 'registerPortalRoutes');
+    expect(mount).toMatch(/const portalMiddlewares = \[isAuthenticated, portalContext, denyStaffPreviewMutations,[^\]]*isStaffPortalPreviewReadMethod\(req.method\) \? next\(\) : portalMutationLimiter\(req, res, next\)\]/);
+    expect(mount).toContain("const portalPricingPreviewMiddlewares = [isAuthenticated, portalContext, portalPricingLimiter]");
     expect(routes).toContain('app.post("/api/portal/products/:id/price", ...portalPricingPreviewMiddlewares, portalPostById("id", previewPortalStorefrontPrice))');
     expect(customerRouteLines.filter((line) => line.includes("...portalPricingPreviewMiddlewares"))).toHaveLength(1);
-    expect(routes).toContain("const portalPaymentMiddlewares = [isAuthenticated, portalContext, authorizeStaffPreviewPayment]");
+    expect(mount).toMatch(/const portalPaymentMiddlewares = \[isAuthenticated, portalContext, authorizeStaffPreviewPayment, portalPaymentLimiter,[^\]]*await requirePortalAction\(req, 'payment'\); next\(\);[^\]]*catch \(error\) \{ sendPortalError\(res, error\); \}[^\]]*\]/);
+    for (const line of customerRouteLines.filter(line => /app\.post\(.*\/payments\/stripe\//.test(line))) expect(line).toContain('...portalPaymentMiddlewares');
   });
 
   test("the canonical contract documents the supported portal surface and explicit exclusions", () => {
@@ -97,7 +104,7 @@ describe("customer portal contract boundary", () => {
       "updatePortalProfile",
       "listPortalInvoices",
       "getPortalInvoice",
-      "getPortalInvoicePdf",
+      "visiblePortalInvoicePdf",
       "listPortalOrders",
       "getPortalOrder",
       "listPortalProofs",
@@ -113,6 +120,10 @@ describe("customer portal contract boundary", () => {
       expect(sourceForExport(service, handler)).toContain("getPortalScope(req)");
     }
     expect(sourceForExport(service, "getPortalCustomerStatementPdf")).toContain("getPortalCustomerStatement(req)");
+    expect(sourceForFunction(service, 'getPortalInvoicePdf')).toMatch(/await visiblePortalInvoicePdf\(req, invoiceId\);\s*if \(!selected\) return null;/);
+    expect(sourceForFunction(service, 'visiblePortalInvoicePdf')).toMatch(/await getPortalInvoiceForPayment\(scope, invoiceId\);\s*if \(!invoice \|\| !isInvoiceCustomerVisible\(invoice\)\) return null;/);
+    const lookup = sourceForFunction(service, 'getPortalInvoiceForPayment');
+    for (const predicate of ['eq(invoices.id, invoiceId)', 'eq(invoices.organizationId, scope.organizationId)', 'eq(canonicalInvoiceCustomerId, scope.customerId)']) expect(lookup).toContain(predicate);
   });
 
   test("statement reads and its PDF derive the customer exclusively from portal scope", () => {
@@ -139,7 +150,8 @@ describe("customer portal contract boundary", () => {
     expect(routes).toContain("portalProofFileDownload(getPortalProofFileDownload)");
     expect(service).toContain("loadVisibleOrderAttachments(scope, orderId)");
     expect(service).toContain("loadVisibleQuoteAttachments(scope, quoteId)");
-    expect(sourceForExport(service, "getPortalProofFileDownload")).toContain("loadPortalProofRows(scope, proofId)");
+    expect(sourceForExport(service, "getPortalProofFileDownload")).toContain("selectPortalProofFile(req,proofId)");
+    expect(sourceForFunction(service, 'selectPortalProofFile')).toContain("loadPortalProofRows(scope, proofId)");
     expect(frontend).not.toContain("/api/objects/");
   });
 
@@ -178,13 +190,17 @@ describe("customer portal contract boundary", () => {
 
     expect(createIntent).toContain("getPortalInvoiceForPayment(scope, invoiceId)");
     expect(createIntent).toContain("organizationId: scope.organizationId");
-    expect(createIntent).toContain("invoiceId: invoice.id");
+    expect(createIntent).toContain("return createPortalStripePaymentIntentLocked(req, invoiceId)");
+    const locked = sourceForFunction(service, 'createPortalStripePaymentIntentLocked');
+    expect(locked).toContain('getPortalInvoiceForPayment(scope, invoiceId)');
+    expect(locked).toMatch(/await reserveStripePaymentAttempt\(\{\s*organizationId: scope.organizationId,\s*invoiceId: invoice.id,/);
     expect(confirm).toContain("getPortalInvoiceForPayment(scope, invoiceId)");
     expect(confirm).toContain("stripe.paymentIntents.retrieve(paymentIntentId");
     expect(confirm).toContain("metadata.organizationId");
     expect(confirm).toContain("metadata.invoiceId");
-    expect(confirm).toContain('if (piStatus === "succeeded")');
-    expect(confirm).toContain("reconcileSucceededStripePayment");
+    expect(confirm).toContain('await requirePortalAction(req, "payment")');
+    expect(confirm).toMatch(/if \(attempt\) \{\s*if \(piStatus !== 'succeeded'\) assertStripeAttemptIntent\(attempt as any, pi\);\s*else if \(metadata.stripePaymentAttemptId !== attempt.id \|\| metadata.stripeAccountId !== attempt.stripeAccountId\)/);
+    expect(confirm).toContain('await captureAndApplyStripeObservation(');
     expect(confirm).not.toContain("req.body.status");
     expect(confirm).not.toContain("req.body.success");
   });

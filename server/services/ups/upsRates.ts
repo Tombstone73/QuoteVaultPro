@@ -39,7 +39,9 @@ export function buildUpsRateRequest(input: { origin: ShippingParty; sender?: Shi
     Package: packages.map(pkg => ({ PackagingType: { Code: pkg.packagingType },
       Dimensions: { UnitOfMeasurement: { Code: 'IN' }, Length: String(pkg.lengthIn), Width: String(pkg.widthIn), Height: String(pkg.heightIn) },
       PackageWeight: { UnitOfMeasurement: { Code: 'LBS' }, Weight: String(pkg.weightLbs) } })),
-    ...(!input.payer || input.payer.mode === 'company' ? { ShipmentRatingOptions: { NegotiatedRatesIndicator: 'Y' } } : {}),
+    ShipmentRatingOptions: !input.payer || input.payer.mode === 'company'
+      ? { NegotiatedRatesIndicator: 'Y' }
+      : { TPFCNegotiatedRatesIndicator: 'Y' },
     ...(input.shipDate && /^\d{4}-\d{2}-\d{2}$/.test(input.shipDate) ? { DeliveryTimeInformation: { PackageBillType: '03', Pickup: { Date: input.shipDate.replace(/-/g, ''), Time: '1200' } } } : {}),
   } } };
 }
@@ -114,13 +116,13 @@ export class UpsRateRejection extends FulfillmentHttpError {
     public readonly affectedField: string | null) { super(status, message, 'UPS_RATE_REJECTED'); }
 }
 
-export function normalizeUpsRates(payload: unknown, preferNegotiated = true): UpsRate[] {
+export function normalizeUpsRates(payload: unknown): UpsRate[] {
   return list(object(object(payload).RateResponse).RatedShipment).flatMap((value, index) => {
     const row = object(value);
     const code = text(object(row.Service).Code);
     const negotiated = object(object(row.NegotiatedRateCharges).TotalCharge);
     const published = object(row.TotalCharges);
-    const charge = preferNegotiated && text(negotiated.MonetaryValue) ? negotiated : published;
+    const charge = text(negotiated.MonetaryValue) ? negotiated : published;
     const total = text(charge.MonetaryValue);
     const currency = text(charge.CurrencyCode);
     if (!code || !currency || !/^\d+(?:\.\d{1,2})?$/.test(total)) return [];
@@ -234,19 +236,20 @@ export async function getUpsRates(orgId: string, shipmentId: string, packages: U
     throw new FulfillmentHttpError(409, 'UPS authorization or Rating API access failed. Reconnect in Shipping Settings or check account entitlement.', 'UPS_AUTH_FAILED');
   }
   if (!response.ok) {
-    const provider = payer.mode === 'company'
-      ? upsProviderRateError(body, packages, payer, [credentials.accountNumber, credentials.token])
-      : { code: null, description: null, affectedField: 'the addresses, packages, and customer UPS billing details and permissions' };
+    const provider = upsProviderRateError(body, packages, payer, [credentials.accountNumber, credentials.token]);
     console.warn('[UPS RATE] Provider rejection', { status: response.status, requestReference,
-      providerCode: provider.code, providerDescription: provider.description, affectedField: provider.affectedField, boxCount: packages.length });
+      providerCode: provider.code, providerDescription: payer.mode === 'company' ? provider.description : undefined, affectedField: provider.affectedField, boxCount: packages.length });
     const reason = provider.description ? `${provider.description}${provider.code ? ` (UPS ${provider.code})` : ''}` : 'UPS did not return a specific reason.';
     const action = provider.affectedField ? ` Check ${provider.affectedField} and try again.` : ' Review the addresses, packages, and account access, then try again.';
     throw new UpsRateRejection(response.status === 429 ? 503 : 422,
       response.status === 429 ? 'UPS rate limits are active. Try again shortly.' : `UPS rejected this rate request: ${reason}${action}`,
       provider.code, provider.description, requestReference, provider.affectedField);
   }
-  const rates = normalizeUpsRates(body, payer.mode === 'company');
-  if (!rates.length) throw new FulfillmentHttpError(422, 'UPS returned no available services for these addresses and packages.', 'UPS_NO_SERVICES');
+  const rates = normalizeUpsRates(body);
+  if (!rates.length) throw new FulfillmentHttpError(422, payer.mode === 'company'
+    ? 'UPS returned no available services for these addresses and packages.'
+    : 'UPS returned no rates for this customer account and shipment. Check the payer details and route before buying a label.',
+    'UPS_NO_SERVICES');
   if (!credentials.row.verifiedAt) await markUpsAccountVerified(orgId, credentials.row);
   const expiresAt = new Date(Date.now() + upsQuoteLifetimeMs());
   const [quote] = await db.insert(upsShipmentRateQuotes).values({ organizationId: orgId, shipmentId,

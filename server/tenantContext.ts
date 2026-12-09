@@ -12,7 +12,7 @@
 
 import { RequestHandler, Request } from 'express';
 import { db } from './db';
-import { userOrganizations, organizations, users } from '../shared/schema';
+import { aiConversations, aiExecutionPlans, aiCompositeExecutionPlans, userOrganizations, organizations, users } from '../shared/schema';
 import { eq, and } from 'drizzle-orm';
 import { getActivePortalContext, isPortalCustomerIdentity } from './services/customerPortalAccessService';
 import {
@@ -64,7 +64,7 @@ export function getRequestOrganizationIdOrDefault(req: Request): string {
  * Resolves the user's default organization and attaches it to the request.
  * Portal users are intentionally blocked here and must use portalContext.
  */
-export const tenantContext: RequestHandler = async (req, res, next) => {
+const resolveTenantContext = (allowMembershipWrites: boolean): RequestHandler => async (req, res, next) => {
   try {
     const user = req.user as any;
     
@@ -96,6 +96,7 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
         .where(
           and(
             eq(userOrganizations.userId, user.id),
+            eq(userOrganizations.isActive, true),
             eq(userOrganizations.organizationId, headerOrgId)
           )
         )
@@ -141,6 +142,7 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
         .where(
           and(
             eq(userOrganizations.userId, user.id),
+            eq(userOrganizations.isActive, true),
             eq(userOrganizations.organizationId, userRow.lastActiveOrgId)
           )
         )
@@ -165,6 +167,29 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
       // last_active_org_id is stale (org deleted / membership removed) — fall through
     }
 
+    // An existing chat has an immutable scope. Never infer it from a mutable
+    // membership preference. Explicit browser selections above still prevail.
+    const route = req.route?.path;
+    const paths = Array.isArray(route) ? route : [route];
+    const chat = paths.some(p => typeof p === 'string' && p.startsWith('/api/assistant/conversations/:conversationId'));
+    const plan = paths.some(p => typeof p === 'string' && p.startsWith('/api/assistant/plans/:planId'));
+    if (chat || plan) {
+      const pin = async (table: typeof aiConversations | typeof aiExecutionPlans | typeof aiCompositeExecutionPlans, id: string) =>
+        (await db.select({ org: table.orgId }).from(table).where(and(eq(table.id, id), eq(table.userId, user.id))).limit(1))[0];
+      const owner = chat ? await pin(aiConversations, req.params.conversationId) :
+        await pin(aiExecutionPlans, req.params.planId) ?? await pin(aiCompositeExecutionPlans, req.params.planId);
+      if (!owner) return res.status(404).json({ message: 'Chat or plan not found' });
+      const [membership] = await db.select({ role: userOrganizations.role, slug: organizations.slug }).from(userOrganizations)
+        .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
+        .where(and(eq(userOrganizations.userId, user.id), eq(userOrganizations.organizationId, owner.org),
+          eq(userOrganizations.isActive, true), eq(organizations.isArchived, false), eq(organizations.deleteState, 'active')));
+      if (!membership) return res.status(403).json({ message: 'Current organization membership required' });
+      req.organizationId = owner.org;
+      req.organizationSlug = membership.slug;
+      req.orgRole = membership.role;
+      return next();
+    }
+
     // 3. Get user's default organization (isDefault=true — backward compat)
     const defaultOrg = await db
       .select({
@@ -179,6 +204,7 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
       .where(
         and(
           eq(userOrganizations.userId, user.id),
+          eq(userOrganizations.isActive, true),
           eq(userOrganizations.isDefault, true)
         )
       )
@@ -204,6 +230,7 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
     // 4. If user has exactly one org membership, auto-select and persist it
     const allOrgs = await db
       .select({
+        isActive: userOrganizations.isActive,
         organizationId: userOrganizations.organizationId,
         slug: organizations.slug,
         orgRole: userOrganizations.role,
@@ -215,14 +242,14 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
       .where(eq(userOrganizations.userId, user.id));
 
     // Filter out soft-deleted/pending orgs
-    const activeOrgs = allOrgs.filter(o => o.deleteState === 'active' && !o.isArchived);
+    const activeOrgs = allOrgs.filter(o => o.isActive && o.deleteState === 'active' && !o.isArchived);
 
     if (activeOrgs.length === 1) {
       req.organizationId = activeOrgs[0].organizationId;
       req.organizationSlug = activeOrgs[0].slug;
       req.orgRole = activeOrgs[0].orgRole;
       // Persist so subsequent requests skip this logic
-      await db
+      if (allowMembershipWrites) await db
         .update(users)
         .set({ lastActiveOrgId: activeOrgs[0].organizationId })
         .where(eq(users.id, user.id))
@@ -239,10 +266,14 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
       });
     }
 
+    if (allOrgs.length) {
+      return res.status(403).json({ message: 'No accessible organization membership' });
+    }
+
     // 5. Auto-provision: dev/test safety net — creates membership in default org
     // In production, this indicates a data integrity issue (user with 0 memberships);
     // return ORG_SELECTION_REQUIRED so the UI can guide them.
-    if (process.env.NODE_ENV === 'production') {
+    if (!allowMembershipWrites || process.env.NODE_ENV === 'production') {
       console.warn(`[TenantContext] User ${user.id} has no org membership in production — returning ORG_SELECTION_REQUIRED`);
       return res.status(409).json({
         success: false,
@@ -254,19 +285,11 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
     console.warn(`[TenantContext] User ${user.id} has no organization membership - auto-provisioning to default org (dev/test only)`);
     
     try {
-      await db
-        .insert(userOrganizations)
-        .values({
-          userId: user.id,
-          organizationId: DEFAULT_ORGANIZATION_ID,
-          role: 'member',
-          isDefault: true,
-        })
-        .onConflictDoNothing();
-      
-      req.organizationId = DEFAULT_ORGANIZATION_ID;
-      req.organizationSlug = DEFAULT_ORGANIZATION_SLUG;
-      req.orgRole = 'member';
+      const provisioned = await provisionDefaultMembership(user.id);
+      if (!provisioned) return res.status(403).json({ message: 'No accessible organization membership' });
+      req.organizationId = provisioned.organizationId;
+      req.organizationSlug = provisioned.slug;
+      req.orgRole = provisioned.role;
       return next();
     } catch (provisionError) {
       console.error('[TenantContext] Failed to auto-provision user to default org:', provisionError);
@@ -281,8 +304,11 @@ export const tenantContext: RequestHandler = async (req, res, next) => {
   }
 };
 
+export const tenantContext = resolveTenantContext(true);
+export const existingTenantContext = resolveTenantContext(false);
+
 /**
- * Optional tenant context - sets organizationId if user is authenticated, 
+ * Optional tenant context - sets organizationId if user is authenticated,
  * but doesn't block the request if not.
  * Use this for routes that work differently for authenticated vs anonymous users.
  */
@@ -290,8 +316,8 @@ export const optionalTenantContext: RequestHandler = async (req, res, next) => {
   try {
     const user = req.user as any;
     
-    if (!user?.id) {
-      // Not authenticated - continue without org context
+    if (!user?.id || isPortalCustomerIdentity(user)) {
+      // Not an internal identity - continue without org context
       return next();
     }
 
@@ -300,11 +326,15 @@ export const optionalTenantContext: RequestHandler = async (req, res, next) => {
     
     if (headerOrgId) {
       const membership = await db
-        .select()
+        .select({ id: organizations.id })
         .from(userOrganizations)
+        .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
         .where(
           and(
             eq(userOrganizations.userId, user.id),
+            eq(userOrganizations.isActive, true),
+            eq(organizations.isArchived, false),
+            eq(organizations.deleteState, 'active'),
             eq(userOrganizations.organizationId, headerOrgId)
           )
         )
@@ -327,6 +357,9 @@ export const optionalTenantContext: RequestHandler = async (req, res, next) => {
       .where(
         and(
           eq(userOrganizations.userId, user.id),
+          eq(userOrganizations.isActive, true),
+          eq(organizations.isArchived, false),
+          eq(organizations.deleteState, 'active'),
           eq(userOrganizations.isDefault, true)
         )
       )
@@ -361,59 +394,22 @@ export async function getUserOrganizations(userId: string) {
     })
     .from(userOrganizations)
     .innerJoin(organizations, eq(userOrganizations.organizationId, organizations.id))
-    .where(eq(userOrganizations.userId, userId));
+    .where(and(eq(userOrganizations.userId, userId), eq(userOrganizations.isActive, true)));
 }
 
-/**
- * Helper to set a user's default organization
- */
-export async function setDefaultOrganization(userId: string, organizationId: string) {
-  // First, unset current default
-  await db
-    .update(userOrganizations)
-    .set({ isDefault: false })
-    .where(eq(userOrganizations.userId, userId));
-  
-  // Then set the new default
-  await db
-    .update(userOrganizations)
-    .set({ isDefault: true, updatedAt: new Date() })
-    .where(
-      and(
-        eq(userOrganizations.userId, userId),
-        eq(userOrganizations.organizationId, organizationId)
-      )
-    );
-}
-
-/**
- * Ensures a user has a membership in at least the default organization.
- * Call this after user creation/login to guarantee they have org access.
- */
-export async function ensureUserOrganization(userId: string): Promise<string> {
-  // Check if user already has any org membership
-  const existing = await db
-    .select({ organizationId: userOrganizations.organizationId })
-    .from(userOrganizations)
-    .where(eq(userOrganizations.userId, userId))
-    .limit(1);
-  
-  if (existing.length > 0) {
-    return existing[0].organizationId;
-  }
-  
-  // Create membership in default org
-  await db
-    .insert(userOrganizations)
-    .values({
-      userId,
-      organizationId: DEFAULT_ORGANIZATION_ID,
-      role: 'member',
-      isDefault: true,
-    })
-    .onConflictDoNothing();
-  
-  return DEFAULT_ORGANIZATION_ID;
+// Provision only genuinely tenantless identities. Never use an insert conflict as authority.
+async function provisionDefaultMembership(userId: string) {
+  return db.transaction(async tx => {
+    const [anyMembership] = await tx.select({ id: userOrganizations.organizationId }).from(userOrganizations)
+      .where(eq(userOrganizations.userId, userId)).limit(1);
+    if (anyMembership) return null;
+    const [org] = await tx.select({ slug: organizations.slug }).from(organizations).where(and(eq(organizations.id, DEFAULT_ORGANIZATION_ID),
+      eq(organizations.isArchived, false), eq(organizations.deleteState, 'active'))).for('share');
+    if (!org) return null;
+    const [inserted] = await tx.insert(userOrganizations).values({ userId, organizationId: DEFAULT_ORGANIZATION_ID, role: 'member', isDefault: true })
+      .onConflictDoNothing().returning({ organizationId: userOrganizations.organizationId, role: userOrganizations.role });
+    return inserted ? { ...inserted, slug: org.slug } : null;
+  }, { isolationLevel: 'serializable' });
 }
 
 /**

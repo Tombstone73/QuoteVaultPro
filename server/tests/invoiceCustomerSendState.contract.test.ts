@@ -31,8 +31,8 @@ describe("canonical Invoice customer-send state", () => {
     expect(operation).toContain('bulk: true');
     expect(operation).toContain('INVOICE_IMPORTED_READ_ONLY');
     expect(operation).not.toContain("invoiceEmailLogs");
-    expect(route).toContain("canonicalInvoiceOperations.markSentBulk");
-    expect(route).toContain('via: "manual"');
+    expect(route).toContain('operations.execute(markSelectedSent.id');
+    expect(await source('server/services/billing/invoiceTransitionOperations.ts')).toContain("invoiceIds, via: 'manual' }, tx)");
     expect(route).not.toContain("enqueueBulkInvoiceEmailCampaign");
     expect(route).not.toContain("emailService");
   });
@@ -48,7 +48,7 @@ describe("canonical Invoice customer-send state", () => {
     expect(service).toContain("const lastSentAt = persistedLastSentAt ?? emailEvidence?.lastSentAt ?? null");
     expect(service).toContain("customerSendStatus: deriveInvoiceSendStatus");
     expect(routes).toContain("getInvoiceSendStatuses(");
-    expect(routes).toContain("getInvoiceSendStatus(req.params.id)");
+    expect(routes).toContain("getInvoiceSendStatus(invoiceId)");
     expect(detail).toContain("customerSendStatus || (invoice as any)?.emailStatus");
   });
 

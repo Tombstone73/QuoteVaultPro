@@ -25,10 +25,14 @@ import {
 } from "./routes/customerPortalAccess.routes";
 import { registerMeRoutes } from "./routes/me";
 import { registerBugReportRoutes } from "./routes/bugReports";
+import { registerMcpBugReportRoutes } from "./routes/mcpBugReports.routes";
+import { registerChatGptConnectionRoutes } from "./routes/chatGptConnection.routes";
 import { registerAiReviewRoutes } from "./routes/aiReviews.routes";
 import { registerAiTriageBriefRoutes } from "./routes/aiTriageBriefs.routes";
 import { registerAiFoundationRoutes } from "./routes/aiFoundation.routes";
 import { registerAssistantRoutes } from "./routes/assistant.routes";
+import { staffOperationsFor } from './operations';
+import { hasCurrentStaffMembership } from './operations/currentStaffMembership';
 import { registerAiReportsRoutes } from "./routes/aiReports.routes";
 import { registerAssistantExecutionRoutes } from "./routes/assistantExecution.routes";
 import { registerAiKnowledgeRoutes } from "./routes/aiKnowledge.routes";
@@ -152,6 +156,7 @@ const requireOrgOwnerAdmin = async (req: any, res: any, next: any) => {
       .where(
         and(
           eq(userOrganizations.userId, userId),
+          eq(userOrganizations.isActive, true),
           eq(userOrganizations.organizationId, organizationId)
         )
       )
@@ -188,6 +193,7 @@ const requireOrgCanInvite = async (req: any, res: any, next: any) => {
       .where(
         and(
           eq(userOrganizations.userId, userId),
+          eq(userOrganizations.isActive, true),
           eq(userOrganizations.organizationId, organizationId)
         )
       )
@@ -281,7 +287,10 @@ function getUserId(user: any): string | undefined {
 // Local JSON typing helpers (BannerOptionKind, PriceMode, OptionConfig, etc.) moved to ./routes/products.routes.ts
 
 export async function registerRoutes(app: Express): Promise<Server> {
+  staffOperationsFor(app).useMembershipCheck(hasCurrentStaffMembership);
   await setupAuth(app);
+  registerMcpBugReportRoutes(app, tenantContext);
+  registerChatGptConnectionRoutes(app, tenantContext);
 
   // Dev-only debug: verify status pills exist per org/state
   if (nodeEnv === 'development') {
@@ -431,7 +440,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   registerSearchRoutes(app, { isAuthenticated, tenantContext });
 
   // Debug routes extracted to ./routes/debug.routes.ts (do NOT re-add here)
-  registerDebugRoutes(app, { isAuthenticated });
+  registerDebugRoutes(app, { isAuthenticated, tenantContext });
 
   // Pricing audit route (admin only, read-only)
   registerPricingAuditRoutes(app, { isAuthenticated, tenantContext, isAdmin: requireOrgAdmin });

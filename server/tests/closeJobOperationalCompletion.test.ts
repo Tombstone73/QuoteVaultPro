@@ -6,6 +6,7 @@ import { assessOrderAutoClose } from '../services/orderAutoClosePolicy';
 import { isFulfillmentQueueEligibleOrder } from '../services/fulfillment/eligibility';
 import { filterActiveProductionOverviewFulfillmentJobs } from '../services/fulfillment/productionOverviewFulfillment';
 import { operationalCompletionOrderPatch } from '@shared/orderOperationalStatus';
+import { subscribeToOperationalEvents, type OperationalDependencyEvent } from '../services/operationalDependencyEvents';
 
 const runtimeDb: any = {};
 jest.unstable_mockModule('../db', () => ({ db: runtimeDb, pool: {}, hasQuoteAttachmentPagesTable: async () => false }));
@@ -237,6 +238,30 @@ describe('final closure regression fixtures', () => {
     const { reconcileOrderAutoClose } = await import('../services/orderAutoCloseService');
     return reconcileOrderAutoClose({ ...input, source });
   }
+  test('auto-close emits fulfillment once after commit, not for replay or rolled-back audit', async () => {
+    const events: OperationalDependencyEvent[] = [];
+    const unsubscribe = subscribeToOperationalEvents(event => { events.push(event); });
+    try {
+      const { db } = fixture({ allocated: 5, balance: '0', invoiceStatus: 'paid' });
+      expect((await reconcile(db)).action).toBe('closed');
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ organizationId: 'org-1', entityIds: ['order-20492'],
+        dependencies: ['fulfillment.queue', 'invoices.ready'], origin: 'system' });
+      await reconcile(db);
+      expect(events).toHaveLength(1);
+
+      const rollback = fixture({ allocated: 5, balance: '0', invoiceStatus: 'paid' });
+      const insert = rollback.db.insert;
+      rollback.db.insert = (table: any) => table === orderAuditLog
+        ? { values: async () => { throw new Error('audit rollback'); } }
+        : insert(table);
+      await expect(reconcile(rollback.db)).rejects.toThrow('audit rollback');
+      expect(events).toHaveLength(1);
+      expect(rollback.f.order.state).toBe('production_complete');
+    } finally {
+      unsubscribe();
+    }
+  });
   test('20222: invoiced parent, four finished production lines and a paid $130 invoice close once', async () => {
     const { f, db } = fixture({ status: 'invoiced', allocated: 5, balance: '0', invoiceStatus: 'paid' });
     f.lines = Array.from({ length: 4 }, (_, i) => ({ ...f.lines[0], id: 'line-' + i }));

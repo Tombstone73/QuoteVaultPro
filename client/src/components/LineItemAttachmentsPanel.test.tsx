@@ -336,6 +336,22 @@ describe("LineItemAttachmentsPanel artwork controls", () => {
     }
   });
 
+  test('quote line editor opens an external reference by browser navigation rather than downloading a proxy blob', async () => {
+    const client = new QueryClient({defaultOptions:{queries:{retry:false,staleTime:Infinity}}});
+    const url='https://supplier.invalid/proof.pdf';
+    client.setQueryData(['/api/quotes/q/line-items/line/files'],[{id:'ref',fileName:'proof.pdf',fileUrl:url,fileRecordId:null,thumbStatus:'thumb_failed',createdAt:new Date().toISOString()}]);
+    client.setQueryData(['/api/system/status'],{thumbnailsEnabled:true});
+    const open=jest.spyOn(window,'open').mockReturnValue(null);
+    const host=document.createElement('div'),root=createRoot(host);document.body.appendChild(host);
+    try {
+      await act(async()=>root.render(<QueryClientProvider client={client}><LineItemAttachmentsPanel quoteId="q" lineItemId="line" parentType="quote" defaultExpanded /></QueryClientProvider>));
+      const download=host.querySelector<HTMLButtonElement>("button[title='Download original file']");
+      expect(download).toBeTruthy(); await act(async()=>download!.click());
+      expect(open).toHaveBeenCalledWith(url,'_blank','noopener,noreferrer');
+      expect(downloadAuthenticatedFile).not.toHaveBeenCalled();expect(downloadArtwork).not.toHaveBeenCalled();
+    } finally {await act(async()=>root.unmount());open.mockRestore();client.clear();host.remove();}
+  });
+
   test("Order line Download All uses its own scoped archive and does not request file IDs", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     client.setQueryData(["/api/orders/order-1/line-items/line-1/files"], [{

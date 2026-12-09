@@ -8,6 +8,7 @@ import { useState } from "react";
 import { purchasePaymentMethodLabel, purchasePaymentTermsLabel } from "@shared/purchaseOrderWorkflow";
 
 interface Props { open: boolean; onOpenChange: (o:boolean)=>void; purchaseOrder: PurchaseOrder; }
+const localDate = () => { const d=new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
 
 export function ReceivePurchaseOrderItemsForm({ open, onOpenChange, purchaseOrder }: Props) {
   const { toast } = useToast();
@@ -16,20 +17,21 @@ export function ReceivePurchaseOrderItemsForm({ open, onOpenChange, purchaseOrde
   const [lines] = useState(() => purchaseOrder.lineItems.filter(line => Number(line.quantityReceived) < Number(line.quantityOrdered)));
   const landed = purchaseOrder.expectedLandedCosts;
   const landedByLine = new Map(landed?.error ? [] : landed?.lines.map(line => [purchaseOrder.lineItems[line.index].id, line]));
-  const form = useForm<{ items: { lineItemId: string; quantityToReceive: number; }[] }>({
+  const form = useForm<{ receivedDate:string; items: { lineItemId: string; quantityToReceive: number; }[] }>({
     defaultValues: {
+      receivedDate: localDate(),
       items: lines.map(li => ({ lineItemId: li.id, quantityToReceive: 0 }))
     }
   });
 
-  async function onSubmit(values: { items: { lineItemId: string; quantityToReceive: number; }[] }) {
+  async function onSubmit(values: { receivedDate:string; items: { lineItemId: string; quantityToReceive: number; }[] }) {
     try {
       const filtered = values.items.filter(i => i.quantityToReceive > 0);
       if (filtered.length === 0) {
         toast({ title: "No quantities entered", variant: "destructive" });
         return;
       }
-      await receiveMutation.mutateAsync({ expectedVersion: version, items: filtered });
+      await receiveMutation.mutateAsync({ expectedVersion: version, items: filtered.map(item=>({...item,receivedDate:new Date(`${values.receivedDate}T12:00:00.000Z`)})) });
       onOpenChange(false);
     } catch (e:any) {
       toast({ title: "Error", description: e.message, variant: "destructive" });
@@ -44,6 +46,10 @@ export function ReceivePurchaseOrderItemsForm({ open, onOpenChange, purchaseOrde
           <DialogDescription>Record received quantities for PO {purchaseOrder.poNumber}.</DialogDescription>
         </DialogHeader>
         <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+          <label className="block space-y-1 text-sm">Effective received date
+            <Input type="date" aria-label="Effective received date" {...form.register('receivedDate',{required:true})} />
+          </label>
+          <p className="text-xs text-muted-foreground">The entry time and staff member are recorded separately in PO history.</p>
           <p className="text-sm text-muted-foreground">{purchasePaymentTermsLabel(purchaseOrder.paymentTerms)} · {purchasePaymentMethodLabel(purchaseOrder.paymentMethod)}</p>
           {purchaseOrder.paymentInstructions && <p className="break-words text-sm">{purchaseOrder.paymentInstructions}</p>}
           <div className="space-y-3 max-h-80 overflow-auto pr-1 text-xs">

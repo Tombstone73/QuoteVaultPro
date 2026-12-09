@@ -31,7 +31,7 @@ function actorName(context: AuditContext): string | null {
 }
 
 export class InboundEmailIntakeSettingsService {
-  constructor(private readonly dbInstance = db) {}
+  constructor(private readonly dbInstance: Pick<typeof db, 'select' | 'transaction'> = db) {}
 
   async getSettings(organizationId: string): Promise<InboundEmailIntakeSettings> {
     const [org] = await this.dbInstance

@@ -27,14 +27,14 @@ export type ManualReservationRow = {
   createdByEmail: string | null;
 };
 
-function normalizeQty6dp(value: unknown): string {
+export function normalizeQty6dp(value: unknown): string {
   const n = typeof value === "number" ? value : Number(String(value));
   if (!Number.isFinite(n)) return (0).toFixed(6);
   const rounded = Math.round(n * 1_000_000) / 1_000_000;
   return rounded.toFixed(6);
 }
 
-function addQty6dp(a: unknown, b: unknown): string {
+export function addQty6dp(a: unknown, b: unknown): string {
   const n1 = Number(normalizeQty6dp(a));
   const n2 = Number(normalizeQty6dp(b));
   if (!Number.isFinite(n1) || !Number.isFinite(n2)) return (0).toFixed(6);

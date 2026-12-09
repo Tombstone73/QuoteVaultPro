@@ -10,6 +10,7 @@ const dbMock = {
   update: jest.fn(),
   delete: jest.fn(),
   transaction: jest.fn(),
+  execute: jest.fn(),
 };
 
 jest.unstable_mockModule("../db", () => ({ db: dbMock }));
@@ -92,6 +93,7 @@ describe("users.routes organization member management", () => {
     dbMock.update.mockReset();
     dbMock.delete.mockReset();
     dbMock.transaction.mockReset();
+    dbMock.transaction.mockImplementation(async (callback: any) => callback(dbMock));
     sendEmailMock.mockReset();
   });
 
@@ -114,11 +116,11 @@ describe("users.routes organization member management", () => {
     ]);
   });
 
-  test("invite path persists user, auth identity, and org membership in one transaction", async () => {
+  test("invite queues a credential-free notice with the membership in one transaction", async () => {
     const txMock = {
-      select: jest.fn().mockReturnValue(chainResult([])),
-      insert: jest.fn().mockReturnValue(chainResult([])),
+      execute: jest.fn().mockReturnValue({rows:[]}),
     };
+    for (const row of [[{role:'admin'}],[{role:'admin'}],[],[],[{role:'admin'}],[],[],[{id:'new-staff'}],[],[{id:'notice'}],[]]) txMock.execute.mockReturnValueOnce({rows:row});
     dbMock.transaction.mockImplementation(async (callback: any) => callback(txMock));
 
     const res = await request(buildApp({ actorRole: "admin" }))
@@ -128,11 +130,14 @@ describe("users.routes organization member management", () => {
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
     expect(dbMock.transaction).toHaveBeenCalledTimes(1);
-    expect(txMock.insert).toHaveBeenCalledTimes(3);
+    expect(res.body.delivery).toBe('queued');
+    expect(JSON.stringify(res.body)).not.toMatch(/password|token|secret/i);
+    expect(sendEmailMock).not.toHaveBeenCalled();
   });
 
   test("cannot demote the last owner", async () => {
     dbMock.select
+      .mockReturnValueOnce(chainResult([{ role: 'owner' }]))
       .mockReturnValueOnce(chainResult([{ userId: "user_owner", organizationId: "org_1", role: "owner" }]) as never)
       .mockReturnValueOnce(chainResult([{ count: 1 }]) as never);
 
@@ -147,6 +152,7 @@ describe("users.routes organization member management", () => {
 
   test("cannot remove the last owner", async () => {
     dbMock.select
+      .mockReturnValueOnce(chainResult([{ role: 'owner' }]))
       .mockReturnValueOnce(chainResult([{ userId: "user_other_owner", organizationId: "org_1", role: "owner" }]) as never)
       .mockReturnValueOnce(chainResult([{ count: 1 }]) as never);
 
@@ -164,6 +170,60 @@ describe("users.routes organization member management", () => {
       .send({ orgRole: "admin" });
 
     expect(res.status).toBe(403);
+    expect(dbMock.update).not.toHaveBeenCalled();
+  });
+
+  test('known operation and target IDs do not confer management authority', async () => {
+    const { staffOperationsFor } = await import('../operations');
+    const registry = staffOperationsFor(buildApp());
+    const actor = { organizationId: 'org_1', organizationRole: 'manager', userId: 'staff', permissions: ['assistant.internal_staff'] };
+    await expect(registry.read('memberships.adminDirectory', actor, {})).rejects.toMatchObject({ status: 404 });
+    for (const id of ['memberships.change_role', 'memberships.remove']) {
+      const input = id.endsWith('remove') ? { memberId: 'known-member' } : { memberId: 'known-member', orgRole: 'member' };
+      await expect(registry.preview(id, actor, input)).rejects.toMatchObject({ status: 404 });
+      await expect(registry.execute(id, actor, input, dbMock as any)).rejects.toMatchObject({ status: 404 });
+    }
+    expect(dbMock.select).not.toHaveBeenCalled();
+  });
+
+  test('admin cannot assign or remove an owner or use a foreign target', async () => {
+    const app = buildApp({ actorRole: 'admin' });
+    dbMock.select.mockReturnValueOnce(chainResult([{ role: 'admin' }]));
+    expect((await request(app).patch('/api/users/known-member').send({ orgRole: 'owner' })).status).toBe(403);
+    dbMock.select.mockReturnValueOnce(chainResult([{ role: 'admin' }])).mockReturnValueOnce(chainResult([{ role: 'owner' }]));
+    expect((await request(app).delete('/api/users/known-owner')).status).toBe(403);
+    dbMock.select.mockReturnValueOnce(chainResult([{ role: 'admin' }])).mockReturnValueOnce(chainResult([]));
+    expect((await request(app).delete('/api/users/foreign-member')).status).toBe(404);
+    expect((await request(app).patch('/api/users/known-member').send({ orgRole: 'member', organizationId: 'other' })).status).toBe(400);
+    expect(dbMock.update).not.toHaveBeenCalled();
+    expect(dbMock.delete).not.toHaveBeenCalled();
+  });
+
+  test('the native route uses the same registered role change that supports review', async () => {
+    const { staffOperationsFor } = await import('../operations');
+    const app = buildApp({ actorRole: 'owner' });
+    const registry = staffOperationsFor(app);
+    const execute = jest.spyOn(registry, 'execute');
+    dbMock.select.mockReturnValueOnce(chainResult([{ role: 'owner' }])).mockReturnValueOnce(chainResult([{ role: 'member' }]));
+    dbMock.update.mockReturnValueOnce(chainResult([{ role: 'admin' }]));
+    const res = await request(app).patch('/api/users/known-member').send({ orgRole: 'admin' });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ success: true, updatedRole: 'admin' });
+    expect(execute).toHaveBeenCalledWith('memberships.change_role', expect.objectContaining({ userId: 'user_owner', organizationId: 'org_1' }), { memberId: 'known-member', orgRole: 'admin' }, dbMock);
+  });
+
+  test('direct settings operation IDs require an administrator; no tenant override is accepted', async () => {
+    const { StaffOperationRegistry } = await import('../operations');
+    const { readTax, updateTax, updatePrefixTools, updateEmailIntake } = await import('../operations/organizationAdmin');
+    const registry = new StaffOperationRegistry();
+    for (const operation of [readTax, updateTax, updatePrefixTools, updateEmailIntake]) registry.register(operation);
+    const actor = { organizationId: 'org_1', organizationRole: 'employee', userId: 'staff', permissions: ['assistant.internal_staff'] };
+    await expect(registry.read(readTax.id, actor, {})).rejects.toMatchObject({ status: 404 });
+    for (const op of [updateTax, updatePrefixTools, updateEmailIntake]) {
+      await expect(registry.execute(op.id, actor, {}, dbMock as any)).rejects.toMatchObject({ status: 404 });
+    }
+    await expect(registry.preview(updatePrefixTools.id, { ...actor, organizationRole: 'owner' }, { organizationId: 'foreign', enabled: true })).rejects.toMatchObject({ status: 400 });
+    expect(dbMock.select).not.toHaveBeenCalled();
     expect(dbMock.update).not.toHaveBeenCalled();
   });
 });

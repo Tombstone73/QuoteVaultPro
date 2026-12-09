@@ -1,6 +1,7 @@
 import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 
 import { db } from "../db";
+import type { StaffOperationTransaction } from '../operations';
 import { applyArtworkSideAssignmentToSpecs } from "@shared/artworkSideAssignment";
 import { auditLogs, lineItemFiles, orderAttachments, orderLineItems, orders, quoteAttachments, quotes } from "@shared/schema";
 import { getConflictingArtworkSides, type OrderArtworkSide } from "./orderLineItemArtworkAssignmentService";
@@ -41,8 +42,8 @@ function normalizeNote(value: string | null | undefined): string | null {
  * Reviews a portal customer upload without changing attachment usage or
  * quote/order workflow state. Promotion is deliberately a separate action.
  */
-export async function reviewCustomerUpload(input: ReviewCustomerUploadInput) {
-  return db.transaction(async (tx) => {
+export async function reviewCustomerUpload(input: ReviewCustomerUploadInput, transaction?: StaffOperationTransaction, inspectOnly = false) {
+  const run = async (tx: StaffOperationTransaction) => {
     const entity = input.entityType === "quote"
       ? await tx
         .select({ id: quotes.id })
@@ -88,6 +89,7 @@ export async function reviewCustomerUpload(input: ReviewCustomerUploadInput) {
       throw new CustomerUploadReviewError(409, "This customer upload has already been reviewed.");
     }
 
+    if (inspectOnly) return existing;
     const reviewedAt = new Date();
     const reviewNote = normalizeNote(input.reviewNote);
     const commonPatch = {
@@ -106,17 +108,19 @@ export async function reviewCustomerUpload(input: ReviewCustomerUploadInput) {
           eq(quoteAttachments.id, input.attachmentId),
           eq(quoteAttachments.quoteId, input.entityId),
           eq(quoteAttachments.organizationId, input.organizationId),
+          eq(quoteAttachments.customerUploadReviewStatus, 'pending_review'),
+          eq(quoteAttachments.portalFileCategory, 'customer_upload'),
+          isNull(quoteAttachments.quoteLineItemId),
         ))
         .returning()
       : await tx
         .update(orderAttachments)
         .set(commonPatch)
-        .where(and(eq(orderAttachments.id, input.attachmentId), eq(orderAttachments.orderId, input.entityId)))
+        .where(and(eq(orderAttachments.id, input.attachmentId), eq(orderAttachments.orderId, input.entityId),
+          eq(orderAttachments.customerUploadReviewStatus, 'pending_review'), eq(orderAttachments.portalFileCategory, 'customer_upload'), isNull(orderAttachments.orderLineItemId)))
         .returning();
 
-    if (!updated) {
-      throw new CustomerUploadReviewError(404, "Customer upload not found.");
-    }
+    if (!updated) throw new CustomerUploadReviewError(409, 'Customer upload changed before the review was saved.');
 
     await tx.insert(auditLogs).values({
       organizationId: input.organizationId,
@@ -146,7 +150,8 @@ export async function reviewCustomerUpload(input: ReviewCustomerUploadInput) {
     });
 
     return updated;
-  });
+  };
+  return transaction ? run(transaction) : db.transaction(run);
 }
 
 export type PromoteCustomerUploadInput = {
@@ -166,12 +171,12 @@ export type PromoteCustomerUploadInput = {
  * This only updates attachment metadata; it never assigns a line item, makes
  * artwork primary/final, or advances a quote/order workflow.
  */
-export async function promoteCustomerUpload(input: PromoteCustomerUploadInput) {
+export async function promoteCustomerUpload(input: PromoteCustomerUploadInput, transaction?: StaffOperationTransaction, inspectOnly = false) {
   if (input.entityType === "quote" && input.promotion === "artwork") {
     throw new CustomerUploadReviewError(400, "Quote uploads can only be promoted as approved references.");
   }
 
-  return db.transaction(async (tx) => {
+  const run = async (tx: StaffOperationTransaction) => {
     const entity = input.entityType === "quote"
       ? await tx
         .select({ id: quotes.id })
@@ -220,6 +225,7 @@ export async function promoteCustomerUpload(input: PromoteCustomerUploadInput) {
       throw new CustomerUploadReviewError(409, "This customer upload has already been promoted.");
     }
 
+    if (inspectOnly) return existing;
     const promotedAt = new Date();
     const commonPatch = {
       customerUploadPromotionType: input.promotion,
@@ -293,7 +299,8 @@ export async function promoteCustomerUpload(input: PromoteCustomerUploadInput) {
     });
 
     return updated;
-  });
+  };
+  return transaction ? run(transaction) : db.transaction(run);
 }
 
 export type AssignPromotedCustomerUploadInput = {
@@ -315,8 +322,8 @@ export type AssignPromotedCustomerUploadInput = {
  * reference only. It deliberately does not attach the file to the production
  * artwork-side workflow, set primary artwork, or invoke proof/prepress logic.
  */
-export async function assignPromotedCustomerUpload(input: AssignPromotedCustomerUploadInput) {
-  return db.transaction(async (tx) => {
+export async function assignPromotedCustomerUpload(input: AssignPromotedCustomerUploadInput, transaction?: StaffOperationTransaction, inspectOnly = false) {
+  const run = async (tx: StaffOperationTransaction) => {
     const [sourceOrder] = await tx
       .select({ id: orders.id, customerId: orders.customerId })
       .from(orders)
@@ -364,6 +371,7 @@ export async function assignPromotedCustomerUpload(input: AssignPromotedCustomer
       throw new CustomerUploadReviewError(409, "This customer upload is already assigned to a line item reference.");
     }
 
+    if (inspectOnly) return existing;
     const assignedAt = new Date();
     const assignmentNote = normalizeNote(input.assignmentNote);
     const [updated] = await tx
@@ -427,7 +435,8 @@ export async function assignPromotedCustomerUpload(input: AssignPromotedCustomer
     });
 
     return updated;
-  });
+    };
+    return await (transaction ? run(transaction) : db.transaction(run));
 }
 
 export type SelectAssignedCustomerUploadForArtworkInput = {
@@ -449,8 +458,8 @@ export type SelectAssignedCustomerUploadForArtworkInput = {
  * line-item artwork-side controls. This is an intake step only: it leaves the
  * file non-primary with side `na` and does not invoke proof or prepress logic.
  */
-export async function selectAssignedCustomerUploadForArtwork(input: SelectAssignedCustomerUploadForArtworkInput) {
-  return db.transaction(async (tx) => {
+export async function selectAssignedCustomerUploadForArtwork(input: SelectAssignedCustomerUploadForArtworkInput, transaction?: StaffOperationTransaction, inspectOnly = false) {
+  const run = async (tx: StaffOperationTransaction) => {
     const [sourceOrder] = await tx
       .select({ id: orders.id, customerId: orders.customerId })
       .from(orders)
@@ -501,6 +510,7 @@ export async function selectAssignedCustomerUploadForArtwork(input: SelectAssign
       throw new CustomerUploadReviewError(409, "This customer upload is already available for artwork-side selection.");
     }
 
+    if (inspectOnly) return existing;
     const selectedAt = new Date();
     const artworkSelectionNote = normalizeNote(input.artworkSelectionNote);
     const [updated] = await tx
@@ -565,7 +575,8 @@ export async function selectAssignedCustomerUploadForArtwork(input: SelectAssign
     });
 
     return updated;
-  });
+    };
+    return await (transaction ? run(transaction) : db.transaction(run));
 }
 
 export type DesignateCustomerUploadArtworkSideInput = {
@@ -588,9 +599,9 @@ export type DesignateCustomerUploadArtworkSideInput = {
  * conflict behavior, but never invokes proof, prepress, final-art, primary,
  * production, billing, payment, or EPS workflows.
  */
-export async function designateCustomerUploadArtworkSide(input: DesignateCustomerUploadArtworkSideInput) {
+export async function designateCustomerUploadArtworkSide(input: DesignateCustomerUploadArtworkSideInput, transaction?: StaffOperationTransaction, inspectOnly = false) {
   try {
-    return await db.transaction(async (tx) => {
+    const run = async (tx: StaffOperationTransaction) => {
     const [sourceOrder] = await tx
       .select({ id: orders.id, customerId: orders.customerId })
       .from(orders)
@@ -657,6 +668,7 @@ export async function designateCustomerUploadArtworkSide(input: DesignateCustome
       }
     }
 
+    if (inspectOnly) return existing;
     const designatedAt = new Date();
     const designationNote = normalizeNote(input.designationNote);
     const conflictingSides = getConflictingArtworkSides(input.side);
@@ -748,7 +760,8 @@ export async function designateCustomerUploadArtworkSide(input: DesignateCustome
     });
 
     return updated;
-    });
+    };
+    return await (transaction ? run(transaction) : db.transaction(run));
   } catch (error: any) {
     // A concurrent legacy/conflicting side update must be a controlled denial,
     // never a staff-facing HTTP 500. Normal candidate conflicts are handled by
@@ -779,8 +792,8 @@ export type SelectCustomerUploadPrimaryArtworkCandidateInput = {
  * candidate. This intentionally uses separate candidate metadata rather than
  * orderAttachments.isPrimary, which is consumed by operational workflows.
  */
-export async function selectCustomerUploadPrimaryArtworkCandidate(input: SelectCustomerUploadPrimaryArtworkCandidateInput) {
-  return db.transaction(async (tx) => {
+export async function selectCustomerUploadPrimaryArtworkCandidate(input: SelectCustomerUploadPrimaryArtworkCandidateInput, transaction?: StaffOperationTransaction, inspectOnly = false) {
+  const run = async (tx: StaffOperationTransaction) => {
     const [sourceOrder] = await tx
       .select({ id: orders.id, customerId: orders.customerId })
       .from(orders)
@@ -850,6 +863,7 @@ export async function selectCustomerUploadPrimaryArtworkCandidate(input: SelectC
       }
     }
 
+    if (inspectOnly) return existing;
     const candidateAt = new Date();
     const candidateNote = normalizeNote(input.candidateNote);
     const conflictingSides = getConflictingArtworkSides(input.side);
@@ -955,5 +969,6 @@ export async function selectCustomerUploadPrimaryArtworkCandidate(input: SelectC
     });
 
     return updated;
-  });
+    };
+    return await (transaction ? run(transaction) : db.transaction(run));
 }

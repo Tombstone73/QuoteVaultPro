@@ -1549,7 +1549,9 @@ function applyTemplateMatches(tree: OptionTreeV2, templates: ProductIntakeDraftT
   let current: OptionTreeV2 = tree;
   const reusedTemplateIds = new Set<string>();
   for (const template of templates) {
-    const cloned = cloneTemplateIntoTree(current, template.templateTree, { sourceTemplateId: template.id });
+    // Each template is imported once per new draft. Stable, tree-local IDs keep
+    // the reviewed selection keys and pricing references identical at creation.
+    const cloned = cloneTemplateIntoTree(current, template.templateTree, { sourceTemplateId: template.id, importInstanceId: `intake_${template.id}` });
     if (!cloned.ok) continue;
     current = cloned.tree as OptionTreeV2;
     reusedTemplateIds.add(template.id);
@@ -1662,7 +1664,7 @@ function confirmedMaterialId(brief: ProductIntakeBrief, answers: ProductIntakeAn
   const matches = new Set(brief.materialAnalysis.likelyMaterialMatches
     .filter((candidate) => candidate.materialId && hasExactSourceMaterialReference(brief, candidate))
     .map((candidate) => candidate.materialId!));
-  return matches.size === 1 ? [...matches][0] : null;
+  return matches.size === 1 ? Array.from(matches)[0] : null;
 }
 
 function materialReviewMetadata(brief: ProductIntakeBrief, answers: ProductIntakeAnswerLike[]) {
@@ -1923,7 +1925,7 @@ export function buildProductIntakeDraftTree(args: {
   const requestedTemplateIds = new Set(collectTemplateIds(args.brief, args.answers));
   const templateResult = applyTemplateMatches(
     tree,
-    (args.templates ?? []).filter((template) => requestedTemplateIds.has(template.id)),
+    (args.templates ?? []).filter((template) => requestedTemplateIds.has(template.id)).sort((a,b) => a.id.localeCompare(b.id)),
   );
   tree = templateResult.tree;
   const reusedTemplateIds = templateResult.reusedTemplateIds;
@@ -2175,10 +2177,7 @@ function resolveProductTypeId(brief: ProductIntakeBrief, rows: Array<{ id: strin
   return rows.find((row) => expected.includes(row.name.toLowerCase()) || row.name.toLowerCase().includes(expected))?.id ?? null;
 }
 
-export function createDbProductIntakeDraftCreator(database: any = defaultDb): ProductIntakeDraftCreator {
-  return {
-    async createDraftFromSession({ organizationId, sessionId, userId, userName, assistantAudit }) {
-      return database.transaction(async (tx: any) => {
+export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, userId }: {organizationId: string; sessionId: string; userId: string | null}, productId: string, now: Date) {
         const [sessionRow] = await tx
           .select()
           .from(productIntakeSessions)
@@ -2205,9 +2204,6 @@ export function createDbProductIntakeDraftCreator(database: any = defaultDb): Pr
           );
         }
         const productName = compactText(brief.productIdentity.likelyProductName.value, "Product Intake Draft");
-        const productId = randomUUID();
-        const pbv2TreeVersionId = randomUUID();
-        const now = new Date();
         const answerRows = await tx
           .select({
             questionKey: productIntakeAnswers.questionKey,
@@ -2320,6 +2316,17 @@ export function createDbProductIntakeDraftCreator(database: any = defaultDb): Pr
           throw new ProductIntakeSessionError(500, "Generated PBV2 draft tree is missing draft quality metadata.", "PBV2_DRAFT_INVALID");
         }
 
+        return { productValues, treeJson, draftQuality, productName, sessionRevision: toIso(sessionRow.updatedAt) };
+}
+
+export function createDbProductIntakeDraftCreator(database: any = defaultDb): ProductIntakeDraftCreator {
+  return {
+    async createDraftFromSession({ organizationId, sessionId, userId, userName, assistantAudit }) {
+      return database.transaction(async (tx: any) => {
+        const now = new Date();
+        const productId = randomUUID();
+        const pbv2TreeVersionId = randomUUID();
+        const { productValues, treeJson, draftQuality, productName } = await prepareIntakeDraft(tx, {organizationId, sessionId, userId}, productId, now);
         await tx.insert(products).values(productValues);
         await tx.insert(pbv2TreeVersions).values({
           id: pbv2TreeVersionId,

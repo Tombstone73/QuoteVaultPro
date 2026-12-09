@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { isPurchasingCommand } from "@shared/purchasingAssistantCommands";
 import type { AssistantContextEnvelope } from "@shared/assistantContracts";
 import { getCanonicalCapabilityForCommand, isAiExecutableCanonicalCapability } from "../canonicalCapabilityRegistry";
 import { assertTransition, isExpired } from "./stateMachine";
@@ -7,6 +8,7 @@ import type {
   ExecutionPlanRecord, ExecutionPlanRepository,
 } from "./types";
 import { ExecutionPlanError } from "./types";
+import { nativeReviewAction } from './nativeOperationReview';
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 const contextHash = (context: AssistantContextEnvelope) => sha256(JSON.stringify(context));
@@ -19,6 +21,8 @@ export interface CreateExecutionPlanRequest {
   arguments: Record<string, unknown>;
   context: AssistantContextEnvelope;
   correlationId?: string;
+  /** Immutable, server-generated key for a single saved native operation review. */
+  nativeReviewPlanId?: string;
   /** Reuse the same durable awaiting-confirmation plan for identical preview arguments. */
   reuseAwaitingPlan?: boolean;
   /** Supersede earlier awaiting plans for a proposal when its material fingerprint changes. */
@@ -31,13 +35,14 @@ export class ExecutionPlanningService {
   constructor(
     private readonly repository: ExecutionPlanRepository,
     private readonly registry: ExecutionCommandRegistry,
-    private readonly options: { now?: () => Date; allowTestOnlyExecution?: boolean; allowProductionExecution?: boolean } = {},
+    private readonly options: { now?: () => Date; allowTestOnlyExecution?: boolean; allowProductionExecution?: boolean; savedNativeCommand?: ExecutionCommandDefinition; enablement?: { isEnabled(organizationId: string): Promise<boolean> } } = {},
   ) {}
 
   private now() { return this.options.now?.() ?? new Date(); }
 
   private assertCommandAuthorized(scope: ExecutionActorScope, command: ExecutionCommandDefinition, message: string): void {
-    if (!command.testOnly && !isAiExecutableCanonicalCapability(getCanonicalCapabilityForCommand(command.name))) {
+    const savedNative = command.name === nativeReviewAction && command === this.options.savedNativeCommand;
+    if (!command.testOnly && !savedNative && !isAiExecutableCanonicalCapability(getCanonicalCapabilityForCommand(command.name))) {
       throw new ExecutionPlanError("COMMAND_NOT_REGISTERED", "This action is not available.");
     }
     if (scope.authorityStatus === "unknown") throw new ExecutionPlanError("PERMISSION_DENIED", message);
@@ -56,20 +61,23 @@ export class ExecutionPlanningService {
     return this.requirePlan(scope, planId);
   }
 
-  async listConversationPlans(scope: ExecutionActorScope, conversationId: string): Promise<ExecutionPlanRecord[]> {
+  async listConversationPlans(scope: ExecutionActorScope, conversationId: string, mayReadNative?: (plan: ExecutionPlanRecord) => Promise<boolean>): Promise<ExecutionPlanRecord[]> {
     const plans = await this.repository.listForConversation?.(scope, conversationId) ?? [];
-    return plans.filter((plan) => {
+    const visible = await Promise.all(plans.map(async (plan) => {
+      if (plan.commandName === nativeReviewAction) return mayReadNative ? mayReadNative(plan) : false;
       const command = this.registry.get(plan.commandName);
       if (!command) return false;
       try { this.assertCommandAuthorized(scope, command, "You are not allowed to read this plan."); return true; }
       catch { return false; }
-    });
+    }));
+    return plans.filter((_plan, index) => visible[index]);
   }
 
   async createPlan(scope: ExecutionActorScope, request: CreateExecutionPlanRequest): Promise<ExecutionPlanRecord> {
     const command = this.registry.get(request.commandName);
     if (!command) throw new ExecutionPlanError("COMMAND_NOT_REGISTERED", "This action is not available.");
     this.assertCommandAuthorized(scope, command, "You are not allowed to plan this action.");
+    if (this.options.enablement && !await this.options.enablement.isEnabled(scope.organizationId)) throw new ExecutionPlanError("ASSISTANT_DISABLED", "The assistant is disabled for this organization.");
     const prepared = await command.buildPreview({ scope, context: request.context, arguments: request.arguments });
     if (prepared.preview.affectedRecords.length > command.maxAffectedRecords) {
       throw new ExecutionPlanError("AFFECTED_RECORD_LIMIT", "This action affects too many records.");
@@ -97,7 +105,7 @@ export class ExecutionPlanningService {
       if (existing && !isExpired(existing, now)) return existing;
     }
     const base: ExecutionPlanRecord = {
-      id: randomUUID(), organizationId: scope.organizationId, userId: scope.userId,
+      id: command.name === nativeReviewAction && request.nativeReviewPlanId ? request.nativeReviewPlanId : randomUUID(), organizationId: scope.organizationId, userId: scope.userId,
       conversationId: request.conversationId, ...(request.turnId ? { turnId: request.turnId } : {}),
       commandName: command.name, commandVersion: command.version, normalizedAction: command.name,
       sanitizedArguments: prepared.arguments, contextHash: contextHash(request.context), permissionSnapshot: [...scope.permissions].sort(),
@@ -145,7 +153,12 @@ export class ExecutionPlanningService {
     // A confirmed plan may be retried by a browser or network intermediary.
     // Return its durable original result rather than re-running the domain
     // mutation (or appending a second note).
-    if (plan.status === "succeeded") {
+    if (plan.status === "succeeded" || (plan.status === 'partially_failed' && plan.commandName === nativeReviewAction && this.options.savedNativeCommand)) {
+      if (isPurchasingCommand(plan.commandName)) {
+        const command = this.registry.get(plan.commandName);
+        if (!command) throw new ExecutionPlanError("COMMAND_NOT_REGISTERED", "This action is not available.");
+        this.assertCommandAuthorized(scope, command, "You are not allowed to read this execution result.");
+      }
       const replay = await this.repository.acquireIdempotency({ plan, requestHash: sha256(`${plan.id}:${plan.contextHash}`), now: this.now() });
       if (replay.kind === "completed") return { plan, result: replay.result };
     }
@@ -191,6 +204,14 @@ export class ExecutionPlanningService {
     if (!executable) {
       await this.repository.recordAudit({ planId: plan.id, correlationId: plan.correlationId, event: "execution_refused", detail: "This command is not enabled in the current runtime." });
       return { plan };
+    }
+    if (this.options.enablement) {
+      // The tenant setting may have changed during revalidation (or an earlier composite child).
+      const enabled = await this.options.enablement.isEnabled(scope.organizationId).catch(() => false);
+      if (!enabled) {
+        await this.transition(plan, "invalidated", "ASSISTANT_DISABLED", "Assistant availability could not be confirmed.");
+        throw new ExecutionPlanError("ASSISTANT_DISABLED", "Assistant availability could not be confirmed; no action was submitted.");
+      }
     }
     const lock = await this.repository.acquireIdempotency({ plan, requestHash: sha256(`${plan.id}:${plan.contextHash}`), now: this.now() });
     if (lock.kind === "completed") return { plan, result: lock.result };

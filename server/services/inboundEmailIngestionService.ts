@@ -2,6 +2,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { inboundGmailClient } from './inboundOrders/inboundGmailClient';
 
 import { db } from "../db";
+import { hasOperationalEventScope, withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInboundQueueTransition } from './inboundQueueOperationalDependencies';
 import { fingerprintInboundEmailEvidence } from "./inboundOrders/inboundEmailEvidenceFingerprint";
 import { InboundEmailImportRepository, isInboundImportRecoveryEnabled, type InboundImportJob } from "../storage/inboundEmailImport.repo";
 import { inboundImportContext, assertInboundImportClaim, bindInboundImportRecord, unavailableInboundImportFiles } from "./inboundOrders/inboundEmailImportContext";
@@ -12,6 +14,8 @@ import {
   inboundEmailMailboxes,
   inboundEmailImportJobs,
   organizations,
+  userOrganizations,
+  users,
   inboundOrderEvents,
   inboundOrderRecords,
   inboundOrderSources,
@@ -572,6 +576,11 @@ export interface InboundEmailProviderAdapter {
     message: InboundEmailProviderMessage,
     attachment: InboundEmailAttachmentMetadata,
   ): Promise<InboundEmailAttachmentContent>;
+}
+
+export function stageStaffMailboxDiscovery(imports:InboundEmailImportRepository,mailbox:InboundEmailMailbox,actorUserId:string,requestedLimit:number) {
+  const limit=Math.max(1,Math.min(100,Math.round(numberFromUnknown(mailbox.settingsJson?.maxMessages,requestedLimit))));
+  return imports.beginDiscovery(mailbox,actorUserId,{...inboundGmailDiscoveryOptions(mailbox,limit,new Date()),staffPull:{messageJobs:[]}});
 }
 
 export function inboundGmailDiscoveryOptions(mailbox: InboundEmailMailbox, limit: number, freezeAt?: Date): NonNullable<InboundImportJob['discoveryJson']> {
@@ -1616,6 +1625,11 @@ export class InboundEmailIngestionService {
     imports?: InboundEmailImportRepository,
   ) { this.imports = imports ?? new InboundEmailImportRepository(dbInstance); }
 
+  private badgeTransaction<T>(work: (tx: any) => Promise<T>): Promise<T> {
+    const run = () => (this.dbInstance.transaction as any)(work) as Promise<T>;
+    return this.dbInstance === db || hasOperationalEventScope() ? withOperationalEventScope(run, { origin: 'staff' }) : run();
+  }
+
   async scheduleAutomaticDiscovery(): Promise<number> {
     return this.imports.scheduleDiscoveries((mailbox, now) => {
       const options = inboundGmailDiscoveryOptions(mailbox, 100, now);
@@ -1641,6 +1655,46 @@ export class InboundEmailIngestionService {
     } finally { this.recoveryRunning = false; }
   }
 
+  // Only explicitly submitted pulls are resumed here. This must not enable
+  // scheduled discovery or drain unrelated jobs outside the rollout allowlist.
+  async recoverStaffPulls(organizationId?:string) {
+    const pending=await this.dbInstance.select({id:inboundEmailImportJobs.id,org:inboundEmailImportJobs.organizationId}).from(inboundEmailImportJobs)
+      .where(and(organizationId?eq(inboundEmailImportJobs.organizationId,organizationId):undefined,sql`${inboundEmailImportJobs.discoveryJson}->'staffPull' is not null and ${inboundEmailImportJobs.discoveryJson}->'staffPull'->'result' is null`))
+      .orderBy(inboundEmailImportJobs.updatedAt).limit(20);
+    for(const job of pending){try{await this.completeStaffPull(job.org,job.id);}catch{console.warn('[InboundEmailImport] Staff submission retained',{jobId:job.id});}}
+  }
+
+  async staffPullResult(org:string,ids:string[]):Promise<InboundEmailPullResult|null>{
+    const rows=await this.dbInstance.select().from(inboundEmailImportJobs).where(and(eq(inboundEmailImportJobs.organizationId,org),inArray(inboundEmailImportJobs.id,ids)));
+    if(rows.length!==ids.length||rows.some(j=>!j.discoveryJson?.staffPull?.result))return null;
+    const result:InboundEmailPullResult={summary:{created:0,skippedDuplicates:0,ignored:0,failed:0},createdRecordIds:[],mailboxResults:[]};
+    for(const j of rows){const r=j.discoveryJson!.staffPull!.result!;for(const k of ['created','skippedDuplicates','ignored','failed'] as const)result.summary[k]+=r.summary[k];result.createdRecordIds.push(...r.createdRecordIds);result.mailboxResults.push(...r.mailboxResults);}return result;
+  }
+
+  async completeStaffPull(org:string,id:string):Promise<InboundEmailPullResult|null> {
+    const jobs=inboundEmailImportJobs,scope=and(eq(jobs.organizationId,org),eq(jobs.id,id),eq(jobs.workKind,'discovery'));
+    const read=async()=>(await this.dbInstance.select().from(jobs).where(scope))[0];
+    let job=await read();if(!job?.discoveryJson?.staffPull)throw new InboundEvidenceConflictError('Staff pull not found');
+    if(job.discoveryJson.staffPull.result)return job.discoveryJson.staffPull.result;
+    const claim=async(jobId:string)=>{const work=await this.imports.claim({organizationId:org,mailboxId:job.mailboxId,jobId});if(work)await this.resumeImport(work);};
+    if(['waiting','retrying','importing'].includes(job.status))await claim(id);job=await read();
+    const memberIds=job.discoveryJson!.staffPull!.messageJobs;
+    if(memberIds.length){const runnable=await this.dbInstance.select({id:jobs.id}).from(jobs).where(and(eq(jobs.organizationId,org),eq(jobs.mailboxId,job.mailboxId),inArray(jobs.id,memberIds),inArray(jobs.status,['waiting','retrying','importing'])));for(const member of runnable)await claim(member.id);}
+    return this.dbInstance.transaction(async tx=>{
+      const [current]=await tx.select().from(jobs).where(scope).for('update');const checkpoint=current.discoveryJson!,pull=checkpoint.staffPull!;
+      if(pull.result)return pull.result;
+      const members=pull.messageJobs.length?await tx.select().from(jobs).where(and(eq(jobs.organizationId,org),eq(jobs.mailboxId,current.mailboxId),inArray(jobs.id,pull.messageJobs))):[];
+      if([current,...members].some(j=>['waiting','retrying','importing'].includes(j.status))){await tx.update(jobs).set({updatedAt:new Date()}).where(scope);return null;}
+      const [mailbox]=await tx.select().from(inboundEmailMailboxes).where(and(eq(inboundEmailMailboxes.organizationId,org),eq(inboundEmailMailboxes.id,current.mailboxId))).for('update');
+      const summary={created:0,skippedDuplicates:0,ignored:0,failed:current.status==='complete'?0:1},createdRecordIds:string[]=[];
+      for(const m of members){const outcome=m.discoveryJson?.messageOutcome;if(outcome){summary[outcome]++;if(outcome==='created'&&m.inboundRecordId)createdRecordIds.push(m.inboundRecordId);}else summary.failed++;}
+      const error=summary.failed?'Some import work remains incomplete. Review Email import progress.':null;
+      const result={summary,createdRecordIds,mailboxResults:[{mailboxId:mailbox.id,mailboxName:mailbox.name,provider:mailbox.provider,...summary,error}]};
+      const now=new Date();await tx.update(inboundEmailMailboxes).set({lastPulledAt:now,lastPullStatus:error?'failed':'success',lastPullError:error,settingsJson:{...mailbox.settingsJson,latestPullSummary:{provider:mailbox.provider,mailboxId:mailbox.id,mailboxEmail:mailbox.emailAddress,requestedLimit:checkpoint.limit,gmailList:{query:checkpoint.query,discoveryJobId:id,durable:true},result:result.mailboxResults[0],generatedAt:now.toISOString()}},updatedAt:now}).where(eq(inboundEmailMailboxes.id,mailbox.id));
+      await tx.update(jobs).set({discoveryJson:{...checkpoint,staffPull:{...pull,result}}}).where(scope);return result;
+    });
+  }
+
   private async resumeImport(job: InboundImportJob, listedMessage?: InboundEmailProviderMessage): Promise<InboundEmailProcessMessageResult | null> {
     const heartbeat = setInterval(() => { void this.imports.heartbeat(job).catch(() => false); }, Math.floor(INBOUND_IMPORT_LEASE_MS / 3));
     heartbeat.unref?.();
@@ -1650,6 +1704,8 @@ export class InboundEmailIngestionService {
           eq(inboundEmailMailboxes.organizationId, job.organizationId), eq(inboundEmailMailboxes.provider, job.provider), eq(inboundEmailMailboxes.enabled, true))).limit(1);
         if (!mailbox || !job.actorUserId) throw Object.assign(new Error('Import source/account unavailable'), { status: 403 });
         if (mailbox.emailAddress.trim().toLowerCase() !== job.providerAccount) throw Object.assign(new Error('Import account changed'), { status: 403 });
+        const staffPull=job.discoveryJson?.staffPull || (job.workKind==='message'&&(await this.dbInstance.select({id:inboundEmailImportJobs.id}).from(inboundEmailImportJobs).where(and(eq(inboundEmailImportJobs.organizationId,job.organizationId),eq(inboundEmailImportJobs.mailboxId,job.mailboxId),sql`${inboundEmailImportJobs.discoveryJson}->'staffPull'->'messageJobs' @> ${JSON.stringify([job.id])}::jsonb and ${inboundEmailImportJobs.discoveryJson}->'staffPull'->'result' is null`)).limit(1))[0]);
+        if(staffPull){const [member]=await this.dbInstance.select({id:users.id}).from(userOrganizations).innerJoin(users,eq(users.id,userOrganizations.userId)).innerJoin(organizations,eq(organizations.id,userOrganizations.organizationId)).where(and(eq(userOrganizations.organizationId,job.organizationId),eq(userOrganizations.userId,job.actorUserId),eq(userOrganizations.isActive,true),eq(users.accountType,'INTERNAL_USER'),eq(organizations.deleteState,'active'),eq(organizations.isArchived,false)));if(!member)throw Object.assign(new Error('Staff pull authority changed'),{status:403});}
         const [organization] = await this.dbInstance.select({ settings: organizations.settings }).from(organizations).where(eq(organizations.id, job.organizationId)).limit(1);
         const preferences = (organization?.settings as any)?.preferences;
         const settings = resolveInboundEmailIntakeSettingsFromPreferences(preferences);
@@ -1716,6 +1772,7 @@ export class InboundEmailIngestionService {
         if ((status === 'complete' || status === 'needs_attention') && !pending) await inboundImportContext.run(undefined, () => repository.completeEmailImport(job.organizationId, state.record.id, job.actorUserId!));
       }
       await tx.update(inboundEmailImportJobs).set({ status, claimToken: null, claimExpiresAt: null, updatedAt: new Date(),
+        discoveryJson:{query:'',processed:0,limit:0,messageOutcome:outcome.status},
         errorCode: status === 'needs_attention' ? 'IMPORT_EVIDENCE_UNAVAILABLE' : null,
         message: status === 'needs_attention' ? 'Some attachments are unavailable, untrusted or quarantined. Resolve them using the existing attachment controls, then retry import.' : null,
       }).where(and(eq(inboundEmailImportJobs.id, job.id), eq(inboundEmailImportJobs.organizationId, job.organizationId)));
@@ -1762,7 +1819,7 @@ export class InboundEmailIngestionService {
       try {
         const adapter = this.adapterByProvider[mailbox.provider];
         if (!adapter) throw new Error(`Unsupported inbound email provider: ${mailbox.provider}`);
-        await this.imports.beginDiscovery(mailbox, args.actorUserId, inboundGmailDiscoveryOptions(mailbox, mailboxLimit, new Date()));
+        await this.imports.beginDiscovery(mailbox,args.actorUserId,inboundGmailDiscoveryOptions(mailbox,mailboxLimit,new Date()));
         const discovery = await this.imports.claim({organizationId:args.organizationId,mailboxId:mailbox.id,workKind:'discovery'});
         if (discovery && !await this.resumeImport(discovery)) { result.failed++;summary.failed++; }
         // Keep diagnostics request/mailbox scoped across concurrent tenants.
@@ -2975,7 +3032,7 @@ export class InboundEmailIngestionService {
       senderTrustReason: senderTrustDecision.reason,
     };
 
-    const [record] = await this.dbInstance.transaction(async (tx) => {
+    const [record] = await this.badgeTransaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`inbound-evidence:${organizationId}`}))`);
       await assertInboundImportClaim(tx, organizationId);
       const [created] = await tx
@@ -3047,6 +3104,8 @@ export class InboundEmailIngestionService {
         .returning();
 
       if (!created) return [null];
+      stageInboundQueueTransition({ organizationId, recordId: created.id,
+        previousStatus: null, nextStatus: created.status, origin: 'staff' });
 
       await bindInboundImportRecord(tx, created);
 
@@ -3292,7 +3351,7 @@ export class InboundEmailIngestionService {
       classification,
     });
 
-    const [createdRecord] = await this.dbInstance.transaction(async (tx) => {
+    const [createdRecord] = await this.badgeTransaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`inbound-evidence:${organizationId}`}))`);
       await assertInboundImportClaim(tx, organizationId);
       const [created] = await tx
@@ -3334,6 +3393,8 @@ export class InboundEmailIngestionService {
         .returning();
 
       if (!created) return [null];
+      stageInboundQueueTransition({ organizationId, recordId: created.id,
+        previousStatus: null, nextStatus: created.status, origin: 'staff' });
 
       await bindInboundImportRecord(tx, created);
 

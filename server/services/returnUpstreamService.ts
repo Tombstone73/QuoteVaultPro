@@ -4,6 +4,7 @@ import { auditLogs, orderLineItems, orders, prepressSessions, productionJobs, pr
 import { ACTIVE_PRODUCTION_RUN_STATUSES } from "@shared/productionRunLifecycle";
 import { isCanceledOrder, isTerminalProductionStatus } from "@shared/operationalState";
 import { db } from "../db";
+import { withOperationalEventScope } from './operationalDependencyEvents';
 import { lockWorkflowLines } from "./workflowMutationLock";
 import { isPrepressOwnershipJob } from "./productionOwnership";
 import { transitionLineItemWorkflowState } from "./lineItemWorkflowService";
@@ -29,11 +30,11 @@ export class ReturnUpstreamError extends Error {
 }
 
 export async function returnUpstream(input: ReturnUpstreamInput) {
-  return db.transaction((tx) => returnUpstreamInTransaction(tx, input));
+  return withOperationalEventScope(() => db.transaction((tx) => returnUpstreamInTransaction(tx, input)));
 }
 
 /** All decisions and audit writes share the caller's transaction. Never call with the global db executor. */
-export async function returnUpstreamInTransaction(tx: any, input: ReturnUpstreamInput) {
+export async function inspectReturnUpstreamOrigin(tx: any, input: ReturnUpstreamInput) {
   const command = returnUpstreamRequestSchema.parse({
     destination: input.destination, reason: input.reason, expectedWorkflowState: input.expectedWorkflowState,
     expectedOwnerJobId: input.expectedOwnerJobId, expectedUpdatedAt: input.expectedUpdatedAt,
@@ -81,6 +82,11 @@ export async function returnUpstreamInTransaction(tx: any, input: ReturnUpstream
   if (order.proofApprovalPolicyOverride === "bypass" && (command.destination === "proofing" || line.requiresProofApproval)) {
     throw new ReturnUpstreamError("Remove the explicit Order proof bypass before requiring a new proof cycle.", "UPSTREAM_PROOF_BYPASS");
   }
+  return {command,line,order,jobs,owner};
+}
+
+export async function returnUpstreamInTransaction(tx: any, input: ReturnUpstreamInput) {
+  const {command,line,order,jobs,owner} = await inspectReturnUpstreamOrigin(tx,input);
   if (order.proofApprovalPolicyOverride === "force_required" && !line.requiresProofApproval) {
     // Design completion routes using the line flag; honor the already-required Order policy.
     await tx.update(orderLineItems).set({ requiresProofApproval: true })

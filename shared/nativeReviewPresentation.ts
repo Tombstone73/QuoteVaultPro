@@ -1,0 +1,243 @@
+import { purchaseChargeAmount, purchaseLineTotal, purchaseQuantity, purchaseTotals, purchaseUnitCost } from './purchaseOrderWorkflow';
+
+// Read-only projections of an already authorized, saved review. Never use a
+// presentation model to reconstruct command arguments or decide authority.
+type RecordValue = Record<string, unknown>;
+const record = (v: unknown): RecordValue | undefined => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as RecordValue : undefined;
+const text = (v: unknown) => typeof v === 'string' ? v.trim() : typeof v === 'number' && Number.isFinite(v) ? String(v) : '';
+const humanize = (s: string) => s.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[._]+/g, ' ').replace(/^./, c => c.toUpperCase());
+const opaque = /\b(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{32,})\b/i;
+const readable = (v: unknown) => { const s = text(v); return !opaque.test(s) && !/^[{[]|https?:\/\/|\b[a-z_]+\.[a-z_]+\b/i.test(s) ? s : ''; };
+const row = (label: string, value: string) => ({label, value});
+type Field = ReturnType<typeof row>;
+export interface NativeReviewPresentation {
+  title: string; fields: Field[]; lines: {name: string; fields: Field[]}[]; effects: string[];
+  technical: Field[]; summary: string;
+  unlinkedLines: {index:number; name:string; vendorSku:string|null}[];
+}
+
+export function presentNativeReview(operation: string, snapshot: unknown): NativeReviewPresentation | null {
+  const saved = record(snapshot), preview = record(saved?.preview), details = record(preview?.details), input = record(saved?.input);
+  if (!input || !details || !operation) return null;
+  const fields: Field[] = [], lines: NativeReviewPresentation['lines'] = [];
+  const unlinkedLines: NativeReviewPresentation['unlinkedLines'] = [];
+  const technical = [row('Operation', operation)];
+  const revision = text(saved?.revision);
+  // Some older revisions serialize rows rather than storing a digest.
+  if (/^[\w:-]{1,128}$/.test(revision)) technical.push(row('Reviewed revision', revision));
+  const effects = Array.isArray(saved?.effects) ? saved.effects.flatMap(e => {
+    if (typeof e !== 'string') return [];
+    if (/^[a-z][\w]*\.[a-z][\w.]*$/.test(e)) return [humanize(e)];
+    if (!readable(e)) technical.push(row('Saved effect', e));
+    return [readable(e) || 'See the saved effect in technical details.'];
+  }) : [];
+  let title = readable(preview?.summary) || humanize(operation);
+  let summary = title.replace(/[.!?]$/, '');
+  if (operation === 'purchase_orders.create') {
+    const body = record(input.body), vendor = readable(record(details.vendor)?.name);
+    const materials = Array.isArray(details.materials) ? details.materials.map(record) : [];
+    title = 'Create draft purchase order';
+    fields.push(row('Vendor', vendor || 'Not supplied'));
+    if (body?.issueDate) fields.push(row('Effective PO date', text(body.issueDate)));
+    if (body?.notes) fields.push(row('Vendor reference / notes', readable(body.notes) || 'See technical details'));
+    const savedLines = Array.isArray(body?.lineItems) ? body.lineItems : [];
+    const calculated: {lineTotal:string}[] = [];
+    for (let index=0; index<savedLines.length; index++) {
+      const item=savedLines[index];
+      const line = record(item); if (!line) continue;
+      if (!line.materialId) unlinkedLines.push({index,name:readable(line.description) || `Purchase line ${index+1}`,vendorSku:text(line.vendorSku) || null});
+      const material = materials.find(m => m?.id === line.materialId);
+      const qty = purchaseQuantity.safeParse(line.quantityOrdered), cost = purchaseUnitCost.safeParse(line.unitCost);
+      const extension = qty.success && cost.success ? purchaseLineTotal(qty.data,cost.data) : null;
+      if (extension != null) calculated.push({lineTotal:String(extension)});
+      lines.push({name:readable(line.description) || 'Purchase line',fields:[
+        row('Catalog material', line.materialId ? readable(material?.name) || 'Matched catalog material' : 'Free text'),
+        ...(line.vendorSku ? [row('Vendor SKU',text(line.vendorSku))] : []),
+        row('Ordered', `${text(line.quantityOrdered) || 'Not supplied'} ${text(material?.unit) || 'units'}`),
+        row('Unit cost',amount(line.unitCost)),row('Merchandise line total',amount(extension)),
+      ]});
+    }
+    const subtotal = calculated.length === savedLines.length && calculated.length ? purchaseTotals(calculated).subtotal : null;
+    fields.push(row('Merchandise subtotal',amount(subtotal)),row('Shipping',amount(body?.shippingTotal)));
+    fields.push(row('Tax',body?.taxTotal === undefined ? 'Not supplied · editable on the draft' : amount(body.taxTotal)));
+    effects.splice(0,effects.length,'Create a tracking draft purchase order','No stock received or payment recorded','Original vendor PDF is not linked by this action');
+    summary = `Create a draft purchase order${vendor ? ` for ${vendor}` : ''}${body?.notes ? ` (${readable(body.notes)})` : ''}. Merchandise subtotal: ${amount(subtotal)}; shipping: ${amount(body?.shippingTotal)}; tax: ${body?.taxTotal === undefined ? 'not supplied' : amount(body.taxTotal)}`;
+  } else if (operation === 'purchase_orders.issue') {
+    const po = record(details.purchaseOrder);
+    title = po?.id === input.purchaseOrderId && readable(po?.number) ? `Issue ${readable(po?.number)}` : 'Issue purchase order';
+    summary = title;
+    effects.splice(0, effects.length, 'Mark the draft as issued', 'Archive the issued PO as a PDF', 'No vendor email will be sent');
+  } else if (operation === 'purchase_orders.receive') {
+    const body = record(input.body), requested = Array.isArray(body?.items) ? body.items.map(record) : [];
+    const existing = Array.isArray(details.lines) ? details.lines.map(record) : [];
+    title = 'Record PO receipt';
+    fields.push(row('Purchase order',readable(record(details.purchaseOrder)?.number) || 'Selected purchase order'));
+    for (const item of requested) {
+      if (!item) continue;
+      const line = existing.find(v => v?.id === item.lineItemId);
+      lines.push({name:readable(line?.description) || 'Purchase line',fields:[
+        row('Receiving',`${text(item.quantityToReceive)} ${text(line?.purchaseUnit) || 'purchase units'}`),
+        row('Effective received date',text(item.receivedDate)?.slice(0,10) || 'Date of entry'),
+      ]});
+    }
+    effects.splice(0,effects.length,'Record this receipt and add its material to on-hand stock once');
+    summary = `Record ${lines.length} purchase ${lines.length === 1 ? 'line' : 'lines'} as received`;
+  } else if (operation === 'purchase_orders.correct_receipt_date') {
+    const body = record(input.body), prior = record(details.receiptDateCorrection);
+    title = 'Correct effective receipt date';
+    fields.push(row('Purchase order',readable(record(details.purchaseOrder)?.number) || 'Selected purchase order'),
+      row('Effective received date',`${text(prior?.receivedDate).slice(0,10)} → ${text(body?.receivedDate).slice(0,10)}`));
+    effects.splice(0,effects.length,'Correct the recorded receipt date without changing on-hand stock');
+    summary = title;
+  } else if (operation === 'purchase_orders.edit' && record(input.body)?.issueDate
+    && Object.keys(record(input.body)!).every(key=>['expectedVersion','revisionReason','issueDate'].includes(key))) {
+    const body = record(input.body), po = record(details.purchaseOrder);
+    title = 'Update purchase order';
+    fields.push(row('Purchase order',readable(po?.number) || 'Selected purchase order'),
+      row('Effective PO date',`${text(po?.issueDate).slice(0,10)} → ${text(body?.issueDate).slice(0,10)}`));
+    summary = title;
+  } else if (['purchase_orders.apply_vendor_document', 'purchase_orders.review_vendor_document', 'purchase_orders.separate_vendor_draft'].includes(operation)) {
+    const target = record(input.target), draft = record(target?.data), vendor = readable(record(details.vendor)?.name);
+    const duplicate = record(details.identity)?.status === 'duplicate';
+    title = duplicate ? 'Use the existing document link' : target?.kind === 'draft' ? 'Create a draft purchase order' : 'Attach a vendor document';
+    const separate = operation === 'purchase_orders.separate_vendor_draft';
+    if (separate) title = 'Create a separate draft purchase order';
+    fields.push(row('Vendor', vendor || 'Not supplied'), row('Target', duplicate ? 'Previously linked purchase order' : separate ? 'New draft, separate from existing orders' : target?.kind === 'draft' ? 'New tracking draft' : readable(record(details.existing)?.number) || 'Existing purchase order'));
+    if (target?.kind === 'draft' && draft?.issueDate) fields.push(row('Effective PO date',text(draft.issueDate)));
+    const candidates = record(details.separateDraft)?.candidates;
+    if (separate && Array.isArray(candidates)) {
+      const matches = candidates.map(candidate => {
+        const po = record(candidate);
+        return [readable(po?.number), text(po?.reason)].filter(Boolean).join(' - ');
+      });
+      fields.push(row('Existing purchase orders', matches.filter(Boolean).join('; ') || 'Numbers unavailable'));
+    }
+    const filename = text(record(details.source)?.fileName);
+    const document = filename && !opaque.test(filename) && !/[\\/]/.test(filename) ? filename : '';
+    if (document) fields.push(row('Original document', document));
+    if (input.documentType) fields.push(row('Document type', humanize(text(input.documentType))));
+    if (input.invoiceRef != null) fields.push(row('Vendor reference', readable(input.invoiceRef) || 'See original document'));
+    if (input.documentDate) fields.push(row('Document date', text(input.documentDate)));
+    summary = `${title}${vendor ? ` for ${vendor}` : ''}${document ? ` from ${document}` : ''}${input.invoiceRef && readable(input.invoiceRef) ? ` (reference ${readable(input.invoiceRef)})` : ''}`;
+    if (!duplicate && draft) {
+      const materials = Array.isArray(details.materials) ? details.materials.map(record) : [];
+      const accounting = record(details.accounting);
+      const savedLines = Array.isArray(accounting?.lines) ? accounting.lines : Array.isArray(draft.lineItems) ? draft.lineItems : [];
+      const calculated: {lineTotal:string}[] = [];
+      let freeTextCount = 0;
+      for (let index=0; index<savedLines.length; index++) {
+        const item=savedLines[index];
+        const line = record(item); if (!line) continue;
+        if (!line.materialId) {
+          freeTextCount++;
+          unlinkedLines.push({index,name:readable(line.description) || `Purchase line ${index+1}`,vendorSku:text(line.vendorSku) || null});
+        }
+        let extension = line.lineTotal;
+        if (!accounting) {
+          const qty = purchaseQuantity.safeParse(line.quantityOrdered), cost = purchaseUnitCost.safeParse(line.unitCost);
+          if (qty.success && cost.success) {
+            extension = purchaseLineTotal(qty.data,cost.data);
+            calculated.push({lineTotal: String(extension)});
+          }
+        }
+        const material = line.materialId ? materials.find(m => m?.id === line.materialId) : undefined;
+        const unit = text(line.purchaseUnit ?? material?.purchaseUnit);
+        lines.push({name: readable(line.description) || 'Purchase line', fields: [
+          row('Catalog match', line.materialId ? `Matched: ${readable(line.materialName ?? material?.name) || 'catalog material'}` : 'Free text'),
+          ...(line.materialSku ? [row('Material SKU', text(line.materialSku))] : []),
+          ...(line.vendorSku ? [row('Vendor SKU', text(line.vendorSku))] : []),
+          row('Quantity', [text(line.quantityOrdered) || 'Not supplied', unit || '(unit not supplied)'].join(' ')),
+          row('Unit cost', amount(line.unitCost)), row(accounting ? 'Line total' : 'Calculated line total', amount(extension)),
+          ...(line.notes ? [row('Notes', text(line.notes))] : []),
+          ...(material?.conversion != null ? [row('Pack conversion', `${text(material.conversion)} ${text(material.inventoryUnit) || 'inventory units'} per ${unit || 'purchase unit'}`)] : []),
+        ]});
+      }
+      if (draft.notes) fields.push(row('Purchase order notes', text(draft.notes)));
+      const shipping = accounting ? accounting.shippingTotal : draft.shippingTotal, tax = accounting ? accounting.taxTotal : draft.taxTotal;
+      const provisional = accounting?.expectedTaxProvisional ?? draft.expectedTaxProvisional;
+      const charges = accounting?.otherCharges ?? draft.otherCharges;
+      const subtotal = accounting?.subtotal ?? (!accounting && calculated.length && calculated.length === savedLines.length ? purchaseTotals(calculated).subtotal : null);
+      let total = accounting?.grandTotal;
+      if (!accounting && subtotal != null) {
+        const t = purchaseChargeAmount.safeParse(tax), s = purchaseChargeAmount.safeParse(shipping);
+        const extras = (Array.isArray(charges) ? charges : []).map(c => purchaseChargeAmount.safeParse(record(c)?.amount));
+        if (t.success && s.success && (charges === undefined || Array.isArray(charges)) && extras.every(x => x.success)) {
+          total = purchaseTotals(calculated, t.data, s.data, extras.flatMap(x => x.success ? [{amount:x.data}] : [])).grandTotal;
+        }
+      }
+      fields.push(row(accounting ? 'Subtotal' : 'Calculated merchandise subtotal', amount(subtotal)), row('Shipping', amount(shipping)), row(provisional ? 'Expected tax (provisional)' : 'Tax', amount(tax)));
+      const extraFields = Array.isArray(charges) ? charges.map(charge => row(readable(record(charge)?.description) || 'Other charge', amount(record(charge)?.amount))) : [];
+      fields.push(...extraFields);
+      fields.push(row(!accounting && total != null ? 'Calculated PO total' : 'PO total', amount(total)));
+      if (lines.length) summary += `, with ${lines.length} ${lines.length === 1 ? 'line' : 'lines'} (${lines.length-freeTextCount} matched, ${freeTextCount} free-text)`;
+      const extras = extraFields.slice(0,2).map(f => `${f.label}: ${f.value}`);
+      if (extraFields.length > 2) extras.push(`${extraFields.length - 2} more charges in the review`);
+      summary += `. Merchandise subtotal: ${amount(subtotal)}${!accounting && subtotal != null ? ' (calculated from reviewed lines)' : ''}. ${provisional ? 'Provisional tax' : 'Tax'}: ${amount(tax)}; shipping: ${amount(shipping)}; ${extras.length ? extras.join('; ') + '; ' : ''}PO total: ${amount(total)}`;
+    }
+    const reviewed = Array.isArray(saved?.effects) ? saved.effects : [];
+    const scoped = reviewed.flatMap((e, index) => {
+      if (e === 'vendor_document.attach_original') return [duplicate ? 'Use the original already linked to the purchase order' : 'Attach the original vendor document'];
+      if (e === 'purchase_order.create_only_if_draft_target') return !duplicate && target?.kind === 'draft' ? ['Create a tracking draft purchase order'] : [];
+      return typeof e === 'string' ? [effects[index]] : [];
+    });
+    if (text(preview?.summary).includes('No issue, receipt or payment.')) scoped.push('No purchase order will be issued, no stock received and no payment recorded.');
+    effects.splice(0, effects.length, ...scoped);
+  } else {
+    // Only recognized scalar business fields become review prose. In particular
+    // do not recurse through a writer's input, internal receipts or audit data.
+    const before = record(details.before), changes = record(details.changes) ?? record(details.after);
+    for (const key of ['orderNumber','number','name','title','audience','description','quantity','amount','type','before','after','from','to','reason','notes','status']) {
+      if (changes && Object.hasOwn(changes, key)) {
+        const from = readable(before?.[key]), to = changes[key] === null ? 'Cleared' : readable(changes[key]);
+        if (to) fields.push(row(humanize(key), from ? `${from} → ${to}` : to));
+        continue;
+      }
+      const value = readable(details[key] ?? input[key]);
+      if (value) fields.push(row(humanize(key), ['from','to','status'].includes(key) ? value.replaceAll('_',' ') : value));
+    }
+    if (operation === 'purchase_orders.edit' && record(input.body)?.issueDate) fields.push(row('Effective PO date',
+      `${text(record(details.purchaseOrder)?.issueDate).slice(0,10)} → ${text(record(input.body)?.issueDate).slice(0,10)}`));
+    const prior = fields.find(r => ['Before','From'].includes(r.label)), next = fields.find(r => ['After','To'].includes(r.label));
+    const change = prior && next ? `${prior.value} → ${next.value}` : fields.find(r => r.value.includes(' → '))?.value;
+    if (change && change.length < 180) summary += `. Reviewed change: ${change}`;
+    else {
+      const facts = fields.filter(f => ['After','To','Quantity','Amount','Title','Description','Reason','Status'].includes(f.label) && f.value.length < 180).slice(0,2);
+      if (facts.length) summary += `. ${facts.map(f => `${f.label}: ${f.value}`).join('; ')}`;
+    }
+  }
+  // Display exact approved scalar inputs with their original paths. Unknown
+  // objects may contain credentials, files or private handles; never dump them.
+  function inspectInput(obj: RecordValue, path: string[]) {
+    for (const [key, value] of Object.entries(obj)) {
+      const next = [...path, key];
+      if (/^(body|target|data|changes|after|lineItems|items|otherCharges|reviewedMaterials|landedCostAllocation)$/.test(key)) {
+        if (Array.isArray(value)) value.forEach((v,i) => {const child = record(v); if (child && path.length < 12) inspectInput(child,[...next,String(i+1)]);});
+        else { const child = record(value); if (child && path.length < 12) inspectInput(child,next); }
+      } else if (/^(?:id|sourceId|vendorId|materialId|customerId|orderId|quoteId|reportId|productId|purchaseOrderId|receiptEventId|lineItemId|relatedOrderId|expectedVersion|targetState|kind|type|invoiceRef|documentType|documentDate|issueDate|receivedDate|expectedDate|taxTotal|shippingTotal|expectedTaxProvisional|separateDraftConfirmed|description|vendorSku|quantityOrdered|quantityToReceive|unitCost|amount|quantity|allocatable|method|includeFreight|manualLandedAmount|minimum|conversion|purchaseUnit|inventoryUnit|preferredVendorId|paymentTerms|paymentMethod|title|audience|before|after|from|to|status|reason|notes|name)$/.test(key)) {
+        const scalar = value === null ? 'null' : ['boolean','number','string'].includes(typeof value) ? String(value) : null;
+        if (scalar !== null && scalar.length <= 2000 && !/^[{[]|https?:\/\/|\bBearer\s+/i.test(scalar)) technical.push(row(`Input / ${next.join(' / ')}`,scalar));
+      }
+    }
+  }
+  inspectInput(input, []);
+  if (operation === 'purchase_orders.create') return {title,fields,lines,technical,effects,unlinkedLines,
+    summary:`Prepared for review: ${summary}. Selecting GO creates a draft PO only; receiving stock and recording payment are separate actions. The original vendor PDF is not linked by this action.`};
+  const sentence = summary.replace(/[.!?]$/, '');
+  const excluded = effects.find(e => e.startsWith('No purchase order will be issued'));
+  const included = effects.filter(e => e !== excluded && !e.startsWith('See the saved effect')).slice(0,2).map(e => e.replace(/[.!?]$/, ''));
+  const outcome = included.length ? `Selecting GO would ${included.map(e => e.charAt(0).toLowerCase()+e.slice(1)).join(' and ')}.` : 'Review the saved effects before selecting GO.';
+  return {title, fields, lines, technical, effects, unlinkedLines, summary: `Prepared for review: ${sentence.charAt(0).toLowerCase()}${sentence.slice(1)}. ${outcome}${excluded ? ' ' + excluded : ''}`};
+}
+
+function amount(value: unknown) {
+  const s = text(value); if (!/^\d+(?:\.\d+)?$/.test(s)) return 'Not supplied';
+  const [whole, fraction = ''] = s.split('.');
+  return `$${whole}.${fraction.replace(/0+$/, '').padEnd(2, '0')}`;
+}
+
+/** Call only after persistence or authorized history projection; not a verifier. */
+export function summarizeSavedNativeProposal(plan: unknown): string | null {
+  const p = record(plan);
+  if (p?.action !== 'native.reviewed_operation' || !/^[a-f0-9]{64}$/.test(text(p.proposalFingerprint))) return null;
+  return presentNativeReview(text(p.operation), p.snapshot)?.summary ?? null;
+}

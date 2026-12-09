@@ -118,9 +118,22 @@ test('released-unapproved success delegates to canonical application then reload
   paymentRows = [{ id: 'payment', invoiceId: 'invoice', status: 'pending', provider: 'stripe', amountCents: 25000, currency: 'USD', stripePaymentIntentId: 'pi_fixture', metadata: { customerId: 'customer', stripeAccountId: 'acct_fixture' } }];
   stripeRetrieve.mockResolvedValue({ id: 'pi_fixture', status: 'succeeded', amount_received: 25000, metadata: { organizationId: 'org', customerId: 'customer', invoiceId: 'invoice' } });
   const result = await service.confirmPortalStripePayment(request({ paymentIntentId: 'pi_fixture' }), 'invoice');
-  expect(applyObservation).toHaveBeenCalledWith(expect.objectContaining({ organizationId: 'org', invoiceId: 'invoice', paymentIntentId: 'pi_fixture', amountCents: 25000 }));
+  expect(stripeRetrieve).toHaveBeenCalledWith('pi_fixture', {stripeAccount:'acct_fixture'});
+  expect(applyObservation).toHaveBeenCalledWith(expect.objectContaining({ type:'payment_intent.succeeded', stripeAccountId:'acct_fixture', organizationId: 'org', invoiceId: 'invoice', paymentIntentId: 'pi_fixture', amountCents: 25000 }));
   expect(result).toMatchObject({ payment: { status: 'succeeded' }, invoice: { amountDue: 0, paymentStatusLabel: 'Paid' } });
   expect(writes).not.toContain('invoices');
+});
+test.each(['organization','invoice','customer','account','processing'])('confirmation does not apply a client-claimed success with %s mismatch or unconfirmed status', async variant => {
+  const released = {...invoice(), customerReleasedAt:new Date()};
+  invoiceRows.push(released,released);
+  paymentRows = [{id:'payment', invoiceId:'invoice', provider:'stripe', status:'pending', amountCents:25000, currency:'USD', stripePaymentIntentId:'pi_fixture', metadata:{customerId:variant === 'customer' ? 'other' : 'customer', stripeAccountId:variant === 'account' ? 'other' : 'acct_fixture'}}];
+  stripeRetrieve.mockResolvedValue({id:'pi_fixture',status:variant === 'processing' ? 'processing' : 'succeeded', amount_received:25000, currency:'usd', metadata:{organizationId:variant === 'organization' ? 'other' : 'org', invoiceId:variant === 'invoice' ? 'other' : 'invoice'}});
+  const result = service.confirmPortalStripePayment(request({paymentIntentId:'pi_fixture',status:'succeeded',success:true}), 'invoice');
+  if (variant === 'processing') await expect(result).resolves.toMatchObject({paymentStatus:'processing',payment:{status:'pending'}});
+  else await expect(result).rejects.toThrow(['customer','account'].includes(variant) ? 'Payment billing context changed' : 'Not found');
+  expect(stripeRetrieve).toHaveBeenCalledWith('pi_fixture',{stripeAccount:'acct_fixture'});
+  expect(applyObservation).not.toHaveBeenCalled();
+  expect(writes).toEqual([]);
 });
 test.each(['runtime', 'create', 'confirm', 'validate'])('stale portal client cannot bypass approval at %s', async entry => {
   invoiceRows.push(invoice());

@@ -1,4 +1,10 @@
+import { purchaseOrderCompletionSchema } from '@shared/purchaseOrderCompletion';
 import * as React from "react";
+import { presentNativeReview, type NativeReviewPresentation } from '@shared/nativeReviewPresentation';
+import { useState } from 'react';
+import { NativeReviewDetails } from './NativeReviewDetails';
+import { nativeHumanChallengeSchema, type NativeHumanChallenge } from '@shared/nativeHumanChallenge';
+import { isPurchasingCommand, purchasingCommandNames, purchasingReviewSchema } from "@shared/purchasingAssistantCommands";
 import { getProductAllowRotation } from "@shared/pbv2/productPricingRotation";
 import { AlertTriangle, CheckCircle2, CircleAlert, Clock3, ListChecks, ShieldAlert, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -13,6 +19,7 @@ import { ConfigurableProductConfirmationCardView, ConfigurableProductResultCardV
  */
 export type AssistantPlanCardModel = {
   id: string;
+  turnId: string | null;
   title: string;
   action: string | null;
   status: string;
@@ -21,6 +28,7 @@ export type AssistantPlanCardModel = {
   confirmationAvailable: boolean;
   confirmationToken: string | null;
   preview: string | null;
+  executionSummary: string | null;
   quoteInternalNote: {
     quoteId: string | null;
     quoteNumber: string | null;
@@ -75,6 +83,9 @@ export type AssistantPlanCardModel = {
   } | null;
   affectedEntities: Array<{ id: string; type: string; label: string; href: string | null }>;
   sideEffects: string[];
+  purchaseOrderCompletion?: {action:string; number:string; href:string};
+  nativeReview?: {display: NativeReviewPresentation; humanChallenge?: NativeHumanChallenge};
+  purchasingReview?: Array<{label:string; value:string}>;
   missingInformation: string[];
   undo: { available: boolean; label: string | null; expiresAt: string | null } | null;
   expiresAt: string | null;
@@ -168,9 +179,11 @@ function toAffectedEntities(value: unknown): AssistantPlanCardModel["affectedEnt
   });
 }
 
-function toSteps(value: unknown): AssistantPlanCardModel["steps"] {
+const nativeOutcomeActions = new Set(["fulfillment.adjust_physical_readiness", "production.complete_job", "production.intake_line_items", ...purchasingCommandNames]);
+
+function toSteps(value: unknown, limit = 20): AssistantPlanCardModel["steps"] {
   if (!Array.isArray(value)) return [];
-  return value.slice(0, 20).flatMap((item, index) => {
+  return value.slice(0, limit).flatMap((item, index) => {
     const step = asRecord(item);
     const label = step ? asText(step.label) ?? asText(step.name) ?? asText(step.commandName) : null;
     if (!label) return [];
@@ -499,6 +512,7 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
   const undo = asRecord(previewRecord?.undo);
   const action = asText(plan.action) ?? asText(plan.normalizedAction) ?? asText(cardRecord.action);
   const confirmation = asRecord(plan.confirmation) ?? asRecord(cardRecord.confirmation);
+  const readinessResult = nativeOutcomeActions.has(action ?? "") ? asRecord(plan.executionResult) : null;
   const productDraft = asRecord(asRecord(plan.executionResult)?.details)?.productDraft;
   const productDraftRecord = asRecord(productDraft);
   const executionDetails = asRecord(asRecord(plan.executionResult)?.details);
@@ -506,9 +520,19 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
   const completedOrderPath = asText(completedOrder?.sourceLink);
   const completedQuote = asRecord(executionDetails?.quote);
   const completedQuotePath = asText(completedQuote?.sourceLink);
+  const native = asRecord(previewRecord?.nativeReview);
+  const challenge = nativeHumanChallengeSchema.optional().safeParse(native?.humanChallenge);
+  const operation = asText(native?.operation), input = asRecord(native?.input), details = asRecord(native?.details);
+  const sideEffects = toSideEffects(plan.sideEffects ?? previewRecord?.sideEffects ?? cardRecord.sideEffects);
+  const display = action === 'native.reviewed_operation' && operation && input && details && challenge.success
+    ? presentNativeReview(operation, {input, preview:{summary:previewRecord?.summary, details}, effects:sideEffects, revision:native?.revision}) : null;
   return {
     id,
-    title: asText(cardRecord.title) ?? asText(plan.title) ?? "Proposed action",
+    turnId: asText(plan.turnId) ?? asText(cardRecord.turnId),
+    purchaseOrderCompletion: action === 'native.reviewed_operation' && plan.status === 'succeeded'
+      ? purchaseOrderCompletionSchema.safeParse(executionDetails?.purchaseOrder).data : undefined,
+    nativeReview: display && challenge.success ? {display, humanChallenge:challenge.data} : undefined,
+    title: action === 'native.reviewed_operation' ? display?.title ?? (plan.status === 'succeeded' ? asText(previewRecord?.title) ?? 'Completed action' : 'Review unavailable') : asText(cardRecord.title) ?? asText(plan.title) ?? "Proposed action",
     action,
     status: asText(plan.status) ?? asText(cardRecord.status) ?? "preview_ready",
     planVersion: asPositiveInteger(plan.planVersion) ?? asPositiveInteger(plan.version),
@@ -518,6 +542,7 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
     // credential by the dedicated confirmation request.
     confirmationToken: asText(plan.confirmationToken) ?? asText(cardRecord.confirmationToken) ?? asText(confirmation?.token),
     preview: asText(plan.preview) ?? asText(cardRecord.preview) ?? getTextFromObject(previewRecord, ["summary", "description", "title"]),
+    executionSummary: asText(readinessResult?.summary),
     quoteInternalNote: toQuoteInternalNote(action, previewRecord),
     productDraftCreate: toProductDraftCreate(action, previewRecord),
     orderCreate: toOrderCreate(action, previewRecord),
@@ -525,7 +550,8 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
     productPricingChangeSet: toProductPricingChangeSet(action, previewRecord),
     productPricingRollback: toProductPricingRollback(action, previewRecord),
     affectedEntities: toAffectedEntities(plan.affectedEntities ?? plan.affectedRecords ?? previewRecord?.affectedEntities ?? cardRecord.affectedEntities),
-    sideEffects: toSideEffects(plan.sideEffects ?? previewRecord?.sideEffects ?? cardRecord.sideEffects),
+    sideEffects,
+    purchasingReview: isPurchasingCommand(action) ? purchasingReviewSchema.safeParse(previewRecord?.purchasingReview).data : undefined,
     missingInformation: missing,
     undo: undo ? { available: undo.available === true, label: asText(undo.label), expiresAt: asText(undo.expiresAt) } : null,
     expiresAt: asText(plan.expiresAt) ?? asText(cardRecord.expiresAt),
@@ -538,7 +564,7 @@ export function toAssistantPlanCardModel(card: unknown): AssistantPlanCardModel 
     // This is intentionally server-provided. The UI never infers that a plan
     // can be cancelled or, critically, that it can execute.
     canCancel: plan.canCancel === true || plan.cancellationAvailable === true || cardRecord.cancellationAvailable === true,
-    steps: toSteps(plan.steps ?? cardRecord.steps ?? cardRecord.executionSteps),
+    steps: readinessResult ? toSteps(readinessResult.steps, Infinity) : toSteps(plan.steps ?? cardRecord.steps ?? cardRecord.executionSteps),
     partialFailureSummary: asText(plan.partialFailureSummary) ?? asText(plan.failureSummary) ?? asText(cardRecord.partialFailureSummary) ?? asText(cardRecord.failureSummary),
     productDraftResult: productDraftRecord ? { name: asText(productDraftRecord.name) ?? "Inactive product draft", href: (() => { const href = asText(productDraftRecord.sourceLink) ?? asText(productDraftRecord.editorPath) ?? asText(productDraftRecord.reviewUrl); return href?.startsWith("/") ? href : null; })() } : null,
     orderResult: completedOrderPath && /^\/orders\/[^/\s]+$/.test(completedOrderPath) ? { displayNumber: asText(completedOrder?.displayNumber) ?? "Order", href: completedOrderPath } : null,
@@ -741,6 +767,38 @@ function cloneExecutionNotice(status: string, stale: boolean): string {
   }
 }
 
+function PurchaseMaterialMatch({lines,turnId,onMatch}: {lines:NativeReviewPresentation['unlinkedLines'];turnId:string;onMatch:(selection:{turnId:string;lineIndex:number;materialId:string})=>Promise<unknown>}) {
+  const [lineIndex,setLineIndex]=useState(lines[0]?.index ?? 0);
+  const [search,setSearch]=useState('');
+  const [options,setOptions]=useState<Array<{id:string;name:string;sku:string|null;vendorSku:string|null;purchaseUnit:string|null}>>([]);
+  const [materialId,setMaterialId]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState<string|null>(null);
+  const find=async(event:React.FormEvent)=>{
+    event.preventDefault();setBusy(true);setError(null);setOptions([]);setMaterialId('');
+    try {
+      const response=await fetch(`/api/purchase-orders/material-options?search=${encodeURIComponent(search.trim())}&limit=20`,{credentials:'include'});
+      const body=await response.json();
+      if(!response.ok || !body.success || !Array.isArray(body.data?.materials)) throw new Error('Material search is unavailable.');
+      setOptions(body.data.materials);if(!body.data.materials.length)setError('No active catalog materials matched this search.');
+    } catch(e) {setError(e instanceof Error?e.message:'Material search failed.');}
+    finally {setBusy(false);}
+  };
+  const select=async()=>{
+    if(!materialId)return;setBusy(true);setError(null);
+    try {await onMatch({turnId,lineIndex,materialId});}
+    catch(e) {setError(e instanceof Error?e.message:'The revised review could not be prepared.');}
+    finally {setBusy(false);}
+  };
+  return <div className="mt-2 border-t border-amber-500/30 pt-2">
+    <p className="font-medium">Match a line before creating the draft</p>
+    <label className="mt-1 block">Purchase line <select className="ml-1 rounded border bg-background p-1" value={lineIndex} onChange={e=>setLineIndex(Number(e.target.value))}>{lines.map(line=><option key={line.index} value={line.index}>{line.name}{line.vendorSku?` (${line.vendorSku})`:''}</option>)}</select></label>
+    <form onSubmit={find} className="mt-2 flex flex-wrap gap-2"><label className="sr-only" htmlFor={`material-search-${turnId}`}>Search catalog materials</label><input id={`material-search-${turnId}`} className="min-w-48 rounded border bg-background px-2 py-1" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Material name or SKU" required/><Button type="submit" size="sm" variant="outline" disabled={busy}>Search materials</Button></form>
+    {options.length ? <div className="mt-2 flex flex-wrap items-center gap-2"><label htmlFor={`material-choice-${turnId}`}>Catalog material</label><select id={`material-choice-${turnId}`} className="max-w-full rounded border bg-background p-1" value={materialId} onChange={e=>setMaterialId(e.target.value)}><option value="">Choose a material</option>{options.map(option=><option key={option.id} value={option.id}>{option.name} · {option.sku||option.vendorSku||'no SKU'} · {option.purchaseUnit||'purchase unit missing'}</option>)}</select><Button type="button" size="sm" disabled={busy||!materialId} onClick={()=>void select()}>Review with this material</Button></div>:null}
+    {error?<p className="mt-1 text-destructive" role="alert">{error}</p>:null}
+  </div>;
+}
+
 export function AssistantPlanCard({
   card,
   context,
@@ -753,11 +811,12 @@ export function AssistantPlanCard({
   allowGenericConfirmation = false,
   genericActionLabel,
   confirmationError,
+  onMatchMaterial,
 }: {
   card: unknown;
   context: AssistantContextEnvelope;
   onCancel?: (planId: string, expectedPlanVersion: number) => Promise<unknown> | void;
-  onConfirm?: (input: { planId: string; expectedPlanVersion: number; confirmationToken: string; context: AssistantContextEnvelope }) => Promise<unknown> | void;
+  onConfirm?: (input: { planId: string; expectedPlanVersion: number; confirmationToken: string; context: AssistantContextEnvelope; humanChallenge?: string }) => Promise<unknown> | void;
   onResume?: () => Promise<unknown> | void;
   cancelling?: boolean;
   confirming?: boolean;
@@ -766,11 +825,15 @@ export function AssistantPlanCard({
   allowGenericConfirmation?: boolean;
   genericActionLabel?: string;
   confirmationError?: string | null;
+  onMatchMaterial?: (selection:{turnId:string;lineIndex:number;materialId:string})=>Promise<unknown>;
 }) {
   const plan = toAssistantPlanCardModel(card);
   if (!plan) return null;
   const staleForContext = isPlanStaleForContext(plan, context);
-  const canCancel = Boolean(onCancel && plan.planVersion && plan.canCancel && !TERMINAL_STATUSES.has(plan.status));
+  const readinessCompleted = nativeOutcomeActions.has(plan.action ?? "") && ["succeeded", "failed", "partially_failed"].includes(plan.status);
+  const intakeExecuting = plan.action === "production.intake_line_items" && plan.status === "executing";
+  const missingOutcome = plan.action?.startsWith("purchasing.") ? "Execution details unavailable. Check the purchase order and its documents before retrying." : plan.action?.startsWith("production.") ? "Execution details unavailable. Check production job history before another action." : "Execution details unavailable. Check fulfillment history before making another adjustment.";
+  const canCancel = Boolean(onCancel && plan.planVersion && plan.canCancel && !intakeExecuting && !TERMINAL_STATUSES.has(plan.status));
   const isCanonicalProductDraft = plan.action === "products.create_from_canonical_intent";
   const isProductDraft = isCanonicalProductDraft || plan.action === "products.create_inactive_draft" || plan.action === "products.update_inactive_draft";
   const isProductDraftUpdate = plan.action === "products.update_inactive_draft";
@@ -799,19 +862,22 @@ export function AssistantPlanCard({
   };
   const confirm = () => {
     if (onConfirm && plan.planVersion && plan.confirmationToken) {
-      void onConfirm({ planId: plan.id, expectedPlanVersion: plan.planVersion, confirmationToken: plan.confirmationToken, context });
+      const challenge = plan.nativeReview?.humanChallenge;
+      const humanChallenge = challenge ? window.prompt(`Type ${challenge.phrase} to confirm the reviewed action.`) : undefined;
+      if (challenge && humanChallenge !== challenge.phrase) return;
+      void onConfirm({ planId: plan.id, expectedPlanVersion: plan.planVersion, confirmationToken: plan.confirmationToken, context, ...(humanChallenge && {humanChallenge}) });
     }
   };
-  const actionLabel = plan.quoteInternalNote ? "Add internal quote note" : isPbv2PricingEdit ? (plan.pbv2PricingEdit?.kind === "matrix" ? "Replace inactive pricing matrix" : "Replace inactive quantity tiers") : isCloneInactiveDraft ? "Clone to inactive product draft" : isConfigurableProduct ? "Create configurable inactive product draft" : isProductPricingRollback ? "Roll back product pricing" : isProductPricingChangeSet ? "Adjust product pricing" : isQuoteDraftUpdate ? "Update draft quote" : isQuoteDraft ? "Create draft quote" : isProductDraftUpdate ? "Update inactive product draft" : isCanonicalProductDraft ? "Create canonical inactive product draft" : isProductDraft ? "Create inactive product draft" : genericActionLabel ?? "Proposed action";
+  const actionLabel = plan.quoteInternalNote ? "Add internal quote note" : isPbv2PricingEdit ? (plan.pbv2PricingEdit?.kind === "matrix" ? "Replace inactive pricing matrix" : "Replace inactive quantity tiers") : isCloneInactiveDraft ? "Clone to inactive product draft" : isConfigurableProduct ? "Create configurable inactive product draft" : isProductPricingRollback ? "Roll back product pricing" : isProductPricingChangeSet ? "Adjust product pricing" : isQuoteDraftUpdate ? "Update draft quote" : isQuoteDraft ? "Create draft quote" : isProductDraftUpdate ? "Update inactive product draft" : isCanonicalProductDraft ? "Create canonical inactive product draft" : isProductDraft ? "Create inactive product draft" : plan.nativeReview?.display.title ?? genericActionLabel ?? "Proposed action";
   const goLabel = isPbv2PricingEdit ? (plan.pbv2PricingEdit?.kind === "matrix" ? "GO replace inactive matrix" : "GO replace inactive quantity tiers") : isCloneInactiveDraft ? "GO clone inactive draft" : isConfigurableProduct ? "GO create configurable inactive draft" : isProductPricingRollback ? "GO roll back product pricing" : isProductPricingChangeSet ? "GO adjust product pricing" : isQuoteDraftUpdate ? "GO update draft quote" : isQuoteDraft ? "GO create draft quote" : isProductDraftUpdate ? "GO update inactive draft" : isCanonicalProductDraft ? "GO create canonical inactive draft" : isProductDraft ? "GO create inactive draft" : "GO add internal note";
-  const canConfirmGeneric = Boolean(onConfirm && genericPlan && plan.planVersion && plan.confirmationAvailable && plan.confirmationToken && plan.status === "awaiting_confirmation" && !staleForContext && !plan.staleReason);
+  const canConfirmGeneric = Boolean(onConfirm && genericPlan && (plan.action !== 'native.reviewed_operation' || (plan.nativeReview && plan.sideEffects.length)) && (!isPurchasingCommand(plan.action) || plan.purchasingReview?.length) && plan.planVersion && plan.confirmationAvailable && plan.confirmationToken && plan.status === "awaiting_confirmation" && !staleForContext && !plan.staleReason);
   return <section className="mt-2 rounded-md border border-primary/25 bg-background/80 p-3 text-xs" aria-label={`Execution plan: ${plan.title}`}>
     <div className="flex items-start justify-between gap-3">
-      <div><p className="font-semibold">{plan.title}</p>{plan.action ? <p className="mt-0.5 text-muted-foreground">Action: {actionLabel}</p> : null}</div>
+      <div><p className="font-semibold">{plan.purchaseOrderCompletion ? <>{plan.purchaseOrderCompletion.action} <a className="text-primary underline" href={plan.purchaseOrderCompletion.href}>{plan.purchaseOrderCompletion.number}</a></> : plan.title}</p>{plan.action && plan.action !== 'native.reviewed_operation' ? <p className="mt-0.5 text-muted-foreground">Action: {actionLabel}</p> : null}</div>
       <RiskIndicator level={plan.riskLevel} />
     </div>
-    <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground"><span>Status: {plan.status}</span><PlanExpiration expiresAt={plan.expiresAt} /></div>
-    {plan.preview ? <p className="mt-2">{plan.preview}</p> : null}
+    <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground"><span>Status: {plan.status.replaceAll('_', ' ')}</span>{(canConfirm || canConfirmGeneric) && <PlanExpiration expiresAt={plan.expiresAt} />}</div>
+    {intakeExecuting ? <p role="status" className="mt-2">Production intake started. The final outcome is unknown. {plan.executionSummary ?? "No verified line receipts are available."}</p> : readinessCompleted ? <p role="status" className="mt-2">{plan.executionSummary ?? missingOutcome}</p> : plan.preview && plan.action !== 'native.reviewed_operation' ? <p className="mt-2">{plan.preview}</p> : null}
     {plan.quoteInternalNote ? <QuoteInternalNotePreview note={plan.quoteInternalNote} /> : null}
     {plan.orderCreate ? <OrderCreatePreview order={plan.orderCreate} /> : null}
     {plan.productDraftCreate ? <ProductDraftCreatePreview draft={plan.productDraftCreate} /> : null}
@@ -824,7 +890,7 @@ export function AssistantPlanCard({
     {plan.pbv2PricingEdit?.kind === "tiers" ? <div className="mt-2 rounded border border-muted p-2"><p className="font-medium">Tier comparison</p><div className="mt-1 grid gap-2 md:grid-cols-2"><div><p className="text-muted-foreground">Current</p>{tierLines(plan.pbv2PricingEdit.before).map((line) => <p key={`readable-before-${line}`}>{line}</p>)}</div><div><p className="text-muted-foreground">Resulting</p>{tierLines(plan.pbv2PricingEdit.after).map((line) => <p key={`readable-after-${line}`}>{line}</p>)}</div></div></div> : null}
     {plan.cloneInactiveDraft ? <div className="mt-3 rounded border border-primary/20 bg-primary/5 p-3"><p className="font-semibold">Clone configuration</p><p className="mt-1"><span className="font-medium">Source product:</span> {plan.cloneInactiveDraft.sourceName || "Source product"}</p><p><span className="font-medium">New product:</span> {plan.cloneInactiveDraft.productName || "Inactive clone"}</p><p className="mt-1 text-muted-foreground">Source pricing, options and requirements are preserved with the changes shown below. The source remains unchanged; the clone stays inactive with a PBV2 DRAFT.</p>{(() => { const rows = [...plan.cloneInactiveDraft.fieldChanges, ...clonePricingRows(plan.cloneInactiveDraft.beforePricing, plan.cloneInactiveDraft.afterPricing)]; return rows.length ? <div className="mt-2 overflow-x-auto"><p className="font-medium">Changes</p><table className="mt-1 w-full text-left"><thead className="text-muted-foreground"><tr><th className="border-b p-1 font-medium">Field</th><th className="border-b p-1 font-medium">Before</th><th className="border-b p-1 font-medium">After</th></tr></thead><tbody>{rows.map((row) => <tr key={row.label}><th className="border-b p-1 font-medium">{row.label}</th><td className="border-b p-1">{row.before}</td><td className="border-b p-1">{row.after}</td></tr>)}</tbody></table></div> : null; })()}<div className="mt-2"><p className="font-medium">Unchanged</p><ul className="mt-1 list-disc space-y-0.5 pl-4"><li>Measurement: {plan.cloneInactiveDraft.measurementMode === "dimensions_required" ? "Width and height required" : plan.cloneInactiveDraft.measurementMode === "quantity_only" ? "No dimensions required" : "Not set"}</li>{!plan.cloneInactiveDraft.categoryChanged ? <li>Category: {plan.cloneInactiveDraft.category ?? "Not set"}</li> : null}<li>Production route: {plan.cloneInactiveDraft.productionRoute ?? "Not set"}</li><li>Sheet settings: {plan.cloneInactiveDraft.sheetSettings ?? "Not set"}</li><li>Rotation: {plan.cloneInactiveDraft.rotation === null ? "Not set" : plan.cloneInactiveDraft.rotation ? "Allowed" : "Not allowed"}</li><li>Options: {plan.cloneInactiveDraft.options ?? "Not set"}</li><li>Lifecycle: Inactive PBV2 DRAFT</li></ul></div>{plan.status === "succeeded" && plan.cloneInactiveDraft.resultPath ? <p className="mt-2"><a className="text-primary underline-offset-2 hover:underline" href={plan.cloneInactiveDraft.resultPath}>Open the exact cloned draft in Product Builder</a></p> : null}</div> : null}
     {plan.pbv2PricingEdit ? <div className="mt-3 rounded border border-primary/20 bg-primary/5 p-3"><p className="font-semibold">{plan.pbv2PricingEdit.kind === "matrix" ? "Complete pricing matrix" : "Complete quantity-tier family"}</p><p className="mt-1">{plan.pbv2PricingEdit.productName || "Inactive product"} · product {plan.pbv2PricingEdit.productId} · DRAFT {plan.pbv2PricingEdit.treeId}</p><details className="mt-2"><summary className="cursor-pointer font-medium">Current configuration</summary><pre className="mt-1 max-h-48 overflow-auto rounded bg-muted p-2 text-[11px]">{JSON.stringify(plan.pbv2PricingEdit.before, null, 2)}</pre></details><details className="mt-2"><summary className="cursor-pointer font-medium">Resulting configuration</summary><pre className="mt-1 max-h-48 overflow-auto rounded bg-muted p-2 text-[11px]">{JSON.stringify(plan.pbv2PricingEdit.after, null, 2)}</pre></details>{plan.status === "succeeded" && plan.pbv2PricingEdit.resultPath ? <p className="mt-2"><a className="text-primary underline-offset-2 hover:underline" href={plan.pbv2PricingEdit.resultPath}>Open the exact updated draft in Product Builder</a></p> : null}</div> : null}
-    {genericPlan && plan.status === "succeeded" ? <p className="mt-3 flex items-center gap-1 rounded border border-primary/25 bg-primary/5 p-2 font-medium" role="status"><CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />Action completed successfully.</p> : null}
+    {genericPlan && !plan.purchaseOrderCompletion && !readinessCompleted && plan.status === "succeeded" ? <p className="mt-3 flex items-center gap-1 rounded border border-primary/25 bg-primary/5 p-2 font-medium" role="status"><CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />Action completed successfully.</p> : null}
     {plan.quoteInternalNote && plan.status === "succeeded" ? <p className="mt-3 flex items-center gap-1 rounded border border-primary/25 bg-primary/5 p-2 font-medium" role="status"><CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />Internal note added to {plan.quoteInternalNote.quotePath && plan.quoteInternalNote.quoteNumber ? <a className="text-primary underline-offset-2 hover:underline" href={plan.quoteInternalNote.quotePath}>Quote {plan.quoteInternalNote.quoteNumber}</a> : (plan.quoteInternalNote.quoteNumber ? `Quote ${plan.quoteInternalNote.quoteNumber}` : "the quote")}.</p> : null}
     {isProductDraft && plan.status === "succeeded" ? <p className="mt-3 flex items-center gap-1 rounded border border-primary/25 bg-primary/5 p-2 font-medium" role="status"><CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />Inactive product draft {isProductDraftUpdate ? "updated" : "created"}. {plan.productDraftResult?.href ? <a className="text-primary underline-offset-2 hover:underline" href={plan.productDraftResult.href}>Open {plan.productDraftResult.name} in the existing editor</a> : "Activation and publication remain unavailable in the assistant."}</p> : null}
     {plan.status === "succeeded" && plan.orderResult ? <p className="mt-3 flex items-center gap-1 rounded border border-primary/25 bg-primary/5 p-2 font-medium" role="status"><CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /><a className="text-primary underline-offset-2 hover:underline" href={plan.orderResult.href}>Open Order {plan.orderResult.displayNumber}</a></p> : null}
@@ -832,7 +898,9 @@ export function AssistantPlanCard({
     {staleForContext || plan.staleReason ? <p className="mt-2 flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 p-2 text-foreground"><CircleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />{plan.staleReason || "This preview is stale for the page you are viewing. The server must revalidate it before any future action."}</p> : null}
     {plan.missingInformation.length ? <div className="mt-2"><p className="font-medium">Information still needed</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.missingInformation.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
     {plan.affectedEntities.length ? <div className="mt-2"><p className="font-medium">Affected records</p><ul className="mt-1 space-y-1">{plan.affectedEntities.map((entity) => <li key={`${entity.type}-${entity.id}`}>{entity.href ? <a className="text-primary underline-offset-2 hover:underline" href={entity.href}>{entity.label}</a> : entity.label} <span className="text-muted-foreground">({entity.type})</span></li>)}</ul></div> : null}
-    {plan.sideEffects.length ? <div className="mt-2"><p className="font-medium">Expected effects</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.sideEffects.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
+    {plan.purchasingReview?.length ? <dl className="mt-2 space-y-1">{plan.purchasingReview.map((row,i) => <div key={i}><dt className="inline font-medium">{row.label}: </dt><dd className="inline">{row.value}</dd></div>)}</dl> : isPurchasingCommand(plan.action) && plan.status === "awaiting_confirmation" ? <p role="alert">The complete purchasing review is unavailable. Prepare a fresh review before GO.</p> : null}
+    {plan.nativeReview && <NativeReviewDetails review={plan.nativeReview.display}/>}
+    {plan.sideEffects.length && plan.action !== 'native.reviewed_operation' ? <div className="mt-2"><p className="font-medium">Expected effects</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{plan.sideEffects.map((item) => <li key={item}>{item}</li>)}</ul></div> : null}
     {plan.undo ? <p className="mt-2 text-muted-foreground">Undo: {plan.undo.available ? (plan.undo.label || "May be available after execution") : "Not available for this plan"}{plan.undo.expiresAt ? ` (until ${new Date(plan.undo.expiresAt).toLocaleString()})` : ""}</p> : null}
     {plan.steps.length ? <div className="mt-2"><p className="flex items-center gap-1 font-medium"><ListChecks className="h-3.5 w-3.5" aria-hidden="true" />Execution status</p><ul className="mt-1 space-y-1">{plan.steps.map((step) => <li key={step.id}><span className="font-medium">{step.label}</span>: {step.status}{step.detail ? ` — ${step.detail}` : ""}</li>)}</ul></div> : null}
     {plan.partialFailureSummary ? <p className="mt-2 flex items-center gap-1 rounded border border-destructive/30 bg-destructive/5 p-2"><XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />{plan.status === "partially_failed" ? "Partial failure" : "Execution issue"}: {plan.partialFailureSummary}</p> : null}
@@ -840,8 +908,14 @@ export function AssistantPlanCard({
     {isProductDraftUpdate && plan.productDraftUpdate?.validationErrors.length ? <p className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2" role="status">Resolve validation errors before this draft update can be confirmed.</p> : null}
     {canConfirm ? <div className="mt-2"><Button type="button" size="sm" disabled={confirming} onClick={confirm} aria-label={isPbv2PricingEdit ? (plan.pbv2PricingEdit?.kind === "matrix" ? "GO: replace inactive matrix" : "GO: replace inactive quantity tiers") : isCloneInactiveDraft ? "GO: clone to inactive product draft" : isConfigurableProduct ? "GO: create configurable inactive product draft" : isProductPricingRollback ? "GO: roll back product pricing" : isProductPricingChangeSet ? "GO: adjust product pricing" : isQuoteDraftUpdate ? "GO: update draft quote" : isQuoteDraft ? "GO: create draft quote" : isProductDraftUpdate ? "GO: update inactive product draft" : isProductDraft ? "GO: create inactive product draft" : "GO: add internal quote note"}>{confirming ? "Confirming…" : goLabel}</Button></div> : null}
     {isQuoteDraft && plan.status === "awaiting_confirmation" && !plan.confirmationToken && onResume ? <div className="mt-2"><Button type="button" size="sm" disabled={resuming} onClick={() => void onResume()}>{resuming ? "Restoring GO review…" : "Resume GO review"}</Button></div> : null}
-    {confirmationError ? <p className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2" role="alert">Plan review or confirmation did not complete: {confirmationError}</p> : null}
-    {canConfirmGeneric ? <div className="mt-2"><Button type="button" size="sm" disabled={confirming} onClick={confirm} aria-label={`GO: ${actionLabel}`}>{confirming ? "Confirming…" : `GO — ${actionLabel}`}</Button></div> : null}
+    {confirmationError && !readinessCompleted && !intakeExecuting ? <p className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2" role="alert">Plan review or confirmation did not complete: {confirmationError}</p> : null}
+    {plan.nativeReview?.display.unlinkedLines.length ? <div className="mt-3 rounded border border-amber-500/50 bg-amber-500/10 p-3" role="alert">
+      <p className="font-semibold">Free-text lines will not update material stock</p>
+      <ul className="mt-1 list-disc pl-4">{plan.nativeReview.display.unlinkedLines.map(line=><li key={line.index}>{line.name}{line.vendorSku ? ` (${line.vendorSku})` : ''} is a free-text purchase line. It isn’t linked to a material in your catalog.</li>)}</ul>
+      <p className="mt-1">Staff can record these lines as received on the PO, but receiving them will not increase any material’s on-hand quantity.</p>
+      {onMatchMaterial && plan.turnId && plan.status === 'awaiting_confirmation' ? <PurchaseMaterialMatch lines={plan.nativeReview.display.unlinkedLines} turnId={plan.turnId} onMatch={onMatchMaterial}/> : null}
+    </div> : null}
+    {canConfirmGeneric ? <div className="mt-2"><Button type="button" size="sm" disabled={confirming} onClick={confirm} aria-label={`GO: ${actionLabel}`}>{confirming ? "Confirming…" : plan.nativeReview?.display.title.toLowerCase().includes('draft purchase order') ? plan.nativeReview.display.unlinkedLines.length ? 'GO · Create draft PO as shown' : 'GO · Create draft PO' : plan.nativeReview ? `GO · ${actionLabel}` : `GO — ${actionLabel}`}</Button></div> : null}
     {plan.quoteInternalNote && plan.confirmationAvailable && !plan.confirmationToken && plan.status === "awaiting_confirmation" ? <p className="mt-2 text-muted-foreground" role="status">Confirmation is not ready. Reload this plan before continuing.</p> : null}
     {canCancel ? <div className="mt-2"><Button type="button" size="sm" variant="outline" disabled={cancelling} onClick={cancel}>{cancelling ? "Cancelling plan…" : "Cancel plan"}</Button></div> : null}
   </section>;

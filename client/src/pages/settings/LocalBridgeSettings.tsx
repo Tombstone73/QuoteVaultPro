@@ -22,7 +22,7 @@ type AgentInfo = { connectionHealth?: BridgeConnectionHealth | null; id: string;
   configuredTravelerPrinterName: string | null; knownWindowsQueues: string[]; inventoryReportedAt: string | null;
   servesMultipleQueues: boolean; lastSeenAt: string | null; createdAt: string; revokedAt: string | null;
   profiles: AgentProfile[]; outstandingPrintJobs: number; outstandingCopyJobs: number };
-type ReplacementPreview = { sourceId: string; targetId: string; outstandingPrintJobs: number; warning: string | null;
+type ReplacementPreview = { sourceId: string; targetId: string; reviewRevision: string; outstandingPrintJobs: number; warning: string | null;
   profiles: Array<AgentProfile & { targetHasQueue: boolean }> };
 
 export default function LocalBridgeSettings() {
@@ -45,7 +45,7 @@ export default function LocalBridgeSettings() {
     if (!preview) throw new Error("Load the replacement preview first.");
     const response = await apiFetch(`/api/local-bridge/admin/agents/${preview.sourceId}/reassign-profiles`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ targetAgentId: preview.targetId, expectedProfileIds: preview.profiles.map(profile => profile.id) }),
+      body: JSON.stringify({ targetAgentId: preview.targetId, expectedProfileIds: preview.profiles.map(profile => profile.id), reviewRevision:preview.reviewRevision }),
     });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(body.error || "Could not reassign printer profiles.");
@@ -66,6 +66,8 @@ export default function LocalBridgeSettings() {
       const body = await response.json().catch(() => ({})); if (!response.ok) throw new Error(body.error || "Could not retire Print Agent."); },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["/api/local-bridge/admin/agents"] }),
   });
+  const issue = useMutation({mutationFn: async (id:string) => (await apiRequest('POST',`/api/local-bridge/admin/agents/${id}/issue-credential`,{})).json(),
+    onSuccess: result=>{setToken(result.data.token);setCopyFeedback(null);void queryClient.invalidateQueries({queryKey:['/api/local-bridge/admin/agents']});}});
   const allAgents = agents.data?.data ?? [];
   const activeAgents = allAgents.filter(agent => agent.status === "active");
   const copyToken = async () => {
@@ -77,6 +79,12 @@ export default function LocalBridgeSettings() {
       setCopyFeedback("Could not copy automatically. Select and copy the token manually.");
     }
   };
+  // Explicitly attended. Reloads and repeated GETs must never consume a credential.
+  const receive = useMutation({retry:false,mutationFn:async()=>{
+    const response=await apiRequest('POST','/api/local-bridge/admin/receive-credential',{});
+    const {data}=await response.json();setToken(data.token);setCopyFeedback(`Issued for ${data.agent.name} (${data.agent.id}).`);
+    window.history.replaceState(null,'','/settings/local-bridge');
+  }});
   return (
     <div className="space-y-6">
       <div>
@@ -106,6 +114,10 @@ export default function LocalBridgeSettings() {
         <p>Registered active identities: <b>{activeAgents.length}</b>. Last API contact is historical activity, not proof an agent is running or connected to Realtime.</p>
         <Input value={name} onChange={(event) => setName(event.target.value)} aria-label="New agent name" placeholder="e.g. Front counter Epson TM-L90" />
         <Button onClick={() => create.mutate()} disabled={create.isPending}>Create pairing token for another installation</Button>
+        {new URLSearchParams(window.location.search).get('reviewed')==='1' && <div>
+          <Button disabled={receive.isPending} onClick={()=>receive.mutate()}>Receive reviewed agent credential</Button>
+          {receive.isError && <p role="alert">Credential unavailable. If delivery was lost, revoke the activated identity and register a new one.</p>}
+        </div>}
         {token ? (
           <div className="break-all rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100" role="status" aria-live="polite">
             <div className="flex flex-wrap items-center gap-2">
@@ -136,6 +148,7 @@ export default function LocalBridgeSettings() {
               {possibleReplacement ? <p className="text-xs text-amber-700">Possible duplicate or replacement identity on this workstation. Matching name alone does not prove which installation is current; compare queues, version, last contact, and assigned profiles.</p> : null}
             </div>
             <div className="flex flex-wrap gap-2">
+              {agent.status === 'pending' && <Button size="sm" disabled={issue.isPending} onClick={()=>issue.mutate(agent.id)}>Issue pairing token</Button>}
               {agent.status === "active" && agent.profiles.length > 0 ? <Button variant="outline" size="sm" onClick={() => { setReplacementSourceId(agent.id); setReplacementTargetId(""); setReplacementError(null); }}>Review replacement</Button> : null}
               {agent.status === "active" ? <Button variant="destructive" size="sm" disabled={!canRetire || revoke.isPending} title={!canRetire ? "Resolve assigned profiles and unfinished jobs first" : undefined}
                 onClick={() => { if (window.confirm(`Retire “${agent.name}”? Its token will stop working. Existing history remains.`)) revoke.mutate(agent.id); }}>Retire identity</Button> : null}
@@ -144,6 +157,7 @@ export default function LocalBridgeSettings() {
           );
         })}
         {revoke.error ? <p role="alert" className="text-sm text-destructive">{revoke.error.message}</p> : null}
+        {issue.error && <p role="alert" className="text-sm text-destructive">{issue.error.message}</p>}
       </div>
       <Dialog open={Boolean(replacementSourceId)} onOpenChange={(open) => { if (!open && !reassign.isPending) { setReplacementSourceId(null); setReplacementTargetId(""); } }}>
         <DialogContent>

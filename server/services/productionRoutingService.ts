@@ -22,6 +22,8 @@ import { TERMINAL_JOB_STATUSES } from "./productionOwnership";
 import { isCanceledOrder } from "@shared/operationalState";
 import { normalizeProductionStationKey } from "@shared/productionStations";
 import { DEFAULT_PRODUCTION_STATIONS } from "./productionMapService";
+import { stageProductionJobOperationalDependencies } from './productionOperationalDependencies';
+import { withOperationalEventScope } from './operationalDependencyEvents';
 
 const PRODUCTION_JOB_STATION_UNIQUE_CONSTRAINT = "production_jobs_org_line_item_station_unique";
 const FULFILLMENT_STATION_KEY = "fulfillment";
@@ -43,6 +45,9 @@ export interface RouteLineItemArgs {
   trigger: RouteLineItemTrigger;
   actorUserId?: string | null;
   traceId?: string;
+  /** Reviewed/native intake must roll back if its ordinary intake audit cannot
+   * be written; retain legacy fail-soft behavior for other routing families. */
+  requireAudit?: boolean;
   /** Extra key/value pairs merged into the audit event payload (e.g. fromStatus, toStatus). */
   extraEventPayload?: Record<string, any>;
 }
@@ -180,6 +185,9 @@ async function reuseExistingStationJob(runner: any, args: {
       },
     });
 
+    stageProductionJobOperationalDependencies({ organizationId: args.organizationId, jobId: args.existing.id,
+      previous: args.existing, next: { stationKey: args.stationKey, status: 'queued' }, origin: 'staff' });
+
     return {
       jobId: args.existing.id,
       outcome: "existing",
@@ -214,7 +222,7 @@ async function reuseExistingStationJob(runner: any, args: {
 }
 
 export async function routeLineItemToProduction(args: RouteLineItemArgs): Promise<RouteLineItemResult> {
-  if (!args.tx) return db.transaction((tx) => routeLineItemToProduction({ ...args, tx }));
+  if (!args.tx) return withOperationalEventScope(() => db.transaction((tx) => routeLineItemToProduction({ ...args, tx })), { origin: 'staff' });
   const {
     tx: passedTx,
     organizationId,
@@ -527,6 +535,8 @@ export async function routeLineItemToProduction(args: RouteLineItemArgs): Promis
       stepKey: string;
       status: string;
     };
+    stageProductionJobOperationalDependencies({ organizationId, jobId: inserted.id,
+      previous: null, next: inserted, origin: 'staff' });
 
     // D) Audit event for new job
     try {
@@ -547,6 +557,7 @@ export async function routeLineItemToProduction(args: RouteLineItemArgs): Promis
         },
       });
     } catch (e) {
+      if (args.requireAudit) throw e;
       if (process.env.NODE_ENV !== "production") {
         console.warn("[productionRoutingService] appendEvent failed for new job", e);
       }

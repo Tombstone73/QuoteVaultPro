@@ -36,15 +36,15 @@ function appConfig(): AppConfig | null {
     baseUrl: mode === 'live' ? 'https://onlinetools.ups.com' : 'https://wwwcie.ups.com' };
 }
 
-export async function upsConnectionForOrg(organizationId: string): Promise<UpsAccountConnection | null> {
-  const [connection] = await db.select().from(upsAccountConnections)
+export async function upsConnectionForOrg(organizationId: string, runner: Pick<typeof db,'select'> = db): Promise<UpsAccountConnection | null> {
+  const [connection] = await runner.select().from(upsAccountConnections)
     .where(eq(upsAccountConnections.organizationId, organizationId)).limit(1);
   return connection ?? null;
 }
 
-export async function upsConnectionStatus(organizationId: string) {
+export async function upsConnectionStatus(organizationId: string, runner: Pick<typeof db,'select'> = db) {
   const config = appConfig();
-  const row = await upsConnectionForOrg(organizationId);
+  const row = await upsConnectionForOrg(organizationId,runner);
   let accountLast4: string | null = null;
   if (row) {
     try { accountLast4 = decryptAiSecret(row.encryptedAccountNumber).slice(-4); }
@@ -127,10 +127,10 @@ export async function completeUpsAuthorization(pending: UpsPendingAuthorization,
   return upsConnectionStatus(pending.organizationId);
 }
 
-export async function disconnectUps(organizationId: string) {
-  await db.delete(upsAccountConnections).where(eq(upsAccountConnections.organizationId, organizationId));
+export async function disconnectUps(organizationId: string, runner: Pick<typeof db,'select'|'delete'> = db) {
+  await runner.delete(upsAccountConnections).where(eq(upsAccountConnections.organizationId, organizationId));
   pendingRefreshes.delete(organizationId);
-  return upsConnectionStatus(organizationId);
+  return upsConnectionStatus(organizationId,runner);
 }
 
 export async function upsRateCredentials(organizationId: string) {

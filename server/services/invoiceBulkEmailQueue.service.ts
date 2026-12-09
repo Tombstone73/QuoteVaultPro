@@ -24,6 +24,7 @@ import { getNextBulkInvoiceEmailSlot } from "./invoiceBulkEmailScheduling";
 import { reconcilePendingInvoiceSiblings, supersedePendingInvoiceJob, updateCampaignCompletion } from "./emailQueueLifecycle.service";
 import { createDurableQueueScheduler } from "./durableQueueScheduler";
 import { logWorkerTick } from "../workers/workerGates";
+import { afterOperationalCommit, hasOperationalEventScope } from "./operationalDependencyEvents";
 
 export {
   resolveCurrentInvoiceEmailDeliveryState,
@@ -39,6 +40,7 @@ export {
 } from "./invoiceEmailDeliveryFailure";
 
 type CanonicalInvoiceEmailSender = (input: {
+  reviewedPdfSha256?: string | null;
   organizationId: string;
   invoiceId: string;
   userId?: string | null;
@@ -62,6 +64,7 @@ type CanonicalCustomerStatementEmailSender = (input: {
 }) => Promise<{ messageId?: string | null }>;
 
 export type BulkInvoiceEmailCandidate = {
+  reviewedPdfSha256?: string;
   invoiceId: string;
   invoiceVersion: number;
   recipientEmail: string;
@@ -246,6 +249,7 @@ type InvoiceEmailDeliveryReviewMetadata = {
 };
 
 type InvoiceEmailDeliveryMetadata = {
+  reviewedPdfSha256?: string;
   kind?: "customer_email" | "customer_portal" | "staff_email";
   body?: string;
   deliveryMode?: "individual_invoice_messages" | "individual_invoice_message" | "interactive_invoice_message";
@@ -288,8 +292,8 @@ export async function resolveInvoiceEmailDeliveryNeedsReview(input: {
   reviewedByUserId?: string | null;
   reviewedByUserName?: string | null;
   retryThroughQueue?: boolean;
-}) {
-  const result = await db.transaction(async (tx) => {
+}, runner: Pick<typeof db,'transaction'> = db) {
+  const result = await runner.transaction(async (tx) => {
     const locked: any = await tx.execute(sql`
       SELECT id, organization_id AS "organizationId", campaign_id AS "campaignId",
              invoice_id AS "invoiceId", invoice_version AS "invoiceVersion",
@@ -394,6 +398,7 @@ export async function resolveInvoiceEmailDeliveryNeedsReview(input: {
         createdByUserName: input.reviewedByUserName || null,
         retryOfNeedsReviewJobId: original.id,
         allowUnapproved: originalMetadata.allowUnapproved === true,
+        reviewedPdfSha256: originalMetadata.reviewedPdfSha256 ?? null,
         subject: typeof originalMetadata.subject === "string" ? originalMetadata.subject : null,
         message: typeof originalMetadata.message === "string" ? originalMetadata.message : null,
       },
@@ -420,7 +425,7 @@ export async function resolveInvoiceEmailDeliveryNeedsReview(input: {
 
     return { originalJobId: original.id, replacementJob: replacement, replayed: false };
   });
-  if (result.replacementJob && !result.replayed) wakeBulkInvoiceEmailQueueWorker();
+  if (result.replacementJob && !result.replayed) wakeAfterCommittedEmailEnqueue(runner);
   return result;
 }
 
@@ -432,8 +437,8 @@ export async function enqueueBulkInvoiceEmailCampaign(input: {
   candidates: BulkInvoiceEmailCandidate[];
   skipped: BulkInvoiceEmailSkip[];
   idempotencyKey: string;
-}) {
-  return enqueueInvoiceEmailCampaign({ ...input, deliveryMode: "bulk" });
+}, runner:Pick<typeof db,'transaction'>=db) {
+  return enqueueInvoiceEmailCampaign({ ...input, deliveryMode: "bulk" },runner);
 }
 
 /**
@@ -448,7 +453,7 @@ export async function enqueueInteractiveInvoiceEmailCampaign(input: {
   invoiceId: string;
   candidates: BulkInvoiceEmailCandidate[];
   idempotencyKey: string;
-}) {
+}, runner:Pick<typeof db,'transaction'>=db) {
   return enqueueInvoiceEmailCampaign({
     organizationId: input.organizationId,
     createdByUserId: input.createdByUserId,
@@ -461,7 +466,7 @@ export async function enqueueInteractiveInvoiceEmailCampaign(input: {
     // violating the persistence constraint.
     idempotencyKey: `interactive:${input.idempotencyKey.slice(0, 220)}`,
     deliveryMode: "interactive",
-  });
+  },runner);
 }
 
 async function enqueueInvoiceEmailCampaign(input: {
@@ -473,13 +478,13 @@ async function enqueueInvoiceEmailCampaign(input: {
   skipped: BulkInvoiceEmailSkip[];
   idempotencyKey: string;
   deliveryMode: "bulk" | "interactive";
-}) {
+}, runner:Pick<typeof db,'transaction'>) {
   const config = getBulkInvoiceEmailQueueConfig();
   if (input.invoiceIds.length > config.maxBatchSize) {
     throw Object.assign(new Error(`Select no more than ${config.maxBatchSize} invoices at a time`), { statusCode: 400 });
   }
 
-  const campaign = await db.transaction(async (tx) => {
+  const campaign = await runner.transaction(async (tx) => {
     const [created] = await tx.insert(invoiceEmailCampaigns).values({
       organizationId: input.organizationId,
       createdByUserId: input.createdByUserId || null,
@@ -549,6 +554,7 @@ async function enqueueInvoiceEmailCampaign(input: {
           createdByUserId: input.createdByUserId || null,
           createdByUserName: input.createdByUserName || null,
           allowUnapproved: Boolean(candidate.allowUnapproved),
+          ...(candidate.reviewedPdfSha256 && { reviewedPdfSha256: candidate.reviewedPdfSha256 }),
           subject: candidate.subject?.trim() || null,
           message: candidate.message?.trim() || null,
         },
@@ -594,7 +600,7 @@ async function enqueueInvoiceEmailCampaign(input: {
     return { campaign: updated, queued, alreadyQueued, blocked, replayed: false };
   });
 
-  if (campaign.queued > 0) wakeBulkInvoiceEmailQueueWorker();
+  if (campaign.queued > 0) wakeAfterCommittedEmailEnqueue(runner);
 
   return {
     campaignId: campaign.campaign?.id || null,
@@ -623,11 +629,11 @@ export async function enqueueCustomerStatementEmailDelivery(input: {
   subject: string;
   message: string;
   idempotencyKey: string;
-}) {
+}, connection: Pick<typeof db, 'transaction'> | import('../operations').StaffOperationTransaction = db) {
   const recipients = Array.from(new Set(input.recipientEmails.map(normalizeRecipient).filter(Boolean)));
   if (!recipients.length) throw Object.assign(new Error("No statement email recipient is available. Print or download the statement instead."), { statusCode: 400, code: "STATEMENT_RECIPIENT_REQUIRED" });
   const config = getBulkInvoiceEmailQueueConfig();
-  const result = await db.transaction(async (tx) => {
+  const result = await connection.transaction(async (tx) => {
     const campaignKey = `statement:${input.idempotencyKey.slice(0, 220)}`;
     const statementMetadata = { deliveryMode: "customer_statement", statementSnapshotId: input.statementSnapshotId, createdByUserId: input.createdByUserId || null, createdByUserName: input.createdByUserName || null, selectedContactIds: input.selectedContactIds || [], manuallyEnteredRecipients: input.manualRecipientEmails || [], subject: input.subject, message: input.message };
     const [campaign] = await tx.insert(invoiceEmailCampaigns).values({ organizationId: input.organizationId, createdByUserId: input.createdByUserId || null, idempotencyKey: campaignKey, requestedInvoiceIds: [], selectedInvoiceCount: 0, skippedInvoiceCount: 0, recipientGroupCount: recipients.length, resultSummary: {}, metadata: statementMetadata } as any).onConflictDoNothing().returning();
@@ -643,7 +649,7 @@ export async function enqueueCustomerStatementEmailDelivery(input: {
     await tx.update(invoiceEmailCampaigns).set({ queuedInvoiceCount: queued, skippedInvoiceCount: recipients.length - queued, status: queued ? "queued" : "completed", completedAt: queued ? null : new Date(), resultSummary: { queued, deliveryMode: "customer_statement", statementSnapshotId: input.statementSnapshotId }, updatedAt: new Date() } as any).where(eq(invoiceEmailCampaigns.id, campaign.id));
     return { queued, alreadyQueued: recipients.length - queued, replayed: false };
   });
-  if (result.queued > 0) wakeBulkInvoiceEmailQueueWorker();
+  if (result.queued > 0) wakeAfterCommittedEmailEnqueue(connection);
   return result;
 }
 
@@ -963,7 +969,7 @@ export async function processClaimedBulkInvoiceEmailJob(job: ClaimedBulkInvoiceE
     if (!outcome && isStatement) {
       outcome = await canonicalCustomerStatementEmailSender!({ organizationId: job.organizationId, statementSnapshotId: job.customerStatementSnapshotId || "", userId: job.metadata?.createdByUserId || null, userName: job.metadata?.createdByUserName || null, toEmail: job.recipientEmail, deliveryJobId: job.id, subject: job.metadata?.subject || null, message: job.metadata?.message || null });
     } else if (!outcome) {
-      outcome = await canonicalInvoiceEmailSender!({ organizationId: job.organizationId, invoiceId: job.invoiceId || "", userId: job.metadata?.createdByUserId || null, userName: job.metadata?.createdByUserName || null, toEmail: job.recipientEmail, deliveryJobId: job.id, allowUnapproved: job.metadata?.allowUnapproved === true, subject: job.metadata?.subject || undefined, message: job.metadata?.message || undefined });
+      outcome = await canonicalInvoiceEmailSender!({ organizationId: job.organizationId, invoiceId: job.invoiceId || "", userId: job.metadata?.createdByUserId || null, userName: job.metadata?.createdByUserName || null, toEmail: job.recipientEmail, deliveryJobId: job.id, allowUnapproved: job.metadata?.allowUnapproved === true, subject: job.metadata?.subject || undefined, message: job.metadata?.message || undefined, ...(job.metadata?.reviewedPdfSha256 && {reviewedPdfSha256:job.metadata.reviewedPdfSha256}) });
     }
     await db.update(invoiceEmailDeliveryJobs).set({
       status: "sent",
@@ -1021,6 +1027,20 @@ export async function runBulkInvoiceEmailQueueWorker(): Promise<{ processed: num
   workerRunning = true;
   try {
     const { tickLimit } = getBulkInvoiceEmailQueueConfig();
+    // The same postcommit delivery tick drains staff-approved purchasing mail.
+    // Its composer, archive and duplicate guard are independent of invoice jobs.
+    const {deliverQueuedPurchaseOrderEmail}=await import('./purchasing/purchaseOrderEmailDelivery');
+    await deliverQueuedPurchaseOrderEmail().catch(()=>console.warn('[PurchaseOrderEmail] Check the delivery timeline.'));
+    const { deliverQueuedStaffProof } = await import('./proofEmailDelivery');
+    await deliverQueuedStaffProof().catch(() => console.warn('[ProofEmail] Check the proof delivery timeline.'));
+    const { deliverQueuedShippingEmail }=await import('./fulfillment/orderStaffActions');
+    await deliverQueuedShippingEmail().catch(()=>console.warn('[ShippingEmail] Check shipment delivery audit.'));
+    const {deliverQueuedQuoteEmail}=await import('./quotes/quoteEmailQueue');
+    await deliverQueuedQuoteEmail().catch(()=>console.warn('[QuoteEmail] Check the delivery queue.'));
+    const {deliverOrganizationEmail}=await import('./organizationEmailQueue');
+    await deliverOrganizationEmail().catch(()=>console.warn('[OrganizationEmail] Check the delivery queue.'));
+    const {deliverReviewedReminder}=await import('../operations/invoiceReminders');
+    await deliverReviewedReminder().catch(()=>console.warn('[InvoiceReminders] Check the delivery queue.'));
     let processed = 0;
     let sent = 0;
     let failed = 0;
@@ -1055,18 +1075,35 @@ export function startBulkInvoiceEmailQueueWorker(recoveryIntervalMs: number, act
     },
     nextDueAt: async () => {
       const result: any = await db.execute(sql`
-        SELECT min(greatest(available_at, coalesce(send_after, available_at))) AS "nextDueAt"
-        FROM invoice_email_delivery_jobs
-        WHERE status IN ('queued', 'retrying') AND attempt_count < max_attempts
+        SELECT
+          (SELECT min(greatest(available_at, coalesce(send_after, available_at)))
+           FROM invoice_email_delivery_jobs
+           WHERE status IN ('queued', 'retrying') AND attempt_count < max_attempts) AS "nextDueAt",
+          (
+            EXISTS (SELECT 1 FROM purchase_order_email_queue WHERE status = 'queued')
+            OR EXISTS (SELECT 1 FROM quote_email_queue WHERE status = 'queued')
+            OR EXISTS (SELECT 1 FROM outbound_notifications WHERE status = 'PENDING'
+              AND related_type IN ('order_email', 'email_test', 'invoice_reminder'))
+            OR EXISTS (SELECT 1 FROM audit_logs WHERE entity_type = 'proof_email_delivery'
+              AND new_values->>'dispatch' = 'queued' AND new_values->>'status' = 'pending')
+            OR EXISTS (SELECT 1 FROM audit_logs WHERE entity_type = 'shipment_email_delivery'
+              AND new_values->>'status' = 'queued')
+          ) AS "hasOtherQueuedEmail"
       `);
-      const value = (result.rows || result)[0]?.nextDueAt;
-      return value ? normalizeInvoiceEmailQueueTimestamp(value, 'next due') : null;
+      const row = (result.rows || result)[0];
+      if (row?.hasOtherQueuedEmail) return new Date(Date.now() + activeIntervalMs);
+      return row?.nextDueAt ? normalizeInvoiceEmailQueueTimestamp(row.nextDueAt, 'next due') : null;
     },
     recoveryIntervalMs,
     activeIntervalMs,
     onError: (error) => console.error('[BulkInvoiceEmailTick] Unexpected error:', error),
   });
   emailQueueScheduler.start();
+}
+
+function wakeAfterCommittedEmailEnqueue(connection: unknown): void {
+  if (hasOperationalEventScope()) afterOperationalCommit(async () => wakeBulkInvoiceEmailQueueWorker());
+  else if (connection === db) wakeBulkInvoiceEmailQueueWorker();
 }
 
 export function wakeBulkInvoiceEmailQueueWorker(): void {

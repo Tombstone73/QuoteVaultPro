@@ -62,7 +62,7 @@ function cloneJson<T>(value: T): T {
 }
 
 export class SharedRepository {
-    constructor(private readonly dbInstance = db) { }
+    constructor(private readonly dbInstance: typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0] = db) { }
 
     // User operations (NOT tenant-scoped - users are global)
     async getUser(id: string): Promise<User | undefined> {
@@ -226,7 +226,7 @@ export class SharedRepository {
         return product;
     }
 
-    async createProduct(organizationId: string, product: Omit<InsertProduct, 'organizationId'>): Promise<Product> {
+    async createProduct(organizationId: string, product: Omit<InsertProduct, 'organizationId'>, writer: Pick<typeof db,'insert'> = this.dbInstance): Promise<Product> {
         const cleanProduct: any = { organizationId };
         Object.entries(product).forEach(([k, v]) => {
             if (k === 'variantLabel' && v === null) {
@@ -235,7 +235,7 @@ export class SharedRepository {
             }
             cleanProduct[k] = v;
         });
-        const [newProduct] = await this.dbInstance.insert(products).values(cleanProduct).returning();
+        const [newProduct] = await writer.insert(products).values(cleanProduct).returning();
         return newProduct;
     }
 
@@ -469,7 +469,7 @@ export class SharedRepository {
                 .select()
                 .from(pbv2TreeVersions)
                 .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.productId, id), eq(pbv2TreeVersions.status, 'DRAFT')))
-                .orderBy(desc(pbv2TreeVersions.updatedAt))
+                .orderBy(desc(pbv2TreeVersions.updatedAt),pbv2TreeVersions.id)
                 .limit(1);
 
             if (originalDraft) {
@@ -493,7 +493,7 @@ export class SharedRepository {
                 const [originalActive] = await tx
                     .select()
                     .from(pbv2TreeVersions)
-                    .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, originalProduct.pbv2ActiveTreeVersionId)))
+                    .where(and(eq(pbv2TreeVersions.organizationId, organizationId),eq(pbv2TreeVersions.productId,id),eq(pbv2TreeVersions.status,'ACTIVE'), eq(pbv2TreeVersions.id, originalProduct.pbv2ActiveTreeVersionId)))
                     .limit(1);
 
                 if (!originalActive) {
@@ -562,7 +562,7 @@ export class SharedRepository {
                 const [originalOverride] = await tx
                     .select()
                     .from(pbv2TreeVersions)
-                    .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, override.treeVersionId)))
+                    .where(and(eq(pbv2TreeVersions.organizationId, organizationId),eq(pbv2TreeVersions.productId,id),eq(pbv2TreeVersions.status,'ARCHIVED'), eq(pbv2TreeVersions.id, override.treeVersionId)))
                     .limit(1);
 
                 if (originalOverride) {
@@ -923,9 +923,11 @@ export class SharedRepository {
             return [];
         }
 
-        // Find all products that use this exact formula within the organization
-        const allProducts = await this.dbInstance.select().from(products).where(and(eq(products.isActive, true), eq(products.organizationId, organizationId)));
-        return allProducts.filter(product => product.pricingFormula === template.formula);
+        return this.getProductsByTemplateExpression(organizationId, template.formula);
+    }
+
+    async getProductsByTemplateExpression(organizationId: string, expression: string): Promise<Product[]> {
+        return this.dbInstance.select().from(products).where(and(eq(products.isActive, true), eq(products.organizationId, organizationId), eq(products.pricingFormula, expression)));
     }
 
     // Email settings operations (tenant-scoped)

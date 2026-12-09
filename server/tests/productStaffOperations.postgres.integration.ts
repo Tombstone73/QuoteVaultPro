@@ -1,0 +1,428 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {mkdtemp,writeFile,rm} from 'node:fs/promises';
+import path from 'node:path';
+import {assistantContextEnvelopeSchema} from '@shared/assistantContracts';
+import {aiMessageAttachments,fileRecords,storagePlacements,storageProviderConfigs} from '@shared/schema';
+import {DrizzleAssistantRepository} from '../storage/assistant.repo';
+import express from 'express';
+import { eq,sql } from 'drizzle-orm';
+import { expect, jest, test } from '@jest/globals';
+import request from 'supertest';
+import { organizations, organizationAiSettings, pbv2TreeVersions, productIntakeSessions, products, productVariants, mediaAssets, materials, users, userOrganizations } from '@shared/schema';
+import { db } from '../db';
+import { staffOperationsFor } from '../operations';
+import { registerProductRoutes } from '../routes/products.routes';
+import { registerQuoteRoutes } from '../routes/quotes.routes';
+import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
+import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
+import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
+import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
+import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
+
+const url = safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
+if (!url || url !== process.env.DATABASE_URL || !['127.0.0.1','localhost','[::1]'].includes(new URL(url).hostname)) throw new Error('Disposable loopback PostgreSQL required');
+
+async function staffFixture(options:{platformDeveloper?:boolean;organizationRole?:string}={}) {
+  const organizationId = randomUUID(), userId = randomUUID();
+  await db.insert(organizations).values({id:organizationId,name:'Synthetic product review',slug:organizationId});
+  await db.insert(users).values({id:userId,role:'admin',isPlatformDeveloper:options.platformDeveloper===true});
+  await db.insert(userOrganizations).values({organizationId,userId,role:'admin'});
+  await db.insert(organizationAiSettings).values({orgId:organizationId,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  const app = express(); app.use(express.json());
+  const auth:express.RequestHandler = (req,_res,next) => {Object.assign(req,{organizationId,orgRole:options.organizationRole ?? 'admin',user:{id:userId,role:'admin',accountType:'INTERNAL_USER',isPlatformDeveloper:options.platformDeveloper===true}}); next();};
+  const middleware = {isAuthenticated:auth,isAdmin:auth,tenantContext:auth,isAdminOrOwner:auth,requireOrgOwnerAdmin:auth};
+  registerProductRoutes(app,middleware); registerAssistantExecutionRoutes(app,middleware);
+  registerQuoteRoutes(app,middleware);
+  registerCatalogMigrationLabRoutes(app,{...middleware,assertInternalUser:()=>true});
+  const actor = {organizationId,userId,organizationRole:options.organizationRole ?? 'admin',permissions:['assistant.internal_staff']};
+  const registry = staffOperationsFor(app), gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  return {organizationId,userId,app,actor,registry,gateway};
+}
+
+test('ordinary summary and sheet price inspect the same staff product and selection without writes or private fields',async()=>{
+  const {organizationId,userId,app,actor,gateway}=await staffFixture();
+  const [product]=await db.insert(products).values({organizationId,name:'Board',description:'Native board',pricingProfileKey:'flat_goods',sheetWidth:'48',sheetHeight:'96',pricingProfileConfig:{sheetWidth:48,sheetHeight:96,allowRotation:false},aiParsingDescription:'private-catalog-marker'}).returning();
+  const choices=['matte','gloss'].map((value,i)=>({value,label:value,sortOrder:i,pricingOverride:{mode:'set_base_rate',unit:'perSqft',appliesTo:'area',amount:i?350:200,label:value}}));
+  const tree={schemaVersion:2,status:'ACTIVE',rootNodeIds:['finish'],edges:[],meta:{pricingV2:{base:{perSqftCents:100}}},nodes:{finish:{id:'finish',kind:'question',type:'INPUT',status:'ENABLED',key:'finish',label:'Finish',input:{type:'select',valueType:'ENUM',selectionKey:'finish',defaultValue:'matte'},pricingImpact:[],weightImpact:[],choices}}};
+  const [v]=await db.insert(pbv2TreeVersions).values({organizationId,productId:product.id,status:'ACTIVE',treeJson:tree,schemaVersion:2,createdByUserId:userId}).returning();
+  await db.update(products).set({pbv2ActiveTreeVersionId:v.id}).where(eq(products.id,product.id));
+  const context={scope:{organizationId,userId},actor,permissions:actor.permissions,conversationId:randomUUID()} as any;
+  const dispatch=(operation:string,args:object,ctx=context)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:ctx});
+  const state=()=>db.execute(sql`select (select to_jsonb(p) from products p where id=${product.id}) product,(select jsonb_agg(to_jsonb(v)) from pbv2_tree_versions v where product_id=${product.id}) versions,(select count(*) from quotes where organization_id=${organizationId}) quotes,(select count(*) from audit_logs where organization_id=${organizationId}) audits`);
+  const initial=(await state()).rows;
+  const native=(await request(app).get(`/api/products/${product.id}`).expect(200)).body;
+  const summary=await dispatch('products.get_summary',{productId:product.id});expect(summary.status).toBe('succeeded');
+  expect(summary.result?.data).toMatchObject({name:native.name,treeVersionId:native.pbv2ActiveTreeVersionId,options:[{key:'finish',choices:[{value:'matte'},{value:'gloss'}]}]});
+  expect(JSON.stringify(summary)).not.toContain('private-catalog-marker');
+  const args={productId:product.id,width:24,height:24,quantity:9,expectedTreeVersionId:v.id,optionSelectionsJson:{finish:{value:'gloss'}}};
+  const http=(await request(app).post('/api/quotes/calculate').send({...args,optionSelectionsJson:JSON.stringify(args.optionSelectionsJson)}).expect(200)).body;
+  const priced=await dispatch('products.get_pricing',args);expect(priced.status).toBe('succeeded');const data=priced.result?.data as any;
+  expect(data.priceBreakdown).toEqual(http.priceBreakdown);expect(data.linePrice).toBeGreaterThan(0);
+  expect(data.sheetLayout.computedSheets).toBeGreaterThan(0);expect(data.sheetLayout).toMatchObject({computedSheets:http.pbv2SnapshotJson.pbv2PricingSnapshot.sheetYield.computedSheets,sheetUsageMethod:'exact_flat_goods'});
+  const matte=await dispatch('products.get_pricing',{...args,optionSelectionsJson:{finish:{value:'matte'}}});expect((matte.result?.data as any).linePrice).toBeLessThan(data.linePrice);
+  expect(JSON.stringify(data)).not.toMatch(/treeJson|formulaVariables|rawSelections|costPerUnit/);
+  const other=await staffFixture();const foreign={...context,scope:{organizationId:other.organizationId,userId:other.userId},actor:other.actor};
+  expect((await dispatch('products.get_summary',{productId:product.id},foreign)).status).not.toBe('succeeded');expect((await dispatch('products.get_pricing',args,foreign)).status).not.toBe('succeeded');
+  expect((await state()).rows).toEqual(initial);
+  await db.update(pbv2TreeVersions).set({status:'DEPRECATED'}).where(eq(pbv2TreeVersions.id,v.id));
+  const [replacement]=await db.insert(pbv2TreeVersions).values({organizationId,productId:product.id,status:'ACTIVE',schemaVersion:2,treeJson:tree,createdByUserId:userId}).returning();
+  await db.update(products).set({pbv2ActiveTreeVersionId:replacement.id}).where(eq(products.id,product.id));
+  expect((await dispatch('products.get_pricing',args)).status).not.toBe('succeeded');await request(app).post('/api/quotes/calculate').send(args).expect(409);
+  expect((await dispatch('products.get_pricing',{...args,expectedTreeVersionId:replacement.id})).status).toBe('succeeded');
+});
+
+test('catalog administration: native and ordinary reads, reviewed design changes and cascade deletion',async()=>{
+  const {organizationId,userId,app,actor,registry,gateway}=await staffFixture();
+  const other=await staffFixture();
+  const [p,inactive,foreign]=await db.insert(products).values([
+    {organizationId,name:'Active',description:'private catalog text',storefrontVisible:false},
+    {organizationId,name:'Inactive',description:'',isActive:false},
+    {organizationId:other.organizationId,name:'Foreign',description:''},
+  ]).returning();
+  const context={scope:{organizationId,userId},actor,permissions:actor.permissions,conversationId:randomUUID()} as any;
+  const dispatch=(operation:string,args:object={},ctx=context)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:ctx});
+  const read=async(operation:string,args:object={})=>{const r=await dispatch(operation,args);expect(r.status).toBe('succeeded');return r.result?.data;};
+  const list=(await request(app).get('/api/products?activeOnly=1').expect(200)).body;
+  expect(list.map((x:any)=>x.id)).toEqual([p.id]);
+  expect(await read('products.list_catalog',{activeOnly:true})).toEqual([{id:p.id,name:p.name,isActive:true,requiresDesign:false,requiresPrepress:list[0].requiresPrepress}]);
+  for(const [operation,path] of [['pricing.preview_variables','variables'],['pricing.preview_reference','reference']]){
+    const native=(await request(app).get(`/api/pbv2/pricing-preview/${path}`).expect(200)).body;
+    expect(await read(operation)).toEqual(native.data);
+  }
+  const storefront=(await request(app).get('/api/admin/products/storefront-enable-preview').expect(200)).body;
+  expect(storefront).toMatchObject({totalActive:1,needingEnablement:1});expect(await read('products.preview_storefront_enablement')).toEqual(storefront);
+  const url=`/api/products/${p.id}/design-config`;
+  expect((await request(app).get(url).expect(200)).body.data).toBeNull();
+  const initial=(await request(app).put(url).send({requiresDesign:true}).expect(200)).body.data;
+  expect(JSON.parse(JSON.stringify(await read('products.design_config',{productId:p.id})))).toEqual(initial);
+  await request(app).put(`/api/products/${foreign.id}/design-config`).send({requiresDesign:true}).expect(404);
+  expect((await dispatch('products.design_config',{productId:foreign.id})).status).not.toBe('succeeded');
+  const config={productId:p.id,config:{estimatedDesignMinutes:12}};
+  expect((await dispatch('products.save_design_config',config,{...context,actor:{...actor,organizationRole:'staff'}})).status).not.toBe('succeeded');
+  const edit=await dispatchNativeGoFixture(app,gateway,actor,'products.save_design_config',config);
+  expect((await request(app).get(url)).body.data.estimatedDesignMinutes).not.toBe(12);
+  await edit.go().expect(200);expect((await request(app).get(url)).body.data.estimatedDesignMinutes).toBe(12);
+  const args={productId:p.id};const plan=await registry.preview('products.delete',actor,args);
+  expect(plan.preview.details.effects).toEqual(expect.arrayContaining([expect.objectContaining({table:'product_design_configs',id:initial.id,action:'delete'})]));
+  const stale=await dispatchNativeGoFixture(app,gateway,actor,'products.delete',args);
+  await request(app).put(url).send({estimatedDesignMinutes:22}).expect(200);
+  await stale.go().expect(409);await request(app).get(url).expect(200);
+  await (await dispatchNativeGoFixture(app,gateway,actor,'products.delete',args)).go().expect(200);
+  await request(app).get(url).expect(404);await request(app).delete(`/api/products/${inactive.id}`).expect(200);
+  await request(app).delete(`/api/products/${foreign.id}`).expect(404);
+  expect((await db.select().from(products).where(eq(products.id,foreign.id)))).toHaveLength(1);
+});
+
+test('staff variant HTTP CRUD uses the mounted registry and does not authorize by known IDs',async()=>{
+  const {app,registry,organizationId}=await staffFixture();
+  const other=await staffFixture();
+  const [mine,foreign]=await db.insert(products).values([organizationId,other.organizationId].map(org=>({organizationId:org,name:'Catalog',description:''}))).returning();
+  const execute=jest.spyOn(registry,'execute'),read=jest.spyOn(registry,'read');
+  const url=`/api/products/${mine.id}/variants`,fields={name:'Gloss',basePricePerSqft:'2.50',displayOrder:1};
+  const created=await request(app).post(url).send(fields).expect(200);
+  expect(created.body).toMatchObject({name:'Gloss',productId:mine.id,basePricePerSqft:'2.5000'});
+  expect(execute).toHaveBeenCalledWith('products.edit_variant',expect.objectContaining({organizationId}),{productId:mine.id,change:{kind:'create',fields}},expect.anything());
+  expect((await request(app).get(url).expect(200)).body).toEqual([created.body]);
+  expect(read).toHaveBeenCalledWith('products.variants',expect.objectContaining({organizationId}),{productId:mine.id});
+  const otherVariant=await request(other.app).post(`/api/products/${foreign.id}/variants`).send(fields).expect(200);
+  await request(app).patch(`${url}/${otherVariant.body.id}`).send({name:'forbidden'}).expect(404);
+  await request(app).delete(`/api/products/${foreign.id}/variants/${otherVariant.body.id}`).expect(404);
+  expect((await request(app).patch(`${url}/${created.body.id}`).send({name:'Matte'}).expect(200)).body.name).toBe('Matte');
+  expect((await request(app).delete(`${url}/${created.body.id}`).expect(200)).body).toEqual({message:'Product variant deleted successfully'});
+});
+
+test('legacy CSV template and export are native delivery; staged GO rolls back late failures and consumes exactly once',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const csv=(await request(app).get('/api/products/csv-template').expect(200)).text;
+  expect(csv).toContain('Business Cards');
+  const source=(await request(app).post('/api/products/import/stage').send({csvData:csv}).expect(201)).body;
+  const input={sourceId:source.sourceId};const load=()=>db.select().from(products).where(eq(products.organizationId,organizationId));
+  const review=await dispatchNativeGoFixture(app,gateway,actor,'products.import_csv',input);
+  expect(await load()).toEqual([]);
+  await expect(db.transaction(async tx=>{await registry.execute('products.import_csv',actor,input,tx);throw Error('forced outer rollback');})).rejects.toThrow('forced outer rollback');
+  expect(await load()).toEqual([]);
+  await review.go().expect(200);await review.go().expect(200);
+  expect(await load()).toHaveLength(2);
+  const exportData=(await request(app).get('/api/products/export').expect(200)).text;expect(exportData).toContain('Lamination');
+  expect(JSON.stringify(await registry.readWithReceipt('products.export_csv',actor,{}))).not.toContain('Lamination');
+  const bad='Type,Product Name,Measurement Mode\nPRODUCT,First,quantity_only\nPRODUCT,Second,bad';
+  await request(app).post('/api/products/import').send({csvData:bad}).expect(400);expect(await load()).toHaveLength(2);
+});
+
+test('product manifest stage is independently discoverable and executable through native HTTP and selected-original GO',async()=>{
+  const {app,actor,registry,gateway,organizationId,userId}=await staffFixture();
+  const operation='products.stage_csv',endpoint='/api/products/import/stage';
+  expect((await registry.inspect(operation,actor)).id).toBe(operation);
+  expect(registry.coverage().find(o=>o.id===operation)?.transports).toContainEqual({method:'POST',path:endpoint});
+  const csv=(await request(app).get('/api/products/csv-template').expect(200)).text;
+  const native=(text:string)=>request(app).post(endpoint).send({csvData:text});
+  const sources=async()=>(await db.execute(sql`select id from product_csv_sources where organization_id=${organizationId} and user_id=${userId} order by id`)).rows;
+  const live=()=>db.select({id:products.id}).from(products).where(eq(products.organizationId,organizationId));
+  const repo=new DrizzleAssistantRepository(),scope={userId,organizationId},conversationId=(await repo.createConversation(scope)).id;
+  const attachmentId=randomUUID(),fileId=randomUUID(),provider=randomUUID(),filename='product-groups.csv',mimeType='text/csv',bytes=Buffer.from(csv);
+  const root=await mkdtemp(path.join(process.cwd(),'.tmp-product-original-')),prevRoot=process.env.FILE_STORAGE_ROOT;
+  process.env.FILE_STORAGE_ROOT=root;
+  try{
+    await writeFile(path.join(root,filename),bytes);
+    await db.insert(storageProviderConfigs).values({id:provider,organizationId,providerType:'local_filesystem',role:'canonical',displayName:'Test catalog storage',status:'validated',configJson:{}});
+    await db.insert(fileRecords).values({id:fileId,organizationId,createdByUserId:userId,originalFilename:filename,mimeType,sizeBytes:bytes.length,checksum:createHash('sha256').update(bytes).digest('hex'),lifecycleState:'stored_hot'});
+    await db.insert(storagePlacements).values({fileRecordId:fileId,providerConfigId:provider,localPathRef:filename,sizeBytes:bytes.length});
+    await db.insert(aiMessageAttachments).values({id:attachmentId,orgId:organizationId,conversationId,uploadedByUserId:userId,fileRecordId:fileId,originalFilename:filename,mimeType,sizeBytes:bytes.length});
+    const staff={...actor,email:null,ipAddress:null,userAgent:null};
+    const context=assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Staff',capturedAt:new Date().toISOString(),unsavedChanges:false});
+    const correlationId=randomUUID(),goal='Stage the attached product manifest, do not import it';
+    const bound={...staff,sourceContext:{conversationId,activeAttachmentIds:[attachmentId]}};
+    await expect(registry.preview(operation,actor,{attachmentId})).rejects.toThrow();
+    await expect(registry.preview(operation,bound,{attachmentId,path:filename})).rejects.toThrow();
+    await expect(registry.preview(operation,{...bound,userId:randomUUID()},{attachmentId})).rejects.toThrow();
+    const reviewed=await gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:{attachmentId}},context:{scope,actor:staff,context,correlationId,conversationId,activeAttachmentIds:[attachmentId],permissions:actor.permissions,goal}});
+    expect(reviewed.status).toBe('succeeded');
+    const turn=await repo.createFoundationTurn({...scope,actor:staff,conversationId,correlationId,context,message:goal,response:'Prepared manifest',attachmentIds:[attachmentId],structuredCards:reviewed.presentation!.cards});
+    const prepared=(await request(app).post(`/api/assistant/conversations/${conversationId}/plans`).send({turnId:turn!.turnId,context}).expect(201)).body.data;
+    const go=()=>request(app).post(`/api/assistant/plans/${prepared.plan.id}/confirmations`).send({expectedPlanVersion:prepared.plan.planVersion,confirmationToken:prepared.confirmationToken,context});
+    expect(await sources()).toEqual([]);expect(await live()).toEqual([]);
+    await writeFile(path.join(root,filename),Buffer.alloc(bytes.length,65));await go().expect(409);expect(await sources()).toEqual([]);
+    await writeFile(path.join(root,filename),bytes);await go().expect(200);const staged=await sources();expect(staged).toHaveLength(1);
+    await go().expect(200);const same=(await native(csv).expect(201)).body;expect(same.sourceId).toBe(staged[0].id);expect(same.groups.length).toBe(2);expect(await sources()).toEqual(staged);
+    const snapshot=await registry.preview(operation,bound,{attachmentId});
+    expect(snapshot.preview.details.batches).toEqual([{counts:same.counts,groups:same.groups}]);
+    const replaced=(await native(csv.replaceAll('Business Cards','Different Cards')).expect(201)).body;
+    expect(replaced.sourceId).not.toBe(same.sourceId);expect(await sources()).toEqual([{id:replaced.sourceId}]);
+    expect((await registry.preview(operation,bound,{attachmentId})).revision).not.toBe(snapshot.revision);
+    await expect(registry.preview('products.import_csv',actor,{sourceId:same.sourceId})).rejects.toThrow();expect(await live()).toEqual([]);
+  }finally{if(prevRoot===undefined)delete process.env.FILE_STORAGE_ROOT;else process.env.FILE_STORAGE_ROOT=prevRoot;await rm(root,{recursive:true,force:true});}
+});
+
+test('native patch and options share tenant-targeted execution, reject foreign parents, roll back field combinations',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const [p,q]=await db.insert(products).values(['Banner','Other'].map(name=>({name,organizationId,description:''}))).returning();
+  const fields={name:'Lamination',type:'toggle',displayOrder:0,setupCost:1};
+  const opt=(await request(app).post(`/api/products/${p.id}/options`).send(fields).expect(200)).body;
+  const op=await dispatchNativeGoFixture(app,gateway,actor,'products.edit_option',{productId:p.id,change:{kind:'update',id:opt.id,form:{name:'Gloss finish'}}});await op.go().expect(200);
+  expect((await request(app).get(`/api/products/${p.id}/options`).expect(200)).body[0].name).toBe('Gloss finish');
+  await request(app).post(`/api/products/${q.id}/options`).send({...fields,parentOptionId:opt.id}).expect(400);
+  await request(app).patch(`/api/products/${p.id}`).send({category:'new',workflowIntent:'service_fee'}).expect(200);
+  const args={productId:p.id,form:{category:'final'}};
+  await expect(db.transaction(async tx=>{await registry.execute('products.patch',actor,args,tx);throw Error('rollback patch');})).rejects.toThrow('rollback patch');
+  expect((await db.select().from(products).where(eq(products.id,p.id)))[0]).toMatchObject({category:'new',measurementMode:'quantity_only'});
+  await (await dispatchNativeGoFixture(app,gateway,actor,'products.patch',args)).go().expect(200);
+  expect((await db.select().from(products).where(eq(products.id,p.id)))[0].category).toBe('final');
+  const [material]=await db.insert(materials).values({organizationId,name:'Native banner stock',sku:randomUUID(),type:'roll',costPerUnit:'4.50'}).returning();
+  const selection={productId:p.id,form:{primaryMaterialId:material.id,category:'paired'}};
+  const reviewed=await dispatchNativeGoFixture(app,gateway,actor,'products.patch',selection);
+  await db.update(materials).set({isActive:false}).where(eq(materials.id,material.id));
+  expect((await reviewed.go()).status).not.toBe(200);
+  expect((await db.select().from(products).where(eq(products.id,p.id)))[0]).toMatchObject({category:'final',primaryMaterialId:null});
+  await db.update(materials).set({isActive:true}).where(eq(materials.id,material.id));
+  expect((await request(app).patch(`/api/products/${p.id}`).send(selection.form).expect(200)).body.primaryMaterialId).toBe(material.id);
+});
+
+test('large CSV stages complete independent groups and diagnostics dispatch has no provider or environment fields',async()=>{
+  const {app,actor,registry,organizationId,gateway}=await staffFixture();
+  const csvData=['Type,Product Name,Variant Name,Base Price Per Sqft',...Array.from({length:101},(_,i)=>`PRODUCT,Banner ${i},,`),'VARIANT,Banner 100,Gloss,2.50'].join('\n');
+  const {batches}= (await request(app).post('/api/products/import').send({csvData}).expect(200)).body;
+  expect(batches.map((b:any)=>b.counts.products)).toEqual([100,1]);
+  expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
+  const other=await staffFixture();await expect(other.registry.preview('products.import_csv',other.actor,{sourceId:batches[1].sourceId})).rejects.toThrow();
+  await (await dispatchNativeGoFixture(app,gateway,actor,'products.import_csv',{sourceId:batches[1].sourceId})).go().expect(200);
+  const [p]=await db.select().from(products).where(eq(products.organizationId,organizationId));expect(p.name).toBe('Banner 100');
+  expect(await db.select().from(productVariants).where(eq(productVariants.productId,p.id))).toHaveLength(1);
+  const native=await request(app).get('/api/admin/product-intake-wizard/ai-readiness').expect(200);
+  expect(native.body.data).toHaveProperty('managedEnv');
+  const dispatch=await registry.readWithReceipt('product_intake.readiness',actor,{});expect(dispatch.data).toEqual({enabled:native.body.data.enabled,featureReviewEnabled:native.body.data.featureReviewEnabled,canAttemptLiveAi:native.body.data.canAttemptLiveAi});
+});
+
+test('native auto-on-save and GO follow the same activation policy; overrides survive disabling and only native reads return the JSON',async()=>{
+  const {organizationId,app,actor,gateway,registry}=await staffFixture();
+  await db.update(organizations).set({pbv2ActivationMode:'auto_on_save'}).where(eq(organizations.id,organizationId));
+  const [p]=await db.insert(products).values({organizationId,name:'Auto',description:''}).returning();
+  const treeJson={schemaVersion:2,status:'DRAFT',nodes:{},edges:[],rootNodeIds:[],meta:{pricingV2:{base:{perPieceCents:250}}}};
+  const base=`/api/products/${p.id}/pbv2`;const saved=await request(app).put(`${base}/draft`).send({treeJson}).expect(200);
+  expect(saved.body.activationResult).toMatchObject({activated:true});
+  const reviewed=await dispatchNativeGoFixture(app,gateway,actor,'products.edit_draft_configuration',{productId:p.id,treeJson});await reviewed.go().expect(200);
+  expect((await db.select().from(products).where(eq(products.id,p.id)))[0].pbv2ActiveTreeVersionId).not.toBe(saved.body.data.id);
+  const v=await request(app).post(`${base}/override/save`).send({treeJsonText:JSON.stringify(treeJson),enable:true}).expect(200);
+  expect(v.body.data.enabled).toBe(true);
+  await (await dispatchNativeGoFixture(app,gateway,actor,'products.edit_override',{productId:p.id,change:{kind:'disable'}})).go().expect(200);
+  expect((await request(app).get(`${base}/override`).expect(200)).body.data).toMatchObject({enabled:false,treeVersionId:v.body.data.treeVersionId});
+  expect(JSON.stringify(await registry.readWithReceipt('products.override',actor,{productId:p.id}))).not.toContain('perPieceCents');
+});
+
+test('wizard platform access uses current database flags even for a known operation and stale HTTP identity',async()=>{
+  const {userId,app,actor,registry}=await staffFixture({platformDeveloper:true,organizationRole:'member'});
+  await request(app).get('/api/admin/product-intake-wizard/sessions').expect(200);
+  await db.update(users).set({isPlatformDeveloper:false}).where(eq(users.id,userId));
+  await expect(registry.read('product_intake.list',actor,{})).rejects.toThrow();
+  expect((await request(app).get('/api/admin/product-intake-wizard/sessions')).status).not.toBe(200);
+});
+
+test('portable JSON export is delivered natively and its import is scoped to the importing actor',async()=>{
+  const source=await staffFixture(),destination=await staffFixture();
+  const [product]=await db.insert(products).values({organizationId:source.organizationId,name:'Portable product',description:'Import test',isActive:false}).returning();
+  const exported=await request(source.app).get(`/api/admin/products/export?productIds=${product.id}`).expect(200);
+  const run=jest.spyOn(destination.registry,'execute');
+  const planned=await request(destination.app).post('/api/admin/products/import?dryRun=true').send(exported.body).expect(200);
+  expect(planned.body.counts.create).toBe(1);
+  const load=()=>db.select().from(products).where(eq(products.organizationId,destination.organizationId));
+  expect(await load()).toEqual([]);
+  const applied=await request(destination.app).post('/api/admin/products/import').send(exported.body).expect(200);
+  expect(applied.body.counts.created).toBe(1);
+  expect((await load())[0].name).toBe(product.name);
+  expect(run.mock.calls.map(call=>call[0])).toEqual(['products.import_catalog','products.import_catalog']);
+});
+
+test('reviewing a priced option does not modify catalog data; one GO publishes its reviewed area rate and preserves the draft', async () => {
+  const {organizationId,userId,app,actor,gateway} = await staffFixture();
+  const [product] = await db.insert(products).values({organizationId,name:'Synthetic banner',description:'Price by area',isActive:true,updatedAt:new Date()}).returning();
+  const tree = {schemaVersion:2,status:'ACTIVE',rootNodeIds:['weight'],edges:[],meta:{pricingV2:{base:{perSqftCents:100}}},nodes:{weight:{id:'weight',kind:'question',type:'INPUT',status:'ENABLED',key:'weight',label:'Weight',input:{type:'select',valueType:'ENUM',selectionKey:'weight',defaultValue:'13oz'},pricingImpact:[],weightImpact:[],choices:[{value:'13oz',label:'13oz Banner',sortOrder:0,pricingOverride:{mode:'set_base_rate',unit:'perSqft',appliesTo:'area',amount:150,label:'13oz Banner'}}]}}};
+  const [active, draft] = await db.insert(pbv2TreeVersions).values((['ACTIVE','DRAFT'] as const).map(status => ({organizationId,productId:product.id,status,schemaVersion:2,treeJson:{...tree,status},createdByUserId:userId,updatedByUserId:userId}))).returning();
+  await db.update(products).set({pbv2ActiveTreeVersionId:active.id,optionTreeJson:tree}).where(eq(products.id,product.id));
+  const versions = () => db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,product.id));
+  const args = {productId:product.id,confirmWarnings:true,product:{shopName:'Banner Shop',category:'Wide Format'},builder:{pricingV2:{base:{perSqftCents:250}},options:[{kind:'update_choice_selling_rate',input:'Weight',choice:'13oz Banner',priceCents:275,basis:'per_square_foot'},{kind:'add_group',group:{key:'finishing',label:'Finishing'}},{kind:'add_input',group:'finishing',input:{selectionKey:'finish',label:'Finish',type:'text',visibilityRules:[{type:'equals',selectionKey:'weight',value:'13oz'}]}}]}};
+  await staffOperationsFor(app).preview('products.edit_live_configuration',actor,args);
+  const staged = await dispatchNativeGoFixture(app,gateway,actor,'products.edit_live_configuration',args);
+  expect(await versions()).toHaveLength(2);
+  expect((await versions()).find(v=>v.id===active.id)?.treeJson).toEqual(tree);
+  const confirmed=await staged.go();expect([confirmed.status,confirmed.body.error ?? confirmed.body.message ?? null]).toEqual([200,null]);
+  await staged.go();
+  const saved = await versions();
+  expect(saved).toHaveLength(3);
+  expect(saved.find(v=>v.id === draft.id)).toEqual(draft);
+  expect(saved.find(v=>v.id === active.id)?.status).toBe('DEPRECATED');
+  const live = saved.find(v=>v.status==='ACTIVE');
+  expect(live?.treeJson.nodes.weight.choices[0].pricingOverride.amount).toBe(275);
+  const [fresh] = await db.select().from(products).where(eq(products.id,product.id));
+  expect(fresh.pbv2ActiveTreeVersionId).toBe(live?.id);
+  expect(fresh.shopName).toBe('Banner Shop');
+  expect(live?.treeJson.meta.pricingV2.base.perSqftCents).toBe(250);
+  expect(Object.values(live!.treeJson.nodes)).toContainEqual(expect.objectContaining({visibility:{rules:[{type:'equals',selectionKey:'weight',value:'13oz'}]}}));
+});
+
+test('combined product form previews effective service defaults and rejects unknown tenant references',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const args={name:'Design fee',description:'One fee per job',shopName:'Service desk',workflowIntent:'service_fee',measurementMode:'dimensions_required',requiresProductionJob:true,requiresProofApproval:true,storefrontVisible:false,pricingMode:'quantity',allowZeroPrice:false};
+  await expect(registry.preview('products.create',actor,{form:{...args,pricingFormulaId:randomUUID()}})).rejects.toThrow('pricing formula');
+  const reviewed=await registry.preview('products.create',actor,{form:args});
+  expect(reviewed.preview.details.product).toMatchObject({measurementMode:'quantity_only',requiresProductionJob:false,requiresProofApproval:false});
+  const staged=await dispatchNativeGoFixture(app,gateway,actor,'products.create',{form:args});
+  const load=()=>db.select().from(products).where(eq(products.organizationId,organizationId));
+  expect(await load()).toHaveLength(0);
+  await staged.go().expect(200);
+  expect(await load()).toEqual([expect.objectContaining({shopName:'Service desk',measurementMode:'quantity_only',requiresProductionJob:false,requiresProofApproval:false,storefrontVisible:false})]);
+});
+
+test('variant create, stale update, and unused delete have independent review boundaries',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const [product]=await db.insert(products).values({organizationId,name:'Variant catalog',description:''}).returning();
+  const productId=product.id;
+  const stage=(change:object)=>dispatchNativeGoFixture(app,gateway,actor,'products.edit_variant',{productId,change});
+  const list=()=>registry.read('products.variants',actor,{productId}) as Promise<any[]>;
+  const creation=await stage({kind:'create',fields:{name:'Gloss',basePricePerSqft:3,displayOrder:0,retailMinCharge:10}});
+  expect(await list()).toHaveLength(0);
+  await creation.go().expect(200);
+  const [variant]=await list();
+  expect(Number(variant.basePricePerSqft)).toBe(3);
+  const stale=await stage({kind:'update',variantId:variant.id,fields:{name:'Pearl'}});
+  await db.update(productVariants).set({name:'Satin'}).where(eq(productVariants.id,variant.id));
+  expect((await stale.go()).status).not.toBe(200);
+  expect((await list())[0].name).toBe('Satin');
+  const remove=await stage({kind:'delete',variantId:variant.id});
+  await remove.go().expect(200);
+  expect(await list()).toEqual([]);
+});
+
+test('image review contains references, not delivery URLs; only GO assigns a tenant media asset',async()=>{
+  const {organizationId,userId,app,actor,registry,gateway}=await staffFixture();
+  const [product]=await db.insert(products).values({organizationId,name:'Image test',description:''}).returning();
+  const [media]=await db.insert(mediaAssets).values({organizationId,uploadedBy:userId,url:'/objects/private-image',filename:'banner.png',mimeType:'image/png',fileSize:256}).returning();
+  const args={productId:product.id,images:[{mediaId:media.id}]};
+  const preview=await registry.preview('products.assign_images',actor,args);
+  expect(JSON.stringify(preview)).not.toContain(media.url);
+  await expect(registry.preview('products.assign_images',actor,{...args,images:[{mediaId:randomUUID()}]})).rejects.toThrow();
+  const staged=await dispatchNativeGoFixture(app,gateway,actor,'products.assign_images',args);
+  const load=async()=>(await db.select().from(products).where(eq(products.id,product.id)))[0].thumbnailUrls;
+  expect(await load()).toEqual([]);
+  await staged.go().expect(200);
+  expect(await load()).toEqual([media.url]);
+});
+
+test('storefront batch rejects a target swap even when summary counts match',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const [a,b]=await db.insert(products).values([false,true].map((visible,i)=>({organizationId,name:`Catalog ${i}`,description:'',isActive:true,storefrontVisible:visible}))).returning();
+  const stage=()=>dispatchNativeGoFixture(app,gateway,actor,'products.enable_storefront',{confirm:true});
+  const first=await stage();
+  await db.update(products).set({storefrontVisible:true}).where(eq(products.id,a.id));
+  await db.update(products).set({storefrontVisible:false}).where(eq(products.id,b.id));
+  expect((await first.go()).status).not.toBe(200);
+  const preview=await registry.preview('products.enable_storefront',actor,{confirm:true});
+  expect(preview.preview.details.changes).toEqual([expect.objectContaining({id:b.id,before:false,after:true})]);
+  await (await stage()).go().expect(200);
+  expect((await db.select().from(products).where(eq(products.id,b.id)))[0].storefrontVisible).toBe(true);
+});
+
+test('pasted JSON is analyzed deterministically, then creates its wizard session only on GO',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const args={request:{sourceType:'pasted_json',sourceJson:{Products:[{Name:'Rigid catalog sign',Category:'Signs'}]}}};
+  expect(await registry.preview('product_intake.start',actor,args)).toEqual(await registry.preview('product_intake.start',actor,args));
+  await expect(registry.preview('product_intake.start',actor,{sourceJson:{Products:[{organizationId:'foreign'}]}})).rejects.toThrow();
+  const staged=await dispatchNativeGoFixture(app,gateway,actor,'product_intake.start',args);
+  const sessions=()=>db.select().from(productIntakeSessions).where(eq(productIntakeSessions.organizationId,organizationId));
+  expect(await sessions()).toEqual([]);
+  await staged.go().expect(200);
+  expect(await sessions()).toEqual([expect.objectContaining({sourceType:'json_paste',sourceJson:args.request.sourceJson})]);
+});
+
+test('bulk intake cleanup identifies children and leaves catalog products alone',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const start=await dispatchNativeGoFixture(app,gateway,actor,'product_intake.start',{request:{sourceType:'text_description',description:'Printed banner on vinyl'}});
+  await start.go().expect(200);
+  const [session]=await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.organizationId,organizationId));
+  const input={filter:{mode:'selected',sessionIds:[session.id]}};
+  const review=await registry.preview('product_intake.cleanup',actor,input);
+  expect(review.preview.details.questions).toEqual(expect.arrayContaining([expect.objectContaining({sessionId:session.id})]));
+  const staged=await dispatchNativeGoFixture(app,gateway,actor,'product_intake.cleanup',input);
+  expect(await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.id,session.id))).toHaveLength(1);
+  await staged.go().expect(200);
+  expect(await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.id,session.id))).toHaveLength(0);
+});
+
+test('editing a specific unpublished draft never publishes; a stale pricing change cannot overwrite it',async()=>{
+  const {organizationId,userId,app,actor,gateway}=await staffFixture();
+  const [product]=await db.insert(products).values({organizationId,name:'Draft',description:'',isActive:false}).returning();
+  const tree={status:'DRAFT',schemaVersion:2,rootNodeIds:[],nodes:{},edges:[],meta:{pricingV2:{base:{perPieceCents:100}}}};
+  const [draft]=await db.insert(pbv2TreeVersions).values({organizationId,productId:product.id,status:'DRAFT',schemaVersion:2,treeJson:tree,createdByUserId:userId}).returning();
+  await expect(staffOperationsFor(app).preview('products.edit_draft_configuration',actor,{productId:product.id,draftId:draft.id,builder:{pricingV2:{base:{flatCents:250}}}})).rejects.toThrow();
+  const stage=(value:number)=>dispatchNativeGoFixture(app,gateway,actor,'products.edit_draft_configuration',{productId:product.id,draftId:draft.id,builder:{pricingV2:{base:{perPieceCents:value}}}});
+  const first=await stage(200), stale=await stage(300);
+  await first.go().expect(200);
+  expect((await stale.go()).status).not.toBe(200);
+  const rows=await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,product.id));
+  expect(rows).toEqual([expect.objectContaining({id:draft.id,status:'DRAFT',treeJson:expect.objectContaining({meta:expect.objectContaining({pricingV2:{base:{perPieceCents:200}}})})})]);
+  expect((await db.select().from(products).where(eq(products.id,product.id)))[0].pbv2ActiveTreeVersionId).toBeNull();
+});
+
+test('ready wizard session creates the reviewed inactive product and configured PBV2 draft only on GO', async () => {
+  const {organizationId,userId,app,actor,gateway,registry} = await staffFixture();
+  const fact = (value:string) => ({value,confidence:95,evidence:[]});
+  const [session] = await db.insert(productIntakeSessions).values({organizationId,sourceType:'text_description',status:'ready_for_draft',sourceText:'Custom banner. Price $2 per square foot.',createdByUserId:userId,updatedByUserId:userId,aiBriefJson:{
+    workflowState:'REVIEW_READY', source:'live_ai', fallbackReason:null, overallConfidence:95,
+    productIdentity:{likelyProductName:fact('Configured banner'),category:fact('Banner'),productType:fact('Roll')},
+    materialAnalysis:{detectedMaterialReferences:[],likelyMaterialMatches:[],confidence:90,evidence:[]},
+    sizeBehavior:{behavior:'custom_dimensions',confidence:90,evidence:[]}, quantityBehavior:{behavior:'quantity_based',confidence:90,evidence:[]},pricingAnalysis:{behavior:'area_based',confidence:90,evidence:[]},
+    requiredOptions:[],optionalOptions:[{label:'Grommets',normalizedGroup:'grommets',required:false,confidence:90,sampleValues:['None','Corners'],sourcePaths:[],templateMatches:[],evidence:[]}],
+    templateMatches:[],redundantFields:[],sourceEvidence:[],draftWarnings:[],missingDecisions:[],
+  }}).returning();
+  const args = {sessionId:session.id};
+  const staged = await dispatchNativeGoFixture(app,gateway,actor,'product_intake.create_draft',args);
+  expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
+  await staged.go().expect(200);
+  await staged.go();
+  const rows = await db.select().from(products).where(eq(products.organizationId,organizationId));
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({name:'Configured banner',isActive:false,pbv2ActiveTreeVersionId:null});
+  const versions = await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,rows[0].id));
+  expect(versions).toHaveLength(1);
+  expect(versions[0].status).toBe('DRAFT');
+  expect(JSON.stringify(versions[0].treeJson.nodes)).toContain('Corners');
+  expect(await registry.read('product_intake.draft_review',actor,args)).toMatchObject({product:{id:rows[0].id},pbv2Tree:{id:versions[0].id,status:'DRAFT'}});
+});

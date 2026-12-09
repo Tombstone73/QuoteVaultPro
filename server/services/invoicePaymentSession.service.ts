@@ -30,7 +30,7 @@ export function withInvoicePaymentContext<T>(organizationId: string, invoiceIds:
  * undone. A DB rollback may leave a safely canceled intent, which checkout
  * already reconciles before creating another attempt. */
 export async function retireInvoicePaymentSessions(tx: Transaction, input: {
-  organizationId: string; invoiceId: string; expectedVersion: number; ownerChange?: boolean;
+  organizationId: string; invoiceId: string; expectedVersion: number; ownerChange?: boolean; internalOnly?: boolean;
 }) {
   await lockInvoicePaymentContext(tx, input.organizationId, [input.invoiceId]);
   const [current] = await tx.select().from(invoices).where(and(eq(invoices.id, input.invoiceId), eq(invoices.organizationId, input.organizationId))).limit(1);
@@ -45,6 +45,7 @@ export async function retireInvoicePaymentSessions(tx: Transaction, input: {
   ));
   const intents = new Map<string, string>();
   for (const row of rows) {
+    if (input.internalOnly && row.provider === 'stripe' && ['pending','processing','authorized'].includes(row.status)) throw new InvoicePaymentContextError('An unresolved external payment must be reconciled before editing this invoice.');
     if (hasAppliedInvoicePayment(row)) {
       if (input.ownerChange) throw new InvoicePaymentContextError('This Invoice has a payment applied or refunded.');
       continue;
@@ -62,6 +63,7 @@ export async function retireInvoicePaymentSessions(tx: Transaction, input: {
     if (!row.stripePaymentIntentId) throw new InvoicePaymentContextError('A Stripe payment is still being initialized. Retry after it resolves.');
     intents.set(row.stripePaymentIntentId, String(row.stripeAccountId || ''));
   }
+  if (input.internalOnly && intents.size) throw new InvoicePaymentContextError('An external payment attempt requires reconciliation before editing this invoice.');
   for (const [intentId, account] of Array.from(intents.entries())) {
     if (!account) throw new InvoicePaymentContextError('Stripe account identity is missing. Review the payment before changing billing details.');
     try {

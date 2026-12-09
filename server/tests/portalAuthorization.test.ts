@@ -47,6 +47,7 @@ test('verified guest payment and authorized staff payment exceptions do not gran
   await expect(requirePortalAction(guest, 'quote')).rejects.toMatchObject({ statusCode: 403 });
   const preview = Object.assign(actor('COMPANY_ADMIN'), { staffPortalPreview: {} });
   await expect(requirePortalAction(preview, 'payment')).rejects.toMatchObject({ statusCode: 403 });
+  await expect(requirePortalAction(Object.assign({},preview,{guestPaymentScope:guest.guestPaymentScope}), 'payment')).rejects.toMatchObject({ statusCode: 403 });
   paymentCapability.mockResolvedValue(true);
   await expect(requirePortalAction(preview, 'payment')).resolves.toBeUndefined();
   await expect(requirePortalAction(preview, 'profile')).rejects.toMatchObject({ statusCode: 403 });

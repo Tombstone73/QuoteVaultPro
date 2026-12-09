@@ -29,7 +29,7 @@ export function resolveAiProviderCapabilities(config: ProviderIdentity): AiProvi
   if (config.provider === "openai_compatible" && isOfficialDeepSeekEndpoint(config.endpoint)) {
     return { ...(deepseekDescriptors.find(entry => entry.aliases.includes(model))?.capabilities ?? unknown) };
   }
-  if (config.provider === "openai" && /^(gpt-4o|gpt-4\.1|gpt-5)(?:$|[-.])/.test(model)) {
+  if (config.provider === "openai" && /^https:\/\/api\.openai\.com(?::443)?(?:\/(?:v1\/?|(?:v1\/)?chat\/completions\/?)?)?$/i.test(config.endpoint ?? "") && /^(?:gpt-4o(?:-mini)?|gpt-4\.1(?:-mini|-nano)?|gpt-5(?:-mini|-nano)?)(?:-\d{4}-\d{2}-\d{2})?$/.test(model)) {
     return { ...unknown, descriptor: "openai.multimodal.chat", functionTools: true, vision: true };
   }
   return { ...unknown };

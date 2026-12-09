@@ -16,11 +16,12 @@ describe('Accounts Receivable report contract', () => {
 
   test('keeps send state informational while exports share the full filtered report result', () => {
     const route = source('server/routes/accountsReceivableReport.routes.ts');
-    expect(route).toContain('getAccountsReceivableReport');
+    const operations = source('server/services/reportOperations.ts');
+    expect(operations).toContain('getAccountsReceivableReport');
     expect(route).toContain('report.rows.map(reportRow)');
     expect(route).toContain('buildSimpleXlsx');
-    expect(route).toContain('sendStatus');
-    expect(route).toContain('normalizeAccountsReceivableSort');
+    expect(operations).toContain('sendStatus');
+    expect(operations).toContain('normalizeAccountsReceivableSort');
     expect(source('server/services/accountsReceivableReport.ts')).toContain("'jobName'");
     expect(source('server/services/accountsReceivableReport.ts')).toContain("'purchaseOrderNumber'");
     expect(source('server/services/accountsReceivableReport.ts')).toContain('normalizeAccountsReceivableSort(input.sortBy)');

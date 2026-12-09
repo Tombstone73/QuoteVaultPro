@@ -18,7 +18,7 @@ export function PurchaseOrderActualCostDialog({ po, onClose }: { po: PurchaseOrd
   const otherChargeId = scope.startsWith("other:") ? scope.slice("other:".length) : undefined;
   const line = po.lineItems.find(item => item.id === scope);
   const previous = po.actualCosts[scope];
-  const unplanned = Boolean(charge && headerCharge && Number(headerCharge.amount) === 0 && !previous);
+  const unplanned = Boolean(charge && headerCharge && Number(headerCharge.amount) === 0 && !previous && !(charge === 'tax' && po.expectedTaxProvisional));
   const [version] = useState(po.version);
 
   async function save(event: FormEvent<HTMLFormElement>) {

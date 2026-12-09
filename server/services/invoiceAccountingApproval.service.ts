@@ -3,6 +3,8 @@ import { BILLING_OWNERSHIP_REVIEW_MESSAGE } from '@shared/billingOwnershipReview
 import { and, eq, sql } from 'drizzle-orm';
 import { auditLogs, customers, invoices, organizations } from '@shared/schema';
 import { db } from '../db';
+import { withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInvoiceTransition } from './invoiceOperationalDependencies';
 import { lockInvoicePaymentContext } from './invoicePaymentSession.service';
 export { accountingApprovalRevocationPatch, getInvoiceAccountingApprovalState, getInvoiceQuickBooksApprovalEligibility, isInvoiceApprovedForAccounting } from '../lib/invoiceAccountingApproval';
 import { getInvoiceAccountingApprovalState } from '../lib/invoiceAccountingApproval';
@@ -14,6 +16,10 @@ import {
   resolveFirstInvoiceTermsStart,
 } from '@shared/invoicePaymentTerms';
 import { firstApprovalInvoiceDate, invoiceDocumentDatePart } from '../lib/invoiceDocumentDate';
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import { defineStaffProtected } from '../operations';
+import { invoiceBulkActionPermissions } from '@shared/invoiceBulkActionPermissions';
 
 export async function approveInvoicesForAccounting(input: {
   organizationId: string;
@@ -21,7 +27,7 @@ export async function approveInvoicesForAccounting(input: {
   actorUserId?: string | null;
   actorUserName?: string | null;
   source?: "manual" | "invoice_delivery_automation";
-}, options?: { tx?: any }) {
+}, options?: { tx?: any; preview?: Array<Record<string, unknown>> }) {
   const uniqueIds = Array.from(new Set(input.invoiceIds.map(String).filter(Boolean)));
   const approve = async (tx: any) => {
     await lockInvoicePaymentContext(tx, input.organizationId, uniqueIds);
@@ -79,7 +85,15 @@ export async function approveInvoicesForAccounting(input: {
       const approvedVersion = Number(invoice.invoiceVersion || 1);
       const contactQuickBooksHold = Boolean(invoice.contactId && !invoice.customerId);
       const shouldQueueInitialSync = autoQueueApprovedInvoices && !hasProviderInvoiceLink && !contactQuickBooksHold;
-      await tx.update(invoices).set({
+      if (options?.preview) {
+        options.preview.push({ id: invoice.id, number: invoice.displayNumber || invoice.invoiceNumber, version: approvedVersion, customerId: invoice.customerId,
+          contactId: invoice.contactId, totalCents: invoice.totalCents, balanceDue: invoice.balanceDue, status: invoice.status, currency: invoice.currency,
+          invoiceDate: invoiceDocumentDatePart(invoiceDate), terms: termsStart?.terms ?? invoice.terms, dueDate: invoiceDocumentDatePart(firstDueDate ?? invoice.dueDate),
+          startsTerms: startsTermsOnThisApproval, localQuickBooksQueue: shouldQueueInitialSync, quickBooksHold: contactQuickBooksHold });
+        results.push({ id: invoiceId, outcome: 'approved', reason: null });
+        continue;
+      }
+      const [updated] = await tx.update(invoices).set({
         ...(establishesInvoiceDate ? { issueDate: invoiceDate, issuedAt: invoiceDate } : {}),
         accountingApprovedAt: now,
         accountingApprovedByUserId: input.actorUserId,
@@ -100,7 +114,9 @@ export async function approveInvoicesForAccounting(input: {
             ? { qbSyncStatus: 'not_synced', qbLastError: null, syncStatus: 'pending', syncError: null }
             : {}),
         updatedAt: now,
-      } as any).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId)));
+      } as any).where(and(eq(invoices.id, invoice.id), eq(invoices.organizationId, input.organizationId))).returning();
+      stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: invoice.id,
+        previous: invoice, next: updated, origin: input.source === 'invoice_delivery_automation' ? 'system' : 'staff' });
       await tx.insert(auditLogs).values({
         organizationId: input.organizationId,
         userId: input.actorUserId || null,
@@ -136,5 +152,21 @@ export async function approveInvoicesForAccounting(input: {
       results,
     };
   };
-  return options?.tx ? approve(options.tx) : db.transaction(approve);
+  return options?.tx ? approve(options.tx) : withOperationalEventScope(() => db.transaction(approve), { origin: 'staff' });
 }
+
+const approvalInput = z.object({ invoiceIds: z.array(z.string().min(1).max(128)).min(1).max(100) }).strict();
+export const approveInvoicesOperation = defineStaffProtected({
+  id: 'invoices.approveAccounting', version: '1', description: 'Approve selected invoices for accounting using current invoice and customer terms.',
+  transports: [{method: 'POST', path: '/api/invoices/:id/approve-for-accounting'}, {method: 'POST', path: '/api/invoices/accounting-approval/bulk'}],
+  input: approvalInput, available: actor => invoiceBulkActionPermissions(actor.organizationRole, []).approve,
+  authorize: () => {}, // Each row is resolved under the organization lock by the same approval service; misses retain native per-row outcomes.
+  effects: ['Approve eligible commercial versions and record approval audits', 'Start first-approval terms and establish dates where applicable', 'Conditionally set durable native QuickBooks queue status; no provider call'],
+  async preview(actor, { invoiceIds }, tx) {
+    const invoices: Array<Record<string, unknown>> = [];
+    const result = await approveInvoicesForAccounting({ organizationId: actor.organizationId, invoiceIds, actorUserId: actor.userId }, { tx, preview: invoices });
+    const details = { ...result, invoices };
+    return { revision: createHash('sha256').update(JSON.stringify(details)).digest('hex'), details, summary: `Approve ${result.approved} of ${result.requested} invoices for accounting` };
+  },
+  execute: (actor, { invoiceIds }, tx) => approveInvoicesForAccounting({ organizationId: actor.organizationId, invoiceIds, actorUserId: actor.userId, actorUserName: actor.email }, { tx }),
+});

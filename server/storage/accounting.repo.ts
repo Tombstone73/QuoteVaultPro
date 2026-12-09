@@ -17,6 +17,7 @@ import {
     editablePurchaseOrderStatuses, receivablePurchaseOrderStatuses, purchaseLineTotal, purchaseTotals,
     defaultPurchaseAllocation, otherPurchaseChargeKey, purchaseHeaderCharges, type PurchaseOtherCharge,
     scaledDecimal, formatScaledDecimal, roundPurchaseDecimal, type ActualPurchaseCost, type ActualPurchaseCostInput,
+    configuredPurchaseConversion,
 } from "@shared/purchaseOrderWorkflow";
 import { actualPurchaseLandedCosts, expectedPurchaseLandedCosts } from "@shared/purchaseLandedCosts";
 import { canRecordPurchaseOrderPayment, type PurchaseOrderPaymentEntry, type PurchaseOrderPaymentHistory,
@@ -27,7 +28,8 @@ import { buildDocumentAddressBlock, buildDocumentCompanyBranding, resolveCompany
 import { isInvoiceLogoDataUrl } from "@shared/companyInfoInvoiceBranding";
 import { recoverPurchaseOrderIssuance } from "../lib/purchaseOrderLegacyBaseline";
 import { formatNormalizedMaterialCost, normalizeMaterialPurchaseUnit } from "@shared/materialVendorCost";
-import { eq, and, or, gte, lte, ilike, desc, getTableColumns, sql } from "drizzle-orm";
+import { normalizeMaterialUnit } from "@shared/materialUnits";
+import { eq, and, or, gte, lte, ilike, desc, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
     allocateDocumentNumber,
     isDocumentNumberUniqueViolation,
@@ -38,6 +40,42 @@ type PurchaseOrderTransaction = Parameters<Parameters<typeof db.transaction>[0]>
 type PurchaseOrderExecutor = typeof db | PurchaseOrderTransaction;
 
 export type PurchaseOrderActor = { userId: string; userName?: string | null; ipAddress?: string; userAgent?: string };
+type Payment = typeof purchaseOrderPayments.$inferSelect;
+type Payable = Pick<PurchaseOrder,'status'|'actualTotal'|'actualProvisional'>;
+function ledger(po: Payable, paid: bigint) {
+    const totalPayable = po.actualProvisional || po.status === 'partially_received' || !canRecordPurchaseOrderPayment(po.status) ? null : po.actualTotal;
+    const balance = totalPayable === null ? null : scaledDecimal(totalPayable, 2) - paid;
+    return {currency:'USD' as const, totalPayable, totalPaid:formatScaledDecimal(paid, 2), balance:balance === null ? null : formatScaledDecimal(balance, 2),
+        status:balance === null ? null : balance <= BigInt(0) ? 'paid' as const : paid > BigInt(0) ? 'partially_paid' as const : 'unpaid' as const};
+}
+function requireMatchingPayment(previous: Payment, data: RecordPurchaseOrderPayment, userId: string) {
+    if (previous.recordedByUserId !== userId || previous.amount !== data.amount || previous.method !== data.method
+        || previous.paymentDate !== data.paymentDate || previous.reference !== data.reference || previous.notes !== data.notes)
+        throw poError('This request already recorded a different payment. Review Payment History.', 409);
+}
+function requireMatchingVoid(previous: Payment, reason: string, userId: string) {
+    if (previous.voidedByUserId !== userId || previous.voidReason !== reason)
+        throw poError('This vendor payment is already voided. Review Payment History.', 409);
+}
+export function previewPurchasePayment(po: Payable & {version:number}, rows: Payment[], userId:string, change:RecordPurchaseOrderPayment | {paymentId:string;reason:string}) {
+    const paid = rows.reduce((sum,row)=>row.voidedAt ? sum : sum + scaledDecimal(row.amount,2),BigInt(0));
+    let delta = BigInt(0), audit: string | null = null, paymentId: string | null = null;
+    if ('paymentId' in change) {
+        const row = rows.find(r=>r.id===change.paymentId);
+        if (!row) throw poError('Vendor payment not found.',404);
+        paymentId = row.id;
+        if (row.voidedAt) requireMatchingVoid(row,change.reason,userId);
+        else {delta = -scaledDecimal(row.amount,2); audit = 'PAYMENT_VOIDED';}
+    } else {
+        const row = rows.find(r=>r.requestId===change.requestId);
+        if (row) {requireMatchingPayment(row,change,userId); paymentId=row.id;}
+        else {
+            if (!canRecordPurchaseOrderPayment(po.status)) throw poError('Record payments on an issued purchase order.',409);
+            delta = scaledDecimal(change.amount,2); audit = 'PAYMENT_RECORDED';
+        }
+    }
+    return {paymentId, audit, before:{...ledger(po,paid),version:po.version}, after:{...ledger(po,paid+delta),version:po.version}};
+}
 function poError(message: string, statusCode = 400) {
     return Object.assign(new Error(message), { statusCode });
 }
@@ -67,11 +105,12 @@ type PurchaseOrderRelatedOrderSummary = {
 };
 
 export class AccountingRepository {
-    constructor(private readonly dbInstance = db) { }
+    constructor(private readonly dbInstance: PurchaseOrderExecutor = db) { }
 
     // Vendor Operations
-    async getVendors(organizationId: string, filters?: { search?: string; isActive?: boolean; page?: number; pageSize?: number }): Promise<Vendor[]> {
+    async getVendors(organizationId: string, filters?: { search?: string; isActive?: boolean; page?: number; pageSize?: number; lookahead?: boolean }, onlyIds?:string[]): Promise<Vendor[]> {
         const conditions: any[] = [eq(vendors.organizationId, organizationId)];
+        if(onlyIds) conditions.push(inArray(vendors.id,onlyIds));
         if (filters?.search) {
             const s = `%${filters.search}%`;
             conditions.push(or(
@@ -90,7 +129,7 @@ export class AccountingRepository {
         const page = filters?.page && filters.page > 0 ? filters.page : 1;
         const pageSize = filters?.pageSize && filters.pageSize > 0 ? filters.pageSize : 50;
         const offset = (page - 1) * pageSize;
-        return await this.dbInstance.select().from(vendors).where(and(...conditions)).orderBy(vendors.name).limit(pageSize).offset(offset);
+        return await this.dbInstance.select().from(vendors).where(and(...conditions)).orderBy(vendors.name, vendors.id).limit(pageSize + (filters?.lookahead ? 1 : 0)).offset(offset);
     }
 
     async getVendorById(organizationId: string, id: string): Promise<Vendor | undefined> {
@@ -245,8 +284,9 @@ export class AccountingRepository {
         return Array.isArray(result) ? result as PurchaseOrderRelatedOrderSummary[] : (((result as any)?.rows ?? []) as PurchaseOrderRelatedOrderSummary[]);
     }
 
-    async getPurchaseOrders(organizationId: string, filters?: { vendorId?: string; status?: string; search?: string; startDate?: string; endDate?: string }) {
+    async getPurchaseOrders(organizationId: string, filters?: { vendorId?: string; status?: string; search?: string; startDate?: string; endDate?: string; page?: number; pageSize?: number; lookahead?: boolean }, onlyIds?:string[]) {
         const conditions = [eq(purchaseOrders.organizationId, organizationId)];
+        if (onlyIds) conditions.push(inArray(purchaseOrders.id,onlyIds));
         if (filters?.vendorId) conditions.push(eq(purchaseOrders.vendorId, filters.vendorId));
         if (filters?.status) conditions.push(eq(purchaseOrders.status, filters.status));
         if (filters?.search) {
@@ -256,7 +296,7 @@ export class AccountingRepository {
         if (filters?.startDate) conditions.push(gte(purchaseOrders.issueDate, new Date(filters.startDate)));
         if (filters?.endDate) conditions.push(lte(purchaseOrders.issueDate, new Date(filters.endDate)));
         const { actualCosts, ...summaryColumns } = getTableColumns(purchaseOrders);
-        const rows = await this.dbInstance.select({
+        const query = this.dbInstance.select({
             po: summaryColumns,
             vendor: { id: vendors.id, name: vendors.name },
             relatedOrder: { id: orders.id, orderNumber: orders.orderNumber, displayNumber: orders.displayNumber },
@@ -270,7 +310,8 @@ export class AccountingRepository {
         }).from(purchaseOrders)
             .leftJoin(vendors, and(eq(vendors.id, purchaseOrders.vendorId), eq(vendors.organizationId, organizationId)))
             .leftJoin(orders, and(eq(orders.id, purchaseOrders.relatedOrderId), eq(orders.organizationId, organizationId)))
-            .where(and(...conditions)).orderBy(desc(purchaseOrders.createdAt));
+            .where(and(...conditions)).orderBy(desc(purchaseOrders.createdAt), desc(purchaseOrders.id)).$dynamic();
+        const rows = filters?.pageSize ? await query.limit(filters.pageSize + (filters.lookahead ? 1 : 0)).offset((Math.max(1, filters.page ?? 1) - 1) * filters.pageSize) : await query;
         return rows.map(({ po, ...details }) => ({ ...po, ...details }));
     }
 
@@ -299,6 +340,37 @@ export class AccountingRepository {
             .orderBy(desc(auditLogs.createdAt), desc(auditLogs.id));
     }
 
+    async getPurchaseReceiptDate(organizationId: string, id: string, receiptEventId: string, executor: PurchaseOrderExecutor = this.dbInstance) {
+        const activity = await this.readPurchaseOrderActivity(executor, organizationId, id);
+        const receipt = activity.find(event => event.id === receiptEventId && event.actionType === 'RECEIVE');
+        const original = receipt?.newValues && typeof receipt.newValues === 'object' && 'receivedDate' in receipt.newValues
+            ? receipt.newValues.receivedDate : undefined;
+        if (typeof original !== 'string' || Number.isNaN(new Date(original).getTime())) throw poError('Receipt was not found on this purchase order.', 404);
+        const correction = activity.filter(event => event.actionType === 'RECEIPT_DATE_CORRECT' && event.newValues
+            && typeof event.newValues === 'object' && 'receiptEventId' in event.newValues && event.newValues.receiptEventId === receiptEventId)
+            .sort((a,b) => Number((b.newValues as Record<string,unknown>).poVersion ?? 0)-Number((a.newValues as Record<string,unknown>).poVersion ?? 0))[0];
+        const corrected = correction?.newValues && typeof correction.newValues === 'object' && 'receivedDate' in correction.newValues
+            ? correction.newValues.receivedDate : undefined;
+        return {receiptEventId,receivedDate:typeof corrected === 'string' ? corrected : original};
+    }
+
+    async correctPurchaseReceiptDate(organizationId: string, id: string, receiptEventId: string, receivedDate: Date,
+        expectedVersion: number, actor: PurchaseOrderActor) {
+        return this.dbInstance.transaction(async tx => {
+            const po = await this.lockPurchaseOrder(tx, organizationId, id, expectedVersion);
+            const current = await this.getPurchaseReceiptDate(organizationId, id, receiptEventId, tx);
+            const previous = new Date(current.receivedDate);
+            if (previous.getTime() === receivedDate.getTime()) return this.hydratePurchaseOrder(tx, po);
+            const [updated] = await tx.update(purchaseOrders).set({
+                version:po.version+1,updatedAt:new Date(),
+                ...(po.receivedDate?.getTime() === previous.getTime() ? {receivedDate} : {}),
+            }).where(this.poScope(organizationId,id)).returning();
+            await this.auditPurchaseOrder(tx,updated,actor,'RECEIPT_DATE_CORRECT','Corrected effective receipt date',
+                {receiptEventId,receivedDate:current.receivedDate},{receiptEventId,receivedDate:receivedDate.toISOString(),poVersion:updated.version});
+            return this.hydratePurchaseOrder(tx,updated);
+        });
+    }
+
     private async hydratePurchaseOrder(executor: PurchaseOrderExecutor, po: PurchaseOrder, lines?: PurchaseOrderLineItem[]) {
         const [vendor] = await executor.select().from(vendors).where(and(eq(vendors.id, po.vendorId), eq(vendors.organizationId, po.organizationId)));
         const relatedOrder = po.relatedOrderId ? await this.getRelatedOrderSummary(po.organizationId, po.relatedOrderId, executor) : null;
@@ -323,6 +395,15 @@ export class AccountingRepository {
                 snapshot: purchaseOrderRevisions.snapshot,
             }).from(purchaseOrderRevisions).where(eq(purchaseOrderRevisions.purchaseOrderId, id)).orderBy(purchaseOrderRevisions.revision);
             const timeline = await this.readPurchaseOrderActivity(tx, organizationId, id);
+            const correctedDates = new Map<string,{date:string;version:number}>();
+            for (const event of timeline) {
+                if (event.actionType !== 'RECEIPT_DATE_CORRECT' || !event.newValues || typeof event.newValues !== 'object') continue;
+                const values = event.newValues as Record<string,unknown>;
+                if (typeof values.receiptEventId === 'string' && typeof values.receivedDate === 'string') {
+                    const version=typeof values.poVersion === 'number' ? values.poVersion : 0;
+                    if (version > (correctedDates.get(values.receiptEventId)?.version ?? -1)) correctedDates.set(values.receiptEventId,{date:values.receivedDate,version});
+                }
+            }
             const legacy = !revisions.length ? recoverPurchaseOrderIssuance(timeline, organizationId, id) : null;
             const originalSnapshot = revisions[0]?.source === 'issued' ? revisions[0].snapshot : legacy?.snapshot;
             return {
@@ -330,16 +411,19 @@ export class AccountingRepository {
                 originalTotal: hydrated.originalTotal ?? legacy?.snapshot.grandTotal ?? null,
                 originalLines: originalSnapshot?.lines ?? null,
                 originalCharges: originalSnapshot ? {
-                    shippingTotal: originalSnapshot.shippingTotal, taxTotal: originalSnapshot.taxTotal, otherCharges: originalSnapshot.otherCharges ?? [],
+                    shippingTotal: originalSnapshot.shippingTotal, taxTotal: originalSnapshot.taxTotal, expectedTaxProvisional: originalSnapshot.expectedTaxProvisional, otherCharges: originalSnapshot.otherCharges ?? [],
                 } : null,
                 revisions: revisions.map(({ snapshot, ...revision }) => ({ ...revision, total: snapshot.grandTotal })),
-                timeline: timeline.map(({ ipAddress, userAgent, organizationId, ...event }) => event),
+                timeline: timeline.map(({ ipAddress, userAgent, organizationId, ...event }) => ({...event,
+                    ...(event.actionType === 'RECEIVE' ? {effectiveReceivedDate:correctedDates.get(event.id)?.date
+                        ?? (event.newValues && typeof event.newValues === 'object' && 'receivedDate' in event.newValues ? event.newValues.receivedDate : null)} : {}),
+                })),
             };
         });
     }
 
     private async auditPurchaseOrder(
-        executor: PurchaseOrderExecutor, po: PurchaseOrder, actor: PurchaseOrderActor,
+        executor: PurchaseOrderExecutor, po: Pick<PurchaseOrder,'organizationId'|'id'|'poNumber'>, actor: PurchaseOrderActor,
         actionType: string, description: string, oldValues: unknown = null, newValues: unknown = null,
     ) {
         await executor.insert(auditLogs).values({
@@ -350,12 +434,14 @@ export class AccountingRepository {
     }
 
     private async requireVendor(tx: PurchaseOrderTransaction, organizationId: string, vendorId: string) {
-        const [vendor] = await tx.select().from(vendors).where(and(eq(vendors.id, vendorId), eq(vendors.organizationId, organizationId)));
+        // Take the FK lock before allocating a number, in the same order as
+        // the reviewed-document path which first checks for candidate POs.
+        const [vendor] = await tx.select().from(vendors).where(and(eq(vendors.id, vendorId), eq(vendors.organizationId, organizationId))).for('key share');
         if (!vendor) throw poError('Select a vendor from this organization.');
         return vendor;
     }
 
-    private async prepareLine(tx: PurchaseOrderTransaction, organizationId: string, input: InsertPurchaseOrder['lineItems'][number], position: number, prior?: PurchaseOrderLineItem) {
+    private async prepareLine(tx: PurchaseOrderExecutor, organizationId: string, input: InsertPurchaseOrder['lineItems'][number], position: number, prior?: PurchaseOrderLineItem) {
         const materialId = input.materialId ?? null;
         let conversion = '1.000000';
         let purchaseUnit = prior?.materialId === materialId ? prior?.purchaseUnit ?? null : null;
@@ -365,7 +451,17 @@ export class AccountingRepository {
         if (materialId && (!prior || materialId !== prior.materialId || !purchaseUnit || scaledDecimal(input.quantityOrdered, 2) !== scaledDecimal(prior.quantityOrdered, 2))) {
             const [material] = await tx.select().from(materials).where(and(eq(materials.id, materialId), eq(materials.organizationId, organizationId)));
             if (!material) throw poError('A selected material was not found in this organization.');
-            if (!prior || materialId !== prior.materialId) conversion = material.inventoryUnitsPerPurchaseUnit ?? '1';
+            if (!prior || materialId !== prior.materialId) {
+                const purchaseUnit = normalizeMaterialPurchaseUnit(material.vendorCostUnit);
+                const inventoryUnit = normalizeMaterialUnit(material.inventoryUnit);
+                // Equal, named units establish a 1:1 conversion even on legacy
+                // Materials without a stored multiplier. Different or missing
+                // units still require an explicit purchasing conversion.
+                const configured = configuredPurchaseConversion(material.inventoryUnitsPerPurchaseUnit)
+                    ?? (material.inventoryUnitsPerPurchaseUnit === null && purchaseUnit && inventoryUnit && purchaseUnit === inventoryUnit ? '1.000000' : null);
+                if (configured === null) throw poError(material.name + ' needs a positive inventory-units-per-purchase-unit conversion. Set it in the Material editor before saving this line.');
+                conversion = configured;
+            }
             purchaseUnit ??= normalizeMaterialPurchaseUnit(material.vendorCostUnit);
             const minimum = material.minimumPurchaseQuantity ?? '1';
             if ((!prior || prior.materialId !== materialId || scaledDecimal(input.quantityOrdered, 2) !== scaledDecimal(prior.quantityOrdered, 2)) &&
@@ -408,35 +504,45 @@ export class AccountingRepository {
 
     async createPurchaseOrder(organizationId: string, data: InsertPurchaseOrder & { createdByUserId: string }, actor: PurchaseOrderActor = { userId: data.createdByUserId }) {
         try {
-            return await this.dbInstance.transaction(async (tx) => {
-                const vendor = await this.requireVendor(tx, organizationId, data.vendorId);
-                const relatedOrderId = await this.assertRelatedOrderIsLinkable(organizationId, data.relatedOrderId, tx);
-                const poNumber = await this.generateNextPoNumber(organizationId, tx);
-                const lineValues = [];
-                for (const [position, input] of data.lineItems.entries()) {
-                    if (input.id) throw poError('New purchase order lines cannot use an existing line ID.');
-                    lineValues.push(await this.prepareLine(tx, organizationId, input, position));
-                }
-                const charges = {
-                    shippingTotal: data.shippingTotal ?? '0', taxTotal: data.taxTotal ?? '0',
-                    otherCharges: this.prepareOtherCharges(data.otherCharges ?? []),
-                    landedCostAllocation: data.landedCostAllocation ?? defaultPurchaseAllocation,
-                };
-                const [created] = await tx.insert(purchaseOrders).values({
-                    organizationId, poNumber, relatedOrderId, vendorId: data.vendorId, issueDate: data.issueDate,
-                    expectedDate: data.expectedDate, notes: data.notes, createdByUserId: data.createdByUserId,
-                    paymentTerms: data.paymentTerms === undefined ? vendor.paymentTerms : data.paymentTerms,
-                    paymentMethod: data.paymentMethod, paymentInstructions: data.paymentInstructions,
-                    ...charges, ...this.checkedTotals(lineValues, charges),
-                }).returning();
-                const lines = await tx.insert(purchaseOrderLineItems).values(lineValues.map(line => ({ ...line, purchaseOrderId: created.id }))).returning();
-                await this.auditPurchaseOrder(tx, created, actor, 'CREATE', 'Created purchase order', null, { ...charges, lineCount: lines.length, total: created.grandTotal });
-                return this.hydratePurchaseOrder(tx, created, lines);
-            });
+            return await this.dbInstance.transaction(async (tx) => this.createPurchaseOrderInTransaction(tx, organizationId, data, actor));
         } catch (error) {
             if (isDocumentNumberUniqueViolation(error)) throw toDocumentNumberConflictError(error);
             throw error;
         }
+    }
+
+    async prepareDraftValues(tx: PurchaseOrderExecutor, organizationId: string, data: InsertPurchaseOrder & { createdByUserId: string; expectedTaxProvisional?: boolean }, vendor:Pick<Vendor,'paymentTerms'>) {
+        const relatedOrderId = await this.assertRelatedOrderIsLinkable(organizationId, data.relatedOrderId, tx);
+        const lineValues = [];
+        for (let position = 0; position < data.lineItems.length; position++) {
+            const input = data.lineItems[position];
+            if (input.id) throw poError('New purchase order lines cannot use an existing line ID.');
+            lineValues.push(await this.prepareLine(tx, organizationId, input, position));
+        }
+        const charges = {
+            shippingTotal: data.shippingTotal ?? '0', taxTotal: data.taxTotal ?? '0',
+            expectedTaxProvisional: data.expectedTaxProvisional ?? false,
+            otherCharges: this.prepareOtherCharges(data.otherCharges ?? []),
+            landedCostAllocation: data.landedCostAllocation ?? defaultPurchaseAllocation,
+        };
+        const header = {
+            organizationId, relatedOrderId, vendorId: data.vendorId, issueDate: data.issueDate,
+            expectedDate: data.expectedDate, notes: data.notes, createdByUserId: data.createdByUserId,
+            paymentTerms: data.paymentTerms === undefined ? vendor.paymentTerms : data.paymentTerms,
+            paymentMethod: data.paymentMethod, paymentInstructions: data.paymentInstructions,
+            ...charges, ...this.checkedTotals(lineValues, charges),
+        };
+        return {header,lineValues,charges};
+    }
+
+    async createPurchaseOrderInTransaction(tx: PurchaseOrderTransaction, organizationId: string, data: InsertPurchaseOrder & { createdByUserId: string; expectedTaxProvisional?: boolean }, actor: PurchaseOrderActor) {
+        const vendor = await this.requireVendor(tx, organizationId, data.vendorId);
+        const {header,lineValues,charges}=await this.prepareDraftValues(tx,organizationId,data,vendor);
+        const poNumber = await this.generateNextPoNumber(organizationId, tx);
+        const [created] = await tx.insert(purchaseOrders).values({...header,poNumber}).returning();
+        const lines = await tx.insert(purchaseOrderLineItems).values(lineValues.map(line => ({ ...line, purchaseOrderId: created.id }))).returning();
+        await this.auditPurchaseOrder(tx, created, actor, 'CREATE', 'Created purchase order', null, { ...charges, lineCount: lines.length, total: created.grandTotal });
+        return this.hydratePurchaseOrder(tx, created, lines);
     }
 
     private async buildPurchaseOrderSnapshot(tx: PurchaseOrderTransaction, po: PurchaseOrder, lines: PurchaseOrderLineItem[]): Promise<PurchaseOrderSnapshot> {
@@ -460,6 +566,7 @@ export class AccountingRepository {
                 inlineLogo: isInvoiceLogoDataUrl(branding.invoiceLogoUrl) ? branding.invoiceLogoUrl : null,
             } : undefined,
             subtotal: po.subtotal, taxTotal: po.taxTotal, shippingTotal: po.shippingTotal, grandTotal: po.grandTotal,
+            expectedTaxProvisional: po.expectedTaxProvisional,
             otherCharges: po.otherCharges, landedCostAllocation: po.landedCostAllocation,
             expectedLandedCosts: expectedPurchaseLandedCosts(po, lines),
             paymentTerms: po.paymentTerms, paymentMethod: po.paymentMethod, paymentInstructions: po.paymentInstructions, notes: po.notes,
@@ -523,7 +630,15 @@ export class AccountingRepository {
                     status === 'closed' ? 'Closed purchase order' : 'Cancelled purchase order', { status: po.status }, { status, reason: revisionReason });
                 return this.hydratePurchaseOrder(tx, updated, existing);
             }
-            if (!editablePurchaseOrderStatuses.includes(po.status)) throw poError('This purchase order cannot be edited in its current status.', 409);
+            if (!editablePurchaseOrderStatuses.includes(po.status)) {
+                if (!['received','closed'].includes(po.status) || Object.keys(input).length !== 1 || !input.issueDate || lineItems || relatedOrderId !== undefined)
+                    throw poError('This purchase order cannot be edited in its current status.', 409);
+                const [updated] = await tx.update(purchaseOrders).set({issueDate:input.issueDate,version:po.version+1,updatedAt:new Date()})
+                    .where(this.poScope(organizationId,id)).returning();
+                await this.auditPurchaseOrder(tx,updated,actor,'PO_DATE_CORRECT','Changed effective PO date',
+                    {issueDate:po.issueDate.toISOString()},{issueDate:updated.issueDate.toISOString()});
+                return this.hydratePurchaseOrder(tx,updated,existing);
+            }
             const isRevision = po.status !== 'draft';
             if (isRevision && !revisionReason) throw poError('Enter a reason for revising this issued purchase order.');
             if (input.vendorId && input.vendorId !== po.vendorId) {
@@ -537,6 +652,7 @@ export class AccountingRepository {
             const charges = {
                 shippingTotal: input.shippingTotal ?? po.shippingTotal,
                 taxTotal: input.taxTotal ?? po.taxTotal,
+                expectedTaxProvisional: po.expectedTaxProvisional && scaledDecimal(input.taxTotal ?? po.taxTotal, 2) === BigInt(0),
                 otherCharges: input.otherCharges ? this.prepareOtherCharges(input.otherCharges) : po.otherCharges,
                 landedCostAllocation: input.landedCostAllocation ?? po.landedCostAllocation,
             };
@@ -566,7 +682,8 @@ export class AccountingRepository {
                     await tx.delete(purchaseOrderLineItems).where(and(eq(purchaseOrderLineItems.id, line.id), eq(purchaseOrderLineItems.purchaseOrderId, id)));
                     await this.auditPurchaseOrder(tx, po, actor, 'LINE_REMOVE', 'Removed ' + line.description, line);
                 }
-                for (const [position, item] of lineItems.entries()) {
+                for (let position = 0; position < lineItems.length; position++) {
+                    const item = lineItems[position];
                     const prior = existing.find(line => line.id === item.id);
                     const values = await this.prepareLine(tx, organizationId, item, position, prior);
                     if (prior) {
@@ -596,6 +713,10 @@ export class AccountingRepository {
             if (revision !== null) await this.saveSnapshot(tx, updated, lines, revision, 'revision', actor, revisionReason);
             if (po.expectedDate?.getTime() !== updated.expectedDate?.getTime()) {
                 await this.auditPurchaseOrder(tx, updated, actor, 'EXPECTED_DELIVERY', 'Changed expected delivery', po.expectedDate, updated.expectedDate);
+            }
+            if (po.issueDate.getTime() !== updated.issueDate.getTime()) {
+                await this.auditPurchaseOrder(tx, updated, actor, 'PO_DATE_CORRECT', 'Changed effective PO date',
+                    {issueDate:po.issueDate.toISOString()},{issueDate:updated.issueDate.toISOString()});
             }
             await this.auditPurchaseOrder(tx, updated, actor, isRevision ? 'REVISE' : 'DRAFT_SAVE',
                 isRevision ? 'Saved revision ' + revision : 'Saved draft',
@@ -667,14 +788,7 @@ export class AccountingRepository {
         if (!po) throw poError('Purchase order not found.', 404);
         const entries = rows.flatMap(row => row.payment ? [purchaseOrderPaymentEntry(row.payment)] : []);
         const paid = entries.reduce((sum, row) => row.voidedAt ? sum : sum + scaledDecimal(row.amount, 2), BigInt(0));
-        const totalPayable = po.actualProvisional || po.status === 'partially_received' || !canRecordPurchaseOrderPayment(po.status)
-            ? null : po.actualTotal;
-        const balance = totalPayable === null ? null : scaledDecimal(totalPayable, 2) - paid;
-        return {
-            currency: "USD", entries, totalPayable, totalPaid: formatScaledDecimal(paid, 2),
-            balance: balance === null ? null : formatScaledDecimal(balance, 2),
-            status: balance === null ? null : balance <= BigInt(0) ? "paid" : paid > BigInt(0) ? "partially_paid" : "unpaid",
-        };
+        return {...ledger(po,paid),entries};
     }
 
     async recordPurchaseOrderPayment(organizationId: string, id: string, data: RecordPurchaseOrderPayment, actor: PurchaseOrderActor) {
@@ -684,10 +798,7 @@ export class AccountingRepository {
             const scope = and(eq(purchaseOrderPayments.organizationId, organizationId), eq(purchaseOrderPayments.purchaseOrderId, id));
             const [previous] = await tx.select().from(purchaseOrderPayments).where(and(scope, eq(purchaseOrderPayments.requestId, data.requestId)));
             if (previous) {
-                if (previous.recordedByUserId !== actor.userId || previous.amount !== data.amount || previous.method !== data.method
-                    || previous.paymentDate !== data.paymentDate || previous.reference !== data.reference || previous.notes !== data.notes) {
-                    throw poError('This request already recorded a different payment. Review Payment History.', 409);
-                }
+                requireMatchingPayment(previous,data,actor.userId);
                 return purchaseOrderPaymentEntry(previous);
             }
             if (!canRecordPurchaseOrderPayment(po.status)) throw poError('Record payments on an issued purchase order.', 409);
@@ -710,8 +821,8 @@ export class AccountingRepository {
             const [record] = await tx.select().from(purchaseOrderPayments).where(scope);
             if (!record) throw poError('Vendor payment not found.', 404);
             if (record.voidedAt) {
-                if (record.voidedByUserId === actor.userId && record.voidReason === reason) return purchaseOrderPaymentEntry(record);
-                throw poError('This vendor payment is already voided. Review Payment History.', 409);
+                requireMatchingVoid(record,reason,actor.userId);
+                return purchaseOrderPaymentEntry(record);
             }
             const [corrected] = await tx.update(purchaseOrderPayments).set({
                 voidedAt: new Date(), voidedByUserId: actor.userId, voidedByName: actor.userName, voidReason: reason,
@@ -726,7 +837,7 @@ export class AccountingRepository {
     private summarizeActualCosts(po: PurchaseOrder, lines: PurchaseOrderLineItem[]) {
         const keys = lines.map(line => line.id);
         for (const charge of purchaseHeaderCharges(po)) {
-            if (po.actualCosts[charge.key] || scaledDecimal(charge.amount, 2) > BigInt(0)) keys.push(charge.key);
+            if (po.actualCosts[charge.key] || scaledDecimal(charge.amount, 2) > BigInt(0) || (charge.key === 'tax' && po.expectedTaxProvisional)) keys.push(charge.key);
         }
         const entries = keys.map(key => po.actualCosts[key]);
         const known = entries.filter(Boolean);
@@ -738,9 +849,8 @@ export class AccountingRepository {
         };
     }
 
-    async recordPurchaseOrderActualCost(organizationId: string, id: string, data: ActualPurchaseCostInput, actor: PurchaseOrderActor) {
-        return this.dbInstance.transaction(async tx => {
-            const po = await this.lockPurchaseOrder(tx, organizationId, id, data.expectedVersion);
+    private async planActualCost(tx: PurchaseOrderExecutor, po: PurchaseOrder, data: ActualPurchaseCostInput) {
+            const { organizationId, id } = po;
             if (!['issued', 'sent', 'partially_received', 'received', 'closed'].includes(po.status)) throw poError('Actual costs require an issued purchase order.', 409);
             const lines = await this.readLines(tx, id);
             const line = lines.find(item => item.id === data.lineId);
@@ -748,7 +858,7 @@ export class AccountingRepository {
             const otherCharge = po.otherCharges.find(charge => charge.id === data.otherChargeId);
             if (data.otherChargeId && !otherCharge) throw poError('The selected charge does not belong to this purchase order.', 404);
             const key = line?.id ?? (otherCharge ? otherPurchaseChargeKey(otherCharge.id) : data.charge ?? 'freight');
-            if (!line && !otherCharge && !po.actualCosts[key] &&
+            if (!line && !otherCharge && !po.actualCosts[key] && !(key === 'tax' && po.expectedTaxProvisional) &&
                 scaledDecimal(key === 'tax' ? po.taxTotal : po.shippingTotal, 2) <= BigInt(0) && !(data.charge && data.unplannedHeaderCharge)) {
                 throw poError('Confirm this is a separate unplanned header charge, or record the cost on its existing line.');
             }
@@ -773,7 +883,29 @@ export class AccountingRepository {
             const legacy = po.revision === null && po.originalTotal === null
                 ? recoverPurchaseOrderIssuance(await this.readPurchaseOrderActivity(tx, organizationId, id, 'ISSUE'), organizationId, id) : null;
             const originalTotal = po.originalTotal ?? legacy?.snapshot.grandTotal ?? null;
-            const [updated] = await tx.update(purchaseOrders).set({ actualCosts, ...summary, originalTotal, version: po.version + 1, updatedAt: new Date() })
+            return {lines, line, otherCharge, key, actual, update:{actualCosts, ...summary, originalTotal, version:po.version + 1}};
+    }
+
+    async previewActualCost(po: PurchaseOrder, data: ActualPurchaseCostInput) {
+        const { lines, key, update } = await this.planActualCost(this.dbInstance, po, data);
+        const rows = await this.dbInstance.select({amount:purchaseOrderPayments.amount,voidedAt:purchaseOrderPayments.voidedAt}).from(purchaseOrderPayments)
+            .where(and(eq(purchaseOrderPayments.organizationId,po.organizationId),eq(purchaseOrderPayments.purchaseOrderId,po.id)));
+        const paid = rows.reduce((sum,row)=>row.voidedAt ? sum : sum + scaledDecimal(row.amount,2),BigInt(0));
+        const project = (row: PurchaseOrder) => {
+            const entry = row.actualCosts[key];
+            const landed = actualPurchaseLandedCosts(row, lines);
+            return {entry:entry ? {quantity:entry.quantity, unitCost:entry.unitCost, total:entry.total, final:entry.final, date:entry.date} : null,
+                actualTotal:row.actualTotal, actualProvisional:row.actualProvisional, originalTotal:row.originalTotal, version:row.version,
+                ledger:ledger(row,paid), landedCosts:landed && {...landed,lines:landed.lines.map(l=>({...l,lineId:lines[l.index].id}))}};
+        };
+        return {key, before:project(po), after:project({...po, ...update}), audit:'ACTUAL_COST'};
+    }
+
+    async recordPurchaseOrderActualCost(organizationId: string, id: string, data: ActualPurchaseCostInput, actor: PurchaseOrderActor) {
+        return this.dbInstance.transaction(async tx => {
+            const po = await this.lockPurchaseOrder(tx, organizationId, id, data.expectedVersion);
+            const {lines, line, otherCharge, key, actual, update} = await this.planActualCost(tx, po, data);
+            const [updated] = await tx.update(purchaseOrders).set({ ...update, updatedAt: new Date() })
                 .where(this.poScope(organizationId, id)).returning();
             await this.auditPurchaseOrder(tx, updated, actor, 'ACTUAL_COST', 'Adjusted actual cost for ' + (line?.description ?? otherCharge?.description ?? key),
                 po.actualCosts[key] ?? null, { ...actual, lineId: line?.id ?? null, scope: key, unplannedHeaderCharge: data.unplannedHeaderCharge === true });
@@ -781,8 +913,8 @@ export class AccountingRepository {
         });
     }
 
-    async getCurrentPurchaseOrderPdf(organizationId: string, id: string) {
-        const saved = await this.dbInstance.transaction(async tx => {
+    async getCurrentPurchaseOrderPdfSource(organizationId: string, id: string) {
+        return this.dbInstance.transaction(async tx => {
             // PO writes lock this row first. Read the saved header and lines from
             // one version, then release the lock before rendering the printable copy.
             const [po] = await tx.select().from(purchaseOrders).where(this.poScope(organizationId, id)).for('share');
@@ -797,6 +929,14 @@ export class AccountingRepository {
             return { poNumber: revision.snapshot.poNumber, revision: revision.revision, snapshot: revision.snapshot,
                 at: revision.createdAt, lineNotes: undefined };
         });
+    }
+
+    async getCurrentPurchaseOrderPdf(organizationId: string, id: string) {
+        const saved = await this.getCurrentPurchaseOrderPdfSource(organizationId, id);
+        return this.renderCurrentPurchaseOrderPdf(organizationId, saved);
+    }
+
+    async renderCurrentPurchaseOrderPdf(organizationId: string, saved: Awaited<ReturnType<AccountingRepository['getCurrentPurchaseOrderPdfSource']>>) {
         const pdfBytes = await this.renderSnapshotPdf(organizationId, saved.snapshot, saved.revision, saved.at, saved.lineNotes);
         return { poNumber: saved.poNumber, revision: saved.revision, pdfBytes };
     }
@@ -813,7 +953,7 @@ export class AccountingRepository {
         return row;
     }
 
-    async recordPurchaseOrderActivity(po: PurchaseOrder, actor: PurchaseOrderActor, action: string, description: string, values: unknown) {
+    async recordPurchaseOrderActivity(po: Pick<PurchaseOrder,'organizationId'|'id'|'poNumber'>, actor: PurchaseOrderActor, action: string, description: string, values: unknown) {
         await this.auditPurchaseOrder(this.dbInstance, po, actor, action, description, null, values);
     }
 
@@ -879,7 +1019,7 @@ export class AccountingRepository {
                         vendorCostPerUnit: line.unitCost,
                         costPerUnit: formatNormalizedMaterialCost(Number(line.unitCost) / conversion),
                         vendorLastPriceCents: Number(roundPurchaseDecimal(scaledDecimal(line.unitCost, 4), BigInt(100))),
-                        vendorLastPriceUpdatedAt: item.receivedDate ?? new Date(), updatedAt: new Date(),
+                        vendorLastPriceUpdatedAt: new Date(), updatedAt: new Date(),
                     }).where(and(eq(materials.id, line.materialId), eq(materials.organizationId, organizationId)));
                 }
                 line.quantityReceived = formatScaledDecimal(next, 2);

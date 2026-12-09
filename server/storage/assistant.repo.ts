@@ -1,18 +1,22 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { z } from "zod";
+import { Client } from "@neondatabase/serverless";
+import { isPooledNeonDatabaseUrl } from "../lib/migrationRuntimeConfig";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { db } from "../db";
 import {
   aiAuditEvents,
   aiContextSnapshots,
   aiConversations,
+  aiExecutionPlans,
   aiMessages,
   aiMessageAttachments,
-  aiOperatorTasks,
-  aiReportEntityResolutions,
   aiToolExecutions,
   aiTurns,
 } from "@shared/schema";
 import type { AssistantContextEnvelope, AssistantStructuredCard } from "@shared/assistantContracts";
+import { bindNativeReviewCards } from '../services/assistant/execution/nativeOperationReview';
+import { summarizeSavedNativeProposal } from '@shared/nativeReviewPresentation';
 import type {
   AssistantConversationDetailRecord,
   AssistantConversationRecord,
@@ -22,9 +26,6 @@ import type {
   AssistantTurnResult,
 } from "../services/assistant/assistantService";
 import { assistantImageDto } from "../services/assistantImageAttachments";
-import { hasCanonicalProposalCard, replaceCanonicalProposalCards } from "../services/assistant/canonicalProductIntentCardPersistence";
-import { MATERIAL_REVIEW_KEY } from "../services/assistant/materialPendingReview";
-import type { MaterialTaskTransition } from "../services/assistant/operatorTaskContext";
 
 function hash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -37,6 +38,7 @@ function toConversation(row: typeof aiConversations.$inferSelect): AssistantConv
     userId: row.userId,
     title: row.title,
     status: row.status,
+    ...(row.operatorMode != null ? { operatorMode: row.operatorMode } : {}),
     lastMessagePreview: row.lastMessagePreview,
     lastActivityAt: row.lastActivityAt,
     createdAt: row.createdAt,
@@ -53,6 +55,7 @@ function toMessage(row: typeof aiMessages.$inferSelect, attachments: AssistantMe
     content: row.content,
     attachments,
     structuredCards: row.structuredCards,
+    cleanEvidence: row.operatorEvidence ?? undefined,
     provider: row.provider,
     model: row.model,
     correlationId: row.correlationId,
@@ -68,7 +71,88 @@ function conversationPredicate(scope: AssistantScope, conversationId: string) {
   );
 }
 
+const documentDraftPlan = z.object({
+  action: z.literal('native.reviewed_operation'),
+  operation: z.enum(['purchase_orders.apply_vendor_document', 'purchase_orders.separate_vendor_draft']),
+  proposalId: z.string().uuid(),
+  supersedesProposalId: z.string().uuid().optional(),
+  snapshot: z.object({
+    revision: z.string().regex(/^[a-f0-9]{64}$/),
+    input: z.object({vendorId: z.string(), target: z.object({kind: z.literal('draft')})}),
+    preview: z.object({details: z.object({identity: z.object({status: z.literal('new')})})}),
+  }),
+});
+
+// Called under the same conversation lock as GO, before fingerprinting the new review.
+async function linkRevisedDocumentDrafts(tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  cards: AssistantStructuredCard[], scope: AssistantScope & {conversationId: string}) {
+  for (const card of cards) {
+    if (card.kind !== 'action_proposal' || !card.plan) continue;
+    const parsed = documentDraftPlan.safeParse(card.plan);
+    if (!parsed.success || parsed.data.supersedesProposalId) continue;
+    const {snapshot} = parsed.data;
+    const selector = {revision: snapshot.revision, input: snapshot.input, preview: snapshot.preview};
+    const [prior] = await tx.select({cards: aiMessages.structuredCards}).from(aiMessages).where(and(
+      eq(aiMessages.orgId, scope.organizationId), eq(aiMessages.conversationId, scope.conversationId),
+      eq(aiMessages.actorUserId, scope.userId), eq(aiMessages.role, 'assistant'),
+      sql`${aiMessages.structuredCards} @> ${JSON.stringify([{kind:'action_proposal', plan:{action:parsed.data.action, snapshot:selector}}])}::jsonb`,
+    )).orderBy(desc(aiMessages.sequence)).limit(1);
+    for (const previous of prior?.cards ?? []) {
+      if (previous.kind !== 'action_proposal') continue;
+      const parent = documentDraftPlan.safeParse(previous.plan);
+      if (!parent.success || parent.data.snapshot.revision !== snapshot.revision ||
+        parent.data.snapshot.input.vendorId !== snapshot.input.vendorId) continue;
+      const [existing] = await tx.select({status: aiExecutionPlans.status}).from(aiExecutionPlans).where(and(
+        eq(aiExecutionPlans.id, parent.data.proposalId), eq(aiExecutionPlans.orgId, scope.organizationId),
+        eq(aiExecutionPlans.userId, scope.userId), eq(aiExecutionPlans.conversationId, scope.conversationId),
+      ));
+      if (!existing || ['preview_ready','awaiting_confirmation'].includes(existing.status)) {
+        card.plan = {...card.plan, supersedesProposalId: parent.data.proposalId};
+      }
+      break;
+    }
+  }
+}
+
+// Dedicated sessions never borrow from the application pool. Cap even the
+// connecting sessions; a burst must not queue behind long provider calls.
+let activeReservationSessions = 0;
 export class DrizzleAssistantRepository implements AssistantRepository {
+  async getNativeReviewExecution(key: AssistantScope & {conversationId:string; turnId:string; proposalId:string}) {
+    const p = aiExecutionPlans;
+    const [plan] = await db.select({action:p.action, commandVersion:p.commandVersion, status:p.status, sanitizedArguments:p.sanitizedArguments}).from(p)
+      .where(and(eq(p.orgId,key.organizationId), eq(p.userId,key.userId), eq(p.conversationId,key.conversationId), eq(p.turnId,key.turnId), eq(p.id,key.proposalId))).limit(1);
+    return plan ?? null;
+  }
+
+  async withTurnReservation<T>(input: AssistantScope & { conversationId: string }, run: (signal: AbortSignal) => Promise<T>): Promise<T | null> {
+    if (activeReservationSessions >= 4) return null;
+    const direct = process.env.DIRECT_DATABASE_URL;
+    const connectionString = direct || process.env.DATABASE_URL;
+    // For arbitrary proxies the hostname does not establish session affinity.
+    // Accept a non-Neon endpoint only when explicitly configured as direct.
+    if (!connectionString || isPooledNeonDatabaseUrl(connectionString) || (!direct && !new URL(connectionString).hostname.endsWith(".neon.tech"))) {
+      throw new Error("A direct database session is required for turn reservations.");
+    }
+    const client = new Client({ connectionString, connectionTimeoutMillis: 5000 });
+    const lost = new AbortController();
+    client.on("error", () => lost.abort());
+    client.on("end", () => lost.abort());
+    activeReservationSessions++;
+    try {
+      await client.connect();
+      // Two-int key space is distinct from the bigint transaction sequence lock.
+      const lock = await client.query("select pg_try_advisory_lock(1364476754, hashtext($1)) as acquired", [input.conversationId]);
+      if (lock.rows[0]?.acquired !== true) return null;
+      const result = await run(lost.signal);
+      lost.signal.throwIfAborted();
+      return result;
+    } finally {
+      // Closing (never pooling) the session releases its lock, even on failure.
+      try { await client.end(); } finally { activeReservationSessions--; }
+    }
+  }
+
   async getTurnByClientRequestId(input: AssistantScope & { conversationId: string; clientRequestId: string }): Promise<AssistantTurnResult | null> {
     const [row] = await db.select({ turn: aiTurns }).from(aiTurns)
       .innerJoin(aiConversations, eq(aiTurns.conversationId, aiConversations.id))
@@ -110,13 +194,14 @@ export class DrizzleAssistantRepository implements AssistantRepository {
     return rows.map(toConversation);
   }
 
-  async createConversation(input: AssistantScope & { title?: string | null }): Promise<AssistantConversationRecord> {
+  async createConversation(input: AssistantScope & { title?: string | null; operatorMode?: "model_driven_v1" }): Promise<AssistantConversationRecord> {
     const [row] = await db
       .insert(aiConversations)
       .values({
         orgId: input.organizationId,
         userId: input.userId,
         ...(input.title ? { title: input.title } : {}),
+        operatorMode: "model_driven_v1",
       })
       .returning();
     if (!row) throw new Error("Failed to create assistant conversation.");
@@ -158,22 +243,13 @@ export class DrizzleAssistantRepository implements AssistantRepository {
     return row ? toMessage(row.message) : null;
   }
 
-  async replaceCanonicalProductIntentCards(input: AssistantScope & { conversationId: string; proposalId: string; cards: AssistantStructuredCard[] }): Promise<AssistantMessageRecord | null> {
-    const conversation = await this.getConversation(input);
-    if (!conversation) return null;
-    const owner = [...conversation.messages].reverse().find((message) => message.role === "assistant"
-      && Array.isArray(message.structuredCards)
-      && hasCanonicalProposalCard(message.structuredCards, input.proposalId));
-    if (!owner) return null;
-    const [updated] = await db.update(aiMessages).set({
-      structuredCards: replaceCanonicalProposalCards(owner.structuredCards, input.proposalId, input.cards),
-    }).where(and(
-      eq(aiMessages.id, owner.id),
-      eq(aiMessages.orgId, input.organizationId),
-      eq(aiMessages.conversationId, input.conversationId),
-      eq(aiMessages.role, "assistant"),
-    )).returning();
-    return updated ? toMessage(updated) : null;
+  async isHistoricalToolFreeTurn(input: AssistantScope & {conversationId: string; turnId: string}): Promise<boolean> {
+    // Tool execution audits are inserted atomically with the original model-driven turn.
+    const [row] = await db.select({tool: aiToolExecutions.id}).from(aiTurns)
+      .leftJoin(aiToolExecutions, eq(aiToolExecutions.turnId, aiTurns.id)).where(and(eq(aiTurns.id, input.turnId),
+        eq(aiTurns.orgId, input.organizationId), eq(aiTurns.userId, input.userId), eq(aiTurns.conversationId, input.conversationId),
+        eq(aiTurns.mode, 'model_driven_v1'), eq(aiTurns.promptVersion, 'model-driven-v1'))).limit(1);
+    return row?.tool === null;
   }
 
   async updateConversation(input: AssistantScope & { conversationId: string; patch: { title?: string; status?: "active" | "archived" } }): Promise<AssistantConversationRecord | null> {
@@ -218,6 +294,8 @@ export class DrizzleAssistantRepository implements AssistantRepository {
     correlationId: string;
     status?: "responded" | "failed";
     structuredCards?: AssistantStructuredCard[];
+    cleanEvidence?: AssistantMessageRecord["cleanEvidence"];
+    beforeCreateLocked?: () => Promise<boolean>;
     initialTitle?: string;
     provider?: string | null;
     model?: string | null;
@@ -237,7 +315,6 @@ export class DrizzleAssistantRepository implements AssistantRepository {
       coreResultSucceeded?: boolean;
       operationalMetadata?: { resourceTypes: readonly string[]; resultCount: number; depth?: number; truncated?: boolean };
     }>;
-    materialTaskTransition?: MaterialTaskTransition;
   }): Promise<AssistantTurnResult | null> {
     let persistenceStage = "load_conversation";
     const created = await db.transaction(async (tx) => {
@@ -253,6 +330,7 @@ export class DrizzleAssistantRepository implements AssistantRepository {
       // (conversation_id, sequence) unique key.
       persistenceStage = "lock_conversation_sequence";
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${conversation.id}))`);
+      if (input.beforeCreateLocked && !await input.beforeCreateLocked()) return null;
       if (input.clientRequestId) {
         const [existing] = await tx.select({ id: aiTurns.id }).from(aiTurns).where(and(
           eq(aiTurns.orgId, input.organizationId), eq(aiTurns.conversationId, conversation.id),
@@ -260,37 +338,6 @@ export class DrizzleAssistantRepository implements AssistantRepository {
         )).limit(1);
         if (existing) return { existingTurnId: existing.id };
       }
-
-      if (input.materialTaskTransition) {
-        persistenceStage = "material_task_transition";
-        const { taskId, expectedQuestion, patch } = input.materialTaskTransition;
-        if (expectedQuestion) {
-          const [latest] = await tx.select({ content: aiMessages.content, correlationId: aiMessages.correlationId })
-            .from(aiMessages).where(and(
-              eq(aiMessages.orgId, input.organizationId), eq(aiMessages.conversationId, conversation.id), eq(aiMessages.role, "assistant"),
-            )).orderBy(desc(aiMessages.sequence)).limit(1);
-          if (latest?.content !== expectedQuestion.content || latest.correlationId !== expectedQuestion.correlationId) {
-            throw Object.assign(new Error("Material question changed before the turn was saved."), { code: "MATERIAL_TASK_TRANSITION_STALE" });
-          }
-        }
-        const expected = expectedQuestion
-          ? and(
-              sql`${aiOperatorTasks.semanticChanges} -> ${MATERIAL_REVIEW_KEY} ->> 'questionId' = ${expectedQuestion.questionId}`,
-              sql`${aiOperatorTasks.semanticChanges} -> ${MATERIAL_REVIEW_KEY} ->> 'version' = ${String(expectedQuestion.version)}`,
-            )
-          : sql`(${aiOperatorTasks.semanticChanges} -> ${MATERIAL_REVIEW_KEY} IS NULL OR ${aiOperatorTasks.semanticChanges} -> ${MATERIAL_REVIEW_KEY} = 'null'::jsonb)`;
-        const [updated] = await tx.update(aiOperatorTasks).set({
-          ...patch,
-          ...(patch.status === "completed" || patch.status === "abandoned" ? { completedAt: new Date() } : {}),
-          updatedAt: new Date(),
-        }).where(and(
-          eq(aiOperatorTasks.id, taskId), eq(aiOperatorTasks.orgId, input.organizationId),
-          eq(aiOperatorTasks.userId, input.userId), eq(aiOperatorTasks.conversationId, conversation.id),
-          eq(aiOperatorTasks.status, "active"), expected,
-        )).returning({ id: aiOperatorTasks.id });
-        if (!updated) throw Object.assign(new Error("Material question changed before the turn was saved."), { code: "MATERIAL_TASK_TRANSITION_STALE" });
-      }
-
       const now = new Date();
       persistenceStage = "insert_turn";
       const [turn] = await tx
@@ -304,8 +351,8 @@ export class DrizzleAssistantRepository implements AssistantRepository {
           correlationId: input.correlationId,
           provider: input.provider ?? null,
           model: input.model ?? null,
-          mode: input.mode ?? "stage_2_read_only",
-          promptVersion: input.promptVersion ?? "assistant-stage-2-planner-v1",
+          mode: input.mode ?? "model_driven_v1",
+          promptVersion: input.promptVersion ?? "model-driven-v1",
           errorCode: input.errorCode ?? null,
           errorMessage: input.errorMessage ?? null,
           startedAt: now,
@@ -335,6 +382,10 @@ export class DrizzleAssistantRepository implements AssistantRepository {
         })
         .returning();
       persistenceStage = "insert_assistant_message";
+      const proposals = (input.structuredCards ?? []).map(card => ({...card}));
+      await linkRevisedDocumentDrafts(tx, proposals, input);
+      const cards = bindNativeReviewCards(proposals, { ...input, turnId: turn.id });
+      const review = cards.find(card => card.kind === 'action_proposal' && card.plan?.action === 'native.reviewed_operation');
       const [assistantMessage] = await tx
         .insert(aiMessages)
         .values({
@@ -344,8 +395,9 @@ export class DrizzleAssistantRepository implements AssistantRepository {
           actorUserId: input.actor.userId,
           role: "assistant",
           sequence: nextSequence + 1,
-          content: input.response,
-          structuredCards: input.structuredCards ?? [],
+          content: (review?.kind === 'action_proposal' && summarizeSavedNativeProposal(review.plan)) || input.response,
+          structuredCards: cards,
+          operatorEvidence: input.cleanEvidence,
           provider: input.provider ?? null,
           model: input.model ?? null,
           correlationId: input.correlationId,
@@ -385,7 +437,7 @@ export class DrizzleAssistantRepository implements AssistantRepository {
           ...(nextSequence === 1 && conversation.title === "New conversation" && input.initialTitle
             ? { title: input.initialTitle }
             : {}),
-          lastMessagePreview: input.response.slice(0, 240),
+          lastMessagePreview: null,
           lastActivityAt: now,
           updatedAt: now,
         })
@@ -476,73 +528,5 @@ export class DrizzleAssistantRepository implements AssistantRepository {
     };
   }
 
-  /** Writes the resumed assistant output and marks the already-claimed report
-   * resolution complete in the same transaction. It intentionally does not
-   * insert another user message. */
-  async createReportResolutionContinuation(input: AssistantScope & {
-    resolutionId: string;
-    actor: { userId: string; email: string | null; ipAddress: string | null; userAgent: string | null };
-    plan: unknown; context: AssistantContextEnvelope; response: string; structuredCards: AssistantStructuredCard[];
-    correlationId: string; provider: string | null; model: string | null;
-    toolExecutions: Array<{ toolName: string; toolVersion: string; status: "succeeded" | "failed" | "disabled"; errorCode?: string; auditStatus: string; durationMs: number; failureCategory?: string; failingStep?: string; coreResultSucceeded?: boolean; operationalMetadata?: { resourceTypes: readonly string[]; resultCount: number; depth?: number; truncated?: boolean } }>;
-  }): Promise<AssistantTurnResult | null> {
-    const created = await db.transaction(async (tx) => {
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${input.resolutionId}))`);
-      const [resolution] = await tx.select().from(aiReportEntityResolutions).where(and(
-        eq(aiReportEntityResolutions.id, input.resolutionId), eq(aiReportEntityResolutions.organizationId, input.organizationId),
-        eq(aiReportEntityResolutions.userId, input.userId), eq(aiReportEntityResolutions.status, "resuming"),
-      )).limit(1);
-      if (!resolution) return null;
-      const [conversation] = await tx.select().from(aiConversations).where(and(
-        eq(aiConversations.id, resolution.conversationId), eq(aiConversations.orgId, input.organizationId),
-        eq(aiConversations.userId, input.userId),
-      )).limit(1);
-      if (!conversation) return null;
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${conversation.id}))`);
-      const now = new Date();
-      const [turn] = await tx.insert(aiTurns).values({
-        orgId: input.organizationId, conversationId: conversation.id, userId: input.userId, status: "responded",
-        correlationId: input.correlationId, provider: input.provider, model: input.model,
-        mode: "stage_8_2_persisted_analytical_continuation", promptVersion: "assistant-stage-8.2-continuation-v1",
-        startedAt: now, completedAt: now,
-      }).returning();
-      if (!turn) throw new Error("Failed to create report continuation turn.");
-      const [sequenceRow] = await tx.select({ sequence: sql<number>`coalesce(max(${aiMessages.sequence}), 0)` })
-        .from(aiMessages).where(and(eq(aiMessages.orgId, input.organizationId), eq(aiMessages.conversationId, conversation.id)));
-      const [assistantMessage] = await tx.insert(aiMessages).values({
-        orgId: input.organizationId, conversationId: conversation.id, turnId: turn.id, actorUserId: input.actor.userId,
-        role: "assistant", sequence: Number(sequenceRow?.sequence ?? 0) + 1, content: input.response,
-        structuredCards: input.structuredCards, provider: input.provider, model: input.model, correlationId: input.correlationId,
-      }).returning();
-      if (!assistantMessage) throw new Error("Failed to create report continuation message.");
-      const contextJson = JSON.stringify(input.context);
-      await tx.insert(aiContextSnapshots).values({
-        orgId: input.organizationId, conversationId: conversation.id, turnId: turn.id, userId: input.userId,
-        contextVersion: input.context.contextVersion, sanitizedContext: input.context, contextHash: hash(contextJson),
-        capturedAt: new Date(input.context.capturedAt),
-      });
-      const [completed] = await tx.update(aiReportEntityResolutions).set({
-        status: "resumed", version: resolution.version + 1, resumedAt: now, updatedAt: now,
-        continuationResultReference: turn.id,
-        continuationResultJson: { turnId: turn.id, correlationId: turn.correlationId },
-      }).where(and(eq(aiReportEntityResolutions.id, resolution.id), eq(aiReportEntityResolutions.status, "resuming"),
-        eq(aiReportEntityResolutions.version, resolution.version))).returning();
-      if (!completed) throw new Error("Report resolution continuation claim was lost.");
-      await tx.update(aiConversations).set({ lastMessagePreview: input.response.slice(0, 240), lastActivityAt: now, updatedAt: now })
-        .where(eq(aiConversations.id, conversation.id));
-      const [sourceUserMessage] = await tx.select().from(aiMessages).where(and(
-        eq(aiMessages.turnId, resolution.sourceTurnId), eq(aiMessages.role, "user"),
-      )).orderBy(asc(aiMessages.sequence)).limit(1);
-      return { turn, assistantMessage, sourceUserMessage };
-    });
-    if (!created) return null;
-    const conversation = await this.getConversation({ organizationId: input.organizationId, userId: input.userId, conversationId: created.turn.conversationId });
-    if (!conversation) return null;
-    const assistantMessage = toMessage(created.assistantMessage);
-    return {
-      turnId: created.turn.id, correlationId: created.turn.correlationId, status: "responded", conversation,
-      userMessage: created.sourceUserMessage ? toMessage(created.sourceUserMessage) : assistantMessage,
-      assistantMessage,
-    };
-  }
+
 }

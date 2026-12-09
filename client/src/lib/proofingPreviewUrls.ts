@@ -52,6 +52,16 @@ export function shouldFetchStaffPreviewAsBlob(value?: string | null) {
   }
 }
 
+// Persisted proof metadata can still point to a key-only browser URL. Prefer
+// the current record route when available, without extracting or replaying keys.
+export function preferredProofAccess(authenticated?: string | null, canonical?: string | null) {
+  if (authenticated && canonical) {
+    const url = normalizeStaffProofFileUrl(authenticated);
+    if (url?.startsWith('/api/objects/download?') && new URLSearchParams(url.split('?')[1]).has('key')) return canonical;
+  }
+  return authenticated || canonical || null;
+}
+
 export function getStaffProofPreviewUrl(file: ProofPreviewFileLike | null | undefined, isPdf: boolean) {
   if (!file) return null;
 

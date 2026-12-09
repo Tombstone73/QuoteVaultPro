@@ -3,6 +3,8 @@ import { and, desc, eq } from "drizzle-orm";
 import { isFinancialPaymentHistory } from "@shared/financialPaymentHistory";
 import { manualPaymentMethodSchema, payments, users } from "@shared/schema";
 import { db } from "../db";
+import { z } from 'zod';
+import { defineStaffRead, staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
 import { getInvoiceWithRelations } from "../invoicesService";
 import { normalizePaymentListSort, type PaymentDatePreset } from "../services/paymentListService";
 import { listPaymentReceipts, readInvoicePaymentReceiptLinks, readPaymentReceipt } from "../services/paymentReceiptHistoryService";
@@ -13,6 +15,29 @@ export function registerPaymentHistoryRoutes(app: Express, deps: {
   getRequestOrganizationId: (req: Request) => string | undefined;
 }) {
   const { isAuthenticated, tenantContext, getRequestOrganizationId } = deps;
+  const operations = staffOperationsFor(app);
+  operations.register(defineStaffRead({
+    id: 'payments.listReceipts', description: 'List organization payment receipts with collection totals and pagination.',
+    transports: [{ method: 'GET', path: '/api/payments' }],
+    input: z.object({ datePreset: z.enum(['today','this-week','this-month','custom','all']).optional(),
+      dateFrom: z.string().optional(), dateTo: z.string().optional(), customerId: z.string().optional(),
+      method: manualPaymentMethodSchema.optional(), search: z.string().optional(),
+      sortBy: z.enum(['paymentDate','customer','invoiceNumber','orderNumber','jobName','method','reference','amount']).optional(),
+      sortDir: z.enum(['asc','desc']).optional(), page: z.number().int().positive().optional(), pageSize: z.number().int().min(1).max(200).optional(),
+    }).strict(), available: () => true, authorize: () => {},
+    read: (actor, input) => listPaymentReceipts({ ...input, organizationId: actor.organizationId }),
+  }));
+  operations.register(defineStaffRead({
+    id: 'payments.receipt', description: 'Read an organization receipt, optionally constrained to an invoice.',
+    transports: [{ method: 'GET', path: '/api/payments/receipts/:id' }],
+    input: z.object({ receiptId: z.string().regex(/^(batch|advance|payment)-[A-Za-z0-9_-]{1,128}$/), invoiceId: z.string().min(1).max(128).optional() }).strict(),
+    available: () => true, authorize: () => {},
+    async read(actor, { receiptId, invoiceId }) {
+      const receipt = await readPaymentReceipt(actor.organizationId, receiptId, invoiceId);
+      if (!receipt) throw new StaffOperationError(404, 'Payment receipt unavailable');
+      return receipt;
+    },
+  }));
 
   // ------------------------------------------------------------
   // Payments list (organization-scoped canonical collections view)
@@ -29,8 +54,7 @@ export function registerPaymentHistoryRoutes(app: Express, deps: {
       const method = String(req.query.method || '').trim();
       if (method && !manualPaymentMethodSchema.safeParse(method).success) return res.status(400).json({ success: false, error: 'Invalid payment method' });
 
-      const data = await listPaymentReceipts({
-        organizationId,
+      const data = await operations.read('payments.listReceipts', staffActorFromRequest(req), {
         datePreset,
         dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom : undefined,
         dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo : undefined,
@@ -44,6 +68,7 @@ export function registerPaymentHistoryRoutes(app: Express, deps: {
       });
       return res.json({ success: true, data });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, error: error.message });
       console.error('Error fetching payments list:', error);
       return res.status(500).json({ success: false, error: 'Failed to fetch payments' });
     }
@@ -60,10 +85,10 @@ export function registerPaymentHistoryRoutes(app: Express, deps: {
         (invoiceId !== undefined && (typeof invoiceId !== 'string' || !invoiceId || invoiceId.length > 128))) {
         return res.status(404).json({ success: false, error: 'Payment receipt unavailable' });
       }
-      const data = await readPaymentReceipt(organizationId, receiptId, invoiceId);
-      if (!data) return res.status(404).json({ success: false, error: 'Payment receipt unavailable' });
+      const data = await operations.read('payments.receipt', staffActorFromRequest(req), { receiptId, invoiceId });
       return res.json({ success: true, data });
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, error: error.message });
       console.error('Error fetching payment receipt:', error);
       return res.status(500).json({ success: false, error: 'Failed to fetch payment receipt' });
     }
@@ -72,15 +97,14 @@ export function registerPaymentHistoryRoutes(app: Express, deps: {
   // ------------------------------------------------------------
   // Payments list (invoice-scoped, tenant-scoped)
   // ------------------------------------------------------------
-  app.get('/api/invoices/:id/payments', isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel) return res.status(404).json({ error: 'Invoice not found' });
-      const inv: any = rel.invoice;
-      if (inv.organizationId !== organizationId) return res.status(404).json({ error: 'Invoice not found' });
+  operations.register(defineStaffRead({
+    id: 'payments.invoiceHistory', description: 'Read the posted financial payment history and receipt links for an invoice.',
+    transports: [{ method: 'GET', path: '/api/invoices/:id/payments' }],
+    input: z.object({ invoiceId: z.string().min(1).max(128) }).strict(), available: () => true, authorize: () => {},
+    async read({ organizationId }, { invoiceId }) {
+      const rel = await getInvoiceWithRelations(invoiceId, organizationId);
+      if (!rel || rel.invoice.organizationId !== organizationId) throw new StaffOperationError(404, 'Invoice not found');
+      const inv = rel.invoice;
 
       const rows = await db
         .select({
@@ -97,7 +121,7 @@ export function registerPaymentHistoryRoutes(app: Express, deps: {
         console.error('Error resolving Invoice payment receipts:', error);
         return undefined;
       }) : undefined;
-      const data = visible.map(r => {
+      return visible.map(r => {
         const u = r.createdBy;
         const name = u ? `${u.firstName || ''} ${u.lastName || ''}`.trim() : '';
         return {
@@ -113,8 +137,15 @@ export function registerPaymentHistoryRoutes(app: Express, deps: {
         };
       });
 
+    },
+  }));
+  app.get('/api/invoices/:id/payments', isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!getRequestOrganizationId(req)) return res.status(500).json({ error: 'Missing organization context' });
+      const data = await operations.read('payments.invoiceHistory', staffActorFromRequest(req), { invoiceId: req.params.id });
       return res.json({ success: true, data });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error('Error fetching invoice payments:', error);
       return res.status(500).json({ error: error.message || 'Failed to fetch payments' });
     }

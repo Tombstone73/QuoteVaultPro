@@ -13,7 +13,8 @@ process.env.MIGRATION_DATABASE_URL = url;
 process.env.DIRECT_DATABASE_URL = url;
 
 beforeAll(async () => {
-  const pool = new Pool({ connectionString: url });
+  const limits=target.pathname==='/ph_customer_semantics_test'?{connectionTimeoutMillis:3000,statement_timeout:10000,lock_timeout:3000,query_timeout:12000}:{};
+  const pool = new Pool({connectionString:url,...limits});
   try {
     const { rows } = await pool.query(`
       SELECT current_database() AS database_name,

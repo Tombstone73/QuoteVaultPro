@@ -9,6 +9,14 @@ import { organizations, users, customers, products, orders, orderLineItems, prod
 import { canonicalProductionOperations } from '../services/canonicalProductionOperations';
 import { recordProductionRunOutcome, transitionProductionRun } from '../services/productionRunService';
 import { completeProductionJobWorkflow, registerProductionJobsRoutes, updateProductionJobStatusWorkflow } from '../routes/productionJobs.routes';
+import { staffOperationsFor } from '../operations';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { orderStatusPills, orderStatusEvents, invoiceEmailDeliveryJobs, inventoryReservations, inventoryAdjustments, materials, userOrganizations, organizationAiSettings } from '@shared/schema';
+import { statusNotificationRulesSchema } from '@shared/statusNotifications';
+import { seedDefaultPillsForOrg } from '../services/orderStatusPillService';
+import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
+import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
+import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
 
 const org=randomUUID(), otherOrg=randomUUID(), actor=randomUUID();
 let customer:string, product:string, runNumber=0;
@@ -23,7 +31,8 @@ beforeAll(async()=>{
   const auth=(req:any,_res:any,next:any)=>{req.organizationId=org;req.orgRole='admin';req.user={id:actor,role:'admin'};next();};
   const {registerPrepressQueueRoutes}=await import('../routes/prepress.routes');
   registerPrepressQueueRoutes(app,{isAuthenticated:auth,tenantContext:auth,isAdminOrOwner:auth,assertInternalUser:()=>true});
-  registerProductionJobsRoutes(app,{isAuthenticated:auth,tenantContext:auth,isAdminOrOwner:auth,assertInternalUser:()=>true});
+  registerProductionJobsRoutes(app, { isAuthenticated: auth, tenantContext: auth, isAdminOrOwner: auth, assertInternalUser: () => true });
+  registerAssistantExecutionRoutes(app, { isAuthenticated: auth, tenantContext: auth });
 },120000);
 afterAll(async()=>{await pool.end();});
 
@@ -38,6 +47,104 @@ async function fixture(sibling=false,station='roll') {
   return {order,line,job,run,member,siblingId};
 }
 type Fixture=Awaited<ReturnType<typeof fixture>>;
+test('native job contracts share queue, actor, tenant, transaction and transition behavior with staff routes', async () => {
+  const f = await fixture();
+  const registry = staffOperationsFor(app);
+  const who = { userId: actor, organizationId: org, organizationRole: 'admin', permissions: [] };
+  const input = { jobId: f.job.id };
+  const execute = (id: string, identity = who) => withOperationalEventScope(() =>
+    db.transaction(tx => registry.execute(`production.jobs.${id}`, identity, input, tx)));
+  await expect(execute('pause')).rejects.toMatchObject({ code: 'PRODUCTION_ACTIVE_RUN' });
+  await expect(execute('pause', { ...who, organizationId: otherOrg })).rejects.toMatchObject({ statusCode: 404 });
+  await expect(execute('pause', { ...who, organizationRole: '' })).rejects.toMatchObject({ status: 403 });
+  expect(await registry.inspect('production.jobs.complete', who)).toMatchObject({ kind: 'protected' });
+  await db.delete(productionRunMembers).where(eq(productionRunMembers.id, f.member.id));
+  await db.update(productionJobs).set({ status: 'queued', startedAt: null }).where(eq(productionJobs.id, f.job.id));
+  const path = `/api/production/jobs/${f.job.id}`;
+  await request(app).post(`${path}/complete`).send({}).expect(400);
+  expect((await request(app).post(`${path}/start`).send({ actorUserId: otherOrg }).expect(200)).body.data.status).toBe('in_progress');
+  await expect(withOperationalEventScope(() => db.transaction(async tx => {
+    await registry.execute('production.jobs.pause', who, input, tx);
+    throw new Error('rollback check');
+  }))).rejects.toThrow('rollback check');
+  expect((await db.select().from(productionJobs).where(eq(productionJobs.id, f.job.id)))[0]).toMatchObject({ status: 'in_progress' });
+  expect(await db.select().from(productionEvents).where(eq(productionEvents.productionJobId, f.job.id))).toEqual([expect.objectContaining({ type: 'timer_started', actorUserId: actor })]);
+  expect((await request(app).post(`${path}/stop`).send({}).expect(200)).body.data.status).toBe('paused');
+  const queue = await request(app).get('/api/production/jobs').query({ orderId: f.order.id, status: 'paused' }).expect(200);
+  expect(queue.body.data).toEqual([expect.objectContaining({ id: f.job.id, status: 'paused' })]);
+  expect((await request(app).post(`${path}/complete`).send({}).expect(200)).body.data.status).toBe('done');
+  const restored = await request(app).post(`/api/production-jobs/${f.job.id}/undo-complete`).send({ reason: 'station correction' }).expect(200);
+  expect(restored.body.data.job).toMatchObject({ status: 'paused', restoredByUserId: actor, restoreReason: 'station correction' });
+  expect(restored.body.data.canceledFulfillmentJobIds).toHaveLength(1);
+  await request(app).post(`${path}/undo-complete`).send({}).expect(409);
+});
+test('human confirmation binds material usage, route and undo successor; native and confirmed completion enqueue once', async () => {
+  await db.insert(userOrganizations).values({ organizationId: org, userId: actor, role: 'admin' });
+  await db.insert(organizationAiSettings).values({ orgId: org, mode: 'printershero_managed', isEnabled: true, assistantEnabled: true });
+  await seedDefaultPillsForOrg(org);
+  await db.update(orderStatusPills).set({notificationRules: statusNotificationRulesSchema.parse({staff_email: {enabled:true, template:'staff_status', delaySeconds:37}})})
+    .where(and(eq(orderStatusPills.organizationId, org), eq(orderStatusPills.key, 'fulfillment')));
+  const registry = staffOperationsFor(app), gateway = createCleanCapabilityGateway({vision:false, staffOperations:registry});
+  const who = {userId:actor, organizationId:org, organizationRole:'admin', permissions:['assistant.internal_staff']};
+  for (const confirmed of [false,true]) {
+    const f = await fixture();
+    const input = { jobId:f.job.id }, base = `/api/production/jobs/${f.job.id}`;
+    const review = (action:string) => dispatchNativeGoFixture(app,gateway,who,`production.jobs.${action}`,input);
+    await db.delete(productionRunMembers).where(eq(productionRunMembers.id,f.member.id));
+    await db.update(productionJobs).set({status:'queued',startedAt:null}).where(eq(productionJobs.id,f.job.id));
+    if (confirmed) { const start = await review('start'); await start.go().expect(200); await start.go().expect(200); }
+    else await request(app).post(`${base}/start`).send({}).expect(200);
+    const [material] = await db.insert(materials).values({ organizationId:org, name:'Synthetic substrate', sku:randomUUID(), type:'sheet',materialForm:'sheet',inventoryUnit:'sheet',costPerUnit:'1',stockQuantity:'10' }).returning();
+    const [reserved] = await db.insert(inventoryReservations).values({organizationId:org,orderId:f.order.id,orderLineItemId:f.line.id,
+      sourceType:'PBV2_MATERIAL',sourceKey:material.id,uom:'sheet',qty:'2',createdByUserId:actor}).returning();
+    const deliveries = () => db.select().from(invoiceEmailDeliveryJobs).where(eq(invoiceEmailDeliveryJobs.statusOrderId, f.order.id));
+    const adjustments = () => db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId, material.id));
+    const orderEvents = () => db.select().from(orderStatusEvents).where(eq(orderStatusEvents.orderId, f.order.id));
+    if (confirmed) {
+      await expect(registry.preview('production.jobs.complete',{...who,organizationId:otherOrg},input)).rejects.toMatchObject({status:404});
+      const stale = await review('complete');
+      await db.update(inventoryReservations).set({qty:'3'}).where(eq(inventoryReservations.id,reserved.id));
+      await stale.go().expect(409);
+      const routeStale = await review('complete');
+      const [step] = await db.update(productionStationSteps).set({ triggers: [{type:'on_complete_route',config:{stationKey:'roll',stepKey:'finish'}}] }).where(and(eq(productionStationSteps.organizationId,org),eq(productionStationSteps.stationKey,'roll'))).returning();
+      await routeStale.go().expect(409);
+      await db.update(productionStationSteps).set({ triggers: [{type:'on_complete_route',config:{stationKey:'fulfillment',stepKey:'fulfillment'}}] }).where(eq(productionStationSteps.id,step.id));
+      const valid = await review('complete');
+      expect(JSON.stringify(valid.plan)).toContain(material.id);
+      expect(await adjustments()).toHaveLength(0);
+      expect(await deliveries()).toHaveLength(0);
+      await valid.go().expect(200); await valid.go().expect(200);
+    } else {
+      // The same transaction runs to completion, including notification enqueue,
+      // but neither a second connection nor a later worker can see rolled-back effects.
+      await expect(withOperationalEventScope(() => db.transaction(async tx => {
+        await registry.execute('production.jobs.complete',who,input,tx);
+        expect(await deliveries()).toHaveLength(0);
+        expect(await tx.select().from(invoiceEmailDeliveryJobs).where(eq(invoiceEmailDeliveryJobs.statusOrderId,f.order.id))).toHaveLength(1);
+        throw new Error('abort completed transaction');
+      }))).rejects.toThrow('abort completed transaction');
+      expect(await adjustments()).toHaveLength(0); expect(await orderEvents()).toHaveLength(0);
+      await request(app).post(`${base}/complete`).send({}).expect(200); await request(app).post(`${base}/complete`).send({}).expect(200);
+    }
+    const [event] = await orderEvents();
+    expect(await orderEvents()).toHaveLength(1);
+    expect(event).toMatchObject({notificationEvaluated:true, changedByUserId:actor, toStatusKey:'fulfillment'});
+    expect(await deliveries()).toEqual([expect.objectContaining({statusEventId:event.id,deliveryType:'order_status',status:'queued'})]);
+    expect((await adjustments()).map(row=>Number(row.quantityChange))).toEqual([confirmed ? -3 : -2]);
+    const [successor] = await db.select().from(productionJobs).where(and(eq(productionJobs.lineItemId,f.line.id),eq(productionJobs.stationKey,'fulfillment')));
+    expect(successor.status).toBe('queued');
+    if (confirmed) {
+      const stale = await review('undo');
+      await db.update(productionJobs).set({status:'in_progress'}).where(eq(productionJobs.id,successor.id));
+      await stale.go().expect(409);
+      const valid = await review('undo');
+      expect(JSON.stringify(valid.plan)).toContain(successor.id);
+      await valid.go().expect(200); await valid.go().expect(200);
+      expect((await db.select().from(productionJobs).where(eq(productionJobs.id,successor.id)))[0].status).toBe('canceled');
+      expect((await db.select().from(productionJobs).where(eq(productionJobs.id,f.job.id)))[0].status).toBe('in_progress');
+    }
+  }
+});
 const outcome=(f:Fixture,successfulQuantity:number,key=randomUUID(),organizationId=org)=>recordProductionRunOutcome({organizationId,runId:f.run.id,actorUserId:actor,idempotencyKey:key,members:[{memberId:f.member.id,successfulQuantity}]});
 const savedMember=async(f:Fixture)=>(await db.select().from(productionRunMembers).where(eq(productionRunMembers.id,f.member.id)))[0];
 const events=async(f:Fixture)=>(await db.select().from(productionEvents).where(eq(productionEvents.productionJobId,f.job.id))).filter(row=>(row.payload as any)?.eventType==='production_run_member_outcome_recorded');

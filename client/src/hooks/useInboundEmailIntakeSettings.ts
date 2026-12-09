@@ -379,7 +379,7 @@ export function useStartInboundGmailMailboxOAuth() {
   return useMutation({
     mutationFn: async (reconnectMailboxId?: string | null) => {
       const query = reconnectMailboxId ? `?reconnectMailboxId=${encodeURIComponent(reconnectMailboxId)}` : "";
-      const response = await apiFetch(`/api/inbound-orders/email/mailboxes/gmail/start${query}`);
+      const response = await apiFetch(`/api/inbound-orders/email/mailboxes/gmail/start${query}`, {headers:{'X-PH-Gmail-Consent':'start'}});
       const payload = await response.json().catch(() => ({})) as { success?: boolean; message?: string; data?: { url?: string } };
       if (!response.ok || payload.success === false || !payload.data?.url) {
         throw new Error(payload.message || "Failed to start inbound Gmail connection");
@@ -405,6 +405,7 @@ export function usePullLatestInboundEmails() {
           data: payload.data,
         });
       }
+      if(response.status===202 && (payload.data as {pending?:boolean})?.pending===true)return {pending:true as const};
       const parsed = inboundEmailPullResultSchema.safeParse(payload.data);
       if (!parsed.success) {
         throw new Error("Inbound email pull returned an invalid response.");

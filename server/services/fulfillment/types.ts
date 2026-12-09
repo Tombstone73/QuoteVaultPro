@@ -123,6 +123,7 @@ export interface FulfillmentDetailDto extends QueueRowDto {
     artwork: Array<{
       id: string;
       relationshipId?: string;
+      supersedesArtworkId?: string | null;
       sizeBytes?: number | null;
       previewStatus?: 'ready' | 'pending' | 'failed' | null;
       previewError?: string | null;

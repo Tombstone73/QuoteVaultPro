@@ -12,11 +12,12 @@ import {
 import {
   AssistantAnalyticsReportingRepository,
   type AssistantAnalyticsCustomerRecord,
-  type AssistantAnalyticsDateWindow,
   type AnalyticsGrouping,
   type AnalyticsRankingMetric,
 } from "../../storage/assistantAnalyticsReporting.repo";
-import type { AssistantToolAdapters, AssistantTrustedToolContext } from "./toolRegistry";
+import type { AssistantToolAdapter, AssistantToolAdapters, AssistantTrustedToolContext } from "./toolRegistry";
+import { analyticsDateWindow } from '../reporting/calendarWindow';
+export { analyticsDateWindow, analyticsLocalMidnightToUtc } from '../reporting/calendarWindow';
 
 type ResolveInput = z.infer<typeof analyticsResolveCustomerInputSchema>;
 type CustomerProductSalesInput = z.infer<typeof analyticsCustomerProductSalesInputSchema>;
@@ -39,43 +40,6 @@ function validTimezone(value: string | null | undefined): string {
   } catch {
     return FALLBACK_TIMEZONE;
   }
-}
-
-function zonedParts(date: Date, timezone: string) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(date);
-  const part = (name: string) => Number(parts.find((item) => item.type === name)?.value ?? 0);
-  return { year: part("year"), month: part("month"), day: part("day"), hour: part("hour"), minute: part("minute"), second: part("second") };
-}
-
-/** Convert a tenant-calendar midnight to UTC without relying on the server
- * process timezone. The second offset pass handles DST transitions. */
-export function analyticsLocalMidnightToUtc(year: number, month: number, day: number, timezone: string): Date {
-  const candidate = Date.UTC(year, month - 1, day);
-  const initial = zonedParts(new Date(candidate), timezone);
-  const observed = Date.UTC(initial.year, initial.month - 1, initial.day, initial.hour, initial.minute, initial.second);
-  const adjusted = candidate - (observed - candidate);
-  const final = zonedParts(new Date(adjusted), timezone);
-  const finalObserved = Date.UTC(final.year, final.month - 1, final.day, final.hour, final.minute, final.second);
-  return new Date(adjusted - (finalObserved - candidate));
-}
-
-export function analyticsDateWindow(start: string, end: string, timezone: string): AssistantAnalyticsDateWindow {
-  const [startYear, startMonth, startDay] = start.split("-").map(Number);
-  const [endYear, endMonth, endDay] = end.split("-").map(Number);
-  const dayAfterEnd = new Date(Date.UTC(endYear, endMonth - 1, endDay + 1));
-  return {
-    start: analyticsLocalMidnightToUtc(startYear, startMonth, startDay, timezone),
-    endExclusive: analyticsLocalMidnightToUtc(dayAfterEnd.getUTCFullYear(), dayAfterEnd.getUTCMonth() + 1, dayAfterEnd.getUTCDate(), timezone),
-  };
 }
 
 function iso(value: Date | string | null): string | null {
@@ -138,30 +102,6 @@ export function createAssistantAnalyticsReportingToolAdapters(
   const timezoneFor = async (organizationId: string) => validTimezone(
     ("getOrganizationTimezone" in repository ? await repository.getOrganizationTimezone(organizationId) : null) ?? deps.timezone,
   );
-
-  const resolve = async (rawInput: unknown, context: AssistantTrustedToolContext) => {
-    const input = analyticsResolveCustomerInputSchema.parse(rawInput) as ResolveInput;
-    const capturedAt = now().toISOString();
-    const resolution = await repository.resolveCustomer(context.scope.organizationId, input.query);
-    if (resolution.confidence === "none") return { status: "not_found" as const, data: null, warning: alternativesWarning(input.query, []) };
-    const data = analyticsResolveCustomerResultSchema.parse({
-      customer: resolution.customer ? {
-        ...resolvedCustomerData(resolution.customer),
-      } : null,
-      alternatives: resolution.alternatives.map(resolvedCustomerData),
-      confidence: resolution.confidence,
-    });
-    const sourceLinks = [
-      ...(resolution.customer ? [customerSource(resolution.customer, capturedAt)] : []),
-      ...resolution.alternatives.map((customer) => customerSource(customer, capturedAt)),
-    ].slice(0, 10);
-    return {
-      status: resolution.confidence === "exact" ? "succeeded" as const : "partial" as const,
-      data,
-      provenance: { sourceLinks, freshness: { capturedAt } },
-      ...(resolution.confidence === "ambiguous" ? { warning: alternativesWarning(input.query, resolution.alternatives) } : {}),
-    };
-  };
 
   const customerProductSales = async (rawInput: unknown, context: AssistantTrustedToolContext) => {
     const input = analyticsCustomerProductSalesInputSchema.parse(rawInput) as CustomerProductSalesInput;
@@ -243,7 +183,7 @@ export function createAssistantAnalyticsReportingToolAdapters(
       customer: resolvedCustomerData(customer),
       dateRange: input.dateRange,
       totalOrderValueCents: orders.reduce((total, order) => total + order.orderTotalCents, 0),
-      orders: orders.map((order) => ({
+      orders: orders.map(({ matchingOrders, matchingOrderValueCents, ...order }) => ({
         ...order,
         orderDate: iso(order.orderDate),
         sourceLink: { label: order.orderNumber, href: `/orders/${order.orderId}` },
@@ -284,12 +224,41 @@ export function createAssistantAnalyticsReportingToolAdapters(
         return { status: "succeeded", data, provenance: { sourceLinks: [customerSource(customer, capturedAt), { label: "Accounts Receivable", href: "/reports/accounts-receivable", capturedAt }], freshness: { capturedAt } } };
       },
     },
-    "analytics.resolve_customer": { execute: resolve },
+    "analytics.resolve_customer": createAssistantCustomerResolutionTool({ repository, now }),
     "analytics.customer_product_sales": { execute: customerProductSales },
     // The allowlist entry is owned by the central registry; this adapter cannot
     // become callable until it is registered with the same finance-read policy.
     "analytics.customer_uninvoiced_orders": { execute: customerUninvoicedOrders },
   } as AssistantToolAdapters;
+}
+
+export function createAssistantCustomerResolutionTool(deps: {
+  repository?: Pick<AssistantAnalyticsReportingRepository, "resolveCustomer">;
+  now?: () => Date;
+} = {}): AssistantToolAdapter<ResolveInput> {
+  const repository = deps.repository ?? new AssistantAnalyticsReportingRepository();
+  const now = deps.now ?? (() => new Date());
+  return { async execute(rawInput, context) {
+    const input = analyticsResolveCustomerInputSchema.parse(rawInput);
+    const capturedAt = now().toISOString();
+    const resolution = await repository.resolveCustomer(context.scope.organizationId, input.query);
+    if (resolution.confidence === "none") return { status: "not_found", data: null, warning: alternativesWarning(input.query, []) };
+    const data = analyticsResolveCustomerResultSchema.parse({
+      customer: resolution.customer ? resolvedCustomerData(resolution.customer) : null,
+      alternatives: resolution.alternatives.map(resolvedCustomerData),
+      confidence: resolution.confidence,
+    });
+    const sourceLinks = [
+      ...(resolution.customer ? [customerSource(resolution.customer, capturedAt)] : []),
+      ...resolution.alternatives.map((customer) => customerSource(customer, capturedAt)),
+    ].slice(0, 10);
+    return {
+      status: resolution.confidence === "exact" ? "succeeded" : "partial",
+      data,
+      provenance: { sourceLinks, freshness: { capturedAt } },
+      ...(resolution.confidence === "ambiguous" ? { warning: alternativesWarning(input.query, resolution.alternatives) } : {}),
+    };
+  } };
 }
 
 export { resolveExactCustomer };

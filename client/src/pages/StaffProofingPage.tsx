@@ -79,7 +79,7 @@ import {
   getProofVersionRecoveryStatusLabel,
   getProofVersionRecoveryStatusNote,
 } from "@/lib/proofingRecovery";
-import { getStaffProofDownloadUrl, getStaffProofPreviewUrl, shouldFetchStaffPreviewAsBlob } from "@/lib/proofingPreviewUrls";
+import { getStaffProofDownloadUrl, getStaffProofPreviewUrl, preferredProofAccess, shouldFetchStaffPreviewAsBlob } from "@/lib/proofingPreviewUrls";
 import { buildArtworkAccessUrl } from "@/lib/artworkAccess";
 import { buildProofingArtworkDisplayUrl, buildProofingArtworkThumbnailUrl } from "@/lib/proofingArtworkDisplay";
 import { getProofingQueueDueDate } from "@/lib/proofingQueueDueDate";
@@ -299,11 +299,11 @@ function getProofPreviewUrl(file: ProofFileRow | null | undefined) {
   const fileName = file.originalFilename || file.fileName || "Proof";
   const mimeType = file.mimeType || null;
   const isPdf = isPdfFile(mimeType, fileName);
-  return file.authenticatedUrl || buildArtworkAccessUrl(file.fileRecordId, "original") || getStaffProofPreviewUrl(file, isPdf) || (isPdf ? buildPdfViewUrl(file.objectPath) : null);
+  return preferredProofAccess(file.authenticatedUrl, buildArtworkAccessUrl(file.fileRecordId, "original")) || getStaffProofPreviewUrl(file, isPdf) || (isPdf ? buildPdfViewUrl(file.objectPath) : null);
 }
 
 function getDownloadUrl(file: ProofFileRow | null | undefined) {
-  return file?.authenticatedUrl || buildArtworkAccessUrl(file?.fileRecordId, "original") || getStaffProofDownloadUrl(file);
+  return preferredProofAccess(file?.authenticatedUrl, buildArtworkAccessUrl(file?.fileRecordId, "original")) || getStaffProofDownloadUrl(file);
 }
 
 function ProofingArtworkThumbnailImage({

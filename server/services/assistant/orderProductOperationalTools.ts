@@ -32,6 +32,14 @@ const identifierSchema = z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9:_-
 const isoDateSchema = z.string().datetime({ offset: true });
 const freshnessSchema = z.object({ retrievedAt: isoDateSchema }).strict();
 const sourceLinkSchema = assistantSourceLinkSchema;
+const orderSummaryCoverageSchema = z.object({
+  lineItems: z.enum(["complete", "partial", "unavailable"]),
+  production: z.enum(["complete", "partial", "unavailable"]),
+  invoices: z.enum(["complete", "partial", "unavailable"]),
+  artwork: z.literal("unavailable"),
+  proof: z.literal("unavailable"),
+  prepress: z.literal("unavailable"),
+}).strict();
 
 export const orderSummaryToolInputSchema = z.object({
   orderId: identifierSchema.optional(),
@@ -77,6 +85,8 @@ export const orderSummaryToolResultSchema = toolEnvelopeSchema(z.object({
   order: z.object({
     id: identifierSchema,
     number: z.string().min(1),
+    canonicalOrderNumber: z.string().min(1),
+    displayNumber: z.string().min(1).optional(),
     customerId: identifierSchema,
     customer: z.string().min(1),
     status: z.string().min(1),
@@ -94,7 +104,7 @@ export const orderSummaryToolResultSchema = toolEnvelopeSchema(z.object({
     id: identifierSchema,
     description: z.string().min(1).max(500),
     productName: z.string().nullable(),
-    quantity: z.number().int().nonnegative(),
+    quantity: z.number().int().nonnegative().nullable(),
     status: z.string().min(1),
     workflowState: z.string().min(1),
     lineItemSequence: z.number().int().positive(),
@@ -104,9 +114,10 @@ export const orderSummaryToolResultSchema = toolEnvelopeSchema(z.object({
     sidedness: z.enum(["single_sided", "double_sided", "unavailable"]),
     stationLabels: z.array(z.string().min(1)).max(10),
   }).strict()).max(25),
-  artwork: z.object({ required: z.number().int().nonnegative(), awaitingDesign: z.number().int().nonnegative() }).strict(),
-  proof: z.object({ required: z.number().int().nonnegative(), awaitingApproval: z.number().int().nonnegative() }).strict(),
-  prepress: z.object({ required: z.number().int().nonnegative(), pending: z.number().int().nonnegative() }).strict(),
+  artwork: z.object({ required: z.number().int().nonnegative(), awaitingDesign: z.number().int().nonnegative() }).strict().nullable(),
+  proof: z.object({ required: z.number().int().nonnegative(), awaitingApproval: z.number().int().nonnegative() }).strict().nullable(),
+  prepress: z.object({ required: z.number().int().nonnegative(), pending: z.number().int().nonnegative() }).strict().nullable(),
+  coverage: orderSummaryCoverageSchema,
   productionJobs: z.array(z.object({
     id: identifierSchema,
     lineItemId: identifierSchema.nullable(),
@@ -122,7 +133,7 @@ export const orderSummaryToolResultSchema = toolEnvelopeSchema(z.object({
     stations: z.array(z.object({ stationLabel: z.string().min(1), jobCount: z.number().int().nonnegative() }).strict()).max(10),
     printProgressAvailable: z.boolean(),
     printProgressWarning: z.string().min(1).max(300).optional(),
-  }).strict(),
+  }).strict().nullable(),
   invoices: z.array(z.object({
     id: identifierSchema,
     number: z.string().min(1),
@@ -333,8 +344,6 @@ async function loadOrderSummaryEnrichments(
     optionalOrderEnrichment("enrich_production", () => repository.getOrderProduction?.(organizationId, orderId), log, warnings, "Production details are unavailable.", timeoutMs),
     optionalOrderEnrichment("enrich_billing", () => repository.getOrderInvoices?.(organizationId, orderId), log, warnings, "Billing details are unavailable.", timeoutMs),
   ]);
-  log("enrich_fulfillment", "succeeded");
-  log("enrich_artwork", "succeeded");
   return { lineItems, production, invoices, warnings };
 }
 
@@ -376,7 +385,7 @@ const normalizedLineItemSchema = z.object({
   id: identifierSchema,
   description: z.string().min(1).max(500),
   productName: z.string().nullable(),
-  quantity: z.number().int().nonnegative(),
+  quantity: z.number().int().nonnegative().nullable(),
   status: z.string().min(1),
   workflowState: z.string().min(1),
   lineItemSequence: z.number().int().positive(),
@@ -418,6 +427,7 @@ function normalizeOptionalRecords<T>(
   warnings: string[],
   warning: string,
 ): T[] {
+  if (values === undefined) return [];
   if (!Array.isArray(values)) {
     warnings.push(warning);
     return [];
@@ -432,8 +442,31 @@ function normalizeOptionalRecords<T>(
 }
 
 function decimalNumber(value: unknown): number | null {
-  const number = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  // Number("") and Number(null) are zero, but neither is a measured fact.
+  const number = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
   return Number.isFinite(number) ? number : null;
+}
+
+function nonnegativeNumber(value: unknown): number | null {
+  const number = decimalNumber(value);
+  return number !== null && number >= 0 ? number : null;
+}
+
+function orderedQuantity(value: unknown): number | null {
+  const number = nonnegativeNumber(value);
+  return number !== null && Number.isSafeInteger(number) ? number : null;
+}
+
+function queryCoverage(raw: unknown, normalizedCount: number, limit: number): "complete" | "partial" | "unavailable" {
+  if (!Array.isArray(raw)) return "unavailable";
+  // The existing repository is bounded without a continuation/total. At the
+  // limit, completeness is unknown; rejected rows must not turn into absence.
+  return raw.length >= limit || raw.length !== normalizedCount ? "partial" : "complete";
+}
+
+function safeSummaryWarning(warnings: readonly string[]): string | undefined {
+  const warning = Array.from(new Set(warnings)).join(" ");
+  return warning ? warning.slice(0, 300).trim() : undefined;
 }
 
 function lineDimensions(raw: Record<string, unknown>) {
@@ -470,14 +503,16 @@ function normalizeLineItems(values: unknown, warnings: string[], stationsByLineI
     if (!value || typeof value !== "object") return undefined;
     const raw = value as Record<string, unknown>;
     const dimensions = lineDimensions(raw);
-    const finishedSquareFeet = dimensions
-      ? Number(((dimensions.widthInches * dimensions.heightInches * Number(raw.quantity)) / 144).toFixed(4))
+    const quantity = orderedQuantity(raw.quantity);
+    const area = dimensions && quantity !== null
+      ? Number(((dimensions.widthInches * dimensions.heightInches * quantity) / 144).toFixed(4))
       : null;
+    const finishedSquareFeet = area !== null && Number.isFinite(area) ? area : null;
     const parsed = normalizedLineItemSchema.safeParse({
       id: raw.id,
       description: trimmed(raw.description),
       productName: trimmed(raw.productName) ?? null,
-      quantity: raw.quantity,
+      quantity,
       status: safeOptionalStatus(raw.status),
       workflowState: safeOptionalStatus(raw.workflowState),
       lineItemSequence: Number(raw.lineItemSequence),
@@ -702,13 +737,25 @@ export function createOrderProductOperationalTools(deps: AssistantOrderProductTo
 
       log("lookup_customer", "succeeded");
       const enrichments = await loadOrderSummaryEnrichments(repository, invocation.organizationId, record.order.id, log, optionalOrderEnrichmentTimeoutMs);
-      const production = normalizeProductionJobs(enrichments.production ?? record.production, enrichments.warnings);
-      const lineItems = normalizeLineItems(enrichments.lineItems ?? record.lineItems, enrichments.warnings, stationsByLine(production));
-      const invoices = normalizeInvoices(enrichments.invoices ?? record.invoices, enrichments.warnings);
+      // Core record arrays are placeholders, not evidence that an optional
+      // query completed. Never fall back to them after an absent/failed read.
+      const production = normalizeProductionJobs(enrichments.production, enrichments.warnings);
+      const lineItems = normalizeLineItems(enrichments.lineItems, enrichments.warnings, stationsByLine(production));
+      const invoices = normalizeInvoices(enrichments.invoices, enrichments.warnings);
       const warnings = enrichments.warnings;
+      const coverage = {
+        lineItems: queryCoverage(enrichments.lineItems, lineItems.length, 25),
+        production: queryCoverage(enrichments.production, production.length, 25),
+        invoices: canViewFinance(invocation.permissions) ? queryCoverage(enrichments.invoices, invoices.length, 5) : "unavailable" as const,
+        artwork: "unavailable" as const, proof: "unavailable" as const, prepress: "unavailable" as const,
+      };
+      if (production.some((job) => !["queued", "pending", "paused", "in_progress", "inproduction", "printing", "running", "completed", "complete", "done", "cancelled", "canceled"].includes(job.status.trim().toLowerCase().replace(/[\s-]+/g, "_")))) {
+        coverage.production = "partial";
+      }
+      if (Object.values(coverage).includes("partial")) warnings.push("Some queried details are incomplete; totals are unavailable.");
       const number = record.order.displayNumber ?? record.order.orderNumber;
       const billingStatus = safeOptionalStatus(record.order.billingStatus);
-      const orderTotal = canViewFinance(invocation.permissions) ? decimalNumber(record.order.total) : null;
+      const orderTotal = canViewFinance(invocation.permissions) ? nonnegativeNumber(record.order.total) : null;
       const blockingIssues = billingStatus === "not_ready"
         ? ["Billing is not ready for this order."]
         : [];
@@ -718,6 +765,7 @@ export function createOrderProductOperationalTools(deps: AssistantOrderProductTo
         data: {
           order: {
             id: record.order.id, number, customerId: record.order.customerId, customer: record.order.customerName,
+            canonicalOrderNumber: record.order.orderNumber, displayNumber: record.order.displayNumber ?? undefined,
             status: record.order.status,
             state: safeOptionalStatus(record.order.state ?? record.order.status),
             statusPill: trimmed(record.order.statusPillValue) ?? null,
@@ -730,17 +778,18 @@ export function createOrderProductOperationalTools(deps: AssistantOrderProductTo
             orderTotal,
           },
           lineItems,
-          artwork: { required: 0, awaitingDesign: 0 },
-          proof: { required: 0, awaitingApproval: 0 },
-          prepress: { required: 0, pending: 0 },
+          artwork: null,
+          proof: null,
+          prepress: null,
+          coverage,
           productionJobs: production,
-          productionOverview: productionOverview(production),
+          productionOverview: coverage.production === "complete" ? productionOverview(production) : null,
           ...(canViewFinance(invocation.permissions) ? { invoices } : {}),
           blockingIssues,
         },
         sourceLinks: [{ label: `Order ${number}`, href: `/orders/${record.order.id}`, entityType: "order" as const, entityId: record.order.id, capturedAt: toIso(record.order.updatedAt) ?? retrievedAt.toISOString() }],
         freshness: { retrievedAt: retrievedAt.toISOString() },
-        ...(warnings.length ? { warning: warnings.join(" ") } : {}),
+        ...(warnings.length ? { warning: safeSummaryWarning(warnings) } : {}),
       };
       log("build_result", "succeeded");
       log("validate_result", "started");
@@ -970,13 +1019,18 @@ export function createStage2OrderProductToolAdapters(
         const invoice = result.data.invoices?.[0];
         const data = assistantOrderSummaryResultSchema.parse({
           order: entitySummary("order", order.id, `Order ${order.number}`, order.state === "closed" || order.status === "operationally_complete" ? order.status : order.statusPill ?? order.status, sourceLink, freshness, order.state),
+          canonicalOrderNumber: order.canonicalOrderNumber, displayNumber: order.displayNumber,
           customer: entitySummary("customer", order.customerId, order.customer, undefined, {
             label: order.customer, href: `/customers/${order.customerId}`, entityType: "customer", entityId: order.customerId, capturedAt: freshness,
           }, freshness),
           ...(order.dueDate ? { dueDate: order.dueDate } : {}),
-          lineItemSummary: `${result.data.lineItems.length} line item${result.data.lineItems.length === 1 ? "" : "s"}.`,
-          artworkState: `${result.data.artwork.awaitingDesign} awaiting design of ${result.data.artwork.required} requiring design.`,
-          productionState: `${result.data.productionJobs.length} returned production job${result.data.productionJobs.length === 1 ? "" : "s"}. Line-item readiness is separate; job counts do not establish activity or completed quantities.`,
+          lineItemSummary: result.data.coverage.lineItems === "complete"
+            ? `${result.data.lineItems.length} line item${result.data.lineItems.length === 1 ? "" : "s"}.`
+            : result.data.coverage.lineItems === "partial" ? "Line-item details are incomplete; total count unavailable." : "Line-item details are unavailable.",
+          artworkState: "Artwork, proof and prepress details were not queried; counts are unavailable.",
+          productionState: result.data.coverage.production === "complete"
+            ? `${result.data.productionJobs.length} returned production job${result.data.productionJobs.length === 1 ? "" : "s"}. Line-item readiness is separate; job counts do not establish activity or completed quantities.`
+            : result.data.coverage.production === "partial" ? "Production details are incomplete; job totals and completed quantities are unavailable." : "Production details are unavailable; job counts and completed quantities are unknown.",
           fulfillmentState: order.fulfillmentStatus,
           operational: {
             priority: order.priority,
@@ -986,6 +1040,7 @@ export function createStage2OrderProductToolAdapters(
             jobLabel: order.jobLabel,
             lineItems: result.data.lineItems.map((line) => ({
               sequence: line.lineItemSequence,
+              lineItemId: line.id,
               label: line.description,
               productName: line.productName,
               materialName: line.materialName,
@@ -997,6 +1052,7 @@ export function createStage2OrderProductToolAdapters(
               workflowState: line.workflowState,
               stations: line.stationLabels,
             })),
+            coverage: result.data.coverage,
             production: result.data.productionOverview,
             fulfillmentStatus: order.fulfillmentStatus,
             billingStatus: order.billingStatus,
@@ -1243,11 +1299,12 @@ function emptyOrderSummary() {
   return {
     order: null,
     lineItems: [],
-    artwork: { required: 0, awaitingDesign: 0 },
-    proof: { required: 0, awaitingApproval: 0 },
-    prepress: { required: 0, pending: 0 },
+    artwork: null,
+    proof: null,
+    prepress: null,
+    coverage: { lineItems: "unavailable", production: "unavailable", invoices: "unavailable", artwork: "unavailable", proof: "unavailable", prepress: "unavailable" },
     productionJobs: [],
-    productionOverview: { totalJobs: 0, queuedJobs: 0, inProductionJobs: 0, completedJobs: 0, stations: [], printProgressAvailable: false, printProgressWarning: "Print completion and remaining quantities are unavailable because production records do not contain authoritative completed quantities." },
+    productionOverview: null,
     blockingIssues: [],
   };
 }

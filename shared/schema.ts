@@ -13,6 +13,7 @@ import {
   decimal,
   index,
   uniqueIndex,
+  unique,
   integer,
   jsonb,
   numeric,
@@ -361,6 +362,7 @@ export const userOrganizations = pgTable("user_organizations", {
   userId: varchar("user_id").notNull().references(() => users.id, { onDelete: 'cascade' }),
   organizationId: varchar("organization_id").notNull().references(() => organizations.id, { onDelete: 'cascade' }),
   role: orgMemberRoleEnum("role").notNull().default('member'), // Role within this organization
+  isActive: boolean("is_active").notNull().default(true), // Canonical migration 0181
   isDefault: boolean("is_default").notNull().default(false), // User's default/active organization
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
@@ -372,6 +374,7 @@ export const userOrganizations = pgTable("user_organizations", {
 ]);
 
 export const insertUserOrganizationSchema = createInsertSchema(userOrganizations).omit({
+  isActive: true,
   createdAt: true,
   updatedAt: true,
 }).extend({
@@ -2886,6 +2889,12 @@ export type MaterialImportRowStatus =
 
 export type MaterialImportRowAction = 'create' | 'update' | 'skip' | null;
 
+export const materialCsvSources = pgTable('material_csv_sources', {
+  id: uuid('id').primaryKey().defaultRandom(), organizationId: varchar('organization_id').notNull().references(() => organizations.id, { onDelete: 'cascade' }),
+  userId: varchar('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }), filename: varchar('filename', { length: 255 }),
+  csvText: text('csv_text').notNull(), sha256: varchar('sha256', { length: 64 }).notNull(), expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, t => [unique().on(t.organizationId, t.userId), check('material_csv_source_size_ck', sql`octet_length(${t.csvText}) between 1 and 3145728`)]);
+
 export const materialImportBatches = pgTable('material_import_batches', {
   id: varchar('id').primaryKey().default(sql`gen_random_uuid()`),
   organizationId: varchar('organization_id').notNull().references(() => organizations.id, { onDelete: 'cascade' }),
@@ -3522,7 +3531,7 @@ export type CustomerWithRelations = Customer & {
   contacts: CustomerContact[];
   notes: (CustomerNote & { user: User })[];
   creditTransactions: (CustomerCreditTransaction & { user: User })[];
-  quotes?: Quote[];
+  quotes?: Pick<Quote,'id'|'quoteNumber'|'status'|'totalPrice'|'createdAt'|'numberCore'|'displayNumber'>[];
   assignedUser?: User | null;
   customerProductionFolderReference?: CustomerProductionFolderReference | null;
   localCompanyFolderPath?: string | null;
@@ -3838,6 +3847,16 @@ export const fileDerivatives = pgTable("file_derivatives", {
 
 export type FileDerivative = typeof fileDerivatives.$inferSelect;
 export type InsertFileDerivative = typeof fileDerivatives.$inferInsert;
+
+export const artifactStageSubmissions = pgTable('artifact_stage_submissions', {
+  id:varchar('id').primaryKey().references(():AnyPgColumn=>aiExecutionPlans.id),
+  organizationId:varchar('organization_id').notNull().references(()=>organizations.id),
+  actorUserId:varchar('actor_user_id').notNull().references(()=>users.id),actorRole:text('actor_role').notNull(),
+  operation:text('operation').notNull(),operationVersion:text('operation_version').notNull(),targetId:varchar('target_id').notNull(),
+  sourceRefs:jsonb('source_refs').notNull(),reviewedRevision:text('reviewed_revision').notNull(),
+  state:text('state').notNull().default('queued'),result:jsonb('result'),createdAt:timestamp('created_at',{withTimezone:true}).notNull().defaultNow(),
+  claimedAt:timestamp('claimed_at',{withTimezone:true}),finishedAt:timestamp('finished_at',{withTimezone:true}),
+},t=>[index('artifact_stage_queue_idx').on(t.createdAt,t.id).where(sql`${t.state}='queued'`),check('artifact_stage_submissions_state_check',sql`${t.state} in ('queued','claimed','blocked','uncertain','ready')`)]);
 
 export const storageJobs = pgTable("storage_jobs", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
@@ -7496,6 +7515,7 @@ export const purchaseOrders = pgTable('purchase_orders', {
   notes: text('notes'),
   subtotal: decimal('subtotal', { precision: 10, scale: 2 }).notNull().default('0'),
   taxTotal: decimal('tax_total', { precision: 10, scale: 2 }).notNull().default('0'),
+  expectedTaxProvisional: boolean('expected_tax_provisional').notNull().default(false),
   shippingTotal: decimal('shipping_total', { precision: 10, scale: 2 }).notNull().default('0'),
   otherCharges: jsonb('other_charges').$type<PurchaseOtherCharge[]>().notNull().default([]),
   landedCostAllocation: jsonb('landed_cost_allocation').$type<PurchaseAllocation>(),
@@ -7514,6 +7534,7 @@ export const purchaseOrders = pgTable('purchase_orders', {
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 }, (table) => [
   index('purchase_orders_organization_id_idx').on(table.organizationId),
+  check('purchase_orders_provisional_tax_zero', sql`NOT ${table.expectedTaxProvisional} OR ${table.taxTotal} = 0`),
   index('purchase_orders_vendor_id_idx').on(table.vendorId),
   index('purchase_orders_related_order_id_idx').on(table.relatedOrderId),
   index('purchase_orders_status_idx').on(table.status),
@@ -7547,6 +7568,49 @@ export const purchaseOrderPayments = pgTable('purchase_order_payments', {
   uniqueIndex('po_payment_request_unique').on(table.organizationId, table.purchaseOrderId, table.requestId),
   index('po_payment_recorded_by_idx').on(table.recordedByUserId),
   index('po_payment_voided_by_idx').on(table.voidedByUserId).where(sql`voided_by_user_id IS NOT NULL`),
+]);
+
+// A replacement invalidates outstanding reviews of the previous upload.
+export const procurementOriginalStages = pgTable('procurement_original_stages', {
+  id:uuid('id').primaryKey().defaultRandom(),organizationId:varchar('organization_id').notNull().references(()=>organizations.id,{onDelete:'cascade'}),
+  userId:varchar('user_id').notNull().references(()=>users.id,{onDelete:'cascade'}),filename:varchar('filename',{length:255}).notNull(),
+  mimeType:varchar('mime_type',{length:128}).notNull(),sha256:varchar('sha256',{length:64}).notNull(),originalBytes:bytea('original_bytes').notNull(),
+  expiresAt:timestamp('expires_at',{withTimezone:true}).notNull(),
+},t=>[unique().on(t.organizationId,t.userId),check('procurement_stage_bytes_ck',sql`octet_length(${t.originalBytes}) between 1 and 10485760 and ${t.sha256}=encode(sha256(${t.originalBytes}),'hex')`)]);
+
+export const purchaseOrderEmailQueue=pgTable('purchase_order_email_queue',{
+  id:uuid('id').primaryKey().defaultRandom(),organizationId:varchar('organization_id').notNull().references(()=>organizations.id,{onDelete:'cascade'}),
+  purchaseOrderId:varchar('purchase_order_id').notNull().references(()=>purchaseOrders.id),userId:varchar('user_id').notNull().references(()=>users.id),
+  requestKey:uuid('request_key').notNull(),fingerprint:varchar('fingerprint',{length:64}).notNull(),payload:jsonb('payload').notNull(),
+  status:varchar('status',{length:20}).notNull().default('queued'),providerMessageId:text('provider_message_id'),createdAt:timestamp('created_at',{withTimezone:true}).defaultNow().notNull(),
+},t=>[unique().on(t.organizationId,t.purchaseOrderId,t.requestKey),index('purchase_order_email_queue_pending').on(t.createdAt).where(sql`${t.status}='queued'`)]);
+
+// Native evidence survives deletion of the originating upload or chat. Never
+// include originalBytes in a generic PO detail/list projection.
+export const purchaseOrderVendorDocuments = pgTable('purchase_order_vendor_documents', {
+  id: varchar('id').primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: varchar('organization_id').notNull(),
+  vendorId: varchar('vendor_id').notNull(),
+  purchaseOrderId: varchar('purchase_order_id').notNull(),
+  invoiceRef: varchar('invoice_ref', { length: 200 }),
+  invoiceKey: varchar('invoice_key', { length: 200 }),
+  documentType: varchar('document_type', {length: 30}).notNull().default('vendor_document'),
+  documentDate: date('document_date'),
+  attachmentId: varchar('attachment_id', { length: 200 }).notNull(),
+  sha256: varchar('sha256', { length: 64 }).notNull(),
+  fileName: varchar('file_name', { length: 255 }).notNull(),
+  mimeType: varchar('mime_type', { length: 128 }).notNull(),
+  originalBytes: bytea('original_bytes').notNull(),
+  createdByUserId: varchar('created_by_user_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  foreignKey({name: 'po_vendor_doc_target_fk', columns: [t.organizationId,t.vendorId,t.purchaseOrderId], foreignColumns: [purchaseOrders.organizationId,purchaseOrders.vendorId,purchaseOrders.id]}).onDelete('restrict'),
+  uniqueIndex('po_vendor_doc_invoice_unique').on(t.organizationId,t.vendorId,t.invoiceKey),
+  uniqueIndex('po_vendor_doc_source_unique').on(t.organizationId,t.attachmentId),
+  uniqueIndex('po_vendor_doc_hash_unique').on(t.organizationId,t.sha256),
+  index('po_vendor_doc_target_idx').on(t.organizationId,t.purchaseOrderId),
+  check('po_vendor_doc_bytes_ck', sql`octet_length(${t.originalBytes}) between 1 and 10485760 and ${t.sha256} = encode(sha256(${t.originalBytes}), 'hex')`),
+  check('po_vendor_doc_ref_ck', sql`(${t.invoiceRef} is null) = (${t.invoiceKey} is null) and (${t.invoiceRef} is not null or ${t.documentType} = 'estimate')`),
 ]);
 
 export const purchaseOrderLineItems = pgTable('purchase_order_line_items', {
@@ -7593,6 +7657,7 @@ export type PurchaseOrderSnapshot = Pick<PurchaseOrder,
   orderNumber: string | null;
   shipTo: string | null;
   otherCharges?: PurchaseOtherCharge[];
+  expectedTaxProvisional?: boolean;
   landedCostAllocation?: PurchaseAllocation | null;
   expectedLandedCosts?: ReturnType<typeof expectedPurchaseLandedCosts>;
   lines: Pick<PurchaseOrderLineItem, 'id' | 'description' | 'vendorSku' | 'quantityOrdered' | 'unitCost' | 'lineTotal'>[];
@@ -7628,7 +7693,10 @@ export const insertPurchaseOrderSchema = z.object({
   expectedDate: purchaseOrderDateSchema.nullable().optional(),
   notes: z.string().nullable().optional(),
   paymentTerms: z.string().refine(value => purchasePaymentTerms.some(term => term.value === value), "Invalid payment terms.").nullable().optional(),
-  paymentMethod: z.string().refine(value => purchasePaymentMethods.some(method => method.id === value), "Invalid payment method.").nullable().optional(),
+  paymentMethod: z.string().refine(value => purchasePaymentMethods.some(method => method.id === value), {
+    message: 'Invalid payment method.',
+    params: { staffInputGuidance: `Use one of: ${purchasePaymentMethods.map(method => method.id).join(', ')}; or omit paymentMethod when it is not established.` },
+  }).nullable().optional(),
   paymentInstructions: z.string().max(2000).nullable().optional(),
   shippingTotal: purchaseChargeAmount.optional(),
   taxTotal: purchaseChargeAmount.optional(),
@@ -7642,6 +7710,13 @@ export const updatePurchaseOrderSchema = insertPurchaseOrderSchema.partial().ext
   status: z.enum(['cancelled','closed']).optional(),
 });
 export type InsertPurchaseOrder = z.infer<typeof insertPurchaseOrderSchema>;
+// Only a linked vendor-document draft can carry this source-specific provenance.
+export const vendorDocumentDraftSchema = insertPurchaseOrderSchema.extend({ expectedTaxProvisional: z.literal(true).optional() })
+  .refine(data => !data.expectedTaxProvisional || (data.taxTotal != null && Number(data.taxTotal) === 0), {
+    message: 'Provisional expected tax must be zero.',
+    params: { staffInputGuidance: 'When expectedTaxProvisional is true, set taxTotal to 0. Otherwise omit both fields if tax was not supplied.' },
+  });
+export type VendorDocumentDraft = z.infer<typeof vendorDocumentDraftSchema>;
 export type UpdatePurchaseOrder = z.infer<typeof updatePurchaseOrderSchema>;
 
 // Order Material Usage table - tracks which materials were used for each order line item
@@ -8098,7 +8173,7 @@ export const listSettings = pgTable('list_settings', {
     dateFormat?: string; // 'MM/DD/YY', 'DD/MM/YY', 'MMM D, YYYY', etc.
     /** Used by small, user-scoped operational preferences such as Traveler printing. */
     defaultDestinationId?: string;
-  }>().notNull().default(sql`'{}'::jsonb`),
+  } | Array<{ id: string; label: string; visible: boolean; order?: number; width?: number; minWidth?: number; maxWidth?: number; locked?: boolean; required?: boolean }>>().notNull().default(sql`'{}'::jsonb`),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   index('list_settings_org_user_idx').on(table.organizationId, table.userId),
@@ -8502,6 +8577,16 @@ export const productPlanningAiSuggestions = pgTable("product_planning_ai_suggest
   index("product_planning_ai_suggestions_org_type_status_idx").on(table.organizationId, table.suggestionType, table.status, table.createdAt),
 ]);
 
+export const productPlanningProviderSubmissions = pgTable('product_planning_provider_submissions', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  organizationId: varchar('organization_id').notNull().references(() => organizations.id,{onDelete:'cascade'}),
+  actorUserId: varchar('actor_user_id').notNull().references(() => users.id,{onDelete:'cascade'}),
+  actorRole: text('actor_role').notNull(), operation: text('operation').notNull(), revision: text('revision').notNull(),
+  input: jsonb('input').notNull(), providerRequest: jsonb('provider_request').notNull(), result: jsonb('result'),
+  state: text('state').notNull().default('queued'), createdAt: timestamp('created_at',{withTimezone:true}).notNull().defaultNow(),
+  claimedAt: timestamp('claimed_at',{withTimezone:true}), finishedAt: timestamp('finished_at',{withTimezone:true}),
+}, t => [unique().on(t.organizationId,t.actorUserId,t.operation,t.revision),check('product_planning_provider_submissions_state_check',sql`${t.state} in ('queued','claimed','succeeded','uncertain','stale')`)]);
+
 export const productPlanningAiAnalyses = pgTable("product_planning_ai_analyses", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   organizationId: varchar("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
@@ -8825,6 +8910,7 @@ export const aiConversations = pgTable("ai_conversations", {
   orgId: varchar("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
   userId: varchar("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   title: varchar("title", { length: 240 }).notNull().default("New conversation"),
+  operatorMode: text("operator_mode").$type<"model_driven_v1">(),
   status: text("status").$type<AssistantConversationStatus>().notNull().default("active"),
   lastMessagePreview: varchar("last_message_preview", { length: 240 }),
   lastActivityAt: timestamp("last_activity_at", { withTimezone: true }).defaultNow().notNull(),
@@ -8834,6 +8920,7 @@ export const aiConversations = pgTable("ai_conversations", {
 }, (table) => [
   index("ai_conversations_org_user_activity_idx").on(table.orgId, table.userId, table.lastActivityAt),
   index("ai_conversations_org_status_activity_idx").on(table.orgId, table.status, table.lastActivityAt),
+  check("ai_conversations_operator_mode_check", sql`${table.operatorMode} IS NULL OR ${table.operatorMode} = 'model_driven_v1'`),
 ]);
 
 export const aiTurns = pgTable("ai_turns", {
@@ -8870,6 +8957,7 @@ export const aiMessages = pgTable("ai_messages", {
   sequence: integer("sequence").notNull(),
   content: text("content").notNull(),
   contentFormat: varchar("content_format", { length: 32 }).notNull().default("plain_text"),
+  operatorEvidence: jsonb("operator_evidence").$type<import("./assistantOperatorEvidence").AssistantOperatorEvidence>(),
   structuredCards: jsonb("structured_cards").$type<AssistantStructuredCard[]>().notNull().default(sql.raw("'[]'::jsonb")),
   provider: varchar("provider", { length: 80 }),
   model: varchar("model", { length: 160 }),
@@ -10388,7 +10476,8 @@ export const inboundEmailImportJobs = pgTable("inbound_email_import_jobs", {
   provider: varchar("provider", { length: 40 }).notNull(),
   providerAccount: varchar("provider_account", { length: 320 }).notNull(),
   workKind: varchar("work_kind", { length: 16 }).$type<'message' | 'discovery'>().notNull().default('message'),
-  discoveryJson: jsonb("discovery_json").$type<{ query: string; labelIds?: string[]; pageToken?: string; processed: number; limit: number; drainWindow?: boolean; scheduledThrough?: number }>(),
+  discoveryJson: jsonb("discovery_json").$type<{ query: string; labelIds?: string[]; pageToken?: string; processed: number; limit: number; drainWindow?: boolean; scheduledThrough?: number;
+    staffPull?: { messageJobs:string[]; result?:import('./inboundEmailIngestion').InboundEmailPullResult }; messageOutcome?: 'created'|'ignored'|'skippedDuplicates' }>(),
   providerMessageId: text("provider_message_id").notNull(),
   providerThreadId: text("provider_thread_id"),
   inboundRecordId: varchar("inbound_record_id").references(() => inboundOrderRecords.id, { onDelete: "set null" }),

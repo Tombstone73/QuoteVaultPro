@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { db } from "../db";
+import type { StaffOperationTransaction } from '../operations';
 import { emailService } from "../emailService";
 import { getPublicWebOrigin } from "../lib/appRuntimeConfig";
 import { sha256Hex } from "../lib/tokenHash";
@@ -119,8 +120,10 @@ async function writePortalAudit(input: {
   targetUserId?: string | null;
   req?: Request;
   metadata?: Record<string, unknown>;
+  tx?: StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
 }) {
-  await db.insert(auditLogs).values({
+  await (input.tx ?? db).insert(auditLogs).values({
     organizationId: input.organizationId,
     userId: input.actorUserId ?? null,
     actionType: input.actionType,
@@ -133,11 +136,12 @@ async function writePortalAudit(input: {
       targetUserId: input.targetUserId ?? null,
       ...(input.metadata ?? {}),
     },
-    ...getActorMeta(input.req),
+    ...(input.actorMeta ?? getActorMeta(input.req)),
   });
 }
 
 async function createInviteToken(input: {
+  tx?: StaffOperationTransaction;
   accessId: string;
   organizationId: string;
   actorUserId?: string | null;
@@ -145,7 +149,8 @@ async function createInviteToken(input: {
   const rawToken = makeInviteToken();
   const expiresAt = getPortalInviteExpiry();
 
-  await db
+  const store = input.tx ?? db;
+  await store
     .update(customerPortalInviteTokens)
     .set({ revokedAt: new Date() })
     .where(
@@ -156,7 +161,7 @@ async function createInviteToken(input: {
       ),
     );
 
-  const [token] = await db
+  const [token] = await store
     .insert(customerPortalInviteTokens)
     .values({
       accessId: input.accessId,
@@ -248,9 +253,9 @@ export async function listCustomerPortalAccess(organizationId: string, customerI
     .orderBy(desc(customerPortalAccess.createdAt));
 }
 
-export async function changeCustomerPortalRole(input: { organizationId: string; customerId: string; accessId: string; actorUserId: string; role: PortalRole; expectedRole: PortalRole; req?: Request }) {
+export async function changeCustomerPortalRole(input: { organizationId: string; customerId: string; accessId: string; actorUserId: string; role: PortalRole; expectedRole: PortalRole; req?: Request; tx?: StaffOperationTransaction; actorMeta?: { ipAddress?: string | null; userAgent?: string | null } }) {
   if (!isPortalRole(input.role) || !isPortalRole(input.expectedRole)) throw Object.assign(new Error('Invalid portal role.'), { status: 400 });
-  return db.transaction(async tx => {
+  const change = async (tx: StaffOperationTransaction) => {
     const [actor] = await tx.select({ role: userOrganizations.role, accountType: users.accountType, userRole: users.role })
       .from(userOrganizations).innerJoin(users, eq(users.id, userOrganizations.userId))
       .where(and(eq(userOrganizations.organizationId, input.organizationId), eq(userOrganizations.userId, input.actorUserId), sql`user_organizations.is_active = true`)).limit(1);
@@ -268,26 +273,15 @@ export async function changeCustomerPortalRole(input: { organizationId: string; 
       .where(eq(customerPortalAccess.id, access.id)).returning();
     await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: 'PORTAL_ACCESS_ROLE_CHANGED',
       entityType: 'customer_portal_access', entityId: access.id, description: 'Customer portal role changed',
-      oldValues: { accessRole: access.accessRole }, newValues: { customerId: access.customerId, contactId: access.contactId, targetUserId: access.userId, previousRole: access.accessRole, newRole: input.role, changedAt: now.toISOString() }, ...getActorMeta(input.req) });
+       oldValues: { accessRole: access.accessRole }, newValues: { customerId: access.customerId, contactId: access.contactId, targetUserId: access.userId, previousRole: access.accessRole, newRole: input.role, changedAt: now.toISOString() }, ...(input.actorMeta ?? getActorMeta(input.req)) });
     return updated;
-  });
+  };
+  return input.tx ? change(input.tx) : db.transaction(change);
 }
 
-export async function createCustomerPortalAccess(input: {
-  organizationId: string;
-  customerId: string;
-  contactId: string;
-  actorUserId?: string | null;
-  accessRole?: "COMPANY_ADMIN" | "BUYER" | "BILLING" | "VIEWER";
-  sendEmail?: boolean;
-  emailPurpose?: "staff_invite" | "self_service";
-  returnTo?: string;
-  req?: Request;
-}) {
-  if (input.accessRole !== undefined && !isPortalRole(input.accessRole)) {
-    throw Object.assign(new Error("Select a valid portal role."), { status: 400, code: "INVALID_PORTAL_ROLE" });
-  }
-  const [contact] = await db
+export async function loadPortalInviteContact(input: { organizationId: string; customerId: string; contactId: string; tx?: StaffOperationTransaction }) {
+  const store = input.tx ?? db;
+  const [contact] = await store
     .select({
       id: customerContacts.id,
       customerId: customerContacts.customerId,
@@ -329,9 +323,27 @@ export async function createCustomerPortalAccess(input: {
     });
   }
 
+  return { ...contact, email: contact.email };
+}
+
+export async function createCustomerPortalAccess(input: {
+  tx?: StaffOperationTransaction;
+  organizationId: string;
+  customerId: string;
+  contactId: string;
+  actorUserId?: string | null;
+  accessRole?: PortalRole;
+  sendEmail?: boolean;
+  emailPurpose?: "staff_invite" | "self_service";
+  returnTo?: string;
+  req?: Request;
+}) {
+  if (input.accessRole !== undefined && !isPortalRole(input.accessRole)) throw Object.assign(new Error('Select a valid portal role.'), { status: 400, code: 'INVALID_PORTAL_ROLE' });
+  const store = input.tx ?? db;
+  const contact = await loadPortalInviteContact(input);
   const displayName = [contact.firstName, contact.lastName].filter(Boolean).join(" ").trim() || contact.customerName;
   const now = new Date();
-  let access = (await db
+  let access = (await store
     .select()
     .from(customerPortalAccess)
     .where(
@@ -354,7 +366,7 @@ export async function createCustomerPortalAccess(input: {
     if (access.status !== "PENDING_INVITE") {
       assertCustomerPortalTransition(access.status as CustomerPortalAccessStatus, "PENDING_INVITE");
     }
-    [access] = await db
+    [access] = await store
       .update(customerPortalAccess)
       .set({
         status: "PENDING_INVITE",
@@ -368,7 +380,7 @@ export async function createCustomerPortalAccess(input: {
       .where(eq(customerPortalAccess.id, access.id))
       .returning();
   } else {
-    [access] = await db
+    [access] = await store
       .insert(customerPortalAccess)
       .values({
         organizationId: input.organizationId,
@@ -386,6 +398,7 @@ export async function createCustomerPortalAccess(input: {
   }
 
   const { rawToken } = await createInviteToken({
+    tx: input.tx,
     accessId: access.id,
     organizationId: input.organizationId,
     actorUserId: input.actorUserId,
@@ -408,6 +421,7 @@ export async function createCustomerPortalAccess(input: {
     organizationId: input.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_ACCESS_CREATED",
+    tx: input.tx,
     description: `Portal access created for ${access.email}`,
     accessId: access.id,
     customerId: input.customerId,
@@ -694,12 +708,14 @@ export async function prepareSingleContactPortalAccessForInvoice(input: {
   return (await resolveInvoiceEmailPortalDestination(input))?.url ?? null;
 }
 
-async function getAccessForAdmin(organizationId: string, accessId: string) {
-  const [access] = await db
+export async function getAccessForAdmin(organizationId: string, accessId: string, tx?: StaffOperationTransaction) {
+  const query = (tx ?? db)
     .select()
     .from(customerPortalAccess)
     .where(and(eq(customerPortalAccess.organizationId, organizationId), eq(customerPortalAccess.id, accessId)))
     .limit(1);
+
+  const [access] = await (tx ? query.for('update') : query);
 
   if (!access) {
     throw Object.assign(new Error("Portal access record not found."), {
@@ -763,15 +779,18 @@ export async function resendCustomerPortalInvite(input: {
 }
 
 export async function cancelCustomerPortalInvite(input: {
+  tx?: StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   accessId: string;
   actorUserId: string;
   req?: Request;
 }) {
-  const access = await getAccessForAdmin(input.organizationId, input.accessId);
+  const store = input.tx ?? db;
+  const access = await getAccessForAdmin(input.organizationId, input.accessId, input.tx);
   assertCustomerPortalTransition(access.status as CustomerPortalAccessStatus, "DISABLED");
 
-  await db
+  await store
     .update(customerPortalInviteTokens)
     .set({ revokedAt: new Date() })
     .where(
@@ -782,7 +801,7 @@ export async function cancelCustomerPortalInvite(input: {
       ),
     );
 
-  const [updated] = await db
+  const [updated] = await store
     .update(customerPortalAccess)
     .set({
       status: "DISABLED",
@@ -797,6 +816,7 @@ export async function cancelCustomerPortalInvite(input: {
     organizationId: access.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_INVITE_CANCELLED",
+    tx: input.tx, actorMeta: input.actorMeta,
     description: `Portal invite cancelled for ${access.email}`,
     accessId: access.id,
     customerId: access.customerId,
@@ -807,14 +827,16 @@ export async function cancelCustomerPortalInvite(input: {
 }
 
 export async function suspendCustomerPortalAccess(input: {
+  tx?: StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   accessId: string;
   actorUserId: string;
   req?: Request;
 }) {
-  const access = await getAccessForAdmin(input.organizationId, input.accessId);
+  const access = await getAccessForAdmin(input.organizationId, input.accessId, input.tx);
   assertCustomerPortalTransition(access.status as CustomerPortalAccessStatus, "SUSPENDED");
-  const [updated] = await db
+  const [updated] = await (input.tx ?? db)
     .update(customerPortalAccess)
     .set({
       status: "SUSPENDED",
@@ -828,6 +850,7 @@ export async function suspendCustomerPortalAccess(input: {
     organizationId: access.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_ACCESS_SUSPENDED",
+    tx: input.tx, actorMeta: input.actorMeta,
     description: `Portal access suspended for ${access.email}`,
     accessId: access.id,
     customerId: access.customerId,
@@ -839,15 +862,18 @@ export async function suspendCustomerPortalAccess(input: {
 }
 
 export async function disableCustomerPortalAccess(input: {
+  tx?: StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   accessId: string;
   actorUserId: string;
   req?: Request;
 }) {
-  const access = await getAccessForAdmin(input.organizationId, input.accessId);
+  const store = input.tx ?? db;
+  const access = await getAccessForAdmin(input.organizationId, input.accessId, input.tx);
   assertCustomerPortalTransition(access.status as CustomerPortalAccessStatus, "DISABLED");
 
-  await db
+  await store
     .update(customerPortalInviteTokens)
     .set({ revokedAt: new Date() })
     .where(
@@ -858,7 +884,7 @@ export async function disableCustomerPortalAccess(input: {
       ),
     );
 
-  const [updated] = await db
+  const [updated] = await store
     .update(customerPortalAccess)
     .set({
       status: "DISABLED",
@@ -873,6 +899,7 @@ export async function disableCustomerPortalAccess(input: {
     organizationId: access.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_ACCESS_DISABLED",
+    tx: input.tx, actorMeta: input.actorMeta,
     description: `Portal access disabled for ${access.email}`,
     accessId: access.id,
     customerId: access.customerId,
@@ -884,14 +911,16 @@ export async function disableCustomerPortalAccess(input: {
 }
 
 export async function activateCustomerPortalAccess(input: {
+  tx?: StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   accessId: string;
   actorUserId: string;
   req?: Request;
 }) {
-  const access = await getAccessForAdmin(input.organizationId, input.accessId);
+  const access = await getAccessForAdmin(input.organizationId, input.accessId, input.tx);
   assertCustomerPortalTransition(access.status as CustomerPortalAccessStatus, "ACTIVE");
-  const [updated] = await db
+  const [updated] = await (input.tx ?? db)
     .update(customerPortalAccess)
     .set({
       status: "ACTIVE",
@@ -906,6 +935,7 @@ export async function activateCustomerPortalAccess(input: {
     organizationId: access.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_ACCESS_ACTIVATED",
+    tx: input.tx, actorMeta: input.actorMeta,
     description: `Portal access activated for ${access.email}`,
     accessId: access.id,
     customerId: access.customerId,
@@ -976,6 +1006,42 @@ export async function resetCustomerPortalPassword(input: {
     actorUserId: input.actorUserId,
     req: input.req,
   });
+}
+
+/** Private mail envelope: consume in the claimed worker only, never persist or serialize it. */
+export async function prepareStaffPortalMail(input: {
+  organizationId: string; actorUserId: string; customerId: string; contactId: string | null; accessId: string | null;
+  kind: 'invite' | 'resend' | 'reset'; role: PortalRole; email: string; tx: StaffOperationTransaction;
+}) {
+  const { tx } = input;
+  let url: string;
+  let access: typeof customerPortalAccess.$inferSelect;
+  if (input.kind === 'invite') {
+    if (!input.contactId) throw new Error('Contact required');
+    const result = await createCustomerPortalAccess({ organizationId: input.organizationId, customerId: input.customerId, contactId: input.contactId, actorUserId: input.actorUserId, accessRole: input.role, sendEmail: false, tx });
+    if (!('portalSetupUrl' in result) || typeof result.portalSetupUrl !== 'string') throw new Error('Setup unavailable');
+    access = result; url = result.portalSetupUrl;
+  } else {
+    if (!input.accessId) throw new Error('Access required');
+    access = await getAccessForAdmin(input.organizationId, input.accessId, tx);
+    if (input.kind === 'reset') {
+      if (!access.userId || !['ACTIVE','SUSPENDED'].includes(access.status)) throw new Error('Reset unavailable');
+      const raw = makeInviteToken();
+      await tx.insert(passwordResetTokens).values({ userId: access.userId, tokenHash: sha256Hex(raw), expiresAt: new Date(Date.now() + 3600000) });
+      url = getResetUrl(raw);
+    } else {
+      if (access.status !== 'PENDING_INVITE') throw new Error('Invitation unavailable');
+      const { rawToken } = await createInviteToken({ accessId: access.id, organizationId: input.organizationId, actorUserId: input.actorUserId, tx });
+      await tx.update(customerPortalAccess).set({ updatedAt: new Date(), inviteSentAt: new Date(), updatedByUserId: input.actorUserId }).where(and(eq(customerPortalAccess.organizationId, input.organizationId), eq(customerPortalAccess.id, access.id)));
+      url = getPortalInviteUrl(rawToken);
+    }
+  }
+  if (access.customerId !== input.customerId || normalizePortalEmail(access.email) !== input.email || access.accessRole !== input.role) throw new Error('Reviewed destination changed');
+  const reset = input.kind === 'reset';
+  return { accessId: access.id, userId: access.userId, status: access.status, tokenHash: sha256Hex(new URL(url).searchParams.get('token')!), mail: {
+    to: input.email, subject: reset ? 'Reset your PrintersHero customer portal password' : 'Your PrintersHero customer portal invite',
+    html: `<p>${reset ? 'An administrator started a password reset for your customer portal account.' : 'You have been invited to access your PrintersHero customer portal.'}</p><p><a href="${url.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">${reset ? 'Reset your password' : 'Accept your invite and set your password'}</a></p><p>This link expires in ${reset ? 'one hour' : 'seven days'}.</p>`
+  } };
 }
 
 export async function previewCustomerPortalInvite(rawToken: string) {

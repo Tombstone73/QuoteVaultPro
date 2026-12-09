@@ -1344,6 +1344,30 @@ test('conflicting linked Orders require an explicit UPS payer and billed shippin
   }
 });
 
+test('matching customer accounts on combined Orders still require an explicit shipment payer', async () => {
+  const previousKey = process.env.AI_SETTINGS_ENCRYPTION_KEY;
+  process.env.AI_SETTINGS_ENCRYPTION_KEY = 'disposable-combined-ups-key';
+  try {
+    const a = await fixture();
+    const b = await fixture();
+    const [shipment] = await db.insert(shipments).values({ organizationId: org, orderId: a.order.id, primaryOrderId: a.order.id,
+      createdByUserId: actor, status: 'DRAFT' }).returning();
+    await db.insert(shipmentOrders).values([a, b].map(({ order }) => ({ organizationId: org, shipmentId: shipment.id, orderId: order.id })));
+    const path = payerRoute(shipment.id);
+    expect((await request(app).get(path)).body.data).toEqual({ mode: 'company' });
+    for (const { order } of [a, b]) expect((await editOrderPayer(order.id, externalPayer)).status).toBe(200);
+    expect((await request(app).get(path)).body.data).toEqual({ mode: 'conflict' });
+    await expect(readShipmentUpsPayer(db, org, shipment.id)).rejects.toMatchObject({ code: 'UPS_PAYER_CONFLICT' });
+    const confirmed = await request(app).patch(path).send(externalPayer);
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.body.data).toMatchObject({ mode: 'third_party', accountLast4: 'A2B3' });
+    expect(await readShipmentUpsPayer(db, org, shipment.id)).toEqual(externalPayer);
+  } finally {
+    if (previousKey === undefined) delete process.env.AI_SETTINGS_ENCRYPTION_KEY;
+    else process.env.AI_SETTINGS_ENCRYPTION_KEY = previousKey;
+  }
+});
+
 test('receiver billing accepts separately entered handling without recording UPS transportation as company expense', async () => {
   const previousKey = process.env.AI_SETTINGS_ENCRYPTION_KEY;
   process.env.AI_SETTINGS_ENCRYPTION_KEY = 'disposable-receiver-ups-key';

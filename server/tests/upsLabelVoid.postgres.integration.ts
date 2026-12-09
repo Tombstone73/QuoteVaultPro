@@ -4,8 +4,10 @@ import express from 'express';
 import request from 'supertest';
 import { and, eq, sql } from 'drizzle-orm';
 import { db, pool } from '../db';
-import { customers, fulfillmentEvents, invoices, orders, organizations, shipmentOrders, shipmentPackages, shipments,
-  upsLabelPurchases, upsPackageLabels, upsShipmentRateQuotes, users } from '@shared/schema';
+import { staffOperationsFor } from '../operations';
+import { resolveOrganizationRoleAuthority } from '@shared/organizationRoleAuthority';
+import { customers, companySettings, products, orderLineItems, fulfillmentReadyQuantities, shipmentItems, fulfillmentEvents, invoices, orders, organizations, organizationAiSettings, userOrganizations, shipmentOrders, shipmentPackages, shipments,
+  upsAccountConnections, upsLabelPurchases, upsPackageLabels, upsShipmentRateQuotes, users } from '@shared/schema';
 
 const realConnection = await import('../services/ups/upsConnection');
 const credentials = jest.fn<() => Promise<any>>();
@@ -24,7 +26,7 @@ function application(organizationId = org, authorized = true) {
   const instance = express(); instance.use(express.json());
   registerFulfillmentRoutes(instance, {
     isAuthenticated: (req: any, _res: any, next: any) => { req.user = { id: actor }; next(); },
-    tenantContext: (req: any, _res: any, next: any) => { req.organizationId = organizationId; next(); },
+    tenantContext: (req: any, _res: any, next: any) => { req.organizationId = organizationId; req.actorOrgRole = authorized ? 'admin' : 'member'; next(); },
     requireOrgOwnerAdmin: (_req: any, res: any, next: any) => authorized ? next() : res.status(403).json({ success: false }),
   }); return instance;
 }
@@ -46,6 +48,7 @@ beforeEach(async () => {
   fetchMock.mockReset(); fetchMock.mockResolvedValue(carrier(response())); globalThis.fetch = fetchMock;
   await db.insert(organizations).values({ id: org, name: 'UPS isolated QA', slug: org });
   await db.insert(users).values({ id: actor, email: `${actor}@example.invalid`, role: 'admin' });
+  await db.insert(userOrganizations).values({ organizationId: org, userId: actor, role: 'admin', isDefault: true });
   const [customer] = await db.insert(customers).values({ organizationId: org, companyName: 'UPS QA buyer' }).returning();
   await db.insert(orders).values({ id: orderId, organizationId: org, orderNumber: `QA-${randomUUID()}`, customerId: customer.id,
     status: 'completed', shippingMethod: 'ship', createdByUserId: actor, shippingCents: 1700 });
@@ -67,6 +70,220 @@ beforeEach(async () => {
   app = application();
 });
 afterAll(async () => { globalThis.fetch = originalFetch; await pool.end(); });
+
+test('five private UPS captures resolve only existing scope and never attest or persist a tenant preference',async()=>{
+  const base=`/api/fulfillment/shipments/${shipmentId}`,label=`${base}/ups-labels/${purchaseId}`;
+  const paths=[
+    ['payer',`${base}/ups-payer`,{mode:'company'},'ups.savePayer'],
+    ['mapping',`${label}/map-packages`,{operatorConfirmed:true,assignments:[1,2].map(()=>({labelId:randomUUID(),packageId:randomUUID()}))},'ups.mapPackages'],
+    ['retire',`${label}/retire-sample`,{reason:'Synthetic private sample evidence.'},'ups.retireSample'],
+    ['cancellation',`${label}/external-cancellation`,{reason:'Synthetic private cancellation evidence.'},'ups.reportExternalCancellation'],
+    ['adjustment',`${label}/carrier-adjustments`,{kind:'CONFIRMED_CREDIT',amountCents:27,currency:'USD',providerReference:'synthetic-private'},'ups.recordCarrierAdjustment'],
+  ] as const;
+  await db.update(userOrganizations).set({isDefault:false}).where(eq(userOrganizations.userId,actor));
+  const before=await purchase();
+  for(const [action,path,body,operation] of paths){
+    const setup=await request(app).get(`${base}/ups-handoff`).query({action}).expect(200);
+    expect(setup.body.data).toMatchObject({operation,submitted:false,href:`/fulfillment/shipments/${shipmentId}`,humanInput:expect.any(String),effectOnSubmission:expect.any(String)});
+    const response=await request(app).post(`${path}/capture`).send(body).expect(200).expect('Cache-Control','private, no-store');
+    expect(response.body.data).toEqual({handle:expect.any(String)});
+  }
+  expect((await db.select().from(users).where(eq(users.id,actor)))[0].lastActiveOrgId).toBeNull();expect(await purchase()).toEqual(before);
+  expect((await db.select().from(fulfillmentEvents).where(eq(fulfillmentEvents.organizationId,org)))).toHaveLength(0);
+  await db.delete(userOrganizations).where(eq(userOrganizations.userId,actor));
+  for(const [,path,body] of paths)expect((await request(app).post(`${path}/capture`).send(body).expect(409)).body.code).toBe('ORG_SELECTION_REQUIRED');
+  expect(await db.select().from(userOrganizations).where(eq(userOrganizations.userId,actor))).toHaveLength(0);expect(fetchMock).not.toHaveBeenCalled();expect(credentials).not.toHaveBeenCalled();
+});
+
+test('captured carrier adjustment is private, tenant-bound and records evidence exactly once on GO; label reads only release authenticated links',async()=>{
+  const prepare=await mountReviews(), root=endpoint().replace(/\/void$/,''), identity={organizationId:org,userId:actor,organizationRole:'admin',permissions:[]};
+  const form={kind:'CONFIRMED_CREDIT',amountCents:225,currency:'USD',providerReference:'PRIVATE-REFERENCE',note:'PRIVATE-NOTE'};
+  const captured=(await request(app).post(`${root}/carrier-adjustments/capture`).send(form).expect(200)).body.data;
+  expect(Object.keys(captured)).toEqual(['handle']);
+  const ops=staffOperationsFor(app);await expect(ops.preview('ups.reportExternalCancellation',identity,captured)).rejects.toMatchObject({status:404});
+  const review=await prepare('ups.recordCarrierAdjustment',captured);expect(JSON.stringify(review.plan)).not.toContain('PRIVATE-');
+  const adjustments=()=>db.execute(sql`select amount_cents,provider_reference from ups_carrier_adjustments where purchase_id=${purchaseId}`);
+  expect((await adjustments()).rows).toHaveLength(0);await review.go().expect(200);await review.go().expect(200);
+  expect((await adjustments()).rows).toEqual([{amount_cents:225,provider_reference:'PRIVATE-REFERENCE'}]);expect((await purchase()).carrierCostCents).toBe(1600);
+  const [label]=await labelRows();for(const [name,input,link] of [
+    ['ups.packageLabelImage',{packageId:label.packageId},`${root}/packages/${label.packageId}/image`],
+    ['ups.labelEvidenceImage',{labelId:label.id},`${root}/labels/${label.id}/image`],
+    ['ups.labelArchive',{},`${root}/all-labels.zip`],
+  ] as const){expect((await ops.readWithReceipt(name,identity,{shipmentId,purchaseId,...input})).data).toEqual({href:link,requiresAuthentication:true});await request(app).get(link).expect(200).expect('Cache-Control','private, no-store');}
+  const setup = await ops.readWithReceipt('ups.connectHandoff',identity,{});
+  expect(setup.data).toMatchObject({requiresBrowser:true,href:'/settings/shipping'});
+  await ops.verifyReadReceipt('ups.connectHandoff',identity,setup.receipt);
+  const read = jest.spyOn(ops,'read');
+  try {
+    // This test app has no logged-in browser session. It can inspect setup but cannot begin consent.
+    await request(app).post('/api/integrations/ups/connect').send({accountNumber:'QA1234'}).expect(401);
+    expect(read).toHaveBeenCalledWith('ups.connectHandoff',expect.objectContaining({organizationId:org,userId:actor}),{});
+    await expect(ops.readWithReceipt('ups.connectHandoff',identity,{accountNumber:'QA1234'})).rejects.toMatchObject({status:400});
+  } finally { read.mockRestore(); }
+  expect(fetchMock).not.toHaveBeenCalled();expect(credentials).not.toHaveBeenCalled();
+});
+
+async function mountReviews() {
+  const { registerAssistantExecutionRoutes } = await import('../routes/assistantExecution.routes');
+  const { dispatchNativeGoFixture } = await import('./helpers/nativeGoFixture');
+  const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
+  const identity: express.RequestHandler = (req, _res, next) => { Object.assign(req, { user: { id: actor, accountType: 'INTERNAL_USER' }, organizationId: org, actorOrgRole: 'admin', orgRole: 'admin' }); next(); };
+  registerAssistantExecutionRoutes(app, { isAuthenticated: identity, tenantContext: identity });
+  await db.insert(organizationAiSettings).values({ orgId: org, isEnabled: true, assistantEnabled: true });
+  const registry = staffOperationsFor(app), gateway = createCleanCapabilityGateway({ vision: false, staffOperations: registry });
+  const identityActor = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [...resolveOrganizationRoleAuthority('admin').grants] };
+  return (name: string, args: Record<string, unknown>) => dispatchNativeGoFixture(app, gateway, identityActor, name, args);
+}
+
+test('disconnect GO deletes only the local connection; replay does not touch a later connection',async()=>{
+  const prepare=await mountReviews();const row={organizationId:org,encryptedAccountNumber:'synthetic-placeholder',encryptedAccessToken:'synthetic-placeholder',encryptedRefreshToken:'synthetic-placeholder',accessExpiresAt:new Date(),mode:'test' as const};
+  await db.insert(upsAccountConnections).values(row);const plan=await prepare('ups.disconnect',{});expect(JSON.stringify(plan.plan)).not.toContain('synthetic-placeholder');await plan.go().expect(200);
+  expect(await db.select().from(upsAccountConnections).where(eq(upsAccountConnections.organizationId,org))).toHaveLength(0);
+  await db.insert(upsAccountConnections).values(row);await plan.go().expect(200);expect(await db.select().from(upsAccountConnections).where(eq(upsAccountConnections.organizationId,org))).toHaveLength(1);expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test('explicit box matches, then external cancellation, preserve original labels and customer billing',async()=>{
+  const prepare=await mountReviews(),root=endpoint().replace(/\/void$/,'');
+  const labels=await labelRows();const assignments=labels.map((l,i)=>({labelId:l.id,packageId:labels[1-i].packageId}));
+  await db.update(shipments).set({status:'DRAFT'}).where(eq(shipments.id,shipmentId));await db.update(upsLabelPurchases).set({status:'MAPPING_REQUIRED'}).where(eq(upsLabelPurchases.id,purchaseId));await db.update(upsPackageLabels).set({packageId:null}).where(eq(upsPackageLabels.purchaseId,purchaseId));
+  const form=(await request(app).post(`${root}/map-packages/capture`).send({assignments,operatorConfirmed:true}).expect(200)).body.data;
+  const map=await prepare('ups.mapPackages',form);expect((await purchase()).status).toBe('MAPPING_REQUIRED');await map.go().expect(200);await map.go().expect(200);
+  expect((await labelRows()).map(l=>({labelId:l.id,packageId:l.packageId}))).toEqual(expect.arrayContaining(assignments));
+  const confirmation=(await request(app).post(`${root}/external-cancellation/capture`).send({reason:'Private evidence of external cancellation'}).expect(200)).body.data;
+  const cancel=await prepare('ups.reportExternalCancellation',confirmation);expect(JSON.stringify(cancel.plan)).not.toContain('Private evidence');await cancel.go().expect(200);await cancel.go().expect(200);expect((await purchase()).status).toBe('EXTERNAL_CANCEL_REPORTED');
+  expect((await db.select().from(orders).where(eq(orders.id,orderId)))[0].shippingCents).toBe(1700);expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test('only a proven draft sample is retired; captured company payer needs no account disclosure',async()=>{
+  const prepare=await mountReviews(),root=endpoint().replace(/\/void$/,''),sample='1ZXXXXXXXXXXXXXXXX';
+  const [first,other]=await labelRows();await db.delete(upsPackageLabels).where(eq(upsPackageLabels.id,other.id));await db.update(upsPackageLabels).set({trackingNumber:sample}).where(eq(upsPackageLabels.id,first.id));
+  await db.update(shipments).set({status:'DRAFT',trackingNumber:sample,carrierShipmentId:sample}).where(eq(shipments.id,shipmentId));await db.update(upsLabelPurchases).set({environment:'test',providerShipmentId:sample}).where(eq(upsLabelPurchases.id,purchaseId));
+  const form=(await request(app).post(`${root}/retire-sample/capture`).send({reason:'Verified synthetic placeholder sample.'}).expect(200)).body.data;const retire=await prepare('ups.retireSample',form);await retire.go().expect(200);expect((await purchase()).status).toBe('SAMPLE_RETIRED');
+  const payer=(await request(app).post(`/api/fulfillment/shipments/${shipmentId}/ups-payer/capture`).send({mode:'company'}).expect(200)).body.data;const save=await prepare('ups.savePayer',payer);await save.go().expect(200);await save.go().expect(200);expect(fetchMock).not.toHaveBeenCalled();
+});
+
+// Deferred trigger fires at COMMIT, after the writer and GO receipt have returned to the transaction.
+async function failSubmissionCommit(go:()=>PromiseLike<{status:number}>) {
+  await db.execute(sql`create function qa_fail_ups_commit() returns trigger language plpgsql as $$ begin raise exception 'synthetic deferred failure'; end $$`);
+  await db.execute(sql`create constraint trigger qa_fail_ups_commit after insert on ups_staff_submissions deferrable initially deferred for each row execute function qa_fail_ups_commit()`);
+  try { expect((await go()).status).toBeGreaterThanOrEqual(400); }
+  finally { await db.execute(sql`drop trigger qa_fail_ups_commit on ups_staff_submissions`);await db.execute(sql`drop function qa_fail_ups_commit()`); }
+}
+
+async function losePostCommitWake<T>(work:()=>Promise<T>) {
+  await db.execute(sql`create function qa_skip_ups_claim() returns trigger language plpgsql as $$ begin return null; end $$`);
+  await db.execute(sql`create trigger qa_skip_ups_claim before update on ups_staff_submissions for each row when (new.state='claimed') execute function qa_skip_ups_claim()`);
+  try{return await work();}
+  finally{await db.execute(sql`drop trigger qa_skip_ups_claim on ups_staff_submissions`);await db.execute(sql`drop function qa_skip_ups_claim()`);}
+}
+test('manual shipping decision stays unchanged until human GO; repeated GO does not rebill', async () => {
+  const prepare = await mountReviews();
+  await db.delete(invoices).where(eq(invoices.orderId, orderId));
+  const [before] = await db.select().from(orders).where(eq(orders.id, orderId));
+  const review = await prepare('ups.billManualShipping', { shipmentId, intent: 'bill_manual', shippingCents: 0, expectedOrderUpdatedAt: new Date(before.updatedAt).toISOString() });
+  expect((await db.select().from(orders).where(eq(orders.id, orderId)))[0].shippingCents).toBe(1700);
+  await review.go().expect(200); await review.go().expect(200);
+  expect((await db.select().from(orders).where(eq(orders.id, orderId)))[0]).toMatchObject({ shippingCents: 0, shippingChargeDecision: 'free' });
+  expect(fetchMock).not.toHaveBeenCalled(); expect(credentials).not.toHaveBeenCalled();
+});
+
+test.each(['reviewed','browser'])('%s carrier submission: committed claim, purchase and void, no double billing', async transport => {
+  const prepare = await mountReviews();
+  await db.delete(upsPackageLabels).where(eq(upsPackageLabels.purchaseId,purchaseId));
+  await db.delete(upsLabelPurchases).where(eq(upsLabelPurchases.id,purchaseId));
+  await db.delete(invoices).where(eq(invoices.orderId,orderId));
+  const address = {name:'Synthetic customer',company:'QA',address1:'Private QA Street',address2:null,city:'Los Angeles',state:'CA',postalCode:'90001',country:'US',phone:null,email:null};
+  await db.insert(companySettings).values({organizationId:org,companyName:'Synthetic shop',physicalAddress:{line1:'Private origin',city:'Los Angeles',state:'CA',postalCode:'90002',country:'US'},upsShippingHandlingFeeCents:250});
+  await db.update(orders).set({state:'production_complete',status:'ready_for_shipment',shippingChargeDecision:'unset',shippingCents:0}).where(eq(orders.id,orderId));
+  await db.update(shipments).set({status:'DRAFT',trackingNumber:null,carrierShipmentId:null,shippingContext:{version:1,source:'staff',sourceOrderId:orderId,destination:address,blindShipping:false,blindSender:null}}).where(eq(shipments.id,shipmentId));
+  const [pkg,other] = await db.update(shipmentPackages).set({upsPackagingType:'02',weightLbs:'1',dimLengthIn:'6',dimWidthIn:'4',dimHeightIn:'2'}).where(eq(shipmentPackages.shipmentId,shipmentId)).returning();
+  await db.delete(shipmentPackages).where(eq(shipmentPackages.id,other.id));
+  const [product]=await db.insert(products).values({organizationId:org,name:'Synthetic sign',description:'QA',requiresProductionJob:true}).returning();
+  const [line]=await db.insert(orderLineItems).values({orderId,productId:product.id,quantity:1,description:'QA',unitPrice:'1',totalPrice:'1',standaloneProductionCompletedQuantity:1,workflowState:'completed',status:'complete'}).returning();
+  await db.insert(fulfillmentReadyQuantities).values({organizationId:org,orderId,orderLineItemId:line.id,readyWaitingQuantity:1});
+  await db.insert(shipmentItems).values({organizationId:org,orderId,orderLineItemId:line.id,packageId:pkg.id,shipmentId,quantity:1});
+  const urls:string[]=[];
+  credentials.mockResolvedValue({row:{mode:'live',verifiedAt:new Date()},accountNumber:'TEST',token:'synthetic',baseUrl:'https://ups.invalid'});
+  fetchMock.mockImplementation(async url=>{const path=new URL(String(url));expect(path.hostname).toBe('ups.invalid');urls.push(path.pathname);
+    if(path.pathname.includes('addressvalidation'))return carrier({XAVResponse:{NoCandidatesIndicator:''}});
+    if(path.pathname.includes('rating'))return carrier({RateResponse:{RatedShipment:{Service:{Code:'03'},TotalCharges:{CurrencyCode:'USD',MonetaryValue:'12.00'}}}});
+    if(path.pathname.endsWith('/ship'))return carrier({ShipmentResponse:{ShipmentResults:{ShipmentIdentificationNumber:tracks[0],ShipmentCharges:{TotalCharges:{CurrencyCode:'USD',MonetaryValue:'12.37'}},PackageResults:{TrackingNumber:tracks[0],ShippingLabel:{ImageFormat:{Code:'GIF'},GraphicImage:'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'}}}}});
+    if(path.pathname.includes('/void/'))return carrier({VoidShipmentResponse:{Response:{ResponseStatus:{Code:'1'}},SummaryResult:{Status:{Code:'1'}}}});
+    throw new Error('Unexpected carrier call');});
+  const verify=await prepare('ups.verifyDestination',{shipmentId});expect(JSON.stringify(verify.plan)).not.toContain(address.address1);expect(urls).toEqual([]);
+  await verify.go().expect(200);await verify.go().expect(200);expect(urls.length).toBe(1);
+  const rate=await prepare('ups.requestRates',{shipmentId});expect(JSON.stringify(rate.plan)).not.toContain('Private origin');expect(urls.length).toBe(1);
+  await rate.go().expect(200);await rate.go().expect(200);expect(urls.filter(u=>u.includes('rating'))).toHaveLength(1);
+  const {body}=await request(app).get(`/api/fulfillment/shipments/${shipmentId}/ups-rates`).expect(200);
+  const offer={shipmentId,quoteId:body.data.quoteId,optionId:body.data.rates[0].optionId};
+  const select=()=>prepare('ups.applySelectedRate',{...offer,intent:'use_ups_rate',expectedShippingCents:1450});
+  const stale=await select();await db.update(companySettings).set({upsShippingHandlingFeeCents:251}).where(eq(companySettings.organizationId,org));
+  await stale.go().expect(409);await db.update(companySettings).set({upsShippingHandlingFeeCents:250}).where(eq(companySettings.organizationId,org));
+  const bill=await select();await bill.go().expect(200);await bill.go().expect(200);
+  expect((await db.select().from(orders).where(eq(orders.id,orderId)))[0].shippingCents).toBe(1450);
+  if(transport==='browser'){
+    const postBuy=()=>request(app).post(`/api/fulfillment/shipments/${shipmentId}/ups-labels/purchase`).send({quoteId:offer.quoteId,optionId:offer.optionId});
+    await failSubmissionCommit(postBuy);expect(urls.filter(u=>u.endsWith('/ship'))).toHaveLength(0);
+    const bought=await postBuy().expect(201);expect(bought.body.data).toMatchObject({carrierCostCents:1237,carrierCurrency:'USD',mappingRequired:false});
+    const id=bought.body.data.attemptId, postCancel=()=>request(app).post(`/api/fulfillment/shipments/${shipmentId}/ups-labels/${id}/void`);
+    await postBuy().expect(409);expect(urls.filter(u=>u.endsWith('/ship'))).toHaveLength(1);
+    await failSubmissionCommit(postCancel);expect(urls.filter(u=>u.includes('/void/'))).toHaveLength(0);
+    await postCancel().expect(200);const replay=await postCancel().expect(200);expect(replay.body).toEqual({success:true,data:{status:'VOID_ACCEPTED',carrierCreditConfirmed:false}});
+    expect(urls.filter(u=>u.includes('/void/'))).toHaveLength(1);expect((await db.select().from(orders).where(eq(orders.id,orderId)))[0].shippingCents).toBe(1450);
+    expect((await db.execute(sql`select operation from ups_staff_submissions where organization_id=${org} and origin='browser' and plan_id is null and state='succeeded' and purchase_id=${id} order by operation`)).rows).toEqual([{operation:'ups.purchaseLabel'},{operation:'ups.voidLabel'}]);return;
+  }
+  const buy=await prepare('ups.purchaseLabel',offer);expect(urls.some(u=>u.endsWith('/ship'))).toBe(false);
+  const before=urls.length; await failSubmissionCommit(buy.go);
+  expect(urls).toHaveLength(before);expect((await db.execute(sql`select id from ups_staff_submissions where organization_id=${org}`)).rows).toHaveLength(0);
+  // Simulate loss of the immediate post-commit wake-up. Leave a real committed queued row for restart recovery.
+  await losePostCommitWake(async()=>{const submitted=await buy.go().expect(200);expect(JSON.stringify(submitted.body)).toContain('Queued UPS submission');});
+  expect(urls).toHaveLength(before);
+  const {recoverQueuedUpsSubmissions}=await import('../services/ups/upsStaffSubmissions');
+  await Promise.all([recoverQueuedUpsSubmissions(),recoverQueuedUpsSubmissions(),buy.go().expect(200)]);
+  expect(urls.filter(u=>u.endsWith('/ship'))).toHaveLength(1);
+  const [attempt]=await db.select().from(upsLabelPurchases).where(eq(upsLabelPurchases.shipmentId,shipmentId));expect(attempt).toMatchObject({status:'PURCHASED',estimateCents:1200,carrierCostCents:1237});
+  const cancel=await prepare('ups.voidLabel',{shipmentId,purchaseId:attempt.id});await failSubmissionCommit(cancel.go);expect(urls.filter(u=>u.includes('/void/'))).toHaveLength(0);
+  await cancel.go().expect(200);await cancel.go().expect(200);expect(urls.filter(u=>u.includes('/void/'))).toHaveLength(1);
+  expect((await db.select().from(upsLabelPurchases).where(eq(upsLabelPurchases.id,attempt.id)))[0].status).toBe('VOID_ACCEPTED');
+  expect((await db.select().from(orders).where(eq(orders.id,orderId)))[0].shippingCents).toBe(1450);
+});
+
+test('only human GO recovers saved carrier evidence, preserving authoritative costs and package labels on replay', async () => {
+  const prepare = await mountReviews();
+  await db.delete(upsPackageLabels).where(eq(upsPackageLabels.purchaseId, purchaseId));
+  await db.update(shipments).set({ status: 'DRAFT', trackingNumber: null, carrierShipmentId: null }).where(eq(shipments.id, shipmentId));
+  const response = { ShipmentResponse: { ShipmentResults: { ShipmentIdentificationNumber: tracks[0], ShipmentCharges: {TotalCharges: {CurrencyCode:'USD',MonetaryValue:'19.23'}},
+    PackageResults: tracks.map(TrackingNumber => ({ TrackingNumber, ShippingLabel: { ImageFormat: {Code:'GIF'}, GraphicImage:'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' } })) } } };
+  await db.update(upsLabelPurchases).set({ status:'UNCERTAIN', purchasedAt:null, carrierCostCents:null, environment:'test', providerEvidence:{ response } }).where(eq(upsLabelPurchases.id, purchaseId));
+  const review = await prepare('ups.recoverRecordedPurchase', { shipmentId, purchaseId });
+  expect(await labelRows()).toHaveLength(0);
+  await review.go().expect(200); await review.go().expect(200);
+  expect(await labelRows()).toHaveLength(2); expect(await purchase()).toMatchObject({ status:'MAPPING_REQUIRED', carrierCostCents:1923 });
+  expect((await db.select().from(orders).where(eq(orders.id, orderId)))[0].shippingCents).toBe(1700);
+  expect(fetchMock).not.toHaveBeenCalled(); expect(credentials).not.toHaveBeenCalled();
+});
+
+test('attended handoff, charge and profitability reads are scoped, redacted, and never talk to the carrier', async () => {
+  const ops = staffOperationsFor(app), identity = { organizationId: org, userId: actor, organizationRole: 'admin', permissions: [] };
+  const member = { ...identity, organizationRole: 'member' };
+  const range = { from: new Date().toISOString().slice(0, 10), to: new Date().toISOString().slice(0, 10) };
+  const start = await purchase();
+  const handoff = await ops.read('ups.shipmentHandoff', member, { shipmentId });
+  expect(handoff).toMatchObject({ attended: true, href: `/fulfillment/shipments/${shipmentId}`, adminRecovery: false });
+  await expect(ops.read('ups.shipmentHandoff', { ...member, organizationId: randomUUID() }, { shipmentId })).rejects.toMatchObject({ status: 404 });
+  await expect(ops.read('ups.shipmentHandoff', member, { shipmentId, accountNumber: 'not-accepted' })).rejects.toMatchObject({ status: 400 });
+  await expect(ops.read('ups.profitability', member, range)).rejects.toMatchObject({ status: 404 });
+  const released = await ops.readWithReceipt('ups.labelHistory', member, { shipmentId });
+  expect(released.data).toEqual([{ id: purchaseId, status: 'PURCHASED', canRecoverRecordedPurchase: false, savedPurchaseResponseAvailable: false }]);
+  const native = await request(app).get(`/api/reports/ups-shipping-profitability`).query(range).expect(200);
+  expect((await ops.readWithReceipt('ups.profitability', identity, range)).data).toMatchObject({ purchaseCount: 1, totals: native.body.data.totals });
+  expect(await ops.read('ups.customerCharges', identity, { shipmentId })).toMatchObject([{ orderId, shippingCents: 1700 }]);
+  expect((await ops.readWithReceipt('fulfillment.orderShipments', member, { orderId })).data).toMatchObject([{ id: shipmentId, status: 'SHIPPED' }]);
+  expect(await ops.read('fulfillment.bulkPermissions', identity, {})).toEqual({ canOperate:true, canReconcileLegacy:true });
+  await db.update(userOrganizations).set({role:'member'}).where(and(eq(userOrganizations.organizationId, org),eq(userOrganizations.userId, actor)));
+  await expect(ops.read('ups.profitability', identity, range)).rejects.toMatchObject({status:404});
+  expect(await purchase()).toEqual(start); expect(credentials).not.toHaveBeenCalled(); expect(fetchMock).not.toHaveBeenCalled();
+});
 
 test('route → canonical void → durable readback preserves shipped state, original labels, Order, Invoice and audit', async () => {
   const before = await shipment(); const labels = await labelRows();
@@ -106,6 +323,41 @@ test('timeout remains uncertain; no retry, local reversal or replacement unlock 
   expect(result).toMatchObject({ ok: false, code: 'UPS_VOID_UNRESOLVED' });
   expect((await request(app).post(externalEndpoint()).send({ reason: 'Unknown still' })).body.code).toBe('UPS_VOID_RECONCILIATION_REQUIRED');
 });
+test('browser recovery refuses a stale native submission without credentials or carrier contact',async()=>{
+  await losePostCommitWake(async()=>{await postVoid().expect(409);});
+  await db.execute(sql`update ups_staff_submissions set created_at=now()-interval '1 hour' where organization_id=${org}`);
+  await db.update(upsLabelPurchases).set({updatedAt:new Date('2031-01-01')}).where(eq(upsLabelPurchases.id,purchaseId));
+  const {recoverQueuedUpsSubmissions}=await import('../services/ups/upsStaffSubmissions');await recoverQueuedUpsSubmissions();
+  expect((await db.execute(sql`select state from ups_staff_submissions where organization_id=${org}`)).rows).toEqual([{state:'blocked'}]);
+  expect(credentials).not.toHaveBeenCalled();expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test('human GO timeout produces an unresolved receipt, not a successful void or a second carrier call', async () => {
+  const prepare=await mountReviews();
+  const pending=await prepare('ups.voidLabel',{shipmentId,purchaseId});
+  expect(fetchMock).not.toHaveBeenCalled();
+  fetchMock.mockRejectedValueOnce(new DOMException('Synthetic carrier timeout','TimeoutError'));
+  const first=await pending.go().expect(200);
+  expect(JSON.stringify(first.body)).toContain('Queued UPS submission');
+  const {rows:[submission]}=await db.execute(sql`select id,state from ups_staff_submissions where organization_id=${org}`);
+  expect(submission.state).toBe('uncertain');expect((await request(app).get(`/api/fulfillment/ups-submissions/${submission.id}`).expect(200)).body.data.state).toBe('uncertain');
+  const {recoverQueuedUpsSubmissions}=await import('../services/ups/upsStaffSubmissions');await recoverQueuedUpsSubmissions();
+  await pending.go().expect(200);
+  expect((await purchase()).status).toBe('VOID_UNCERTAIN');expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+test.each(['revoked','changed label','changed input','changed version','crashed after claim'])('restart cannot submit a %s void',async variant=>{
+  const prepare=await mountReviews(), plan=await prepare('ups.voidLabel',{shipmentId,purchaseId});
+  await losePostCommitWake(async()=>{await plan.go().expect(200);});
+  if(variant==='revoked')await db.update(userOrganizations).set({isActive:false}).where(and(eq(userOrganizations.organizationId,org),eq(userOrganizations.userId,actor)));
+  if(variant==='changed label')await db.update(upsLabelPurchases).set({updatedAt:new Date('2030-01-01')}).where(eq(upsLabelPurchases.id,purchaseId));
+  if(variant==='changed input')await db.execute(sql`update ups_staff_submissions set reviewed_input=reviewed_input || jsonb_build_object('purchaseId',gen_random_uuid()) where organization_id=${org}`);
+  if(variant==='changed version')await db.execute(sql`update ups_staff_submissions set operation_version='obsolete' where organization_id=${org}`);
+  if(variant==='crashed after claim')await db.execute(sql`update ups_staff_submissions set state='claimed',updated_at=now()-interval '3 days' where organization_id=${org}`);
+  const {recoverQueuedUpsSubmissions}=await import('../services/ups/upsStaffSubmissions');await recoverQueuedUpsSubmissions();
+  const {rows:[row]}=await db.execute(sql`select state from ups_staff_submissions where organization_id=${org}`);
+  expect(row.state).toBe(variant==='crashed after claim'?'claimed':'blocked');expect(fetchMock).not.toHaveBeenCalled();expect(credentials).not.toHaveBeenCalled();
+});
 test('partial multi-package void records exact results and requires confirmation of every UPS tracking identity', async () => {
   fetchMock.mockResolvedValueOnce(carrier(response(['1', '0'])));
   expect((await postVoid()).body.code).toBe('UPS_VOID_UNCERTAIN'); expect((await purchase()).status).toBe('VOID_UNCERTAIN');
@@ -126,7 +378,7 @@ test('concurrent duplicate clicks serialize before the one external call', async
 });
 test('tenant, shipment identity, environment and existing owner/admin permission are enforced', async () => {
   expect((await request(application(org, false)).post(endpoint())).status).toBe(403);
-  expect((await request(application('other-tenant')).post(endpoint())).status).toBe(404);
+  expect((await request(application('other-tenant')).post(endpoint())).status).toBe(403);
   expect((await request(app).post(endpoint().replace(shipmentId, randomUUID()))).status).toBe(404);
   credentials.mockResolvedValue({ row: { mode: 'test' } }); expect((await postVoid()).body.code).toBe('UPS_VOID_ENVIRONMENT_MISMATCH');
   expect(fetchMock).not.toHaveBeenCalled(); expect((await purchase()).status).toBe('PURCHASED');

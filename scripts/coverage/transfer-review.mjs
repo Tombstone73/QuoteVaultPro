@@ -1,0 +1,109 @@
+import {createHash} from 'node:crypto';
+import ts from 'typescript';
+import {attendedPrivateSites} from './attended-private-sites.mjs';
+import {byteSites,byteDigest,travelerSite} from './byte-witness.mjs';
+
+const importPage='client/src/pages/settings/integrations.tsx';
+// Follow the rendered import controls, not an occurrence of a URL elsewhere on the page.
+function importCaller(text) {
+  const sf=ts.createSourceFile(importPage,text,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+  const components=sf.statements.filter(s=>ts.isFunctionDeclaration(s)&&s.name?.text==='SettingsIntegrations');
+  if(sf.parseDiagnostics.length || components.length!==1) throw Error('Ambiguous integrations source');
+  const statements=components[0].body.statements;
+  const bindings=new Set(['handleImportFile','validateImportMutation','applyImportMutation','importCsvText','importFilename','lastImportJobId','importResource','importApplyMode']);
+  const declarations=statements.filter(s=>ts.isVariableStatement(s)&&s.declarationList.declarations.some(d=>{
+    const name=ts.isArrayBindingPattern(d.name)?d.name.elements[0]?.name:d.name;
+    return name && ts.isIdentifier(name) && bindings.has(name.text);
+  }));
+  const controls=[];
+  const usesBinding=node=>(ts.isIdentifier(node)&&bindings.has(node.text))||!!ts.forEachChild(node,usesBinding);
+  function visit(n) {
+    if(ts.isParenthesizedExpression(n)) return visit(n.expression);
+    if(!ts.isJsxElement(n)&&!ts.isJsxSelfClosingElement(n)) return;
+    const tag=ts.isJsxElement(n)?n.openingElement:n;
+    if(usesBinding(tag.attributes)) controls.push(tag.getText(sf));
+    if(ts.isJsxElement(n)) n.children.forEach(visit);
+  }
+  const returns=statements.filter(ts.isReturnStatement);
+  if(returns.length!==1) throw Error('Ambiguous integrations render');
+  visit(returns[0].expression);
+  return [...declarations.map(d=>d.getText(sf)),...controls];
+}
+
+// Independent source review, not dispatch proof. Pin entire files rather than matching
+// a positive callee which would survive the addition of an unrelated business write.
+export const groups = [];
+function group(route, files, digest, rows, disposition='source-pinned attended transfer') {
+  groups.push({files:[`server/routes/${route}.routes.ts`, ...files], digest, rows,disposition});
+}
+group('portal',['server/services/portal.service.ts','server/services/portalPaymentAvailability.ts','server/services/portalAuthorization.ts','server/middleware/authorizeStaffPreviewPayment.ts','server/routes/developerPortalImpersonation.routes.ts','server/routes.ts','server/tenantContext.ts'],'ef465a94967ebfa44d888eaedd193045a3b7973dd9d3a1c6f709dc27473df788',[
+  ['GET /api/portal/invoices/:id/payments/stripe/runtime-config','assertCustomerCheckoutAccess rejects staff preview; requirePortalAction separately rejects developer impersonation before any provider readiness read.'],
+  ['POST /api/portal/invoices/:id/payments/stripe/create-intent','assertCustomerCheckoutAccess rejects staff preview before single-invoice checkout initiation.'],
+  ['POST /api/portal/payments/stripe/create-intent','Same explicit service-boundary denial before grouped initiation; does not apply to validation, release or reconciliation.'],
+],'source-pinned customer checkout; staff preview denied');
+group('mvpInvoicing',['server/routes.ts','server/tenantContext.ts','server/localAuth.ts','server/replitAuth.ts','server/operations/stripeCheckoutConfiguration.ts','server/services/stripePaymentDiagnostics.ts','shared/stripePaymentDiagnostics.ts','client/src/lib/stripePaymentDiagnostics.ts','client/src/components/payments/StripePayDialog.tsx'],'5ac1ce848e4baa07b3e652e7ed15f5e3b2159d7b22ae77e944978975296cb917',[
+  ['POST /api/invoices/:id/payments/stripe/diagnostics','Existing staff membership and owner/admin guard; scope selects only the tenant invoice ID. Rate-limited schema-validated browser events go to application logs. No readiness query, account lookup, claim renewal or payment action.'],
+],'source-pinned staff checkout telemetry');
+group('portal',['server/routes/developerPortalImpersonation.routes.ts','server/tenantContext.ts','server/middleware/authorizeStaffPreviewPayment.ts','server/services/portalAuthorization.ts','server/services/staffPortalPreviewService.ts','server/services/portal.service.ts','server/services/stripePaymentDiagnostics.ts','shared/stripePaymentDiagnostics.ts','client/src/lib/stripePaymentDiagnostics.ts','client/src/components/payments/StripePayDialog.tsx'],'5aab44e0db4ff9cdef13a76c37905a9e5f9864b15f0ffbedbd53f447bd6b823a',[
+  ['POST /api/portal/invoices/:id/payments/stripe/diagnostics','Attended checkout emits bounded element/viewport events without awaiting or retrying. After payment and invoice visibility guards, stripeDiagnosticHandler writes application logs and returns 204. Not provider readiness, claim renewal, or a staff diagnostic query.'],
+]);
+for(const site of byteSites)groups.push({files:Object.keys(site[2]),digest:site[3],rows:[[site[0],site[1]]],disposition:site[0].startsWith('GET ')?'source-pinned object byte delivery':'source-pinned attended transfer',site});
+groups.push({files:Object.keys(travelerSite[2]),digest:travelerSite[3],rows:[[travelerSite[0],travelerSite[1]]],disposition:'source-pinned traveler dialog telemetry',site:travelerSite});
+group('bulkFileRenamer', ['server/services/localRenameAuthorization.ts','server/operations/bulkFileRenamer.ts','client/src/pages/tools/BulkFileRenamerPage.tsx','local-file-renamer/bulk-file-renamer.py'], 'd0e2a743c82fea8b302889eb3c1425dd91d1e00d161c22cfb4703dc526c1624c', [
+  ['POST /api/tools/bulk-file-renamer/authorize','Tools > Bulk File Renamer approves the plan in the staff browser. Python rechecks its signature, expiry, plan and tenant feature setting before local rename/undo. This endpoint returns a boolean, not approval or execution.'],
+]);
+group('materialsImportExport',['server/services/materialCsvSource.ts','client/src/pages/admin/MaterialsImportExport.tsx'],'bc9da9fdc43471971358e9d343dcc429dd6e885defe88ee37f6d13271f167fac',[
+  ['POST /api/admin/data/materials/import/source','Materials import control posts to /import. The alternate source endpoint rotates only an expiring actor-owned CSV slot; the separate /import handler invokes materials.stageImport to create a batch.'],
+]);
+group('importJobs',['server/services/materialCsvSource.ts',importPage],'fc1a12b205da5c089655689d3dd434951d7cb42d3a2943ccc70c67851e23ab16',[
+  ['POST /api/import/jobs/source','Integrations import control requests /validate. Source capture only replaces an expiring actor-owned CSV; validation and application are independent job actions.'],
+]);
+group('procurement',['server/services/purchasing/purchaseOrderPdfDelivery.ts','client/src/components/PurchaseOrderCheckDialog.tsx'],'80daf10af8b9d1975ee25e414557a2534807f225de882ab71b774a857f4e2778',[
+  ['GET /api/purchase-orders/:id/check-pdf/:previewId','PurchaseOrderCheckDialog requests check creation with print offsets via POST. GET rechecks actor, admin role, PO and expiry, and sends only a previously rendered preview. Does not render a new check or record payment.'],
+]);
+group('procurement',['server/services/purchasing/vendorDocumentStage.ts','client/src/hooks/usePurchaseOrders.ts'],'64a0ba1cd4b6626feaed676b5c81313c9942b0c01b406bd2f19029417842fc0c',[
+  ['POST /api/purchase-orders/vendor-documents/stage','Receive original into one expiring purchaser/organization slot. The separate vendor document POST calls purchase_orders.apply_vendor_document, not the staging endpoint.'],
+]);
+
+// A fresh census supplies the source loader, including its in-memory mutation overrides.
+for(const site of attendedPrivateSites) groups.push({files:Object.keys(site[2]),digest:site[3],rows:[[site[0],site[1]]],site,
+  disposition:site===attendedPrivateSites[0]?'source-pinned attended organization scope selection':site===attendedPrivateSites[1]?'source-pinned credential receipt redemption':'source-pinned private input capture'});
+// These are positive effect witnesses, never exclusions or shared-dispatch proof.
+const connectionEffects = [
+  ['quickbooks','GET /api/integrations/quickbooks/callback','quickbooksService.exchangeCodeForTokens','persist the authoritative QuickBooks realm connection'],
+  ['fulfillment','GET /api/integrations/ups/callback','completeUpsAuthorization','consume pending authorization and persist UPS credentials'],
+  ['inboundOrders','GET /api/inbound-orders/email/mailboxes/gmail/callback','emailMailboxSettingsService.connectGmailMailbox','connect or reconnect the selected inbound mailbox'],
+  ['email','GET /api/email/google/callback','storage.upsertGmailConnection','persist the organization sender connection'],
+  ['chatGptConnection','GET /api/ai/connections/chatgpt/oauth/login','ory.acceptOAuth2LoginRequest','authenticate the personal provider challenge using the existing staff session'],
+  ['chatGptConnection','GET /api/ai/connections/chatgpt/oauth/consent','ory.getOAuth2ConsentRequest','display personal consent scopes and establish a CSRF-bound pending choice'],
+  ['chatGptConnection','POST /api/ai/connections/chatgpt/oauth/consent','ory.acceptOAuth2ConsentRequest','accept or reject a personal provider access grant'],
+];
+export function attendedEffect(file,row) {
+  const match=connectionEffects.find(([route,key,call])=>file===`server/routes/${route}.routes.ts` && `${row.method} ${row.path}`===key && row.handlerEvidence.calls.includes(call));
+  return match && `conditional attended authorization: ${match[3]}; no dispatch credit`;
+}
+
+export function transferSourceDigest(files,load) {
+  return createHash('sha256').update(JSON.stringify(files.map(file=>{
+    const text=load(file).replaceAll('\r\n','\n');
+    return [file,file===importPage ? importCaller(text) : text];
+  }))).digest('hex');
+}
+
+// Missing, shadowed, renamed or changed source leaves the existing semantic gap intact.
+export function transferReviews(routes, load) {
+  const matches = new Map();
+  for (const {files,digest,rows,disposition,site} of groups) {
+    const candidates = rows.flatMap(([transport,owner]) => {
+      const sites = routes.filter(r => `${r.method} ${r.path}` === transport);
+      return sites.length === 1 && !sites[0].aliasOf && sites[0].at.split(':')[0] === files[0] ? [{site:sites[0],transport,owner}] : [];
+    });
+    if (!candidates.length) continue;
+    let current;
+    try { current = site ? byteDigest(site,load) : transferSourceDigest(files,load); }
+    catch { continue; }
+    if (current !== digest) continue;
+    for (const {site,transport,owner} of candidates) matches.set(site.at+'#'+transport,{owner,files,digest,disposition});
+  }
+  return matches;
+}

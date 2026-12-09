@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Finding } from "@shared/pbv2/findings";
 import { sanitizePbv2PricingMatrix } from "@shared/pbv2/pricingMatrixSanitizer";
 import { DEFAULT_VALIDATE_OPTS, validateTreeForPublish } from "@shared/pbv2/validator";
@@ -8,8 +8,8 @@ import { auditLogs, materials, pbv2TreeVersions, pricingFormulas, products } fro
 import type { db as ProductDatabase } from "../../db";
 import { collectPbv2MaterialValidationIds, validatePbv2MaterialReferences } from "../pbv2MaterialValidation";
 
-type ProductRecord = Pick<typeof products.$inferSelect, "id" | "organizationId" | "name" | "isActive" | "primaryMaterialId" | "pbv2ActiveTreeVersionId" | "updatedAt" | "pricingEngine" | "pricingFormulaId">;
-type TreeRecord = Pick<typeof pbv2TreeVersions.$inferSelect, "id" | "organizationId" | "productId" | "status" | "schemaVersion" | "treeJson" | "publishedAt" | "updatedAt">;
+type ProductRecord = Pick<typeof products.$inferSelect, "id" | "organizationId" | "name" | "isActive" | "primaryMaterialId" | "pbv2ActiveTreeVersionId" | "updatedAt" | "pricingEngine" | "pricingFormulaId"> & {exactStamp?:string};
+type TreeRecord = Pick<typeof pbv2TreeVersions.$inferSelect, "id" | "organizationId" | "productId" | "status" | "schemaVersion" | "treeJson" | "publishedAt" | "updatedAt"> & {exactStamp?:string};
 export type CanonicalProductPublishTarget = { product: ProductRecord; tree: TreeRecord; materials: Array<{ id: string; name: string; sku: string | null; weightOzPerBasis: string | null; isActive?: boolean }>; pricingFormula?: { id: string; isActive: boolean } | null };
 type PublishRepository = {
   get(input: { organizationId: string; productId?: string; treeVersionId?: string }): Promise<CanonicalProductPublishTarget | null>;
@@ -47,9 +47,10 @@ export async function loadProductPublishReferences(
   return { materials: materialRows, pricingFormula: pricingFormula ?? null };
 }
 
-const repository: PublishRepository = {
+type PublishTransaction = Parameters<Parameters<typeof ProductDatabase.transaction>[0]>[0];
+function publishRepository(transaction?: PublishTransaction): PublishRepository { return {
   async get(input) {
-    const { db } = await import("../../db");
+    const db = transaction ?? (await import("../../db")).db;
     const [tree] = input.treeVersionId
       ? await db.select({ id: pbv2TreeVersions.id, organizationId: pbv2TreeVersions.organizationId, productId: pbv2TreeVersions.productId, status: pbv2TreeVersions.status, schemaVersion: pbv2TreeVersions.schemaVersion, treeJson: pbv2TreeVersions.treeJson, publishedAt: pbv2TreeVersions.publishedAt, updatedAt: pbv2TreeVersions.updatedAt }).from(pbv2TreeVersions).where(and(eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.id, input.treeVersionId))).limit(1)
       : input.productId
@@ -58,27 +59,29 @@ const repository: PublishRepository = {
     if (!tree) return null;
     const [product] = await db.select({ id: products.id, organizationId: products.organizationId, name: products.name, isActive: products.isActive, primaryMaterialId: products.primaryMaterialId, pbv2ActiveTreeVersionId: products.pbv2ActiveTreeVersionId, updatedAt: products.updatedAt, pricingEngine: products.pricingEngine, pricingFormulaId: products.pricingFormulaId }).from(products).where(and(eq(products.organizationId, input.organizationId), eq(products.id, tree.productId))).limit(1);
     if (!product || (input.productId && product.id !== input.productId)) return null;
-    return { product, tree, ...await loadProductPublishReferences(db, product, tree.treeJson) };
+    // DB defaults carry microseconds; comparing the JS Date loses precision on a newly created draft.
+    const [stamps]=await db.select({product:sql<string>`${products.updatedAt}::text`,tree:sql<string>`${pbv2TreeVersions.updatedAt}::text`}).from(products).innerJoin(pbv2TreeVersions,eq(pbv2TreeVersions.productId,products.id)).where(and(eq(products.id,product.id),eq(pbv2TreeVersions.id,tree.id),eq(products.organizationId,input.organizationId))).limit(1);
+    return { product:{...product,exactStamp:stamps.product},tree:{...tree,exactStamp:stamps.tree}, ...await loadProductPublishReferences(db, product, tree.treeJson) };
   },
   async publish(input) {
-    const { db } = await import("../../db");
-    return db.transaction(async (tx) => {
+    const apply = async (tx: PublishTransaction) => {
       const now = new Date();
       if (input.product.pbv2ActiveTreeVersionId && input.product.pbv2ActiveTreeVersionId !== input.tree.id) {
         await tx.update(pbv2TreeVersions).set({ status: "DEPRECATED", updatedAt: now, updatedByUserId: input.actorUserId }).where(and(eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.id, input.product.pbv2ActiveTreeVersionId), eq(pbv2TreeVersions.status, "ACTIVE")));
       }
       const nextTreeJson = { ...input.treeJson, schemaVersion: 2, status: "ACTIVE" };
-      const [tree] = await tx.update(pbv2TreeVersions).set({ status: "ACTIVE", publishedAt: now, updatedAt: now, updatedByUserId: input.actorUserId, treeJson: nextTreeJson }).where(and(eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.id, input.tree.id), eq(pbv2TreeVersions.productId, input.product.id), eq(pbv2TreeVersions.status, "DRAFT"), eq(pbv2TreeVersions.updatedAt, input.tree.updatedAt))).returning();
+      const [tree] = await tx.update(pbv2TreeVersions).set({ status: "ACTIVE", publishedAt: now, updatedAt: now, updatedByUserId: input.actorUserId, treeJson: nextTreeJson }).where(and(eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.id, input.tree.id), eq(pbv2TreeVersions.productId, input.product.id), eq(pbv2TreeVersions.status, "DRAFT"), sql`${pbv2TreeVersions.updatedAt} = ${input.tree.exactStamp}`)).returning();
       if (!tree) throw new PublishStoreStaleError();
       const pointerCondition = input.product.pbv2ActiveTreeVersionId ? eq(products.pbv2ActiveTreeVersionId, input.product.pbv2ActiveTreeVersionId) : isNull(products.pbv2ActiveTreeVersionId);
-      const [product] = await tx.update(products).set({ pbv2ActiveTreeVersionId: tree.id, optionTreeJson: nextTreeJson, ...(input.activateProduct ? { isActive: true } : {}), updatedAt: now }).where(and(eq(products.organizationId, input.organizationId), eq(products.id, input.product.id), eq(products.updatedAt, input.product.updatedAt), pointerCondition)).returning();
+      const [product] = await tx.update(products).set({ pbv2ActiveTreeVersionId: tree.id, optionTreeJson: nextTreeJson, ...(input.activateProduct ? { isActive: true } : {}), updatedAt: now }).where(and(eq(products.organizationId, input.organizationId), eq(products.id, input.product.id), sql`${products.updatedAt} = ${input.product.exactStamp}`, pointerCondition)).returning();
       if (!product) throw new PublishStoreStaleError();
       await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, entityType: "product", entityId: product.id, actionType: "product_configuration_published", description: `Published PBV2 configuration ${tree.id} for Product ${product.name}.`, oldValues: { activeTreeVersionId: input.product.pbv2ActiveTreeVersionId, draftTreeVersionId: input.tree.id, draftStatus: input.tree.status }, newValues: { activeTreeVersionId: tree.id, treeStatus: tree.status, operationReference: "products.publish_configuration.v1", reference: input.reference } });
       if (input.activateProduct && !input.product.isActive) await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, entityType: "product", entityId: product.id, actionType: "product_lifecycle_updated", description: "Product activated after its confirmed PBV2 configuration was published.", oldValues: { isActive: false }, newValues: { isActive: true, operationReference: "products.update_lifecycle.v1", reference: input.reference } });
       return { product, tree };
-    });
+    };
+    return transaction ? apply(transaction) : (await import('../../db')).db.transaction(apply);
   },
-};
+}; }
 
 export type CanonicalProductPublishValidation = { treeJson: Record<string, unknown>; findings: Finding[]; warnings: Finding[]; errors: Finding[] };
 export function validateCanonicalProductPublishTarget(target: CanonicalProductPublishTarget): CanonicalProductPublishValidation {
@@ -114,7 +117,9 @@ export class CanonicalProductPublishError extends Error {
 }
 
 export class CanonicalProductPublishOperations {
-  constructor(private readonly store: PublishRepository = repository, private readonly validate: (target: CanonicalProductPublishTarget) => CanonicalProductPublishValidation = validateCanonicalProductPublishTarget) {}
+  constructor(private readonly store: PublishRepository = publishRepository(), private readonly validate: (target: CanonicalProductPublishTarget) => CanonicalProductPublishValidation = validateCanonicalProductPublishTarget) {}
+
+  static inTransaction(tx: PublishTransaction) { return new CanonicalProductPublishOperations(publishRepository(tx)); }
 
   async propose(input: { organizationId: string; productId?: string; treeVersionId?: string }) {
     const target = await this.store.get(input);

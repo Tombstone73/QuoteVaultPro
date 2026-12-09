@@ -457,7 +457,8 @@ describe("inbound order routes", () => {
   test('Gmail overview explains operational gates and aggregates only the authenticated tenant',async()=>{
     const ack={list:jest.fn(async()=>[]),retry:jest.fn(async()=>undefined),mailboxSummaries:jest.fn(async()=>[{mailboxId:'m',pendingCount:2,failedCount:1,lastSucceededAt:null,lastError:null}])};
     const app=buildApp({}, {inboundGmailAcknowledgementRepository:ack});
-    const result=await request(app).get('/api/inbound-orders/gmail-acknowledgements/overview?organizationId=foreign');
+    expect((await request(app).get('/api/inbound-orders/gmail-acknowledgements/overview?organizationId=foreign')).status).toBe(400);
+    const result=await request(app).get('/api/inbound-orders/gmail-acknowledgements/overview');
     expect(result.status).toBe(200); expect(result.body.rollout.organizationId).toBe('org_1');
     expect(ack.mailboxSummaries).toHaveBeenCalledWith('org_1');
     expect(result.body.mailboxes[0].pendingCount).toBe(2);
@@ -471,37 +472,40 @@ describe("inbound order routes", () => {
     const app=buildApp({}, {inboundGmailAcknowledgementRepository:ack});
     expect((await request(app).get('/api/inbound-orders/gmail-acknowledgements')).status).toBe(200);
     expect(ack.list).toHaveBeenCalledWith('org_1');
-    expect((await request(app).post('/api/inbound-orders/gmail-acknowledgements/ack/retry').send({organizationId:'foreign'})).status).toBe(200);
-    expect(ack.retry).toHaveBeenCalledWith('org_1','ack','user_1');
+    expect((await request(app).post('/api/inbound-orders/gmail-acknowledgements/ack/retry').send({organizationId:'foreign'})).status).toBe(400);
+    expect(ack.retry).not.toHaveBeenCalled();
     const denied=buildApp({}, {internal:false,inboundGmailAcknowledgementRepository:ack});
     expect((await request(denied).get('/api/inbound-orders/gmail-acknowledgements')).status).toBe(403);
     expect((await request(denied).post('/api/inbound-orders/gmail-acknowledgements/ack/retry')).status).toBe(403);
   });
   test('import progress and safe retry retain tenant and internal-staff permissions', async()=>{
-    const imports={list:jest.fn(async()=>[]),retry:jest.fn(async()=>undefined)};
+    const imports={listRecorded:jest.fn(async()=>[]),retry:jest.fn(async()=>undefined)};
     const app=buildApp({}, {inboundEmailImportRepository:imports});
     expect((await request(app).get('/api/inbound-orders/email-imports')).status).toBe(200);
-    expect(imports.list).toHaveBeenCalledWith('org_1',false);
-    expect((await request(app).get('/api/inbound-orders/email-imports?history=true&organizationId=foreign')).status).toBe(200);
-    expect(imports.list).toHaveBeenLastCalledWith('org_1',true);
-    expect((await request(app).post('/api/inbound-orders/email-imports/import-job/retry').send({organizationId:'foreign'})).status).toBe(200);
-    expect(imports.retry).toHaveBeenCalledWith('org_1','import-job','user_1');
+    expect(imports.listRecorded).toHaveBeenCalledWith('org_1',false);
+    expect((await request(app).get('/api/inbound-orders/email-imports?history=true&organizationId=foreign')).status).toBe(400);
+    expect((await request(app).get('/api/inbound-orders/email-imports?history=true')).status).toBe(200);
+    expect(imports.listRecorded).toHaveBeenLastCalledWith('org_1',true);
+    expect((await request(app).post('/api/inbound-orders/email-imports/import-job/retry').send({organizationId:'foreign'})).status).toBe(400);
     const denied=buildApp({}, {internal:false,inboundEmailImportRepository:imports});
     expect((await request(denied).get('/api/inbound-orders/email-imports')).status).toBe(403);
     expect((await request(denied).post('/api/inbound-orders/email-imports/import-job/retry')).status).toBe(403);
-    expect(imports.retry).toHaveBeenCalledTimes(1);
+    expect(imports.retry).not.toHaveBeenCalled();
   });
   test('active or stale import retry conflict is explained without leaking provider errors',async()=>{
     const imports={retry:jest.fn(async()=>{throw new InboundEvidenceConflictError('Private detail');})};
-    const response=await request(buildApp({}, {inboundEmailImportRepository:imports})).post('/api/inbound-orders/email-imports/import-job/retry');
+    const app=buildApp({}, {inboundEmailImportRepository:imports});
+    const {staffOperationsFor,StaffOperationError}=await import('../operations');
+    jest.spyOn(staffOperationsFor(app),'preview').mockRejectedValueOnce(new StaffOperationError(409,'Private detail'));
+    const response=await request(app).post('/api/inbound-orders/email-imports/import-job/retry');
     expect(response.status).toBe(409);expect(JSON.stringify(response.body)).not.toContain('Private detail');
   });
   test("processing status is tenant scoped and internal-only", async () => {
-    const repository = { getEvidenceState: jest.fn(async () => ({ record: inboundRecord(), fingerprint: "fingerprint" })) };
+    const repository = { readEvidenceState: jest.fn(async () => ({ record: inboundRecord(), fingerprint: "fingerprint" })) };
     const processing = { view: jest.fn(async () => ({ enabled: false, job: null })) };
     const app = buildApp({}, { inboundOrdersRepository: repository, inboundEmailProcessingRepository: processing });
     expect((await request(app).get("/api/inbound-orders/inbound_1/processing")).status).toBe(200);
-    expect(repository.getEvidenceState).toHaveBeenCalledWith("org_1", "inbound_1");
+    expect(repository.readEvidenceState).toHaveBeenCalledWith("org_1", "inbound_1");
     expect(processing.view).toHaveBeenCalledWith("org_1", "inbound_1", "fingerprint");
     const denied = buildApp({}, { internal: false, inboundOrdersRepository: repository, inboundEmailProcessingRepository: processing });
     expect((await request(denied).get("/api/inbound-orders/inbound_1/processing")).status).toBe(403);
@@ -569,6 +573,7 @@ describe("inbound order routes", () => {
     getPullGuard: jest.fn<(...args: any[]) => Promise<any>>(),
   };
   const inboundEmailIngestionService = {
+    staffPullResult: jest.fn<(...args:any[])=>Promise<any>>(),
     pullLatestEmails: jest.fn<(...args: any[]) => Promise<any>>(),
     getGmailPayloadDiagnosticsForSubject: jest.fn<(...args: any[]) => Promise<any>>(),
     approveAttachmentTrustAction: jest.fn<(...args: any[]) => Promise<any>>(),
@@ -662,13 +667,15 @@ describe("inbound order routes", () => {
         inboundEmailPullPaused: false,
       },
     });
-    inboundEmailIngestionService.pullLatestEmails.mockRejectedValue(new InboundEmailIngestionError(
+    const app=buildApp(service,{inboundEmailIntakeSettingsService,inboundEmailIngestionService});
+    const {staffOperationsFor}=await import('../operations');
+    jest.spyOn(staffOperationsFor(app),'preview').mockRejectedValueOnce(new InboundEmailIngestionError(
       "INBOUND_EMAIL_MAILBOX_NOT_CONFIGURED",
       "No enabled inbound mailbox is configured for this organization.",
       409,
     ));
 
-    const response = await request(buildApp(service, { inboundEmailIntakeSettingsService, inboundEmailIngestionService }))
+    const response = await request(app)
       .post("/api/inbound-orders/email/pull-latest")
       .send({ limit: 10 });
 
@@ -680,6 +687,13 @@ describe("inbound order routes", () => {
     });
   });
 
+  async function stubCommittedPull(app:ReturnType<typeof buildApp>){
+    const {staffOperationsFor}=await import('../operations'),{db}=await import('../db'),registry=staffOperationsFor(app);
+    jest.spyOn(db,'transaction').mockImplementationOnce(async(run:any)=>run({}));
+    jest.spyOn(registry,'preview').mockResolvedValue({} as any);
+    jest.spyOn(registry,'execute').mockImplementationOnce(async(id,actor)=>{expect(id).toBe('inbound.pull_latest');expect(actor.organizationId).toBe('org_1');return {submissionIds:['submission']};});
+  }
+
   test("manual email pull returns candidate creation summary", async () => {
     inboundEmailIntakeSettingsService.getPullGuard.mockResolvedValue({
       allowed: true,
@@ -688,7 +702,7 @@ describe("inbound order routes", () => {
         inboundEmailPullPaused: false,
       },
     });
-    inboundEmailIngestionService.pullLatestEmails.mockResolvedValue({
+    inboundEmailIngestionService.staffPullResult.mockResolvedValue({
       summary: { created: 2, skippedDuplicates: 1, ignored: 3, failed: 0 },
       createdRecordIds: ["inbound_quote", "inbound_order"],
       mailboxResults: [{
@@ -703,7 +717,9 @@ describe("inbound order routes", () => {
       }],
     });
 
-    const response = await request(buildApp(service, { inboundEmailIntakeSettingsService, inboundEmailIngestionService }))
+    const app=buildApp(service,{inboundEmailIntakeSettingsService,inboundEmailIngestionService});
+    await stubCommittedPull(app);
+    const response = await request(app)
       .post("/api/inbound-orders/email/pull-latest")
       .send({ limit: 7 });
 
@@ -715,11 +731,8 @@ describe("inbound order routes", () => {
         createdRecordIds: ["inbound_quote", "inbound_order"],
       },
     });
-    expect(inboundEmailIngestionService.pullLatestEmails).toHaveBeenCalledWith({
-      organizationId: "org_1",
-      actorUserId: "user_1",
-      limit: 7,
-    });
+    expect(inboundEmailIngestionService.staffPullResult).toHaveBeenCalledWith('org_1',['submission']);
+    expect(inboundEmailIngestionService.pullLatestEmails).not.toHaveBeenCalled();
     expect(service.convertInboundReviewDraftToOrder).not.toHaveBeenCalled();
   });
 
@@ -744,7 +757,7 @@ describe("inbound order routes", () => {
       createdAt: "2026-06-09T12:00:00.000Z",
       updatedAt: "2026-06-09T12:00:00.000Z",
     }]);
-    inboundEmailIngestionService.pullLatestEmails.mockResolvedValue({
+    inboundEmailIngestionService.staffPullResult.mockResolvedValue({
       summary: { created: 1, skippedDuplicates: 0, ignored: 0, failed: 0 },
       createdRecordIds: ["inbound_email_1"],
       mailboxResults: [{
@@ -759,21 +772,19 @@ describe("inbound order routes", () => {
       }],
     });
 
-    const response = await request(buildApp(service, {
+    const app=buildApp(service, {
       inboundEmailIntakeSettingsService,
       inboundEmailIngestionService,
       inboundEmailMailboxSettingsService,
-    }))
+    });await stubCommittedPull(app);
+    const response = await request(app)
       .post("/api/inbound-orders/email/pull-latest")
       .send({});
 
     expect(response.status).toBe(200);
     expect(response.body.data.summary.created).toBe(1);
-    expect(inboundEmailIngestionService.pullLatestEmails).toHaveBeenCalledWith({
-      organizationId: "org_1",
-      actorUserId: "user_1",
-      limit: undefined,
-    });
+    expect(inboundEmailIngestionService.staffPullResult).toHaveBeenCalledWith('org_1',['submission']);
+    expect(inboundEmailIngestionService.pullLatestEmails).not.toHaveBeenCalled();
     expect(service.convertInboundReviewDraftToOrder).not.toHaveBeenCalled();
   });
 
@@ -918,44 +929,11 @@ describe("inbound order routes", () => {
     expect(response.body.data.mailboxes).toEqual([]);
   });
 
-  test("starts inbound Gmail OAuth without using the outbound Gmail connection", async () => {
-    const restoreEnv = (key: string, value: string | undefined) => {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    };
-    const originalSessionSecret = process.env.SESSION_SECRET;
-    const originalClientId = process.env.GOOGLE_CLIENT_ID;
-    const originalClientSecret = process.env.GOOGLE_CLIENT_SECRET;
-    const originalAppUrl = process.env.APP_URL;
-    const originalInboundRedirect = process.env.GOOGLE_INBOUND_OAUTH_REDIRECT_URI;
-    process.env.SESSION_SECRET = "test_session_secret";
-    process.env.GOOGLE_CLIENT_ID = "client_123";
-    process.env.GOOGLE_CLIENT_SECRET = "client_secret";
-    process.env.APP_URL = "https://dev.printershero.com";
-    delete process.env.GOOGLE_INBOUND_OAUTH_REDIRECT_URI;
-
-    try {
-      const response = await request(buildApp(service))
-        .get("/api/inbound-orders/email/mailboxes/gmail/start?reconnectMailboxId=mailbox_1");
-
-      expect(response.status).toBe(200);
-      expect(response.body.success).toBe(true);
-      const url = String(response.body.data.url);
-      expect(url).toContain("accounts.google.com");
-      expect(decodeURIComponent(url)).toContain("https://www.googleapis.com/auth/gmail.modify");
-      expect(decodeURIComponent(url)).toContain("/api/inbound-orders/email/mailboxes/gmail/callback");
-      expect(decodeURIComponent(url)).toContain("inbound_gmail");
-      expect(url).not.toContain("/api/email/google/callback");
-    } finally {
-      restoreEnv("SESSION_SECRET", originalSessionSecret);
-      restoreEnv("GOOGLE_CLIENT_ID", originalClientId);
-      restoreEnv("GOOGLE_CLIENT_SECRET", originalClientSecret);
-      restoreEnv("APP_URL", originalAppUrl);
-      restoreEnv("GOOGLE_INBOUND_OAUTH_REDIRECT_URI", originalInboundRedirect);
-    }
+  test("non-staff cannot start a personal Gmail consent round-trip", async () => {
+    const response=await request(buildApp(service,{internal:false}))
+      .get('/api/inbound-orders/email/mailboxes/gmail/start?reconnectMailboxId=mailbox_1').set('X-PH-Gmail-Consent','start');
+    expect(response.status).toBe(403);
+    expect(response.body.data?.url).toBeUndefined();
   });
 
   test("lists no configured inbound email mailboxes", async () => {
@@ -1352,19 +1330,28 @@ describe("inbound order routes", () => {
       status: 200,
       statusText: "OK",
       headers: new Headers({ "content-type": "application/zip" }),
-      arrayBuffer: async () => Buffer.from("PK").buffer,
+      arrayBuffer: async () => Uint8Array.from([80,75]).buffer,
     } as any);
 
     try {
-      const response = await request(buildApp(service))
-        .get("/api/inbound-orders/inbound_1/files/zip_file_1/download");
+      const app=buildApp(service);
+      const {staffOperationsFor}=await import('../operations');
+      const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+      const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)});
+      const dispatch=()=>gateway.execute({toolName:'application.dispatch',arguments:{operation:'inbound.download',arguments:{inboundRecordId:'inbound_1',fileId:'zip_file_1'}},context:{scope:{organizationId:'org_1',userId:'user_1'},actor:{userId:'user_1',organizationRole:'admin'},permissions:['assistant.internal_staff'],conversationId:'c'} as any});
+      const link=(await dispatch()).result?.data as {href:string};
+      expect(link.href).toBe('/api/inbound-orders/inbound_1/files/zip_file_1/download');
+      expect(JSON.stringify(link)).not.toMatch(/storage\.example|file_record_zip|provider_1/);expect(fetchSpy).not.toHaveBeenCalled();
+      const response = await request(app).get(link.href).buffer(true).parse((res,done)=>{const chunks:Buffer[]=[];res.on('data',c=>chunks.push(Buffer.from(c)));res.on('end',()=>done(null,Buffer.concat(chunks)));});
 
       expect(response.status).toBe(200);
       expect(response.headers["content-type"]).toContain("application/zip");
       expect(response.headers["content-disposition"]).toContain("attachment;");
       expect(response.headers["content-disposition"]).toContain("Glass Barn Tractor Signs - 2026[1].zip");
-      expect(response.text).not.toContain("storage.example");
+      expect(response.body).toEqual(Buffer.from('PK'));
       expect(fetchSpy).toHaveBeenCalledWith("https://storage.example/private/zip_file_1.zip");
+      service.getInboundOrder.mockResolvedValue(null);
+      expect((await request(app).get(link.href)).status).toBe(404);expect((await dispatch()).status).toBe('rejected');expect(fetchSpy).toHaveBeenCalledTimes(1);
     } finally {
       resolveSpy.mockRestore();
       providerSpy.mockRestore();
@@ -2045,28 +2032,24 @@ describe("inbound order routes", () => {
   });
 
   test("manual draft route validates and forwards explicit evidence and snapshot identity", async () => {
-    service.prepareManualReviewDraft.mockResolvedValue(reviewDraft());
     const input = { action: 'initialize', expectedSnapshotId: null, expectedEvidenceFingerprint: 'current-evidence' };
-    expect((await request(buildApp(service)).post('/api/inbound-orders/inbound_1/review-draft/manual').send(input)).status).toBe(200);
-    expect(service.prepareManualReviewDraft).toHaveBeenCalledWith({ organizationId: 'org_1', inboundRecordId: 'inbound_1', actorUserId: 'user_1', input });
-    service.prepareManualReviewDraft.mockClear();
+    const app=buildApp(service),{staffOperationsFor,StaffOperationError}=await import('../operations');
+    const preview=jest.spyOn(staffOperationsFor(app),'preview').mockRejectedValueOnce(new StaffOperationError(409,'Source changed'));
+    expect((await request(app).post('/api/inbound-orders/inbound_1/review-draft/manual').send(input)).status).toBe(409);
+    expect(preview).toHaveBeenCalledWith('inbound.prepare_manual_draft',expect.objectContaining({organizationId:'org_1',userId:'user_1'}),{...input,inboundRecordId:'inbound_1'});
     expect((await request(buildApp(service)).post('/api/inbound-orders/inbound_1/review-draft/manual').send({ action: 'initialize' })).status).toBe(400);
     expect(service.prepareManualReviewDraft).not.toHaveBeenCalled();
   });
 
   test("loads an editable review draft", async () => {
-    service.getReviewDraft.mockResolvedValue(reviewDraft());
+    const getRecordedReviewDraft=jest.fn(async()=>reviewDraft());
 
-    const response = await request(buildApp(service))
+    const response = await request(buildApp({...service,getRecordedReviewDraft}))
       .get("/api/inbound-orders/inbound_1/review-draft");
 
     expect(response.status).toBe(200);
     expect(response.body.data.reviewedOrderJson.dueDate).toBe("2026-06-11");
-    expect(service.getReviewDraft).toHaveBeenCalledWith({
-      organizationId: "org_1",
-      inboundRecordId: "inbound_1",
-      actorUserId: "user_1",
-    });
+    expect(getRecordedReviewDraft).toHaveBeenCalledWith('org_1','inbound_1');
   });
 
   test("saves an editable review draft", async () => {

@@ -103,13 +103,18 @@ export async function calculateAuthoritativeOrderTax(input: {
 export async function calculateEditableOrderFinancialSnapshot(executor: any, input: {
   organizationId: string;
   orderId: string;
+  proposedLineTotal?: { lineItemId:string; totalPrice:string;productId?:string };
+  projectedLines?: (typeof orderLineItems.$inferSelect)[];
+  proposedHeader?: Partial<Pick<typeof orders.$inferSelect,'customerId'|'discount'|'shippingCents'|'taxOverrideMode'|'taxRateOverride'>>;
 }) {
-  const [order] = await executor.select().from(orders).where(and(
+  const [stored] = await executor.select().from(orders).where(and(
     eq(orders.id, input.orderId),
     eq(orders.organizationId, input.organizationId),
   )).limit(1);
-  if (!order) return null;
-  const lines = await executor.select().from(orderLineItems).where(scopedOrderLine(input.orderId, input.organizationId));
+  if (!stored) return null;
+  const order={...stored,...input.proposedHeader};
+  const storedLines = input.projectedLines ?? await executor.select().from(orderLineItems).where(scopedOrderLine(input.orderId, input.organizationId)).orderBy(orderLineItems.sortOrder, orderLineItems.id);
+  const lines = input.proposedLineTotal ? storedLines.map((line:typeof orderLineItems.$inferSelect) => line.id===input.proposedLineTotal!.lineItemId ? {...line,totalPrice:input.proposedLineTotal!.totalPrice,productId:input.proposedLineTotal!.productId??line.productId}:line) : storedLines;
   const { billableLines, totals } = await calculateTaxForLines(executor, {
     organizationId: input.organizationId,
     customerId: order.customerId,

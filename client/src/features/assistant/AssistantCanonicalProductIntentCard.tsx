@@ -115,26 +115,8 @@ function IssueList({ title, values, tone }: { title: string; values: string[]; t
   </div>;
 }
 
-function safeActionError(error: unknown, fallback: string): string {
-  const message = error && typeof error === "object" && "message" in error && typeof (error as { message?: unknown }).message === "string" ? (error as { message: string }).message : "";
-  try {
-    const parsed = JSON.parse(message.replace(/^\d+:\s*/, "")) as { error?: { message?: unknown } };
-    return typeof parsed.error?.message === "string" && parsed.error.message.trim() ? parsed.error.message : fallback;
-  } catch { return message || fallback; }
-}
-
-export function CanonicalProductIntentCardView({ card, onInteraction, onCreatePlan }: { card: CanonicalProductIntentCard; onInteraction?: (input: { proposalId: string; action: "accept_recommendation" | "dismiss_recommendation" | "apply_candidate"; actionId: string; newProductName?: string }) => Promise<unknown>; onCreatePlan?: (turnId: string) => Promise<unknown> | void }) {
-  const [override, setOverride] = React.useState<CanonicalProductIntentCard | null>(null);
-  const [latestProposal, setLatestProposal] = React.useState<CanonicalProductIntentProposal | null>(null);
-  const [interactionError, setInteractionError] = React.useState<string | null>(null);
-  const [planError, setPlanError] = React.useState<string | null>(null);
-  const [planCreating, setPlanCreating] = React.useState(false);
-  React.useEffect(() => { setOverride(null); setLatestProposal(null); setInteractionError(null); setPlanError(null); }, [card.fingerprint]);
-  const currentCard = override ?? card;
+export function CanonicalProductIntentCardView({ card: currentCard }: { card: CanonicalProductIntentCard }) {
   const needsInput = currentCard.questions.length > 0 || currentCard.blockers.length > 0;
-  const [rename, setRename] = React.useState(""); const [busy, setBusy] = React.useState<string | null>(null);
-  const interact = async (action: "accept_recommendation" | "dismiss_recommendation" | "apply_candidate", actionId: string, newProductName?: string) => { if (!onInteraction || !currentCard.proposalId) return; setBusy(actionId); setInteractionError(null); try { const result = await onInteraction({ proposalId: currentCard.proposalId, action, actionId, newProductName }); const raw = record(result); const next = raw?.card ? toCanonicalProductIntentCard({ kind: "canonical_product_intent_proposal", details: { canonicalProductIntent: raw.card, proposalId: currentCard.proposalId } }) : null; if (next) setOverride(next); const nextProposal = Array.isArray(raw?.cards) ? raw.cards.map(toCanonicalProductIntentProposal).find(Boolean) ?? null : null; setLatestProposal(nextProposal); } catch (error) { setInteractionError(safeActionError(error, "The product draft could not be updated. Refresh and try again.")); } finally { setBusy(null); } };
-  const createLatestPlan = async (turnId: string) => { if (!onCreatePlan || planCreating) return; setPlanCreating(true); setPlanError(null); try { const result = await onCreatePlan(turnId); if (result === undefined) setPlanError("The server could not prepare this product plan."); } catch (error) { setPlanError(safeActionError(error, "The server could not prepare this product plan.")); } finally { setPlanCreating(false); } };
   return <section className="mt-2 rounded-md border border-primary/25 bg-background/80 p-3 text-xs" aria-label={`Product draft: ${currentCard.title}`}>
     <div className="flex items-start justify-between gap-3">
       <div><p className="font-semibold">{currentCard.title}</p><p className="mt-0.5 text-muted-foreground">Product configuration</p></div>
@@ -142,14 +124,12 @@ export function CanonicalProductIntentCardView({ card, onInteraction, onCreatePl
     </div>
     {currentCard.fields.length ? <dl className="mt-3 grid gap-1 sm:grid-cols-2">{currentCard.fields.map((field) => <div key={field.label}><dt className="inline font-medium">{field.label}: </dt><dd className="inline">{field.value}</dd></div>)}</dl> : <p className="mt-3 text-muted-foreground">The latest product revision is still being prepared.</p>}
     <IssueList title="Required decisions" values={currentCard.questions} tone="question" />
-    {currentCard.candidates.length ? <div className="mt-3 rounded border border-amber-500/30 bg-amber-500/10 p-2"><p className="font-medium">Required to continue</p><ul className="mt-1 list-disc space-y-1 pl-4">{currentCard.candidates.map((action) => <li key={action.id}><span className="font-medium">{action.label}:</span> {action.description}{action.input === "new_product_name" ? <span className="mt-1 flex gap-1"><input className="rounded border bg-background px-1" value={rename} onChange={(event) => setRename(event.target.value)} placeholder="New product name" /><Button size="sm" disabled={!rename.trim() || busy !== null} onClick={() => void interact("apply_candidate", action.id, rename)}>Rename</Button></span> : onInteraction ? <Button className="ml-1" size="sm" disabled={busy !== null} onClick={() => void interact("apply_candidate", action.id)}>{busy === action.id ? "Applying…" : action.href ? "Open existing" : "Select"}</Button> : action.href ? <a className="ml-1 text-primary underline" href={action.href}>Open existing</a> : null}</li>)}</ul></div> : null}
+    {currentCard.candidates.length ? <div className="mt-3 rounded border border-amber-500/30 bg-amber-500/10 p-2"><p className="font-medium">Required to continue</p><ul className="mt-1 list-disc space-y-1 pl-4">{currentCard.candidates.map((action) => <li key={action.id}><span className="font-medium">{action.label}:</span> {action.description}</li>)}</ul></div> : null}
     <IssueList title="Blocking validation" values={currentCard.blockers} tone="blocker" />
-    {currentCard.recommendations.length ? <div className="mt-3 rounded border border-primary/25 bg-primary/5 p-2"><p className="font-medium">Product suggestions</p><p className="mt-1 text-muted-foreground">Optional improvements; they do not block review or GO.</p><ul className="mt-1 list-disc space-y-1 pl-4">{currentCard.recommendations.map((recommendation) => <li key={recommendation.id}><span className="font-medium">{recommendation.title}:</span> {recommendation.description}{onInteraction && currentCard.proposalId ? <span className="ml-2 inline-flex gap-1"><Button size="sm" disabled={busy === recommendation.id} onClick={() => void interact("accept_recommendation", recommendation.id)}>Add</Button><Button size="sm" variant="outline" disabled={busy === recommendation.id} onClick={() => void interact("dismiss_recommendation", recommendation.id)}>Dismiss</Button></span> : null}</li>)}</ul></div> : null}
+    {currentCard.recommendations.length ? <div className="mt-3 rounded border border-primary/25 bg-primary/5 p-2"><p className="font-medium">Product suggestions</p><p className="mt-1 text-muted-foreground">Optional improvements; they do not block review or GO.</p><ul className="mt-1 list-disc space-y-1 pl-4">{currentCard.recommendations.map((recommendation) => <li key={recommendation.id}><span className="font-medium">{recommendation.title}:</span> {recommendation.description}</li>)}</ul></div> : null}
     <p className="mt-3 rounded bg-muted/60 p-2 text-muted-foreground">
       {needsInput ? "This revision cannot be confirmed until the required decisions are resolved." : currentCard.ready ? "Ready for server-side review and confirmation. Any later correction creates a new revision." : "This revision is not yet ready for review."}
     </p>
-    {interactionError ? <p className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2 text-destructive" role="alert">{interactionError}</p> : null}
-    {latestProposal ? <CanonicalProductIntentReviewProposalCard proposal={latestProposal} onCreatePlan={createLatestPlan} creating={planCreating} error={planError} /> : null}
   </section>;
 }
 

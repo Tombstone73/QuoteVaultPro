@@ -14,8 +14,10 @@ process.env.DATABASE_URL = url;
 process.env.MIGRATION_DATABASE_URL = url;
 process.env.DIRECT_DATABASE_URL = url;
 beforeAll(async () => {
-  const directory = realpathSync('node_modules/.cache/inbound-pg-validation/data').replaceAll('\\', '/');
-  const marker = JSON.parse(readFileSync('node_modules/.cache/inbound-pg-validation/owner.json', 'utf8'));
+  const fixture=process.env.PH_PG_FIXTURE_DIRECTORY??'inbound-pg-validation';
+  if(!['inbound-pg-validation','order-pg-validation','support-pg-validation','ink-pg-validation','material-pg-validation'].includes(fixture)) throw new Error('Invalid fixture directory');
+  const directory = realpathSync(`node_modules/.cache/${fixture}/data`).replaceAll('\\', '/');
+  const marker = JSON.parse(readFileSync(`node_modules/.cache/${fixture}/owner.json`, 'utf8'));
   if (marker.directory !== directory || marker.port !== Number(target.port) || marker.database !== target.pathname.slice(1)) {
     throw new Error('Isolated PostgreSQL ownership marker mismatch.');
   }

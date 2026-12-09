@@ -15,7 +15,7 @@ type Reader = Pick<Tx, "select">;
 type Order = typeof orders.$inferSelect;
 const company: UpsTransportationPayer = { mode: "company" };
 const conflict = () => new FulfillmentHttpError(409,
-  "The linked Orders have different UPS payers. Choose the payer for this shipment before getting rates.",
+  "Choose a UPS payer for the combined shipment before getting rates.",
   "UPS_PAYER_CONFLICT");
 const billingReview = () => new FulfillmentHttpError(409,
   "Review the existing shipping charge in Billing before changing who pays UPS transportation.",
@@ -170,12 +170,12 @@ export async function readShipmentUpsPayer(runner: Reader, organizationId: strin
   if (override) return decode(override.value);
   const ids = orderIds ?? (await linkedPayerOrders(runner, organizationId, shipmentId)).map(order => order.id);
   if (!ids.length) return company;
-  const rows = await runner.select({ orderId: upsTransportationPayers.orderId, value: upsTransportationPayers.encryptedPayer })
+  const rows = await runner.select({ value: upsTransportationPayers.encryptedPayer })
     .from(upsTransportationPayers).where(and(eq(upsTransportationPayers.organizationId, organizationId), inArray(upsTransportationPayers.orderId, ids)));
-  const byId = new Map(rows.map(row => [row.orderId, row.value]));
-  const payers = ids.map(id => decode(byId.get(id)));
-  if (!payers.every(payer => sameUpsPayer(payer, payers[0]))) throw conflict();
-  return payers[0];
+  // An Order can authorize use of its account for itself. A combined draft
+  // requires a shipment-level choice whenever a linked Order uses an external payer.
+  if (ids.length > 1 && rows.length) throw conflict();
+  return decode(rows[0]?.value);
 }
 
 export async function getShipmentUpsPayerView(organizationId: string, shipmentId: string): Promise<UpsPayerView> {
@@ -186,8 +186,8 @@ export async function getShipmentUpsPayerView(organizationId: string, shipmentId
   catch (error) { if (error instanceof FulfillmentHttpError && error.code === "UPS_PAYER_CONFLICT") return { mode: "conflict" }; throw error; }
 }
 
-export async function saveShipmentUpsPayer(organizationId: string, shipmentId: string, actorUserId: string, input: UpsTransportationPayerInput) {
-  return db.transaction(async tx => {
+export async function saveShipmentUpsPayer(organizationId: string, shipmentId: string, actorUserId: string, input: UpsTransportationPayerInput, runner: Pick<typeof db,'transaction'> = db) {
+  return runner.transaction(async tx => {
     const [row] = await tx.select({ status: shipments.status }).from(shipments)
       .where(and(eq(shipments.organizationId, organizationId), eq(shipments.id, shipmentId))).for("update").limit(1);
     if (!row) throw new FulfillmentHttpError(404, "Shipment not found.", "NOT_FOUND");

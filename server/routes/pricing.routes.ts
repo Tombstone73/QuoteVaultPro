@@ -1,235 +1,50 @@
-/**
- * pricing.routes.ts
- *
- * Pricing Formulas, Pricing Rules, and Formula Templates routes extracted from server/routes.ts.
- *
- * Routes:
- *   GET    /api/pricing-formulas
- *   GET    /api/pricing-formulas/:id
- *   GET    /api/pricing-formulas/:id/products
- *   POST   /api/pricing-formulas
- *   PATCH  /api/pricing-formulas/:id
- *   DELETE /api/pricing-formulas/:id
- *
- *   GET    /api/pricing-rules
- *
- *   GET    /api/formula-templates
- *   GET    /api/formula-templates/:id
- *   GET    /api/formula-templates/:id/products
- *   POST   /api/formula-templates
- *   PATCH  /api/formula-templates/:id
- *   DELETE /api/formula-templates/:id
- *
- * Placement: server/routes/pricing.routes.ts
- * Registered by: server/routes.ts via registerPricingRoutes
- */
+import type { Express, Request, RequestHandler } from 'express';
+import { z } from 'zod';
+import { fromZodError } from 'zod-validation-error';
+import { db } from '../db';
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { pricingReads, pricingWrites } from '../operations/pricingLibrary';
+import { capturePricingInput, pricingEditorResult, pricingInputOperations, type PricingInputOperation } from '../operations/pricingLibraryInput';
 
-import type { Express } from "express";
-import { z } from "zod";
-import { fromZodError } from "zod-validation-error";
-import { storage } from "../storage";
-import { getRequestOrganizationId } from "../tenantContext";
-import { insertPricingFormulaSchema, updatePricingFormulaSchema } from "@shared/schema";
-
-export function registerPricingRoutes(
-  app: Express,
-  middleware: {
-    isAuthenticated: any;
-    tenantContext: any;
-    isAdmin: any;
-  },
-): void {
-  const { isAuthenticated, tenantContext, isAdmin } = middleware;
-
-  // ==================== Pricing Formulas Routes ====================
-
-  app.get("/api/pricing-formulas", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const formulas = await storage.getPricingFormulas(organizationId);
-      res.json(formulas);
-    } catch (error) {
-      console.error("Error fetching pricing formulas:", error);
-      res.status(500).json({ message: "Failed to fetch pricing formulas" });
+export function registerPricingRoutes(app: Express, middleware: {isAuthenticated:RequestHandler; tenantContext:RequestHandler; isAdmin:RequestHandler}) {
+  const {isAuthenticated,tenantContext,isAdmin} = middleware;
+  const registry = staffOperationsFor(app);
+  for (const op of [...pricingReads,...pricingWrites,...pricingInputOperations]) registry.register(op);
+  const handle = (run:(req:Request)=>Promise<unknown>):RequestHandler => async(req,res)=>{
+    try { res.json(await run(req)); }
+    catch (err) {
+      if (err instanceof z.ZodError) res.status(400).json({message:fromZodError(err).message});
+      else if (err instanceof StaffOperationError) res.status(err.status).json({message:err.message});
+      else { console.error('Pricing library request failed:',err); res.status(500).json({message:'Pricing library request failed'}); }
     }
+  };
+  const read = (id:string)=>handle(req=>registry.read(id,staffActorFromRequest(req),req.params));
+  app.get('/api/pricing-formulas',isAuthenticated,tenantContext,read('pricing.list_formulas'));
+  app.get('/api/pricing-formulas/:id',isAuthenticated,tenantContext,read('pricing.inspect_formula'));
+  app.get('/api/pricing-formulas/:id/products',isAuthenticated,tenantContext,read('pricing.formula_products'));
+  app.get('/api/pricing-rules',isAuthenticated,tenantContext,read('pricing.list_rules'));
+  app.get('/api/formula-templates',isAuthenticated,tenantContext,isAdmin,read('pricing.list_templates'));
+  app.get('/api/formula-templates/:id',isAuthenticated,tenantContext,isAdmin,read('pricing.inspect_template'));
+  app.get('/api/formula-templates/:id/products',isAuthenticated,tenantContext,isAdmin,read('pricing.template_products'));
+
+  type Kind = 'formula'|'template';
+  const submit = (operation:PricingInputOperation, metadataOperation?:string)=>handle(async req=>{
+    const actor=staffActorFromRequest(req), id=req.params.id ?? null;
+    const prepare=req.get('X-Native-Input-Mode') === 'capture';
+    const metadata=pricingWrites.find(op=>op.id===metadataOperation);
+    const args={id,patch:req.body};
+    return db.transaction(async tx=>{
+      if (!prepare && metadata && metadata.input.safeParse(args).success) return registry.execute(metadata.id,actor,args,tx);
+      const captured=await capturePricingInput(operation,actor,id,req.body,tx);
+      if (prepare) return captured;
+      return pricingEditorResult(await registry.execute(operation,actor,{captureId:captured.captureId},tx) as object);
+    },{isolationLevel:'serializable'});
   });
-
-  app.get("/api/pricing-formulas/:id", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const formula = await storage.getPricingFormulaById(organizationId, req.params.id);
-      if (!formula) {
-        return res.status(404).json({ message: "Pricing formula not found" });
-      }
-      res.json(formula);
-    } catch (error) {
-      console.error("Error fetching pricing formula:", error);
-      res.status(500).json({ message: "Failed to fetch pricing formula" });
-    }
-  });
-
-  app.get("/api/pricing-formulas/:id/products", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const result = await storage.getPricingFormulaWithProducts(organizationId, req.params.id);
-      if (!result) {
-        return res.status(404).json({ message: "Pricing formula not found" });
-      }
-      res.json(result);
-    } catch (error) {
-      console.error("Error fetching pricing formula with products:", error);
-      res.status(500).json({ message: "Failed to fetch pricing formula with products" });
-    }
-  });
-
-  app.post("/api/pricing-formulas", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const formulaData = insertPricingFormulaSchema.parse(req.body);
-      const formula = await storage.createPricingFormula(organizationId, formulaData);
-      res.json(formula);
-    } catch (error) {
-      if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: fromZodError(error).message });
-      }
-      console.error("Error creating pricing formula:", error);
-      res.status(500).json({ message: "Failed to create pricing formula" });
-    }
-  });
-
-  app.patch("/api/pricing-formulas/:id", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const formulaData = updatePricingFormulaSchema.parse({
-        ...req.body,
-        id: req.params.id,
-      });
-      const formula = await storage.updatePricingFormula(organizationId, req.params.id, formulaData);
-      if (!formula) {
-        return res.status(404).json({ message: "Pricing formula not found" });
-      }
-      res.json(formula);
-    } catch (error) {
-      if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: fromZodError(error).message });
-      }
-      console.error("Error updating pricing formula:", error);
-      res.status(500).json({ message: "Failed to update pricing formula" });
-    }
-  });
-
-  app.delete("/api/pricing-formulas/:id", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      await storage.deletePricingFormula(organizationId, req.params.id);
-      res.json({ message: "Pricing formula deleted successfully" });
-    } catch (error) {
-      console.error("Error deleting pricing formula:", error);
-      res.status(500).json({ message: "Failed to delete pricing formula" });
-    }
-  });
-
-  // ==================== Pricing Rules Routes ====================
-
-  app.get("/api/pricing-rules", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const rules = await storage.getAllPricingRules(organizationId);
-      res.json(rules);
-    } catch (error) {
-      console.error("Error fetching pricing rules:", error);
-      res.status(500).json({ message: "Failed to fetch pricing rules" });
-    }
-  });
-
-  // ==================== Formula Templates Routes (admin only) ====================
-
-  app.get("/api/formula-templates", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const templates = await storage.getAllFormulaTemplates(organizationId);
-      console.log(`[DEBUG] Returning ${templates.length} formula templates:`, templates.map(t => ({ id: t.id, name: t.name })));
-      res.json(templates);
-    } catch (error) {
-      console.error("Error fetching formula templates:", error);
-      res.status(500).json({ message: "Failed to fetch formula templates" });
-    }
-  });
-
-  app.get("/api/formula-templates/:id", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const { id } = req.params;
-      const template = await storage.getFormulaTemplateById(organizationId, id);
-      if (!template) {
-        return res.status(404).json({ message: "Formula template not found" });
-      }
-      res.json(template);
-    } catch (error) {
-      console.error("Error fetching formula template:", error);
-      res.status(500).json({ message: "Failed to fetch formula template" });
-    }
-  });
-
-  app.get("/api/formula-templates/:id/products", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const { id } = req.params;
-      const products = await storage.getProductsByFormulaTemplate(organizationId, id);
-      res.json(products);
-    } catch (error) {
-      console.error("Error fetching products for formula template:", error);
-      res.status(500).json({ message: "Failed to fetch products" });
-    }
-  });
-
-  app.post("/api/formula-templates", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      console.log("[DEBUG] Creating formula template with data:", req.body);
-      const template = await storage.createFormulaTemplate(organizationId, req.body);
-      console.log("[DEBUG] Created formula template:", { id: template.id, name: template.name });
-      res.json(template);
-    } catch (error) {
-      console.error("Error creating formula template:", error);
-      res.status(500).json({ message: "Failed to create formula template" });
-    }
-  });
-
-  app.patch("/api/formula-templates/:id", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const { id } = req.params;
-      const template = await storage.updateFormulaTemplate(organizationId, id, req.body);
-      res.json(template);
-    } catch (error) {
-      console.error("Error updating formula template:", error);
-      res.status(500).json({ message: "Failed to update formula template" });
-    }
-  });
-
-  app.delete("/api/formula-templates/:id", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const { id } = req.params;
-      await storage.deleteFormulaTemplate(organizationId, id);
-      res.json({ message: "Formula template deleted successfully" });
-    } catch (error) {
-      console.error("Error deleting formula template:", error);
-      res.status(500).json({ message: "Failed to delete formula template" });
-    }
-  });
+  const remove = (kind:Kind)=>handle(req=>db.transaction(tx=>registry.execute(`pricing.delete_${kind}`,staffActorFromRequest(req),req.params,tx)));
+  app.post('/api/pricing-formulas',isAuthenticated,tenantContext,isAdmin,submit('pricing.create_formula'));
+  app.patch('/api/pricing-formulas/:id',isAuthenticated,tenantContext,isAdmin,submit('pricing.apply_formula_input','pricing.edit_formula'));
+  app.delete('/api/pricing-formulas/:id',isAuthenticated,tenantContext,isAdmin,remove('formula'));
+  app.post('/api/formula-templates',isAuthenticated,tenantContext,isAdmin,submit('pricing.create_template'));
+  app.patch('/api/formula-templates/:id',isAuthenticated,tenantContext,isAdmin,submit('pricing.apply_template_input','pricing.edit_template'));
+  app.delete('/api/formula-templates/:id',isAuthenticated,tenantContext,isAdmin,remove('template'));
 }

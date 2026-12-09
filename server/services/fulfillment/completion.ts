@@ -7,20 +7,23 @@ import { isCanceledOrder } from '@shared/operationalState';
 import { FulfillmentDashboardRepo } from './repository';
 import { readFulfillmentDelivery } from './deliveryReadModel';
 import { FulfillmentHttpError } from './types';
+import { hasOperationalEventScope, withOperationalEventScope } from '../operationalDependencyEvents';
+import { stageFulfillmentQueue } from './repository';
 
 type CompletionInput = { organizationId: string; orderId: string; actorUserId: string; actorOrgRole: string;
   reason: string; clientRequestId: string; expectedDeliveredByLine?: Record<string, number>; items?: Array<{ orderLineItemId: string; quantity: number; shipmentId?: string }> };
 
 /** Delivery is a staff attestation of physical receipt, never a carrier scan,
  * production override, payment, or financial Order-closure operation. */
-export async function recordFulfillmentCompletion(input: CompletionInput, action: 'delivered' | 'archive', database = db) {
+export async function recordFulfillmentCompletion(input: CompletionInput, action: 'delivered' | 'archive', database = db, previewOnly = false) {
   if (!canEditFulfillmentHistoryNotes(input.actorOrgRole)) throw new FulfillmentHttpError(403, 'Fulfillment operator access is required.', 'FULFILLMENT_FORBIDDEN');
   if (input.reason.trim().length < 10) throw new FulfillmentHttpError(400, 'Provide a reason for this confirmation.', 'REASON_REQUIRED');
-  return database.transaction(async tx => {
-    const [order] = await tx.select().from(orders).where(and(eq(orders.organizationId, input.organizationId), eq(orders.id, input.orderId))).for('no key update');
+  const commit = () => database.transaction(async tx => {
+    const query = tx.select().from(orders).where(and(eq(orders.organizationId, input.organizationId), eq(orders.id, input.orderId)));
+    const [order] = await (previewOnly ? query : query.for('no key update'));
     if (!order) throw new FulfillmentHttpError(404, 'Order not found.', 'NOT_FOUND');
     if (isCanceledOrder(order)) throw new FulfillmentHttpError(409, 'Canceled orders cannot advance fulfillment.', 'ORDER_CANCELLED');
-    await tx.execute(sql`select ${orderLineItems.id} from ${orderLineItems} where ${orderLineItems.orderId} = ${input.orderId} order by ${orderLineItems.id} for update`);
+    if (!previewOnly) await tx.execute(sql`select ${orderLineItems.id} from ${orderLineItems} where ${orderLineItems.orderId} = ${input.orderId} order by ${orderLineItems.id} for update`);
     const eventType = action === 'delivered' ? FULFILLMENT_DELIVERY_CONFIRMED : FULFILLMENT_COMPLETED_ARCHIVED;
     const [replay] = await tx.select().from(fulfillmentEvents).where(and(eq(fulfillmentEvents.organizationId, input.organizationId),
       eq(fulfillmentEvents.entityId, input.orderId), eq(fulfillmentEvents.eventType, eventType), sql`${fulfillmentEvents.payloadJson}->>'clientRequestId' = ${input.clientRequestId}`)).limit(1);
@@ -62,6 +65,10 @@ export async function recordFulfillmentCompletion(input: CompletionInput, action
     };
     const complete = lines.every(lineComplete) && lines.every(line => line.projection.productionCompleteQuantity >= line.projection.orderedQuantity);
     if (action === 'archive' && lines.filter(line => archivedLineIds.includes(line.id)).some(line => !lineComplete(line))) throw new FulfillmentHttpError(409, 'Every selected physical line must be picked up, delivered, or explicitly administratively reconciled before archiving.', 'FULFILLMENT_NOT_COMPLETE');
+    if (previewOnly) return { replayed: false, details: { orderId: input.orderId, action, reason: input.reason, deliveries: deliveries.sort((a,b) => `${a.orderLineItemId}:${a.shipmentId}`.localeCompare(`${b.orderLineItemId}:${b.shipmentId}`)),
+      complete, archivedLineIds: action === 'archive' ? [...archivedLineIds].sort() : [], financialStateChanged: false, carrierObservation: false,
+      quantities: lines.map(l => ({ lineId: l.id, pickedUp: l.projection.pickedUpQuantity, ordered: l.projection.orderedQuantity, produced: l.projection.productionCompleteQuantity,
+        delivered: progress.filter(r => r.orderLineItemId === l.id).reduce((sum,r) => sum + r.deliveredQuantity,0) })).sort((a,b) => a.lineId.localeCompare(b.lineId)) } };
     const now = new Date();
     const [event] = await tx.insert(fulfillmentEvents).values({ organizationId: input.organizationId, entityType: 'ORDER', entityId: input.orderId,
       actorUserId: input.actorUserId, eventType, payloadJson: { clientRequestId: input.clientRequestId, reason: input.reason,
@@ -70,6 +77,11 @@ export async function recordFulfillmentCompletion(input: CompletionInput, action
       .where(and(eq(orders.organizationId, input.organizationId), eq(orders.id, input.orderId)));
     await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: eventType.toLowerCase(),
       entityType: 'order', entityId: input.orderId, description: input.reason, newValues: { eventId: event.id, items: deliveries, complete, carrierObservation: false, financialStateChanged: false } });
+    stageFulfillmentQueue(input.organizationId, input.orderId);
     return { eventId: event.id, complete, replayed: false };
   });
+  // A borrowed executor may be inside a larger caller transaction. Only its
+  // owner can publish after that outer commit.
+  return database === db || hasOperationalEventScope()
+    ? withOperationalEventScope(commit, { origin: 'staff' }) : commit();
 }

@@ -2,7 +2,7 @@ import { isVectorArtwork } from '@shared/artworkPreview';
 import { assertArtworkHeaderNotExecutable, readArtworkUploadHeader } from '../artworkUploadValidation';
 import { db } from "../../db";
 import type { FileRecord, StoragePlacement, StorageProviderConfig, StorageJob } from "@shared/schema";
-import { deleteUploadSession, loadUploadSessionMeta, saveUploadSessionMeta } from "../chunkedUploads";
+import { deleteUploadSession, loadOwnedUpload, loadUploadSessionMeta, saveUploadSessionMeta } from "../chunkedUploads";
 import { fileRecordRepository } from "../../storage/fileRecord.repo";
 import { storagePlacementRepository } from "../../storage/storagePlacement.repo";
 import { normalizeLocalFilesystemStorageProviderConfig, normalizeS3CompatibleStorageProviderConfig, normalizeSupabaseStorageProviderConfig } from "@shared/storageSettings";
@@ -188,10 +188,7 @@ export class StorageApplicationService {
         });
       } else if (input.source.kind === "upload-session") {
         stage = "load_upload_session";
-        sourceUploadMeta = await loadUploadSessionMeta(input.source.uploadId);
-        if (sourceUploadMeta.organizationId !== input.organizationId) {
-          throw new Error("Upload session does not belong to this organization");
-        }
+        sourceUploadMeta = await loadOwnedUpload(input.source.uploadId, input.organizationId, input.createdByUserId);
         if (sourceUploadMeta.purpose !== input.source.expectedPurpose) {
           throw new Error("Upload session purpose mismatch");
         }

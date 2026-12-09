@@ -1,11 +1,26 @@
 import { beforeAll, expect, jest, test } from "@jest/globals";
 import { randomUUID } from "node:crypto";
+import { AccountingRepository } from '../storage/accounting.repo';
+import { createHash } from 'node:crypto';
+import { mkdtemp,writeFile,rm } from 'node:fs/promises';
+import path from 'node:path';
+import {tmpdir} from 'node:os';
+import { DrizzleAssistantRepository } from '../storage/assistant.repo';
+import { presentNativeReview } from '@shared/nativeReviewPresentation';
+import { assistantContextEnvelopeSchema } from '@shared/assistantContracts';
+import { storageProviderConfigs,fileRecords,storagePlacements,aiMessageAttachments } from '@shared/schema';
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { db } from "../db";
 import { accountingSyncJobs, auditLogs, companySettings, customers, inventoryAdjustments, materialProductLinks, materials, orders, organizations, payments, products, purchaseOrderLineItems, purchaseOrderPayments, purchaseOrderRevisions, purchaseOrders, users, vendors } from "@shared/schema";
 import { registerProcurementRoutes } from "../routes/procurement.routes";
+import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
+import { staffOperationsFor } from '../operations';
+import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
+import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
+import { userOrganizations, organizationAiSettings, purchaseOrderVendorDocuments, purchaseOrderEmailQueue } from '@shared/schema';
+import { deliverQueuedPurchaseOrderEmail } from '../services/purchasing/purchaseOrderEmailDelivery';
 import { registerOrderRoutes } from "../routes/orders.routes";
 import { safeTestDatabaseUrl } from "./helpers/safeTestDatabase";
 import type { emailService } from "../emailService";
@@ -15,7 +30,7 @@ import { materialFamilyAssignmentService } from "../services/materialFamilyAssig
 import { materialMutationService } from "../services/materialMutation.service";
 import { InventoryRepository } from "../storage/inventory.repo";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
-import { PDFDocument } from "pdf-lib";
+import { PDFDocument, StandardFonts } from "pdf-lib";
 import { tenantContext } from "../tenantContext";
 import type { PurchaseAllocation } from "@shared/purchaseOrderWorkflow";
 
@@ -30,25 +45,26 @@ const foreignVendor = randomUUID();
 const alternateVendor = randomUUID();
 let orderId: string;
 const sendEmail = jest.fn<typeof emailService.sendEmail>().mockResolvedValue("gmail-accepted");
-function app(tenant = org, canWrite = true, identity: "staff" | "anonymous" | "portal" = "staff") {
+function purchaseApp(tenant = org, canWrite = true, identity: "staff" | "anonymous" | "portal" = "staff") {
   const api = express();
   api.use(express.json());
   registerProcurementRoutes(api, {
     isAuthenticated: (req: express.Request, res: express.Response, next: express.NextFunction) => {
       if (identity === "anonymous") { res.sendStatus(401); return; }
-      Object.assign(req, { user: { id: actor, firstName: "Synthetic Buyer", accountType: identity === "portal" ? "PORTAL_CUSTOMER" : "STAFF" } });
+      Object.assign(req, { user: { id: req.get('x-fixture-user')??actor, firstName: "Synthetic Buyer", accountType: identity === "portal" ? "PORTAL_CUSTOMER" : "STAFF" } });
       next();
     },
     tenantContext: identity === "portal" ? tenantContext : (req: express.Request, _res: express.Response, next: express.NextFunction) => {
-      Object.assign(req, { organizationId: tenant });
+      Object.assign(req, { organizationId: tenant, orgRole: canWrite ? 'admin' : 'member' });
       next();
     },
     isAdminOrOwner: (_req: express.Request, res: express.Response, next: express.NextFunction) => {
       if (canWrite) next(); else res.sendStatus(403);
     },
   }, sendEmail);
-  return request(api);
+  return api;
 }
+const app=(...args:Parameters<typeof purchaseApp>)=>request(purchaseApp(...args));
 
 beforeAll(async () => {
   await db.insert(organizations).values([{ id: org, name: "Purchasing fixture", slug: org }, { id: otherOrg, name: "Other tenant", slug: otherOrg }]);
@@ -68,6 +84,255 @@ beforeAll(async () => {
 });
 
 const endpoint = "/api/purchase-orders";
+test('document-backed preview derives a same-unit conversion and keeps the original without saving a PO', async () => {
+  const api = express(); api.use(express.json());
+  const identity: express.RequestHandler = (req, _res, next) => { Object.assign(req, {user:{id:actor,accountType:'INTERNAL_USER',role:'admin'},organizationId:org,orgRole:'owner'}); next(); };
+  const middleware = {isAuthenticated:identity,tenantContext:identity,isAdminOrOwner:identity};
+  registerProcurementRoutes(api,middleware); registerAssistantExecutionRoutes(api,middleware);
+  await db.insert(userOrganizations).values({organizationId:org,userId:actor,role:'owner'}).onConflictDoNothing();
+  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const registry = staffOperationsFor(api);
+  const gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const staff = {organizationId:org,userId:actor,organizationRole:'owner',permissions:['assistant.internal_staff']};
+  const [vendor] = await db.insert(vendors).values({organizationId:org,name:'Conversion fixture '+randomUUID()}).returning();
+  const [material] = await db.insert(materials).values({organizationId:org,name:'Sheet fixture',sku:randomUUID(),vendorSku:'UB8412W',type:'sheet',materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:null,costPerUnit:'86.89',stockQuantity:'0'}).returning();
+  const pdf = await PDFDocument.create();
+  pdf.addPage().drawText('Confirmation #36381989, UB8412W, 3 sheets at $86.89, shipping $0', {x:40,y:700,font:await pdf.embedFont(StandardFonts.Helvetica),size:12});
+  const bytes = Buffer.from(await pdf.save());
+  const source = (await request(api).post(endpoint+'/vendor-documents/stage').attach('file',bytes,{filename:'confirmation.pdf',contentType:'application/pdf'}).expect(200)).body.data;
+  const input = {sourceId:source.sourceId,vendorId:vendor.id,invoiceRef:'36381989',documentType:'order_confirmation' as const,documentDate:null,target:{kind:'draft' as const,data:{vendorId:vendor.id,issueDate:'2026-12-08',shippingTotal:'0.00',lineItems:[{materialId:material.id,description:'Sheet fixture',vendorSku:'UB8412W',quantityOrdered:'3',unitCost:'86.89'}]}}};
+  const preview = await registry.preview('purchase_orders.apply_vendor_document',staff,input);
+  expect(preview.preview.details).toMatchObject({source:{attachmentId:source.sourceId},accounting:{subtotal:'260.67',shippingTotal:'0.00',lines:[{materialId:material.id,purchaseUnit:'sheet',quantityOrdered:'3',unitCost:'86.89',inventoryUnitsPerPurchaseUnit:'1.000000'}]}});
+  const [unlike] = await db.insert(materials).values({organizationId:org,name:'Pack fixture',sku:randomUUID(),type:'sheet',inventoryUnit:'sheet',vendorCostUnit:'pack',inventoryUnitsPerPurchaseUnit:null,costPerUnit:'86.89',stockQuantity:'0'}).returning();
+  await expect(registry.preview('purchase_orders.apply_vendor_document',staff,{...input,target:{...input.target,data:{...input.target.data,lineItems:[{...input.target.data.lineItems[0],materialId:unlike.id}]}}})).rejects.toThrow('needs a positive inventory-units-per-purchase-unit conversion');
+  const review = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.apply_vendor_document',input);
+  expect(await db.select().from(purchaseOrders).where(eq(purchaseOrders.vendorId,vendor.id))).toHaveLength(0);
+  expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId,material.id))).toHaveLength(0);
+  const created = await review.go().expect(200);
+  const [document] = await db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.attachmentId,source.sourceId));
+  expect(document.originalBytes).toEqual(bytes);
+  const [po] = await db.select().from(purchaseOrders).where(eq(purchaseOrders.id,document.purchaseOrderId));
+  const [savedLine] = await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId,po.id));
+  expect(po).toMatchObject({status:'draft',subtotal:'260.67',shippingTotal:'0.00'});
+  expect(savedLine).toMatchObject({materialId:material.id,purchaseUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1.000000',quantityOrdered:'3.00',quantityReceived:'0.00'});
+  async function checkCompletion(plan: typeof review.plan, result: unknown, action: string) {
+    const expected = {details:{purchaseOrder:{action,number:po.poNumber,href:`/purchase-orders/${po.id}`}}};
+    expect(result).toMatchObject(expected);
+    const history = await request(api).get(`/api/assistant/conversations/${plan.conversationId}/plans`).expect(200);
+    expect(history.body.data).toContainEqual(expect.objectContaining({id:plan.id,executionResult:expect.objectContaining(expected)}));
+  }
+  await checkCompletion(review.plan, created.body.data.result, 'Created draft');
+  expect(Number((await db.select().from(materials).where(eq(materials.id,material.id)))[0].stockQuantity)).toBe(0);
+  const issue = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.issue',{purchaseOrderId:po.id,body:{expectedVersion:po.version}});
+  await checkCompletion(issue.plan,(await issue.go().expect(200)).body.data.result,'Issued');
+  const [issued] = await db.select().from(purchaseOrders).where(eq(purchaseOrders.id,po.id));
+  const receive = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.receive',{purchaseOrderId:po.id,
+    body:{expectedVersion:issued.version,items:[{lineItemId:savedLine.id,quantityToReceive:'3'}]}});
+  await checkCompletion(receive.plan,(await receive.go().expect(200)).body.data.result,'Received 3 sheets against');
+  // The received confirmation remains in vendor history while a different purchase
+  // goes through ordinary GO. A correction replaces the first unexecuted review.
+  const vinyl = await db.insert(materials).values(['Vinyl A','Vinyl B'].map((name, index) => ({
+    organizationId:org, name, sku:randomUUID(), vendorSku:index===0?'BL-PP541507030':'IM2201-54', type:'roll' as const,
+    inventoryUnit:'linear_foot', inventoryUnitsPerPurchaseUnit:'150', vendorCostUnit:index===0?'each':'roll', costPerUnit:'1', stockQuantity:'0',
+  }))).returning();
+  const vinylPdf = await PDFDocument.create();
+  vinylPdf.addPage().drawText('Confirmation 36374766 - Vinyl A and Vinyl B');
+  const vinylBytes = Buffer.from(await vinylPdf.save());
+  const staged = (await request(api).post(endpoint+'/vendor-documents/stage').attach('file',vinylBytes,{filename:'vinyl.pdf',contentType:'application/pdf'}).expect(200)).body.data;
+  const operation = 'purchase_orders.apply_vendor_document';
+  const draftInput = {...input, sourceId:staged.sourceId, invoiceRef:'36374766',
+    target:{kind:'draft',data:{...input.target.data,lineItems:vinyl.map((m,index)=>({
+      materialId:m.id,description:m.name,vendorSku:m.vendorSku,quantityOrdered:index===0?'2':'3',unitCost:index===0?'238.00':'163.98',
+    }))}}};
+  const originalReview = await dispatchNativeGoFixture(api,gateway,staff,operation,draftInput);
+  const corrected = {...draftInput,target:{...draftInput.target,data:{...draftInput.target.data,issueDate:'2026-12-01'}}};
+  const current = await dispatchNativeGoFixture(api,gateway,staff,operation,corrected,originalReview.plan.conversationId);
+  expect(current.turn.assistantMessage.structuredCards).toContainEqual(expect.objectContaining({plan:expect.objectContaining({
+    supersedesProposalId:originalReview.plan.id, snapshot:expect.objectContaining({preview:expect.objectContaining({
+      details:expect.objectContaining({separateDraft:{required:false,candidates:[],candidateCount:0},
+        accounting:expect.objectContaining({subtotal:'967.94'}),source:expect.objectContaining({attachmentId:staged.sourceId})}),
+    })}),
+  })}));
+  await originalReview.prepare().expect(409);
+  await originalReview.go().expect(409);
+  expect(await db.select().from(purchaseOrders).where(eq(purchaseOrders.vendorId,vendor.id))).toHaveLength(1);
+  await current.go().expect(200);
+  await current.go().expect(200);
+  const [attached] = await db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.attachmentId,staged.sourceId));
+  expect(attached.originalBytes).toEqual(vinylBytes);
+  const [saved] = await db.select().from(purchaseOrders).where(eq(purchaseOrders.id,attached.purchaseOrderId));
+  expect(saved.issueDate.toISOString().slice(0,10)).toBe('2026-12-01');
+  const items = await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId,saved.id)).orderBy(purchaseOrderLineItems.position);
+  expect(items).toMatchObject([
+    {materialId:vinyl[0].id,vendorSku:'BL-PP541507030',quantityOrdered:'2.00',unitCost:'238.0000',purchaseUnit:'each'},
+    {materialId:vinyl[1].id,vendorSku:'IM2201-54',quantityOrdered:'3.00',unitCost:'163.9800',purchaseUnit:'roll'},
+  ]);
+  expect((await registry.preview(operation,staff,corrected)).preview.details).toMatchObject({identity:{status:'duplicate',purchaseOrderId:saved.id}});
+
+  const duplicate = await request(api).post(endpoint+'/vendor-documents').send(corrected).expect(200);
+  expect(duplicate.body.data).toMatchObject({outcome:'duplicate',purchaseOrderId:saved.id});
+  // Without comparable references, matching line identity, quantity and price warrant review.
+  const extra = (await request(api).post(endpoint+'/vendor-documents/stage').attach('file',Buffer.from('Estimate'),{filename:'estimate.txt',contentType:'text/plain'}).expect(200)).body.data;
+  await expect(registry.preview(operation,staff,{...corrected,sourceId:extra.sourceId})).rejects.toThrow(/36374766.*conflicting original/);
+  const distinct = await registry.preview(operation,staff,{...corrected,sourceId:extra.sourceId,invoiceRef:'ANOTHER-CONFIRMATION'});
+  expect(distinct.preview.details).toMatchObject({separateDraft:{required:false,candidates:[]}});
+  const estimate = {...corrected,invoiceRef:null,documentType:'estimate',sourceId:extra.sourceId};
+  await expect(registry.preview(operation,staff,estimate)).rejects.toThrow(/Matching line: Vinyl/);
+  const possible = await registry.preview('purchase_orders.separate_vendor_draft',staff,estimate);
+  expect(presentNativeReview('purchase_orders.separate_vendor_draft',possible)?.fields).toContainEqual({label:'Existing purchase orders',value:expect.stringContaining(saved.poNumber+' - Matching line: Vinyl')});
+  expect(possible.preview.details).toMatchObject({separateDraft:{candidateCount:1,candidates:[{number:saved.poNumber,reason:expect.stringContaining('Vinyl')}] }});
+  expect(await db.select().from(purchaseOrders).where(eq(purchaseOrders.vendorId,vendor.id))).toHaveLength(2);
+
+});
+test('mounted draft preview is inert and canonical GO saves exactly one tracking PO', async () => {
+  const api = express(); api.use(express.json());
+  const identity:express.RequestHandler = (req,_res,next) => {Object.assign(req,{user:{id:actor,accountType:'INTERNAL_USER',role:'admin'},organizationId:org,orgRole:'owner'}); next();};
+  const middleware = {isAuthenticated:identity,tenantContext:identity,isAdminOrOwner:identity};
+  registerProcurementRoutes(api,middleware); registerAssistantExecutionRoutes(api,middleware);
+  await db.insert(userOrganizations).values({organizationId:org,userId:actor,role:'owner'}).onConflictDoNothing();
+  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const staff = {organizationId:org,userId:actor,organizationRole:'owner',permissions:['assistant.internal_staff']};
+  const registry = staffOperationsFor(api);
+  const gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const notes = randomUUID();
+  const args = {body:{...draft(),notes}};
+  const rows = () => db.select().from(purchaseOrders).where(and(eq(purchaseOrders.organizationId,org),eq(purchaseOrders.notes,notes)));
+  await expect(registry.preview('purchase_orders.create',{...staff,organizationRole:'member'},args)).rejects.toThrow();
+  const preview = await registry.preview('purchase_orders.create',staff,args);
+  expect(preview.effects).toEqual(['purchase_order.create']);
+  const prepared = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.create',args);
+  expect(await rows()).toHaveLength(0);
+  const go = await prepared.go(); expect({status:go.status,error:go.body.error}).toEqual({status:200,error:undefined});
+  await prepared.go().expect(200);
+  const saved = await rows(); expect(saved).toHaveLength(1);
+  const po = (await app().get(endpoint+'/'+saved[0].id)).body.data;
+  expect(po).toMatchObject({status:'draft',lineItems:[{quantityReceived:'0.00'},{quantityReceived:'0.00'}],revisions:[]});
+  expect((await app().get(endpoint+'/'+po.id+'/payments')).body.data.entries).toEqual([]);
+
+  const [material] = await db.insert(materials).values({organizationId:org,name:'Reviewed purchase pack',sku:randomUUID(),type:'sheet',inventoryUnit:'each',costPerUnit:'3',vendorCostUnit:'pack',inventoryUnitsPerPurchaseUnit:'10',stockQuantity:'2'}).returning();
+  const receiving = await create(draft([{...line('Ten pack','1','20'),materialId:material.id}]));
+  const issued = await issue(receiving);
+  const receiptArgs = {purchaseOrderId:receiving.id,body:{expectedVersion:issued.version,items:[{lineItemId:receiving.lineItems[0].id,quantityToReceive:'1'}]}};
+  const receiptPreview = await registry.preview('purchase_orders.receive',staff,receiptArgs);
+  expect(receiptPreview.preview.details).toMatchObject({statusAfter:'received',affectedStock:[{id:material.id,inventoryCost:material.costPerUnit}],receipt:[{inventoryUnitsAdded:10,stockAfter:12}]});
+  const pendingReceipt = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.receive',receiptArgs);
+  await db.update(materials).set({costPerUnit:'7'}).where(eq(materials.id,material.id));
+  await pendingReceipt.go().expect(409);
+  expect((await db.select().from(materials).where(eq(materials.id,material.id)))[0].stockQuantity).toEqual(material.stockQuantity);
+  expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId,material.id))).toHaveLength(0);
+
+  const upload=(bytes:Buffer)=>request(api).post(endpoint+'/vendor-documents/stage').attach('file',bytes,{filename:'vendor-original.txt',contentType:'text/plain'}).expect(200);
+  const bytes=Buffer.from('Synthetic vendor invoice '+randomUUID());
+  const old=(await upload(bytes)).body.data;
+  const choices=(await request(api).get(endpoint+'/material-options').query({search:material.sku}).expect(200)).body.data.materials;
+  expect(choices).toMatchObject([{id:material.id,name:material.name,sku:material.sku}]);
+  const inspect=await registry.inspect('purchase_orders.apply_vendor_document',staff);
+  expect(inspect.choices).toMatchObject({vendorId:{options:expect.arrayContaining([expect.objectContaining({id:vendorId,name:'Synthetic Vendor'})])},'target.data.lineItems[].materialId':{options:expect.arrayContaining([expect.objectContaining({id:material.id,sku:material.sku})]),whenOmitted:'Free text'}});
+  expect(JSON.stringify(inspect.choices)).not.toContain(foreignVendor);
+  const choiceRead=await registry.readWithReceipt('purchase_orders.material_options',staff,{search:material.sku});
+  expect(choiceRead.data).toMatchObject({materials:choices});await registry.verifyReadReceipt('purchase_orders.material_options',staff,choiceRead.receipt);
+  const review = {sourceId:old.sourceId,vendorId,invoiceRef:randomUUID(),documentType:'final',target:{kind:'draft',data:{...draft([{...line('Ten pack','2.50','20.0123'),materialId:choices[0].id},line('Handling','1','3.70')]),shippingTotal:'0.00'}}};
+  await create(draft([line('Handling','1','3.70')]));
+  const operation='purchase_orders.separate_vendor_draft',human={humanChallenge:'CREATE SEPARATE DRAFT'};
+  const obsolete=await dispatchNativeGoFixture(api,gateway,staff,operation,review);
+  const current=(await upload(bytes)).body.data;
+  await obsolete.go(human).expect(409);
+  const evidence=()=>db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.invoiceRef,review.invoiceRef));
+  expect(await evidence()).toHaveLength(0);
+  const argsWithOriginal={...review,sourceId:current.sourceId};
+  await expect(registry.preview('purchase_orders.apply_vendor_document',staff,{...argsWithOriginal,separateDraftConfirmed:true})).rejects.toThrow('human confirmation');
+  await expect(registry.preview('purchase_orders.apply_vendor_document',{...staff,userId:randomUUID()},argsWithOriginal)).rejects.toThrow();
+  await request(api).post(endpoint+'/vendor-documents').send({...argsWithOriginal,separateDraftConfirmed:true}).expect(409);
+  const snapshot=await registry.preview(operation,staff,argsWithOriginal);
+  expect(snapshot.input).toEqual(argsWithOriginal);
+  expect(snapshot.preview.details).toMatchObject({vendor:{id:vendorId,name:'Synthetic Vendor'},accounting:{shippingTotal:'0.00',taxTotal:null,savedShippingTotal:'0.00',savedTaxTotal:'0',paymentTerms:'cod',paymentMethod:'check',relatedOrderId:orderId,subtotal:'53.73',grandTotal:'53.73',lines:[{materialKind:'Catalog material',materialId:material.id,materialName:material.name,lineTotal:'50.0308',inventoryUnitsPerPurchaseUnit:'10.000000'},{materialKind:'Free text',materialId:null,vendorSku:null,lineTotal:'3.7000'}]}});
+  const before=await db.select().from(purchaseOrders).where(eq(purchaseOrders.organizationId,org));
+  const ready=await dispatchNativeGoFixture(api,gateway,staff,operation,argsWithOriginal);
+  await db.update(materials).set({name:'Renamed material'}).where(eq(materials.id,material.id));
+  await ready.go(human).expect(409);
+  await expect(registry.verifyReadReceipt('purchase_orders.material_options',staff,choiceRead.receipt)).rejects.toThrow();
+  await db.update(materials).set({name:material.name}).where(eq(materials.id,material.id));
+  await ready.go().expect(400);expect(await evidence()).toHaveLength(0);
+  expect(await db.select().from(purchaseOrders).where(eq(purchaseOrders.organizationId,org))).toHaveLength(before.length);
+  await ready.go(human).expect(200); await ready.go(human).expect(200);
+  const docs=await evidence(); expect(docs).toHaveLength(1);
+  expect(docs[0]).toMatchObject({originalBytes:bytes,sha256:current.sha256,attachmentId:current.sourceId,mimeType:'text/plain'});
+  const linked=await registry.read('purchase_orders.document_original',staff,{purchaseOrderId:docs[0].purchaseOrderId,documentId:docs[0].id}) as {href:string};
+  expect((await request(api).get(linked.href).expect(200)).body).toEqual(bytes);
+  expect((await request(api).get(endpoint+'/'+docs[0].purchaseOrderId).expect(200)).body.data).toMatchObject({vendorId,status:'draft',grandTotal:'53.73',shippingTotal:'0.00',lineItems:[{materialId:material.id,quantityOrdered:'2.50',unitCost:'20.0123',lineTotal:'50.0308',quantityReceived:'0.00'},{materialId:null,description:'Handling',lineTotal:'3.7000',quantityReceived:'0.00'}]});
+  expect((await request(api).get(endpoint+'/'+docs[0].purchaseOrderId+'/payments')).body.data.entries).toEqual([]);
+  const duplicate=await request(api).post(endpoint+'/vendor-documents').send(argsWithOriginal).expect(200);
+  expect(duplicate.body.data).toMatchObject({purchaseOrderId:docs[0].purchaseOrderId,outcome:'duplicate'});
+
+  const vendorName='Reviewed vendor '+randomUUID();
+  const vendorCreate=await dispatchNativeGoFixture(api,gateway,staff,'vendors.create',{body:{name:vendorName}});
+  await vendorCreate.go().expect(200);await vendorCreate.go().expect(200);
+  const [supplier]=await db.select().from(vendors).where(and(eq(vendors.organizationId,org),eq(vendors.name,vendorName)));
+  expect(supplier).toBeDefined();
+  await request(api).patch('/api/vendors/'+supplier.id).send({phone:'1234567890'}).expect(200);
+  await request(api).delete('/api/vendors/'+supplier.id).expect(200);
+  await request(api).get('/api/vendors/'+supplier.id).expect(404);
+
+  const emailArgs={purchaseOrderId:receiving.id,requestKey:randomUUID(),body:{revision:issued.revision,subject:'Exact revision',message:'Please confirm.',recipients:{to:'vendor@example.invalid',bcc:'buyer@example.invalid'}}};
+  const mail=await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.email',emailArgs);
+  const jobs=()=>db.select().from(purchaseOrderEmailQueue).where(eq(purchaseOrderEmailQueue.requestKey,emailArgs.requestKey));
+  expect(await jobs()).toHaveLength(0);
+  sendEmail.mockClear();await mail.go().expect(200);await mail.go().expect(200);
+  expect(sendEmail).not.toHaveBeenCalled();const queued=await jobs();expect(queued).toHaveLength(1);expect(queued[0].status).toBe('queued');
+  await Promise.all([deliverQueuedPurchaseOrderEmail(queued[0].id,sendEmail),deliverQueuedPurchaseOrderEmail(queued[0].id,sendEmail)]);
+  expect(sendEmail).toHaveBeenCalledTimes(1);expect((await jobs())[0].status).toBe('sent');
+});
+
+test('selected chat original survives generic dispatch, persisted turn and GO with no provider or print service',async()=>{
+  const api=express();api.use(express.json());
+  const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{user:{id:actor,accountType:'INTERNAL_USER',role:'admin'},organizationId:org,orgRole:'owner'});next();};
+  const middleware={isAuthenticated:identity,tenantContext:identity,isAdminOrOwner:identity};
+  registerProcurementRoutes(api,middleware);registerAssistantExecutionRoutes(api,middleware);
+  await db.insert(userOrganizations).values({organizationId:org,userId:actor,role:'owner'}).onConflictDoNothing();
+  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(api)}),repo=new DrizzleAssistantRepository();
+  const scope={userId:actor,organizationId:org}, conversationId=(await repo.createConversation(scope)).id,sourceId=randomUUID(),fileRecordId=randomUUID(),providerId=randomUUID();
+  const bytes=Buffer.from('Exact chat source '+randomUUID()),sha256=createHash('sha256').update(bytes).digest('hex');
+  const prior=process.env.FILE_STORAGE_ROOT,root=await mkdtemp(path.join(tmpdir(),'ph-purchase-chat-'));process.env.FILE_STORAGE_ROOT=root;
+  try {
+    await writeFile(path.join(root,'original.txt'),bytes);
+    await db.insert(storageProviderConfigs).values({id:providerId,organizationId:org,providerType:'local_filesystem',role:'canonical',displayName:'Isolated chat fixture',status:'validated',configJson:{}});
+    await db.insert(fileRecords).values({id:fileRecordId,organizationId:org,originalFilename:'original.txt',mimeType:'text/plain',sizeBytes:bytes.length,checksum:sha256,lifecycleState:'stored_hot',createdByUserId:actor});
+    await db.insert(storagePlacements).values({fileRecordId,providerConfigId:providerId,localPathRef:'original.txt',sizeBytes:bytes.length});
+    await db.insert(aiMessageAttachments).values({id:sourceId,orgId:org,conversationId,uploadedByUserId:actor,fileRecordId,originalFilename:'original.txt',mimeType:'text/plain',sizeBytes:bytes.length});
+    const context=assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Purchasing',capturedAt:new Date().toISOString(),unsavedChanges:false});
+    const staff={...scope,organizationRole:'owner',email:null,permissions:['assistant.internal_staff'],ipAddress:null,userAgent:null},correlationId=randomUUID();
+    const trusted={scope,context,actor:staff,correlationId,conversationId,permissions:staff.permissions,goal:'Use the attached original to create a tracking draft',activeAttachmentIds:[sourceId]};
+    const invoiceRef=randomUUID(),op={operation:'purchase_orders.apply_vendor_document',arguments:{sourceId,vendorId:alternateVendor,invoiceRef,documentType:'final',target:{kind:'draft',data:{...draft(),vendorId:alternateVendor}}}};
+    const result=await gateway.execute({toolName:'application.dispatch',arguments:op,context:trusted});
+    expect(result.status).toBe('succeeded');
+    expect(result.presentation?.cards[0]).toMatchObject({plan:{operation:op.operation,snapshot:{version:'2',input:op.arguments,preview:{details:{accounting:{grandTotal:'1920.00',savedShippingTotal:'0',savedTaxTotal:'0',shippingTotal:null,taxTotal:null}}}}}});
+    const turn=await repo.createFoundationTurn({...scope,actor:staff,conversationId,context,message:trusted.goal,response:'Review ready.',correlationId,attachmentIds:[sourceId],structuredCards:result.presentation!.cards});
+    const prepared=await request(api).post(`/api/assistant/conversations/${conversationId}/plans`).send({turnId:turn!.turnId,context}).expect(201);
+    const {plan,confirmationToken}=prepared.body.data;
+    const go=()=>request(api).post(`/api/assistant/plans/${plan.id}/confirmations`).send({expectedPlanVersion:plan.planVersion,confirmationToken,context});
+    const docs=()=>db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.invoiceRef,invoiceRef));
+    await writeFile(path.join(root,'original.txt'),Buffer.alloc(bytes.length,65));await go().expect(409);expect(await docs()).toHaveLength(0);
+    await writeFile(path.join(root,'original.txt'),bytes);await go().expect(200);await go().expect(200);
+    const saved=await docs();expect(saved).toHaveLength(1);expect(saved[0]).toMatchObject({attachmentId:sourceId,sha256,originalBytes:bytes});
+    const [audit]=await db.select().from(auditLogs).where(and(eq(auditLogs.entityId,saved[0].purchaseOrderId),eq(auditLogs.actionType,'DOCUMENT_ATTACHED')));
+    expect(audit.newValues).toMatchObject({fileRecordId,attachmentId:sourceId,sha256,documentId:saved[0].id});
+    expect((await request(api).get(`${endpoint}/${saved[0].purchaseOrderId}/vendor-documents/${saved[0].id}/original`).expect(200)).body).toEqual(bytes);
+  }finally{if(prior===undefined)delete process.env.FILE_STORAGE_ROOT;else process.env.FILE_STORAGE_ROOT=prior;await rm(root,{recursive:true,force:true});}
+});
+
+test('native vendor document creates a tracking draft with original provenance, not an inventory receipt or payment', async () => {
+  await db.insert(userOrganizations).values({organizationId:org,userId:actor,role:'owner'}).onConflictDoNothing();
+  const original = Buffer.from('Synthetic supplier invoice '+randomUUID());
+  const [unique]=await db.insert(vendors).values({organizationId:org,name:'New supplier'}).returning();
+  const review = {vendorId:unique.id,invoiceRef:randomUUID(),documentType:'final',target:{kind:'draft',data:{...draft(),vendorId:unique.id}}};
+  const result = await app().post(endpoint+'/vendor-documents').field('review',JSON.stringify(review)).attach('file',original,{filename:'invoice.txt',contentType:'text/plain'});
+  expect(result.status).toBe(200); const {purchaseOrderId,documentId} = result.body.data;
+  const [document] = await db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.id,documentId));
+  expect(document).toMatchObject({originalBytes:original,invoiceRef:review.invoiceRef,purchaseOrderId,createdByUserId:actor});
+  expect((await app().get(endpoint+'/'+purchaseOrderId)).body.data).toMatchObject({status:'draft',lineItems:[{quantityReceived:'0.00'},{quantityReceived:'0.00'}]});
+  expect((await app().get(endpoint+'/'+purchaseOrderId+'/payments')).body.data.entries).toEqual([]);
+});
 const line = (description: string, quantityOrdered: string, unitCost: string) => ({ description, quantityOrdered, unitCost });
 const frames = line("36x36x60 Real Estate Frames", "60", "31.50");
 const freight = line("Delivery", "1", "30");
@@ -91,6 +356,56 @@ async function issue(po: { id: string; version: number }) {
   expect(result.status).toBe(200);
   return result.body.data;
 }
+
+test('backdated PO and partial receipts retain effective dates, actual audit time and exactly-once stock', async () => {
+  const material=(await db.insert(materials).values({organizationId:org,name:'UltraBoard fixture',sku:randomUUID(),type:'sheet',
+    materialForm:'sheet',inventoryUnit:'each',consumptionUnit:'each',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',stockQuantity:'0',costPerUnit:'86.89'}).returning())[0];
+  const po=await create({...draft([{...line('UltraBoard fixture','3','86.89'),materialId:material.id,vendorSku:'UB8412W'}]),
+    issueDate:'2026-12-03',notes:'Vendor confirmation #36381989',shippingTotal:'0.00'});
+  expect(po).toMatchObject({status:'draft',vendorId,subtotal:'260.67',taxTotal:'0.00',shippingTotal:'0.00',
+    lineItems:[{materialId:material.id,purchaseUnit:'sheet',quantityOrdered:'3.00',quantityReceived:'0.00',unitCost:'86.8900'}]});
+  expect(po.issueDate.slice(0,10)).toBe('2026-12-03');
+  expect(Number((await db.select().from(materials).where(eq(materials.id,material.id)))[0].stockQuantity)).toBe(0);
+  expect(await db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.purchaseOrderId,po.id))).toHaveLength(0);
+  const issued=await issue(po);
+  const path=`${endpoint}/${po.id}/receipts`;
+  const first={expectedVersion:issued.version,items:[{lineItemId:po.lineItems[0].id,quantityToReceive:'1',receivedDate:'2026-12-05T12:00:00.000Z'}]};
+  const nativeApi=purchaseApp(),registry=staffOperationsFor(nativeApi);
+  const nativeActor={organizationId:org,userId:actor,organizationRole:'owner',permissions:['assistant.internal_staff']};
+  const receiptReview=await registry.preview('purchase_orders.receive',nativeActor,{purchaseOrderId:po.id,body:first});
+  expect(receiptReview.preview.details).toMatchObject({receipt:[{receivedDate:'2026-12-05T12:00:00.000Z'}],statusAfter:'partially_received'});
+  const firstResult=await app().post(path).send(first).expect(200);
+  expect(firstResult.body.data).toMatchObject({status:'partially_received',lineItems:[{quantityReceived:'1.00'}]});
+  await app().post(path).send(first).expect(409);
+  const second={expectedVersion:firstResult.body.data.version,items:[{lineItemId:po.lineItems[0].id,quantityToReceive:'2',receivedDate:'2026-12-06T12:00:00.000Z'}]};
+  const secondResult=await app().post(path).send(second).expect(200);
+  expect(secondResult.body.data).toMatchObject({status:'received',lineItems:[{quantityReceived:'3.00'}]});
+  const history=(await app().get(`${endpoint}/${po.id}`).expect(200)).body.data.timeline;
+  const receipts=history.filter((event: {actionType:string})=>event.actionType==='RECEIVE');
+  expect(receipts.map((event: {effectiveReceivedDate:string})=>event.effectiveReceivedDate.slice(0,10)).sort()).toEqual(['2026-12-05','2026-12-06']);
+  expect(receipts.map((event: {userId:string})=>event.userId)).toEqual([actor,actor]);
+  expect(receipts.every((event: {createdAt:string})=>Number.isFinite(new Date(event.createdAt).getTime()) &&
+    !['2026-12-05','2026-12-06'].includes(event.createdAt.slice(0,10)))).toBe(true);
+  const correctionsPath=`${endpoint}/${po.id}/receipts/${receipts[1].id}/date`;
+  const correctionReview=await registry.preview('purchase_orders.correct_receipt_date',nativeActor,{purchaseOrderId:po.id,receiptEventId:receipts[1].id,
+    body:{expectedVersion:secondResult.body.data.version,receivedDate:'2026-12-04T12:00:00.000Z'}});
+  expect(correctionReview.preview.details).toMatchObject({receiptDateCorrection:{receiptEventId:receipts[1].id,receivedDate:'2026-12-05T12:00:00.000Z'}});
+  await app().patch(correctionsPath).send({expectedVersion:secondResult.body.data.version,receivedDate:'2026-12-04T12:00:00.000Z'}).expect(200);
+  const afterReceiptDate=(await app().get(`${endpoint}/${po.id}`).expect(200)).body.data;
+  expect(afterReceiptDate.timeline.find((event: {id:string})=>event.id===receipts[1].id).effectiveReceivedDate.slice(0,10)).toBe('2026-12-04');
+  expect(afterReceiptDate.timeline.find((event: {actionType:string})=>event.actionType==='RECEIPT_DATE_CORRECT')).toMatchObject({userId:actor});
+  await app().patch(correctionsPath).send({expectedVersion:afterReceiptDate.version,receivedDate:'2026-12-03T12:00:00.000Z'}).expect(200);
+  const afterSecondCorrection=(await app().get(`${endpoint}/${po.id}`).expect(200)).body.data;
+  expect(afterSecondCorrection.timeline.find((event: {id:string})=>event.id===receipts[1].id).effectiveReceivedDate.slice(0,10)).toBe('2026-12-03');
+  await app().patch(`${endpoint}/${po.id}/workflow`).send({expectedVersion:afterSecondCorrection.version,issueDate:'2026-12-02'}).expect(200);
+  const corrected=(await app().get(`${endpoint}/${po.id}`).expect(200)).body.data;
+  expect(corrected.issueDate.slice(0,10)).toBe('2026-12-02');
+  expect(corrected.timeline.find((event: {actionType:string})=>event.actionType==='PO_DATE_CORRECT')).toMatchObject({userId:actor});
+  expect(Number((await db.select().from(materials).where(eq(materials.id,material.id)))[0].stockQuantity)).toBe(3);
+  expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId,material.id))).toHaveLength(2);
+  await app(org,false).patch(correctionsPath).send({expectedVersion:corrected.version,receivedDate:'2026-12-03T12:00:00.000Z'}).expect(403);
+  await app(otherOrg).patch(correctionsPath).send({expectedVersion:corrected.version,receivedDate:'2026-12-03T12:00:00.000Z'}).expect(404);
+});
 
 test("persists header charges and allocation with tenant, version, and archived revision boundaries", async () => {
   const [stock] = await db.insert(materials).values([
@@ -324,6 +639,42 @@ test("formats a legacy revision for print and download while preserving archived
   expect(await db.select().from(purchaseOrderRevisions).where(id)).toEqual(revisionsBefore);
 });
 
+test('current PDF availability and vendor-check artifacts match native HTTP and gateway without exposing original bytes', async()=>{
+  const api=purchaseApp(), http=request(api), gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(api)});
+  const po=await create(),base=endpoint+'/'+po.id;
+  const context=assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/purchase-orders',pageTitle:'Purchase orders',capturedAt:new Date().toISOString(),unsavedChanges:false});
+  const dispatch=(operation:string,args:Record<string,unknown>,role='admin',tenant=org)=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope:{userId:actor,organizationId:tenant},actor:{userId:actor,email:null,organizationRole:role},permissions:['assistant.internal_staff'],goal:'Preview document',context,conversationId:randomUUID(),correlationId:randomUUID()}});
+  const target={purchaseOrderId:po.id};
+  const current=()=>dispatch('purchase_orders.pdf',target);
+  for (const stage of ['draft','issued']) {
+    if(stage==='issued')await issue(po);
+    const preview=await current();expect(preview.status).toBe('succeeded');
+    expect(preview.result?.data).toEqual({href:base+'/pdf?download=1',contentType:'application/pdf'});
+    const source=jest.spyOn(AccountingRepository.prototype,'getCurrentPurchaseOrderPdfSource');
+    try {expect((await http.get(base+'/pdf?download=1').expect(200)).type).toBe('application/pdf');expect(source).toHaveBeenCalledTimes(1);} finally{source.mockRestore();}
+  }
+  for(const [revision,status] of [[null,409],[98765,404]] as const){
+    await db.update(purchaseOrders).set({revision}).where(eq(purchaseOrders.id,po.id));
+    await http.get(base+'/pdf').expect(status);
+    expect(await current()).toMatchObject({status:'failed',warning:'PrintersHero could not complete this request. Check the inputs or try again.'});
+  }
+  expect((await dispatch('purchase_orders.pdf',target,'admin',otherOrg)).status).toBe('failed');
+  const fields={payee:'Private payee',memo:'Private memo',amount:'23.71',date:'2026-12-05',horizontalMm:2,verticalMm:-1,testPrint:false};
+  for(const testPrint of [false,true]){
+    const body={...fields,testPrint},name=testPrint?'check-alignment-test.pdf':'vendor-check.pdf';
+    const result=await dispatch('purchase_orders.check_pdf',{...target,body});expect(result.status).toBe('succeeded');
+    const data=result.result?.data as {href:string;filename:string};expect(data).toEqual({href:expect.stringMatching(/^\/api\/purchase-orders\/[\w-]+\/check-pdf\/[\w-]+$/),filename:name,contentType:'application/pdf'});
+    const download=await http.get(data.href).expect(200);expect(download.headers['content-disposition']).toContain(name);expect(download.body.subarray(0,5).toString()).toBe('%PDF-');
+    await http.get(data.href.replace(po.id,randomUUID())).expect(404);
+    await http.get(data.href).set('x-fixture-user',randomUUID()).expect(404);
+    await app(org,false).get(data.href).expect(403);await app(org,true,'anonymous').get(data.href).expect(401);
+    expect((await http.post(base+'/check-pdf').send(body).expect(200)).headers['content-disposition']).toBe(download.headers['content-disposition']);
+  }
+  expect((await dispatch('purchase_orders.check_pdf',{...target,body:fields},'member')).status).not.toBe('succeeded');
+  expect((await dispatch('purchase_orders.check_pdf',{...target,body:fields},'admin',otherOrg)).status).toBe('failed');
+  expect(await db.select().from(purchaseOrderPayments).where(eq(purchaseOrderPayments.purchaseOrderId,po.id))).toHaveLength(0);
+});
+
 test("vendor check PDFs are authorized, tenant scoped, and keep payments, inventory, and PO lifecycle intact", async () => {
   const po = await create();
   const path = endpoint + "/" + po.id + "/check-pdf";
@@ -432,9 +783,34 @@ test("tenant scope and staff permissions protect vendor, purchase orders, revisi
   expect((await app(org, false).post(path + "/email").send({})).status).toBe(403);
 });
 
+test("new material lines require an explicit conversion without changing historical or manual lines", async () => {
+  const [material] = await db.insert(materials).values({ organizationId: org, name: "Conversion fixture", sku: randomUUID(), type: "sheet", costPerUnit: "5", vendorCostUnit: "pack" }).returning();
+  const stock = { ...line("Stock", "2", "5"), materialId: material.id };
+  // The stock column permits NULL; its database constraint already rejects zero and negative numbers.
+  const result = await app().post(endpoint + "/workflow").send(draft([stock]));
+  expect(result.status).toBe(400);
+  expect(JSON.stringify(result.body)).toContain("Set it in the Material editor");
+  await db.update(materials).set({ inventoryUnitsPerPurchaseUnit: "1" }).where(eq(materials.id, material.id));
+  const original = await create(draft([stock, freight]));
+  expect(original.lineItems[0].inventoryUnitsPerPurchaseUnit).toBe("1.000000");
+  await db.update(materials).set({ inventoryUnitsPerPurchaseUnit: null }).where(eq(materials.id, material.id));
+  const path = `${endpoint}/${original.id}/workflow`;
+  const lines = [{ ...stock, id: original.lineItems[0].id, quantityOrdered: "3" }, { ...freight, id: original.lineItems[1].id }];
+  const update = await app().patch(path).send({ expectedVersion: original.version, lineItems: lines });
+  expect(update.status).toBe(200);
+  expect(update.body.data.lineItems.map((item: { inventoryUnitsPerPurchaseUnit: string }) => item.inventoryUnitsPerPurchaseUnit)).toEqual(["1.000000", "1.000000"]);
+  for (const changed of [[...lines, stock], [lines[0], { ...stock, id: lines[1].id }]]) {
+    expect((await app().patch(path).send({ expectedVersion: update.body.data.version, lineItems: changed })).status).toBe(400);
+  }
+  const reload = (await app().get(`${endpoint}/${original.id}`)).body.data;
+  expect(reload.version).toBe(update.body.data.version);
+  expect(reload.lineItems).toEqual(update.body.data.lineItems);
+});
+
 test("vendor payments persist before receipt and after close, reconcile finalized PO costs, and preserve financial and inventory boundaries", async () => {
   const [material] = await db.insert(materials).values({
     organizationId: org, name: "Payment stock fixture", sku: randomUUID(), type: "sheet", costPerUnit: "5",
+    inventoryUnitsPerPurchaseUnit: "1",
     materialForm: "sheet", inventoryUnit: "each", consumptionUnit: "each",
   }).returning();
   const po = await create(draft([{ ...line("Stock", "2", "500"), materialId: material.id }]));
@@ -685,7 +1061,7 @@ test("variant identity and receipt economics remain isolated across sibling Mate
   await registerOrderRoutes(familyApi, {
     isAuthenticated: pass, isAdmin: pass, isAdminOrOwner: pass,
     tenantContext: (req: express.Request, _res: express.Response, next: express.NextFunction) => {
-      Object.assign(req, { organizationId: req.get("x-fixture-tenant") ?? org });
+      Object.assign(req, { organizationId: req.get("x-fixture-tenant") ?? org, user:{id:actor},orgRole:'admin' });
       next();
     },
   });
@@ -747,7 +1123,7 @@ test("existing Material metadata saves despite unrelated legacy roll configurati
   await registerOrderRoutes(api, {
     isAuthenticated: pass, isAdmin: writeAccess, isAdminOrOwner: writeAccess,
     tenantContext: (req: express.Request, _res: express.Response, next: express.NextFunction) => {
-      Object.assign(req, { organizationId: req.get("x-fixture-tenant") ?? org });
+      Object.assign(req, { organizationId: req.get("x-fixture-tenant") ?? org, user:{id:actor},orgRole:'admin' });
       next();
     },
   });

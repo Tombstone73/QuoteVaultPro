@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { jest, test, expect } from "@jest/globals";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { ApiRequestError } from "@/lib/queryClient";
 
 const mockFetch = jest.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>();
 const mockConversations = [
@@ -10,6 +11,10 @@ const mockConversations = [
   { id: "conversation_2", title: "Second chat", lastMessagePreview: "Earlier message", status: "active", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" },
 ];
 const mockMutation = () => ({ mutateAsync: jest.fn(async () => undefined), isPending: false, variables: undefined });
+let mockHistoryFailure: number | "offline" | null = null;
+const mockRefetchHistory = jest.fn(async () => undefined);
+const mockConfirmPlan = jest.fn(async () => undefined);
+const mockCreateChat = jest.fn(async () => ({ id: "conversation_1" }));
 jest.mock("@/lib/apiConfig", () => ({ apiUrl: (path: string) => path, resolveCanonicalApiRequestUrl: (path: string) => path }));
 jest.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: "/products" }) }));
 jest.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ isAuthenticated: true, isPortalCustomer: false }) }));
@@ -19,17 +24,19 @@ jest.mock("@/hooks/useAssistantApi", () => ({
   assistantTurnFailureMessage: () => "Turn failed",
   useAssistantCapabilities: () => ({ data: { enabled: true, conversationsEnabled: true, toolsEnabled: true }, error: null, isLoading: false }),
   useAssistantConversations: (_enabled: boolean, status?: string) => ({ data: status === "archived" ? [] : mockConversations, isLoading: false }),
-  useAssistantConversation: () => ({ data: { messages: [] }, isLoading: false }),
-  useCreateAssistantConversation: () => ({ ...mockMutation(), mutateAsync: jest.fn(async () => ({ id: "conversation_1" })) }),
+  useAssistantConversation: () => mockHistoryFailure === null ? { data: { messages: [] }, isLoading: false } : {
+    data: { messages: [{ id: "cached", role: "assistant", content: "sensitive cached answer" }] },
+    isError: mockHistoryFailure !== "offline", isPaused: mockHistoryFailure === "offline",
+    error: typeof mockHistoryFailure === "number" ? new ApiRequestError("private server detail", mockHistoryFailure, null, null) : null,
+    refetch: mockRefetchHistory,
+  },
+  useAssistantConversationPlans: () => ({ data: [], isLoading: false }),
+  useCreateAssistantConversation: () => ({ ...mockMutation(), mutateAsync: mockCreateChat }),
   useUpdateAssistantConversation: mockMutation,
   useArchiveAssistantConversations: mockMutation,
   useCancelAssistantPlan: mockMutation,
-  useConfirmAssistantQuoteInternalNote: mockMutation,
+  useConfirmAssistantQuoteInternalNote: () => ({ ...mockMutation(), mutateAsync: mockConfirmPlan }),
   useCreateAssistantExecutionPlan: mockMutation,
-  useCanonicalProductIntentInteraction: mockMutation,
-  useCancelAssistantReportResolution: mockMutation,
-  useSelectAssistantReportResolution: mockMutation,
-  useSubmitAssistantOrderOptionSelections: mockMutation,
 }));
 
 import { AssistantWorkspaceProvider, useAssistantWorkspace } from "./AssistantWorkspaceProvider";
@@ -131,4 +138,67 @@ test("the rendered Stop button aborts the active request and keeps a new turn is
   expect(stop()).toBeNull();
   await act(async () => root.unmount());
   container.remove();
+});
+
+test("New chat uses only ordinary creation and denied history is never displayed", async () => {
+  let workspace!: ReturnType<typeof useAssistantWorkspace>;
+  function Harness() { workspace = useAssistantWorkspace(); return <AssistantOverlay />; }
+  const container = document.createElement("div"), root = createRoot(container), client = new QueryClient();
+  const render = () => root.render(<QueryClientProvider client={client}><AssistantWorkspaceProvider><Harness /></AssistantWorkspaceProvider></QueryClientProvider>);
+  const findOptIn = () => Array.from(container.querySelectorAll("button")).find(button => button.textContent === "New model-driven chat (DEV)");
+  try {
+    await act(async () => render());
+    await act(async () => workspace.setPresentation("floating"));
+    expect(findOptIn()).toBeUndefined();
+    const original = workspace.activeConversationId;
+    mockCreateChat.mockClear().mockRejectedValueOnce(new Error("not admitted"));
+    const buttons = container.querySelectorAll<HTMLButtonElement>('button[aria-label="New chat"]');
+    expect(buttons).toHaveLength(1);
+    await act(async () => buttons[0].click());
+    expect(mockCreateChat.mock.calls).toEqual([[]]);
+    expect(workspace.activeConversationId).toBe(original);
+    mockHistoryFailure = 403;
+    await act(async () => render());
+    expect(container.textContent).toContain("Chat history is unavailable.");
+    expect(container.textContent).not.toContain("sensitive cached answer");
+  } finally {
+    mockHistoryFailure = null;
+    await act(async () => root.unmount());
+    client.clear();
+  }
+});
+
+test.each([
+  [401, "Sign in again"], [403, "Contact your administrator"],
+  [500, "Retry loading history"], ["offline", "Reconnect to the internet"],
+] as const)("Retry history is read-only with a ready composer and detail failure %s", async (failure, help) => {
+  mockHistoryFailure = failure;
+  mockRefetchHistory.mockClear();
+  mockConfirmPlan.mockClear();
+  mockFetch.mockReset();
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = mockFetch;
+  let workspace!: ReturnType<typeof useAssistantWorkspace>;
+  function Harness() { workspace = useAssistantWorkspace(); return <AssistantOverlay />; }
+  const container = document.createElement("div"), root = createRoot(container), client = new QueryClient();
+  try {
+    await act(async () => root.render(<QueryClientProvider client={client}><AssistantWorkspaceProvider><Harness /></AssistantWorkspaceProvider></QueryClientProvider>));
+    await act(async () => { workspace.setPresentation("floating"); workspace.setDraft("GO"); });
+    expect(container.textContent).toContain(`Chat history is unavailable.`);
+    expect(container.textContent).toContain(help);
+    expect(container.textContent).not.toContain("sensitive cached answer");
+    expect(container.textContent).not.toContain("private server detail");
+    expect(mockRefetchHistory).not.toHaveBeenCalled();
+    await act(async () => Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Retry history")!.click());
+    expect(mockRefetchHistory).toHaveBeenCalledTimes(1);
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(mockConfirmPlan).not.toHaveBeenCalled();
+    expect(workspace.draft).toBe("GO");
+    expect(container.textContent).not.toContain("sensitive cached answer");
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    mockHistoryFailure = null;
+    globalThis.fetch = previousFetch;
+  }
 });

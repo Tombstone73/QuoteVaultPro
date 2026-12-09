@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Archive, ArchiveRestore, ListChecks, MessageSquarePlus, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil } from "lucide-react";
+import { Archive, ArchiveRestore, ListChecks, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -51,10 +51,8 @@ export type AssistantConversationSidebarProps = {
   conversations: AssistantConversationSummary[];
   archivedConversations?: AssistantConversationSummary[];
   activeConversationId: string | null;
-  creating?: boolean;
   updatingConversationId?: string | null;
   archivedLoading?: boolean;
-  onCreate: () => void;
   onSelect: (conversationId: string) => void;
   onRename: ConversationRename;
   onArchive: ConversationAction;
@@ -210,10 +208,8 @@ export function AssistantConversationSidebar({
   conversations,
   archivedConversations = [],
   activeConversationId,
-  creating = false,
   updatingConversationId = null,
   archivedLoading = false,
-  onCreate,
   onSelect,
   onRename,
   onArchive,
@@ -288,9 +284,6 @@ export function AssistantConversationSidebar({
         {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
       </Button>
     </div>
-    <Button type="button" variant={collapsed ? "ghost" : "outline"} size={collapsed ? "icon" : "default"} className={cn("mb-2 shrink-0", collapsed ? "h-8 w-8" : "w-full justify-start gap-2")} onClick={onCreate} disabled={creating} aria-label="New chat" title="New chat">
-      <MessageSquarePlus className="h-4 w-4" />{!collapsed ? " New chat" : null}
-    </Button>
     {!collapsed ? <>
     <div className="mb-2 flex items-center justify-between gap-1">
       {selectionMode ? <span className="px-1 text-xs text-muted-foreground">{selectedConversationIds.size} selected</span> : <span className="px-1 text-xs text-muted-foreground">Recent</span>}
@@ -305,7 +298,7 @@ export function AssistantConversationSidebar({
       </Button>
     </div> : null}
     {bulkError ? <p role="status" className="mb-2 px-1 text-xs text-destructive">{bulkError}</p> : null}
-    <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1" data-testid="assistant-conversation-list">
+    <div className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain pr-1" data-testid="assistant-conversation-list">
       {conversations.map((conversation) => <ConversationRow
         key={conversation.id}
         conversation={conversation}

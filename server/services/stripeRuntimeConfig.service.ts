@@ -1,7 +1,7 @@
 import { assertStripeServerConfig, type StripeMode } from "../lib/stripe";
 import { resolveHostedPaymentProvider, type HostedPaymentProvider } from "../../shared/paymentProviderResolution";
-import { getPaymentSettings } from "./payments/paymentProvider.service";
-import { resolveStripeReadiness } from "./stripeReadiness.service";
+import { getLocalCheckoutSettings } from "./payments/paymentProvider.service";
+import { prepareStripeReadiness } from "./stripeReadiness.service";
 
 export type StripeBrowserRuntimeConfig = {
   provider: "stripe";
@@ -91,12 +91,29 @@ export function getStripePlatformBrowserConfig(env: Record<string, string | unde
  * credentials. Callers must establish invoice/portal access before invoking it.
  */
 export async function resolveStripeRuntimeConfig(organizationId: string): Promise<StripeRuntimeConfigResult> {
-  const [paymentSettings, stripeReadiness] = await Promise.all([
-    getPaymentSettings(organizationId),
-    resolveStripeReadiness(organizationId),
-  ]);
+  return (await prepareStripeRuntimeConfig(organizationId)).finish();
+}
 
-  return resolveStripeRuntimeConfigState({ paymentSettings, readiness: stripeReadiness });
+export async function prepareStripeRuntimeConfig(organizationId: string) {
+  const [paymentSettings, readiness] = await Promise.all([
+    getLocalCheckoutSettings(organizationId),
+    prepareStripeReadiness(organizationId),
+  ]);
+  const platform = getStripePlatformBrowserConfig();
+  const selected = selectedCheckoutProvider(paymentSettings).provider === 'stripe';
+  return {
+    local: { platformConfigured: platform.ok, stripeEnabled: paymentSettings.stripeEnabled, stripeSelected: selected,
+      accountLinked: readiness.local.accountLinked, providerVerification: 'not_checked' as const,
+      accountLookupPossible: readiness.needsProbe },
+    finish: async () => resolveStripeRuntimeConfigState({ paymentSettings, readiness: await readiness.finish() }),
+  };
+}
+
+function selectedCheckoutProvider(settings: StripeRuntimeConfigState['paymentSettings']) {
+  const availableProviders: HostedPaymentProvider[] = [];
+  if (settings.stripeEnabled) availableProviders.push('stripe');
+  if (settings.epsReady) availableProviders.push('eps');
+  return resolveHostedPaymentProvider({configuredDefaultProvider: settings.provider, availableProviders});
 }
 
 /** Pure policy boundary for unit coverage of platform and tenant payment state. */
@@ -117,14 +134,7 @@ export function resolveStripeRuntimeConfigState(input: StripeRuntimeConfigState)
     };
   }
 
-  const availableProviders = [
-    input.paymentSettings.stripeEnabled ? "stripe" : null,
-    input.paymentSettings.epsReady ? "eps" : null,
-  ].filter((provider): provider is HostedPaymentProvider => provider === "stripe" || provider === "eps");
-  const resolution = resolveHostedPaymentProvider({
-    configuredDefaultProvider: input.paymentSettings.provider,
-    availableProviders,
-  });
+  const resolution = selectedCheckoutProvider(input.paymentSettings);
   if (resolution.provider !== "stripe") {
     return {
       ok: false,

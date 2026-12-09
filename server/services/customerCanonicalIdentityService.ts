@@ -1,6 +1,8 @@
 import { retireInvoicePaymentSessions, lockInvoicePaymentContext } from './invoicePaymentSession.service';
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db";
+import { withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInvoiceTimestampChange } from './invoiceOperationalDependencies';
 import {
   customerContactImportCompanyRecords,
   customerContactImportContactRecords,
@@ -63,7 +65,7 @@ export class CustomerIdentityConflictError extends Error {
   }
 }
 
-const mergeSelectableFields = [
+export const mergeSelectableFields = [
   "companyName", "displayName", "email", "phone", "website",
   "billingAddress", "billingStreet1", "billingStreet2", "billingCity", "billingState", "billingPostalCode", "billingCountry",
   "shippingAddress", "shippingStreet1", "shippingStreet2", "shippingCity", "shippingState", "shippingPostalCode", "shippingCountry",
@@ -389,7 +391,7 @@ export async function mergeDuplicateCustomers(input: {
     for (const invoice of movedInvoices) {
       await retireInvoicePaymentSessions(tx, { organizationId: input.organizationId, invoiceId: invoice.id, expectedVersion: Number(invoice.invoiceVersion || 1) });
     }
-    counts.invoicesMoved = Number((await tx.update(invoices).set({
+    const updatedInvoices = await tx.update(invoices).set({
       customerId: survivor.id,
       accountingUpdatedAt: sql`case when coalesce(${invoices.qbInvoiceId}, ${invoices.externalAccountingId}, '') = '' then now() else ${invoices.accountingUpdatedAt} end`,
       updatedAt: new Date(),
@@ -397,7 +399,15 @@ export async function mergeDuplicateCustomers(input: {
       accountingApprovedAt: sql`case when coalesce(${invoices.qbInvoiceId}, ${invoices.externalAccountingId}, '') = '' then null else ${invoices.accountingApprovedAt} end`,
       accountingApprovedByUserId: sql`case when coalesce(${invoices.qbInvoiceId}, ${invoices.externalAccountingId}, '') = '' then null else ${invoices.accountingApprovedByUserId} end`,
       accountingApprovalRevokedAt: sql`case when coalesce(${invoices.qbInvoiceId}, ${invoices.externalAccountingId}, '') = '' and ${invoices.accountingApprovedAt} is not null then now() else ${invoices.accountingApprovalRevokedAt} end`,
-    }).where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.customerId, duplicate.id))).returning({ id: invoices.id })).length);
+    }).where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.customerId, duplicate.id))).returning({ id: invoices.id });
+    counts.invoicesMoved = updatedInvoices.length;
+    const movedById = new Map<string, typeof invoices.$inferSelect>(
+      movedInvoices.map((invoice: typeof invoices.$inferSelect) => [invoice.id, invoice] as const));
+    updatedInvoices.forEach((invoice: { id: string }) => {
+      const previous = movedById.get(invoice.id);
+      if (previous) stageInvoiceTimestampChange({ organizationId: input.organizationId, invoiceId: invoice.id,
+        status: previous.status, isHistorical: previous.isHistorical, origin: 'staff' });
+    });
     counts.portalAccessMoved = Number((await tx.update(customerPortalAccess).set({ customerId: survivor.id, updatedAt: new Date() }).where(and(eq(customerPortalAccess.organizationId, input.organizationId), eq(customerPortalAccess.customerId, duplicate.id))).returning({ id: customerPortalAccess.id })).length);
     counts.portalBatchItemsMoved = Number((await tx.update(customerPortalOnboardingBatchItems).set({ customerId: survivor.id, updatedAt: new Date() }).where(and(eq(customerPortalOnboardingBatchItems.organizationId, input.organizationId), eq(customerPortalOnboardingBatchItems.customerId, duplicate.id))).returning({ id: customerPortalOnboardingBatchItems.id })).length);
     counts.productionFolderRefsMoved = Number((await tx.update(customerProductionFolderReferences).set({ customerId: survivor.id, updatedAt: new Date() }).where(and(eq(customerProductionFolderReferences.organizationId, input.organizationId), eq(customerProductionFolderReferences.customerId, duplicate.id))).returning({ id: customerProductionFolderReferences.id })).length);
@@ -566,10 +576,11 @@ export async function mergeDuplicateCustomers(input: {
   });
 }
 
+const defaultMergeReader = db;
 export async function getCustomerMergePreview(input: {
   organizationId: string;
   customerIds: string[];
-}) {
+}, db: Pick<typeof defaultMergeReader,'select'> = defaultMergeReader) {
   const customerIds = Array.from(new Set(input.customerIds.map((id) => id.trim()).filter(Boolean)));
   if (customerIds.length < 2) throw new CustomerIdentityConflictError("MERGE_SELECTION_TOO_SMALL", "Select at least two customers to merge.");
   const rows = await db.select().from(customers).where(and(
@@ -614,7 +625,7 @@ export async function getCustomerMergePreview(input: {
     firstName: customerContacts.firstName,
     lastName: customerContacts.lastName,
     email: customerContacts.email,
-  }).from(customerContactLinks).innerJoin(customerContacts, eq(customerContacts.id, customerContactLinks.contactId)).where(and(
+  }).from(customerContactLinks).innerJoin(customerContacts, and(eq(customerContacts.id, customerContactLinks.contactId),eq(customerContacts.organizationId,input.organizationId))).where(and(
     eq(customerContactLinks.organizationId, input.organizationId),
     inArray(customerContactLinks.customerId, ids),
     eq(customerContactLinks.status, "active"),
@@ -633,11 +644,11 @@ export async function mergeCustomers(input: {
   primaryContactId?: string | null;
   reviewed: boolean;
   reason?: string | null;
-}) {
+}, txContext?: Parameters<Parameters<typeof db.transaction>[0]>[0]) {
   const sourceCustomerIds = Array.from(new Set(input.sourceCustomerIds.map((id) => id.trim()).filter((id) => id && id !== input.survivorCustomerId)));
   if (!input.reviewed) throw new CustomerIdentityConflictError("REVIEW_REQUIRED", "Confirm the reviewed customer merge before it can execute.");
   if (!sourceCustomerIds.length) throw new CustomerIdentityConflictError("MERGE_SELECTION_TOO_SMALL", "Select at least one source customer in addition to the survivor.");
-  const preview = await getCustomerMergePreview({ organizationId: input.organizationId, customerIds: [input.survivorCustomerId, ...sourceCustomerIds] });
+  const preview = await getCustomerMergePreview({ organizationId: input.organizationId, customerIds: [input.survivorCustomerId, ...sourceCustomerIds] }, txContext??db);
   for (const field of Object.keys(preview.conflicts)) {
     const choice = input.fieldChoices[field as MergeSelectableField];
     if (!choice || ![input.survivorCustomerId, ...sourceCustomerIds].includes(choice)) {
@@ -648,7 +659,7 @@ export async function mergeCustomers(input: {
     throw new CustomerIdentityConflictError("PRIMARY_CONTACT_RESOLUTION_REQUIRED", "Choose the primary contact for the surviving customer.", { primaryContacts: preview.primaryContacts });
   }
 
-  return db.transaction(async (tx: any) => {
+  const run = async (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
     const selectedIds = [input.survivorCustomerId, ...sourceCustomerIds];
     const selected = await tx.select().from(customers).where(and(eq(customers.organizationId, input.organizationId), inArray(customers.id, selectedIds))).orderBy(asc(customers.id)).for("update");
     if (selected.length !== selectedIds.length) throw new CustomerIdentityConflictError("CUSTOMER_NOT_FOUND", "Every selected customer must belong to this organization.");
@@ -669,6 +680,13 @@ export async function mergeCustomers(input: {
       patch[field] = (source as any)[field];
     }
     if (Object.keys(patch).length) await tx.update(customers).set({ ...patch, updatedAt: new Date() } as any).where(and(eq(customers.organizationId, input.organizationId), eq(customers.id, survivor.id)));
+    if (input.primaryContactId) {
+      // The unique active-primary constraint is immediate. Normalize before moving
+      // source links; the chosen active survivor link is validated and set below.
+      await tx.update(customerContactLinks).set({isPrimary:false,updatedAt:new Date()}).where(and(
+        eq(customerContactLinks.organizationId,input.organizationId),inArray(customerContactLinks.customerId,selectedIds),
+        eq(customerContactLinks.status,'active'),eq(customerContactLinks.isPrimary,true)));
+    }
     const [operation] = await tx.insert(customerMergeOperations).values({
       organizationId: input.organizationId,
       survivorCustomerId: survivor.id,
@@ -688,7 +706,7 @@ export async function mergeCustomers(input: {
         reviewed: true,
         reason: input.reason ?? null,
         mergeOperationId: operation.id,
-        dbClient: tx,
+        dbClient: tx as unknown as DbClient,
       }));
     }
     const relationshipCounts = results.reduce((total, result) => {
@@ -723,5 +741,6 @@ export async function mergeCustomers(input: {
       newValues: { mergeOperationId: operation.id, sourceCustomerIds, fieldChoices: input.fieldChoices, relationshipCounts, quickBooksResolutions } as any,
     } as any);
     return { success: true, mergeOperationId: operation.id, survivorCustomerId: survivor.id, sourceCustomerIds, fieldChoices: input.fieldChoices, relationshipCounts, quickBooksResolutions };
-  });
+  };
+  return txContext ? run(txContext) : withOperationalEventScope(() => db.transaction(run),{origin:'staff'});
 }

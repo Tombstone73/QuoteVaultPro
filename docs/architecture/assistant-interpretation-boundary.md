@@ -1,0 +1,12 @@
+# Interpretation and authorization in purchasing
+
+| Boundary | Decision for this change |
+|---|---|
+| Business safeguards | Keep native tenant/material identity, gross purchase conversion, financial validation, duplicate detection, stale-review checks and separate human GO. No stock or payment is inferred from a supplier document. |
+| Transport contracts | Keep typed native calls and on-demand `application.operations` schemas. Extract the document as evidence. A separate versioned `propose` input names the native Material, purchase unit, quantity and unit price and cites portions of the original. These are proposed inputs, not printed evidence or a staff correction. |
+| Interpretation | The provider can investigate the authorized catalog candidates before proposing native inputs. The binding checks citations against the owned original and the reviewed Material terms. Addresses and unrelated prose need not match a packaging vocabulary. Keep a prior staff refusal and ask when the line identity, packaging, quantities or conversion are not supported. |
+| Duplicate guidance | Remove prompt instructions prescribing a particular sequence of reads or Material setup steps. The operator chooses authorized tools; it must distinguish partial populations, source facts and inferred meaning. |
+
+`vendorPurchasingBinding.ts` binds the reviewed interpretation to the original and the native material facts and revalidates it at GO. `vendorPurchasingPreparation.ts` checks evidence; the gateway neither creates a material nor applies the purchase. `purchasingCorrectionSupported` remains for changes attributed to staff, including monetary corrections and separate-purchase choices: a model suggestion is not proof that staff supplied a replacement value. Public research can inform a proposal but cannot establish private catalog identity or override the original.
+
+PH records a purchase unit and its inventory conversion, not a universal supplier packaging contract. The gateway does not perform arbitrary changes of quantity or cost. A citation establishes that text is present, not that a model's conclusion is true; the proposed native values remain visible for GO. An order confirmation can support tracking a purchase without establishing the final vendor charge. The native expected-tax provisional flag distinguishes a numeric draft placeholder from stated tax; it does not set an actual cost, record payment, or receive goods.

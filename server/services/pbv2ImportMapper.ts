@@ -27,7 +27,7 @@ import { eq, and, inArray } from "drizzle-orm";
 import { randomUUID } from "crypto";
 import { validateCanonicalProductPublishTarget } from "./products/canonicalProductPublishOperations";
 
-type DbClient = typeof DbType;
+type DbClient = Pick<typeof DbType,'select'|'transaction'>;
 type TxClient = any;
 
 export interface ImportMapperContext {

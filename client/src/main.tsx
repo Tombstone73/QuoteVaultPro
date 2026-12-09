@@ -45,6 +45,14 @@ function installUrlAwareFetch(): void {
 
 installUrlAwareFetch();
 
+// A persisted selection also affects other tabs sharing the login. Never resume
+// a mounted old chat/editor (including one restored from the back/forward cache).
+const scopeKey = 'ph.browser-scope-version';
+function scopeVersion() { try { return localStorage.getItem(scopeKey); } catch { return null; } }
+const initialScopeVersion = scopeVersion();
+window.addEventListener('storage', e => { if (e.key === scopeKey) window.location.replace('/dashboard'); });
+window.addEventListener('pageshow', e => { if (e.persisted && scopeVersion() !== initialScopeVersion) window.location.replace('/dashboard'); });
+
 const container = document.getElementById("root");
 
 if (container) {

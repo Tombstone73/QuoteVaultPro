@@ -14,6 +14,7 @@ import type {
   ProductIntakeSessionStatus,
 } from "../../shared/productIntakeWizardSchemas";
 import { registerCatalogMigrationLabRoutes } from "../routes/catalogMigrationLab.routes";
+import { staffOperationsFor } from '../operations';
 import {
   computeProductIntakeReadiness,
   createDbProductIntakeSessionStore,
@@ -496,6 +497,7 @@ function buildApp(
   };
 
   registerCatalogMigrationLabRoutes(app, {
+    transaction: async work=>work({} as never), // In-memory services injected below; PG suite exercises the real transaction.
     isAuthenticated,
     tenantContext,
     assertInternalUser,
@@ -527,6 +529,19 @@ function buildApp(
   return app;
 }
 
+test('staff wizard start reviews native questions without creating a session or calling a provider', async () => {
+  const sessions = makeMemoryProductIntakeSessionStore();
+  const registry = staffOperationsFor(buildApp({}, sessions));
+  const actor = {organizationId:'org_1',userId:'user_1',organizationRole:'admin',permissions:[]};
+  const input = {request:{sourceType:'text_description',description:'13oz banner with corner grommets and hems. Charge $4 per square foot.'}};
+  const first = await registry.preview('product_intake.start',actor,input);
+  expect(first).toEqual(await registry.preview('product_intake.start',actor,input));
+  expect(first.preview.details.brief).toMatchObject({source:'rule_based_fallback'});
+  expect(first.preview.details.questions).toEqual(expect.any(Array));
+  expect(await sessions.listSessions('org_1')).toEqual([]);
+  await expect(registry.preview('product_intake.start',{...actor,organizationRole:'member'},input)).rejects.toThrow();
+});
+
 describe("Catalog Migration Lab routes", () => {
   test("blocks unauthenticated users", async () => {
     const response = await request(buildApp({ authenticated: false }))
@@ -546,7 +561,7 @@ describe("Catalog Migration Lab routes", () => {
     expect(response.body.success).toBe(false);
   });
 
-  test("allows platform developers", async () => {
+  test("a platform flag on the request without a persisted grant does not authorize analysis", async () => {
     const response = await request(buildApp({ orgRole: "employee", userRole: "employee", isPlatformDeveloper: true }))
       .post("/api/admin/catalog-migration-lab/analyze")
       .send({
@@ -555,9 +570,8 @@ describe("Catalog Migration Lab routes", () => {
         }),
       });
 
-    expect(response.status).toBe(200);
-    expect(response.body.success).toBe(true);
-    expect(response.body.data.counts.totalProducts).toBe(1);
+    expect(response.status).toBe(404);
+    expect(response.body.success).toBe(false);
   });
 
   test("malformed JSON fails safely", async () => {

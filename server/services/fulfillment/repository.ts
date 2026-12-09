@@ -1,3 +1,4 @@
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { createHash } from 'node:crypto';
 import { shipmentDateValue } from '@shared/fulfillmentVerification';
 import type { ShipmentShippingContext } from '@shared/shippingDocuments';
@@ -25,6 +26,7 @@ import {
   fulfillmentReadyQuantities,
   materials,
   orderLineItems,
+  orderStatusPills,
   orders,
   organizations,
   outboundNotifications,
@@ -66,10 +68,16 @@ import { ACTIVE_PRODUCTION_RUN_STATUSES } from '@shared/productionRunLifecycle';
 import { operationalCompletionOrderPatch } from '@shared/orderOperationalStatus';
 import { synchronizeCompletedProductionBulletInTransaction } from '../productionBulletReconciliationService';
 import { configuredStockMaterial, moveFulfillmentStock, readStockAvailability, stockAllocationFits, type StockAvailability } from './stockAvailability';
+import { hasOperationalEventScope, recordOperationalDependency, type OperationalRetentionChange } from '../operationalDependencyEvents';
 
 const SHIP_READY_OVERDUE_HOURS = 48;
 const DEFAULT_PICKUP_RETENTION_DAYS_AFTER_PICKED_UP = 7;
 const PRINT_CONTEXT_EXCLUDED_STATIONS = new Set(['fulfillment', 'prepress', 'design']);
+
+export function stageFulfillmentQueue(orgId: string, orderId: string, retentionChange?: OperationalRetentionChange): void {
+  if (hasOperationalEventScope()) recordOperationalDependency({ organizationId: orgId,
+    dependencies: ['fulfillment.queue'], entityId: orderId, origin: 'staff', retentionChange });
+}
 
 type FulfillmentArtworkDto = FulfillmentDetailDto['lineItems'][number]['artwork'][number];
 
@@ -88,6 +96,20 @@ export type FulfillmentLineEligibilityRecord = {
   projection: FulfillmentLineQuantityProjection;
   stock?: StockAvailability;
 };
+
+export function remainingPackageAllocations(lines: FulfillmentLineEligibilityRecord[], reserved: Map<string, number>) {
+  const materialBalances = new Map<string, number>();
+  // A scarce material shared by two lines must be assigned in the same order in preview and execution.
+  return [...lines].sort((a, b) => a.id.localeCompare(b.id)).flatMap(({ id, orderId, projection, stock }) => {
+    let quantity = Math.min(projection.remainingQuantity, projection.readyWaitingQuantity) - (reserved.get(id) ?? 0);
+    if (stock?.status === 'tracked' && stock.materialId) {
+      const balance = materialBalances.get(stock.materialId) ?? stock.availableQuantity ?? 0;
+      quantity = Math.max(0, Math.min(quantity, balance));
+      materialBalances.set(stock.materialId, balance - quantity);
+    }
+    return projection.requiresFulfillment && quantity > 0 ? [{ orderId, orderLineItemId: id, quantity, stockMaterialId: stock?.materialId ?? null }] : [];
+  });
+}
 
 function toShipAddressKey(order: {
   shipToName: string | null;
@@ -119,7 +141,7 @@ function cleanText(value: unknown): string {
 /** Terminal handoffs consume the operator-confirmed pool in the same line-locked
  * transaction. Capping by Order remaining alone overstates partial readiness. */
 async function consumePhysicalReadyQuantities(runner: Pick<typeof db, 'update'>, orgId: string, quantities: Map<string, number>) {
-  for (const [lineId, quantity] of [...quantities].sort(([left], [right]) => left.localeCompare(right))) {
+  for (const [lineId, quantity] of Array.from(quantities).sort(([left], [right]) => left.localeCompare(right))) {
     await runner.update(fulfillmentReadyQuantities).set({ readyWaitingQuantity: sql`greatest(0, ${fulfillmentReadyQuantities.readyWaitingQuantity} - ${quantity})`, updatedAt: new Date() })
       .where(and(eq(fulfillmentReadyQuantities.organizationId, orgId), eq(fulfillmentReadyQuantities.orderLineItemId, lineId)));
   }
@@ -190,7 +212,7 @@ function toIso(value: unknown): string | null {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
-function getPickupRetentionDaysFromSettings(settings: unknown): number {
+export function getPickupRetentionDaysFromSettings(settings: unknown): number {
   const raw = (settings as any)?.preferences?.fulfillment?.pickupRetentionDaysAfterPickedUp;
   const days = Number(raw);
   if (!Number.isFinite(days) || days < 0) return DEFAULT_PICKUP_RETENTION_DAYS_AFTER_PICKED_UP;
@@ -471,10 +493,11 @@ export class ShipmentRepo {
     return updated || null;
   }
 
-  async lockDraftShipment(orgId: string, shipmentId: string, executor: Pick<DbExecutor, 'select'> = this.dbInstance, trackingOnly = false) {
-    const [shipment] = await executor.select().from(shipments).where(and(
+  async lockDraftShipment(orgId: string, shipmentId: string, executor: Pick<DbExecutor, 'select'> = this.dbInstance, trackingOnly = false, lock = true) {
+    const query = executor.select().from(shipments).where(and(
       eq(shipments.id, shipmentId), eq(shipments.organizationId, orgId),
-    )).for('update').limit(1);
+    ));
+    const [shipment] = await (lock ? query.for('update') : query).limit(1);
     if (!shipment) throw new FulfillmentHttpError(404, 'Shipment not found', 'NOT_FOUND');
     if (shipment.status !== 'DRAFT') throw new FulfillmentHttpError(409, 'Only DRAFT shipments are editable. Completed shipment evidence is immutable.', 'INVALID_STATE');
     const [label] = await executor.select({ id: upsLabelPurchases.id }).from(upsLabelPurchases).where(and(
@@ -562,7 +585,7 @@ export class ShipmentRepo {
    * belongs to the tenant, shipment order set, and (when provided) package. */
   async replaceDraftShipmentItems(orgId: string, shipmentId: string, items: Array<{
     orderId: string; orderLineItemId: string; quantity: number; packageId?: string | null;
-  }>, executor?: DbExecutor) {
+  }>, executor?: DbExecutor, previewOnly = false) {
     const replace = async (tx: DbExecutor) => {
       await this.lockDraftShipment(orgId, shipmentId, tx);
       const [shipment] = await tx.select({ id: shipments.id, repackSourceId: repackSourceSql }).from(shipments).where(and(
@@ -628,6 +651,7 @@ export class ShipmentRepo {
       if (!stockAllocationFits(Array.from(totals, ([id, quantity]) => ({ stock: stockByLine.get(id), quantity })))) {
         return { ok: false as const, code: 'STOCK_UNAVAILABLE', message: 'The shipment allocations exceed the available stock shared by these lines.' };
       }
+      if (previewOnly) return { ok: true as const };
       await tx.delete(shipmentItems).where(and(eq(shipmentItems.organizationId, orgId), eq(shipmentItems.shipmentId, shipmentId)));
       if (items.length) await tx.insert(shipmentItems).values(items.map((item) => ({
         organizationId: orgId, shipmentId, orderId: item.orderId, orderLineItemId: item.orderLineItemId,
@@ -716,12 +740,18 @@ export class ShipmentRepo {
     // Replacements must preserve their exact source evidence.
     if (repack?.sourceId) return 0;
 
+    const additions = (await this.planRemainingPackageAllocations(orgId, shipmentId, scope, tx, true)).map(row => ({ ...row, organizationId: orgId, shipmentId, packageId }));
+    if (additions.length) await tx.insert(shipmentItems).values(additions);
+    return additions.length;
+  }
+
+  async planRemainingPackageAllocations(orgId: string, shipmentId: string, scope: 'initial'|'packed_lines', tx: Pick<DbExecutor,'select'> = this.dbInstance, lock = false) {
     const links = await tx.select({ orderId: shipmentOrders.orderId }).from(shipmentOrders).where(and(
-      eq(shipmentOrders.organizationId, orgId), eq(shipmentOrders.shipmentId, shipmentId),
+        eq(shipmentOrders.organizationId, orgId), eq(shipmentOrders.shipmentId, shipmentId),
     ));
     const orderIds = links.map(link => link.orderId);
-    await this.lockAllocationLines(orgId, orderIds, tx);
-    let lines = await new FulfillmentDashboardRepo(this.dbInstance).listLineEligibility(orgId, { orderIds, lockStock: true }, tx);
+    if (lock) await this.lockAllocationLines(orgId, orderIds, tx);
+    let lines = await new FulfillmentDashboardRepo(this.dbInstance).listLineEligibility(orgId, { orderIds, lockStock: lock }, tx);
     if (scope === 'packed_lines') {
       // Adding a box can split already packed lines. A line with no saved
       // units may have been deliberately omitted, including after a reload.
@@ -733,20 +763,7 @@ export class ShipmentRepo {
     }
     const reserved = await this.listDraftReservationQuantities(orgId, lines.map(line => line.id), undefined, tx);
     // All drafts, including this one, already own their saved quantities.
-    const materialBalances = new Map<string, number>();
-    const additions = lines.flatMap(({ id, orderId, projection, stock }) => {
-      let quantity = Math.min(projection.remainingQuantity, projection.readyWaitingQuantity) - (reserved.get(id) ?? 0);
-      if (stock?.status === 'tracked' && stock.materialId) {
-        const balance = materialBalances.get(stock.materialId) ?? stock.availableQuantity ?? 0;
-        quantity = Math.max(0, Math.min(quantity, balance));
-        materialBalances.set(stock.materialId, balance - quantity);
-      }
-      return projection.requiresFulfillment && quantity > 0
-        ? [{ organizationId: orgId, shipmentId, orderId, orderLineItemId: id, packageId, quantity, stockMaterialId: stock?.materialId ?? null }]
-        : [];
-    });
-    if (additions.length) await tx.insert(shipmentItems).values(additions);
-    return additions.length;
+    return remainingPackageAllocations(lines, reserved);
   }
 
   private async lockAllocationLines(orgId: string, orderIds: string[], tx: Pick<DbExecutor, 'select'>) {
@@ -812,10 +829,8 @@ export class ShipmentRepo {
     return executor ? remove(executor) : this.dbInstance.transaction(tx => remove(tx as any));
   }
 
-  async markShipped(orgId: string, shipmentId: string, actorUserId?: string | null, options: { clientRequestId?: string; requireProductionComplete?: boolean; expectedUpdatedAt?: string } = {}) {
-    let notificationDueAt: Date | null = null;
-    const ship = () => this.dbInstance.transaction(async (tx) => {
-      await tx.execute(sql`
+  private async shippingPlan(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], orgId: string, shipmentId: string, lock: boolean, options: { clientRequestId?: string; requireProductionComplete?: boolean; expectedUpdatedAt?: string }) {
+      if (lock) await tx.execute(sql`
         SELECT ${shipments.id}
         FROM ${shipments}
         WHERE ${shipments.id} = ${shipmentId}
@@ -902,11 +917,12 @@ export class ShipmentRepo {
         }
       }
 
-      const links = await tx.select({ orderId: shipmentOrders.orderId, shippingMethod: orders.shippingMethod,
+      const linksQuery = tx.select({ orderId: shipmentOrders.orderId, shippingMethod: orders.shippingMethod,
         state: orders.state, status: orders.status, canceledAt: orders.canceledAt }).from(shipmentOrders)
         .innerJoin(orders, eq(orders.id, shipmentOrders.orderId)).where(and(
           eq(shipmentOrders.organizationId, orgId), eq(shipmentOrders.shipmentId, shipmentId), eq(orders.organizationId, orgId),
-        )).orderBy(orders.id).for('no key update', { of: orders });
+        )).orderBy(orders.id);
+      const links = await (lock ? linksQuery.for('no key update', { of: orders }) : linksQuery);
       const linkedOrderIds = links.map(link => link.orderId);
       if (links.some(link => isCanceledOrder(link))) throw new FulfillmentHttpError(409, 'Cancelled Orders cannot be marked shipped.', 'ORDER_CANCELLED');
       if (links.some(link => link.shippingMethod === 'pickup')) throw new FulfillmentHttpError(409, 'An Order is currently Pickup. Correct its fulfillment method before shipping.', 'FULFILLMENT_METHOD_MISMATCH');
@@ -921,11 +937,11 @@ export class ShipmentRepo {
       }
 
       const lineItemIds = Array.from(draftByLineItem.keys());
-      if (lineItemIds.length > 0) await tx.execute(sql`SELECT ${orderLineItems.id} FROM ${orderLineItems} WHERE ${inArray(orderLineItems.id, lineItemIds)} ORDER BY ${orderLineItems.id} FOR UPDATE`);
+      if (lock && lineItemIds.length > 0) await tx.execute(sql`SELECT ${orderLineItems.id} FROM ${orderLineItems} WHERE ${inArray(orderLineItems.id, lineItemIds)} ORDER BY ${orderLineItems.id} FOR UPDATE`);
       // Re-read canonical net quantities under the same line locks used by
       // pickup and administrative corrections; draft data is not authority.
       const eligibleLines = await new FulfillmentDashboardRepo(tx as any).listLineEligibility(orgId, {
-        lineItemIds, excludeShipmentId: shipmentId, lockStock: true,
+        lineItemIds, excludeShipmentId: shipmentId, lockStock: lock,
       });
       const byId = new Map(eligibleLines.map(line => [line.id, line]));
       const otherDrafts = eligibleLines.some(line => line.stock)
@@ -958,11 +974,33 @@ export class ShipmentRepo {
       const finalShipDate = shipmentDateValue(shipment.shipDate ?? now);
       // The source reads the final date/context and exact saved allocations in
       // this transaction; failed capture rolls back every shipping write.
-      const carriers = [...new Set(trackingEntries.map(entry => entry.carrier))];
+      const carriers = Array.from(new Set(trackingEntries.map(entry => entry.carrier)));
       const trackingProjection = trackingEntries.length ? {
         carrier: carriers.length === 1 ? carriers[0] : null,
         trackingNumber: trackingEntries.length === 1 ? trackingEntries[0].number : null,
       } : {};
+      return { ok: true as const, plan: { shipment, draftItems, draftByLineItem, eligibleLines, byId, shippingContext, now, finalShipDate, trackingProjection, trackingEntries, packages, linkedOrderIds } };
+  }
+
+  async previewDispatch(orgId: string, shipmentId: string) {
+    const result = await this.shippingPlan(this.dbInstance as unknown as Parameters<Parameters<typeof db.transaction>[0]>[0], orgId, shipmentId, false, {});
+    if (!result.ok) throw new FulfillmentHttpError(result.code === 'NOT_FOUND' ? 404 : 400, result.message, result.code);
+    if (!result.plan) throw new FulfillmentHttpError(409, 'Shipment already dispatched', 'INVALID_STATE');
+    const { shipment, shippingContext, finalShipDate, draftItems, eligibleLines, packages, linkedOrderIds } = result.plan;
+    return { shipmentId, revision: shipment.updatedAt.toISOString(), shippingContext, shipDate: finalShipDate?.toISOString().slice(0,10),
+      carrier: shipment.carrier, trackingNumber: shipment.trackingNumber, packages: [...packages].sort((a,b) => a.id.localeCompare(b.id)),
+      tracking: [...result.plan.trackingEntries].sort((a,b) => a.number.localeCompare(b.number)),
+      allocations: draftItems.map(i => ({ orderId: i.orderId, lineId: i.orderLineItemId, packageId: i.packageId, quantity: i.quantity })).sort((a,b) => `${a.lineId}:${a.packageId}`.localeCompare(`${b.lineId}:${b.packageId}`)),
+      prerequisites: eligibleLines.map(line => ({ lineId: line.id, ready: line.projection.readyWaitingQuantity, remaining: line.projection.remainingQuantity, stock: line.stock ?? null })).sort((a,b) => a.lineId.localeCompare(b.lineId)),
+      operationalCompletion: await Promise.all(linkedOrderIds.map(orderId => new FulfillmentDashboardRepo(this.dbInstance).previewOperationalCompletion(orgId, orderId, result.plan.draftByLineItem))),
+      billingAndClosureOrderIds: shipment.repackSourceId ? [] : linkedOrderIds };
+  }
+
+  async markShipped(orgId: string, shipmentId: string, actorUserId?: string | null, options: { clientRequestId?: string; requireProductionComplete?: boolean; expectedUpdatedAt?: string } = {}) {
+    const ship = () => withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
+      const result = await this.shippingPlan(tx, orgId, shipmentId, true, options);
+      if (!result.ok || !result.plan) return result;
+      const { shipment, draftItems, draftByLineItem, eligibleLines, byId, shippingContext, now, finalShipDate, trackingProjection } = result.plan;
       await tx.update(shipments).set({ shippingContext, shipDate: finalShipDate, ...trackingProjection }).where(and(
         eq(shipments.id, shipmentId), eq(shipments.organizationId, orgId), eq(shipments.status, 'DRAFT'),
       ));
@@ -1010,24 +1048,17 @@ export class ShipmentRepo {
       await consumePhysicalReadyQuantities(tx, orgId, draftByLineItem);
       for (const orderId of affectedOrderIds) {
         await this.syncShipOrderFulfillmentStatus(tx, orgId, orderId);
-        const completion = await new FulfillmentDashboardRepo(tx as any).reconcileOperationalCompletion(orgId, orderId, tx as any, actorUserId);
-        if ('notificationDueAt' in completion && completion.notificationDueAt) notificationDueAt = completion.notificationDueAt;
+        await new FulfillmentDashboardRepo(tx as any).reconcileOperationalCompletion(orgId, orderId, tx as any, actorUserId);
+        stageFulfillmentQueue(orgId, orderId, { kind: 'shipped', entityId: orderId,
+          effectiveAt: updated.shippedAt ? new Date(updated.shippedAt).toISOString() : null });
       }
 
       return { ok: true as const, shipment: updated, repackSourceId: shipment.repackSourceId };
-    });
+    }), { origin: 'staff' });
     // PostgreSQL rolls back a deadlock victim's entire transaction. Retry only
     // that confirmed failure, never validation or an ambiguous commit error.
     for (let attempt = 1; ; attempt += 1) {
-      notificationDueAt = null;
-      try {
-        const result = await ship();
-        if (notificationDueAt) {
-          const { wakeBulkInvoiceEmailQueueWorker } = await import('../invoiceBulkEmailQueue.service');
-          wakeBulkInvoiceEmailQueueWorker();
-        }
-        return result;
-      }
+      try { return await ship(); }
       catch (error) {
         let databaseError: any = error;
         const seen = new Set<unknown>();
@@ -1084,7 +1115,7 @@ export class ShipmentRepo {
    * quantities in a new canonical draft in the same database transaction. */
   async reopenShipmentForShipping(orgId: string, shipmentId: string, actorUserId: string, reason: string,
     verification: Awaited<ReturnType<typeof verifyRepackCarrier>>) {
-    return this.dbInstance.transaction(async tx => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async tx => {
       const runner = tx as unknown as DbExecutor;
       const [source] = await tx.select().from(shipments).where(and(eq(shipments.organizationId, orgId), eq(shipments.id, shipmentId))).for('update');
       if (!source) throw new FulfillmentHttpError(404, 'Shipment not found.', 'NOT_FOUND');
@@ -1092,7 +1123,7 @@ export class ShipmentRepo {
       if (prior?.originalShipmentId === shipmentId) return { replacementShipmentId: prior.replacementShipmentId, replayed: true };
 
       const candidate = await readRepackEvidence(tx, orgId, shipmentId);
-      const orderIds = [...new Set(candidate.items.map(item => item.orderId))].sort();
+      const orderIds = Array.from(new Set(candidate.items.map(item => item.orderId))).sort();
       const primaryOrderId = source.primaryOrderId ?? source.orderId ?? orderIds[0];
       if (!orderIds.includes(primaryOrderId)) throw new FulfillmentHttpError(409, 'The original shipment has no allocation for its primary order. Review the original allocations.', 'REPACK_ALLOCATION_MISMATCH');
       const replacement = await this.createDraftShipment(orgId, {
@@ -1114,7 +1145,7 @@ export class ShipmentRepo {
 
       const dashboard = new FulfillmentDashboardRepo(runner);
       const quantities = sumRepackItems(evidence.items);
-      const lines = await dashboard.listLineEligibility(orgId, { lineItemIds: [...quantities.keys()], lockStock: true });
+      const lines = await dashboard.listLineEligibility(orgId, { lineItemIds: Array.from(quantities.keys()), lockStock: true });
       if (lines.length !== quantities.size || lines.some(line => !line.projection.requiresFulfillment ||
         line.projection.productionCompleteQuantity < line.projection.operationallyFulfilledQuantity ||
         evidence.items.some(item => item.orderLineItemId === line.id && item.orderId !== line.orderId))) {
@@ -1158,7 +1189,7 @@ export class ShipmentRepo {
         }, runner);
         packageIds.set(box.id, created.id);
       }
-      const reversalItems = [...quantities].map(([orderLineItemId, quantity]) => ({ orderLineItemId, quantity }));
+      const reversalItems = Array.from(quantities, ([orderLineItemId, quantity]) => ({ orderLineItemId, quantity }));
       await tx.insert(fulfillmentEvents).values({
         organizationId: orgId, actorUserId, entityType: 'SHIPMENT', entityId: shipmentId, eventType: 'SHIPMENT_REVERSED',
         payloadJson: { sourceType: 'SHIPMENT', sourceId: shipmentId, sourceRetired: true, replacementShipmentId: replacement.id,
@@ -1181,9 +1212,10 @@ export class ShipmentRepo {
         await tx.insert(fulfillmentEvents).values({ organizationId: orgId, actorUserId, entityType: 'ORDER', entityId: order.id,
           eventType: 'FULFILLMENT_TERMINAL_REOPENED', payloadJson: { reason, sourceId: shipmentId, replacementShipmentId: replacement.id,
             remainingQuantity: projection.remainingQuantity, financialClosurePreserved: order.state === 'closed' } });
+        stageFulfillmentQueue(orgId, order.id, { kind: 'shipped', entityId: order.id, effectiveAt: null });
       }
       return { replacementShipmentId: replacement.id, replayed: false };
-    });
+    }), { origin: 'staff' });
   }
 
   /**
@@ -1198,8 +1230,8 @@ export class ShipmentRepo {
     reason: string;
     actorUserId?: string | null;
     clientRequestId?: string | null;
-  }) {
-    return this.dbInstance.transaction(async (tx) => {
+  }, previewOnly = false) {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const requestId = cleanText(input.clientRequestId);
 
       const requested = new Map<string, number>();
@@ -1281,6 +1313,12 @@ export class ShipmentRepo {
       // previously shipped units require a new operator confirmation.
       const readinessBeforeReversal = await new FulfillmentDashboardRepo(tx as unknown as DbExecutor)
         .listLineEligibility(orgId, { lineItemIds: lineIds });
+      if (previewOnly) {
+        const [order] = await tx.select({ state: orders.state, fulfillmentStatus: orders.fulfillmentStatus }).from(orders).where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId)));
+        return { ok: true as const, orderId, pickupTicketId, replayed: false, details: { orderId, order, sourceType: input.sourceType, sourceId: input.sourceId, reason: input.reason,
+          items: Array.from(requested, ([lineId, quantity]) => ({ lineId, quantity, original: sourceByLine.get(lineId)!.quantity, alreadyReversed: reversedByLine.get(lineId) ?? 0,
+            currentReadiness: readinessBeforeReversal.find(line => line.id === lineId)?.projection.readyWaitingQuantity ?? 0 })).sort((a,b) => a.lineId.localeCompare(b.lineId)) } };
+      }
       for (const line of readinessBeforeReversal.filter(line => !line.stock || line.stock.status === 'untracked')) {
         await tx.update(fulfillmentReadyQuantities).set({
           readyWaitingQuantity: line.projection.readyWaitingQuantity, updatedAt: new Date(),
@@ -1301,8 +1339,10 @@ export class ShipmentRepo {
           readinessAfterReversal: 'requires_new_confirmation', readinessBeforeReversal: readinessBeforeReversal.map(line => ({
             orderLineItemId: line.id, readyWaitingQuantity: line.projection.readyWaitingQuantity })) },
       });
+      stageFulfillmentQueue(orgId, orderId, { kind: input.sourceType === 'SHIPMENT' ? 'shipped' : 'pickup',
+        entityId: input.sourceType === 'SHIPMENT' ? orderId : pickupTicketId ?? input.sourceId, effectiveAt: null });
       return { ok: true as const, replayed: false, orderId, pickupTicketId };
-    });
+    }), { origin: 'staff' });
   }
 
   async getShipmentById(orgId: string, shipmentId: string) {
@@ -1472,7 +1512,7 @@ export class PickupRepo {
     },
     actorUserId?: string | null,
   ) {
-    return this.dbInstance.transaction(async (tx) => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const [ticket] = await tx
         .select()
         .from(pickupTickets)
@@ -1535,7 +1575,7 @@ export class PickupRepo {
         .returning();
 
       return { ok: true as const, ticket: updated, notification };
-    });
+    }), { origin: 'staff' });
   }
 
   async updateNotificationSent(orgId: string, notificationId: string, providerMessageId?: string | null) {
@@ -1582,9 +1622,8 @@ export class PickupRepo {
     clientRequestId?: string | null;
     requireProductionComplete?: boolean;
     expectedReadyByLine?: Record<string, number>;
-  }, actorUserId?: string | null) {
-    let notificationDueAt: Date | null = null;
-    const result = await this.dbInstance.transaction(async (tx) => {
+  }, actorUserId?: string | null, previewOnly = false) {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const [ticket] = await tx.select().from(pickupTickets).where(and(
         eq(pickupTickets.id, ticketId), eq(pickupTickets.organizationId, orgId),
       )).limit(1);
@@ -1692,6 +1731,12 @@ export class PickupRepo {
       const settings = orgSettings?.settings as Record<string, any> | null | undefined;
       const timezone = validOrganizationTimezone(settings?.timezone ?? settings?.preferences?.timezone);
       const effectivePickupDate = effectivePickupDateSchema.parse(payload.effectivePickupDate ?? organizationBusinessToday(new Date(), timezone));
+      const allFulfilled = projections.every((projection, index) => !projection.requiresFulfillment || projection.remainingQuantity - (requested.get(lines[index].id) ?? 0) <= 0);
+      if (previewOnly) return { ok: true as const, terminal: allFulfilled, ticket, details: { ticketId, orderId: ticket.orderId, terminal: allFulfilled, effectivePickupDate,
+        operationalCompletion: allFulfilled ? await new FulfillmentDashboardRepo(tx as unknown as DbExecutor).previewOperationalCompletion(orgId,ticket.orderId,requested) : null,
+        notes: payload.notes ?? null, travelerJobIds: (payload.travelerJobIds ?? []).slice().sort(), saveTravelerSnapshot: !travelerJobs.length,
+        items: Array.from(requested, ([orderLineItemId, quantity]) => ({ orderLineItemId, quantity, stock: pickupStock.find(l => l.id === orderLineItemId)?.stock ?? null,
+          remainingBefore: projections[lines.findIndex(l => l.id === orderLineItemId)].remainingQuantity })).sort((a,b) => a.orderLineItemId.localeCompare(b.orderLineItemId)) } };
       const [handoff] = await tx.insert(pickupHandoffs).values({ organizationId: orgId, pickupTicketId: ticketId, orderId: ticket.orderId, handedOffByUserId: safeActorUserId, notes: payload.notes ?? null, effectivePickupDate, clientRequestId: payload.clientRequestId ?? null }).returning();
       await moveFulfillmentStock(tx, orgId, safeActorUserId, pickupStock.flatMap(line => line.stock?.status === 'tracked' && line.stock.materialId
         ? [{ materialId: line.stock.materialId, orderId: line.orderId, quantity: -requested.get(line.id)! }] : []), `Pickup handoff ${handoff.id}`);
@@ -1701,7 +1746,6 @@ export class PickupRepo {
         stockMaterialId: stockByLine.get(orderLineItemId)?.materialId ?? null,
       })));
       const now = new Date();
-      const allFulfilled = projections.every((projection, index) => !projection.requiresFulfillment || projection.remainingQuantity - (requested.get(lines[index].id) ?? 0) <= 0);
       const [updatedTicket] = await tx.update(pickupTickets).set({
         status: allFulfilled ? 'PICKED_UP' : ticket.status, pickedUpAt: allFulfilled ? now : null, updatedAt: now,
       }).where(and(eq(pickupTickets.id, ticketId), eq(pickupTickets.organizationId, orgId))).returning();
@@ -1710,19 +1754,16 @@ export class PickupRepo {
       await tx.insert(fulfillmentEvents).values({ organizationId: orgId, actorUserId: safeActorUserId, entityType: 'PICKUP_TICKET', entityId: ticketId,
         eventType: 'PICKUP_HANDOFF_RECORDED', payloadJson: { handoffId: handoff.id, itemCount: requested.size, terminal: allFulfilled, ...(travelerContext ? { travelerContext: { ...travelerContext, pickupHandoffId: handoff.id } } : {}) } });
       await consumePhysicalReadyQuantities(tx, orgId, requested);
-      const completion = await new FulfillmentDashboardRepo(tx as any).reconcileOperationalCompletion(orgId, ticket.orderId, tx as any, actorUserId);
-      if ('notificationDueAt' in completion) notificationDueAt = completion.notificationDueAt ?? null;
+      await new FulfillmentDashboardRepo(tx as any).reconcileOperationalCompletion(orgId, ticket.orderId, tx as any, actorUserId);
+      stageFulfillmentQueue(orgId, ticket.orderId, allFulfilled
+        ? { kind: 'pickup', entityId: ticket.id, effectiveAt: updatedTicket.pickedUpAt ? new Date(updatedTicket.pickedUpAt).toISOString() : null }
+        : undefined);
       return { ok: true as const, ticket: updatedTicket, handoff, terminal: allFulfilled };
-    });
-    if (notificationDueAt) {
-      const { wakeBulkInvoiceEmailQueueWorker } = await import('../invoiceBulkEmailQueue.service');
-      wakeBulkInvoiceEmailQueueWorker();
-    }
-    return result;
+    }), { origin: 'staff' });
   }
 
   async markPickedUp(orgId: string, ticketId: string, actorUserId?: string | null) {
-    return this.dbInstance.transaction(async (tx) => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const [ticket] = await tx
         .select()
         .from(pickupTickets)
@@ -1766,8 +1807,11 @@ export class PickupRepo {
         })
         .where(and(eq(orders.id, ticket.orderId), eq(orders.organizationId, orgId)));
 
+      stageFulfillmentQueue(orgId, ticket.orderId, { kind: 'pickup', entityId: ticket.id,
+        effectiveAt: updated?.pickedUpAt ? new Date(updated.pickedUpAt).toISOString() : null });
+
       return { ok: true as const, ticket: updated };
-    });
+    }), { origin: 'staff' });
   }
 
   async getTicketByOrder(orgId: string, orderId: string) {
@@ -1820,6 +1864,19 @@ export class PickupRepo {
 }
 
 export class FulfillmentDashboardRepo {
+  async previewOperationalCompletion(orgId: string, orderId: string, quantities: Map<string, number>) {
+    const physical = (await this.listLineEligibility(orgId,{orderIds:[orderId]})).filter(l => l.projection.requiresFulfillment);
+    if (!physical.length || physical.some(l => l.projection.remainingQuantity > (quantities.get(l.id) ?? 0))) return null;
+    if (physical.some(l => l.projection.productionCompleteQuantity < l.projection.orderedQuantity)) throw new FulfillmentHttpError(409,'Complete production before finishing fulfillment.','PRODUCTION_NOT_COMPLETE');
+    await this.assertNoActiveProduction(orgId,orderId,this.dbInstance);
+    const [order] = await this.dbInstance.select({state:orders.state,pill:orders.statusPillId}).from(orders).where(and(eq(orders.organizationId,orgId),eq(orders.id,orderId)));
+    if (!order || !['open','production_complete','closed'].includes(order.state)) throw new FulfillmentHttpError(409,'Order cannot be operationally completed.','OPERATIONAL_COMPLETION_STATE_CONFLICT');
+    const [current] = order.pill ? await this.dbInstance.select({key:orderStatusPills.key}).from(orderStatusPills).where(and(eq(orderStatusPills.organizationId,orgId),eq(orderStatusPills.id,order.pill))) : [];
+    if (current && ['closed','complete'].includes(current.key)) return {orderId,statusPillId:order.pill};
+    const [target] = await this.dbInstance.select({id:orderStatusPills.id}).from(orderStatusPills).where(and(eq(orderStatusPills.organizationId,orgId),eq(orderStatusPills.key,'complete'),eq(orderStatusPills.isActive,true))).limit(1);
+    if (!target) throw new FulfillmentHttpError(409,'Active Complete status pill is unavailable.','COMPLETE_STATUS_PILL_UNAVAILABLE');
+    return {orderId,statusPillId:target.id};
+  }
   constructor(private readonly dbInstance: DbExecutor = db) {}
 
   async getAdministrativeCorrectionPreview(orgId: string, orderId: string) {
@@ -1869,7 +1926,13 @@ export class FulfillmentDashboardRepo {
     return isPickedUpArchivedForRetention(ticket, retentionDays, nowMs);
   }
 
-  private async logPickupAutoArchiveOnce(orgId: string, ticketId: string, retentionDays: number) {
+  async pickupArchiveEvidence(orgId: string, ticketId: string, lock = false) {
+    const query = this.dbInstance.select({ id: pickupTickets.id, status: pickupTickets.status, pickedUpAt: pickupTickets.pickedUpAt }).from(pickupTickets)
+      .where(and(eq(pickupTickets.organizationId, orgId), eq(pickupTickets.id, ticketId))).limit(1);
+    const [ticket] = await (lock ? query.for('update') : query);
+    if (!ticket) throw new FulfillmentHttpError(404, 'Pickup ticket not found', 'NOT_FOUND');
+    const retentionDays = await this.getPickupRetentionDays(orgId);
+    if (!this.isPickedUpTicketArchived(ticket, retentionDays)) throw new FulfillmentHttpError(409, 'This pickup has not reached archive retention.', 'PICKUP_RETENTION_NOT_DUE');
     const [existing] = await this.dbInstance
       .select({ id: fulfillmentEvents.id })
       .from(fulfillmentEvents)
@@ -1881,11 +1944,16 @@ export class FulfillmentDashboardRepo {
       ))
       .limit(1);
 
-    if (existing) return;
+    return { ticketId, retentionDays, pickedUpAt: ticket.pickedUpAt?.toISOString(), recorded: !!existing };
+  }
+
+  async recordPickupArchive(orgId: string, ticketId: string, actorUserId: string) {
+    const { retentionDays, recorded } = await this.pickupArchiveEvidence(orgId, ticketId, true);
+    if (recorded) return { ticketId, replayed: true };
 
     await this.dbInstance.insert(fulfillmentEvents).values({
       organizationId: orgId,
-      actorUserId: null,
+      actorUserId,
       entityType: 'PICKUP_TICKET',
       entityId: ticketId,
       eventType: 'FULFILLMENT_AUTO_ARCHIVED',
@@ -1894,6 +1962,7 @@ export class FulfillmentDashboardRepo {
         retentionDays,
       },
     });
+    return { ticketId, replayed: false };
   }
 
   async listLineEligibility(orgId: string, input: {
@@ -2029,7 +2098,7 @@ export class FulfillmentDashboardRepo {
    * Fulfillment station visibility already follows these net quantities; retain
    * its ownership/history so a supported reversal can make remaining work visible.
    */
-  async reconcileOperationalCompletion(orgId: string, orderId: string, executor: DbExecutor, actorUserId?: string | null) {
+  async reconcileOperationalCompletion(orgId: string, orderId: string, executor: DbExecutor, actorUserId?: string | null, previewOnly = false) {
     const [order] = await executor.select({ state: orders.state, status: orders.status, canonicalState: orders.canonicalState,
       fulfillmentStatus: orders.fulfillmentStatus, routingTarget: orders.routingTarget, canceledAt: orders.canceledAt,
     }).from(orders).where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId)))
@@ -2055,6 +2124,7 @@ export class FulfillmentDashboardRepo {
       : order.fulfillmentStatus === 'delivered' || physical.some(line => line.projection.pickedUpQuantity > 0 || line.projection.administrativelyReconciledQuantity > 0)
         ? 'delivered' : 'shipped';
     const patch = { ...operationalCompletionOrderPatch(order), fulfillmentStatus, routingTarget: null };
+    if (previewOnly) return {complete:true as const,order:{...order,...patch}};
     if ((order.state !== 'closed' && (order.state !== 'production_complete' || order.status !== 'operationally_complete' || order.canonicalState !== 'completed')) ||
         order.routingTarget !== null || order.fulfillmentStatus !== fulfillmentStatus) {
       await executor.update(orders).set({ ...patch, updatedAt: new Date().toISOString() })
@@ -2065,11 +2135,12 @@ export class FulfillmentDashboardRepo {
         payloadJson: { previousState: order.state, previousStatus: order.status, fulfillmentStatus,
           source: 'canonical_fulfillment_quantities', financialStateChanged: false },
       });
+      stageFulfillmentQueue(orgId, orderId);
     }
-    const completion = await synchronizeCompletedProductionBulletInTransaction(executor, {
+    await synchronizeCompletedProductionBulletInTransaction(executor, {
       organizationId: orgId, orderId, actorUserId, reason: 'Canonical fulfillment completed the Order', source: 'fulfillment_completion',
     });
-    return { complete: true as const, order: { ...order, ...patch }, notificationDueAt: 'notificationDueAt' in completion ? completion.notificationDueAt ?? null : null };
+    return { complete: true as const, order: { ...order, ...patch } };
   }
 
   /**
@@ -2245,7 +2316,7 @@ export class FulfillmentDashboardRepo {
       options.stockConfirmation ? 'operator_stock_confirmation' : 'operator_physical_confirmation', options));
   }
 
-  async adjustReadyQuantitiesInTransaction(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], orgId: string, orderId: string, items: Array<{ orderLineItemId: string; quantityDelta: number }>, actorUserId: string, reason: string, source = 'operator_physical_confirmation', options: ReadyAdjustmentOptions = {}) {
+  async adjustReadyQuantitiesInTransaction(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], orgId: string, orderId: string, items: Array<{ orderLineItemId: string; quantityDelta: number }>, actorUserId: string, reason: string, source = 'operator_physical_confirmation', options: ReadyAdjustmentOptions = {}, previewOnly = false) {
       if (reason.trim().length < 10 || reason.trim().length > 500) return {
         ok: false as const, code: 'READY_REASON_REQUIRED', message: 'Explain the physical-readiness confirmation or correction.' };
       const [order] = await tx.select({
@@ -2264,26 +2335,26 @@ export class FulfillmentDashboardRepo {
         return { ok: false as const, code: 'INVALID_READY_ITEMS', message: 'Readiness adjustments require non-zero integer quantities.' };
       }
 
-      await tx.execute(sql`SELECT ${orderLineItems.id} FROM ${orderLineItems} WHERE ${orderLineItems.orderId} = ${orderId} ORDER BY ${orderLineItems.id} FOR UPDATE`);
+      if (!previewOnly) await tx.execute(sql`SELECT ${orderLineItems.id} FROM ${orderLineItems} WHERE ${orderLineItems.orderId} = ${orderId} ORDER BY ${orderLineItems.id} FOR UPDATE`);
       if (options.clientRequestId) {
         const [replay] = await tx.select().from(fulfillmentEvents).where(and(eq(fulfillmentEvents.organizationId, orgId), eq(fulfillmentEvents.entityId, orderId),
           eq(fulfillmentEvents.eventType, 'FULFILLMENT_READY'), sql`${fulfillmentEvents.payloadJson}->>'clientRequestId' = ${options.clientRequestId}`)).limit(1);
         if (replay) return { ok: true as const, shippingMethod: order.shippingMethod, replayed: true };
       }
       const eligibility = await this.listLineEligibility(orgId, { orderIds: [orderId] }, tx);
-      for (const [lineId, delta] of requested) {
+      for (const [lineId, delta] of Array.from(requested)) {
         const line = eligibility.find(entry => entry.id === lineId);
         const projection = line?.projection;
         if (options.stockConfirmation && (line?.stock?.status !== 'untracked' || delta <= 0)) return {
           ok: false as const, code: 'STOCK_CONFIRMATION_UNAVAILABLE', message: 'Physical confirmation is only available for untracked stock. Use Inventory to reconcile tracked quantities.' };
         if (line?.stock && line.stock.status !== 'untracked') return {
           ok: false as const, code: 'STOCK_INVENTORY_MANAGED', message: 'Stock readiness comes from Inventory. Reconcile tracked quantities in Inventory.' };
-        if (options.requireProductionComplete) {
-          if (options.expectedReadyByLine && projection?.readyWaitingQuantity !== options.expectedReadyByLine[lineId]) return {
-            ok: false as const, code: 'READINESS_CHANGED', message: 'Ready quantities changed after review. Preview the bulk action again.' };
-          if (!projection?.requiresFulfillment || delta > projection.productionCompleteQuantity - projection.operationallyFulfilledQuantity - projection.readyWaitingQuantity) {
-            return { ok: false as const, code: 'PRODUCTION_NOT_COMPLETE', message: 'Resolve production completion before marking these units ready.' };
-          }
+        // A reviewed physical inspection opts into CAS independently of the
+        // production-completion guard; ordinary DEV stock policy stays intact.
+        if (options.expectedReadyByLine && projection?.readyWaitingQuantity !== options.expectedReadyByLine[lineId]) return {
+          ok: false as const, code: 'READINESS_CHANGED', message: 'Ready quantities changed after review. Preview the bulk action again.' };
+        if (options.requireProductionComplete && (!projection?.requiresFulfillment || delta > projection.productionCompleteQuantity - projection.operationallyFulfilledQuantity - projection.readyWaitingQuantity)) {
+          return { ok: false as const, code: 'PRODUCTION_NOT_COMPLETE', message: 'Resolve production completion before marking these units ready.' };
         }
       }
       const lines = await tx.select({ id: orderLineItems.id, quantity: orderLineItems.quantity,
@@ -2339,6 +2410,7 @@ export class FulfillmentDashboardRepo {
       const safeActorUserId = await resolveExistingActorUserId(tx, actorUserId);
       if (options.stockConfirmation && !safeActorUserId) return {
         ok: false as const, code: 'STOCK_ACTOR_REQUIRED', message: 'An identified staff member is required to confirm physical stock.' };
+      if (previewOnly) return { ok: true as const, adjustments };
       const now = new Date();
       for (const { lineItemId, next } of adjustments) {
         await tx.insert(fulfillmentReadyQuantities).values({
@@ -2603,9 +2675,6 @@ export class FulfillmentDashboardRepo {
             ? 'PARTIALLY_PICKED_UP'
             : quantitySummary.status;
         const isArchivedPickup = ticket ? this.isPickedUpTicketArchived(ticket, pickupRetentionDays, nowMs) : false;
-        if (isArchivedPickup && ticket?.id) {
-          await this.logPickupAutoArchiveOnce(orgId, ticket.id, pickupRetentionDays);
-        }
         if (!filters.showArchived && isArchivedPickup) continue;
         const readySince = (ticket?.readyAt as Date | null)?.toISOString?.() || null;
         const row: QueueRowDto = {
@@ -3088,7 +3157,7 @@ export class FulfillmentDashboardRepo {
     });
   }
 
-  async updateChecklistItem(orgId: string, orderId: string, lineItemId: string, input: {
+  async planChecklistItem(orgId: string, orderId: string, lineItemId: string, input: {
     checked: boolean;
     fulfilledQuantity?: number;
     notes?: string | null;
@@ -3099,7 +3168,7 @@ export class FulfillmentDashboardRepo {
      * used only after service-level physical-line preflight.
      */
     administrativeReconciliation?: boolean;
-  }, actorUserId?: string | null) {
+  }) {
     const [lineItem] = await this.dbInstance
       .select({ id: orderLineItems.id, quantity: orderLineItems.quantity, workflowState: orderLineItems.workflowState, lifecycleStatus: orderLineItems.status })
       .from(orderLineItems)
@@ -3134,8 +3203,14 @@ export class FulfillmentDashboardRepo {
       return { ok: false as const, code: 'PRODUCTION_NOT_COMPLETE', message: 'This line item has no production-ready quantity available for verification.' };
     }
 
-    await this.ensureChecklistItemsForOrder(orgId, orderId);
+    return { ok: true as const, lineItem, fulfilledQuantity, maxVerifiable, minimumVerified };
+  }
 
+  async updateChecklistItem(orgId: string, orderId: string, lineItemId: string, input: Parameters<FulfillmentDashboardRepo['planChecklistItem']>[3], actorUserId?: string | null) {
+    const plan = await this.planChecklistItem(orgId, orderId, lineItemId, input);
+    if (!plan.ok) return plan;
+    const { lineItem, fulfilledQuantity } = plan;
+    await this.ensureChecklistItemsForOrder(orgId, orderId);
     const now = new Date();
     const safeActorUserId = await resolveExistingActorUserId(this.dbInstance, actorUserId);
     const [updated] = await this.dbInstance
@@ -3185,6 +3260,7 @@ export class FulfillmentDashboardRepo {
         canceledAt: orders.canceledAt,
         routingTarget: orders.routingTarget,
         shippingMethod: orders.shippingMethod,
+        fulfillmentStatus: orders.fulfillmentStatus,
       })
       .from(orders)
       .where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId)))
@@ -3195,7 +3271,7 @@ export class FulfillmentDashboardRepo {
       return { ok: false as const, code: 'INVALID_STATE', message: 'Order is not ready for fulfillment' };
     }
 
-    await this.dbInstance.transaction(async (tx) => {
+    await withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const safeActorUserId = await resolveExistingActorUserId(tx, actorUserId);
       await tx
         .update(orders)
@@ -3210,7 +3286,7 @@ export class FulfillmentDashboardRepo {
         eventType: 'FULFILLMENT_READY',
         payloadJson: { fulfillmentStatus: 'packed' },
       });
-    });
+    }), { origin: 'staff' });
 
     return { ok: true as const };
   }
@@ -3221,7 +3297,7 @@ export class FulfillmentDashboardRepo {
       return { ok: false as const, code: 'REASON_REQUIRED', message: 'Reason is required to revert fulfillment status' };
     }
 
-    return this.dbInstance.transaction(async (tx) => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const [order] = await tx
         .select({
           id: orders.id,
@@ -3317,7 +3393,7 @@ export class FulfillmentDashboardRepo {
       });
 
       return { ok: true as const, previousStatus: transition.previousStatus, newStatus: transition.newStatus };
-    });
+    }), { origin: 'staff' });
   }
 
   async updatePickupHistoryNote(orgId: string, orderId: string, handoffId: string, note: string, actorUserId?: string | null) {
@@ -3343,7 +3419,7 @@ export class FulfillmentDashboardRepo {
     return { ok: true as const };
   }
 
-  async updatePickupDetails(orgId: string, orderId: string, handoffId: string, payload: { effectivePickupDate?: string; note?: string }, actorUserId?: string | null) {
+  async updatePickupDetails(orgId: string, orderId: string, handoffId: string, payload: { effectivePickupDate?: string; note?: string }, actorUserId?: string | null, previewOnly = false) {
     return this.dbInstance.transaction(async (tx) => {
       await tx.execute(sql`SELECT ${pickupHandoffs.id} FROM ${pickupHandoffs} WHERE ${pickupHandoffs.id} = ${handoffId} AND ${pickupHandoffs.organizationId} = ${orgId} AND ${pickupHandoffs.orderId} = ${orderId} FOR UPDATE`);
       const [handoff] = await tx.select({
@@ -3366,6 +3442,7 @@ export class FulfillmentDashboardRepo {
         && event.payloadJson?.pickupHandoffId === handoffId && typeof event.payloadJson?.note === 'string');
       const previousNote = priorNoteEvent ? String(priorNoteEvent.payloadJson.note) : handoff.notes ?? '';
       const nextNote = payload.note === undefined ? previousNote : fulfillmentHistoryNoteSchema.parse({ note: payload.note }).note;
+      if (previewOnly) return {ok:true as const,details:{orderId,handoffId,previousDate,nextDate,previousNote,nextNote}};
       if (nextDate === previousDate && nextNote === previousNote) return { ok: true as const };
       const safeActorUserId = await resolveExistingActorUserId(tx, actorUserId);
       await tx.update(pickupHandoffs).set({
@@ -3509,7 +3586,10 @@ export class FulfillmentDashboardRepo {
     for (const [lineItemId, resolution] of Array.from(artworkResolutions.entries())) {
       for (const artwork of resolveProductionArtworkReferences(resolution)) {
         const projected = projectedArtworkById.get(artwork.id);
-        if (projected) pushArtwork(artworkByLineItemId, lineItemId, projected, artworkSeen);
+        if (projected) {
+          const canonical = resolution.artwork.find((record: {relationshipId:string;supersedesArtworkId:string|null}) => record.relationshipId === (artwork.relationshipId ?? artwork.id));
+          pushArtwork(artworkByLineItemId, lineItemId, {...projected, supersedesArtworkId: canonical?.supersedesArtworkId ?? null}, artworkSeen);
+        }
       }
     }
 
@@ -3807,6 +3887,8 @@ export class FulfillmentDashboardRepo {
     return this.dbInstance
       .select({
         id: orders.id,
+        carrier: orders.carrier,
+        orderNumber: orders.orderNumber,
         shippingMethod: orders.shippingMethod,
         state: orders.state,
         status: orders.status,

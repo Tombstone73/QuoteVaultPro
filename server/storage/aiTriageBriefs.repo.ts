@@ -134,6 +134,7 @@ export function toAiTriageBriefDto(row: FeedbackAiTriageBrief): AiTriageBriefDto
 }
 
 export class DrizzleAiTriageBriefsRepository implements AiTriageBriefsRepository {
+  constructor(private readonly connection: typeof db | import("../operations").StaffOperationTransaction = db) {}
   async listReportsForBrief(orgId: string, filters: TriageBriefFilters): Promise<TriageBriefReportRow[]> {
     // Normal triage briefs are active-planning artifacts only:
     // open = active, in_review = active/evaluating. resolved/closed require a
@@ -154,7 +155,7 @@ export class DrizzleAiTriageBriefsRepository implements AiTriageBriefsRepository
       conditions.push(eq(bugReports.type, filters.type));
     }
 
-    const rows = await db
+    const rows = await this.connection
       .select({
         id: bugReports.id,
         referenceNumber: bugReports.referenceNumber,
@@ -181,7 +182,7 @@ export class DrizzleAiTriageBriefsRepository implements AiTriageBriefsRepository
   }
 
   async listBriefs(orgId: string, limit: number): Promise<FeedbackAiTriageBrief[]> {
-    return db
+    return this.connection
       .select()
       .from(feedbackAiTriageBriefs)
       .where(eq(feedbackAiTriageBriefs.orgId, orgId))
@@ -190,7 +191,7 @@ export class DrizzleAiTriageBriefsRepository implements AiTriageBriefsRepository
   }
 
   async getBriefById(orgId: string, briefId: string): Promise<FeedbackAiTriageBrief | null> {
-    const [row] = await db
+    const [row] = await this.connection
       .select()
       .from(feedbackAiTriageBriefs)
       .where(and(eq(feedbackAiTriageBriefs.orgId, orgId), eq(feedbackAiTriageBriefs.id, briefId)))
@@ -199,7 +200,7 @@ export class DrizzleAiTriageBriefsRepository implements AiTriageBriefsRepository
   }
 
   async createPendingBrief(input: CreatePendingTriageBriefInput): Promise<FeedbackAiTriageBrief> {
-    const [row] = await db
+    const [row] = await this.connection
       .insert(feedbackAiTriageBriefs)
       .values({
         orgId: input.orgId,
@@ -215,7 +216,7 @@ export class DrizzleAiTriageBriefsRepository implements AiTriageBriefsRepository
   }
 
   async markProcessing(orgId: string, briefId: string, provider: string, model: string, mode: string): Promise<FeedbackAiTriageBrief | null> {
-    const [updated] = await db
+    const [updated] = await this.connection
       .update(feedbackAiTriageBriefs)
       .set({
         status: "processing",
@@ -240,7 +241,7 @@ export class DrizzleAiTriageBriefsRepository implements AiTriageBriefsRepository
       ...input.result.topWorkflowRisks,
       ...input.result.topRevenueRisks,
     ];
-    const [updated] = await db
+    const [updated] = await this.connection
       .update(feedbackAiTriageBriefs)
       .set({
         status: "completed",
@@ -270,7 +271,7 @@ export class DrizzleAiTriageBriefsRepository implements AiTriageBriefsRepository
   }
 
   async failBrief(input: FailTriageBriefInput): Promise<FeedbackAiTriageBrief | null> {
-    const [updated] = await db
+    const [updated] = await this.connection
       .update(feedbackAiTriageBriefs)
       .set({
         status: "failed",
@@ -293,7 +294,7 @@ export class DrizzleAiTriageBriefsRepository implements AiTriageBriefsRepository
   }
 
   async recoverStaleActiveBriefs(orgId: string, staleBefore: Date, reason: string): Promise<FeedbackAiTriageBrief[]> {
-    return db
+    return this.connection
       .update(feedbackAiTriageBriefs)
       .set({
         status: "failed",
@@ -324,7 +325,7 @@ export class DrizzleAiTriageBriefsRepository implements AiTriageBriefsRepository
   }
 
   async createAuditLog(input: AuditTriageBriefInput): Promise<void> {
-    await db.insert(auditLogs).values({
+    await this.connection.insert(auditLogs).values({
       organizationId: input.orgId,
       userId: input.userId ?? undefined,
       userName: input.userEmail,

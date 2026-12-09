@@ -1,10 +1,20 @@
 import { afterEach, describe, expect, jest, test } from "@jest/globals";
-import { PublicWebResearchClient, createPublicWebResearchTools, containsHighRiskEgress, pinnedPublicLookup, availablePublicWebResearchTools } from "../services/assistant/publicWebResearch";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+
+const httpsRequest = jest.fn();
+jest.unstable_mockModule("node:https", () => ({ request: httpsRequest }));
+const { PublicWebResearchClient, createPublicWebResearchTools, containsHighRiskEgress, pinnedPublicLookup, availablePublicWebResearchTools } = await import("../services/assistant/publicWebResearch");
 
 const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 const context: any = { scope: { organizationId: "org_a", userId: "user_a" }, actor: { userId: "user_a", email: null }, permissions: ["assistant.internal_staff"], context: {}, correlationId: "c", goal: "research" };
 
 describe("public web research boundary", () => {
+  test("advertises the actual required inputs for independent URL reading and public search", () => {
+    const [search, open] = createPublicWebResearchTools();
+    expect(open.inputSchema).toMatchObject({ required: ["url"], properties: { url: { maxLength: 2000 } }, additionalProperties: false });
+    expect(search.inputSchema).toMatchObject({ required: ["query"], properties: { query: { maxLength: 300 }, limit: { maximum: 8 } }, additionalProperties: false });
+  });
   test.each(["93.184.216.34", "2606:4700:4700::1111"])("DNS pinning handles Node single/all lookup contracts without resolving again: %s", address => {
     const lookup = pinnedPublicLookup(address);
     const callback = jest.fn();
@@ -39,10 +49,39 @@ describe("public web research boundary", () => {
     await expect(client.open("https://example.test/")).resolves.toMatchObject({ domain: "example.test", title: "Example", text: "Example Hello", truncated: false });
   });
 
+  test.each([
+    ["market.test", "Desktop Label Printer", "Offer: $49.95", "script"],
+    ["observatory.test", "Field Bulletin", "Rainfall: 12 mm", "style"],
+  ])("keeps evidence and stops an oversized HTML stream from %s", async (host, title, evidence, hiddenTag) => {
+    const response = Object.assign(new PassThrough(), { statusCode: 200, headers: { "content-type": "text/html" } });
+    const events = new EventEmitter();
+    const request = Object.assign(events, {
+      setTimeout: jest.fn(),
+      destroy: (error?: Error) => { response.destroy(); if (error) events.emit("error", error); },
+      end: () => {
+        response.write(`<title>${title}</title>`.padEnd(999_900));
+        response.write(`<p>${evidence}</p><${hiddenTag}>` + "hidden".repeat(100) + `</${hiddenTag}><p>Outside the byte budget</p>`);
+        // No EOF: the reader must release the connection itself.
+      },
+    });
+    httpsRequest.mockImplementationOnce((_url, _options, receive: any) => { receive(response); return request; });
+    await expect(new PublicWebResearchClient(publicLookup).open(`https://${host}/`)).resolves.toMatchObject({
+      domain: host, title, text: `${title} ${evidence}`, truncated: true,
+    });
+    expect(response.destroyed).toBe(true);
+    expect(request.setTimeout).toHaveBeenCalledWith(8_000, expect.any(Function));
+  });
+
   test("search tool never accepts obvious private egress payloads and open is a semantic observation", async () => {
     const [search, open] = createPublicWebResearchTools(new PublicWebResearchClient(publicLookup, async () => ({ statusCode: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("Public facts") })));
     await expect(search.execute({ arguments: { query: "customer@example.com invoices" }, context })).resolves.toMatchObject({ status: "rejected" });
     await expect(open.execute({ arguments: { url: "https://example.test/" }, context })).resolves.toMatchObject({ status: "succeeded", result: { data: { sourceType: "public_web", text: "Public facts" } } });
+  });
+  test.each(["customer", "contact", "invoice"])("keeps investigation %s labels out of external research", async type => {
+    const scoped = { ...context, analysisObservations: [{ toolName: "investigation.search", data: { matches: [{ resource: { type, label: "Synthetic Private Identity" } }] } }] };
+    for (const [tool, args] of [[0, { query: "Synthetic Private Identity" }], [1, { url: "https://example.test/Synthetic%20Private%20Identity" }]] as const) {
+      expect((await createPublicWebResearchTools()[tool].execute({ arguments: args, context: scoped })).status).toBe("rejected");
+    }
   });
 });
 

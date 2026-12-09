@@ -11,6 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
 import type { AiCapabilitiesDto, AiMode, AiProvider, SafeAiSettingsDto } from "@shared/aiFoundationContracts";
+import { ChatGptExternalConnectionCard } from "@/components/settings/ChatGptExternalConnectionCard";
 
 export type AiSettingsDraft = {
   mode: AiMode;
@@ -135,6 +136,7 @@ export default function AiSettingsPage() {
 
   return (
     <div className="space-y-6">
+      <ChatGptExternalConnectionCard />
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">

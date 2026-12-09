@@ -3,6 +3,11 @@ import { auditLogs, invoices } from '@shared/schema';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { BILLING_OWNERSHIP_REVIEW_MESSAGE, type BillingOwnershipReview } from '@shared/billingOwnershipReview';
 import { db } from '../db';
+import { z } from 'zod';
+import { createHash } from 'node:crypto';
+import { defineStaffProtected, defineStaffRead, type StaffOperationTransaction } from '../operations';
+import { withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInvoiceTransition } from './invoiceOperationalDependencies';
 import { lockInvoicePaymentContext } from './invoicePaymentSession.service';
 
 export class BillingOwnershipReviewError extends Error {
@@ -39,10 +44,10 @@ export function withBillingOwnershipSyncGuard<T>(organizationId: string, invoice
   });
 }
 
-export async function acknowledgeBillingOwnershipReview(input: { organizationId: string; invoiceId: string; overrideId: string; actorUserId: string; actorOrgRole: string; reason: string; confirmed: boolean }) {
+export async function acknowledgeBillingOwnershipReview(input: { organizationId: string; invoiceId: string; overrideId: string; actorUserId: string; actorOrgRole: string; reason: string; confirmed: boolean }, transaction?: StaffOperationTransaction) {
   requireBillingOwnershipReviewer(input.actorOrgRole);
   if (input.confirmed !== true || !input.reason?.trim()) throw new BillingOwnershipReviewError('Confirm QuickBooks was manually corrected and provide a reconciliation note.', 400);
-  return db.transaction(async tx => {
+  const acknowledge = async (tx: StaffOperationTransaction) => {
     await lockInvoicePaymentContext(tx, input.organizationId, [input.invoiceId]);
     const [invoice] = await tx.select().from(invoices).where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.id, input.invoiceId))).for('update');
     if (!invoice) throw new BillingOwnershipReviewError('Invoice not found.', 404);
@@ -53,7 +58,43 @@ export async function acknowledgeBillingOwnershipReview(input: { organizationId:
       actionType: 'invoice_billing_ownership_reconciled', description: 'Staff acknowledged that QuickBooks billing ownership was manually corrected. Accounting approval is still required.',
       newValues: { overrideId: hold.id, reason: input.reason.trim(), customerId: invoice.customerId, contactId: invoice.contactId, acknowledgedAt: new Date().toISOString() } });
     // Keep approval revoked and provider evidence intact. This never queues a send.
-    await tx.update(invoices).set({ qbSyncStatus: 'needs_resync', qbLastError: null, syncError: null, updatedAt: new Date() })
-      .where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.id, invoice.id)));
-  });
+    const [updated] = await tx.update(invoices).set({ qbSyncStatus: 'needs_resync', qbLastError: null, syncError: null, updatedAt: new Date() })
+      .where(and(eq(invoices.organizationId, input.organizationId), eq(invoices.id, invoice.id))).returning();
+    stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: invoice.id,
+      previous: invoice, next: updated, origin: 'staff' });
+  };
+  return transaction ? acknowledge(transaction) : withOperationalEventScope(() => db.transaction(acknowledge), { origin: 'staff' });
 }
+
+const invoiceTarget = z.object({ invoiceId: z.string().min(1).max(128) }).strict();
+async function reviewState(organizationId: string, invoiceId: string, tx?: StaffOperationTransaction) {
+  if (tx) await lockInvoicePaymentContext(tx, organizationId, [invoiceId]);
+  const [invoice] = await (tx ?? db).select({ id: invoices.id, version: invoices.invoiceVersion, number: invoices.invoiceNumber,
+    customerId: invoices.customerId, contactId: invoices.contactId, syncStatus: invoices.qbSyncStatus,
+  }).from(invoices).where(and(eq(invoices.organizationId, organizationId), eq(invoices.id, invoiceId))).limit(1);
+  if (!invoice) throw new BillingOwnershipReviewError('Invoice not found.', 404);
+  return { invoice, hold: await getBillingOwnershipReview(organizationId, invoiceId, tx) };
+}
+
+export const invoiceOwnershipReview = defineStaffRead({
+  id: 'accounting.invoiceOwnershipReview', description: 'Read the current accounting ownership hold for an invoice.',
+  transports: [{ method: 'GET', path: '/api/invoices/:id/billing-ownership-review' }], input: invoiceTarget,
+  available: () => true, authorize: () => {},
+  read: async (actor, { invoiceId }) => ({ hold: (await reviewState(actor.organizationId, invoiceId)).hold }),
+});
+
+export const resolveInvoiceOwnershipReview = defineStaffProtected({
+  id: 'accounting.resolveInvoiceOwnershipReview', version: '1', description: 'Acknowledge manual accounting correction of a specific invoice ownership hold.',
+  transports: [{ method: 'POST', path: '/api/invoices/:id/billing-ownership-review/resolve' }],
+  input: invoiceTarget.extend({ confirmed: z.literal(true), overrideId: z.string().min(1).max(128), reason: z.string().trim().min(1).max(2000) }),
+  effects: ['Audit the manual correction', 'Mark invoice as needing resync without approving or queueing it'],
+  available: actor => hasAdminOrOwnerOperationalRole(actor.organizationRole), authorize: () => {},
+  authorizeReceipt: async (actor, { invoiceId }, tx) => { await reviewState(actor.organizationId, invoiceId, tx); },
+  async preview(actor, input, tx) {
+    const { invoice, hold } = await reviewState(actor.organizationId, input.invoiceId, tx);
+    if (!hold || hold.id !== input.overrideId) throw new BillingOwnershipReviewError('Accounting review changed. Reload before acknowledging it.');
+    const details = { ...invoice, overrideId: hold.id, holdReason: hold.reason, reconciliationNote: input.reason };
+    return { revision: createHash('sha256').update(JSON.stringify(details)).digest('hex'), summary: `Acknowledge manual QuickBooks correction for invoice ${invoice.number}`, details };
+  },
+  execute: (actor, input, tx) => acknowledgeBillingOwnershipReview({ ...input, organizationId: actor.organizationId, actorUserId: actor.userId, actorOrgRole: actor.organizationRole! }, tx),
+});

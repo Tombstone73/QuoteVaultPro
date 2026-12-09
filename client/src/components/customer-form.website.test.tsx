@@ -1,4 +1,6 @@
 jest.mock("@/hooks/useAuth", () => ({ useAuth: jest.fn() }));
+jest.mock("@/hooks/useActiveOrganizationRole", () => ({ useActiveOrganizationRole: jest.fn() }));
+jest.mock("@/lib/queryClient", () => ({ apiRequest: jest.fn() }));
 
 import { customerSchema } from './customer-form';
 

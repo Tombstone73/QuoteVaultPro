@@ -3,6 +3,7 @@ import type { SQL } from "drizzle-orm";
 import {
   assets,
   aiMessageAttachments,
+  auditLogs,
   fileDerivatives,
   fileRecords,
   inboundOrderFiles,
@@ -27,6 +28,7 @@ export type StorageReferenceCounts = {
   orderAttachments: number;
   portalCartFiles: number;
   assistantImages: number;
+  reportOriginals: number;
   quoteAttachments: number;
   assets: number;
   fileDerivatives: number;
@@ -40,6 +42,8 @@ export type StorageReferenceCounts = {
 
 export type StorageReferenceExclusions = {
   assetIds?: string[];
+  /** Exact derivative rows being retired together, never every derivative on a file. */
+  derivativeIds?: string[];
 };
 
 function compactUnique(values: Array<string | null | undefined>): string[] {
@@ -145,7 +149,7 @@ async function countAssets(organizationId: string, fileRecordId: string | null, 
   );
 }
 
-async function countFileDerivatives(organizationId: string, fileRecordId: string | null, sourcePlacementId: string | null, storageKeys: string[]): Promise<number> {
+async function countFileDerivatives(organizationId: string, fileRecordId: string | null, sourcePlacementId: string | null, storageKeys: string[], exclusions?: StorageReferenceExclusions): Promise<number> {
   const match = oneOf([
     fileRecordId ? eq(fileDerivatives.fileRecordId, fileRecordId) : undefined,
     sourcePlacementId ? eq(fileDerivatives.sourcePlacementId, sourcePlacementId) : undefined,
@@ -161,6 +165,7 @@ async function countFileDerivatives(organizationId: string, fileRecordId: string
         eq(fileRecords.organizationId, organizationId),
         match,
         ne(fileDerivatives.state, "deleted"),
+        exclusions?.derivativeIds?.length ? notInArray(fileDerivatives.id, exclusions.derivativeIds) : undefined,
       ),
     );
   return Number(count);
@@ -252,6 +257,7 @@ export async function countLiveStorageReferences(args: {
       orderAttachmentCount,
       portalCartFileCount,
       assistantImageCount,
+      reportOriginalCount,
       quoteAttachmentCount,
       assetCount,
       derivativeCount,
@@ -264,9 +270,10 @@ export async function countLiveStorageReferences(args: {
       countOrderAttachments(args.organizationId, fileRecordId, storageKeys),
       countPortalCartFiles(args.organizationId, fileRecordId),
       countAssistantImages(args.organizationId, fileRecordId),
+      fileRecordId ? countRows(db.select({count:sql<number>`count(*)`}).from(auditLogs),and(eq(auditLogs.organizationId,args.organizationId),sql`${auditLogs.newValues}->>'fileRecordId' = ${fileRecordId}`,sql`(${auditLogs.entityType} = 'bug_report_original' OR (${auditLogs.entityType} = 'bug_report_screenshot_stage' AND ${auditLogs.createdAt} > now() - interval '1 hour'))`)) : 0,
       countQuoteAttachments(args.organizationId, fileRecordId, storageKeys),
       countAssets(args.organizationId, fileRecordId, storageKeys, args.exclusions),
-      countFileDerivatives(args.organizationId, fileRecordId, sourcePlacementId, storageKeys),
+      countFileDerivatives(args.organizationId, fileRecordId, sourcePlacementId, storageKeys, args.exclusions),
       countQuoteAttachmentPages(args.organizationId, fileRecordId, storageKeys),
       countInboundOrderFiles(args.organizationId, fileRecordId),
       countProofSources(args.organizationId, fileRecordId, storageKeys),
@@ -278,6 +285,7 @@ export async function countLiveStorageReferences(args: {
       orderAttachmentCount +
       portalCartFileCount +
       assistantImageCount +
+      reportOriginalCount +
       quoteAttachmentCount +
       assetCount +
       derivativeCount +
@@ -291,6 +299,7 @@ export async function countLiveStorageReferences(args: {
       orderAttachments: orderAttachmentCount,
       portalCartFiles: portalCartFileCount,
       assistantImages: assistantImageCount,
+      reportOriginals: reportOriginalCount,
       quoteAttachments: quoteAttachmentCount,
       assets: assetCount,
       fileDerivatives: derivativeCount,
@@ -314,6 +323,7 @@ export async function countLiveStorageReferences(args: {
       orderAttachments: 0,
       portalCartFiles: 0,
       assistantImages: 0,
+      reportOriginals: 0,
       quoteAttachments: 0,
       assets: 0,
       fileDerivatives: 0,

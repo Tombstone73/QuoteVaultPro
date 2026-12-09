@@ -17,13 +17,17 @@ import { createQuoteSearchTool } from "./quoteSearchTools";
 import { createQuoteDetailTool } from "./quoteDetailTools";
 import { createStage2OrderProductToolAdapters } from "./orderProductOperationalTools";
 import { createAssistantProductionReportingToolAdapters } from "./productionReportingTools";
+import { productionJobListReadDescriptor } from "./productionJobListReadDescriptor";
 import { createAssistantAnalyticsReportingToolAdapters } from "./analyticsReportingTools";
 import { createAssistantInvoiceActivityToolAdapters } from "./invoiceActivityTools";
 import { createAssistantInvoiceFilterTotalToolAdapters } from "./invoiceFilterTotalTools";
 import { createAssistantOrderDueSummaryToolAdapters } from "./orderDueSummaryTools";
-import { createAssistantOrderSearchToolAdapters } from "./orderSearchTools";
+import { customerResolutionReadDescriptor, investigationGetReadDescriptor, orderSearchReadDescriptor } from "./readToolDescriptors";
+import { createCurrentOrderStatusTool } from "./currentOrderStatusTool";
+import { createCurrentOrderReadinessTool } from "./currentOrderReadinessTool";
 import { createAssistantCompletedJobReportingToolAdapters } from "./completedJobReportingTools";
 import { createAssistantInvestigationToolAdapters } from "./investigationTools";
+import { createPurchasingReadToolAdapters } from "./purchasingReadTools";
 import type { AssistantToolAdapters, AssistantTrustedToolContext } from "./toolRegistry";
 import { customerPaymentTermsLabel } from "@shared/customerCommercialConfiguration";
 
@@ -103,14 +107,22 @@ export function createStage2AssistantToolAdapters(): AssistantToolAdapters {
     // (notably Product, reporting, and customer commercial summaries) the
     // resource graph intentionally does not expose yet.
     ...createAssistantInvestigationToolAdapters(),
+    ...createPurchasingReadToolAdapters(),
     ...createStage2OrderProductToolAdapters(),
     ...createAssistantProductionReportingToolAdapters(),
+    [productionJobListReadDescriptor.name]: productionJobListReadDescriptor.createAdapter(),
     ...createAssistantOrderDueSummaryToolAdapters(),
-    ...createAssistantOrderSearchToolAdapters(),
+    "orders.current_status": createCurrentOrderStatusTool(),
+    "orders.current_readiness": createCurrentOrderReadinessTool(),
     ...createAssistantCompletedJobReportingToolAdapters(),
     ...createAssistantAnalyticsReportingToolAdapters(),
     ...createAssistantInvoiceActivityToolAdapters(),
     ...createAssistantInvoiceFilterTotalToolAdapters(),
+    // The selected reads are bound to the same descriptor that publishes their
+    // schemas/policy, not a handler-name string interpreted by another router.
+    [orderSearchReadDescriptor.name]: orderSearchReadDescriptor.createAdapter(),
+    [investigationGetReadDescriptor.name]: investigationGetReadDescriptor.createAdapter(),
+    [customerResolutionReadDescriptor.name]: customerResolutionReadDescriptor.createAdapter(),
     "search.global": {
       async execute(rawInput, context): Promise<AssistantToolResultEnvelope> {
         const input = assistantGlobalSearchInputSchema.parse(rawInput);
@@ -133,7 +145,7 @@ export function createStage2AssistantToolAdapters(): AssistantToolAdapters {
     "quotes.search": {
       async execute(rawInput, context): Promise<AssistantToolResultEnvelope> {
         const input = assistantQuoteSearchInputSchema.parse(rawInput);
-        const result = await quoteSearch.execute(contextForLegacyAdapter(context), input);
+        const result = await quoteSearch.execute({ scope: { ...context.scope, organizationRole: context.actor.organizationRole } }, input);
         const data = assistantQuoteSearchResultSchema.parse(result.data);
         return {
           status: "succeeded",

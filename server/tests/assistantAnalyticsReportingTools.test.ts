@@ -1,9 +1,14 @@
-import { describe, expect, jest, test } from "@jest/globals";
-import {
-  analyticsDateWindow,
-  createAssistantAnalyticsReportingToolAdapters,
-} from "../services/assistant/analyticsReportingTools";
-import { normalizeCustomerResolutionCandidates } from "../storage/assistantAnalyticsReporting.repo";
+import { beforeAll, describe, expect, jest, test } from "@jest/globals";
+// All persistence below is synthetic/injected. Import the real adapter and
+// pure candidate normalizer without initializing a database connection.
+jest.unstable_mockModule("../db", () => ({ db: {}, pool: {} }));
+let analyticsDateWindow: typeof import("../services/assistant/analyticsReportingTools").analyticsDateWindow;
+let createAssistantAnalyticsReportingToolAdapters: typeof import("../services/assistant/analyticsReportingTools").createAssistantAnalyticsReportingToolAdapters;
+let normalizeCustomerResolutionCandidates: typeof import("../storage/assistantAnalyticsReporting.repo").normalizeCustomerResolutionCandidates;
+beforeAll(async () => {
+  ({ analyticsDateWindow, createAssistantAnalyticsReportingToolAdapters } = await import("../services/assistant/analyticsReportingTools"));
+  ({ normalizeCustomerResolutionCandidates } = await import("../storage/assistantAnalyticsReporting.repo"));
+});
 
 const capturedAt = "2026-07-21T12:00:00.000Z";
 const context = {

@@ -423,6 +423,7 @@ function InboundEmailMailboxSettingsCard() {
             variant="outline"
             disabled={isMutating}
             onClick={() => handleConnect()}
+            id="gmail-inbound"
           >
             <Plus className="mr-2 h-4 w-4" />
             {startGmailOAuth.isPending ? "Connecting..." : "Connect Gmail Inbound Mailbox"}
@@ -462,7 +463,7 @@ function InboundEmailMailboxSettingsCard() {
               </thead>
               <tbody>
                 {mailboxes.map((mailbox) => (
-                  <tr key={mailbox.id} className="border-t border-border align-top">
+                  <tr key={mailbox.id} id={`gmail-mailbox-${mailbox.id}`} className="border-t border-border align-top">
                     <td className="px-4 py-3">
                       <Badge variant="secondary" className="capitalize">{mailbox.provider}</Badge>
                     </td>
@@ -2140,7 +2141,7 @@ export function EmailSettings() {
           <InboundEmailIgnoreRulesCard />
           <InboundEmailTrustRulesCard />
           <EmailPullDiagnosticsPanel />
-          <EmailSettingsTab />
+          <div id="gmail-outbound"><EmailSettingsTab /></div>
           <EmailTemplatesCard />
         </div>
       </div>

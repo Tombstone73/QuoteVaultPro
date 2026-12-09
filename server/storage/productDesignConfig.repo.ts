@@ -64,6 +64,7 @@ export class ProductDesignConfigRepository {
       })
       .onConflictDoUpdate({
         target: productDesignConfigs.productId,
+        setWhere: eq(productDesignConfigs.organizationId, organizationId),
         set: {
           ...values,
           updatedAt: new Date(),

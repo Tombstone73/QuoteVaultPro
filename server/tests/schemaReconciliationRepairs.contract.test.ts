@@ -6,7 +6,7 @@ import path from "node:path";
 import { hasSafeTestDatabase } from "./helpers/safeTestDatabase";
 
 const root = process.cwd();
-const source = (relativePath: string) => readFileSync(path.join(root, relativePath), "utf8");
+const source = (relativePath: string) => readFileSync(path.join(root, relativePath), "utf8").replace(/\r\n/g, "\n");
 
 describe("SCHEMA-001/002/003 runtime-schema repair contracts", () => {
   test("Drizzle declares the intended physical production-run FK and nullable contact-only order identity", () => {
@@ -32,7 +32,8 @@ describe("SCHEMA-001/002/003 runtime-schema repair contracts", () => {
     const resolver = source("server/services/artwork/LineItemArtworkReadResolver.ts");
 
     expect(schema).toContain("pgEnum('line_item_file_status', ['active', 'superseded', 'retired'])");
-    expect(retirementRoute).toContain('set({ status: "retired" })');
+    expect(retirementRoute).toContain('retireFinal(tx,actor,');
+    expect(source('server/operations/prepressFileActions.ts')).toContain("tx.update(lineItemFiles).set({status:'retired'})");
     expect(runFileService).toContain('set({ status: "retired" })');
     expect(resolver).toContain('status: "active" | "retired" | "superseded"');
     expect(resolver).toContain('eq(lineItemArtwork.status, "current")');
@@ -69,7 +70,8 @@ describe("SCHEMA-001/002/003 runtime-schema repair contracts", () => {
     expect(routes).toContain('app.delete("/api/orders/:id"');
     expect(routes).toContain("OrderDeletionProtectedError");
     expect(routes).toContain("error.statusCode");
-    expect(routes).toContain("await storage.deleteOrder(organizationId, req.params.id)");
+    expect(routes).toContain("executeOrderCopyOrDeletion(deleteCommercialOrder.id");
+    expect(source("server/operations/orderCopyDeletion.ts")).toContain("repo.deleteOrder(a.organizationId,orderId)");
     expect(storage).toContain("export const deleteOrder = ordersRepo.deleteOrder.bind(ordersRepo);");
     // Cancellation remains a distinct workflow operation; hard delete must not
     // silently substitute a cancellation state transition.

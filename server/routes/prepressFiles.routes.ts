@@ -14,7 +14,13 @@
  */
 
 import busboy from "busboy";
+import {removeFinal,retireFinal,previewRepair,repairFile} from '../operations/prepressFileActions';
+import {assignArt,promoteArt,artInput,stageProductionCopy,stageCopy} from '../operations/customerProductionArtwork';
+import { z } from 'zod';
+import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from '../operations';
 import type { Express } from "express";
+import { raw } from 'express';
+import { prepressOriginalOperation, stageOriginalOperation, stagePrepressOriginal } from '../operations/prepressOriginals';
 import { and, eq } from "drizzle-orm";
 import { lineItemFiles, localFileCopyJobs, orderAuditLog, orderLineItems, orders, productionJobs, productionRuns } from "@shared/schema";
 import { db } from "../db";
@@ -24,7 +30,7 @@ import { getStorageAuthMode } from "../objectStorage";
 import * as prepressFileService from "../prepressFileService";
 import { resolveDerivativeFileAccess } from "../lib/supabaseObjectHelpers";
 import { buildArtworkAllocationStatus } from "@shared/artworkAllocation";
-import { normalizeFinalProductionArtworkAllocations } from "../services/canonicalArtworkAllocationService";
+import { allocationDefaultPlan, normalizeFinalProductionArtworkAllocations } from "../services/canonicalArtworkAllocationService";
 import { lineItemArtworkReadResolver } from "../services/artwork/LineItemArtworkReadResolver";
 import { sendScopedFileArchive } from "../services/storage/scopedFileArchive";
 import { resolveLineItemProductionArtwork } from "@shared/productionHydration";
@@ -62,23 +68,96 @@ export function registerPrepressFileRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, assertInternalUser } = middleware;
+  const ops = staffOperationsFor(app);
+  ops.register(removeFinal);
+  ops.register(previewRepair);
+  ops.register(assignArt);
+  ops.register(promoteArt);
+  ops.register(stageCopy);
+  app.post('/api/prepress/line-item/:lineItemId/staged-production-copy',isAuthenticated,tenantContext,async(req:any,res)=>{
+    if(!assertInternalUser(req,res))return;
+    try{const i=artInput.safeParse({...req.body,lineItemId:req.params.lineItemId});if(!i.success)return res.status(400).json({error:'Invalid customer artwork selection'});return res.status(201).json({success:true,data:await stageProductionCopy(staffActorFromRequest(req),i.data)});}catch(e:any){return res.status(e?.statusCode??e?.status??500).json({error:'Could not prepare production copy'});}
+  });
+  ops.register(prepressOriginalOperation(false));
+  ops.register(prepressOriginalOperation(true));
+  ops.register(stageOriginalOperation);
+  const listFiles = defineStaffRead({ id: 'prepress.listFiles', description: 'List active file links without repairing allocations, loading bytes or requesting previews.',
+    transports: [{ method: 'GET', path: '/api/prepress/line-item/:lineItemId/file-handles' }], input: z.object({ lineItemId: z.string().regex(/^[\w-]{1,200}$/) }).strict(),
+    available: () => true, authorize: () => {}, async read({ organizationId }, { lineItemId }) {
+      const [line] = await db.select({ id: orderLineItems.id }).from(orderLineItems).innerJoin(orders, eq(orders.id, orderLineItems.orderId))
+        .where(and(eq(orderLineItems.id, lineItemId), eq(orders.organizationId, organizationId))).limit(1);
+      if (!line) throw new StaffOperationError(404, 'Line item not found');
+      const f = lineItemFiles;
+      const rows = await db.select({ fileId: f.id, role: f.role, name: f.originalFilename, quantity: f.productionQuantity, tag: f.tag }).from(f)
+        .innerJoin(orderLineItems, and(eq(orderLineItems.id, f.lineItemId), eq(orderLineItems.orderId, f.orderId)))
+        .innerJoin(orders, and(eq(orders.id, f.orderId), eq(orders.organizationId, organizationId)))
+        .where(and(eq(f.organizationId, organizationId), eq(f.lineItemId, lineItemId), eq(f.status, 'active'))).orderBy(f.createdAt, f.id);
+      return rows.map(row => ({ ...row, authenticatedUrl: `/api/prepress/files/${encodeURIComponent(row.fileId)}/download` }));
+    } });
+  ops.register(listFiles);
+  const readDefaults={available:()=>true,authorize:()=>{}};
+  const lineId=z.object({lineItemId:z.string().min(1)}).strict(),fileId=z.object({fileId:z.string().min(1)}).strict();
+  const normalizationPath = '/api/prepress/line-item/:lineItemId/normalize-allocations';
+  ops.register(defineStaffProtected({...readDefaults, id:'prepress.normalizeAllocations',version:'1', input: lineId,
+    description:'Apply only unambiguous final artwork allocation defaults.', transports:[{method:'POST',path:normalizationPath}], effects:['Persist default quantities and audit the affected files once.'],
+    async preview(actor,input,tx){const plan=await allocationDefaultPlan({...input,organizationId:actor.organizationId},tx);if(!plan)throw new StaffOperationError(404,'Line item not found');return {summary:`Apply ${plan.defaults.length} default quantities`,details:plan,revision:JSON.stringify(plan)};},
+    execute:(actor,input,tx)=>normalizeFinalProductionArtworkAllocations({...input,organizationId:actor.organizationId,actorUserId:actor.userId,actorName:actor.email},tx)}));
+  app.post(normalizationPath,isAuthenticated,tenantContext,async(req:any,res)=>{
+    if(!assertInternalUser(req,res))return;
+    try {const actor=staffActorFromRequest(req);const result=await normalizeFinalProductionArtworkAllocations({lineItemId:req.params.lineItemId,organizationId:actor.organizationId,actorUserId:actor.userId,actorName:actor.email});
+      return result?res.json({success:true,data:result}):res.status(404).json({error:'Line item not found'});
+    } catch {return res.status(500).json({error:'Failed to normalize allocations'});}
+  });
+  ops.register(defineStaffRead({...readDefaults,id:'prepress.fileInventory',description:'List active native, bridged and proof files on the selected line without repairing allocations.',input:lineId,transports:[{method:'GET',path:'/api/prepress/line-item/:lineItemId/files'}],async read(a,i){
+    const files=await prepressFileService.getLineItemFiles(i.lineItemId,a.organizationId);
+    const plan=await allocationDefaultPlan({organizationId:a.organizationId,lineItemId:i.lineItemId});if(!plan)throw new StaffOperationError(404,'Line item not found');
+    const link=(f:{id:string;originalFilename:string;role:string;productionQuantity?:number|null})=>({fileId:f.id,name:f.originalFilename,role:f.role,productionQuantity:f.productionQuantity??null,suggestedQuantity:plan.defaults.find(d=>d.id===f.id)?.productionQuantity??null,authenticatedUrl:`/api/prepress/files/${encodeURIComponent(f.id)}/download`});
+    const bridged=(f:typeof files.bridgedOriginals[number])=>({attachmentId:f.id,name:f.originalFilename,role:f.role,downloadAvailable:!!f.downloadUrl});return {originals:files.originals.map(link),finals:files.finals.map(link),references:files.references.map(link),bridgedOriginals:files.bridgedOriginals.map(bridged),proofs:files.proofs.map(bridged)};}}));
+  ops.register(defineStaffRead({...readDefaults,id:'prepress.originalArchive',description:'Find the original links eligible for the authenticated ZIP. Bytes are read only by the native download.',input:lineId,transports:[{method:'GET',path:'/api/prepress/line-item/:lineItemId/download-originals-zip'}],async read(a,i){const rows=await prepressFileService.originalArchiveRows(i.lineItemId,a.organizationId);if(!rows.length)throw new StaffOperationError(404,'No original files found');return {filenames:rows.map(r=>r.file.originalFilename),authenticatedUrl:`/api/prepress/line-item/${encodeURIComponent(i.lineItemId)}/download-originals-zip`};}}));
+  async function downloadInfo(org:string,id:string){const row=await prepressFileService.downloadFileRow(id,org);if(!row)throw new StaffOperationError(404,'File not found');return {fileId:id,name:row.file.originalFilename,role:row.file.role,hasStorageReference:!!(row.file.storageKey||row.file.storagePath),availability:await prepressFileService.originalAvailability(row.file)};}
+  ops.register(defineStaffRead({...readDefaults,id:'prepress.fileDownload',description:'Find the authorized download route for the file. Storage is checked when opened.',input:fileId,transports:[{method:'GET',path:'/api/prepress/files/:fileId/download'}],async read(a,i){return {...await downloadInfo(a.organizationId,i.fileId),authenticatedUrl:`/api/prepress/files/${encodeURIComponent(i.fileId)}/download`};}}));
+  ops.register(defineStaffRead({...readDefaults,id:'prepress.jobFileDownload',description:'Check that a final belongs to the selected job and return its authenticated download route.',input:fileId.extend({jobId:z.string().min(1)}),transports:[{method:'GET',path:'/api/production/jobs/:jobId/files/:fileId/download'}],async read(a,i){await prepressFileService.assertProductionDownload({...i,organizationId:a.organizationId});return {...await downloadInfo(a.organizationId,i.fileId),authenticatedUrl:`/api/production/jobs/${encodeURIComponent(i.jobId)}/files/${encodeURIComponent(i.fileId)}/download`};}}));
+  async function thumbnailProjection(organizationId:string,fileId:string) {
+    const row=await prepressFileService.downloadFileRow(fileId,organizationId);
+    if(!row||row.file.status!=='active') throw new StaffOperationError(404,'File not found');
+    const file=row.file;
+    const access=file.fileRecordId?await resolveDerivativeFileAccess({id:file.id,fileRecordId:file.fileRecordId},'thumbnail'):{url:null,availabilityStatus:'missing' as const};
+    const repair=prepressFileService.getLineItemFilePreviewRepairState({organizationId,fileId});
+    const mime=file.mimeType.toLowerCase();
+    const canRepair=file.role==='final' && (mime==='application/pdf'||file.originalFilename.toLowerCase().endsWith('.pdf')||(mime.startsWith('image/')&&!mime.includes('svg')));
+    const status=access.url?'available':repair.inFlight?'pending':access.availabilityStatus;
+    return {thumbnailUrl:access.url,thumbnailAvailabilityStatus:status,thumbnailStatus:toPreviewUiStatus(status),processingStartedAt:repair.startedAt?.toISOString()??null,
+      repairAvailable:prepressFileService.shouldQueueLineItemFilePreviewRepair({canRepair,derivativeStatus:status,repairInFlight:repair.inFlight})};
+  }
+  ops.register(defineStaffRead({...readDefaults,id:'prepress.thumbnailAvailability',description:'Check native thumbnail availability without scheduling repair or exposing provider URLs.',input:fileId,transports:[{method:'GET',path:'/api/prepress/files/:fileId/thumbnail'}],async read(a,i){const projection=await thumbnailProjection(a.organizationId,i.fileId);return {fileId:i.fileId,status:projection.thumbnailAvailabilityStatus,repairAvailable:projection.repairAvailable,authenticatedUrl:`/api/prepress/files/${encodeURIComponent(i.fileId)}/thumbnail`};}}));
+  app.get('/api/prepress/line-item/:lineItemId/file-handles', isAuthenticated, tenantContext, async (req: any, res) => {
+    if (!assertInternalUser(req, res)) return;
+    try { return res.json({ success: true, data: await ops.read(listFiles.id, staffActorFromRequest(req), { lineItemId: req.params.lineItemId }) }); }
+    catch (error) { return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: 'Unable to list prepress files' }); }
+  });
+  app.post('/api/prepress/line-item/:lineItemId/staged-original', isAuthenticated, tenantContext,
+    (req, res, next) => { if (assertInternalUser(req, res)) next(); }, raw({ type: 'application/octet-stream', inflate: false, limit: '250mb' }), async (req: any, res) => {
+      try {
+        if (!Buffer.isBuffer(req.body)) return res.status(400).json({ error: 'A binary original is required' });
+        const data = await stagePrepressOriginal(staffActorFromRequest(req), req.params.lineItemId, req.body, req.get('X-File-Name') || '', req.get('X-File-Type') || 'application/octet-stream');
+        return res.status(201).json({ success: true, data });
+      } catch (error) { return res.status(error instanceof StaffOperationError ? error.status : 422).json({ error: 'Could not stage the prepress original' }); }
+    });
+  ops.register(defineStaffRead({ id: 'prepress.fileNamingPolicy', description: 'Read this organization’s prepress upload naming policy.',
+    transports: [{ method: 'GET', path: '/api/prepress/file-naming-policy' }], input: z.object({}).strict(), available: () => true, authorize: () => {},
+    read: actor => prepressFileService.getFileUploadNamingPolicy(actor.organizationId) }));
   const downloadLineItemFile = middleware.downloadLineItemFile ?? prepressFileService.downloadLineItemFile;
   const downloadProductionFileForJob = middleware.downloadProductionFileForJob ?? prepressFileService.downloadProductionFileForJob;
 
-  app.get("/api/production/jobs/:jobId/files/download-all", isAuthenticated, tenantContext, async (req: any, res) => {
-    if (!assertInternalUser(req, res)) return;
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-    try {
+  async function jobArchive(organizationId:string, jobId:string, scope:unknown) {
       const [job] = await db.select({ orderId: productionJobs.orderId, lineItemId: productionJobs.lineItemId, orderNumber: orders.orderNumber })
         .from(productionJobs)
         .innerJoin(orders, and(eq(orders.id, productionJobs.orderId), eq(orders.organizationId, organizationId)))
         .innerJoin(orderLineItems, and(eq(orderLineItems.id, productionJobs.lineItemId), eq(orderLineItems.orderId, orders.id)))
-        .where(and(eq(productionJobs.id, req.params.jobId), eq(productionJobs.organizationId, organizationId)))
+        .where(and(eq(productionJobs.id, jobId), eq(productionJobs.organizationId, organizationId)))
         .limit(1);
-      if (!job?.lineItemId) return res.status(404).json({ error: "Production job not found" });
-      const scope = req.query.scope;
-      if (scope !== "artwork" && scope !== "production") return res.status(400).json({ error: "Select artwork or production scope" });
+      if (!job?.lineItemId) throw new StaffOperationError(404, 'Production job not found');
+      if (scope !== "artwork" && scope !== "production") throw new StaffOperationError(400, 'Select artwork or production scope');
       const finals = await db.select({ fileRecordId: lineItemFiles.fileRecordId, originalFilename: lineItemFiles.originalFilename })
         .from(lineItemFiles)
         .where(and(eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.orderId, job.orderId),
@@ -91,52 +170,49 @@ export function registerPrepressFileRoutes(
               .filter((artwork) => artwork.orderId === job.orderId),
             productionFileRecordIds: finals.map((file) => file.fileRecordId),
           }).map((artwork) => ({ fileRecordId: artwork.fileRecordId, filename: artwork.file.originalFilename || "artwork" }));
-      if (files.some((file) => !file.fileRecordId)) return res.status(409).json({ error: "A production file has no canonical storage record; archive unavailable" });
-      await sendScopedFileArchive({ organizationId, files: files as Array<{ fileRecordId: string; filename: string }>,
-        downloadName: `${job.orderNumber}-${scope === "artwork" ? "artwork" : "production-files"}.zip`, res });
+      if (files.some((file) => !file.fileRecordId)) throw new StaffOperationError(409, 'A production file has no canonical storage record; archive unavailable');
+      return {organizationId,files:files as Array<{fileRecordId:string;filename:string}>,downloadName:`${job.orderNumber}-${scope === 'artwork' ? 'artwork' : 'production-files'}.zip`};
+  }
+  ops.register(defineStaffRead({id:'prepress.jobArchive',description:'Get a staff download handle and filenames for the job artwork or production ZIP.',transports:[{method:'GET',path:'/api/production/jobs/:jobId/files/download-all'}],
+    input:z.object({jobId:z.string().min(1),scope:z.enum(['artwork','production'])}).strict(),available:()=>true,authorize:()=>{},async read(a,i){const m=await jobArchive(a.organizationId,i.jobId,i.scope);return {filenames:m.files.map(f=>f.filename),authenticatedUrl:`/api/production/jobs/${encodeURIComponent(i.jobId)}/files/download-all?scope=${i.scope}`};}}));
+  app.get('/api/production/jobs/:jobId/files/download-all', isAuthenticated, tenantContext, async (req:any,res) => {
+    if (!assertInternalUser(req,res)) return;
+    const organizationId=getRequestOrganizationId(req); if (!organizationId) return res.status(500).json({error:'Missing organization context'});
+    try {
+      await sendScopedFileArchive({...await jobArchive(organizationId,req.params.jobId,req.query.scope),res});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({error:error.message});
       console.error("[Production] Job archive failed", error);
       if (!res.headersSent) res.status(500).json({ error: "Unable to download production job files" });
     }
   });
 
-  app.get("/api/production/runs/:runId/files/download-all", isAuthenticated, tenantContext, async (req: any, res) => {
-    if (!assertInternalUser(req, res)) return;
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-    try {
+  async function runArchive(organizationId:string,runId:string) {
       const [run] = await db.select({ id: productionRuns.id, runNumber: productionRuns.runNumber }).from(productionRuns)
-        .where(and(eq(productionRuns.id, req.params.runId), eq(productionRuns.organizationId, organizationId))).limit(1);
-      if (!run) return res.status(404).json({ error: "Production run not found" });
+        .where(and(eq(productionRuns.id, runId), eq(productionRuns.organizationId, organizationId))).limit(1);
+      if (!run) throw new StaffOperationError(404, 'Production run not found');
       const files = await db.select({ fileRecordId: lineItemFiles.fileRecordId, filename: lineItemFiles.originalFilename })
         .from(lineItemFiles)
         .where(and(eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.productionRunId, run.id),
           eq(lineItemFiles.role, "final"), eq(lineItemFiles.status, "active")))
         .orderBy(lineItemFiles.createdAt, lineItemFiles.id);
-      if (files.some((file) => !file.fileRecordId)) return res.status(409).json({ error: "A run file has no canonical storage record; archive unavailable" });
-      await sendScopedFileArchive({ organizationId, files: files as Array<{ fileRecordId: string; filename: string }>,
-        downloadName: `PR-${String(run.runNumber).padStart(4, "0")}-production-files.zip`, res });
+      if (files.some((file) => !file.fileRecordId)) throw new StaffOperationError(409, 'A run file has no canonical storage record; archive unavailable');
+      return {organizationId,files:files as Array<{fileRecordId:string;filename:string}>,downloadName:`PR-${String(run.runNumber).padStart(4,'0')}-production-files.zip`};
+  }
+  ops.register(defineStaffRead({id:'prepress.runArchive',description:'Get the authenticated production run ZIP handle and its current filenames.',transports:[{method:'GET',path:'/api/production/runs/:runId/files/download-all'}],
+    input:z.object({runId:z.string().min(1)}).strict(),available:()=>true,authorize:()=>{},async read(a,i){const m=await runArchive(a.organizationId,i.runId);return {filenames:m.files.map(f=>f.filename),authenticatedUrl:`/api/production/runs/${encodeURIComponent(i.runId)}/files/download-all`};}}));
+  app.get('/api/production/runs/:runId/files/download-all',isAuthenticated,tenantContext,async(req:any,res)=>{
+    if (!assertInternalUser(req,res)) return;
+    const organizationId=getRequestOrganizationId(req); if(!organizationId) return res.status(500).json({error:'Missing organization context'});
+    try { await sendScopedFileArchive({...await runArchive(organizationId,req.params.runId),res});
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({error:error.message});
       console.error("[Production] Run archive failed", error);
       if (!res.headersSent) res.status(500).json({ error: "Unable to download production run files" });
     }
   });
 
-  app.patch("/api/prepress/files/:fileId/artwork-allocation", isAuthenticated, tenantContext, async (req: any, res) => {
-    if (!assertInternalUser(req, res)) return;
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-    const rawQuantity = req.body?.productionQuantity;
-    const productionQuantity = rawQuantity == null || rawQuantity === "" ? null : Number(rawQuantity);
-    if (productionQuantity !== null && (!Number.isInteger(productionQuantity) || productionQuantity <= 0)) {
-      return res.status(400).json({
-        error: "Production artwork quantity must be a positive whole number, or blank while the draft is incomplete.",
-        code: "INVALID_ARTWORK_ALLOCATION",
-      });
-    }
-
-    try {
-      const result = await db.transaction(async (tx) => {
+  async function allocate(tx: StaffOperationTransaction, organizationId: string, fileId: string, productionQuantity: number | null, userId: string | null, userName: string | null) {
         const [file] = await tx
           .select({
             id: lineItemFiles.id,
@@ -148,8 +224,8 @@ export function registerPrepressFileRoutes(
             productionGroupId: lineItemFiles.productionGroupId,
           })
           .from(lineItemFiles)
-          .where(and(eq(lineItemFiles.id, req.params.fileId), eq(lineItemFiles.organizationId, organizationId)))
-          .limit(1);
+          .where(and(eq(lineItemFiles.id, fileId), eq(lineItemFiles.organizationId, organizationId)))
+          .limit(1).for('update');
         if (!file || file.role !== "final") {
           throw Object.assign(new Error("Production file not found"), { statusCode: 404, code: "PRODUCTION_FILE_NOT_FOUND" });
         }
@@ -201,8 +277,7 @@ export function registerPrepressFileRoutes(
         await tx.insert(orderAuditLog).values({
           orderId: file.orderId,
           orderLineItemId: file.lineItemId,
-          userId: getUserId(req.user) ?? null,
-          userName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
+           userId, userName,
           actionType: "production_artwork_allocation_updated",
           fromStatus: null,
           toStatus: null,
@@ -217,8 +292,48 @@ export function registerPrepressFileRoutes(
           updated,
           allocation: buildArtworkAllocationStatus({ lineQuantity: lineItem.quantity, members }),
         };
-      });
-
+  }
+  async function allocationTarget(organizationId: string, fileId: string, tx?: StaffOperationTransaction) {
+    const f = lineItemFiles;
+    const q = (tx ?? db).select({ fileId: f.id, lineItemId: f.lineItemId, orderId: f.orderId, fileName: f.originalFilename,
+      fileRecordId: f.fileRecordId, group: f.productionGroupId, currentQuantity: f.productionQuantity, lineQuantity: orderLineItems.quantity, status: f.status }).from(f)
+      .innerJoin(orderLineItems, and(eq(f.lineItemId, orderLineItems.id), eq(f.orderId, orderLineItems.orderId)))
+      .innerJoin(orders, and(eq(orders.id, f.orderId), eq(orders.organizationId, organizationId)))
+      .where(and(eq(f.id, fileId), eq(f.organizationId, organizationId), eq(f.role, 'final'))).limit(1);
+    const [row] = await (tx ? q.for('update') : q);
+    if (!row) throw new StaffOperationError(404, 'Production file not found');
+    return row;
+  }
+  ops.register(defineStaffProtected({ id: 'prepress.setArtworkAllocation', version: '1', description: 'Set or clear the production quantity for an active final file and its allocation group.',
+    transports: [{ method: 'PATCH', path: '/api/prepress/files/:fileId/artwork-allocation' }],
+    input: z.object({ fileId: z.string().regex(/^[\w-]{1,200}$/), productionQuantity: z.number().int().positive().nullable() }).strict(),
+    available: () => true, authorize: () => {}, effects: ['Update production quantity on the active final file or its group', 'Record the change in the order audit log'],
+    async authorizeReceipt(actor, input, tx) { await allocationTarget(actor.organizationId, input.fileId, tx); },
+    async preview(actor, input, tx) {
+      const row = await allocationTarget(actor.organizationId, input.fileId, tx);
+      if (row.status !== 'active') throw new StaffOperationError(409, 'Production file is no longer active');
+      const f = lineItemFiles;
+      const members = await (tx ?? db).select({ fileId: f.id, fileName: f.originalFilename, fileRecordId: f.fileRecordId, currentQuantity: f.productionQuantity }).from(f)
+        .where(and(eq(f.organizationId, actor.organizationId), eq(f.lineItemId, row.lineItemId), eq(f.role, 'final'), eq(f.status, 'active'),
+          row.group ? eq(f.productionGroupId, row.group) : eq(f.id, row.fileId))).orderBy(f.id);
+      const details = { ...row, members, productionQuantity: input.productionQuantity };
+      return { summary: `Update allocation for ${members.length} final file(s) on line ${row.lineItemId}`, revision: JSON.stringify(details), details };
+    }, async execute(actor, input, tx) {
+      await allocate(tx, actor.organizationId, input.fileId, input.productionQuantity, actor.userId, actor.email ?? null);
+      return { fileId: input.fileId, productionQuantity: input.productionQuantity };
+    } }));
+  app.patch("/api/prepress/files/:fileId/artwork-allocation", isAuthenticated, tenantContext, async (req: any, res) => {
+    if (!assertInternalUser(req, res)) return;
+    const organizationId = getRequestOrganizationId(req);
+    if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
+    const rawQuantity = req.body?.productionQuantity;
+    const productionQuantity = rawQuantity == null || rawQuantity === "" ? null : Number(rawQuantity);
+    if (productionQuantity !== null && (!Number.isInteger(productionQuantity) || productionQuantity <= 0)) {
+      return res.status(400).json({ error: "Production artwork quantity must be a positive whole number, or blank while the draft is incomplete.", code: "INVALID_ARTWORK_ALLOCATION" });
+    }
+    try {
+      const result = await db.transaction(tx => allocate(tx, organizationId, req.params.fileId, productionQuantity, getUserId(req.user) ?? null,
+        `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || null));
       return res.json({ success: true, data: result.updated, allocation: result.allocation });
     } catch (error: any) {
       const status = error?.statusCode ?? 500;
@@ -239,43 +354,11 @@ export function registerPrepressFileRoutes(
     // Completion recovery is tenant-scoped; global identity fields are not
     // authority inside the active organization.
     const actorRole = normalizeRole(req.actorOrgRole ?? req.orgRole);
-    const isAdmin = hasAdminOrOwnerOperationalRole(actorRole);
-    const canRemoveBeforeCompletion = isAdmin || actorRole === "manager";
     const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().slice(0, 1000) : "";
     try {
-      const result = await db.transaction(async (tx) => {
-        const [file] = await tx.select({
-          id: lineItemFiles.id, organizationId: lineItemFiles.organizationId, orderId: lineItemFiles.orderId, lineItemId: lineItemFiles.lineItemId,
-          originalFilename: lineItemFiles.originalFilename, status: lineItemFiles.status, role: lineItemFiles.role,
-        }).from(lineItemFiles).where(and(eq(lineItemFiles.id, req.params.fileId), eq(lineItemFiles.organizationId, organizationId))).limit(1);
-        if (!file || file.role !== "final") throw Object.assign(new Error("Production file not found"), { statusCode: 404, code: "PRODUCTION_FILE_NOT_FOUND" });
-        if (file.status === "retired") return { alreadyRemoved: true, file, completed: false, pendingCancelled: 0, replacementRequired: false };
-        if (file.status !== "active") throw Object.assign(new Error("Production file is no longer active"), { statusCode: 409, code: "PRODUCTION_FILE_ALREADY_REMOVED" });
-
-        const [lineItem] = await tx.select({ workflowState: orderLineItems.workflowState }).from(orderLineItems).where(eq(orderLineItems.id, file.lineItemId)).limit(1);
-        const jobs = await tx.select({ status: productionJobs.status }).from(productionJobs).where(and(eq(productionJobs.organizationId, organizationId), eq(productionJobs.lineItemId, file.lineItemId)));
-        const completed = lineItem?.workflowState === "completed" || jobs.some((job) => String(job.status).toLowerCase() === "done");
-        if (completed && !isAdmin) throw Object.assign(new Error("Administrator permission is required to remove a completed production file"), { statusCode: 403, code: "COMPLETED_FILE_DELETE_PERMISSION_REQUIRED" });
-        if (!completed && !canRemoveBeforeCompletion) throw Object.assign(new Error("You do not have permission to remove production files"), { statusCode: 403, code: "PRODUCTION_FILE_DELETE_FORBIDDEN" });
-        if (completed && !reason) throw Object.assign(new Error("A reason is required when removing a completed production file"), { statusCode: 400, code: "DELETION_REASON_REQUIRED" });
-
-        const bridgeJobs = await tx.select({ id: localFileCopyJobs.id, status: localFileCopyJobs.status }).from(localFileCopyJobs).where(and(eq(localFileCopyJobs.organizationId, organizationId), eq(localFileCopyJobs.sourceFileId, file.id)));
-        if (bridgeJobs.some((job) => job.status === "claimed")) throw Object.assign(new Error("A Local Bridge copy is in progress for this production file"), { statusCode: 409, code: "LOCAL_BRIDGE_COPY_IN_PROGRESS" });
-        const activeJob = jobs.some((job) => ["in_progress", "printing", "finishing"].includes(String(job.status).toLowerCase()));
-        if (activeJob) throw Object.assign(new Error("This production file is in active use by production"), { statusCode: 409, code: "PRODUCTION_FILE_IN_ACTIVE_USE" });
-        const pendingIds = bridgeJobs.filter((job) => job.status === "pending").map((job) => job.id);
-        if (pendingIds.length) await tx.update(localFileCopyJobs).set({ status: "canceled", lastError: "Canceled because the final production file was retired.", updatedAt: new Date() }).where(and(eq(localFileCopyJobs.organizationId, organizationId), eq(localFileCopyJobs.sourceFileId, file.id), eq(localFileCopyJobs.status, "pending")));
-        await tx.update(lineItemFiles).set({ status: "retired" }).where(and(eq(lineItemFiles.id, file.id), eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.status, "active")));
-        const remaining = await tx.select({ id: lineItemFiles.id }).from(lineItemFiles).where(and(eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.lineItemId, file.lineItemId), eq(lineItemFiles.role, "final"), eq(lineItemFiles.status, "active")));
-        await tx.insert(orderAuditLog).values({
-          orderId: file.orderId, orderLineItemId: file.lineItemId, userId: getUserId(req.user) ?? null, userName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-          actionType: "production_file_retired", fromStatus: "active", toStatus: "retired",
-          note: `Removed ${file.originalFilename} from Final Production Files${reason ? `: ${reason}` : ""}.`,
-          metadata: { productionFileId: file.id, filename: file.originalFilename, reason: reason || null, completed, pendingBridgeJobsCanceled: pendingIds.length, replacementRequired: remaining.length === 0, storageCleanup: "not_attempted_shared_object_preserved" },
-        } as any);
-        return { alreadyRemoved: false, file, completed, pendingCancelled: pendingIds.length, replacementRequired: remaining.length === 0 };
-      });
-      return res.json({ success: true, data: { productionFileId: result.file.id, alreadyRemoved: result.alreadyRemoved, completed: result.completed, replacementRequired: result.replacementRequired, pendingBridgeJobsCanceled: result.pendingCancelled } });
+      const actor={...staffActorFromRequest(req),organizationRole:actorRole};
+      const result=await db.transaction(tx=>retireFinal(tx,actor,{fileId:req.params.fileId,reason},`${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || null));
+      return res.json({success:true,data:result});
     } catch (error: any) {
       const status = error?.statusCode ?? 500;
       const code = error?.code ?? "PRODUCTION_FILE_REMOVE_FAILED";
@@ -389,6 +472,7 @@ export function registerPrepressFileRoutes(
           const order = lineItems[0].order;
           const namingPolicy = await prepressFileService.getFileUploadNamingPolicy(organizationId);
           const normalizedRole = fields.role as "original" | "final" | "reference";
+          if (!['original','final','reference'].includes(normalizedRole)) return res.status(400).json({error:'Invalid upload role'});
           const normalizedTag = fields.tag === "none" ? "" : fields.tag;
 
           if (normalizedRole === "final" && namingPolicy.prepressFileLabelMode === "required" && !normalizedTag) {
@@ -411,6 +495,7 @@ export function registerPrepressFileRoutes(
 
           res.json({ success: true, data: uploadedFile });
         } catch (uploadError: any) {
+          if (uploadError instanceof StaffOperationError) return res.status(uploadError.status).json({error:uploadError.message});
           console.error("[Prepress] File upload error:", uploadError);
           const upstreamMessage = String(uploadError?.message || uploadError || "upload_failed");
           const isStorageAuthFailure =
@@ -623,138 +708,11 @@ export function registerPrepressFileRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const [fileRow] = await db
-        .select({
-          id: lineItemFiles.id,
-          orderId: lineItemFiles.orderId,
-          lineItemId: lineItemFiles.lineItemId,
-          fileRecordId: lineItemFiles.fileRecordId,
-          storageBucket: lineItemFiles.storageBucket,
-          storagePath: lineItemFiles.storagePath,
-          storageKey: lineItemFiles.storageKey,
-          mimeType: lineItemFiles.mimeType,
-          role: lineItemFiles.role,
-          originalFilename: lineItemFiles.originalFilename,
-        })
-        .from(lineItemFiles)
-        .where(
-          and(
-            eq(lineItemFiles.id, req.params.fileId),
-            eq(lineItemFiles.organizationId, organizationId),
-            eq(lineItemFiles.status, "active")
-          )
-        )
-        .limit(1);
-
-      if (!fileRow) {
-        return res.status(404).json({ error: "File not found" });
-      }
-
       res.set("X-Served-As", "thumbnail");
       res.set("Cache-Control", "no-store");
-
-      const normalizedMimeType = String(fileRow.mimeType || "").toLowerCase();
-      const supportsPreview = normalizedMimeType === "application/pdf"
-        || fileRow.originalFilename.toLowerCase().endsWith(".pdf")
-        || (normalizedMimeType.startsWith("image/") && !normalizedMimeType.includes("svg"));
-      const canRepair = fileRow.role === "final" && supportsPreview;
-
-      if (!fileRow.fileRecordId) {
-        if (canRepair) {
-          prepressFileService.queueLineItemFilePreviewRepair({
-            fileId: fileRow.id,
-            organizationId,
-            actorUserId: getUserId(req.user) || "system",
-          });
-          const repairState = prepressFileService.getLineItemFilePreviewRepairState({
-            fileId: fileRow.id,
-            organizationId,
-          });
-          return res.json({
-            success: true,
-            data: {
-              thumbnailUrl: null,
-              thumbnailAvailabilityStatus: "pending",
-              thumbnailStatus: "processing",
-              processingStartedAt: repairState.startedAt?.toISOString() ?? null,
-            },
-            message: "Thumbnail processing",
-          });
-        }
-        return res.json({
-          success: true,
-          data: {
-            thumbnailUrl: null,
-            thumbnailAvailabilityStatus: "missing",
-            thumbnailStatus: "missing",
-          },
-          message: "Thumbnail derivative unavailable",
-        });
-      }
-
-      const resolved = await resolveDerivativeFileAccess(
-        { id: fileRow.id, fileRecordId: fileRow.fileRecordId },
-        "thumbnail"
-      );
-
-      if (resolved.url) {
-        return res.json({
-          success: true,
-          data: {
-            thumbnailUrl: resolved.url,
-            thumbnailAvailabilityStatus: resolved.availabilityStatus,
-            thumbnailStatus: "ready",
-          },
-        });
-      }
-
-      const repairState = prepressFileService.getLineItemFilePreviewRepairState({
-        fileId: fileRow.id,
-        organizationId,
-      });
-      if (prepressFileService.shouldQueueLineItemFilePreviewRepair({
-        canRepair,
-        derivativeStatus: resolved.availabilityStatus,
-        repairInFlight: repairState.inFlight,
-      })) {
-        prepressFileService.queueLineItemFilePreviewRepair({
-          fileId: fileRow.id,
-          organizationId,
-          actorUserId: getUserId(req.user) || "system",
-        });
-        const queuedState = prepressFileService.getLineItemFilePreviewRepairState({
-          fileId: fileRow.id,
-          organizationId,
-        });
-        return res.json({
-          success: true,
-          data: {
-            thumbnailUrl: null,
-            thumbnailAvailabilityStatus: "pending",
-            thumbnailStatus: "processing",
-            processingStartedAt: queuedState.startedAt?.toISOString() ?? null,
-          },
-          message: "Thumbnail processing",
-        });
-      }
-
-      return res.json({
-        success: true,
-        data: {
-          thumbnailUrl: null,
-          thumbnailAvailabilityStatus: resolved.availabilityStatus,
-          thumbnailStatus: toPreviewUiStatus(resolved.availabilityStatus),
-          processingStartedAt: resolved.availabilityStatus === "pending"
-            ? repairState.startedAt?.toISOString() ?? null
-            : null,
-        },
-        message: resolved.availabilityStatus === "pending"
-          ? "Thumbnail processing"
-          : resolved.availabilityStatus === "failed"
-            ? "Preview unavailable"
-            : "Thumbnail derivative unavailable",
-      });
+      return res.json({success:true,data:await thumbnailProjection(organizationId,req.params.fileId)});
     } catch (error: any) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({error:error.message});
       console.error("[Prepress] Thumbnail URL error:", error);
       res.status(500).json({ error: error?.message || "Failed to resolve thumbnail URL" });
     }
@@ -796,11 +754,8 @@ export function registerPrepressFileRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const result = await prepressFileService.queueLineItemFilePreviewRepair({
-        fileId: req.params.fileId,
-        organizationId,
-        actorUserId: req.user.id,
-      }).completion;
+      const actorId=getUserId(req.user);if(!actorId)return res.status(401).json({error:'Staff identity required'});
+      const result = await repairFile(organizationId,actorId,req.params.fileId);
       const [thumbnail, preview] = await Promise.all([
         resolveDerivativeFileAccess({ id: req.params.fileId, fileRecordId: result.fileRecordId }, "thumbnail"),
         resolveDerivativeFileAccess({ id: req.params.fileId, fileRecordId: result.fileRecordId }, "preview"),
@@ -817,6 +772,7 @@ export function registerPrepressFileRoutes(
       });
     } catch (error: any) {
       const message = error?.message || "Failed to prepare file preview";
+      if(error instanceof StaffOperationError)return res.status(error.status).json({error:message});
       if (message === "File not found") return res.status(404).json({ error: message });
       console.error("[Prepress] Ensure preview error:", error);
       return res.status(500).json({ error: message });
@@ -846,12 +802,8 @@ export function registerPrepressFileRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      await normalizeFinalProductionArtworkAllocations({
-        organizationId,
-        lineItemId: req.params.lineItemId,
-        actorUserId: getUserId(req.user) ?? null,
-        actorName: `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email || null,
-      });
+      const plan = await allocationDefaultPlan({organizationId,lineItemId:req.params.lineItemId});
+      if (!plan) return res.status(404).json({error:'Line item not found'});
 
       const files = await prepressFileService.getLineItemFiles(req.params.lineItemId, organizationId);
       const [lineItemRow] = await db
@@ -877,6 +829,7 @@ export function registerPrepressFileRoutes(
 
         return {
           ...f,
+          suggestedQuantity: plan.defaults.find(d=>d.id===f.id)?.productionQuantity ?? null,
           computedDisplayFilename: prepressFileService.buildComputedDisplayFilename({
             role: f.role,
             originalFilename: f.originalFilename,

@@ -49,11 +49,11 @@ export function slugify(text: string): string {
     .replace(/^-|-$/g, "");
 }
 
-export async function createOrgWithInvite(params: CreateOrgParams): Promise<CreateOrgResult> {
+export async function createOrgWithInvite(params: CreateOrgParams, store:typeof db | import('../operations').StaffOperationTransaction=db): Promise<CreateOrgResult> {
   const { name, slug, createdByUserId, ownerEmail } = params;
   const normalizedEmail = ownerEmail.trim().toLowerCase();
 
-  return await db.transaction(async (tx) => {
+  return await store.transaction(async (tx) => {
     // ── 1. Insert organization ──────────────────────────────────────────────
     const [org] = await tx
       .insert(organizations)

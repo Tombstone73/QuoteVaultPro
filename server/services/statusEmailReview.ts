@@ -16,9 +16,9 @@ const activeOrSent = ["queued", "processing", "retrying", "needs_review", "sent"
 const scope = (organizationId: string, jobId: string) =>
   and(eq(jobs.organizationId, organizationId), eq(jobs.id, jobId), eq(jobs.deliveryType, "order_status"));
 
-export async function reviewStatusEmail(input: { organizationId: string; jobId: string; reviewer: Reviewer; command: Command }): Promise<StatusEmailReviewResult> {
+export async function reviewStatusEmail(input: { organizationId: string; jobId: string; reviewer: Reviewer; command: Command }, runner: Pick<typeof db,'transaction'> = db): Promise<StatusEmailReviewResult> {
   const { organizationId, jobId, reviewer, command } = input;
-  return db.transaction(async tx => {
+  return runner.transaction(async tx => {
     const [member] = await tx.select({ id: users.id }).from(userOrganizations)
       .innerJoin(users, eq(users.id, userOrganizations.userId)).where(and(
         eq(userOrganizations.organizationId, organizationId), eq(userOrganizations.userId, reviewer.userId),

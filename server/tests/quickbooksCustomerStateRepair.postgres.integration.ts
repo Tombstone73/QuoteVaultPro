@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { and, eq, sql } from 'drizzle-orm';
 import { db, pool } from '../db';
-import { customers, auditLogs, organizations, users, userOrganizations } from '../../shared/schema';
+import { customers, customerContacts, auditLogs, organizations, users, userOrganizations } from '../../shared/schema';
+import { findSuspiciousQBContacts } from '../quickbooksService';
 import { mapQBCustomerToLocal } from '../lib/quickbooksCustomerMapping';
 import { assessQuickBooksCustomerStates } from '../lib/quickbooksCustomerStateAssessment';
 import { customerStateAssessmentColumns, repairQuickBooksCustomerStates } from '../services/quickbooksCustomerStateRepair';
@@ -36,6 +37,17 @@ async function plan() {
 }
 const apply = async (reviewedPlan: unknown, overrides: Partial<Parameters<typeof repairQuickBooksCustomerStates>[1]> = {}) =>
   repairQuickBooksCustomerStates(db, { organizationId: org, actorUserId: actor, reviewedPlan, source, expectedFields: 2, apply: true, ...overrides });
+
+test('suspicious contact report requires both contact and linked customer to belong to the tenant', async () => {
+  const ownedId=randomUUID();
+  const contact={customerId,firstName:'Main Contact',lastName:'',externalSource:'quickbooks'};
+  await db.insert(customerContacts).values([
+    {...contact,id:ownedId,organizationId:org},
+    {...contact,id:randomUUID(),organizationId:otherOrg},
+  ]);
+  expect((await findSuspiciousQBContacts(org)).map(r=>r.contactId)).toEqual([ownedId]);
+  expect(await findSuspiciousQBContacts(otherOrg)).toEqual([]);
+});
 
 test('default preview is database-enforced read-only and has no customer/audit writes', async () => {
   const before = await current();

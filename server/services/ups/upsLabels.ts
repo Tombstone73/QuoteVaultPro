@@ -5,6 +5,7 @@ import { companySettings, fulfillmentEvents, invoices, orderLineItems, orders, s
   upsCarrierAdjustments, upsLabelPurchases, upsLabelPurchaseOrders, upsPackageLabels, upsShipmentRateQuotes } from '@shared/schema';
 import type { ShippingParty } from '@shared/shippingDocuments';
 import { db } from '../../db';
+import type { StaffOperationTransaction } from '../../operations';
 import { isFulfillmentQueueEligibleOrder } from '../fulfillment/eligibility';
 import { FulfillmentDashboardRepo, ShipmentRepo } from '../fulfillment/repository';
 import { FulfillmentHttpError } from '../fulfillment/types';
@@ -208,8 +209,8 @@ export { purchaseHistory as getUpsLabelHistory };
 
 /** Retires only a proven sample placeholder; no UPS request, void, or carrier credit is implied. */
 export async function retireUpsSampleLabel(orgId: string, shipmentId: string, purchaseId: string,
-  actorUserId: string, input: { reason: string; evidenceReference?: string }) {
-  return db.transaction(async tx => {
+  actorUserId: string, input: { reason: string; evidenceReference?: string }, runner: Pick<typeof db,'transaction'> = db) {
+  return runner.transaction(async tx => {
     const [shipment] = await tx.select().from(shipments).where(and(eq(shipments.organizationId, orgId),
       eq(shipments.id, shipmentId))).for('update').limit(1);
     if (!shipment || shipment.status !== 'DRAFT') throw new FulfillmentHttpError(409,
@@ -249,9 +250,9 @@ async function markUncertain(orgId: string, purchaseId: string, errorCode: strin
 }
 
 async function persistUpsPurchase(orgId: string, attempt: typeof upsLabelPurchases.$inferSelect,
-  normalized: UpsPurchaseResult, packageIds: string[], actorUserId?: string | null) {
+  normalized: UpsPurchaseResult, packageIds: string[], actorUserId?: string | null, runner: Pick<typeof db, 'transaction'> = db) {
   let stage = "lock_shipment";
-  try { await db.transaction(async tx => {
+  try { await runner.transaction(async tx => {
     const [locked] = await tx.select({ id: shipments.id, status: shipments.status }).from(shipments).where(and(
       eq(shipments.organizationId, orgId), eq(shipments.id, attempt.shipmentId))).for('update').limit(1);
     if (!locked || locked.status !== 'DRAFT') throw new FulfillmentHttpError(409, 'Shipment changed after the UPS response. Review the attempt and shipment before recovery.', 'UPS_RECOVERY_SHIPMENT_CHANGED');
@@ -327,7 +328,7 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
   optionId: string;
   customerCharge?: { source: 'selected_rate'; expectedShippingCents?: number }
     | { source: 'manual'; shippingCents: number; expectedOrderUpdatedAt: string };
-}, actorUserId?: string | null) {
+}, actorUserId?: string | null, beforeClaim?: (tx: StaffOperationTransaction) => Promise<void>, recordClaim?: (tx: StaffOperationTransaction, attemptId:string) => Promise<void>) {
   const details = await resolveUpsShippingContext(orgId, shipmentId);
   const credentials = await upsRateCredentials(orgId);
   if (!details.packages.length) throw new FulfillmentHttpError(409, 'All boxes already have external tracking.', 'UPS_NO_UNLABELED_PACKAGES');
@@ -429,6 +430,7 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
         Boolean(shipment.repackSourceId && qty > projection.productionCompleteQuantity - projection.operationallyFulfilledQuantity);
     })) throw new FulfillmentHttpError(409,
       'Shipment quantities are no longer ready and unreserved. Review the draft before buying labels.', 'UPS_ALLOCATION_INCOMPLETE');
+    await beforeClaim?.(tx);
     const estimateCents = cents(rate.total);
     if (estimateCents == null) throw new FulfillmentHttpError(409, 'UPS rate amount is invalid. Get fresh rates.', 'UPS_RATE_STALE');
     if (useSelectedRate || override) {
@@ -464,6 +466,7 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
         selectedQuoteCurrency: rate.currency },
       providerTransactionId: randomUUID().replace(/-/g, ''), requestFingerprint: fingerprint,
       createdByUserId: actorUserId ?? null }).returning();
+    await recordClaim?.(tx,created.id);
     return created;
   });
   // No automatic retry after this point. UPS does not document a create-shipment idempotency guarantee for transId.
@@ -545,13 +548,14 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
 }
 
 /** Replays a previously captured provider response only; never calls UPS shipment creation again. */
-export async function recoverRecordedUpsPurchase(orgId: string, shipmentId: string, purchaseId: string, actorUserId?: string | null) {
-  const [attempt] = await db.select().from(upsLabelPurchases).where(and(eq(upsLabelPurchases.organizationId, orgId),
+export async function recoverRecordedUpsPurchase(orgId: string, shipmentId: string, purchaseId: string, actorUserId?: string | null,
+  runner: Pick<typeof db, 'select' | 'transaction'> = db) {
+  const [attempt] = await runner.select().from(upsLabelPurchases).where(and(eq(upsLabelPurchases.organizationId, orgId),
     eq(upsLabelPurchases.shipmentId, shipmentId), eq(upsLabelPurchases.id, purchaseId))).limit(1);
   if (!attempt) throw new FulfillmentHttpError(404, 'UPS attempt not found.', 'NOT_FOUND');
   if (attempt.status !== 'UNCERTAIN') throw new FulfillmentHttpError(409, 'Only an uncertain attempt can be recovered.', 'UPS_RECOVERY_UNAVAILABLE');
   const response = object(attempt.providerEvidence).response;
-  const allPackages = await db.select({ id: shipmentPackages.id }).from(shipmentPackages).where(and(
+  const allPackages = await runner.select({ id: shipmentPackages.id }).from(shipmentPackages).where(and(
     eq(shipmentPackages.organizationId, orgId), eq(shipmentPackages.shipmentId, shipmentId))).orderBy(shipmentPackages.ordinal);
   const packages = boxesInPurchase(allPackages, attempt.providerEvidence);
   const normalized = normalizeUpsPurchase(response, packages.length,
@@ -561,7 +565,7 @@ export async function recoverRecordedUpsPurchase(orgId: string, shipmentId: stri
   if (attempt.environment === 'live' && (isUpsPlaceholderTracking(normalized.providerShipmentId) ||
     normalized.labels.some(label => isUpsPlaceholderTracking(label.trackingNumber))))
     throw new FulfillmentHttpError(409, 'A live UPS attempt returned sample tracking. Investigate with UPS before recovery.', 'UPS_MANUAL_RECOVERY_REQUIRED');
-  try { await persistUpsPurchase(orgId, attempt, normalized, packages.map(pkg => pkg.id), actorUserId); }
+  try { await persistUpsPurchase(orgId, attempt, normalized, packages.map(pkg => pkg.id), actorUserId, runner); }
   catch (error) {
     if (error instanceof FulfillmentHttpError) throw error;
     throw new FulfillmentHttpError(409, `Local recovery for UPS attempt ${attempt.id} is not confirmed. Refresh its history; do not buy another label. Ask an administrator to review the persistence diagnostics.`, 'UPS_LOCAL_RECOVERY_REQUIRED');
@@ -630,8 +634,8 @@ export function hasCompleteUpsBoxMapping(labels: Array<{ id: string; packageId: 
 /** A completed provider purchase stays locked until every distinct label is
  * matched to one saved physical box. This operation never calls UPS. */
 export async function verifyUpsPackageLabelMapping(orgId: string, shipmentId: string, purchaseId: string,
-  actorUserId: string, assignments: Array<{ labelId: string; packageId: string }>) {
-  return db.transaction(async tx => {
+  actorUserId: string, assignments: Array<{ labelId: string; packageId: string }>, runner: Pick<typeof db,'transaction'> = db) {
+  return runner.transaction(async tx => {
     const [shipment] = await tx.select({ status: shipments.status }).from(shipments).where(and(
       eq(shipments.organizationId, orgId), eq(shipments.id, shipmentId))).for('update').limit(1);
     if (shipment?.status !== 'DRAFT') throw new FulfillmentHttpError(409,
@@ -671,7 +675,7 @@ export async function verifyUpsPackageLabelMapping(orgId: string, shipmentId: st
   });
 }
 
-export async function voidUpsLabel(orgId: string, purchaseId: string, actorUserId?: string | null) {
+export async function voidUpsLabel(orgId: string, purchaseId: string, actorUserId?: string | null, beforeClaim?: (tx: StaffOperationTransaction) => Promise<void>, recordClaim?: (tx: StaffOperationTransaction, attemptId:string) => Promise<void>) {
   const [candidate] = await db.select().from(upsLabelPurchases).where(and(
     eq(upsLabelPurchases.organizationId, orgId), eq(upsLabelPurchases.id, purchaseId))).limit(1);
   if (!candidate) throw new FulfillmentHttpError(404, 'UPS purchase not found.', 'NOT_FOUND');
@@ -697,11 +701,13 @@ export async function voidUpsLabel(orgId: string, purchaseId: string, actorUserI
     const labels = await tx.select({ trackingNumber: upsPackageLabels.trackingNumber }).from(upsPackageLabels).where(and(
       eq(upsPackageLabels.organizationId, orgId), eq(upsPackageLabels.purchaseId, row.id)));
     if (!labels.length) throw new FulfillmentHttpError(409, 'Stored UPS label identities are missing. Contact UPS before proceeding.', 'UPS_VOID_UNAVAILABLE');
+    await beforeClaim?.(tx);
     await tx.update(upsLabelPurchases).set({ status: 'VOID_REQUESTING', voidRequestedAt: new Date(),
       errorCode: null, updatedAt: new Date() }).where(eq(upsLabelPurchases.id, row.id));
     await tx.insert(fulfillmentEvents).values({ organizationId: orgId, actorUserId: actorUserId ?? null,
       entityType: 'SHIPMENT', entityId: row.shipmentId, eventType: 'SHIPMENT_UPDATED',
       payloadJson: { action: 'ups_label_void_requested', purchaseId, providerShipmentId: row.providerShipmentId } });
+    await recordClaim?.(tx,row.id);
     return { ...row, trackingNumbers: labels.map(label => label.trackingNumber) };
   });
   if (!attempt) return { status: 'VOID_ACCEPTED', carrierCreditConfirmed: false };
@@ -751,8 +757,8 @@ export async function voidUpsLabel(orgId: string, purchaseId: string, actorUserI
 
 /** Operator evidence only. Does not call UPS, refund carrier cost, or reverse fulfilled quantities. */
 export async function reportExternalUpsCancellation(orgId: string, shipmentId: string, purchaseId: string,
-  actorUserId: string, input: { reason: string; reference?: string | null; confirmedTrackingNumbers?: string[] }) {
-  return db.transaction(async tx => {
+  actorUserId: string, input: { reason: string; reference?: string | null; confirmedTrackingNumbers?: string[] }, runner: Pick<typeof db,'transaction'> = db) {
+  return runner.transaction(async tx => {
     await tx.select({ id: shipments.id }).from(shipments).where(and(eq(shipments.organizationId, orgId),
       eq(shipments.id, shipmentId))).for('update').limit(1);
     const [row] = await tx.select().from(upsLabelPurchases).where(and(eq(upsLabelPurchases.organizationId, orgId),

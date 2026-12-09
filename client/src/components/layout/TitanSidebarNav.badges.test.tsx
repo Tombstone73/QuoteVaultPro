@@ -22,6 +22,7 @@ const mockUseQuery = jest.fn((options: any) => {
 });
 
 jest.mock("@tanstack/react-query", () => ({ useQuery: (options: any) => mockUseQuery(options) }));
+jest.mock("@/lib/operationalBadgeEvents", () => ({ operationalBadgeEventMode: false }));
 jest.mock("@/hooks/useAutomaticPolling", () => ({ useAutomaticPolling: () => ({ allowed: mockAutomaticPollingAllowed, wakeVersion: 0 }) }));
 jest.mock("@/lib/queryClient", () => ({ apiFetch: (...args: any[]) => mockApiFetch(...args) }));
 jest.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: "staff-1" } }) }));
@@ -90,6 +91,16 @@ test("valid organization executes the canonical count query and renders all reso
   }
 });
 
+test("polling approvals requests only the count projection", async () => {
+  renderSidebar();
+  const query = mockUseQuery.mock.calls.map(([options]) => options)
+    .find((options) => options.queryKey[0] === "/api/quotes/pending-approvals");
+  expect(query).toMatchObject({ queryKey: ["/api/quotes/pending-approvals", "count", "org-a"] });
+  mockApiFetch.mockResolvedValue({ ok: true, json: async () => ({ success: true, count: 4 }) });
+  await expect(query.queryFn()).resolves.toEqual({ success: true, count: 4 });
+  expect(mockApiFetch).toHaveBeenCalledWith("/api/quotes/pending-approvals/count");
+});
+
 test("authoritative zero displays while loading and failed requests do not claim zero", async () => {
   summaryByOrg = { "org-a": { ...summary, orders: 0, roll: 0 } };
   expect(navBadge(renderSidebar(), "Orders")).toBe("0");
@@ -128,14 +139,4 @@ test("the existing proofing queue excludes production bypass before strict proof
   const badgeCount = readFileSync("server/services/proofingBadgeCount.ts", "utf8");
   expect(summaryService).toContain("countProofingBadge(organizationId)");
   expect(badgeCount).toContain("ne(orderLineItems.workflowState, 'no_production_required' as any)");
-});
-
-test("polling approvals requests only the count projection", async () => {
-  renderSidebar();
-  const query = mockUseQuery.mock.calls.map(([options]) => options)
-    .find((options) => options.queryKey[0] === "/api/quotes/pending-approvals");
-  expect(query).toMatchObject({ queryKey: ["/api/quotes/pending-approvals", "count", "org-a"] });
-  mockApiFetch.mockResolvedValue({ ok: true, json: async () => ({ success: true, count: 4 }) });
-  await expect(query.queryFn()).resolves.toEqual({ success: true, count: 4 });
-  expect(mockApiFetch).toHaveBeenCalledWith("/api/quotes/pending-approvals/count");
 });

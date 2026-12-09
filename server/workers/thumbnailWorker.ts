@@ -34,7 +34,8 @@ export const THUMBNAIL_PENDING_RETRY_MS = 30 * 60 * 1000;
 let stopFallback: (() => void) | null = null;
 let isPolling = false;
 let isDrainingTriggeredPolls = false;
-type TriggeredThumbnailRequest = { attachmentType: AttachmentType; attachmentId: string; authorizedRead: boolean };
+type RecoveryBinding = {organizationId:string;fileRecordId:string};
+type TriggeredThumbnailRequest = { attachmentType: AttachmentType; attachmentId: string; authorizedRead: boolean; binding?:RecoveryBinding };
 const triggeredThumbnailQueue: TriggeredThumbnailRequest[] = [];
 
 const LOCAL_ORIGINAL_NOT_PRESENT = "local_original_not_present";
@@ -107,6 +108,7 @@ async function claimForProcessing(row: PendingAttachmentRow): Promise<boolean> {
     .where(
       and(
         eq(baseTable.id, row.id),
+        eq(baseTable.fileRecordId,row.fileRecordId),
         or(
           eq(baseTable.thumbStatus, "uploaded"),
           and(eq(baseTable.thumbStatus, "thumb_pending"), lte(baseTable.updatedAt, staleBefore)),
@@ -239,6 +241,7 @@ function pendingAttachmentWhere(table: typeof quoteAttachments | typeof orderAtt
 async function fetchPendingAttachmentById(args: {
   attachmentType: AttachmentType;
   attachmentId: string;
+  binding?:RecoveryBinding;
 }): Promise<PendingAttachmentRow[]> {
   if (args.attachmentType === "quote") {
     const rows = await db
@@ -254,7 +257,7 @@ async function fetchPendingAttachmentById(args: {
         thumbError: quoteAttachments.thumbError,
       })
       .from(quoteAttachments)
-      .where(and(eq(quoteAttachments.id, args.attachmentId), pendingAttachmentWhere(quoteAttachments)))
+      .where(and(eq(quoteAttachments.id, args.attachmentId), pendingAttachmentWhere(quoteAttachments),args.binding?and(eq(quoteAttachments.organizationId,args.binding.organizationId),eq(quoteAttachments.fileRecordId,args.binding.fileRecordId),inArray(quoteAttachments.thumbStatus,['uploaded','thumb_pending'])):undefined))
       .limit(1);
     return rows.map((r: any) => ({ ...r, organizationId: r.organizationId || "" }));
   }
@@ -273,7 +276,7 @@ async function fetchPendingAttachmentById(args: {
     })
     .from(orderAttachments)
     .innerJoin(orders, eq(orders.id, orderAttachments.orderId))
-    .where(and(eq(orderAttachments.id, args.attachmentId), pendingAttachmentWhere(orderAttachments)))
+    .where(and(eq(orderAttachments.id, args.attachmentId), pendingAttachmentWhere(orderAttachments),args.binding?and(eq(orders.organizationId,args.binding.organizationId),eq(orderAttachments.fileRecordId,args.binding.fileRecordId),inArray(orderAttachments.thumbStatus,['uploaded','thumb_pending'])):undefined))
     .limit(1);
   return rows.map((r: any) => ({ ...r, organizationId: r.organizationId || "" }));
 }
@@ -580,9 +583,9 @@ export function triggerThumbnailGenerationForAttachment(args: {
 export function triggerThumbnailGenerationForAuthorizedRead(args: {
   attachmentType: AttachmentType;
   attachmentId: string;
-}): void {
+} & RecoveryBinding): void {
   if (!args.attachmentId) return;
-  queueThumbnailGeneration(args.attachmentType, args.attachmentId, true, "authorized-derivative-read");
+  queueThumbnailGeneration(args.attachmentType, args.attachmentId, true, "authorized-derivative-read", {organizationId:args.organizationId,fileRecordId:args.fileRecordId});
 }
 
 function queueThumbnailGeneration(
@@ -590,6 +593,7 @@ function queueThumbnailGeneration(
   attachmentId: string,
   authorizedRead: boolean,
   reason: string,
+  binding?: RecoveryBinding,
 ): void {
   const alreadyQueued = triggeredThumbnailQueue.find(
     (entry) => entry.attachmentType === attachmentType && entry.attachmentId === attachmentId
@@ -597,8 +601,9 @@ function queueThumbnailGeneration(
   if (alreadyQueued) {
     // A read can upgrade a queued upload trigger when scheduled work is gated.
     alreadyQueued.authorizedRead ||= authorizedRead;
+    if(binding)alreadyQueued.binding=binding;
   } else {
-    triggeredThumbnailQueue.push({ attachmentType, attachmentId, authorizedRead });
+    triggeredThumbnailQueue.push({ attachmentType, attachmentId, authorizedRead, binding });
   }
 
   const handle = setImmediate(() => {

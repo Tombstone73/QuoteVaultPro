@@ -22,7 +22,9 @@ import type { Express } from "express";
 import { db } from "../db";
 import { products, pbv2TreeVersions, materials, pricingFormulas } from "@shared/schema";
 import { eq, and, inArray, asc } from "drizzle-orm";
-import { getRequestOrganizationId } from "../tenantContext";
+import { z } from 'zod';
+import { defineStaffRead, staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
+import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -289,6 +291,11 @@ export function registerPricingAuditRoutes(
   }
 ): void {
   const { isAuthenticated, tenantContext, isAdmin } = middleware;
+  const ops = staffOperationsFor(app);
+  const audit = defineStaffRead({id:'pricing.audit', description:'Inspect pricing configuration and material usage across active products.',
+    transports:[{method:'GET',path:'/api/admin/pricing-audit'}], input:z.object({}).strict(),
+    available:actor=>hasAdminOrOwnerOperationalRole(actor.organizationRole), authorize:()=>{}, read:actor=>readPricingAudit(actor.organizationId)});
+  ops.register(audit);
 
   /**
    * GET /api/admin/pricing-audit
@@ -303,10 +310,17 @@ export function registerPricingAuditRoutes(
     isAdmin,
     async (req: any, res) => {
       try {
-        const organizationId = getRequestOrganizationId(req);
-        if (!organizationId) {
-          return res.status(500).json({ message: "Missing organization context" });
-        }
+        return res.json(await ops.read(audit.id, staffActorFromRequest(req), {}));
+      } catch (error) {
+        if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
+        console.error("[PricingAudit] Error:", error);
+        return res.status(500).json({ message: "Failed to run pricing audit" });
+      }
+    }
+  );
+}
+
+async function readPricingAudit(organizationId: string): Promise<PricingAuditResult> {
 
         // ── 1. Fetch all active products ───────────────────────────────────
         const allProducts = await db
@@ -321,7 +335,7 @@ export function registerPricingAuditRoutes(
           .orderBy(asc(products.name));
 
         if (allProducts.length === 0) {
-          return res.json(buildEmptyResult(organizationId));
+          return buildEmptyResult(organizationId);
         }
 
         const productIds = allProducts.map((p) => p.id);
@@ -525,13 +539,7 @@ export function registerPricingAuditRoutes(
           rows,
         };
 
-        return res.json(result);
-      } catch (error) {
-        console.error("[PricingAudit] Error:", error);
-        return res.status(500).json({ message: "Failed to run pricing audit" });
-      }
-    }
-  );
+        return result;
 }
 
 function buildEmptyResult(organizationId: string): PricingAuditResult {

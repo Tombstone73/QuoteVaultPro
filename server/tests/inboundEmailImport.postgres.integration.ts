@@ -17,6 +17,18 @@ import { InboundOrderService } from '../services/inboundOrders/InboundOrderServi
 import { InboundOrderParsingService } from '../services/inboundOrders/InboundOrderParsingService';
 import { inboundOrderParsedDraftSchema } from '@shared/inboundOrdersApi';
 import { inboundImportContext } from '../services/inboundOrders/inboundEmailImportContext';
+import { staffOperationsFor } from '../operations';
+import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
+import { readNativeReview } from '../services/assistant/execution/nativeOperationReview';
+import { runNativeReview } from '../services/assistant/execution/nativeOperationExecution';
+import { saveNativeGoFixture } from './helpers/nativeGoFixture';
+import { assistantStructuredCardSchema } from '@shared/assistantContracts';
+import { assistantContextEnvelopeSchema } from '@shared/assistantContracts';
+import { DrizzleAssistantRepository } from '../storage/assistant.repo';
+import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
 
 const secondPool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
 const second = drizzle(secondPool, { schema });
@@ -63,6 +75,182 @@ function service(adapter=provider(),database:any=db){
   return new InboundEmailIngestionService(database,{gmail:adapter},new InboundOrdersRepository(database),storage as any,new InboundEmailImportRepository(database));
 }
 const pull=(s:InboundEmailIngestionService)=>s.pullLatestEmails({organizationId:org,actorUserId:user});
+
+test('native staff pull and persisted GO resume the same durable discovery and mailbox publication',async()=>{
+  const list=jest.fn(provider().listRecentMessages),get=jest.fn(provider().getMessage!),adapter=provider({listRecentMessages:list,getMessage:get});
+  const ingestion=service(adapter),app=express();app.use(express.json());const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:org,orgRole:'member',user:{id:user,accountType:'INTERNAL_USER'}});next();};
+  registerInboundOrderRoutes(app,{isAuthenticated:identity,tenantContext:identity,assertInternalUser:()=>true,inboundEmailIngestionService:ingestion});
+  await db.insert(schema.userOrganizations).values({organizationId:org,userId:user,role:'member'});await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry}),actor={organizationId:org,userId:user,organizationRole:'member',permissions:['assistant.internal_staff']};
+  const native=await request(app).post('/api/inbound-orders/email/pull-latest').send({limit:5});expect(native.body).toMatchObject({success:true,data:{summary:{created:1,failed:0}}});expect(get).toHaveBeenCalledTimes(1);
+  const {turn,context}=await saveNativeGoFixture(app,gateway,actor,'inbound.pull_latest',{limit:5}),card=turn.assistantMessage.structuredCards?.map(c=>assistantStructuredCardSchema.parse(c)).find(c=>c.kind==='action_proposal');if(card?.kind!=='action_proposal')throw Error('No review');
+  const conversationId=turn.assistantMessage.conversationId,review=readNativeReview(card.plan,{...actor,conversationId,turnId:turn.turnId}),p=await runNativeReview(registry,actor,conversationId,turn.turnId,review,context);if(p.kind!=='prepared')throw Error('No confirmation');
+  const go=()=>runNativeReview(registry,actor,conversationId,turn.turnId,review,context,{planId:p.plan.id,expectedVersion:p.plan.version,token:p.token});message={...message,messageId:randomUUID()};
+  // Lose the in-process notification after GO commits, then restart without rollout enabled.
+  jest.spyOn(ingestion,'completeStaffPull').mockResolvedValueOnce(null);await go();expect(list).toHaveBeenCalledTimes(1);
+  process.env.WORKER_INBOUND_EMAIL_IMPORTS_ENABLED='false';const restarted=service(adapter,second);
+  const childEnv={...process.env,INBOUND_STAFF_PULL_CHILD:'fixture',INBOUND_STAFF_PULL_ORG:org,INBOUND_STAFF_PULL_MESSAGE:JSON.stringify(message)};
+  for(const key of ['DATABASE_URL','DIRECT_DATABASE_URL','MIGRATION_DATABASE_URL'])delete (childEnv as NodeJS.ProcessEnv)[key];
+  const restart=()=>new Promise<number[]>((resolve,reject)=>{const child=spawn(process.execPath,['--experimental-vm-modules','node_modules/jest/bin/jest.js','--config','jest.local-postgres.config.js','--runInBand','--testMatch','**/inboundStaffPullRestart.ts','--runTestsByPath','server/tests/helpers/inboundStaffPullRestart.ts'],{env:childEnv,stdio:['ignore','pipe','pipe'],timeout:60000});let output='';child.stdout.on('data',c=>output+=c);child.stderr.on('data',c=>output+=c);child.on('error',reject);child.on('close',code=>{const m=/STAFF_PULL_COUNTS:(\d+),(\d+)/.exec(output);if(code!==0||!m)return reject(Error(output.slice(-2000)));resolve([Number(m[1]),Number(m[2])]);});});
+  const counts=await Promise.all([restart(),restart()]);expect(counts[0].map((v,i)=>v+counts[1][i])).toEqual([1,1]);
+  const mailboxState=async()=>(await db.select().from(schema.inboundEmailMailboxes).where(eq(schema.inboundEmailMailboxes.id,mailbox.id)))[0];
+  const completed=await mailboxState();expect(completed).toMatchObject({lastPullStatus:'success',settingsJson:{latestPullSummary:{result:{created:1,failed:0}}}});
+  await go();await restarted.recoverStaffPulls(org);expect((await mailboxState()).lastPulledAt).toEqual(completed.lastPulledAt);expect(list).toHaveBeenCalledTimes(1);expect(get).toHaveBeenCalledTimes(1);expect(await inbound()).toHaveLength(2);
+  const submissions=await db.select().from(schema.inboundEmailImportJobs).where(and(eq(schema.inboundEmailImportJobs.organizationId,org),eq(schema.inboundEmailImportJobs.workKind,'discovery')));expect(submissions).toHaveLength(2);for(const s of submissions)expect(s.discoveryJson?.staffPull?.result?.summary).toEqual(native.body.data.summary);
+},90000);
+
+test('staff HTTP and persisted GO agree on explicit learning, partial bulk outcomes and no repeated writes',async()=>{
+  const app=express();app.use(express.json());const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:org,orgRole:'member',user:{id:user,accountType:'INTERNAL_USER'}});next();};
+  registerInboundOrderRoutes(app,{isAuthenticated:identity,tenantContext:identity,assertInternalUser:()=>true});
+  await db.insert(schema.userOrganizations).values({organizationId:org,userId:user,role:'member'});await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  const actor={organizationId:org,userId:user,organizationRole:'member',permissions:['assistant.internal_staff']},registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const [customer]=await db.insert(schema.customers).values({organizationId:org,companyName:'Classification fixture'}).returning();
+  const fixture=async()=>{const {record}=await new InboundOrderService(records).createManualInboundOrder({organizationId:org,actorUserId:user,bodyText:'Staff classification'});
+    const [file,held]=await db.insert(schema.inboundOrderFiles).values([{organizationId:org,inboundRecordId:record.id,sourceFilename:'invoice.pdf',status:'available' as const,metadataJson:{storageKey:'PRIVATE_STORAGE_FIXTURE'}},{organizationId:org,inboundRecordId:record.id,sourceFilename:'held.zip',status:'quarantined' as const}]).returning();return {record,file,held};};
+  const http=await fixture(),ai=await fixture();const learn={classification:'PO',rememberForCustomer:true,rule:{customerId:customer.id,matchType:'filename_contains',matchValue:'invoice'}};
+  const h=await request(app).post(`/api/inbound-orders/${http.record.id}/files/${http.file.id}/classification`).send(learn).expect(200);expect(h.body.data.rule.customerId).toBe(customer.id);
+  async function confirm(op:string,input:Record<string,unknown>){const {turn,context}=await saveNativeGoFixture(app,gateway,actor,op,input);const card=turn.assistantMessage.structuredCards?.map(c=>assistantStructuredCardSchema.parse(c)).find(c=>c.kind==='action_proposal');if(card?.kind!=='action_proposal')throw Error('Missing saved review');
+    const conversationId=turn.assistantMessage.conversationId,review=readNativeReview(card.plan,{...actor,conversationId,turnId:turn.turnId}),p=await runNativeReview(registry,actor,conversationId,turn.turnId,review,context);if(p.kind!=='prepared')throw Error('Missing prepared review');
+    const go=()=>runNativeReview(registry,actor,conversationId,turn.turnId,review,context,{planId:p.plan.id,expectedVersion:p.plan.version,token:p.token});const first=await go(),replay=await go();expect(JSON.stringify([p,first,replay])).not.toContain('PRIVATE_STORAGE_FIXTURE');return {review,first,replay};}
+  const learned=await confirm('inbound.classify_file',{...learn,inboundRecordId:ai.record.id,fileId:ai.file.id});expect(learned.review.snapshot.preview.details.learning).toMatchObject({requested:true,willCreate:true,customerId:customer.id});expect(JSON.stringify(learned.replay)).toContain('Customer rule: saved');
+  const missing=randomUUID(),bulk=(f:typeof ai)=>({classification:'ARTWORK',fileIds:[f.file.id,f.held.id,missing,f.file.id]});
+  const b=await request(app).post(`/api/inbound-orders/${http.record.id}/files/classification/bulk`).send(bulk(http)).expect(200);expect(b.body.data.files).toHaveLength(1);expect(b.body.data.errors).toHaveLength(2);expect(b.body.data.warnings).toHaveLength(1);
+  const batch=await confirm('inbound.classify_files',{...bulk(ai),inboundRecordId:ai.record.id});expect(JSON.stringify(batch.replay)).toContain('updated with warning: 1; failed: 2, 3');
+  for(const f of [http,ai]){expect((await records.getFile(org,f.record.id,f.file.id))?.role).toBe('artwork');expect((await records.listEvents(org,f.record.id)).filter(e=>e.eventType==='attachment.classification_rule.created')).toHaveLength(1);expect((await records.listEvents(org,f.record.id)).filter(e=>e.eventType==='attachment.classification.updated')).toHaveLength(2);}
+  expect(await db.select().from(schema.inboundAttachmentClassificationRules).where(eq(schema.inboundAttachmentClassificationRules.organizationId,org))).toHaveLength(2);
+  const invalid={...learn,rule:{...learn.rule,customerId:randomUUID()}};
+  const warning=await request(app).post(`/api/inbound-orders/${http.record.id}/files/${http.file.id}/classification`).send(invalid).expect(200);
+  expect(warning.body.data).toMatchObject({rule:null,warning:expect.stringContaining('not saved')});
+  const noRule=await confirm('inbound.classify_file',{...invalid,inboundRecordId:ai.record.id,fileId:ai.file.id});expect(noRule.review.snapshot.preview.details.learning).toMatchObject({requested:true,willCreate:false});expect(JSON.stringify(noRule.replay)).toContain('Customer rule: not saved');
+  expect(await db.select().from(schema.inboundAttachmentClassificationRules).where(eq(schema.inboundAttachmentClassificationRules.organizationId,org))).toHaveLength(2);
+});
+
+test('staged staff provider operation waits for committed GO, executes once with the native HTTP arguments and never retries a claimed request',async()=>{
+  await db.insert(schema.userOrganizations).values({organizationId:org,userId:user,role:'member'});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  const {record}=await new InboundOrderService(records).createManualInboundOrder({organizationId:org,actorUserId:user,bodyText:'Fixture intake'});
+  await db.update(schema.inboundOrderRecords).set({sourceType:'email'}).where(eq(schema.inboundOrderRecords.id,record.id));
+  const work=jest.fn(async(_i:unknown)=>({ok:true}));const app=express();app.use(express.json());
+  const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:org,orgRole:'member',user:{id:user,accountType:'INTERNAL_USER'}});next();};
+  registerInboundOrderRoutes(app,{isAuthenticated:identity,tenantContext:identity,assertInternalUser:()=>true,inboundEmailIngestionService:{manuallyReprocessInboundEmailRecord:work} as any});
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry}),actor={organizationId:org,userId:user,organizationRole:'member',permissions:['assistant.internal_staff']};
+  const args={inboundRecordId:record.id,action:'backfill_attachments'};
+  const {turn,context}=await saveNativeGoFixture(app,gateway,actor,'inbound.reprocess_email',args),card=turn.assistantMessage.structuredCards?.map(c=>assistantStructuredCardSchema.parse(c)).find(c=>c.kind==='action_proposal');
+  if(card?.kind!=='action_proposal')throw Error('Missing saved review');const conversationId=turn.assistantMessage.conversationId,review=readNativeReview(card.plan,{...actor,conversationId,turnId:turn.turnId});
+  const prepared=await runNativeReview(registry,actor,conversationId,turn.turnId,review,context);if(prepared.kind!=='prepared')throw Error('Missing confirmation');
+  expect(work).not.toHaveBeenCalled();const go=()=>runNativeReview(registry,actor,conversationId,turn.turnId,review,context,{planId:prepared.plan.id,expectedVersion:prepared.plan.version,token:prepared.token});
+  await go();await go();expect(work).toHaveBeenCalledTimes(1);const [submitted]=(await records.listEvents(org,record.id)).filter(e=>e.eventType==='staff_submission.reprocess_email');expect(submitted.metadataJson).toMatchObject({state:'succeeded'});
+  await request(app).post(`/api/inbound-orders/${record.id}/email-reprocess`).send({action:args.action}).expect(200);expect(work.mock.calls[1]).toEqual(work.mock.calls[0]);
+  const resume=(id:string)=>request(app).post(`/api/inbound-orders/${record.id}/submissions/${id}/resume`);
+  await resume(submitted.id).expect(409);
+  const [unclaimed]=await db.insert(schema.inboundOrderEvents).values({organizationId:org,inboundRecordId:record.id,actorUserId:user,actorType:'user',eventType:submitted.eventType,metadataJson:{...submitted.metadataJson,state:'queued'}}).returning();
+  await resume(unclaimed.id).expect(202);await resume(unclaimed.id).expect(409);expect(work).toHaveBeenCalledTimes(3);
+  const [stale]=await db.insert(schema.inboundOrderEvents).values({organizationId:org,inboundRecordId:record.id,actorUserId:user,actorType:'user',eventType:submitted.eventType,metadataJson:{...submitted.metadataJson,state:'queued'}}).returning();
+  await db.update(schema.inboundOrderRecords).set({sourceType:'manual'}).where(eq(schema.inboundOrderRecords.id,record.id));
+  await resume(stale.id).expect(202);expect((await records.listEvents(org,record.id)).find(e=>e.id===stale.id)?.metadataJson).toMatchObject({state:'stale'});expect(work).toHaveBeenCalledTimes(3);
+});
+
+test('selected archive original: changed bytes fail GO and replay preserves one canonical link and one event',async()=>{
+  const app=express();app.use(express.json());
+  const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:org,orgRole:'owner',user:{id:user,role:'admin',accountType:'INTERNAL_USER'}});next();};
+  const middleware={isAuthenticated:identity,tenantContext:identity,isAdminOrOwner:identity,assertInternalUser:()=>true};
+  registerInboundOrderRoutes(app,middleware);registerAssistantExecutionRoutes(app,middleware);
+  await db.insert(schema.userOrganizations).values({organizationId:org,userId:user,role:'owner'});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  const {record}=await new InboundOrderService(records).createManualInboundOrder({organizationId:org,actorUserId:user,bodyText:'Archive review'});
+  const [zip]=await db.insert(schema.fileRecords).values({organizationId:org,originalFilename:'held.zip',mimeType:'application/zip',sizeBytes:100}).returning();
+  const [archive]=await db.insert(schema.inboundOrderFiles).values({organizationId:org,inboundRecordId:record.id,sourceFilename:'held.zip',mimeType:'application/zip',status:'quarantined',fileRecordId:zip.id}).returning();
+  const scope={organizationId:org,userId:user},repo=new DrizzleAssistantRepository(),conversationId=(await repo.createConversation(scope)).id;
+  const sourceId=randomUUID(),fileId=randomUUID(),provider=randomUUID(),bytes=Buffer.from('%PDF-1.7\nexact fixture evidence'),sha256=createHash('sha256').update(bytes).digest('hex');
+  const prior=process.env.FILE_STORAGE_ROOT,root=await mkdtemp(path.join(tmpdir(),'ph-inbound-selected-'));process.env.FILE_STORAGE_ROOT=root;
+  try{
+    await writeFile(path.join(root,'source.pdf'),bytes);
+    await db.insert(schema.storageProviderConfigs).values({id:provider,organizationId:org,providerType:'local_filesystem',role:'canonical',displayName:'Fixture storage',status:'validated',configJson:{}});
+    await db.insert(schema.fileRecords).values({id:fileId,organizationId:org,originalFilename:'source.pdf',mimeType:'application/pdf',sizeBytes:bytes.length,checksum:sha256,lifecycleState:'stored_hot',createdByUserId:user});
+    await db.insert(schema.storagePlacements).values({fileRecordId:fileId,providerConfigId:provider,localPathRef:'source.pdf',sizeBytes:bytes.length});
+    await db.insert(schema.aiMessageAttachments).values({id:sourceId,orgId:org,conversationId,uploadedByUserId:user,fileRecordId:fileId,originalFilename:'source.pdf',mimeType:'application/pdf',sizeBytes:bytes.length});
+    const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)}),context=assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Inbound',capturedAt:new Date().toISOString(),unsavedChanges:false});
+    const staff={...scope,organizationRole:'owner',email:null,permissions:['assistant.internal_staff'],ipAddress:null,userAgent:null},correlationId=randomUUID(),goal='Attach the selected extracted PO';
+    const args={inboundRecordId:record.id,archiveFileId:archive.id,expectedEvidenceFingerprint:(await records.readEvidenceState(org,record.id)).fingerprint,attachmentId:sourceId,role:'po'};
+    const review=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'inbound.upload_extracted_file',arguments:args},context:{scope,context,actor:staff,correlationId,conversationId,permissions:staff.permissions,goal,activeAttachmentIds:[sourceId]}});
+    expect(review.status).toBe('succeeded');const turn=await repo.createFoundationTurn({...scope,actor:staff,conversationId,context,message:goal,response:'Review ready',correlationId,attachmentIds:[sourceId],structuredCards:review.presentation!.cards});
+    const response=await request(app).post(`/api/assistant/conversations/${conversationId}/plans`).send({turnId:turn!.turnId,context}).expect(201);
+    const {plan,confirmationToken}=response.body.data,go=()=>request(app).post(`/api/assistant/plans/${plan.id}/confirmations`).send({expectedPlanVersion:plan.planVersion,confirmationToken,context});
+    await writeFile(path.join(root,'source.pdf'),Buffer.alloc(bytes.length,65));await go().expect(409);expect(await records.listFiles(org,record.id)).toHaveLength(1);
+    await writeFile(path.join(root,'source.pdf'),bytes);await go().expect(200);await go().expect(200);
+    const links=await records.listFiles(org,record.id);expect(links).toHaveLength(2);expect(links.find(f=>f.id!==archive.id)).toMatchObject({fileRecordId:fileId,checksum:sha256,sourceFilename:'source.pdf',role:'po',metadataJson:{extractedFromArchiveFileId:archive.id}});
+    expect((await records.listEvents(org,record.id)).filter(e=>e.eventType==='archive.extracted_file_uploaded')).toHaveLength(1);
+  }finally{if(prior===undefined)delete process.env.FILE_STORAGE_ROOT;else process.env.FILE_STORAGE_ROOT=prior;await rm(root,{recursive:true,force:true});}
+});
+
+test('mounted manual draft GET does not create a snapshot; explicit staff POST creates exactly one, and gateway reads identical data',async()=>{
+  const {record}=await new InboundOrderService(records).createManualInboundOrder({organizationId:org,actorUserId:user,bodyText:'Synthetic staff draft'});
+  const app=express();app.use(express.json());registerInboundOrderRoutes(app,{isAuthenticated:(req:any,_res:any,next:()=>void)=>{req.user={id:user};next();},tenantContext:(req:any,_res:any,next:()=>void)=>{req.organizationId=org;req.actorOrgRole='member';next();},assertInternalUser:()=>true});
+  const url=`/api/inbound-orders/${record.id}/review-draft`,gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(app)});
+  expect((await request(app).get(url)).body.data).toBeNull();expect(await records.listReviewSnapshots(org,record.id)).toHaveLength(0);
+  const input={action:'initialize',expectedSnapshotId:null,expectedEvidenceFingerprint:null};expect((await request(app).post(url+'/manual').send(input)).status).toBe(200);
+  expect((await request(app).post(url+'/manual').send(input)).status).toBe(409);
+  const http=await request(app).get(url);expect(http.status).toBe(200);
+  const ai=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'inbound.review_draft',arguments:{inboundRecordId:record.id}},context:{scope:{organizationId:org,userId:user},actor:{organizationRole:'member'},permissions:['assistant.internal_staff'],conversationId:'c'} as any});
+  expect(ai.status).toBe('succeeded');expect(JSON.parse(JSON.stringify(ai.result?.data))).toEqual(http.body.data);expect(await records.listReviewSnapshots(org,record.id)).toHaveLength(1);
+});
+
+test('mounted inbox rule review names the conflicting policy and rolls both changes back together',async()=>{
+  const app=express();registerInboundOrderRoutes(app,{isAuthenticated:jest.fn(),tenantContext:jest.fn(),assertInternalUser:()=>true});
+  const reg=staffOperationsFor(app),actor={organizationId:org,userId:user,organizationRole:'admin',permissions:[]};
+  const op='inbound.create_ignore_rule',input={ruleType:'sender_email_exact',ruleValue:'buyer@customer.invalid'};
+  await expect(reg.preview(op,{...actor,organizationRole:'employee',permissions:['admin']},input)).rejects.toMatchObject({status:404});
+  await expect(reg.preview(op,actor,input)).rejects.toMatchObject({status:409});
+  const reviewed={...input,resolveConflict:'disable_conflicting_rule'};
+  expect(await reg.preview(op,actor,reviewed)).toMatchObject({preview:{details:{disableConflicts:[{ruleValue:input.ruleValue}]}}});
+  await expect(db.transaction(async tx=>{await reg.execute(op,actor,reviewed,tx);throw Error('Rollback both rules');})).rejects.toThrow('Rollback both rules');
+  expect((await records.listEmailTrustRules(org))[0].enabled).toBe(true);expect(await records.listEmailIgnoreRules(org)).toHaveLength(0);
+});
+
+test('mounted attachment classification stays scoped, rejects quarantined artwork, and rolls back with its outer transaction',async()=>{
+  const app=express();registerInboundOrderRoutes(app,{isAuthenticated:jest.fn(),tenantContext:jest.fn(),assertInternalUser:()=>true});
+  const reg=staffOperationsFor(app),actor={organizationId:org,userId:user,organizationRole:'employee',permissions:[]};
+  const {record}=await new InboundOrderService(records).createManualInboundOrder({organizationId:org,actorUserId:user,bodyText:'Synthetic review'});
+  const [file]=await db.insert(schema.inboundOrderFiles).values({organizationId:org,inboundRecordId:record.id,sourceFilename:'held.pdf',status:'quarantined'}).returning();
+  const input={inboundRecordId:record.id,fileId:file.id,classification:'ARTWORK'};
+  await expect(reg.preview('inbound.classify_file',actor,input)).rejects.toMatchObject({status:409});
+  await expect(reg.preview('inbound.classify_file',{...actor,organizationId:'other'},input)).rejects.toMatchObject({status:404});
+  const revised={...input,classification:'PO'};const before=await records.listFiles(org,record.id),events=await records.listEvents(org,record.id);
+  await reg.preview('inbound.classify_file',actor,revised);
+  await expect(db.transaction(async tx=>{await reg.execute('inbound.classify_file',actor,revised,tx);throw new Error('Rollback fixture');})).rejects.toThrow('Rollback fixture');
+  expect(await records.listFiles(org,record.id)).toEqual(before);expect(await records.listEvents(org,record.id)).toEqual(events);
+});
+
+test('mounted inbound importer matches staff HTTP and immutable GO, with no provider call',async()=>{
+  await db.insert(schema.userOrganizations).values({organizationId:org,userId:user,role:'member'});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  await discover();const [job]=await jobs();await db.update(schema.inboundEmailImportJobs).set({status:'failed'}).where(eq(schema.inboundEmailImportJobs.id,job.id));
+  const actor={organizationId:org,userId:user,organizationRole:'member',permissions:['assistant.internal_staff']};
+  const app=express();app.use(express.json());registerInboundOrderRoutes(app,{isAuthenticated:(req:any,_res:any,next:()=>void)=>{req.user={id:user};next();},tenantContext:(req:any,_res:any,next:()=>void)=>{req.organizationId=org;req.actorOrgRole='member';next();},assertInternalUser:()=>true});
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const op='inbound.retry_import',args={jobId:job.id};
+  await expect(registry.preview(op,{...actor,organizationId:'other'},args)).rejects.toMatchObject({status:404});
+  const prepare=async()=>{
+    const {turn,context}=await saveNativeGoFixture(app,gateway,actor,op,args);
+    const card=turn.assistantMessage.structuredCards?.map(c=>assistantStructuredCardSchema.parse(c)).find(c=>c.kind==='action_proposal');
+    if(card?.kind!=='action_proposal')throw Error('Missing saved review');
+    const conversationId=turn.assistantMessage.conversationId;
+    const review=readNativeReview(card.plan,{...actor,conversationId,turnId:turn.turnId});
+    const prepared=await runNativeReview(registry,actor,conversationId,turn.turnId,review,context);
+    if(prepared.kind!=='prepared')throw Error('Missing confirmation');
+    return ()=>runNativeReview(registry,actor,conversationId,turn.turnId,review,context,{planId:prepared.plan.id,expectedVersion:prepared.plan.version,token:prepared.token});
+  };
+  const stale=await prepare();expect((await jobs())[0].status).toBe('failed');
+  await db.update(schema.inboundEmailImportJobs).set({attempts:2}).where(eq(schema.inboundEmailImportJobs.id,job.id));
+  await expect(stale()).rejects.toThrow();expect((await jobs())[0].status).toBe('failed');
+  const go=await prepare();await go();const committed=(await jobs())[0];expect(committed).toMatchObject({status:'waiting',attempts:0,actorUserId:user});
+  await go();expect((await jobs())[0].updatedAt).toEqual(committed.updatedAt);
+  const route=`/api/inbound-orders/email-imports/${job.id}/retry`;
+  expect((await request(app).post(route)).status).toBe(409);expect((await jobs())[0].updatedAt).toEqual(committed.updatedAt);
+  await db.update(schema.inboundEmailImportJobs).set({status:'failed',attempts:2}).where(eq(schema.inboundEmailImportJobs.id,job.id));
+  const browser=await request(app).post(route);expect(browser.status).toBe(200);expect(browser.body.data).toEqual({jobId:job.id,queued:true});
+  const afterHttp=(await jobs())[0];expect([afterHttp.status,afterHttp.attempts,afterHttp.actorUserId]).toEqual([committed.status,committed.attempts,committed.actorUserId]);
+});
 
 async function attentionRecord() {
   message.senderEmail = 'untrusted@unknown.invalid'; message.attachments = [attachment('unavailable')];

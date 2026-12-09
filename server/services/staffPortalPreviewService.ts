@@ -1,4 +1,5 @@
 import type { Request } from "express";
+import { randomUUID } from 'node:crypto';
 import { and, eq, sql } from "drizzle-orm";
 
 import { db } from "../db";
@@ -12,6 +13,7 @@ export const PORTAL_PREVIEW_PAYMENT_EXECUTE = "portal.preview.payment.execute";
 export type StaffPortalPreviewSessionState = "ACTIVE";
 
 export type StaffPortalPreviewSession = {
+  instanceId?: string; // Older, still-active browser previews have only their start/expiry pair.
   state: StaffPortalPreviewSessionState;
   actorUserId: string;
   organizationId: string;
@@ -24,7 +26,8 @@ export type StaffPortalPreviewSession = {
 
 export type StaffPortalPreviewCustomer = Pick<
   typeof customers.$inferSelect,
-  "id" | "organizationId" | "companyName" | "email"
+  "id" | "organizationId" | "companyName" | "email" | "productVisibilityMode" |
+  "pricingTier" | "defaultDiscountPercent" | "defaultMarkupPercent" | "defaultMarginPercent"
 >;
 
 declare module "express-session" {
@@ -77,13 +80,31 @@ export function isStaffPortalPreviewPaymentActor(input: {
   );
 }
 
+/** Read without reloading or saving the browser request: another tab can end or replace its preview. */
+export async function currentStoredPreview(req: Request, expected: StaffPortalPreviewSession, requireLogin = false) {
+  if (!req.sessionID || !req.sessionStore || isStaffPortalPreviewExpired(expected)) return null;
+  const session = await new Promise<import('express-session').SessionData | null | undefined>((resolve,reject) =>
+    req.sessionStore.get(req.sessionID,(err,value) => err ? reject(err) : resolve(value)));
+  const current = session?.staffPortalPreview;
+  if (requireLogin) {
+    const login = (session as {passport?: {user?: string | {id?: string; claims?: {sub?: string}}}} | null)?.passport?.user;
+    const id = typeof login === 'string' ? login : login?.id ?? login?.claims?.sub;
+    if (id !== expected.actorUserId || (typeof login === 'object' && login?.claims?.sub && login.claims.sub !== id)) return null;
+  }
+  return current && !session?.developerPortalImpersonation && !isStaffPortalPreviewExpired(current) &&
+    current.actorUserId === expected.actorUserId && current.organizationId === expected.organizationId && current.customerId === expected.customerId &&
+    current.instanceId === expected.instanceId && current.startedAt === expected.startedAt && current.expiresAt === expected.expiresAt ? current : null;
+}
+
 /** Fresh DB authority: a tenant admin label or session-cached developer flag is insufficient. */
 export async function canExecuteStaffPortalPreviewPayment(req: Request): Promise<boolean> {
   const preview = req.staffPortalPreview;
   const user = req.user as { id?: string } | undefined;
-  if (!preview || !user?.id || !req.organizationId || !req.portalCustomerId) return false;
+  if (!preview || !user?.id || !req.organizationId || !req.portalCustomerId || !await currentStoredPreview(req, preview, true)) return false;
   const [authority] = await db.select({
     isPlatformDeveloper: users.isPlatformDeveloper,
+    accountType: users.accountType,
+    role: users.role,
     membershipActive: sql<boolean>`user_organizations.is_active`,
     deleteState: organizations.deleteState,
     isArchived: organizations.isArchived,
@@ -96,7 +117,7 @@ export async function canExecuteStaffPortalPreviewPayment(req: Request): Promise
     .where(eq(users.id, user.id)).limit(1);
   return isStaffPortalPreviewPaymentActor({
     preview, user, organizationId: req.organizationId, customerId: req.portalCustomerId,
-    isPlatformDeveloper: authority?.isPlatformDeveloper === true,
+    isPlatformDeveloper: authority?.isPlatformDeveloper === true && !isPortalCustomerIdentity(authority),
     hasActiveOrganizationMembership: authority?.membershipActive === true && authority?.deleteState === "active" && authority?.isArchived === false,
   });
 }
@@ -104,7 +125,7 @@ export async function canExecuteStaffPortalPreviewPayment(req: Request): Promise
 export function sanitizeStaffPortalPreviewReturnTo(value: unknown, customerId: string): string {
   const fallback = `/customers/${encodeURIComponent(customerId)}`;
   const candidate = typeof value === "string" ? value.trim() : "";
-  if (!candidate || !candidate.startsWith("/") || candidate.startsWith("//")) return fallback;
+  if (!candidate || !candidate.startsWith("/") || candidate.startsWith("//") || /[\\\x00-\x1f\x7f]/.test(candidate)) return fallback;
   if (candidate.startsWith("/portal")) return fallback;
   return candidate;
 }
@@ -121,6 +142,7 @@ export function buildStaffPortalPreviewSession(input: {
   const expiresAt = new Date(now.getTime() + STAFF_PORTAL_PREVIEW_TTL_MS);
 
   return {
+    instanceId: randomUUID(),
     state: "ACTIVE",
     actorUserId: input.actorUserId,
     organizationId: input.organizationId,
@@ -135,16 +157,27 @@ export function buildStaffPortalPreviewSession(input: {
 export async function loadCustomerForStaffPortalPreview(
   organizationId: string,
   customerId: string,
+  actorUserId: string,
+  store: Pick<typeof db, 'select'> = db,
 ): Promise<StaffPortalPreviewCustomer | null> {
-  const [customer] = await db
+  const [customer] = await store
     .select({
       id: customers.id,
       organizationId: customers.organizationId,
       companyName: customers.companyName,
-      email: customers.email,
+        email: customers.email,
+        productVisibilityMode: customers.productVisibilityMode,
+        pricingTier: customers.pricingTier,
+        defaultDiscountPercent: customers.defaultDiscountPercent,
+        defaultMarkupPercent: customers.defaultMarkupPercent,
+        defaultMarginPercent: customers.defaultMarginPercent,
     })
     .from(customers)
-    .where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId)))
+    .innerJoin(userOrganizations, eq(userOrganizations.organizationId, customers.organizationId))
+    .innerJoin(organizations, eq(organizations.id, customers.organizationId))
+    .where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId),
+      eq(userOrganizations.userId, actorUserId), sql`user_organizations.is_active = true`,
+      eq(organizations.deleteState, 'active'), eq(organizations.isArchived, false)))
     .limit(1);
 
   return customer ?? null;
@@ -159,11 +192,11 @@ export async function writeStaffPortalPreviewAudit(input: {
   customerName: string;
   startedAt?: string;
   expiresAt?: string;
-}): Promise<void> {
+}, store: Pick<typeof db,'insert'> = db): Promise<void> {
   const actor = input.req?.user as any;
   const userName = `${actor?.firstName || ""} ${actor?.lastName || ""}`.trim() || actor?.email || null;
 
-  await db.insert(auditLogs).values({
+  await store.insert(auditLogs).values({
     organizationId: input.organizationId,
     userId: input.actorUserId,
     userName,
@@ -198,7 +231,7 @@ export async function startStaffPortalPreview(input: {
   customerId: string;
   returnTo?: string | null;
 }): Promise<StaffPortalPreviewSession> {
-  const customer = await loadCustomerForStaffPortalPreview(input.organizationId, input.customerId);
+  const customer = await loadCustomerForStaffPortalPreview(input.organizationId, input.customerId, input.actorUserId);
   if (!customer || !isCustomerInPreviewOrganization(customer, input.organizationId)) {
     throw Object.assign(new Error("Customer is not available in the active organization"), {
       status: 403,
@@ -274,7 +307,7 @@ export async function resolveActiveStaffPortalPreview(req: Request): Promise<{
     });
   }
 
-  const customer = await loadCustomerForStaffPortalPreview(preview.organizationId, preview.customerId);
+  const customer = await loadCustomerForStaffPortalPreview(preview.organizationId, preview.customerId, user.id);
   if (!customer) {
     await endStaffPortalPreview(req, "STAFF_PORTAL_PREVIEW_ENDED");
     throw Object.assign(new Error("Staff portal preview customer is no longer available"), {

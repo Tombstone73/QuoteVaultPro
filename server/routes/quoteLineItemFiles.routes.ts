@@ -1,4 +1,6 @@
-import { EPS_PREVIEW_UNSUPPORTED, isEpsArtwork, isVectorArtwork } from '@shared/artworkPreview';
+import { enrichQuoteAttachment, quoteOriginalAccess } from '../services/quoteAttachmentAccess';
+import { recordNativeQuoteLink } from '../operations/quoteReferenceLink';
+import { isEpsArtwork } from '@shared/artworkPreview';
 /**
  * quoteLineItemFiles.routes.ts
  *
@@ -21,12 +23,11 @@ import { EPS_PREVIEW_UNSUPPORTED, isEpsArtwork, isVectorArtwork } from '@shared/
  */
 
 import type { Express } from "express";
-import { eq, desc, and, isNull, sql } from "drizzle-orm";
-import { db, hasQuoteAttachmentPagesTable } from "../db";
+import { eq, and, sql } from "drizzle-orm";
+import { db } from "../db";
 import {
   quotes,
   quoteAttachments,
-  quoteAttachmentPages,
   quoteLineItems,
   assets,
   assetLinks,
@@ -48,7 +49,10 @@ import { deleteStoredObjectKeysIfUnreferenced } from "../services/storage/storag
 import { fileDerivativeRepository } from "../storage/fileDerivative.repo";
 import { fileRecordRepository } from "../storage/fileRecord.repo";
 import { assertQuoteEditable } from "./helpers/quoteWorkflow.helpers";
-import { defaultNewProductionArtworkAllocation } from "@shared/artworkAllocation";
+import { temporaryArtwork, temporaryLineFiles, quoteThumbnail, scopedArtwork, removeQuoteArtwork, lineArtwork, linkCanonicalQuoteArtwork, listLineArtwork } from '../operations/quoteArtwork';
+import { StaffOperationError, staffActorFromRequest, staffOperationsFor, type StaffOperationTransaction } from '../operations';
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
+import type { StorageWriteResult } from '../services/storage/StorageApplicationService';
 
 function getUserId(user: any): string | undefined {
   return user?.claims?.sub || user?.id;
@@ -69,6 +73,9 @@ export function registerQuoteLineItemFileRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext } = middleware;
+  staffOperationsFor(app).register(lineArtwork);
+  staffOperationsFor(app).register(quoteThumbnail);
+  staffOperationsFor(app).register(temporaryArtwork);
 
   // ────────────────────────────────────────────────────────────────────────────
   // Quote Line Item Attachments (per-line-item artwork)
@@ -83,42 +90,26 @@ export function registerQuoteLineItemFileRoutes(
 
       console.log(`[LineItemFiles:GET] quoteId=${quoteId}, lineItemId=${lineItemId}, orgId=${organizationId}`);
 
-      // Validate the line item exists and belongs to this quote
-      const [lineItem] = await db.select().from(quoteLineItems)
-        .where(and(
-          eq(quoteLineItems.id, lineItemId),
-          eq(quoteLineItems.quoteId, quoteId)
-        ))
-        .limit(1);
-
-      if (!lineItem) {
-        console.log(`[LineItemFiles:GET] Line item not found or doesn't belong to quote`);
-        return res.status(404).json({ error: "Line item not found" });
-      }
-
-      // Query attachments by lineItemId only (not by quoteId) to ensure files uploaded
-      // before quote persistence remain visible. Access control is via the line item validation above.
-      const files = await db.select().from(quoteAttachments)
-        .where(and(
-          eq(quoteAttachments.quoteLineItemId, lineItemId),
-          eq(quoteAttachments.organizationId, organizationId)
-        ))
-        .orderBy(desc(quoteAttachments.createdAt));
+      const { files, linkedAssets } = await listLineArtwork({ organizationId, quoteId, lineItemId });
 
       // Enrich each attachment with signed URLs
       const logOnce = createRequestLogOnce();
-      const enrichedFiles = await Promise.all(files.map((f) => enrichAttachmentWithUrls(f, { logOnce })));
+      const enrichedFiles = await Promise.all(files.map((f) => enrichQuoteAttachment(f, { logOnce })));
 
       // PHASE 2: Include linked assets with enriched URLs
-      const { assetRepository } = await import('../services/assets/AssetRepository');
       const { enrichAssetsWithRoles } = await import('../services/assets/enrichAssetWithUrls');
-      const linkedAssets = await assetRepository.listAssetsForParent(organizationId, 'quote_line_item', lineItemId);
-      const enrichedAssets = await enrichAssetsWithRoles(linkedAssets);
+      const enrichedAssets = await Promise.all(linkedAssets.map(async asset => {
+        if (asset.fileRecordId) return (await enrichAssetsWithRoles([asset]))[0];
+        const reference = files.find(row => row.id === asset.id) ?? files.find(row => !row.fileRecordId && row.fileUrl === asset.fileKey);
+        const access = await enrichQuoteAttachment({ ...asset, fileUrl:reference?.fileUrl ?? null });
+        return { ...access, fileKey:null };
+      }));
 
       console.log(`[LineItemFiles:GET] Found ${files.length} files + ${linkedAssets.length} assets for line item ${lineItemId}`);
       res.json({ success: true, data: enrichedFiles, assets: enrichedAssets });
     } catch (error) {
       console.error("[LineItemFiles:GET] Error:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       res.status(500).json({ error: "Failed to fetch line item files" });
     }
   });
@@ -133,20 +124,11 @@ export function registerQuoteLineItemFileRoutes(
       console.log(`[LineItemFiles:GET:Temp] lineItemId=${lineItemId}, orgId=${organizationId}`);
 
       // Fetch files safely; empty result is acceptable
-      const files = await db
-        .select()
-        .from(quoteAttachments)
-        .where(
-          and(
-            eq(quoteAttachments.quoteLineItemId, lineItemId),
-            eq(quoteAttachments.organizationId, organizationId)
-          )
-        )
-        .orderBy(desc(quoteAttachments.createdAt));
+      const files = await temporaryLineFiles(staffActorFromRequest(req), lineItemId);
 
       // Enrich each attachment with signed URLs
       const logOnce = createRequestLogOnce();
-      const enrichedFiles = await Promise.all(files.map((f) => enrichAttachmentWithUrls(f, { logOnce })));
+      const enrichedFiles = await Promise.all(files.map((f) => enrichQuoteAttachment(f, { logOnce })));
 
       console.log(`[LineItemFiles:GET:Temp] Found ${files.length} files for temp line item ${lineItemId}`);
       res.json({ success: true, data: enrichedFiles });
@@ -159,6 +141,11 @@ export function registerQuoteLineItemFileRoutes(
   // Attach file to a quote line item
   app.post("/api/quotes/:quoteId/line-items/:lineItemId/files", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
+      if (Object.hasOwn(req.body ?? {}, 'fileUrl') && req.body.fileUrl != null) {
+        const actor = staffActorFromRequest(req);
+        const row = await withOperationalEventScope(() => db.transaction(tx => recordNativeQuoteLink(staffOperationsFor(app), actor, { quoteId: req.params.quoteId, lineItemId: req.params.lineItemId }, req.body, tx)));
+        return res.json({ success: true, data: await enrichQuoteAttachment(row) });
+      }
       const { quoteId, lineItemId } = req.params;
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
@@ -216,27 +203,15 @@ export function registerQuoteLineItemFileRoutes(
         console.warn(`[LineItemFiles:POST] PDF detected but page_count_status column missing; PDF processing disabled for ${fileName}`);
       }
 
-      const baseAttachmentData = {
-        quoteId,
-        quoteLineItemId: lineItemId,
-        organizationId,
-        uploadedByUserId: userId,
-        uploadedByName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email,
-        description: description || null,
-        bucket: 'titan-private',
-        productionQuantity: defaultNewProductionArtworkAllocation("artwork"),
-        productionRole: "artwork" as const,
-      } as const;
-
-      const defaultThumbStatus = epsUpload ? ('thumb_failed' as const) : isPdfEarly ? ('thumb_pending' as const) : ('uploaded' as const);
-      const defaultThumbError = epsUpload ? EPS_PREVIEW_UNSUPPORTED : null;
-      const defaultPageCountStatus = pdfColumnsExist ? (isPdfEarly ? ('detecting' as const) : ('unknown' as const)) : null;
-      const isExternalUrl = typeof fileUrl === 'string' && (fileUrl.startsWith('http://') || fileUrl.startsWith('https://'));
-
       let canonicalUpload: Awaited<ReturnType<typeof storageApplicationService.finalizeUpload<any>>> | null = null;
+      const finalize = (input: Parameters<typeof storageApplicationService.finalizeUpload>[0]) =>
+        withOperationalEventScope(() => storageApplicationService.finalizeUpload(input));
+
+      const persistLink = (tx: StaffOperationTransaction, stored: Pick<StorageWriteResult<unknown>, 'fileRecord' | 'storedObject'>) =>
+        linkCanonicalQuoteArtwork(tx, { organizationId, quoteId, lineItemId, description, userId, userName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.email }, stored.fileRecord.id, stored.storedObject);
 
       if (uploadId && typeof uploadId === 'string') {
-        canonicalUpload = await storageApplicationService.finalizeUpload({
+        canonicalUpload = await finalize({
           organizationId,
           createdByUserId: userId ?? null,
           requestedTarget,
@@ -252,32 +227,10 @@ export function registerQuoteLineItemFileRoutes(
             expectedPurpose: 'quote-attachment',
             expectedParentId: quoteId,
           },
-          persistLink: async (tx, stored) => {
-            const [created] = await tx.insert(quoteAttachments).values({
-              ...baseAttachmentData,
-              fileRecordId: stored.fileRecord.id,
-              fileName: stored.storedObject.originalFilename,
-              fileUrl: null,
-              fileSize: stored.storedObject.sizeBytes,
-              mimeType: stored.storedObject.mimeType,
-              originalFilename: stored.storedObject.originalFilename,
-              storedFilename: stored.storedObject.storedFilename,
-              relativePath: null,
-              storageProvider: null,
-              extension: stored.storedObject.extension,
-              sizeBytes: stored.storedObject.sizeBytes,
-              checksum: stored.storedObject.checksum,
-              thumbStatus: defaultThumbStatus,
-              thumbError: defaultThumbError,
-              pageCountStatus: defaultPageCountStatus,
-            }).returning();
-
-            if (!created) throw new Error('Failed to create quote line item attachment link');
-            return created;
-          },
+          persistLink,
         });
       } else if (fileBuffer && resolvedUploadName) {
-        canonicalUpload = await storageApplicationService.finalizeUpload({
+        canonicalUpload = await finalize({
           organizationId,
           createdByUserId: userId ?? null,
           requestedTarget,
@@ -293,92 +246,12 @@ export function registerQuoteLineItemFileRoutes(
             originalFilename: resolvedUploadName,
             mimeType: (mimeType || 'application/octet-stream') as string,
           },
-          persistLink: async (tx, stored) => {
-            const [created] = await tx.insert(quoteAttachments).values({
-              ...baseAttachmentData,
-              fileRecordId: stored.fileRecord.id,
-              fileName: stored.storedObject.originalFilename,
-              fileUrl: null,
-              fileSize: stored.storedObject.sizeBytes,
-              mimeType: stored.storedObject.mimeType,
-              originalFilename: stored.storedObject.originalFilename,
-              storedFilename: stored.storedObject.storedFilename,
-              relativePath: null,
-              storageProvider: null,
-              extension: stored.storedObject.extension,
-              sizeBytes: stored.storedObject.sizeBytes,
-              checksum: stored.storedObject.checksum,
-              thumbStatus: defaultThumbStatus,
-              thumbError: defaultThumbError,
-              pageCountStatus: defaultPageCountStatus,
-            }).returning();
-
-            if (!created) throw new Error('Failed to create quote line item attachment link');
-            return created;
-          },
+          persistLink,
         });
-      } else if (fileUrl && !isExternalUrl) {
-        canonicalUpload = await storageApplicationService.finalizeUpload({
-          organizationId,
-          createdByUserId: userId ?? null,
-          requestedTarget,
-          resource: {
-            organizationId,
-            resourceType: 'quote',
-            resourceId: quoteId,
-            lineItemId,
-          },
-          source: {
-            kind: 'existing-key',
-            fileUrl: normalizeObjectKeyForDb(fileUrl),
-            originalFilename: resolvedUploadName,
-            mimeType: mimeType || null,
-            fileSize: fileSize || null,
-          },
-          persistLink: async (tx, stored) => {
-            const [created] = await tx.insert(quoteAttachments).values({
-              ...baseAttachmentData,
-              fileRecordId: stored.fileRecord.id,
-              fileName: stored.storedObject.originalFilename,
-              fileUrl: null,
-              fileSize: stored.storedObject.sizeBytes,
-              mimeType: stored.storedObject.mimeType,
-              originalFilename: stored.storedObject.originalFilename,
-              storedFilename: stored.storedObject.storedFilename,
-              relativePath: null,
-              storageProvider: null,
-              extension: stored.storedObject.extension,
-              sizeBytes: stored.storedObject.sizeBytes,
-              checksum: stored.storedObject.checksum,
-              thumbStatus: defaultThumbStatus,
-              thumbError: defaultThumbError,
-              pageCountStatus: defaultPageCountStatus,
-            }).returning();
-
-            if (!created) throw new Error('Failed to create quote line item attachment link');
-            return created;
-          },
-        });
+      } else {
+        throw new StaffOperationError(400, 'An upload session, original bytes, or external reference link is required');
       }
-
-      console.log(`[LineItemFiles:POST] Inserting attachment with quoteLineItemId=${lineItemId}`);
-      if (epsUpload && isExternalUrl) return res.status(400).json({ error: 'EPS artwork must be uploaded through canonical storage for signature validation.' });
-      const attachment = canonicalUpload
-        ? canonicalUpload.linkedRecord
-        : (await db.insert(quoteAttachments).values({
-            ...baseAttachmentData,
-            fileRecordId: null,
-            fileName: resolvedUploadName,
-            originalFilename: resolvedUploadName,
-            fileUrl,
-            relativePath: null,
-            fileSize: fileSize || null,
-            mimeType: mimeType || null,
-            storageProvider: undefined,
-            thumbStatus: defaultThumbStatus,
-            thumbError: defaultThumbError,
-            pageCountStatus: defaultPageCountStatus,
-          }).returning())[0];
+      const attachment = canonicalUpload.linkedRecord;
 
       const canonicalOriginal = attachment.fileRecordId
         ? await canonicalFileReadResolver.resolveOriginal(String(attachment.fileRecordId))
@@ -414,22 +287,6 @@ export function registerQuoteLineItemFileRoutes(
 
       console.log(`[LineItemFiles:POST] Saved attachment storageProvider=${attachment.storageProvider || 'none'} storageKey=${attachment.fileUrl || 'null'}`);
       console.log(`[LineItemFiles:POST] Created attachment id=${attachment.id}, quoteLineItemId=${attachment.quoteLineItemId}`);
-
-      // PHASE 2: Create asset + link (fail-soft: errors logged but don't block response)
-      try {
-        const { assetRepository } = await import('../services/assets/AssetRepository');
-        const asset = await assetRepository.createAsset(organizationId, {
-          fileRecordId: attachment.fileRecordId ?? null,
-          fileKey: attachment.fileRecordId ? null : attachment.fileUrl,
-          fileName: attachment.fileName,
-          mimeType: attachment.mimeType || undefined,
-          sizeBytes: attachment.fileSize || undefined,
-        });
-        await assetRepository.linkAsset(organizationId, asset.id, 'quote_line_item', lineItemId, 'primary');
-        console.log(`[LineItemFiles:POST] Created asset ${asset.id} + linked to quote_line_item ${lineItemId}`);
-      } catch (assetError) {
-        console.error(`[LineItemFiles:POST] Asset creation failed (non-blocking):`, assetError);
-      }
 
       // Robust PDF detection using both mimeType and filename
       const attachmentFileName =
@@ -541,6 +398,7 @@ export function registerQuoteLineItemFileRoutes(
       res.json({ success: true, data: enrichedAttachment });
     } catch (error: any) {
       if (error?.code === 'INVALID_ARTWORK_CONTENT') return res.status(400).json({ success: false, message: 'Invalid EPS artwork content' });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("[LineItemFiles:POST] Error:", error);
       // Provide useful error message without leaking sensitive details
       const errorDetail = error.message?.substring(0, 200) || 'Unknown error';
@@ -562,35 +420,9 @@ export function registerQuoteLineItemFileRoutes(
 
       console.log(`[LineItemFiles:DOWNLOAD] quoteId=${quoteId}, lineItemId=${lineItemId}, fileId=${fileId}`);
 
-      // Validate the line item belongs to this quote (access control)
-      const [lineItem] = await db.select().from(quoteLineItems)
-        .where(and(
-          eq(quoteLineItems.id, lineItemId),
-          eq(quoteLineItems.quoteId, quoteId)
-        ))
-        .limit(1);
+      const { row: attachment } = await scopedArtwork({ organizationId, quoteId, lineItemId, attachmentId: fileId });
 
-      if (!lineItem) {
-        console.log(`[LineItemFiles:DOWNLOAD] Line item not found or doesn't belong to quote`);
-        return res.status(404).json({ error: "Line item not found" });
-      }
-
-      // Get the attachment by fileId and lineItemId only (not quoteId) to support files
-      // uploaded before quote persistence. Access control is via line item validation above.
-      const [attachment] = await db.select().from(quoteAttachments)
-        .where(and(
-          eq(quoteAttachments.id, fileId),
-          eq(quoteAttachments.quoteLineItemId, lineItemId),
-          eq(quoteAttachments.organizationId, organizationId)
-        ))
-        .limit(1);
-
-      if (!attachment) {
-        console.log(`[LineItemFiles:DOWNLOAD] Attachment not found or access denied`);
-        return res.status(404).json({ error: "Attachment not found" });
-      }
-
-      const resolved = await resolveOriginalFileAccess(attachment, { logOnce: createRequestLogOnce() });
+      const resolved = await quoteOriginalAccess(attachment);
       if (!resolved.downloadUrl) {
         return res.status(404).json({ success: false, error: "File unavailable", availabilityStatus: resolved.availabilityStatus });
       }
@@ -602,6 +434,7 @@ export function registerQuoteLineItemFileRoutes(
 
       return res.json({ success: true, data: { signedUrl, fileName } });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("[LineItemFiles:DOWNLOAD] Error:", error);
       return res.status(500).json({ success: false, error: error.message || "Failed to generate download URL" });
     }
@@ -614,38 +447,16 @@ export function registerQuoteLineItemFileRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      // Validate line item belongs to quote
-      const [lineItem] = await db.select().from(quoteLineItems)
-        .where(and(
-          eq(quoteLineItems.id, lineItemId),
-          eq(quoteLineItems.quoteId, quoteId)
-        ))
-        .limit(1);
+      const { row: attachment } = await scopedArtwork({ organizationId, quoteId, lineItemId, attachmentId: fileId });
 
-      if (!lineItem) {
-        return res.status(404).json({ error: "Line item not found" });
-      }
-
-      // Get attachment
-      const [attachment] = await db.select().from(quoteAttachments)
-        .where(and(
-          eq(quoteAttachments.id, fileId),
-          eq(quoteAttachments.quoteLineItemId, lineItemId),
-          eq(quoteAttachments.organizationId, organizationId)
-        ))
-        .limit(1);
-
-      if (!attachment) {
-        return res.status(404).json({ error: "Attachment not found" });
-      }
-
-      const resolved = await resolveOriginalFileAccess(attachment, { logOnce: createRequestLogOnce() });
+      const resolved = await quoteOriginalAccess(attachment);
       if (!resolved.downloadUrl) {
         return res.status(404).json({ error: "File unavailable", availabilityStatus: resolved.availabilityStatus });
       }
 
       return res.redirect(resolved.downloadUrl);
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("[LineItemFiles:DOWNLOAD:PROXY] Error:", error);
       return res.status(500).json({ error: error.message || "Failed to download file" });
     }
@@ -660,32 +471,7 @@ export function registerQuoteLineItemFileRoutes(
 
       console.log(`[LineItemFiles:ASSETS] quoteId=${quoteId}, lineItemId=${lineItemId}, fileId=${fileId}`);
 
-      // Validate line item belongs to quote
-      const [lineItem] = await db.select().from(quoteLineItems)
-        .where(and(
-          eq(quoteLineItems.id, lineItemId),
-          eq(quoteLineItems.quoteId, quoteId)
-        ))
-        .limit(1);
-
-      if (!lineItem) {
-        console.log(`[LineItemFiles:ASSETS] Line item not found or doesn't belong to quote`);
-        return res.status(404).json({ error: "Line item not found" });
-      }
-
-      // Get attachment
-      const [attachment] = await db.select().from(quoteAttachments)
-        .where(and(
-          eq(quoteAttachments.id, fileId),
-          eq(quoteAttachments.quoteLineItemId, lineItemId),
-          eq(quoteAttachments.organizationId, organizationId)
-        ))
-        .limit(1);
-
-      if (!attachment) {
-        console.log(`[LineItemFiles:ASSETS] Attachment not found or access denied`);
-        return res.status(404).json({ error: "Attachment not found" });
-      }
+      const { row: attachment } = await scopedArtwork({ organizationId, quoteId, lineItemId, attachmentId: fileId });
 
       const derivativeLogOnce = createRequestLogOnce();
       const [thumbAccess, previewAccess] = await Promise.all([
@@ -704,6 +490,7 @@ export function registerQuoteLineItemFileRoutes(
         },
       });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("[LineItemFiles:ASSETS] Error:", error);
       return res.status(500).json({ error: error.message || "Failed to get attachment assets" });
     }
@@ -716,181 +503,12 @@ export function registerQuoteLineItemFileRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      console.log(`[LineItemFiles:GENERATE_THUMBS] quoteId=${quoteId}, lineItemId=${lineItemId}, fileId=${fileId}`);
-
-      // Validate line item belongs to quote
-      const [lineItem] = await db.select().from(quoteLineItems)
-        .where(and(
-          eq(quoteLineItems.id, lineItemId),
-          eq(quoteLineItems.quoteId, quoteId)
-        ))
-        .limit(1);
-
-      if (!lineItem) {
-        console.log(`[LineItemFiles:GENERATE_THUMBS] Line item not found or doesn't belong to quote`);
-        return res.status(404).json({ success: false, message: "Line item not found" });
-      }
-
-      // Get attachment
-      const [attachment] = await db.select().from(quoteAttachments)
-        .where(and(
-          eq(quoteAttachments.id, fileId),
-          eq(quoteAttachments.quoteLineItemId, lineItemId),
-          eq(quoteAttachments.organizationId, organizationId)
-        ))
-        .limit(1);
-
-      if (!attachment) {
-        console.log(`[LineItemFiles:GENERATE_THUMBS] Attachment not found or access denied`);
-        return res.status(404).json({ success: false, message: "Attachment not found" });
-      }
-
-      // Import thumbnail generator utilities
-      const thumbnailModule = await import('../services/thumbnailGenerator');
-      const { generateImageDerivatives, isThumbnailGenerationEnabled, isSupportedImageType } = thumbnailModule;
-
-      // Check feature flag
-      if (!isThumbnailGenerationEnabled()) {
-        console.log(`[LineItemFiles:GENERATE_THUMBS] Thumbnail generation disabled via THUMBNAILS_ENABLED env var`);
-        return res.status(503).json({
-          success: false,
-          code: 'THUMBNAILS_UNAVAILABLE',
-          error: "Thumbnail generation is currently disabled",
-          message: "Thumbnail generation is disabled. Please enable it via THUMBNAILS_ENABLED environment variable."
-        });
-      }
-
-      // Check sharp availability at runtime (same as thumbnailGenerator uses)
-      const sharpAvailable = await thumbnailModule.ensureSharp();
-      if (!sharpAvailable) {
-        console.log(`[LineItemFiles:GENERATE_THUMBS] sharp not available - returning 503`);
-        return res.status(503).json({
-          success: false,
-          code: 'THUMBNAILS_UNAVAILABLE',
-          error: "Thumbnail generation temporarily unavailable",
-          message: "Thumbnail generation requires sharp package to be installed"
-        });
-      }
-
-      // Handle PDFs - disabled (no pdfjs/canvas deps)
-      if (attachment.mimeType === 'application/pdf' && !isVectorArtwork(attachment.originalFilename || attachment.fileName, attachment.mimeType)) {
-        console.log(`[LineItemFiles:GENERATE_THUMBS] PDF thumbnail generation disabled (no pdf deps)`);
-        return res.status(501).json({
-          success: false,
-          message: "PDF thumbnails are disabled (no pdf deps installed yet)"
-        });
-      }
-
-      // Check if it's a supported image type (uses mimeType and fileName fallback)
-      const fileName = attachment.originalFilename || attachment.fileName || null;
-      const isSupportedImage = isSupportedImageType(attachment.mimeType, fileName) || (isVectorArtwork(fileName, attachment.mimeType) && !attachment.thumbError?.startsWith('preview_unsupported'));
-
-      if (!isSupportedImage) {
-        console.log(`[LineItemFiles:GENERATE_THUMBS] Unsupported file type: mimeType=${attachment.mimeType}, fileName=${fileName}`);
-        return res.status(400).json({
-          success: false,
-          message: "Unsupported file type for thumbnail generation"
-        });
-      }
-
-      console.log(`[LineItemFiles:GENERATE_THUMBS] Supported image type detected: mimeType=${attachment.mimeType}, fileName=${fileName}`);
-
-      const resolvedOriginal = attachment.fileRecordId
-        ? await canonicalFileReadResolver.resolveOriginal(String(attachment.fileRecordId))
-        : null;
-      const attachmentStorageKey = resolvedOriginal?.objectKey ?? resolvedOriginal?.localPathRef ?? attachment.fileUrl ?? null;
-      const attachmentStorageProvider = resolvedOriginal?.providerType === 'local_filesystem'
-        ? 'local'
-        : resolvedOriginal?.providerType === 's3'
-          ? 's3'
-          : resolvedOriginal?.providerType === 'gcs'
-            ? 'gcs'
-            : resolvedOriginal?.providerType === 'azure_blob'
-              ? 'azure_blob'
-              : resolvedOriginal?.providerType === 'titan_managed'
-                ? 'titan_managed'
-                : resolvedOriginal?.providerType === 'supabase'
-                  ? 'supabase'
-                  : attachment.storageProvider ?? null;
-
-      // Validate required fields for image generation
-      if (!attachmentStorageKey || !attachmentStorageProvider) {
-        return res.status(400).json({
-          success: false,
-          message: "Attachment missing required storage information"
-        });
-      }
-
-      // Set status to pending
-      await db.update(quoteAttachments)
-        .set({
-          thumbStatus: 'thumb_pending',
-          thumbError: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(quoteAttachments.id, fileId));
-
-      const attachmentFileName = attachment.originalFilename || attachment.fileName || null;
-      console.log(`[LineItemFiles:GENERATE_THUMBS] Queuing thumbnail generation for ${fileId} (sharp available: ${sharpAvailable})`);
-
-      // Trigger async thumbnail generation (fire-and-forget)
-      void generateImageDerivatives(
-        fileId,
-        'quote',
-        attachmentStorageKey,
-        attachment.mimeType,
-        attachmentStorageProvider,
-        organizationId,
-        attachmentFileName
-      ).catch((error) => {
-        // Errors are already logged inside generateImageDerivatives
-        console.error(`[LineItemFiles:GENERATE_THUMBS] Thumbnail generation failed for ${fileId}:`, error);
-      });
-
-      // Return 202 immediately (processing queued)
-      return res.status(202).json({
-        success: true,
-        message: "Thumbnail generation queued"
-      });
-    } catch (error: any) {
-      console.error("[LineItemFiles:GENERATE_THUMBS] Error:", error);
-
-      // Only update DB with failure if this was a real processing error (not unavailable/disabled)
-      // For 503/unavailable errors, don't mark as failed since the feature is not available
-      const isUnavailableError = error.code === 'THUMBNAILS_UNAVAILABLE' ||
-        error.message?.includes('disabled') ||
-        error.message?.includes('unavailable') ||
-        error.statusCode === 503;
-
-      if (!isUnavailableError) {
-        try {
-          const { fileId } = req.params;
-          await db.update(quoteAttachments)
-            .set({
-              thumbStatus: 'thumb_failed',
-              thumbError: error.message?.substring(0, 500) || 'Thumbnail generation failed',
-              updatedAt: new Date(),
-            })
-            .where(eq(quoteAttachments.id, fileId));
-        } catch (dbError) {
-          console.error("[LineItemFiles:GENERATE_THUMBS] Failed to update error status:", dbError);
-        }
-      }
-
-      // Return appropriate status code and format based on error type
-      if (isUnavailableError) {
-        return res.status(503).json({
-          success: false,
-          code: 'THUMBNAILS_UNAVAILABLE',
-          error: "Thumbnail generation temporarily unavailable",
-          message: error.message || "Thumbnail generation temporarily unavailable - dependencies not installed"
-        });
-      }
-
-      return res.status(500).json({
-        success: false,
-        error: error.message || "Failed to generate thumbnails"
-      });
+      const actor = staffActorFromRequest(req);
+      await withOperationalEventScope(() => db.transaction(tx => staffOperationsFor(app).execute(quoteThumbnail.id, actor, { quoteId, lineItemId, attachmentId: fileId }, tx)));
+      return res.status(202).json({ success: true, message: 'Thumbnail generation queued' });
+    } catch (error) {
+      const status = error instanceof StaffOperationError ? error.status : 500;
+      return res.status(status).json({ success: false, message: error instanceof StaffOperationError ? error.message : 'Failed to generate thumbnails', ...(status === 503 && { code: 'THUMBNAILS_UNAVAILABLE' }) });
     }
   });
 
@@ -908,21 +526,12 @@ export function registerQuoteLineItemFileRoutes(
     try {
       const { lineItemId, fileId } = req.params;
       const organizationId = getRequestOrganizationId(req);
-      const userId = req.user.id;
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
       console.log(`[LineItemFiles:DOWNLOAD:TEMP] lineItemId=${lineItemId}, fileId=${fileId}`);
 
       // Get the attachment and verify it belongs to a temp line item owned by this user
-      const [attachment] = await db.select().from(quoteAttachments)
-        .where(and(
-          eq(quoteAttachments.id, fileId),
-          eq(quoteAttachments.quoteLineItemId, lineItemId),
-          eq(quoteAttachments.organizationId, organizationId),
-          eq(quoteAttachments.uploadedByUserId, userId),
-          isNull(quoteAttachments.quoteId) // Temp items have null quoteId
-        ))
-        .limit(1);
+      const [attachment] = await temporaryLineFiles(staffActorFromRequest(req), lineItemId, fileId);
 
       if (!attachment) {
         console.log(`[LineItemFiles:DOWNLOAD:TEMP] Attachment not found or access denied`);
@@ -945,96 +554,9 @@ export function registerQuoteLineItemFileRoutes(
     }
   });
 
-  app.delete("/api/quotes/:quoteId/line-items/:lineItemId/files/:fileId", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const { quoteId, lineItemId, fileId } = req.params;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-      // Validate quote belongs to org and enforce lock before any attachment deletes
-      const [quote] = await db.select({ id: quotes.id, status: quotes.status }).from(quotes)
-        .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)))
-        .limit(1);
-      if (!quote) return res.status(404).json({ error: 'Quote not found' });
-
-      if (!assertQuoteEditable(res, quote)) return;
-
-      console.log(`[LineItemFiles:DELETE] quoteId=${quoteId}, lineItemId=${lineItemId}, fileId=${fileId}`);
-
-      // Validate the line item belongs to this quote (access control)
-      const [lineItem] = await db.select().from(quoteLineItems)
-        .where(and(
-          eq(quoteLineItems.id, lineItemId),
-          eq(quoteLineItems.quoteId, quoteId)
-        ))
-        .limit(1);
-
-      if (!lineItem) {
-        console.log(`[LineItemFiles:DELETE] Line item not found or doesn't belong to quote`);
-        return res.status(404).json({ error: "Line item not found" });
-      }
-
-      // Get the attachment by fileId and lineItemId only (not quoteId) to support files
-      // uploaded before quote persistence. Access control is via line item validation above.
-      const [existingAttachment] = await db.select().from(quoteAttachments)
-        .where(and(
-          eq(quoteAttachments.id, fileId),
-          eq(quoteAttachments.quoteLineItemId, lineItemId),
-          eq(quoteAttachments.organizationId, organizationId)
-        ))
-        .limit(1);
-
-      if (!existingAttachment) {
-        console.log(`[LineItemFiles:DELETE] Attachment not found or doesn't match params`);
-        return res.status(404).json({ error: "Attachment not found" });
-      }
-
-      const pagePagesTableState = hasQuoteAttachmentPagesTable();
-      const pageDerivativeRows = pagePagesTableState === true
-        ? await db
-            .select({
-              thumbFileRecordId: quoteAttachmentPages.thumbFileRecordId,
-              thumbKey: quoteAttachmentPages.thumbKey,
-              previewFileRecordId: quoteAttachmentPages.previewFileRecordId,
-              previewKey: quoteAttachmentPages.previewKey,
-            })
-            .from(quoteAttachmentPages)
-            .where(and(
-              eq(quoteAttachmentPages.attachmentId, existingAttachment.id),
-              eq(quoteAttachmentPages.organizationId, organizationId),
-            ))
-        : [];
-
-      console.log('[LineItemFiles:DELETE] page derivative preload', {
-        quoteId,
-        lineItemId,
-        attachmentId: existingAttachment.id,
-        fileRecordId: existingAttachment.fileRecordId ?? null,
-        pagesTableState: pagePagesTableState,
-        pageDerivativeRowCount: pageDerivativeRows.length,
-        pageDerivativeRows: pageDerivativeRows.map((row) => ({
-          thumbFileRecordId: row.thumbFileRecordId ?? null,
-          thumbKey: row.thumbKey ?? null,
-          previewFileRecordId: row.previewFileRecordId ?? null,
-          previewKey: row.previewKey ?? null,
-        })),
-      });
-
-      // Delete from database (and validate it actually deleted)
-      const deleted = await db.delete(quoteAttachments)
-        .where(and(
-          eq(quoteAttachments.id, fileId),
-          eq(quoteAttachments.organizationId, organizationId)
-        ))
-        .returning({ id: quoteAttachments.id });
-
-      if (!deleted.length) {
-        console.log(`[LineItemFiles:DELETE] Delete affected 0 rows`);
-        return res.status(404).json({ error: "Attachment not found" });
-      }
-
-      console.log(`[LineItemFiles:DELETE] Deleted attachment id=${fileId}`);
-
+  const removeLine = removeQuoteArtwork(true, async ({ organizationId, quoteId, lineItemId }, existingAttachment, pageDerivativeRows) => {
+      if (!lineItemId) throw new Error('Missing line item context');
+      if (!existingAttachment.fileRecordId && /^https?:\/\//i.test(existingAttachment.fileUrl ?? '')) return;
       // Best-effort cleanup of stored objects and linked assets (do not fail request if cleanup fails)
       try {
         const resolvedOriginal = existingAttachment.fileRecordId
@@ -1111,6 +633,12 @@ export function registerQuoteLineItemFileRoutes(
                   .where(and(eq(assets.organizationId, organizationId), eq(assets.fileKey, normalizedFileKey)));
 
             if (matchingAssets.length > 0) {
+              // Two reviewed attachments can point to the same original. Never detach
+              // the surviving primary relationship while its line still uses it.
+              const [remaining] = await db.select({ id: quoteAttachments.id }).from(quoteAttachments).where(and(
+                eq(quoteAttachments.organizationId, organizationId), eq(quoteAttachments.quoteLineItemId, lineItemId),
+                existingAttachment.fileRecordId ? eq(quoteAttachments.fileRecordId, existingAttachment.fileRecordId) : eq(quoteAttachments.fileUrl, storageKey))).limit(1);
+              if (remaining) return;
               await Promise.all(
                 matchingAssets.map((asset) =>
                   db
@@ -1177,6 +705,7 @@ export function registerQuoteLineItemFileRoutes(
             }
           } catch (assetCleanupError) {
             console.error('[LineItemFiles:DELETE] Asset cleanup failed (non-blocking):', assetCleanupError);
+            return;
           }
 
           if (Number(quoteRefs) + Number(orderRefs) === 0 && !hasRemainingAssetLinksForFile && storageProvider) {
@@ -1300,8 +829,16 @@ export function registerQuoteLineItemFileRoutes(
         // ignore
       }
 
+  });
+  staffOperationsFor(app).register(removeLine);
+  app.delete('/api/quotes/:quoteId/line-items/:lineItemId/files/:fileId', isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      const { quoteId, lineItemId, fileId } = req.params;
+      const actor = staffActorFromRequest(req);
+      await withOperationalEventScope(() => db.transaction(tx => staffOperationsFor(app).execute(removeLine.id, actor, { quoteId, lineItemId, attachmentId: fileId }, tx)));
       res.json({ success: true });
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("[LineItemFiles:DELETE] Error:", error);
       res.status(500).json({ error: "Failed to delete line item file" });
     }

@@ -113,9 +113,7 @@ async function pollAndProcessJobs(organizationId?: string): Promise<number> {
     const pendingJobs = await db
       .select()
       .from(accountingSyncJobs)
-      .where(organizationId
-        ? and(eq(accountingSyncJobs.status, 'pending'), eq(accountingSyncJobs.organizationId, organizationId))
-        : eq(accountingSyncJobs.status, 'pending'))
+      .where(and(eq(accountingSyncJobs.status, 'pending'),organizationId === undefined ? undefined : eq(accountingSyncJobs.organizationId,organizationId)))
       .limit(10); // Process up to 10 jobs per poll
 
     if (pendingJobs.length === 0) {
@@ -148,7 +146,7 @@ async function pollAndProcessJobs(organizationId?: string): Promise<number> {
 /**
  * Start the background worker
  */
-export function startSyncWorker(): void {
+export function startSyncWorker(recoverSubmissions?:()=>Promise<void>): void {
   if (workerInterval) {
     console.log('[Sync Worker] Worker already running');
     return;
@@ -158,13 +156,14 @@ export function startSyncWorker(): void {
   console.log(`[Sync Worker] Starting worker (poll interval: ${intervalMs}ms)`);
 
   // Run immediately on start
-  pollAndProcessJobs().catch((error) => {
+  const tick=async()=>{await pollAndProcessJobs();await recoverSubmissions?.();};
+  tick().catch((error) => {
     console.error('[Sync Worker] Error in initial poll:', error);
   });
 
   // Then poll on interval
   workerInterval = setInterval(() => {
-    pollAndProcessJobs().catch((error) => {
+    tick().catch((error) => {
       console.error('[Sync Worker] Error in scheduled poll:', error);
     });
   }, intervalMs);
@@ -202,7 +201,8 @@ export function getWorkerStatus(): {
 /**
  * Manually trigger job processing (useful for testing or manual triggers)
  */
-export function triggerJobProcessing(organizationId?: string): Promise<void> {
+export async function triggerJobProcessing(organizationId: string): Promise<void> {
+  if (!organizationId?.trim()) throw new Error('Organization required for manual sync');
   console.log('[Sync Worker] Manual trigger requested');
   // Serialize explicit requests without leaving an idle polling loop running.
   // A request can drain more than one batch of ten queued jobs.

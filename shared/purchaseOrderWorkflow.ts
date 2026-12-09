@@ -25,7 +25,9 @@ export function decimalInput(precision: number, scale: number) {
     .pipe(z.string().regex(pattern, "Enter a nonnegative decimal within the allowed precision."));
 }
 
-export const purchaseQuantity = decimalInput(10, 2).refine(value => /[1-9]/.test(value), "Quantity must be positive.");
+export const purchaseQuantity = decimalInput(10, 2).refine(value => /[1-9]/.test(value), {
+  message: "Quantity must be positive.", params: { staffInputGuidance: "Quantity must be positive." },
+});
 export const purchaseUnitCost = decimalInput(10, 4);
 export const purchaseChargeAmount = decimalInput(10, 2);
 const chargeDetails = {
@@ -88,6 +90,13 @@ export type ActualPurchaseCost = {
   reference: string | null;
   date: string;
 };
+
+// A new PO line must snapshot an explicit Material conversion, including an explicit 1:1.
+export function configuredPurchaseConversion(value: unknown): string | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const decimal = String(value);
+  return /^\d{1,8}(\.\d{1,6})?$/.test(decimal) && Number(decimal) > 0 ? decimal : null;
+}
 
 export function scaledDecimal(value: string, scale: number): bigint {
   const negative = value.startsWith("-");

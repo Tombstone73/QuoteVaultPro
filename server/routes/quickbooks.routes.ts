@@ -25,8 +25,9 @@
  */
 
 import type { Express } from "express";
-import { and, desc, eq } from "drizzle-orm";
-import { accountingSyncJobs, organizations } from "@shared/schema";
+import { eq } from "drizzle-orm";
+import { organizations } from "@shared/schema";
+import { qbAdmin, registerQuickBooksControls, listJobs, jobDetail, executeNativeQuickBooks, nativeReply } from '../operations/quickbooks';
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
 import * as quickbooksService from "../quickbooksService";
@@ -43,6 +44,23 @@ import {
 import { resolveQuickBooksPreferencesFromOrgPreferences } from "@shared/quickBooksPreferences";
 import { requireDeveloperAccess } from "../middleware/requireDeveloperAccess";
 import { z } from 'zod';
+import { createHash } from 'node:crypto';
+import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationTransaction } from '../operations';
+
+async function syncPolicy(organizationId: string, tx?: StaffOperationTransaction) {
+  const [org] = await (tx ?? db).select({ settings: organizations.settings }).from(organizations).where(eq(organizations.id, organizationId)).limit(1);
+  return resolveQuickBooksPreferencesFromOrgPreferences((org?.settings as any)?.preferences ?? {}).syncPolicy;
+}
+
+function submissionStatus(res:import('express').Response, receipt:{state:string;jobId?:string}) {
+  const {state,jobId}=receipt;
+  if(state==='staged'||state==='claimed')return res.status(202).json({success:true,data:receipt});
+  const message=state==='stale'?'Review is stale. Inspect the current selection before confirming again.'
+    :state==='failed'?'Request failed. Check the connection and permissions before a new inspection.'
+    :state==='abandoned'?'The worker stopped reporting. Reconcile this job before starting another request.'
+    :'Outcome is uncertain. Do not resend; reconcile this job with accounting.';
+  return res.status(state==='failed'?502:409).json({success:false,state,jobId,error:`Job ${jobId}: ${message}`});
+}
 
 export function registerQuickBooksRoutes(
   app: Express,
@@ -53,6 +71,45 @@ export function registerQuickBooksRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdminOrOwner } = middleware;
+  const operations = staffOperationsFor(app);
+  const admin = qbAdmin;
+  app.locals.recoverQuickBooksSubmissions=registerQuickBooksControls(operations,syncPolicy);
+  app.get('/api/integrations/quickbooks/jobs/:id/submission', isAuthenticated, tenantContext, async (req:any,res)=>{
+    try {const actor=staffActorFromRequest(req),receipt=await operations.read('quickbooks.submission_result',actor,{id:req.params.id,byReview:req.query.by==='review'}) as {state:string;jobId:string};
+      res.set('Cache-Control','no-store');
+      if(req.query.view==='browser'){
+        if(receipt.state==='completed'){const reply=await nativeReply(actor,receipt.jobId);if(reply)return res.status(reply.status).json({...reply.body,state:'completed',jobId:receipt.jobId});}
+        if(receipt.state!=='completed')return submissionStatus(res,receipt);
+      }
+      res.json(receipt);}
+    catch(error){res.status(error instanceof StaffOperationError?error.status:500).json({error:'Submission unavailable'});}
+  });
+  const base = '/api/integrations/quickbooks';
+  operations.register(defineStaffRead({ ...admin, id: 'quickbooks.status', description: 'Check QuickBooks connection and health without returning OAuth diagnostics.',
+    input: z.object({}).strict(), transports: [{ method: 'GET', path: `${base}/status` }],
+    read: async a => {
+      const { connected, state, authState, healthState, requiresUserAction } = await quickbooksService.getQuickBooksCustomerMigrationSourceStatus(a.organizationId);
+      return { connected, state, authState, healthState, requiresUserAction };
+    },
+  }));
+  for (const direction of ['pull', 'push'] as const) {
+    operations.register(defineStaffProtected({ ...admin, id: `quickbooks.queue_${direction}`, version: '1',
+      description: `Queue QuickBooks ${direction} jobs for the selected resources; does not run the worker inline.`,
+      input: z.object({ resources: z.array(z.enum(['customers', 'invoices', 'orders'])).min(1).max(100) }).strict(),
+      transports: [{ method: 'POST', path: `${base}/sync/${direction}` }],
+      effects: [direction === 'push' ? 'Queue jobs to send organization records to QuickBooks' : 'Queue jobs to import QuickBooks records into this organization'],
+      authorize: async (a, _i, tx) => {
+        if (direction === 'push' && await syncPolicy(a.organizationId, tx) === 'queue_only') throw new StaffOperationError(409, 'QuickBooks push is disabled by syncPolicy=queue_only');
+      },
+      preview: async (a, { resources }, tx) => {
+        const connection = await quickbooksService.getActiveConnection(a.organizationId, tx);
+        if (!connection) throw new StaffOperationError(409, 'QuickBooks not connected');
+        const revision = createHash('sha256').update(JSON.stringify([connection.id, connection.companyId])).digest('hex');
+        return { summary: `Queue ${resources.length} QuickBooks ${direction} job(s)`, details: { resources, direction }, revision };
+      },
+      execute: (a, { resources }, tx) => quickbooksService.queueSyncJobsForOrganization(a.organizationId, direction, resources, tx),
+    }));
+  }
 
   // ==================== QuickBooks Integration Routes ====================
   // Note: QuickBooks connection is currently per-organization (stored with organizationId).
@@ -223,6 +280,8 @@ export function registerQuickBooksRoutes(
    */
   app.get('/api/integrations/quickbooks/auth-url', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
+      await operations.read('quickbooks.connect_handoff',staffActorFromRequest(req),{});
+      res.set('Cache-Control','no-store');
       const organizationId = getRequestOrganizationId(req);
 
       const authUrl = await quickbooksService.getAuthorizationUrlForOrganization(organizationId);
@@ -398,12 +457,13 @@ export function registerQuickBooksRoutes(
    */
   app.post('/api/integrations/quickbooks/disconnect', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      await quickbooksService.disconnectConnectionForOrganization(organizationId);
+      const receipt=await executeNativeQuickBooks(app,req,'disconnect',{});
+      if(receipt.state==='staged'||receipt.state==='claimed')return res.status(202).json({success:true,data:receipt});
+      if(receipt.state!=='completed')return res.status(502).json({error:'QuickBooks disconnect not confirmed'});
       res.json({ success: true, message: 'QuickBooks disconnected' });
     } catch (error: any) {
       console.error('[QB Disconnect] Error:', error);
-      res.status(500).json({ error: 'Failed to disconnect QuickBooks' });
+      res.status(error instanceof StaffOperationError?error.status:500).json({ error: 'Failed to disconnect QuickBooks' });
     }
   });
 
@@ -414,8 +474,7 @@ export function registerQuickBooksRoutes(
    */
   app.post('/api/integrations/quickbooks/sync/pull', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const { resources } = req.body;
+      const { resources } = req.body ?? {};
 
       if (!Array.isArray(resources) || resources.length === 0) {
         return res.status(400).json({ error: 'Resources array required' });
@@ -431,8 +490,10 @@ export function registerQuickBooksRoutes(
         });
       }
 
-      await quickbooksService.queueSyncJobsForOrganization(organizationId, 'pull', resources);
-      void syncWorker.triggerJobProcessing(organizationId).catch(error => console.error('[QB Pull Sync] Processing failed:', error));
+      const actor = staffActorFromRequest(req);
+      await db.transaction(tx => operations.execute('quickbooks.queue_pull', actor, req.body, tx));
+      // The transaction has committed; process this tenant's explicitly queued jobs.
+      void syncWorker.triggerJobProcessing(actor.organizationId).catch(error => console.error('[QB Pull Sync] Processing failed:', error));
 
       res.json({
         success: true,
@@ -440,6 +501,7 @@ export function registerQuickBooksRoutes(
         resources
       });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error('[QB Pull Sync] Error:', error);
       res.status(500).json({ error: error.message || 'Failed to queue pull sync' });
     }
@@ -452,25 +514,7 @@ export function registerQuickBooksRoutes(
    */
   app.post('/api/integrations/quickbooks/sync/push', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      const { resources } = req.body;
-
-      // Enforce queue-only policy by default: disable legacy "push" job queuing.
-      const [org] = await db
-        .select({ settings: organizations.settings })
-        .from(organizations)
-        .where(eq(organizations.id, organizationId))
-        .limit(1);
-      const rawPreferences = (org?.settings as any)?.preferences;
-      const preferences = rawPreferences && typeof rawPreferences === 'object' ? rawPreferences : {};
-      const qbSyncPolicy = resolveQuickBooksPreferencesFromOrgPreferences(preferences).syncPolicy;
-      if (qbSyncPolicy === 'queue_only') {
-        return res.status(409).json({
-          success: false,
-          error: 'QuickBooks push is disabled by syncPolicy=queue_only. Use the QuickBooks Sync Queue (Sync now) or per-item Sync buttons.',
-          syncPolicy: qbSyncPolicy,
-        });
-      }
+      const { resources } = req.body ?? {};
 
       if (!Array.isArray(resources) || resources.length === 0) {
         return res.status(400).json({ error: 'Resources array required' });
@@ -486,8 +530,10 @@ export function registerQuickBooksRoutes(
         });
       }
 
-      await quickbooksService.queueSyncJobsForOrganization(organizationId, 'push', resources);
-      void syncWorker.triggerJobProcessing(organizationId).catch(error => console.error('[QB Push Sync] Processing failed:', error));
+      const actor = staffActorFromRequest(req);
+      await db.transaction(tx => operations.execute('quickbooks.queue_push', actor, req.body, tx));
+      // The canonical operation enforces the tenant sync policy before commit.
+      void syncWorker.triggerJobProcessing(actor.organizationId).catch(error => console.error('[QB Push Sync] Processing failed:', error));
 
       res.json({
         success: true,
@@ -495,6 +541,8 @@ export function registerQuickBooksRoutes(
         resources
       });
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, error: error.message,
+        ...(error.status === 409 && { syncPolicy: 'queue_only' }) });
       console.error('[QB Push Sync] Error:', error);
       res.status(500).json({ error: error.message || 'Failed to queue push sync' });
     }
@@ -509,18 +557,7 @@ export function registerQuickBooksRoutes(
       const organizationId = getRequestOrganizationId(req);
       const { status, limit = 50 } = req.query;
 
-      // Filter jobs by organizationId
-      const conditions = [eq(accountingSyncJobs.organizationId, organizationId)];
-      if (status) {
-        conditions.push(eq(accountingSyncJobs.status, status));
-      }
-
-      const jobs = await db
-        .select()
-        .from(accountingSyncJobs)
-        .where(and(...conditions))
-        .orderBy(desc(accountingSyncJobs.createdAt))
-        .limit(parseInt(limit as string, 10));
+      const jobs = await listJobs(organizationId,status,Math.max(1,Math.min(100,Number(limit)||50)));
 
       res.json({ jobs });
     } catch (error: any) {
@@ -536,22 +573,12 @@ export function registerQuickBooksRoutes(
   app.get('/api/integrations/quickbooks/jobs/:id', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
-      const [job] = await db
-        .select()
-        .from(accountingSyncJobs)
-        .where(and(
-          eq(accountingSyncJobs.id, req.params.id),
-          eq(accountingSyncJobs.organizationId, organizationId)
-        ))
-        .limit(1);
-
-      if (!job) {
-        return res.status(404).json({ error: 'Job not found' });
-      }
+      const job = await jobDetail(organizationId,req.params.id);
 
       res.json({ job });
     } catch (error: any) {
       console.error('[QB Job Detail] Error:', error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       res.status(500).json({ error: 'Failed to fetch job' });
     }
   });
@@ -624,11 +651,22 @@ export function registerQuickBooksRoutes(
     }
   });
 
+  async function inspection(req:any,res:import('express').Response,name:string,input:Record<string,unknown>){
+    try {
+      const receipt=await executeNativeQuickBooks(app,req,name,input);
+      res.set('Cache-Control','no-store');
+      if('browser' in receipt && receipt.browser)return res.status(receipt.browser.status).json({...receipt.browser.body,state:'completed',jobId:receipt.jobId});
+      // Another worker may own the claim. Never fetch private details a second time.
+      if(receipt.state==='completed')return res.json({success:true,data:receipt});
+      return submissionStatus(res,receipt);
+    } catch(e){return res.status(e instanceof StaffOperationError?e.status:500).json({success:false,...(e instanceof StaffOperationError && e.status===409 && {state:'stale'}),error:e instanceof StaffOperationError?e.message:'QuickBooks request failed'});}
+  }
+
   /**
    * GET /api/integrations/quickbooks/import-preview/invoices
    * Read-only, bounded preview of QB invoices with local match status.
    * Returns classification (open_ar vs historical), already-imported flag,
-   * and canImport flag. No writes — safe to call repeatedly.
+   * and canImport flag. A durable submission tracks the provider read; no invoice is imported.
    *
    * Query params:
    *   scope=open_ar|historical|all_unsynced (defaults to open_ar)
@@ -638,35 +676,8 @@ export function registerQuickBooksRoutes(
    *     custom fields, privateNote, customerMemo, and line descriptions — used
    *     to inspect where PO/reference data lives before finalising extraction rules.
    */
-  app.get('/api/integrations/quickbooks/import-preview/invoices', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const includeReferenceDebug = req.query.debugReferenceFields === '1';
-      const scope = String(req.query.scope ?? 'open_ar');
-      const page = Number(req.query.page ?? 1);
-      const pageSize = Number(req.query.pageSize ?? 50);
-      if (!['open_ar', 'historical', 'all_unsynced'].includes(scope)) {
-        return res.status(400).json({ success: false, error: 'scope must be one of: open_ar, historical, all_unsynced' });
-      }
-      if (!Number.isInteger(page) || page < 1) {
-        return res.status(400).json({ success: false, error: 'page must be a positive integer' });
-      }
-      if (![25, 50, 100, 200].includes(pageSize)) {
-        return res.status(400).json({ success: false, error: 'pageSize must be one of: 25, 50, 100, 200' });
-      }
-      const preview = await quickbooksService.fetchQBInvoicePreviewPage({
-        organizationId,
-        scope: scope as quickbooksService.QBInvoicePreviewScope,
-        page,
-        pageSize,
-        includeReferenceDebug,
-      });
-      return res.json({ success: true, data: preview });
-    } catch (error: any) {
-      console.error('[QB Invoice Preview] Error:', error);
-      return res.status(500).json({ success: false, error: error.message || 'Failed to fetch invoice preview' });
-    }
-  });
+  app.get('/api/integrations/quickbooks/import-preview/invoices', isAuthenticated, tenantContext, isAdminOrOwner, (req:any,res)=>
+    inspection(req,res,'preview_invoices',{scope:req.query.scope,page:req.query.page===undefined?undefined:Number(req.query.page),pageSize:req.query.pageSize===undefined?undefined:Number(req.query.pageSize),debugReferenceFields:req.query.debugReferenceFields==='1'}));
 
   /**
    * POST /api/integrations/quickbooks/import/invoices
@@ -679,100 +690,18 @@ export function registerQuickBooksRoutes(
    *   - No QB push sync enqueued for imported invoices.
    *   - Line items stored as JSON snapshot only (not in invoice_line_items).
    */
-  app.post('/api/integrations/quickbooks/import/invoices', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const userId: string | undefined = (req as any).user?.id;
-      if (!userId) {
-        return res.status(401).json({ success: false, error: 'Missing user context' });
-      }
-
-      const { quickBooksInvoiceIds: rawIds, mode: rawMode, invoiceModes: rawInvoiceModes, invoices: invoicesArray } = req.body;
-      const validClassifications = ['open_ar', 'historical', 'skip'] as const;
-
-      let ids: string[];
-      let resolvedMode: 'auto' | 'open_ar' | 'historical';
-      const perInvoiceModes: Record<string, 'open_ar' | 'historical' | 'skip'> = {};
-
-      if (Array.isArray(invoicesArray)) {
-        // New format: { invoices: [{ qbId, classification }], mode: 'suggested'|'open_ar'|'historical' }
-        if (invoicesArray.length === 0) {
-          return res.status(400).json({ success: false, error: 'invoices array is empty' });
-        }
-        if (invoicesArray.length > 100) {
-          return res.status(400).json({ success: false, error: 'A QuickBooks invoice import batch may contain at most 100 entries.' });
-        }
-        for (const item of invoicesArray) {
-          const qbId = String(item?.qbId ?? '').trim();
-          const cls = String(item?.classification ?? '');
-          if (!qbId) return res.status(400).json({ success: false, error: 'invoices[].qbId must be a non-empty string' });
-          if (!(validClassifications as readonly string[]).includes(cls)) {
-            return res.status(400).json({ success: false, error: `invoices[].classification must be one of: ${validClassifications.join(', ')}` });
-          }
-          perInvoiceModes[qbId] = cls as 'open_ar' | 'historical' | 'skip';
-        }
-        // Non-skip IDs are passed to the service; perInvoiceModes carries the explicit classification for each
-        ids = invoicesArray.filter((i: any) => i.classification !== 'skip').map((i: any) => String(i.qbId));
-        resolvedMode = 'auto'; // each invoice's classification is already in perInvoiceModes
-      } else if (Array.isArray(rawIds) && rawIds.length > 0) {
-        // Legacy format: { quickBooksInvoiceIds, mode, invoiceModes? }
-        if (rawIds.length > 100) {
-          return res.status(400).json({ success: false, error: 'A QuickBooks invoice import batch may contain at most 100 entries.' });
-        }
-        ids = rawIds;
-        const validModes = ['auto', 'open_ar', 'historical'];
-        if (!validModes.includes(rawMode)) {
-          return res.status(400).json({ success: false, error: `mode must be one of: ${validModes.join(', ')}` });
-        }
-        resolvedMode = rawMode as 'auto' | 'open_ar' | 'historical';
-        if (rawInvoiceModes != null) {
-          if (typeof rawInvoiceModes !== 'object' || Array.isArray(rawInvoiceModes)) {
-            return res.status(400).json({ success: false, error: 'invoiceModes must be an object keyed by QuickBooks invoice id' });
-          }
-          for (const [invoiceId, invoiceMode] of Object.entries(rawInvoiceModes as Record<string, unknown>)) {
-            if (!(validClassifications as readonly string[]).includes(String(invoiceMode))) {
-              return res.status(400).json({ success: false, error: `invoiceModes.${invoiceId} must be one of: ${validClassifications.join(', ')}` });
-            }
-            perInvoiceModes[invoiceId] = invoiceMode as 'open_ar' | 'historical' | 'skip';
-          }
-        }
-      } else {
-        return res.status(400).json({ success: false, error: 'Provide either invoices[] (new format) or quickBooksInvoiceIds (legacy format)' });
-      }
-
-      if (ids.length === 0) {
-        // All rows were skip — return empty result rather than error
-        return res.json({ success: true, data: { created: 0, updated: 0, skipped: invoicesArray?.length ?? 0, excluded: 0, failed: 0, importedOpenAr: 0, importedHistorical: 0, errors: [] } });
-      }
-
-      const uniqueIds = Array.from(new Set(ids.map((id) => String(id).trim()).filter(Boolean)));
-      if (uniqueIds.length > 100) {
-        return res.status(400).json({ success: false, error: 'A QuickBooks invoice import batch may contain at most 100 unique invoice IDs.' });
-      }
-
-      const result = await quickbooksService.importQBInvoicesByIds(organizationId, uniqueIds, resolvedMode, userId, perInvoiceModes);
-      return res.json({ success: true, data: result });
-    } catch (error: any) {
-      console.error('[QB Invoice Import] Error:', error);
-      return res.status(500).json({ success: false, error: error.message || 'Failed to import invoices' });
-    }
-  });
+  app.post('/api/integrations/quickbooks/import/invoices', isAuthenticated, tenantContext, isAdminOrOwner, (req:any,res)=>
+    inspection(req,res,'import_invoices',req.body));
+  app.post('/api/integrations/quickbooks/import/inspection', isAuthenticated, tenantContext, isAdminOrOwner, (req:any,res)=>
+    inspection(req,res,'inspect_import',req.body));
 
   /**
    * GET /api/integrations/quickbooks/import-preview/customers
    * Read-only preview of all QB customers with local match status and contact safety flags.
-   * No writes — safe to call before committing a pull sync.
+   * Tracks the provider read without importing customer records.
    */
-  app.get('/api/integrations/quickbooks/import-preview/customers', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const rows = await quickbooksService.fetchQBCustomersForPreview(organizationId);
-      return res.json({ success: true, data: rows });
-    } catch (error: any) {
-      console.error('[QB Customer Preview] Error:', error);
-      return res.status(500).json({ success: false, error: error.message || 'Failed to fetch customer preview' });
-    }
-  });
+  app.get('/api/integrations/quickbooks/import-preview/customers', isAuthenticated, tenantContext, isAdminOrOwner, (req:any,res)=>
+    inspection(req,res,'preview_customers',{}));
 
   /**
    * GET /api/integrations/quickbooks/repair/suspicious-contacts
@@ -795,84 +724,33 @@ export function registerQuickBooksRoutes(
    * Fetch a single QuickBooks invoice by DocNumber (invoice number) and return
    * both the raw QB payload and a transformed summary for field inspection.
    *
-   * Read-only — does NOT write to any local table.
+   * A durable submission tracks the lookup without importing the invoice.
    * Restricted to platform developers (users.is_platform_developer = true).
    * Tenant owners and admins are NOT granted access by their org role alone.
    *
    * Query params:
    *   rawOnly=1   — return only the raw QB payload (omit transformed)
    */
-  app.get('/api/integrations/quickbooks/debug/invoice/:invoiceNumber', isAuthenticated, requireDeveloperAccess, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const invoiceNumber = String(req.params.invoiceNumber || '').trim();
-      if (!invoiceNumber) {
-        return res.status(400).json({ success: false, error: 'invoiceNumber param is required' });
-      }
-
-      const result = await quickbooksService.fetchQBInvoiceByNumber(organizationId, invoiceNumber);
-      if (!result) {
-        return res.status(404).json({ success: false, error: `No QuickBooks invoice found with DocNumber "${invoiceNumber}"` });
-      }
-
-      if (req.query.rawOnly === '1') {
-        return res.json({ success: true, invoiceNumber, data: result.raw });
-      }
-
-      return res.json({ success: true, invoiceNumber, data: result.transformed, raw: result.raw });
-    } catch (error: any) {
-      console.error('[QB Debug Invoice] Error:', { message: error.message, invoiceNumber: req.params.invoiceNumber });
-      return res.status(500).json({ success: false, error: error.message || 'Failed to fetch invoice from QuickBooks' });
-    }
-  });
+  app.get('/api/integrations/quickbooks/debug/invoice/:invoiceNumber', isAuthenticated, requireDeveloperAccess, tenantContext, (req:any,res)=>
+    inspection(req,res,'debug_invoice',{invoiceNumber:req.params.invoiceNumber,rawOnly:req.query.rawOnly==='1'}));
 
   /**
    * GET /api/integrations/quickbooks/debug/customer-search?q=...
    * Developer-only read-only lookup by QB Customer Id, DisplayName, CompanyName,
    * or FullyQualifiedName so inspectors do not need to manually locate QB numeric IDs.
    */
-  app.get('/api/integrations/quickbooks/debug/customer-search', isAuthenticated, requireDeveloperAccess, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const query = String(req.query.q || '').trim();
-      if (!query) {
-        return res.status(400).json({ success: false, error: 'q query parameter is required' });
-      }
-
-      const matches = await quickbooksService.searchQBCustomersForInspection(organizationId, query);
-      return res.json({ success: true, query, count: matches.length, data: matches });
-    } catch (error: any) {
-      console.error('[QB Debug Customer Search] Error:', { message: error.message, query: req.query.q });
-      return res.status(500).json({ success: false, error: error.message || 'Failed to search QuickBooks customers' });
-    }
-  });
+  app.get('/api/integrations/quickbooks/debug/customer-search', isAuthenticated, requireDeveloperAccess, tenantContext, (req:any,res)=>
+    inspection(req,res,'debug_customer_search',{q:req.query.q}));
 
   /**
    * GET /api/integrations/quickbooks/debug/customer/:customerId
    * Fetch a single QuickBooks customer by their QB Id and return both the raw payload
    * and a structured field inspection: mapped TitanOS fields, unmapped QB fields, warnings.
    *
-   * Read-only — does NOT write to any local table.
+   * A durable submission tracks the lookup without importing the customer.
    * Restricted to platform developers (users.is_platform_developer = true).
    */
-  app.get('/api/integrations/quickbooks/debug/customer/:customerId', isAuthenticated, requireDeveloperAccess, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      const customerId = String(req.params.customerId || '').trim();
-      if (!customerId) {
-        return res.status(400).json({ success: false, error: 'customerId param is required' });
-      }
-
-      const result = await quickbooksService.fetchQBCustomerForInspection(organizationId, customerId);
-      if (!result) {
-        return res.status(404).json({ success: false, error: `No QuickBooks customer found with Id "${customerId}"` });
-      }
-
-      return res.json({ success: true, customerId, data: result.inspection, raw: result.raw });
-    } catch (error: any) {
-      console.error('[QB Debug Customer] Error:', { message: error.message, customerId: req.params.customerId });
-      return res.status(500).json({ success: false, error: error.message || 'Failed to fetch customer from QuickBooks' });
-    }
-  });
+  app.get('/api/integrations/quickbooks/debug/customer/:customerId', isAuthenticated, requireDeveloperAccess, tenantContext, (req:any,res)=>
+    inspection(req,res,'debug_customer',{customerId:req.params.customerId}));
 
 }

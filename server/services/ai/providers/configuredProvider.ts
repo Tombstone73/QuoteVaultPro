@@ -1,4 +1,6 @@
+import { types } from "node:util";
 import { buildAssistantVisionMessages } from "./assistantVisionPayload";
+import { clarificationFunction, decodeClarification } from "./operatorClarification";
 import {
   AiProviderResponseError,
   AiProviderTimeoutError,
@@ -10,7 +12,9 @@ import {
 } from "./AiProviderAdapter";
 import { resolveAiProviderCapabilities } from "./providerCapabilities";
 import { resolveOpenAiCompatibleRequestPolicy } from "./providerRequestPolicy";
-import { parseAssistantOperatorDecisionText, type AssistantOperatorDecision } from "../../assistant/operatorRuntime";
+import { ASSISTANT_OPERATOR_MAX_TOOL_CALLS_PER_DECISION } from "../../assistant/operatorRuntime";
+import { recordProviderAttempt, recordOperatorTransportAttempt } from "../../assistant/operatorTurnMetrics";
+import { nativeAttempt } from "./operatorTransportAttempt";
 
 const DEFAULT_AI_JSON_MAX_TOKENS = 2048;
 const MIN_AI_JSON_MAX_TOKENS = 128;
@@ -18,6 +22,14 @@ const MAX_AI_JSON_MAX_TOKENS = 4096;
 export const DEFAULT_AI_OPERATOR_PROVIDER_TIMEOUT_MS = 120_000;
 export const DEFAULT_AI_OPERATOR_MAX_OUTPUT_TOKENS = 8_192;
 export const MAX_AI_OPERATOR_MAX_OUTPUT_TOKENS = 16_384;
+
+const RESPONSE_STATUSES = ["completed", "incomplete", "failed", "in_progress", "queued", "cancelled"];
+const RESPONSE_ITEM_TYPES = ["message", "output_text", "reasoning", "function_call", "web_search_call"];
+const OPERATOR_FIELDS = ["calls", "response", "workingSummary", "question", "missingInformation", "clarification", "materialCandidate", "recoverySummary", "providerDecisionShape", "toolName", "arguments"];
+
+function diagnosticEnum(value: unknown, allowed: readonly string[]): string {
+  return typeof value === "string" && allowed.includes(value) ? value : "unknown";
+}
 
 export function resolveAiProviderTimeoutMs(overrideMs?: number): number {
   if (Number.isFinite(overrideMs) && Number(overrideMs) > 0) return Number(overrideMs);
@@ -56,6 +68,20 @@ export function resolveAiJsonMaxTokens(overrideTokens?: number, env: NodeJS.Proc
 
 function trimTrailingSlashes(value: string): string {
   return value.replace(/\/+$/, "");
+}
+
+/** Native wire description shared by durable request review and delivery. No credentials. */
+export function describeConfiguredJsonRequest(request: AiProviderRequest, config: NonNullable<AiProviderRequest['providerConfig']>) {
+  const endpoint = composeOpenAiChatCompletionsEndpoint(config.endpoint ?? '',config.provider);
+  const requestPolicy = resolveOpenAiCompatibleRequestPolicy(endpoint);
+  const maxTokens = resolveAiJsonMaxTokens(request.maxTokens,process.env,request.feature);
+  const body: Record<string,unknown> = {model:config.model,temperature:0.1,messages:[{role:'system',content:request.system},...buildAssistantVisionMessages({surface:'chat',history:request.conversationMessages,currentText:request.user,currentImages:request.currentImages})],response_format:{type:'json_object'},max_tokens:maxTokens};
+  if (requestPolicy.disableThinking) {
+    const effort=resolveAiProviderCapabilities(config).reasoning==='deepseek_toggle' ? request.reasoning ?? 'none' : 'none';
+    body.thinking={type:effort==='none'?'disabled':'enabled'};
+    if (effort!=='none') body.reasoning_effort=effort;
+  }
+  return {endpoint,body,maxTokens,requestPolicy,timeoutMs:resolveAiProviderTimeoutMs(request.timeoutMs)};
 }
 
 export function composeOpenAiChatCompletionsEndpoint(endpoint: string, provider: string | null): string {
@@ -241,36 +267,18 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
     if ((request.currentImages?.length || request.conversationMessages?.some(message => message.images?.length)) && !capabilities.vision) {
       throw new AiProviderUnavailableError("The configured provider/model has no validated image-reading capability. Select a validated vision model or review the original document manually; no visual contents were inferred.");
     }
-    const endpoint = composeOpenAiChatCompletionsEndpoint(config.endpoint, config.provider);
-    const requestPolicy = resolveOpenAiCompatibleRequestPolicy(endpoint);
+    const {endpoint, body: requestBody, timeoutMs,maxTokens,requestPolicy} = describeConfiguredJsonRequest(request, config);
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort();
     request.signal?.addEventListener("abort", onExternalAbort, { once: true });
     if (request.signal?.aborted) controller.abort();
-    const timeoutMs = resolveAiProviderTimeoutMs(request.timeoutMs);
-    const maxTokens = resolveAiJsonMaxTokens(request.maxTokens, process.env, request.feature);
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     const started = Date.now();
 
     try {
-      const requestBody: Record<string, unknown> = {
-        model: config.model,
-        temperature: 0.1,
-        messages: [
-          { role: "system", content: request.system },
-          ...buildAssistantVisionMessages({ surface: "chat", history: request.conversationMessages, currentText: request.user, currentImages: request.currentImages }),
-        ],
-        response_format: { type: "json_object" },
-        max_tokens: maxTokens,
-      };
-      if (requestPolicy.disableThinking) {
-        const effort = capabilities.reasoning === "deepseek_toggle" ? request.reasoning ?? "none" : "none";
-        requestBody.thinking = { type: effort === "none" ? "disabled" : "enabled" };
-        if (effort !== "none") requestBody.reasoning_effort = effort;
-      }
-
       const response = await fetch(endpoint, {
         method: "POST",
+        ...(request.feature === 'feature_review' && {redirect:'error' as const}),
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${config.apiKey}`,
@@ -437,25 +445,32 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
     }
   }
 
-  /** Validated DeepSeek Responses transport for the existing Operator loop.
+  /** Native Chat Completions and Responses transports for the existing Operator loop.
    * Function calls are returned as the runtime's ordinary call_tools decision;
    * public research uses screened server tools instead of native web_search. */
   async generateOperatorDecision(request: AiProviderOperatorRequest): Promise<AiProviderResponse> {
+    try { return await this.nativeDecision(request); }
+    catch (error) {
+      request.signal?.throwIfAborted();
+      if (error instanceof AiProviderResponseError || error instanceof AiProviderTimeoutError || error instanceof AiProviderUnavailableError) throw error;
+      throw new AiProviderResponseError({ kind: "internal_error", message: "Native Operator request could not be processed." });
+    }
+  }
+
+  private async nativeDecision(request: AiProviderOperatorRequest): Promise<AiProviderResponse> {
     const config = request.providerConfig ?? await (async () => {
       const { aiProviderResolver } = await import("../aiProviderResolver");
       return aiProviderResolver.resolveProvider({ orgId: request.orgId, feature: request.feature });
     })();
-    if (!config.enabled || !config.endpoint || !config.apiKey || !config.model || config.provider !== "openai_compatible" || !resolveAiProviderCapabilities(config).responsesApi) {
-      throw new AiProviderUnavailableError("DeepSeek Responses API is not configured for this Operator.");
-    }
     const capabilities = resolveAiProviderCapabilities(config);
+    const chat = config.provider === "openai" && capabilities.functionTools;
+    if (!config.enabled || !config.endpoint || !config.apiKey || !config.model || !config.provider || (!chat && !capabilities.responsesApi)) {
+      throw new AiProviderUnavailableError("Native Operator tools are not configured for this provider.");
+    }
     if ((request.currentImages?.length || request.conversationMessages?.some(message => message.images?.length)) && !capabilities.vision) {
       throw new AiProviderUnavailableError("The configured provider/model does not support visual document reading.");
     }
-    const endpoint = composeDeepSeekResponsesEndpoint(config.endpoint);
-    if (safeEndpointParts(endpoint).host.toLowerCase() !== "api.deepseek.com") {
-      throw new AiProviderUnavailableError("DeepSeek Responses API requires the official DeepSeek endpoint.");
-    }
+    const endpoint = chat ? composeOpenAiChatCompletionsEndpoint(config.endpoint, config.provider) : composeDeepSeekResponsesEndpoint(config.endpoint);
     const timeoutMs = resolveAiProviderTimeoutMs(request.timeoutMs);
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort();
@@ -463,60 +478,71 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
     if (request.signal?.aborted) controller.abort();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     const started = Date.now();
+    let attempt: ReturnType<typeof nativeAttempt> | undefined;
     try {
-      const providerFunctions = request.toolCatalog.map((tool, index) => ({ providerName: deepSeekFunctionName(index, tool.name), tool }));
+      const providerFunctions = request.toolCatalog.map((tool, index) => ({ providerName: nativeFunctionName(index, tool.name), tool }));
       const providerFunctionNames = new Map(providerFunctions.map(({ providerName, tool }) => [providerName, tool.name]));
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.apiKey}` },
-        signal: controller.signal,
-        body: JSON.stringify({
-          model: config.model,
-          input: [
-            { role: "system", content: request.system },
-            ...buildAssistantVisionMessages({ surface: "responses", history: request.conversationMessages, currentText: request.user, currentImages: request.currentImages }),
-            ...(request.responseContinuation ?? []),
-          ],
-          tools: [
-            ...providerFunctions.map(({ providerName, tool }) => ({
-              type: "function",
-              name: providerName,
-              description: tool.description,
-              // The registered server tool boundary remains the authority for
-              // validation. Semantic tools may additionally expose a compact
-              // business-operation schema so capable providers need not infer
-              // application internals from prose alone.
-              parameters: deepSeekFunctionParameters(tool.inputSchema),
-            })),
-            // Native search cannot enforce our per-query private-data boundary.
-            // Public research is exposed as screened server tools instead.
-          ],
-          tool_choice: "auto",
+      const functions = providerFunctions.map(({ providerName: name, tool }) => ({ name, description: `${tool.name}: ${tool.description}`, parameters: chat ? tool.inputSchema ?? { type: "object", properties: {} } : deepSeekFunctionParameters(tool.inputSchema) }));
+      if (request.allowClarification) {
+        functions.push(clarificationFunction);
+        providerFunctionNames.set(clarificationFunction.name, clarificationFunction.name);
+      }
+      const messages = [{ role: "system", content: request.system }, ...buildAssistantVisionMessages({ surface: chat ? "chat" : "responses", history: request.conversationMessages, currentText: request.user, currentImages: request.currentImages })];
+      const continuation = request.responseContinuation ?? [];
+      const items = [...messages, ...continuation];
+      const tools = functions.map(fn => chat ? { type: "function", function: fn } : { type: "function", ...fn });
+      const maxOutputTokens = resolveAiOperatorMaxOutputTokens();
+      const wire = JSON.stringify({ model: config.model, ...(tools.length ? { tools, tool_choice: "auto" } : {}), ...(chat ? {
+          messages: items, max_completion_tokens: maxOutputTokens,
+          ...(/^gpt-5/i.test(config.model) ? { reasoning_effort: request.reasoning === "none" ? "minimal" : request.reasoning ?? "low" } : {}),
+        } : {
+          input: items,
           // Keep reasoning bounded and ephemeral; continuation already carries
           // provider reasoning without persisting or exposing it to the user.
           reasoning: { effort: request.reasoning ?? "low" },
-          text: { format: { type: "json_object" } },
-          max_output_tokens: resolveAiOperatorMaxOutputTokens(),
-        }),
-      });
+          max_output_tokens: maxOutputTokens,
+        }) });
+      request.signal?.throwIfAborted();
+      attempt = nativeAttempt({ chat, model: config.model, sequence: request.operatorRequestSequence, retry: request.repairAttempt, timeoutMs, maxOutputTokens, messages, tools, continuation, body: wire });
+      recordProviderAttempt();
+      let response: Response;
+      try {
+        response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.apiKey}` }, signal: controller.signal, body: wire });
+      } catch {
+        throw new AiProviderResponseError({ kind: "network_failure", message: "Native Operator transport failed." });
+      }
+      attempt.httpStatus = response.status;
       if (!response.ok) {
-        const diagnostics = await readSafeProviderErrorDiagnostics(response);
         const failureKind = classifyHttpFailure(response.status);
-        logProviderFailure({ message: "[AI_PROVIDER] DeepSeek Responses request failed.", provider: config.provider, model: config.model, endpoint, status: response.status, ...diagnostics, failureKind, timeoutMs, elapsedMs: Date.now() - started, feature: request.feature, useCase: request.timeoutUseCase ?? request.feature });
-        throw new AiProviderResponseError({ kind: failureKind, status: response.status, provider: config.provider, model: config.model, providerRequestId: diagnostics.providerRequestId, message: `DeepSeek Responses returned HTTP ${response.status}.` });
+        void response.body?.cancel().catch(() => {});
+        throw new AiProviderResponseError({ kind: failureKind, status: response.status, message: `Native Operator request returned HTTP ${response.status}.` });
       }
       let body: any;
       try { body = await response.json(); }
-      catch {
-        throw new AiProviderResponseError({ kind: "malformed_response", status: response.status, provider: config.provider, model: config.model, providerRequestId: providerRequestIdFromHeaders(response.headers), message: "DeepSeek Responses response could not be parsed safely." });
+      catch (error) {
+        // Undici may create errors in another JS realm.
+        const name = types.isNativeError(error) ? error.name : null;
+        if (name === "TypeError") throw new AiProviderResponseError({ kind: "network_failure", message: "Native Operator response body could not be received." });
+        if (name === "SyntaxError") throw new AiProviderResponseError({ kind: "malformed_response_json", message: "Native Operator response was not valid JSON." });
+        throw error;
       }
-      const providerRequestId = providerRequestIdFromHeaders(response.headers) ?? providerRequestIdFromBody(body);
+      if (chat) {
+        const choice = body?.choices?.[0];
+        attempt.reason = diagnosticEnum(choice?.finish_reason, ["stop", "length", "content_filter", "tool_calls", "function_call"]);
+        attempt.outputItemTypes = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls.slice(0, 32).map((call: any) => diagnosticEnum(call?.type, ["function"])) : choice?.message ? ["message"] : [];
+        const result = parseNativeChat(body, providerFunctionNames, attempt.model, attempt.requestSequence ?? undefined, request.allowClarification);
+        attempt.responseStatus = "completed";
+        result.requestMetadata.transportAttempt = attempt;
+        result.model = config.model;
+        return result;
+      }
+      const providerRequestId = null;
       const output = Array.isArray(body?.output) ? body.output : [];
-      const responseStatus = typeof body?.status === "string" ? body.status : "unknown";
-      const incompleteReason = typeof body?.incomplete_details?.reason === "string" ? body.incomplete_details.reason : null;
-      const providerErrorCode = typeof body?.error?.code === "string" ? body.error.code : null;
-      const outputItemTypes = output.slice(0, 32).map((item: any) => typeof item?.type === "string" ? item.type.slice(0, 80) : "unknown");
-      const outputItemStatuses = output.slice(0, 32).map((item: any) => typeof item?.status === "string" ? item.status.slice(0, 80) : "unknown");
+      const responseStatus = diagnosticEnum(body?.status, RESPONSE_STATUSES);
+      const incompleteReason = body?.incomplete_details?.reason == null ? null : diagnosticEnum(body.incomplete_details.reason, ["max_output_tokens", "content_filter"]);
+      const outputItemTypes = output.slice(0, 32).map((item: any) => diagnosticEnum(item?.type, RESPONSE_ITEM_TYPES));
+      const outputItemStatuses = output.slice(0, 32).map((item: any) => diagnosticEnum(item?.status, RESPONSE_STATUSES));
+      Object.assign(attempt, { responseStatus, reason: incompleteReason, outputItemTypes, outputItemStatuses });
       const functionCallItems = output.filter((item: any) => item?.type === "function_call");
       const functionCalls: Array<{ name: string; arguments?: unknown; call_id?: unknown }> = functionCallItems.filter((item: { name?: unknown; arguments?: unknown; call_id?: unknown }): item is { name: string; arguments?: unknown; call_id?: unknown } =>
         typeof item.name === "string" && providerFunctionNames.has(item.name),
@@ -526,8 +552,6 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
         ...decodeDeepSeekFunctionArguments(item.arguments),
       }));
       const nativeWebSearchCalls = output.filter((item: any) => item?.type === "web_search_call");
-      const webSearchActions = nativeWebSearchCalls.filter((item: any) => item.action && typeof item.action === "object").map((item: any) => item.action);
-      const webSources = nativeWebSources(output);
       const outputTextFragments = deepSeekOutputTextFragments(output);
       const finalText = outputTextFragments.join("");
       // DeepSeek can put a complete reasoning block in the same visible
@@ -535,6 +559,12 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
       // Remove it only when a non-empty, control-free terminal payload remains;
       // incomplete or unknown control text stays on the safe-rejection path.
       const normalizedTerminalText = normalizeDeepSeekTerminalText(finalText);
+      const incompleteEnvelope = responseStatus !== "completed" || body?.incomplete_details != null || body?.error != null || !Array.isArray(body?.output)
+        || output.some((item: any) => !item || typeof item !== "object" || ("status" in item && item.status !== "completed"));
+      const invalidFunctionCalls = functionCallItems.length !== functionCalls.length || functionCalls.length > ASSISTANT_OPERATOR_MAX_TOOL_CALLS_PER_DECISION
+        || decodedFunctionCalls.some(call => !call.argumentDecodeSucceeded)
+        || functionCalls.some(call => !validCallId(call.call_id))
+        || new Set(functionCalls.map(call => call.call_id)).size !== functionCalls.length;
       console.info("[AI_OPERATOR_TRACE]", {
         stage: "provider_decision_received", requestSequence: request.operatorRequestSequence ?? null,
         responseStatus, outputItemTypes, structuredToolCallDetected: decodedFunctionCalls.length > 0,
@@ -543,7 +573,6 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
       if (decodedFunctionCalls.length) {
         console.info("[AI_OPERATOR_TRACE]", {
           stage: "tool_call_detected", requestSequence: request.operatorRequestSequence ?? null,
-          toolNames: decodedFunctionCalls.map((call) => call.toolName).slice(0, 12),
           toolCallCount: decodedFunctionCalls.length,
         });
         console.info("[AI_OPERATOR_TRACE]", {
@@ -553,112 +582,142 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
           failureCount: decodedFunctionCalls.filter((call) => !call.argumentDecodeSucceeded).length,
         });
       }
-      // A valid Operator decision is a control protocol, not native terminal
-      // prose. Normalize known DeepSeek transport artifacts before deciding
-      // whether remaining text is unsafe control leakage.
-      const parsedTerminalDecision = parseDeepSeekTerminalDecision(normalizedTerminalText, providerFunctionNames);
-      const terminalDecision = parsedTerminalDecision?.decision ?? null;
-      // A malformed control-shaped payload is never ordinary assistant prose.
-      // If bounded recovery did not produce a schema-valid decision, keep it
-      // out of the presentation path and fail at the provider boundary below.
-      const malformedControlEnvelope = !terminalDecision && resemblesOperatorControlEnvelope(normalizedTerminalText);
-      const terminalCompletion = terminalDecision || malformedControlEnvelope ? null : normalizeDeepSeekOperatorTerminal(normalizedTerminalText);
-      const terminalClassification = parsedTerminalDecision?.classification ?? terminalCompletion?.classification ?? null;
-      const hasTerminalDecision = Boolean(terminalDecision || terminalCompletion);
-      const parseClassification = functionCalls.length ? "function_calls" : terminalDecision ? "operator_decision" : nativeWebSearchCalls.length && !hasTerminalDecision ? "native_web_continuation" : terminalCompletion ? "terminal_completion" : "empty_response";
+      const malformedControlEnvelope = resemblesOperatorControlEnvelope(normalizedTerminalText);
+      const controlProtocol = hasProviderControlProtocol(normalizedTerminalText);
+      const terminalText = malformedControlEnvelope || controlProtocol ? "" : normalizedTerminalText;
+      const terminalClassification = terminalText ? "provider_message" : null;
+      const parseClassification = incompleteEnvelope ? "incomplete_envelope" : invalidFunctionCalls ? "invalid_function_calls" : functionCalls.length ? "function_calls"
+        : malformedControlEnvelope ? "invalid_control_envelope" : controlProtocol ? "provider_control_protocol" : terminalText ? "terminal_completion" : "empty_response";
       const responseMetadata = deepSeekOperatorResponseMetadata({
         output, outputItemTypes, outputItemStatuses, functionCallItems, functionCalls, decodedFunctionCalls,
-        outputTextFragments, finalText, responseStatus, terminalDecision, terminalClassification, parseClassification,
+        outputTextFragments, finalText, responseStatus, terminalClassification, parseClassification, controlProtocolDetected: controlProtocol || malformedControlEnvelope,
       });
-      if (!functionCalls.length && !terminalDecision && (hasProviderControlProtocol(normalizedTerminalText) || malformedControlEnvelope)) {
-        console.warn("[AI_PROVIDER] DeepSeek Responses returned unconsumed control protocol.", {
-          provider: config.provider, model: config.model, apiSurface: "deepseek_responses", providerRequestId,
-          responseStatus, outputItemTypes, responseItemCount: output.length, structuredToolCallDetected: false,
-          textualControlProtocolDetected: true, protocolStage: "message_output_text",
-        });
-        throw new AiProviderResponseError({ kind: "provider_protocol_failure", status: response.status, provider: config.provider, model: config.model, providerRequestId, message: "DeepSeek returned an unconsumed tool-control protocol.", responseMetadata });
-      }
-      if (responseStatus !== "unknown" && responseStatus !== "completed") {
+      if (incompleteEnvelope) {
         const failureKind = responseStatus === "incomplete" && incompleteReason === "max_output_tokens" ? "truncated_output" : "malformed_response";
-        logProviderFailure({ message: "[AI_PROVIDER] DeepSeek Responses Operator did not reach a terminal completion.", provider: config.provider, model: config.model, endpoint, status: response.status, providerRequestId, providerErrorCode, incompleteReason, failureKind, timeoutMs, elapsedMs: Date.now() - started, feature: request.feature, useCase: request.timeoutUseCase ?? request.feature });
         throw new AiProviderResponseError({ kind: failureKind, status: response.status, provider: config.provider, model: config.model, providerRequestId, message: "DeepSeek Responses did not return a complete Operator result.", responseMetadata });
       }
+      if (invalidFunctionCalls || nativeWebSearchCalls.length || output.some((item: any) => !RESPONSE_ITEM_TYPES.includes(item.type))) {
+        throw new AiProviderResponseError({ kind: "provider_protocol_failure", status: response.status, provider: config.provider, model: config.model, providerRequestId, message: "DeepSeek returned an invalid function-call batch.", responseMetadata });
+      }
+      if (!functionCalls.length && (controlProtocol || malformedControlEnvelope)) {
+        throw new AiProviderResponseError({ kind: "provider_protocol_failure", status: response.status, provider: config.provider, model: config.model, providerRequestId, message: "DeepSeek returned an unconsumed tool-control protocol.", responseMetadata });
+      }
+      const ask = functionCalls.findIndex(call => call.name === clarificationFunction.name);
+      if (ask !== -1) return { provider: config.provider, model: config.model, operatorClarification: true,
+        rawText: decodeClarification(decodedFunctionCalls[ask]!.arguments, request.allowClarification, functionCalls.length), requestMetadata: { ...responseMetadata, transportAttempt: attempt } };
       const rawText = functionCalls.length
         ? JSON.stringify({ kind: "call_tools", calls: decodedFunctionCalls.map((call) => ({ toolName: call.toolName, arguments: call.arguments })), workingSummary: "Continuing authorized investigation." })
-        : terminalDecision ? JSON.stringify(terminalDecision) : terminalCompletion ? JSON.stringify({ kind: "complete", response: terminalCompletion.response }) : (nativeWebSearchCalls.length
-          ? JSON.stringify({ kind: "continue", workingSummary: "Continuing public research." })
-          : "");
+        : terminalText ? JSON.stringify({ kind: "complete", response: terminalText }) : "";
       if (!rawText.trim()) throw new AiProviderResponseError({ kind: "empty_response", status: response.status, provider: config.provider, model: config.model, providerRequestId, message: "DeepSeek Responses did not include a usable function call, web-search continuation, or final answer.", responseMetadata });
-      console.info("[AI_PROVIDER] DeepSeek Responses Operator result.", {
-        model: config.model,
-        apiSurface: "deepseek_responses",
-        requestSequence: request.operatorRequestSequence ?? null,
-        responseStatus,
-        responseId: safeProviderDiagnosticToken(body?.id),
-        httpStatus: response.status,
-        outputItemCount: output.length,
-        outputItemTypes,
-        outputItemStatuses,
-        functionCallCount: functionCalls.length,
-        functionAliases: functionCalls.map((item: any) => item.name).slice(0, 12),
-        nativeWebSearchCallCount: nativeWebSearchCalls.length,
-        nativeWebSearchActionCount: webSearchActions.length,
-        nativeWebSourceCount: webSources.length,
-        configuredOperatorMaxOutputTokens: resolveAiOperatorMaxOutputTokens(),
-        messageOutputTextPresent: Boolean(finalText),
-        terminalClassification,
-        continuationReason: functionCalls.length ? "function_calls" : nativeWebSearchCalls.length && !hasTerminalDecision ? "native_web_activity" : null,
-        parseClassification,
-      });
-      return {
+      const result: AiProviderResponse = {
         rawText,
         provider: config.provider,
         model: config.model,
         requestMetadata: {
           latencyMs: Date.now() - started, promptVersion: request.promptVersion, mode: config.mode, source: config.source,
-          providerRequestId, providerResponseId: safeProviderDiagnosticToken(body?.id), usage: body?.usage ?? null,
+          transportAttempt: attempt,
           apiSurface: "deepseek_responses", toolChoice: "auto", nativeWebSearch: false,
           configuredOperatorMaxOutputTokens: resolveAiOperatorMaxOutputTokens(),
           requestSequence: request.operatorRequestSequence ?? null, responseStatus, httpStatus: response.status,
           ...responseMetadata,
-          functionAliases: functionCalls.map((item: any) => item.name).slice(0, 12),
           functionCallCount: functionCalls.length,
           functionArgumentDecodeSucceeded: decodedFunctionCalls.length ? decodedFunctionCalls.every((call) => call.argumentDecodeSucceeded) : null,
-          continuationReason: functionCalls.length ? "function_calls" : nativeWebSearchCalls.length && !hasTerminalDecision ? "native_web_activity" : null,
-          nativeWebSearchCallCount: nativeWebSearchCalls.length, nativeWebSearchActionCount: webSearchActions.length,
-          nativeWebSources: webSources,
+          continuationReason: functionCalls.length ? "function_calls" : null,
           timeoutMs, timeoutUseCase: request.timeoutUseCase ?? request.feature,
         },
-        operatorContinuation: {
-          items: output,
-          functionCalls: functionCalls.map((item: any) => ({ callId: String(item.call_id ?? ""), toolName: providerFunctionNames.get(item.name)! })).filter((item: { callId: string }) => Boolean(item.callId)),
-        },
       };
+      if (functionCalls.length) {
+        // The loop reads this field directly. Keep replay data out of generic
+        // result diagnostics (object spread, JSON serialization and inspection).
+        const continuation = { functionCalls: functionCalls.map(item => ({ callId: item.call_id, toolName: providerFunctionNames.get(item.name)! })) };
+        const items = output.flatMap((item: any) => {
+          if (item.type === "function_call") return [{ type: item.type, call_id: item.call_id, name: item.name, arguments: typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments) }];
+          if (item.type !== "reasoning") return [];
+          return [Object.fromEntries(Object.entries(item).filter(([key]) => ["type", "id", "status", "summary", "content", "encrypted_content"].includes(key)))];
+        });
+        Object.defineProperty(continuation, "items", { value: items });
+        Object.defineProperty(result, "operatorContinuation", { value: continuation });
+      }
+      return result;
     } catch (error) {
-      request.signal?.throwIfAborted();
+      if (request.signal?.aborted) {
+        if (attempt) attempt.outcome = "cancelled";
+        request.signal.throwIfAborted();
+      }
       if (controller.signal.aborted) {
         const elapsedMs = Date.now() - started;
-        logProviderFailure({
-          message: "[AI_PROVIDER] DeepSeek Responses request timed out.",
-          feature: request.feature,
-          useCase: request.timeoutUseCase ?? request.feature,
-          timeoutMs,
-          elapsedMs,
-          provider: config.provider,
-          model: config.model,
-          endpoint,
-          failureKind: "timeout",
-        });
-        throw new AiProviderTimeoutError({ timeoutMs, elapsedMs, provider: config.provider, model: config.model, useCase: request.timeoutUseCase ?? request.feature });
+        if (attempt) attempt.outcome = "timeout";
+        const timeoutError = new AiProviderTimeoutError({ timeoutMs, elapsedMs, provider: attempt?.provider ?? null, model: attempt?.model ?? null, useCase: "assistant_operator_decision" });
+        if (attempt) timeoutError.responseMetadata = { transportAttempt: attempt };
+        throw timeoutError;
       }
-      throw error;
-    } finally { clearTimeout(timeout); request.signal?.removeEventListener("abort", onExternalAbort); }
+      const safe = error instanceof AiProviderResponseError ? error : new AiProviderResponseError({ kind: "internal_error", message: "Native Operator request could not be processed." });
+      if (attempt) {
+        attempt.outcome = safe.kind;
+        safe.status = attempt.httpStatus;
+        safe.model = attempt.model;
+        safe.provider = attempt.provider;
+        safe.responseMetadata = { ...safe.responseMetadata, transportAttempt: attempt };
+      }
+      throw safe;
+    } finally {
+      clearTimeout(timeout); request.signal?.removeEventListener("abort", onExternalAbort);
+      if (attempt) {
+        attempt.elapsedMs = Math.max(0, Date.now() - started);
+        recordOperatorTransportAttempt(attempt);
+        console.info("[AI_OPERATOR_TRACE]", { stage: "transport_attempt", ...attempt });
+      }
+    }
   }
 }
 
+function validCallId(id: unknown): id is string {
+  return typeof id === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(id);
+}
+
+function parseNativeChat(body: any, names: Map<string, string>, model: string, sequence?: number, allowClarification?: boolean): AiProviderResponse {
+  const reject = (kind: "malformed_response" | "truncated_output" | "provider_protocol_failure" = "malformed_response"): never => {
+    throw new AiProviderResponseError({ provider: "openai", model, kind, message: "Invalid native Chat Completions response." });
+  };
+  if (body?.error || !Array.isArray(body?.choices) || body.choices.length !== 1) return reject();
+  const choice = body.choices[0];
+  if (choice?.finish_reason === "length") return reject("truncated_output");
+  const message = choice?.message;
+  if (message?.role !== "assistant" || message.function_call != null || message.refusal != null) return reject();
+  const result: AiProviderResponse = { provider: "openai", model, rawText: "", requestMetadata: { apiSurface: "chat_completions", requestSequence: sequence, responseStatus: "completed" } };
+  if (choice.finish_reason === "stop" && message.tool_calls === undefined) {
+    const text = message.content;
+    if (typeof text !== "string" || !text.trim() || resemblesOperatorControlEnvelope(text) || hasProviderControlProtocol(text)) return reject("provider_protocol_failure");
+    result.rawText = JSON.stringify({ kind: "complete", response: text.trim() });
+    return result;
+  }
+  const batch = message.tool_calls;
+  if (choice.finish_reason !== "tool_calls" || !Array.isArray(batch) || !batch.length || batch.length > ASSISTANT_OPERATOR_MAX_TOOL_CALLS_PER_DECISION) return reject();
+  const ids = new Set<string>();
+  const calls = batch.map(call => {
+    const fn = call?.function;
+    if (call?.type !== "function" || !validCallId(call.id) || ids.has(call.id) || !names.has(fn?.name) || typeof fn.arguments !== "string") return reject();
+    ids.add(call.id);
+    const decoded = decodeDeepSeekFunctionArguments(fn.arguments);
+    if (!decoded.argumentDecodeSucceeded) return reject();
+    return { toolName: names.get(fn.name)!, arguments: decoded.arguments };
+  });
+  const ask = batch.findIndex(call => call.function.name === clarificationFunction.name);
+  if (ask !== -1) return { ...result, operatorClarification: true, rawText: decodeClarification(calls[ask]!.arguments, allowClarification, calls.length) };
+  result.rawText = JSON.stringify({ kind: "call_tools", calls });
+  const continuation = { functionCalls: batch.map((call, i) => ({ callId: call.id, toolName: calls[i]!.toolName })) };
+  const tool_calls = batch.map(({ id, function: fn }) => ({ id, type: "function", function: { name: fn.name, arguments: fn.arguments } }));
+  Object.defineProperty(continuation, "items", { value: [{ role: "assistant", content: null, tool_calls }] });
+  Object.defineProperty(result, "operatorContinuation", { value: continuation });
+  return result;
+}
+
 function decodeDeepSeekFunctionArguments(value: unknown): { arguments: Record<string, unknown>; argumentDecodeSucceeded: boolean } {
-  if (value && typeof value === "object" && !Array.isArray(value)) return { arguments: value as Record<string, unknown>, argumentDecodeSucceeded: true };
-  if (typeof value !== "string") return { arguments: {}, argumentDecodeSucceeded: false };
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    if (Buffer.byteLength(JSON.stringify(value)) > 64_000) return { arguments: {}, argumentDecodeSucceeded: false };
+    return { arguments: value as Record<string, unknown>, argumentDecodeSucceeded: true };
+  }
+  if (typeof value !== "string" || Buffer.byteLength(value) > 64_000) return { arguments: {}, argumentDecodeSucceeded: false };
   try {
     const parsed = JSON.parse(value);
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -675,7 +734,7 @@ function decodeDeepSeekFunctionArguments(value: unknown): { arguments: Record<st
 function deepSeekOutputTextFragments(output: readonly any[]): string[] {
   return output.flatMap((item) => {
     if (item?.type === "output_text" && typeof item.text === "string") return [item.text];
-    if (item?.type !== "message") return [];
+    if (item?.type !== "message" || (item.role !== undefined && item.role !== "assistant")) return [];
     if (typeof item.content === "string") return [item.content];
     return Array.isArray(item.content)
       ? item.content.filter((part: any) => part?.type === "output_text" && typeof part.text === "string").map((part: any) => part.text)
@@ -697,7 +756,11 @@ function stripKnownDeepSeekTransportSuffix(value: string): { text: string; strip
  */
 function normalizeDeepSeekTerminalText(value: string): string {
   const trimmed = value.trim();
-  const withoutCompleteReasoning = trimmed.replace(/<think(?:\s[^>]*)?>[\s\S]*?<\/think>/gi, "").trim();
+  // Only discard a leading block. Never edit JSON fields (especially tool
+  // arguments), or join arbitrary prose on either side of a reasoning block.
+  const block = /^<think(?:\s[^>]*)?>([\s\S]*?)<\/think>/i.exec(trimmed);
+  if (!block || /<think\b/i.test(block[1]!)) return trimmed;
+  const withoutCompleteReasoning = trimmed.slice(block[0].length).trim();
   if (withoutCompleteReasoning === trimmed || !withoutCompleteReasoning || hasProviderControlProtocol(withoutCompleteReasoning)) return trimmed;
   return withoutCompleteReasoning;
 }
@@ -712,9 +775,9 @@ function deepSeekOperatorResponseMetadata(input: {
   outputTextFragments: readonly string[];
   finalText: string;
   responseStatus: string;
-  terminalDecision: AssistantOperatorDecision | null;
   terminalClassification: string | null;
   parseClassification: string;
+  controlProtocolDetected: boolean;
 }): Record<string, unknown> {
   const trimmed = input.finalText.trim();
   const suffix = stripKnownDeepSeekTransportSuffix(input.finalText);
@@ -726,114 +789,27 @@ function deepSeekOperatorResponseMetadata(input: {
     textBeginsKnownTransportMarker: /^<\/?parameter>/i.test(trimmed), textEndsKnownTransportMarker: /<\/parameter>\s*$/i.test(trimmed),
     finalTextRemainingAfterTransportStripping: Boolean(suffix.text), finalTextLength: Math.min(input.finalText.length, 1_000_000),
     responseStatus: input.responseStatus, terminalClassification: input.terminalClassification,
-    decisionDiscriminator: input.terminalDecision?.kind ?? null, structuredDecisionPresent: Boolean(input.terminalDecision),
-    parseClassification: input.parseClassification, controlProtocolDetected: !input.functionCalls.length && !input.terminalDecision && hasProviderControlProtocol(input.finalText),
+    decisionDiscriminator: null, structuredDecisionPresent: false,
+    parseClassification: input.parseClassification, controlProtocolDetected: input.controlProtocolDetected,
   };
 }
 
-function normalizeDeepSeekOperatorTerminal(finalText: string): { response: string; classification: "provider_message" | "provider_message_parameter_suffix" } | null {
-  const { text: trimmed, stripped } = stripKnownDeepSeekTransportSuffix(finalText);
-  if (!trimmed) return null;
-  return { response: trimmed, classification: stripped ? "provider_message_parameter_suffix" : "provider_message" };
-}
-
-/**
- * DeepSeek Responses has occasionally appended a lone `</parameter>` marker
- * after an otherwise schema-valid terminal Operator decision.  Accept only
- * that exact, bounded transport artifact; arbitrary markup or prose remains
- * a normal provider message and cannot become an Operator control decision.
- */
-function parseDeepSeekTerminalDecision(finalText: string, providerFunctionNames: ReadonlyMap<string, string>): {
-  decision: AssistantOperatorDecision;
-  classification: "operator_decision" | "operator_decision_parameter_suffix" | "operator_decision_sanitized_string_controls" | "operator_decision_parameter_suffix_sanitized_string_controls";
-} | null {
-  const direct = parseAssistantOperatorDecisionText(finalText);
-  if (direct) return { decision: normalizeDeepSeekTerminalDecisionAliases(direct, providerFunctionNames), classification: "operator_decision" };
-
-  const recoveredDirect = recoverMalformedOperatorControlEnvelope(finalText);
-  if (recoveredDirect) return { decision: normalizeDeepSeekTerminalDecisionAliases(recoveredDirect, providerFunctionNames), classification: "operator_decision_sanitized_string_controls" };
-
-  const { text: withoutParameterSuffix, stripped } = stripKnownDeepSeekTransportSuffix(finalText);
-  if (!stripped) return null;
-  const normalized = parseAssistantOperatorDecisionText(withoutParameterSuffix);
-  if (normalized) return { decision: normalizeDeepSeekTerminalDecisionAliases(normalized, providerFunctionNames), classification: "operator_decision_parameter_suffix" };
-  const recoveredSuffix = recoverMalformedOperatorControlEnvelope(withoutParameterSuffix);
-  return recoveredSuffix ? { decision: normalizeDeepSeekTerminalDecisionAliases(recoveredSuffix, providerFunctionNames), classification: "operator_decision_parameter_suffix_sanitized_string_controls" } : null;
-}
-
-/** A recovery attempt is permitted only for a top-level object whose early
- * discriminator is one of the five Operator control kinds. This deliberately
- * excludes ordinary JSON content from the provider-message path. */
-function resemblesOperatorControlEnvelope(value: string): boolean {
-  return /^\s*\{[\s\S]{0,320}?"kind"\s*:\s*"(?:continue|call_tools|ask_user|complete|fail)"/.test(value);
-}
-
-/** Escape only illegal U+0000–U+001F characters that occur inside a JSON
- * string. It understands backslash escapes and quotes, performs one pass,
- * and never changes control characters outside a string. The normal strict
- * parser and Operator decision schema remain the authority after this repair. */
-function escapeLiteralJsonStringControls(value: string): string | null {
-  let inString = false;
-  let escaped = false;
-  let changed = false;
-  let output = "";
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index]!;
-    if (!inString) {
-      output += character;
-      if (character === '"') inString = true;
-      continue;
-    }
-    if (escaped) {
-      output += character;
-      escaped = false;
-      continue;
-    }
-    if (character === "\\") {
-      output += character;
-      escaped = true;
-      continue;
-    }
-    if (character === '"') {
-      output += character;
-      inString = false;
-      continue;
-    }
-    const code = character.charCodeAt(0);
-    if (code > 0x1f) {
-      output += character;
-      continue;
-    }
-    changed = true;
-    output += character === "\n" ? "\\n"
-      : character === "\r" ? "\\r"
-        : character === "\t" ? "\\t"
-          : `\\u${code.toString(16).padStart(4, "0")}`;
+export function resemblesOperatorControlEnvelope(value: string): boolean {
+  if (!value.trimStart().startsWith("{") && /\{\s*"kind"\s*:/.test(value)) return true;
+  if (/"(?:tool_calls|function_call|reasoning_content|calls|toolName|workingSummary)"\s*:|"type"\s*:\s*"(?:function_call(?:_output)?|reasoning)"|"kind"\s*:\s*"(?:complete|fail|call_tools|ask_user|continue)"/i.test(value)) return true;
+  let candidate = value.trim();
+  if (candidate.startsWith("```")) candidate = candidate.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  if (candidate.startsWith('"')) {
+    try { candidate = JSON.parse(candidate); } catch { candidate = candidate.slice(1).replace(/\\"/g, '"'); }
   }
-  return changed ? output : null;
-}
-
-function recoverMalformedOperatorControlEnvelope(value: string): AssistantOperatorDecision | null {
-  if (!resemblesOperatorControlEnvelope(value)) return null;
-  const sanitized = escapeLiteralJsonStringControls(value);
-  return sanitized ? parseAssistantOperatorDecisionText(sanitized) : null;
-}
-
-/** Textual DeepSeek decisions can use the same short aliases as its native
- * function-call items. Translate only aliases generated for this request;
- * unknown names remain untouched for the Operator runtime to reject safely. */
-function normalizeDeepSeekTerminalDecisionAliases(
-  decision: AssistantOperatorDecision,
-  providerFunctionNames: ReadonlyMap<string, string>,
-): AssistantOperatorDecision {
-  if (decision.kind !== "call_tools") return decision;
-  return {
-    ...decision,
-    calls: decision.calls.map((call) => ({
-      ...call,
-      toolName: providerFunctionNames.get(call.toolName) ?? call.toolName,
-    })),
-  };
+  if (!candidate.trimStart().startsWith("{")) return false;
+  try {
+    const object = JSON.parse(candidate);
+    return Object.prototype.hasOwnProperty.call(object, "kind") && (["continue", "call_tools", "ask_user", "complete", "fail"].includes(object.kind)
+      || OPERATOR_FIELDS.some(field => Object.prototype.hasOwnProperty.call(object, field)));
+  } catch {
+    return /"kind"\s*(?::|$)/.test(candidate);
+  }
 }
 
 /** DeepSeek V4's tool transport is less reliable with discriminated oneOf
@@ -861,36 +837,14 @@ export function deepSeekFunctionParameters(schema: Record<string, unknown> | und
   return (transform(schema ?? { type: "object", additionalProperties: true }) ?? { type: "object", additionalProperties: true }) as Record<string, unknown>;
 }
 
-function hasProviderControlProtocol(text: string): boolean {
-  return /DSML|<think\b|<\/?[|｜][^>]*(?:thinking|tool_calls|invoke|parameter)|<\/?[|｜]/i.test(text);
-}
-
-function nativeWebSources(output: readonly any[]): Array<{ title: string; url: string; domain: string; providerSourceReference?: string }> {
-  const sources = new Map<string, { title: string; url: string; domain: string; providerSourceReference?: string }>();
-  for (const item of output) {
-    if (item?.type !== "message" || !Array.isArray(item.content)) continue;
-    for (const part of item.content) {
-      if (!Array.isArray(part?.annotations)) continue;
-      for (const annotation of part.annotations) {
-        const candidate = annotation?.url ?? annotation?.url_citation?.url ?? annotation?.source?.url;
-        if (typeof candidate !== "string" || candidate.length > 2_000) continue;
-        try {
-          const url = new URL(candidate);
-          if (url.protocol !== "https:" && url.protocol !== "http:") continue;
-          const title = typeof annotation?.title === "string" ? annotation.title : typeof annotation?.url_citation?.title === "string" ? annotation.url_citation.title : url.hostname;
-          const providerSourceReference = safeProviderDiagnosticToken(annotation?.id ?? annotation?.ref_id ?? annotation?.url_citation?.id);
-          sources.set(url.toString(), { title: title.slice(0, 300), url: url.toString(), domain: url.hostname.toLowerCase(), ...(providerSourceReference ? { providerSourceReference } : {}) });
-        } catch { /* provider annotations are untrusted input */ }
-      }
-    }
-  }
-  return Array.from(sources.values()).slice(0, 12);
+export function hasProviderControlProtocol(text: string): boolean {
+  return /DSML|<\/?(?:think|thinking|reasoning|parameter|tool(?:_calls?|_use|_result)?|function(?:_calls?)?|invoke)\b|<\/?[|｜]/i.test(text);
 }
 
 /** Dotted PrintersHero namespaces are invalid DeepSeek function identifiers.
  * The index makes the transport alias unambiguous without changing registry names. */
-function deepSeekFunctionName(index: number, toolName: string): string {
-  return `ph_${index}_${toolName.replace(/[^a-zA-Z0-9_-]/g, "_")}`.slice(0, 128);
+function nativeFunctionName(index: number, toolName: string): string {
+  return `ph_${index}_${toolName.replace(/[^a-zA-Z0-9_-]/g, "_")}`.slice(0, 64);
 }
 
 export function createConfiguredAiProvider(): AiProviderAdapter {

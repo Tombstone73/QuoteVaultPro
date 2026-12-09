@@ -1,5 +1,6 @@
 export type StripePaymentConfirmData = {
   paymentStatus: string;
+  allocation?: 'posted'|'held'|'not_posted'|'unknown';
   updated: boolean;
   invoice: unknown | null;
   rollup: unknown | null;
@@ -22,5 +23,5 @@ export function isStripePaymentConfirmSucceeded(value: unknown): value is Stripe
   if (!value || typeof value !== "object") return false;
   const response = value as Partial<StripePaymentConfirmResponse>;
   const data = (response as StripePaymentConfirmSuccessResponse).data;
-  return response.success === true && Boolean(data) && data.paymentStatus === "succeeded";
+  return response.success === true && Boolean(data) && data.paymentStatus === "succeeded" && (data.allocation === undefined || data.allocation === 'posted');
 }

@@ -15,8 +15,6 @@ import {
   type CustomerPortalAccessStatus,
 } from "@shared/schema";
 import {
-  createCustomerPortalAccess,
-  resendCustomerPortalInvite,
   suspendCustomerPortalAccess,
 } from "./customerPortalAccessService";
 
@@ -372,15 +370,16 @@ export function filterPortalOnboardingRows(rows: PortalOnboardingCompanyRow[], f
   });
 }
 
-export async function listPortalOnboardingCompanies(organizationId: string, args: { filter?: string; search?: string } = {}) {
+export async function listPortalOnboardingCompanies(organizationId: string, args: { filter?: string; search?: string } = {}, tx?: import('../operations').StaffOperationTransaction) {
+  const store = tx ?? db;
   const [customerRows, contactRows, relationshipRows, accessRows, tokenRows, settingRows] = await Promise.all([
-    db.select({ id: customers.id, companyName: customers.companyName, status: customers.status })
+    store.select({ id: customers.id, companyName: customers.companyName, status: customers.status })
       .from(customers)
       .where(and(
         eq(customers.organizationId, organizationId),
         sql`coalesce(${customers.status}, 'active') not in ('archived', 'superseded')`,
       )),
-    db.select({
+    store.select({
       id: customerContacts.id,
       customerId: customerContacts.customerId,
       firstName: customerContacts.firstName,
@@ -390,7 +389,7 @@ export async function listPortalOnboardingCompanies(organizationId: string, args
       flags: customerContacts.flags,
       internalNotes: customerContacts.internalNotes,
     }).from(customerContacts).where(eq(customerContacts.organizationId, organizationId)),
-    db.select({
+    store.select({
       customerId: customerContactLinks.customerId,
       contactId: customerContactLinks.contactId,
       status: customerContactLinks.status,
@@ -399,9 +398,9 @@ export async function listPortalOnboardingCompanies(organizationId: string, args
       role: customerContactLinks.role,
       portalAccessRole: customerContactLinks.portalAccessRole,
     }).from(customerContactLinks).where(and(eq(customerContactLinks.organizationId, organizationId), ne(customerContactLinks.status, "removed"))),
-    db.select().from(customerPortalAccess).where(eq(customerPortalAccess.organizationId, organizationId)),
-    db.select().from(customerPortalInviteTokens).where(and(eq(customerPortalInviteTokens.organizationId, organizationId), isNull(customerPortalInviteTokens.usedAt), isNull(customerPortalInviteTokens.revokedAt))),
-    db.select().from(customerPortalCompanySettings).where(eq(customerPortalCompanySettings.organizationId, organizationId)),
+    store.select().from(customerPortalAccess).where(eq(customerPortalAccess.organizationId, organizationId)),
+    store.select({ accessId: customerPortalInviteTokens.accessId, expiresAt: customerPortalInviteTokens.expiresAt, usedAt: customerPortalInviteTokens.usedAt, revokedAt: customerPortalInviteTokens.revokedAt }).from(customerPortalInviteTokens).where(and(eq(customerPortalInviteTokens.organizationId, organizationId), isNull(customerPortalInviteTokens.usedAt), isNull(customerPortalInviteTokens.revokedAt))),
+    store.select().from(customerPortalCompanySettings).where(eq(customerPortalCompanySettings.organizationId, organizationId)),
   ]);
 
   const rows = buildPortalOnboardingRows({
@@ -430,6 +429,8 @@ export async function listPortalOnboardingCompanies(organizationId: string, args
 }
 
 async function auditPortalOnboarding(input: {
+  tx?: import('../operations').StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   actorUserId: string;
   actionType: string;
@@ -437,7 +438,7 @@ async function auditPortalOnboarding(input: {
   metadata?: Record<string, unknown>;
   req?: Request;
 }) {
-  await db.insert(auditLogs).values({
+  await (input.tx ?? db).insert(auditLogs).values({
     organizationId: input.organizationId,
     userId: input.actorUserId,
     actionType: input.actionType,
@@ -446,10 +447,13 @@ async function auditPortalOnboarding(input: {
     newValues: input.metadata ?? {},
     ipAddress: input.req?.ip,
     userAgent: input.req?.get?.("user-agent"),
+    ...input.actorMeta,
   });
 }
 
 export async function enablePortalForCompanies(input: {
+  tx?: import('../operations').StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   customerIds: string[];
   actorUserId: string;
@@ -457,13 +461,16 @@ export async function enablePortalForCompanies(input: {
 }) {
   const uniqueCustomerIds = Array.from(new Set(input.customerIds.filter(Boolean)));
   if (uniqueCustomerIds.length === 0) return { enabled: 0 };
+  const store = input.tx ?? db;
+  const owned = await store.select({ id: customers.id }).from(customers).where(and(eq(customers.organizationId, input.organizationId), inArray(customers.id, uniqueCustomerIds)));
+  if (owned.length !== uniqueCustomerIds.length) throw Object.assign(new Error('Company selection unavailable.'), { status: 404 });
   const now = new Date();
-  const existingSettings = await db.select().from(customerPortalCompanySettings)
+  const existingSettings = await store.select().from(customerPortalCompanySettings)
     .where(and(eq(customerPortalCompanySettings.organizationId, input.organizationId), inArray(customerPortalCompanySettings.customerId, uniqueCustomerIds)));
   const suspendedCustomerIds = new Set(existingSettings.filter((setting) => setting.state === "suspended").map((setting) => setting.customerId));
   const enableableCustomerIds = uniqueCustomerIds.filter((customerId) => !suspendedCustomerIds.has(customerId));
   for (const customerId of enableableCustomerIds) {
-    await db.insert(customerPortalCompanySettings).values({
+    await store.insert(customerPortalCompanySettings).values({
       organizationId: input.organizationId,
       customerId,
       state: "enabled",
@@ -479,6 +486,7 @@ export async function enablePortalForCompanies(input: {
     organizationId: input.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_ONBOARDING_COMPANIES_ENABLED",
+    tx: input.tx, actorMeta: input.actorMeta,
     description: `Enabled customer portal for ${enableableCustomerIds.length} companies`,
     metadata: { customerIds: enableableCustomerIds, skippedSuspendedCustomerIds: Array.from(suspendedCustomerIds) },
     req: input.req,
@@ -496,8 +504,8 @@ function batchCounts(items: Array<{ status: string }>) {
   };
 }
 
-async function candidateTargets(organizationId: string, input: PortalOnboardingActionInput) {
-  const preview = await listPortalOnboardingCompanies(organizationId);
+export async function candidateTargets(organizationId: string, input: PortalOnboardingActionInput, tx?: import('../operations').StaffOperationTransaction) {
+  const preview = await listPortalOnboardingCompanies(organizationId, {}, tx);
   const selectedCustomers = new Set(input.customerIds ?? []);
   const selectedContacts = new Set(input.contactIds ?? []);
   const selectedAccesses = new Set(input.accessIds ?? []);
@@ -521,18 +529,19 @@ async function candidateTargets(organizationId: string, input: PortalOnboardingA
 }
 
 export async function runPortalOnboardingAction(input: {
+  tx?: import('../operations').StaffOperationTransaction;
+  actorMeta?: { ipAddress?: string | null; userAgent?: string | null };
   organizationId: string;
   actorUserId: string;
-  actionInput: PortalOnboardingActionInput;
+  actionInput: PortalOnboardingActionInput & { action: 'suspend_portal_users' };
   req?: Request;
 }) {
-  if (input.actionInput.action === "enable_companies") {
-    return { action: "enable_companies", ...(await enablePortalForCompanies({ organizationId: input.organizationId, customerIds: input.actionInput.customerIds ?? [], actorUserId: input.actorUserId, req: input.req })) };
-  }
+  if (input.actionInput.action !== 'suspend_portal_users') throw new Error('Portal mail requires a durable submission.');
 
-  const targets = await candidateTargets(input.organizationId, input.actionInput);
+  const store = input.tx ?? db;
+  const targets = await candidateTargets(input.organizationId, input.actionInput, input.tx);
   const now = new Date();
-  const [batch] = await db.insert(customerPortalOnboardingBatches).values({
+  const [batch] = await store.insert(customerPortalOnboardingBatches).values({
     organizationId: input.organizationId,
     action: input.actionInput.action,
     status: "running",
@@ -553,45 +562,26 @@ export async function runPortalOnboardingAction(input: {
     status: "pending" as const,
     metadataJson: { warnings: target.warnings, eligibilityReasons: target.eligibilityReasons },
   }));
-  const items = itemInputs.length > 0 ? await db.insert(customerPortalOnboardingBatchItems).values(itemInputs).returning() : [];
+  const items = itemInputs.length > 0 ? await store.insert(customerPortalOnboardingBatchItems).values(itemInputs).returning() : [];
   const completedItems: Array<{ id: string; status: "sent" | "failed" | "skipped" | "accepted"; accessId?: string | null; accessRole?: PortalAccessRole; failureCode?: string | null; failureMessage?: string | null }> = [];
 
   for (const item of items) {
     try {
       const target = targets.find((candidate) => candidate.contactId === item.contactId);
       if (!target) throw Object.assign(new Error("Portal onboarding target disappeared."), { code: "TARGET_NOT_FOUND" });
-      if (!target.eligible && input.actionInput.action !== "suspend_portal_users") {
-        completedItems.push({ id: item.id, status: "skipped", failureCode: "CONTACT_NOT_ELIGIBLE", failureMessage: target.eligibilityReasons.join(", ") || "Contact is not eligible." });
+      if (!target.accessId || target.contactPortalState !== 'active') {
+        completedItems.push({ id:item.id, status:'skipped', failureCode:'PORTAL_USER_NOT_ACTIVE', failureMessage:'Only active portal users can be suspended.' });
         continue;
       }
-      if (input.actionInput.action === "suspend_portal_users") {
-        if (!target.accessId || target.contactPortalState !== "active") {
-          completedItems.push({ id: item.id, status: "skipped", failureCode: "PORTAL_USER_NOT_ACTIVE", failureMessage: "Only active portal users can be suspended." });
-          continue;
-        }
-        const access = await suspendCustomerPortalAccess({ organizationId: input.organizationId, accessId: target.accessId, actorUserId: input.actorUserId, req: input.req });
-        completedItems.push({ id: item.id, status: "sent", accessId: access.id });
-        continue;
-      }
-      if (target.contactPortalState === "active") {
-        completedItems.push({ id: item.id, status: "accepted", accessId: target.accessId });
-        continue;
-      }
-      if (target.contactPortalState === "invited") {
-        completedItems.push({ id: item.id, status: "skipped", accessId: target.accessId, failureCode: "ACTIVE_INVITE_EXISTS", failureMessage: "An active invitation already exists." });
-        continue;
-      }
-      const access = target.contactPortalState === "invitation_expired" && target.accessId
-        ? await resendCustomerPortalInvite({ organizationId: input.organizationId, accessId: target.accessId, actorUserId: input.actorUserId, req: input.req })
-        : await createCustomerPortalAccess({ organizationId: input.organizationId, customerId: target.customerId, contactId: target.contactId, actorUserId: input.actorUserId, accessRole: input.actionInput.accessRoles?.[target.contactId], req: input.req });
-      completedItems.push({ id: item.id, status: "sent", accessId: access.id, accessRole: access.accessRole });
+      const access = await suspendCustomerPortalAccess({ organizationId: input.organizationId, accessId:target.accessId, actorUserId:input.actorUserId, req:input.req, tx:input.tx, actorMeta:input.actorMeta });
+      completedItems.push({ id:item.id, status:'sent', accessId:access.id });
     } catch (error: any) {
       completedItems.push({ id: item.id, status: "failed", failureCode: error?.code ?? "PORTAL_ONBOARDING_ITEM_FAILED", failureMessage: error?.message ?? "Portal onboarding item failed." });
     }
   }
 
   for (const result of completedItems) {
-    await db.update(customerPortalOnboardingBatchItems).set({
+    await store.update(customerPortalOnboardingBatchItems).set({
       status: result.status,
       accessId: result.accessId ?? null,
       accessRole: result.accessRole,
@@ -602,7 +592,7 @@ export async function runPortalOnboardingAction(input: {
   }
 
   const counts = batchCounts(completedItems);
-  const [updatedBatch] = await db.update(customerPortalOnboardingBatches).set({
+  const [updatedBatch] = await store.update(customerPortalOnboardingBatches).set({
     status: counts.failed > 0 ? "completed_with_failures" : "completed",
     total: completedItems.length,
     pending: counts.pending,
@@ -619,6 +609,7 @@ export async function runPortalOnboardingAction(input: {
     organizationId: input.organizationId,
     actorUserId: input.actorUserId,
     actionType: "PORTAL_ONBOARDING_BATCH_COMPLETED",
+    tx: input.tx, actorMeta: input.actorMeta,
     description: `Portal onboarding batch ${updatedBatch.id} completed`,
     metadata: { batchId: updatedBatch.id, action: input.actionInput.action, counts },
     req: input.req,
@@ -636,7 +627,11 @@ export async function listPortalOnboardingBatches(organizationId: string, limit 
 
 export function portalOnboardingRowsToCsv(rows: PortalOnboardingCompanyRow[]): string {
   const header = ["company", "primary_contact", "primary_email", "eligible_contacts", "invited", "active", "company_state", "recommended_contact", "warnings"];
-  const escape = (value: unknown) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+  const escape = (value: unknown) => {
+    const text = String(value ?? '');
+    const safe = /^[\t\r\n]|^\s*[=+@-]/.test(text) ? `'${text}` : text;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
   return [
     header.map(escape).join(","),
     ...rows.map((row) => [

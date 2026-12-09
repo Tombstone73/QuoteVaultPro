@@ -1,7 +1,9 @@
-import { buildQuoteSearchCondition } from "./quoteSearch";
+import { buildQuoteSearchCondition, quoteListConditions, quoteListStatusFilter, quoteListWorkflow } from "./quoteSearch";
 import { normalizeDeadlineFields } from "../services/orderDeadlineService";
 import type { OrderDeadlineState } from "@shared/orderDeadline";
 import { db } from "../db";
+import { hasOperationalEventScope, withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { stageQuoteApprovalTransition } from '../services/quoteApprovalOperationalDependencies';
 import { calculateQuoteAggregateTotals } from "../routes/helpers/quoteTotals.helpers";
 import {
     quotes,
@@ -224,6 +226,9 @@ export class QuotesRepository {
         organizationId: string,
         userId: string,
         filters?: {
+            onlyIds?: string[];
+            lifecycle?: 'open' | 'closed';
+            customerId?: string;
             search?: string;
             searchCustomer?: string;
             searchProduct?: string;
@@ -237,25 +242,13 @@ export class QuotesRepository {
             portalVisibility?: "visible" | "hidden";
         }
     ) {
-        // Include both active and draft quotes (don't filter out drafts)
-        const conditions = [eq(quotes.organizationId, organizationId)];
-
-        // Role-based filtering:
-        // - owner/admin: can see all quotes (no userId filter)
-        // - manager/employee: see only internal quotes they created
-        // - customer: see only their own customer_quick_quote quotes
-        const isStaff = filters?.userRole && ['owner', 'admin', 'manager', 'employee'].includes(filters.userRole);
-        const isAdminOrOwner = filters?.userRole && ['owner', 'admin'].includes(filters.userRole);
-
-        if (!isAdminOrOwner) {
-            conditions.push(eq(quotes.userId, userId));
-        }
-
-        // Source filtering
-        if (filters?.source) {
-            conditions.push(eq(quotes.source, filters.source));
-        } else if (isStaff && !isAdminOrOwner) {
-            conditions.push(eq(quotes.source, 'internal'));
+        const conditions = quoteListConditions({ organizationId, userId, organizationRole: filters?.userRole }, filters?.source);
+        if (filters?.onlyIds) conditions.push(inArray(quotes.id, filters.onlyIds));
+        if (filters?.customerId) conditions.push(eq(customers.id,filters.customerId));
+        if (filters?.lifecycle) {
+            const {state}=quoteListWorkflow(organizationId);
+            const open=sql`(${state} in ('draft','pending_approval','sent'))`;
+            conditions.push(filters.lifecycle==='open'?open:sql`not ${open}`);
         }
 
         if (filters?.search?.trim()) {
@@ -311,40 +304,8 @@ export class QuotesRepository {
             );
         }
 
-        if (filters?.status) {
-            // Workflow state filter (includes derived states)
-            const convertedExpr = sql`(${quotes.convertedToOrderId} is not null OR exists (
-                select 1 from ${orders}
-                where ${orders.quoteId} = ${quotes.id}
-                  and ${orders.organizationId} = ${organizationId}
-            ))`;
-
-            if (filters.status === 'converted') {
-                conditions.push(convertedExpr);
-            } else if (filters.status === 'expired') {
-                conditions.push(
-                    sql`(
-                        ${quotes.status} = 'pending'
-                        AND ${quotes.validUntil} is not null
-                        AND ${quotes.validUntil} < now()
-                        AND NOT ${convertedExpr}
-                    )`
-                );
-            } else {
-                // Non-derived states map to DB enum.
-                const dbStatus = {
-                    draft: 'draft',
-                    pending_approval: 'pending_approval',
-                    sent: 'pending',
-                    approved: 'active',
-                    rejected: 'canceled',
-                } as const;
-                const mapped = (dbStatus as any)[filters.status] as string | undefined;
-                if (mapped) {
-                    conditions.push(eq(quotes.status, mapped as any));
-                }
-            }
-        }
+        const statusCondition = quoteListStatusFilter(organizationId, filters?.status);
+        if (statusCondition) conditions.push(statusCondition);
 
         if (filters?.portalVisibility === "visible") {
             conditions.push(eq(quotes.visibleInCustomerPortal, true));
@@ -446,6 +407,9 @@ export class QuotesRepository {
         organizationId: string,
         userId: string,
         opts: {
+            onlyIds?: string[];
+            lifecycle?: 'open' | 'closed';
+            customerId?: string;
             search?: string;
             searchCustomer?: string;
             searchProduct?: string;
@@ -664,7 +628,7 @@ export class QuotesRepository {
         });
 
         // Create quote in a transaction to handle quote numbering
-        const newQuote = await this.dbInstance.transaction(async (tx) => {
+        const createHeader = () => this.dbInstance.transaction(async (tx) => {
             const deadlineFields = await normalizeDeadlineFields(organizationId,data,null,tx,true);
             const jobNumber = await allocateJobNumber(organizationId, tx);
             const quoteNumber = jobNumber;
@@ -725,12 +689,16 @@ export class QuotesRepository {
             } as typeof quotes.$inferInsert;
 
             const [quote] = await tx.insert(quotes).values(quoteData).returning();
+            stageQuoteApprovalTransition({ organizationId, quoteId: quote.id,
+                previousStatus: null, nextStatus: quote.status, origin: 'staff' });
 
             return quote;
         }).catch((error) => {
             if (isDocumentNumberUniqueViolation(error)) throw toDocumentNumberConflictError(error);
             throw error;
         });
+        const newQuote = await (this.dbInstance === db || hasOperationalEventScope()
+            ? withOperationalEventScope(createHeader, { origin: 'staff' }) : createHeader());
 
         // Create line items
         // IMPORTANT: Only create NEW line items (those without an existing id).
@@ -980,7 +948,8 @@ export class QuotesRepository {
             .where(
                 and(
                     eq(quotes.organizationId, organizationId),
-                    eq(quotes.id, id)
+                    eq(quotes.id, id),
+                    userId === undefined ? undefined : eq(quotes.userId, userId)
                 )
             )
             .limit(1);
@@ -1154,11 +1123,20 @@ export class QuotesRepository {
 
         console.log(`[updateQuote] ID: ${id}, updateData:`, updateData);
 
-        const [updated] = await this.dbInstance
-            .update(quotes)
-            .set(updateData)
-            .where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId)))
-            .returning();
+        const save = () => this.dbInstance.transaction(async tx => {
+            const [previous] = await tx.select({ status: quotes.status }).from(quotes)
+                .where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId))).for('update').limit(1);
+            const [updated] = await tx.update(quotes).set(updateData)
+                .where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId))).returning();
+            if (updated && previous) stageQuoteApprovalTransition({ organizationId, quoteId: id,
+                previousStatus: previous.status, nextStatus: updated.status, origin: 'staff' });
+            return updated;
+        });
+        const [updated] = data.status === undefined
+            ? await this.dbInstance.update(quotes).set(updateData)
+                .where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId))).returning()
+            : [await (this.dbInstance === db || hasOperationalEventScope()
+                ? withOperationalEventScope(save, { origin: 'staff' }) : save())];
 
         console.log(`[updateQuote] Updated row:`, updated);
 
@@ -1176,7 +1154,15 @@ export class QuotesRepository {
     }
 
     async deleteQuote(organizationId: string, id: string): Promise<void> {
-        await this.dbInstance.delete(quotes).where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId)));
+        const remove = async () => {
+            const [deleted] = await this.dbInstance.delete(quotes)
+                .where(and(eq(quotes.id, id), eq(quotes.organizationId, organizationId)))
+                .returning({ status: quotes.status });
+            if (deleted) stageQuoteApprovalTransition({ organizationId, quoteId: id,
+                previousStatus: deleted.status, nextStatus: null, origin: 'staff' });
+        };
+        if (this.dbInstance === db || hasOperationalEventScope()) await withOperationalEventScope(remove, { origin: 'staff' });
+        else await remove();
     }
 
     private async getQuoteLineOwner(quoteId: string) {
@@ -1453,6 +1439,9 @@ export class QuotesRepository {
             createdByUserId,
             quoteId: null,
             isTemporary: true,
+            pbv2TreeVersionId: lineItem.pbv2TreeVersionId,
+            pbv2SnapshotJson: lineItem.pbv2SnapshotJson,
+            pricedAt: lineItem.pricedAt,
             productId: lineItem.productId,
             productName: lineItem.productName,
             description: lineItem.description ?? null,
@@ -1566,6 +1555,7 @@ export class QuotesRepository {
     }
 
     async getUserQuotes(organizationId: string, userId: string, filters?: {
+        onlyIds?: string[];
         search?: string;
         searchCustomer?: string;
         searchProduct?: string;
@@ -1579,79 +1569,8 @@ export class QuotesRepository {
         portalVisibility?: "visible" | "hidden";
     }): Promise<QuoteWithRelations[]> {
         try {
-            // Include both active and draft quotes (don't filter out drafts)
-            const conditions = [eq(quotes.organizationId, organizationId)];
-
-        // Role-based filtering:
-        // - owner/admin: can see all quotes (no userId filter)
-        // - manager/employee: see only internal quotes they created
-        // - customer: see only their own customer_quick_quote quotes
-        const isStaff = filters?.userRole && ['owner', 'admin', 'manager', 'employee'].includes(filters.userRole);
-        const isAdminOrOwner = filters?.userRole && ['owner', 'admin'].includes(filters.userRole);
-
-        if (!isAdminOrOwner) {
-            // Non-admin staff and customers are restricted to their own quotes
-            conditions.push(eq(quotes.userId, userId));
-        }
-
-        // Source filtering based on role
-        if (filters?.source) {
-            // Explicit source filter from query params
-            conditions.push(eq(quotes.source, filters.source));
-        } else if (isStaff && !isAdminOrOwner) {
-            // Regular staff (manager/employee) see only internal quotes
-            conditions.push(eq(quotes.source, 'internal'));
-        }
-        // Admin/Owner with no explicit source filter see all
-        // Customers with no explicit source filter see all their quotes (both types)
-
-        if (filters?.search?.trim()) {
-            conditions.push(buildQuoteSearchCondition(organizationId, filters.search));
-        }
-
-        if (filters?.searchCustomer) {
-            const term = `%${filters.searchCustomer}%`;
-            // Use a single SQL condition here to avoid `or()` returning `SQL | undefined` in drizzle's types.
-            conditions.push(sql`(
-                ${quotes.customerName} like ${term}
-                OR ${customers.companyName} like ${term}
-                OR exists (
-                    select 1 from ${customerContacts}
-                    where ${customerContacts.id} = ${quotes.contactId}
-                      and ${customerContacts.organizationId} = ${organizationId}
-                      and (
-                        ${customerContacts.firstName} ilike ${term}
-                        OR ${customerContacts.lastName} ilike ${term}
-                        OR ${customerContacts.email} ilike ${term}
-                        OR concat_ws(' ', ${customerContacts.firstName}, ${customerContacts.lastName}) ilike ${term}
-                      )
-                )
-            )`);
-        }
-
-        if (filters?.startDate) {
-            conditions.push(gte(quotes.createdAt, new Date(filters.startDate)));
-        }
-
-        if (filters?.endDate) {
-            const endDate = new Date(filters.endDate);
-            endDate.setHours(23, 59, 59, 999);
-            conditions.push(lte(quotes.createdAt, endDate));
-        }
-
-        if (filters?.minPrice) {
-            conditions.push(sql`${quotes.totalPrice}::numeric >= ${filters.minPrice}::numeric`);
-        }
-
-        if (filters?.maxPrice) {
-            conditions.push(sql`${quotes.totalPrice}::numeric <= ${filters.maxPrice}::numeric`);
-        }
-
-        if (filters?.portalVisibility === "visible") {
-            conditions.push(eq(quotes.visibleInCustomerPortal, true));
-        } else if (filters?.portalVisibility === "hidden") {
-            conditions.push(eq(quotes.visibleInCustomerPortal, false));
-        }
+            // The historical unpaged list does not apply workflow-status filtering.
+            const { conditions } = this.buildUserQuotesConditions(organizationId, userId, { ...filters, status: undefined });
 
             const userQuotes = await this.dbInstance
                 .select({

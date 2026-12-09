@@ -11,6 +11,12 @@ export type ResolvedStoragePolicy = {
 };
 
 export class StoragePolicyResolver {
+  /** Inspection cannot bootstrap storage or repair provider assignments. */
+  async readCanonicalProvider(organizationId: string): Promise<StorageProviderConfig | null> {
+    const profile = await organizationStorageProfileRepository.getByOrganizationId(organizationId);
+    if (!profile || profile.status === 'disabled' || profile.mode === 'disabled' || !profile.primaryProviderConfigId) return null;
+    return storageProviderConfigRepository.getByIdForOrganization(organizationId, profile.primaryProviderConfigId);
+  }
   async loadOrganizationStorageProfile(organizationId: string): Promise<OrganizationStorageProfile> {
     const existing = await organizationStorageProfileRepository.getByOrganizationId(organizationId);
     if (existing) {

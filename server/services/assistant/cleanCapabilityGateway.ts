@@ -1,0 +1,115 @@
+import { z } from 'zod';
+import type { AssistantToolExecutionAudit } from './orchestration';
+import type { AssistantOperatorToolExecutor, AssistantOperatorTrustedContext } from './operatorRuntime';
+import { readInputJsonSchema } from './readToolDescriptor';
+import { StaffInputValidationError, StaffOperationError, StaffOperationUnavailable, type StaffOperationActor, type StaffOperationRegistry } from '../../operations';
+import { makeNativeOperationCard } from './execution/nativeOperationReview';
+import { releasedObservation } from './operatorAnalysisWorkspace';
+import { documentImages, type WithDocumentImages } from '../ai/documentImages';
+
+const name = z.string().min(1).max(120);
+const discover = z.object({ query: z.string().max(120).optional(), offset: z.number().int().min(0).max(10000).optional(), limit: z.number().int().min(1).max(30).optional() }).strict();
+const inspect = z.object({ operation: name }).strict();
+const dispatch = inspect.extend({ arguments: z.record(z.unknown()) });
+const doors = [
+  { name: 'application.discover', description: 'Find authorized native reads and preparations with their input schemas. Use a targeted query and nextOffset for more; inspect only if you need deeper details or choices.', inputSchema: readInputJsonSchema(discover) },
+  { name: 'application.inspect', description: 'Inspect one operation by exact name for business inputs, choices and review requirements. Inspection does not run it.', inputSchema: readInputJsonSchema(inspect) },
+  { name: 'application.dispatch', description: 'Call an authorized read or prepare a review by exact operation name, with business arguments matching its inspected schema. Cannot execute GO.', inputSchema: readInputJsonSchema(dispatch) },
+];
+
+type AuthorizedOperations = {
+  discovered: Awaited<ReturnType<StaffOperationRegistry['discover']>>;
+  entries: { name: string; kind: 'preparation' | 'read'; description: string }[];
+};
+
+/** Shared by the capability report and every discovery page, against the same app instance. */
+export async function listAuthorizedStaffOperations(actor: StaffOperationActor, staff?: StaffOperationRegistry, query = ''): Promise<AuthorizedOperations> {
+  const discovered = actor.permissions.includes('assistant.internal_staff') && staff ? await staff.discover(actor, undefined, query) : [];
+  return { discovered, entries: discovered.map(op => ({ name: op.id, kind: op.kind === 'protected' ? 'preparation' : 'read', description: op.description })) };
+}
+
+function staffActor(context: AssistantOperatorTrustedContext): StaffOperationActor {
+  return { ...context.scope, organizationRole: context.actor.organizationRole ?? null, email: context.actor.email,
+    currentOrderId: context.context?.entityType === 'order' ? context.context.entityId ?? undefined : undefined,
+    previewReads: context.actor.userId === context.scope.userId ? context.actor.previewReads : undefined,
+    platformSession: context.actor.userId === context.scope.userId ? context.actor.platformSession : undefined,
+    previewLifecycle: context.actor.userId === context.scope.userId ? context.actor.previewLifecycle : undefined,
+    diagnosticCart: context.actor.userId === context.scope.userId ? context.actor.diagnosticCart : undefined,
+    permissions: context.permissions, releasedDataset: releasedObservation(context), sourceContext: { conversationId: context.conversationId, activeAttachmentIds: context.activeAttachmentIds ?? [] } };
+}
+
+/** An operation has one source of execution and inspection. Only generic doors are provider functions. */
+export function createCleanCapabilityGateway(options: {
+  vision: boolean; writeAudit?: (event: AssistantToolExecutionAudit) => void | Promise<void>;
+  staffOperations?: StaffOperationRegistry;
+}): AssistantOperatorToolExecutor & { listAuthorized(actor: StaffOperationActor): Promise<AuthorizedOperations> } {
+  const listAuthorized = (actor: StaffOperationActor) => listAuthorizedStaffOperations(actor, options.staffOperations);
+  const guidance = (id: string) => {
+    const inputGuidance = options.staffOperations?.inputGuidanceForAuthorizedDescriptor(id);
+    return inputGuidance ? {inputGuidance} : {};
+  };
+  return {
+    listAuthorized,
+    initialCatalog: async context => context.scope.userId === context.actor.userId && context.permissions.includes('assistant.internal_staff') && options.staffOperations
+      ? options.staffOperations.modelCatalog(staffActor(context)) : [],
+    catalog: () => doors,
+    async execute({ toolName, arguments: args, context }) {
+      const rejected = { toolName, status: 'rejected' as const, warning: 'The operation is unavailable or the gateway arguments are invalid.' };
+      const success = (data: Record<string, unknown>) => ({ toolName, status: 'succeeded' as const, result: { status: 'succeeded' as const, data } });
+      if (!context.scope.userId || context.actor.userId !== context.scope.userId || !context.permissions.includes('assistant.internal_staff')) return { toolName, status: 'permission_denied' };
+      const staff = options.staffOperations;
+      const actor = { ...staffActor(context), documentVision: options.vision };
+      // A migrated operation is exclusively governed by its native policy, even
+      // if an older projection had the same name and would have allowed access.
+      if (toolName === 'application.discover') {
+        const parsed = discover.safeParse(args);
+        if (!parsed.success) return rejected;
+        const { query = '', offset = 0, limit = 20 } = parsed.data;
+        const {page,total} = await staff?.discoverPage(actor,{query,offset,limit}) ?? {page:[],total:0};
+        const operations = page.map(op => ({name:op.id,kind:op.kind==='read'?'read':'preparation',description:op.description,inputSchema:op.inputSchema,
+          ...guidance(op.id)}));
+        return success({ operations, total, nextOffset: offset + limit < total ? offset + limit : null });
+      }
+      if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;
+      if (staff && typeof args.operation === 'string' && staff.kindOf(args.operation)) {
+        const id = args.operation;
+        try {
+          if (toolName === 'application.inspect') {
+            if (!inspect.safeParse(args).success) return rejected;
+             const spec = await staff.inspect(id, actor);
+              return success({...spec, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required',
+                ...guidance(id)});
+          }
+          const parsed = dispatch.safeParse(args);
+          if (!parsed.success) return rejected;
+          if (context.readOnly && staff.kindOf(id) !== 'read') return {toolName:id,status:'rejected',warning:'This turn is limited to reading the selected attachment.'};
+          if (staff.kindOf(id) === 'read') {
+             const {data,record,links} = await staff.readForDispatch(id,actor,parsed.data.arguments);
+             if (record !== undefined) {
+               if (record === null) return { toolName: id, status: 'not_found', result: { status: 'not_found', data: null } };
+               return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data, provenance: {
+                 sourceLinks: [record],
+                 freshness: { capturedAt: new Date().toISOString() } } } };
+             }
+              const images = options.vision && (data as WithDocumentImages | null)?.[documentImages];
+               if (links || staff.retainsProjection(id)) return { toolName: id, status: 'succeeded', ...(images && { [documentImages]: images }), result: { status: 'succeeded', data,
+                provenance: { sourceLinks: links ?? [], freshness: { capturedAt: new Date().toISOString() } } } };
+            return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data } };
+          }
+          const preview = await staff.preview(id, actor, parsed.data.arguments);
+          const card = makeNativeOperationCard(id, preview);
+          return { toolName: id, status: 'succeeded', presentation: { cards: [card] } };
+         } catch (err) {
+           if (err instanceof StaffOperationUnavailable) return rejected;
+          if (err instanceof StaffInputValidationError) return { toolName: id, status: 'rejected', warning: err.message,
+            validationIssuePaths: err.issues.map(issue => issue.path), validationIssueCodes: err.issues.map(issue => issue.code), inputIssues: err.issues };
+          if (err instanceof StaffOperationError) return {toolName: id, status: err.status === 403 ? 'permission_denied' : 'rejected', warning: err.message};
+          const errorCode = typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string' && /^[A-Z0-9_]{1,80}$/.test(err.code) ? err.code : null;
+          console.error('[AI_OPERATOR_NATIVE_PREVIEW_FAILED]', {operation:id, correlationId:context.correlationId, errorName:err instanceof Error ? err.name : typeof err, errorCode});
+          return {toolName: id, status: 'failed', warning: 'PrintersHero could not complete this operation because of a server error. The cause is not available in this result.'};
+        }
+      }
+      return rejected;
+    },
+  };
+}

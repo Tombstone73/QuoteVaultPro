@@ -110,3 +110,15 @@ credentials, settings, live transactions, workers or external services were
 activated. No real invoice/customer records were used. Deployment and live EPS
 verification are outstanding and require the completed vendor contract,
 sandbox/certification evidence, reviewed environment URLs and separate activation.
+
+## Hosted merchant currency: setup only
+
+This release collects evidence for a future checkout change. Missing evidence does not block existing hosted payments. Staff start checkout with the invoice ID, remaining amount, and the existing invoice/amount idempotency key. To resume a pending payment, reopen its stored EPS URL rather than starting another session. After checking the outcome in EPS, use **Record EPS Result** on the pending payment. Neither a browser return nor saving currency evidence records a payment.
+
+An organization owner or administrator can prepare evidence in **Settings > Integrations > EPS > Hosted merchant currency (setup only)**. Select the test or live environment, click **Load saved merchant**, and verify the merchant and its hosted **charge currency** against the processor portal, statement, or written processor confirmation. Enter the currency, select the source, attest, and save. A payout currency alone is not evidence of the charge currency. If unsure, leave the mapping missing. Do not upload statements or enter credentials. Saving evidence does not change the active environment.
+
+## Future checkout release (not active)
+
+Migration `0289_eps_merchant_currency_evidence` is additive. Count each organization, saved merchant, and mode separately, even when test and live account numbers match. No mapping is inferred from a default currency, country, invoice, or API key. The coverage view counts mappings, not pending sessions.
+
+Before separately promoting a checkout release that enforces currency bindings, freeze configuration changes and new legacy starts and run `npm run release:eps-preflight` with a read-only `EPS_PREFLIGHT_DATABASE_URL`. This is a future pre-traffic check, not a build, startup, or promotion requirement for this setup-only release. Exit 2 means missing mappings or unresolved pre-evidence sessions; exit 1 means inventory could not be checked. Resolve outstanding sessions without creating replacement charges for uncertain receipts. Exit 0 reports inventory readiness only; it does not enable new handlers, reviewed EPS payment actions, or automatic callback posting.

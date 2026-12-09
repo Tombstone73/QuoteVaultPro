@@ -22,6 +22,8 @@ import type { Request } from "express";
 import { z } from "zod";
 
 import { db } from "../db";
+import { recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
+import { stageQuoteApprovalTransition } from './quoteApprovalOperationalDependencies';
 import {
   auditLogs,
   companySettings,
@@ -340,6 +342,7 @@ export type PortalGroupedStripePaymentIntentResult = PortalGroupedStripePaymentI
 };
 
 export type PortalStripeConfirmDto = {
+  allocation: 'posted' | 'held' | 'not_posted' | 'unknown';
   payment: PortalInvoicePaymentDto | null;
   paymentStatus?: string;
   invoice: InvoicePortalDto;
@@ -782,6 +785,7 @@ type PortalProofRow = {
   fulfillmentStatus: string | null;
   shippingMethod: string | null;
   lineItemId: string;
+  requiresPrepress: boolean | null;
   lineItemDescription: string;
   lineItemQuantity: number | null;
   lineItemWidth: unknown;
@@ -1877,8 +1881,8 @@ async function applyPortalPaymentAvailability(req: Request, organizationId: stri
     : item);
 }
 
-async function getPortalInvoiceForPayment(scope: PortalScope, invoiceId: string): Promise<InvoicePaymentPortalRow | null> {
-  const [row] = await db
+async function getPortalInvoiceForPayment(scope: PortalScope, invoiceId: string, store:Pick<typeof db,'select'>=db): Promise<InvoicePaymentPortalRow | null> {
+  const [row] = await store
     .select({
       id: invoices.id,
       storedCustomerId: invoices.customerId,
@@ -1928,8 +1932,8 @@ async function getPortalInvoiceForPayment(scope: PortalScope, invoiceId: string)
   return row ?? null;
 }
 
-async function loadPortalInvoicePaymentRows(organizationId: string, invoiceId: string): Promise<PaymentPortalRow[]> {
-  return db
+async function loadPortalInvoicePaymentRows(organizationId: string, invoiceId: string, store:Pick<typeof db,'select'>=db): Promise<PaymentPortalRow[]> {
+  return store
     .select({
       id: payments.id,
       invoiceId: payments.invoiceId,
@@ -2382,24 +2386,36 @@ async function createPortalStripePaymentIntentLocked(req: Request, invoiceId: st
 /** Pre-submit check before Stripe.js confirmation; context changes also cancel
  * the intent, closing the race after this check returns. */
 export async function validatePortalStripePayment(req: Request, invoiceId: string) {
+  const save=await preparePortalStripeValidation(req,invoiceId);
+  return save();
+}
+
+/** Verify provider readiness outside the GO transaction. Only the validated activity
+ * renewal is persisted, in the transaction that records its receipt. */
+export async function preparePortalStripeValidation(req: Request, invoiceId: string, reviewedRecordId?:string) {
   await requirePortalAction(req, "payment");
   const scope = getPortalScope(req);
   const invoice = await getPortalInvoiceForPayment(scope, invoiceId);
   if (!invoice) throw new PortalAccessError(404, "Not found");
-  const rows = await loadPortalInvoicePaymentRows(scope.organizationId, invoice.id);
-  const amount = assertPortalInvoicePayable(invoice, rows);
   const intentId = String(req.body?.paymentIntentId || '');
-  const attempt = await findStripePaymentAttempt(scope.organizationId, invoice.id, intentId);
-  const payment = rows.find(row => row.stripePaymentIntentId === intentId);
-  const context = attempt || payment;
+  assertPortalInvoicePayable(invoice,await loadPortalInvoicePaymentRows(scope.organizationId,invoice.id));
   const stripeAccountId = await getStripeAccountId(scope.organizationId);
-  if (!context || !['pending', 'failed'].includes(context.status) || Number(context.amountCents) !== amount ||
-    (context.metadata as any)?.customerId !== scope.customerId ||
-    (attempt ? attempt.stripeAccountId : (payment?.metadata as any)?.stripeAccountId) !== stripeAccountId) {
-    throw new PortalAccessError(409, "Payment context changed. Close and reopen the payment form.");
-  }
-  await touchStripeCheckoutActivity(scope.organizationId, invoice.id, intentId);
-  return { eligible: true };
+  const renew=async(tx:import('../operations').StaffOperationTransaction)=>{
+    await requirePortalAction(req,'payment');
+    const {lockInvoicePaymentContext}=await import('./invoicePaymentSession.service');
+    await lockInvoicePaymentContext(tx,scope.organizationId,[invoice.id]);
+    const current=await getPortalInvoiceForPayment(scope,invoiceId,tx);
+    if (!current) throw new PortalAccessError(404,'Not found');
+    const rows=await loadPortalInvoicePaymentRows(scope.organizationId,invoice.id,tx);
+    const amount=assertPortalInvoicePayable(current,rows);
+    const attempt=await findStripePaymentAttempt(scope.organizationId,invoice.id,intentId,tx);
+    const payment=rows.find(row=>row.stripePaymentIntentId===intentId), context=attempt||payment;
+    if(!context || (reviewedRecordId!==undefined && context.id!==reviewedRecordId) || !['pending','failed'].includes(context.status) || Number(context.amountCents)!==amount ||
+      (context.metadata as any)?.customerId!==scope.customerId || (attempt?attempt.stripeAccountId:(payment?.metadata as any)?.stripeAccountId)!==stripeAccountId)throw new PortalAccessError(409,'Payment context changed. Close and reopen the payment form.');
+    await touchStripeCheckoutActivity(scope.organizationId, invoice.id, intentId,tx);
+    return {eligible:true};
+  };
+  return (tx?:import('../operations').StaffOperationTransaction)=>tx?renew(tx):db.transaction(renew);
 }
 
 function portalGroupedPaymentAccess(req: Request) {
@@ -2414,9 +2430,24 @@ function portalGroupedPaymentAccess(req: Request) {
     },
   };
 }
-export async function validatePortalGroupedStripePayment(req: Request) {
+export async function validatePortalGroupedStripePayment(req: Request, tx?:import('../operations').StaffOperationTransaction) {
   await requirePortalAction(req, "payment");
-  return validateGroupedStripePayment(portalGroupedPaymentAccess(req));
+  return validateGroupedStripePayment(portalGroupedPaymentAccess(req),tx);
+}
+/** Both entry points release only the selected linked batch, never other claims on its invoices. */
+export async function preparePortalPreviewBatchRelease(req:Request,batch:typeof customerPaymentBatches.$inferSelect,invoiceIds:string[]) {
+  const {organizationId,customerId}=getPortalScope(req);
+  const ids=batch.providerEvidence.allocations as {invoiceId:string}[]|undefined;
+  if (!req.staffPortalPreview || batch.organizationId!==organizationId || batch.customerId!==customerId || batch.providerEvidence.portal!==true ||
+      !batch.stripePaymentIntentId || !batch.stripeAccountId || !ids || ids.length!==invoiceIds.length ||
+      new Set(invoiceIds).size!==ids.length || !ids.every(a=>invoiceIds.includes(a.invoiceId))) throw new PortalAccessError(409,'Select one complete linked portal batch for release.');
+  const guard=()=>requirePortalAction(req,'payment');await guard();
+  let persist:((tx:import('../operations').StaffOperationTransaction)=>Promise<void>)|undefined;
+  const result=await recoverStripeInvoiceClaims({organizationId,customerId,invoiceIds,cancelUnfunded:true,reviewedBatch:{id:batch.id,intentId:batch.stripePaymentIntentId,
+    account:batch.stripeAccountId,currency:batch.currency,amountCents:batch.amountCents,reauthorize:guard,defer:save=>{persist=save;}}});
+  if(result.recovered!==1 || !persist) throw new PortalAccessError(409,'Cancellation not verified.');
+  const save=persist;
+  return async(tx:import('../operations').StaffOperationTransaction)=>{await guard();await save(tx);return result;};
 }
 export async function recoverPortalGroupedStripePayment(req: Request) {
   await requirePortalAction(req, "payment");
@@ -2424,10 +2455,20 @@ export async function recoverPortalGroupedStripePayment(req: Request) {
   const selected = z.object({ invoiceIds: z.array(z.string().min(1)).min(1).max(50) }).parse(req.body);
   const access = portalGroupedPaymentAccess(req);
   for (const id of selected.invoiceIds) await access.authorizeInvoice(id);
+  if (req.staffPortalPreview) {
+    // Preview may release one linked, fully selected portal batch. Never sweep
+    // unrelated claims or resume an unlinked intent under customer credentials.
+    const batches=await db.select().from(customerPaymentBatches).where(and(eq(customerPaymentBatches.organizationId,scope.organizationId),
+      eq(customerPaymentBatches.customerId,scope.customerId),eq(customerPaymentBatches.provider,'stripe'),eq(customerPaymentBatches.status,'pending'),
+      sql`${customerPaymentBatches.providerEvidence}->'allocations' @> ${JSON.stringify([{invoiceId:selected.invoiceIds[0]}])}::jsonb`));
+    const [batch]=batches;
+    if(batches.length!==1) throw new PortalAccessError(409,'Select one complete linked portal batch for release.');
+    return db.transaction(await preparePortalPreviewBatchRelease(req,batch,selected.invoiceIds));
+  }
   return recoverStripeInvoiceClaims({ organizationId: scope.organizationId, customerId: scope.customerId,
     invoiceIds: selected.invoiceIds, cancelUnfunded: true });
 }
-export async function confirmPortalStripePayment(req: Request, invoiceId: string): Promise<PortalStripeConfirmDto | null> {
+export async function confirmPortalStripePayment(req: Request, invoiceId: string, reviewed?: {attemptId:string;amountCents:number;currency:string}): Promise<PortalStripeConfirmDto | null> {
   await requirePortalAction(req, "payment");
   const scope = getPortalScope(req);
   const invoice = await getPortalInvoiceForPayment(scope, invoiceId);
@@ -2445,7 +2486,7 @@ export async function confirmPortalStripePayment(req: Request, invoiceId: string
   const piStatus = String((pi as any).status || "").toLowerCase();
   const metadata = ((pi as any).metadata || {}) as Record<string, any>;
 
-  if (String(metadata.organizationId || "") !== scope.organizationId || String(metadata.invoiceId || "") !== invoice.id) {
+  if (pi.id !== paymentIntentId || String(metadata.organizationId || "") !== scope.organizationId || String(metadata.invoiceId || "") !== invoice.id) {
     throw new PortalAccessError(404, "Not found");
   }
 
@@ -2476,23 +2517,36 @@ export async function confirmPortalStripePayment(req: Request, invoiceId: string
     (attempt ? attempt.stripeAccountId : contextMetadata?.stripeAccountId) !== stripeAccountId) {
     throw new PortalAccessError(409, "Payment billing context changed");
   }
-  if (attempt) assertStripeAttemptIntent(attempt as any, pi);
+  if (attempt) {
+    if (piStatus !== 'succeeded') assertStripeAttemptIntent(attempt as any, pi);
+    else if (metadata.stripePaymentAttemptId !== attempt.id || metadata.stripeAccountId !== attempt.stripeAccountId) {
+      throw new PortalAccessError(409,'Payment attempt identity changed.');
+    }
+  }
+  if (reviewed) {
+    if (!attempt || attempt.channel !== 'portal' || attempt.id !== reviewed.attemptId || attempt.amountCents !== reviewed.amountCents || attempt.currency.toUpperCase() !== reviewed.currency) {
+      throw new PortalAccessError(409, 'Reviewed attempt changed.');
+    }
+  }
+  if (req.staffPortalPreview) await requirePortalAction(req, 'payment');
   if (piStatus !== "succeeded" && !['succeeded', 'captured'].includes(String(payment?.status))) {
     assertPortalInvoicePayable(invoice, await loadPortalInvoicePaymentRows(scope.organizationId, invoice.id));
   }
+  let allocation:PortalStripeConfirmDto['allocation']='not_posted';
   if (["succeeded", "payment_failed", "requires_payment_method", "canceled"].includes(piStatus)) {
     const type = piStatus === 'succeeded' ? 'payment_intent.succeeded'
       : piStatus === 'canceled' ? 'payment_intent.canceled' : 'payment_intent.payment_failed';
-    await captureAndApplyStripeObservation({
+    const receipt=await captureAndApplyStripeObservation({
       eventId: `stripe-portal-confirm:v3:${paymentIntentId}:${type}`, type,
       organizationId: scope.organizationId, invoiceId: invoice.id, paymentIntentId,
       paymentAttemptId: attempt?.id || (payment?.metadata as any)?.stripePaymentAttemptId || null,
-      stripeAccountId, amountCents: Number(pi.amount_received), currency: pi.currency, occurredAt: new Date(),
+      stripeAccountId, providerPayerId:metadata.customerId ?? null, amountCents: Number(pi.amount_received), currency: pi.currency, occurredAt: new Date(),
     });
+    if (piStatus==='succeeded') allocation=receipt.reconciliationRequired?'held':receipt.processed && receipt.effect==='succeeded'?'posted':'unknown';
   }
   const updatedPayment = (await loadPortalInvoicePaymentRows(scope.organizationId, invoice.id))
     .find(row => row.stripePaymentIntentId === paymentIntentId);
-  if (!updatedPayment) return { payment: null, paymentStatus: piStatus, invoice: await refreshPortalInvoiceDto(req, invoice.id) };
+  if (!updatedPayment) return { allocation:allocation==='posted'?'unknown':allocation, payment: null, paymentStatus: piStatus, invoice: await refreshPortalInvoiceDto(req, invoice.id) };
 
   if (String(updatedPayment.status || "").toLowerCase() === "succeeded") {
     try {
@@ -2523,6 +2577,7 @@ export async function confirmPortalStripePayment(req: Request, invoiceId: string
   }
 
   return {
+    allocation,
     payment: mapPayment(updatedPayment),
     paymentStatus: piStatus,
     invoice: await refreshPortalInvoiceDto(req, invoice.id),
@@ -2533,12 +2588,22 @@ export async function confirmPortalStripePayment(req: Request, invoiceId: string
  * finalizeStripeCustomerPaymentBatch so browser and signed webhook converge. */
 export async function confirmPortalGroupedStripePayment(req: Request): Promise<PortalGroupedStripeConfirmDto> {
   await requirePortalAction(req, "payment");
-  return confirmGroupedStripePayment(portalGroupedPaymentAccess(req));
+  return confirmGroupedStripePayment({...portalGroupedPaymentAccess(req),...(req.staffPortalPreview && {reauthorize:async(batch:typeof customerPaymentBatches.$inferSelect)=>{
+    if (batch.providerEvidence.portal!==true) throw new PortalAccessError(404,'Payment not found.');
+    await requirePortalAction(req,'payment');
+  }})});
 }
-export async function getPortalInvoicePdf(req: Request, invoiceId: string): Promise<PortalInvoicePdfResult | null> {
+async function visiblePortalInvoicePdf(req: Request, invoiceId: string) {
   const scope = getPortalScope(req);
   const invoice = await getPortalInvoiceForPayment(scope, invoiceId);
   if (!invoice || !isInvoiceCustomerVisible(invoice)) return null;
+  return { scope, invoice };
+}
+
+export async function getPortalInvoicePdf(req: Request, invoiceId: string): Promise<PortalInvoicePdfResult | null> {
+  const selected = await visiblePortalInvoicePdf(req, invoiceId);
+  if (!selected) return null;
+  const {scope, invoice} = selected;
 
   const orderContext = await getInvoiceOrderContext({
     organizationId: scope.organizationId,
@@ -3029,7 +3094,7 @@ export async function getPortalInvoiceFileDownload(req: Request, invoiceId: stri
   return { filename: pdf.filename, mimeType: "application/pdf", bytes: pdf.bytes };
 }
 
-export async function getPortalOrderFileDownload(req: Request, orderId: string, fileId: string): Promise<PortalFileDownloadResult | null> {
+async function selectPortalOrderFile(req: Request, orderId: string, fileId: string) {
   const scope = getPortalScope(req);
   if (fileId.startsWith("lia_")) {
     const artwork = await loadPortalCanonicalOrderArtwork(scope, orderId);
@@ -3037,30 +3102,67 @@ export async function getPortalOrderFileDownload(req: Request, orderId: string, 
     const relationshipId = fileId.slice(4);
     const matching = artwork.find((row) => row.relationshipId === relationshipId);
     if (!matching) return null;
-    const file = await readArtworkFileForOrganization({
-      organizationId: scope.organizationId,
-      fileRecordId: matching.fileRecordId,
-      variant: "original",
-    });
-    if (!file) return null;
-    return { filename: sanitizeDownloadFilename(file.filename, `artwork-${relationshipId}`), mimeType: file.mimeType, bytes: file.buffer };
+    return {kind: 'artwork' as const, relationshipId, organizationId:scope.organizationId, fileRecordId: matching.fileRecordId};
   }
   const normalizedFileId = fileId.startsWith("oa_") ? fileId.slice(3) : fileId;
   const attachments = await loadVisibleOrderAttachments(scope, orderId);
   if (!attachments) return null;
   const attachment = attachments.find((row) => row.id === normalizedFileId);
   if (!attachment) return null;
-  return portalAttachmentDownload(attachment);
+  return {kind: 'attachment' as const, attachment};
 }
 
-export async function getPortalQuoteFileDownload(req: Request, quoteId: string, fileId: string): Promise<PortalFileDownloadResult | null> {
+export async function getPortalOrderFileDownload(req: Request, orderId: string, fileId: string): Promise<PortalFileDownloadResult | null> {
+  const target = await selectPortalOrderFile(req, orderId, fileId);
+  if (!target) return null;
+  if (target.kind === 'attachment') return portalAttachmentDownload(target.attachment);
+  const file = await readArtworkFileForOrganization({organizationId:target.organizationId, fileRecordId:target.fileRecordId, variant:'original'});
+  return file ? {filename:sanitizeDownloadFilename(file.filename, `artwork-${target.relationshipId}`), mimeType:file.mimeType, bytes:file.buffer} : null;
+}
+
+async function selectPortalQuoteFile(req: Request, quoteId: string, fileId: string) {
   const scope = getPortalScope(req);
   const normalizedFileId = fileId.startsWith("qa_") ? fileId.slice(3) : fileId;
   const attachments = await loadVisibleQuoteAttachments(scope, quoteId);
   if (!attachments) return null;
-  const attachment = attachments.find((row) => row.id === normalizedFileId);
-  if (!attachment) return null;
-  return portalAttachmentDownload(attachment);
+  return attachments.find((row) => row.id === normalizedFileId) ?? null;
+}
+
+export async function getPortalQuoteFileDownload(req: Request, quoteId: string, fileId: string): Promise<PortalFileDownloadResult | null> {
+  const attachment = await selectPortalQuoteFile(req,quoteId,fileId);
+  return attachment ? portalAttachmentDownload(attachment) : null;
+}
+
+// Non-bearer references only. The browser reauthorizes the GET before rendering,
+// resolving storage, redirecting, or transferring bytes. A handle is not proof of delivery.
+export async function portalArtifactHandle(req: Request, kind: 'statement'|'invoice'|'order'|'proof'|'quote', id?: string, fileId?: string) {
+  const {customerId} = getPortalScope(req);
+  const part = (value: string | undefined) => encodeURIComponent(value ?? '');
+  let path: string;
+  switch (kind) {
+    case 'statement':
+      await getPortalCustomerStatement(req);
+      path = 'statement/pdf'; break;
+    case 'invoice':
+      if (!id || (fileId !== undefined && fileId !== 'pdf') || !await visiblePortalInvoicePdf(req,id)) return null;
+      path = `invoices/${part(id)}/${fileId ? 'files/pdf' : 'pdf'}`; break;
+    case 'order': {
+      const selected = id && fileId ? await selectPortalOrderFile(req,id,fileId) : null;
+      if (!selected || (selected.kind === 'attachment' && !(selected.attachment.fileRecordId || selected.attachment.fileUrl))) return null;
+      path = `orders/${part(id)}/files/${part(fileId)}`; break;
+    }
+    case 'quote': {
+      const attachment = id && fileId ? await selectPortalQuoteFile(req,id,fileId) : null;
+      if (!(attachment?.fileRecordId || attachment?.fileUrl)) return null;
+      path = `quotes/${part(id)}/files/${part(fileId)}`; break;
+    }
+    case 'proof': {
+      const attachment = id ? await selectPortalProofFile(req,id) : null;
+      if (!(attachment?.fileRecordId || attachment?.fileUrl)) return null;
+      path = `proofs/${part(id)}/file`; break;
+    }
+  }
+  return {browserOnly:true, customerId, href:`/api/portal/${path}`};
 }
 
 function proofArtifactReady(row: PortalProofRow): boolean {
@@ -3156,6 +3258,7 @@ async function loadPortalProofRows(scope: PortalScope, proofId?: string, tx: any
       fulfillmentStatus: orders.fulfillmentStatus,
       shippingMethod: orders.shippingMethod,
       lineItemId: lineItemProofVersions.lineItemId,
+      requiresPrepress: orderLineItems.requiresPrepress,
       lineItemDescription: orderLineItems.description,
       lineItemQuantity: orderLineItems.quantity,
       lineItemWidth: orderLineItems.width,
@@ -3287,11 +3390,11 @@ export async function getPortalProof(req: Request, proofId: string): Promise<Por
   return mapPortalProofRow(row, history, packageLineItems);
 }
 
-export async function getPortalProofFileDownload(req: Request, proofId: string): Promise<PortalFileDownloadResult | null> {
+async function selectPortalProofFile(req: Request, proofId: string) {
   const scope = getPortalScope(req);
   const [row] = await loadPortalProofRows(scope, proofId);
   if (!row) return null;
-  return portalAttachmentDownload({
+  return {
     id: row.proofFileId,
     fileRecordId: row.proofFileRecordId,
     fileName: row.proofFileName,
@@ -3301,7 +3404,12 @@ export async function getPortalProofFileDownload(req: Request, proofId: string):
     fileSize: row.proofSizeBytes,
     sizeBytes: row.proofSizeBytes,
     createdAt: row.createdAt,
-  });
+  };
+}
+
+export async function getPortalProofFileDownload(req: Request, proofId: string): Promise<PortalFileDownloadResult | null> {
+  const attachment = await selectPortalProofFile(req,proofId);
+  return attachment ? portalAttachmentDownload(attachment) : null;
 }
 
 function proofActionDecision(action: PortalProofAction): "approved" | "rejected" | "revision_requested" {
@@ -3316,7 +3424,7 @@ export async function submitPortalProofAction(req: Request, proofId: string, act
   const note = typeof req.body?.note === "string" ? req.body.note.slice(0, 2000) : null;
 
   try {
-    const result = await db.transaction(async (tx) => {
+    const result = await withOperationalEventScope(() => db.transaction(async (tx) => {
       const [row] = await loadPortalProofRows(scope, proofId, tx);
       if (!row) return null;
 
@@ -3351,6 +3459,8 @@ export async function submitPortalProofAction(req: Request, proofId: string, act
         decision: proofActionDecision(action),
         responseNotes: note,
       });
+      recordOperationalDependency({ organizationId: scope.organizationId, entityId: row.lineItemId,
+        dependencies: row.requiresPrepress ? ['proofing.queue', 'prepress.queue'] : ['proofing.queue'], origin: 'portal' });
 
       await tx.insert(auditLogs).values({
         organizationId: scope.organizationId,
@@ -3390,7 +3500,7 @@ export async function submitPortalProofAction(req: Request, proofId: string, act
         proof: mapPortalProofRow(updatedRow, await loadPortalProofHistory(scope, updatedRow.lineItemId, tx)),
         message: portalProofActionMessage(action, "Awaiting Your Approval"),
       };
-    });
+    }), { origin: 'portal' });
 
     return result;
   } catch (error: any) {
@@ -4389,6 +4499,12 @@ export async function listPortalQuotes(req: Request): Promise<QuotePortalListDto
   return dtoRows;
 }
 
+export function portalQuoteDebugStatus(req: Request): 200 | 403 | 404 {
+  if (process.env.NODE_ENV === 'production') return 404;
+  const user = req.user as {role?:string; accountType?:string} | undefined;
+  return user?.accountType !== 'PORTAL_CUSTOMER' && ['owner','admin','manager','employee'].includes(String(user?.role ?? '').toLowerCase()) ? 200 : 403;
+}
+
 export async function getPortalCustomerQuoteDebug(organizationId: string, customerId: string): Promise<PortalQuoteDebugDto> {
   const beforeCustomerFilterCount = await countOrgQuoteRowsBeforeCustomerFilter(organizationId);
   const rows = await db
@@ -4823,11 +4939,11 @@ export async function approvePortalQuote(req: Request, quoteId: string): Promise
 
     let createdOrder: QuotePortalOrderSummaryDto | null = null;
     try {
-      const order = await canonicalOrderOperations.convertQuoteToOrder({
+      const order = await withOperationalEventScope(() => canonicalOrderOperations.convertQuoteToOrder({
         organizationId: scope.organizationId,
         actorUserId,
         quoteId: quote.id,
-      });
+      }), { origin: 'portal' });
       createdOrder = {
         id: order.id,
         orderNumber: order.orderNumber,
@@ -4849,10 +4965,13 @@ export async function approvePortalQuote(req: Request, quoteId: string): Promise
     }
 
     workflowState = await getPortalWorkflowState(quote.id);
-    await db
-      .update(quotes)
-      .set({ status: "active" })
-      .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId), eq(quotes.customerId, scope.customerId)));
+    await withOperationalEventScope(async () => {
+      const [updated] = await db.update(quotes).set({ status: "active" })
+        .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId), eq(quotes.customerId, scope.customerId)))
+        .returning({ status: quotes.status });
+      if (updated) stageQuoteApprovalTransition({ organizationId: scope.organizationId, quoteId: quote.id,
+        previousStatus: quote.status, nextStatus: updated.status, origin: 'portal' });
+    }, { origin: 'portal' });
     await upsertPortalQuoteWorkflowState(quote.id, {
       status: "customer_approved",
       approvedByCustomerUserId: scope.userId,
@@ -4906,10 +5025,13 @@ export async function declinePortalQuote(req: Request, quoteId: string): Promise
     const order = await getConvertedOrderSummary(scope, quote);
     if (order) throw new PortalAccessError(409, "This quote has already been converted to an order.");
 
-    await db
-      .update(quotes)
-      .set({ status: "canceled" })
-      .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId), eq(quotes.customerId, scope.customerId)));
+    await withOperationalEventScope(async () => {
+      const [updated] = await db.update(quotes).set({ status: "canceled" })
+        .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId), eq(quotes.customerId, scope.customerId)))
+        .returning({ status: quotes.status });
+      if (updated) stageQuoteApprovalTransition({ organizationId: scope.organizationId, quoteId: quote.id,
+        previousStatus: quote.status, nextStatus: updated.status, origin: 'portal' });
+    }, { origin: 'portal' });
     await upsertPortalQuoteWorkflowState(quote.id, {
       status: "rejected",
       rejectedByUserId: scope.userId,

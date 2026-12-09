@@ -1,31 +1,31 @@
 import type { Express } from 'express';
-import { getRequestOrganizationId } from '../tenantContext';
+import { staffActorFromRequest, staffOperationsFor } from '../operations';
+import { arReport, arExport, arExportQuery, filteredReceivables, nativeArQuery } from '../services/reportOperations';
 import { buildCsv } from '@shared/csv';
 import { buildSimpleXlsx } from '../lib/simpleXlsx';
 
 const headers = ['Customer', 'Contact', 'Invoice Number', 'Order Number', 'Job Name', 'PO Number', 'Issue Date', 'Due Date', 'Days Past Due', 'Aging Bucket', 'Invoice Status', 'Approval Status', 'Send Status', 'Terms', 'Total', 'Paid', 'Balance', 'Last Sent', 'QB Sync Status'];
 
-function queryString(value: unknown) { return typeof value === 'string' && value.trim() ? value.trim() : undefined; }
 function reportRow(row: any) { return [row.customerName, row.contactName, row.invoiceNumber, row.orderNumber, row.jobName, row.purchaseOrderNumber, row.issueDate, row.dueDate, row.daysPastDue, row.agingBucket, row.invoiceStatus, row.approvalStatus, row.sendStatus, row.terms, row.totalCents / 100, row.paidCents / 100, row.remainingCents / 100, row.lastSentAt, row.qbSyncStatus]; }
 
 export function registerAccountsReceivableReportRoutes(app: Express, middleware: { isAuthenticated: any; tenantContext: any }): void {
+  const operations = staffOperationsFor(app);
+  operations.register(arReport);
+  operations.register(arExport);
   app.get('/api/reports/accounts-receivable', middleware.isAuthenticated, middleware.tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: 'Missing organization context' });
-      const { getAccountsReceivableReport, normalizeAccountsReceivableSort } = await import('../services/accountsReceivableReport');
-      const report = await getAccountsReceivableReport({ organizationId, page: Number(req.query.page) || 1, pageSize: Number(req.query.pageSize) || 50, sortBy: normalizeAccountsReceivableSort(queryString(req.query.sortBy)), sortDir: queryString(req.query.sortDir) === 'desc' ? 'desc' : 'asc', filters: { customerId: queryString(req.query.customerId), agingBucket: queryString(req.query.agingBucket) as any, invoiceStatus: queryString(req.query.invoiceStatus), sendStatus: queryString(req.query.sendStatus) as any, jobStatus: queryString(req.query.jobStatus) as any, overdueOnly: String(req.query.overdue || '').toLowerCase() === 'true' } });
-      const customerOptions = Array.from(new Map(report.rows.filter((row) => row.customerId && row.customerName).map((row) => [row.customerId!, row.customerName!])).entries()).map(([id, name]) => ({ id, name }));
-      return res.json({ success: true, data: { ...report, rows: undefined, customerOptions } });
+      const data = await operations.read(arReport.id, staffActorFromRequest(req), nativeArQuery(req.query, true));
+      return res.json({ success: true, data });
     } catch (error) { console.error('[AccountsReceivableReport] Failed:', error); return res.status(500).json({ success: false, error: 'Failed to build Accounts Receivable report' }); }
   });
 
   app.get('/api/reports/accounts-receivable/export/:format', middleware.isAuthenticated, middleware.tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: 'Missing organization context' });
-      const { getAccountsReceivableReport, normalizeAccountsReceivableSort } = await import('../services/accountsReceivableReport');
-      const report = await getAccountsReceivableReport({ organizationId, sortBy: normalizeAccountsReceivableSort(queryString(req.query.sortBy)), sortDir: queryString(req.query.sortDir) === 'desc' ? 'desc' : 'asc', filters: { customerId: queryString(req.query.customerId), agingBucket: queryString(req.query.agingBucket) as any, invoiceStatus: queryString(req.query.invoiceStatus), sendStatus: queryString(req.query.sendStatus) as any, jobStatus: queryString(req.query.jobStatus) as any, overdueOnly: String(req.query.overdue || '').toLowerCase() === 'true' } });
+      if (!['csv', 'xlsx'].includes(req.params.format)) return res.status(400).json({ success: false, error: 'Export format must be csv or xlsx' });
+      const actor = staffActorFromRequest(req);
+      const { format, ...query } = arExportQuery.parse({ ...nativeArQuery(req.query, false), format: req.params.format });
+      await operations.read(arExport.id, actor, { ...query, format });
+      const report = await filteredReceivables(actor.organizationId, query);
       const filename = `accounts-receivable-${report.asOf}`;
       if (req.params.format === 'csv') {
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');

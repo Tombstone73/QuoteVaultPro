@@ -39,6 +39,7 @@ function toStoredResult(value: unknown): ExecutionCommandResult | null {
  * scope and confirmation consumption/idempotency acquisition are atomic DB
  * operations; assistant services never receive a database handle. */
 export class DrizzleAssistantExecutionRepository implements ExecutionPlanRepository {
+  constructor(private readonly connection: Pick<typeof db, 'insert' | 'select' | 'update'> = db) {}
   async create(plan: ExecutionPlanRecord): Promise<ExecutionPlanRecord> {
     const values: typeof aiExecutionPlans.$inferInsert = {
       id: plan.id, orgId: plan.organizationId, userId: plan.userId, conversationId: plan.conversationId,
@@ -50,20 +51,20 @@ export class DrizzleAssistantExecutionRepository implements ExecutionPlanReposit
       status: plan.status, planVersion: plan.version, environment: plan.environment, correlationId: plan.correlationId,
       expiresAt: plan.expiresAt, createdAt: plan.createdAt, updatedAt: plan.updatedAt,
     };
-    const [row] = await db.insert(aiExecutionPlans).values(values).returning();
+    const [row] = await this.connection.insert(aiExecutionPlans).values(values).returning();
     if (!row) throw new Error("Failed to create assistant execution plan.");
     return toPlan(row);
   }
 
   async get(scope: { organizationId: string; userId: string }, planId: string): Promise<ExecutionPlanRecord | null> {
-    const [row] = await db.select().from(aiExecutionPlans).where(and(
+    const [row] = await this.connection.select().from(aiExecutionPlans).where(and(
       eq(aiExecutionPlans.id, planId), eq(aiExecutionPlans.orgId, scope.organizationId), eq(aiExecutionPlans.userId, scope.userId),
     )).limit(1);
     return row ? toPlan(row) : null;
   }
 
   async listForConversation(scope: { organizationId: string; userId: string }, conversationId: string): Promise<ExecutionPlanRecord[]> {
-    const rows = await db.select().from(aiExecutionPlans).where(and(
+    const rows = await this.connection.select().from(aiExecutionPlans).where(and(
       eq(aiExecutionPlans.orgId, scope.organizationId), eq(aiExecutionPlans.userId, scope.userId),
       eq(aiExecutionPlans.conversationId, conversationId),
     )).orderBy(desc(aiExecutionPlans.createdAt)).limit(100);
@@ -81,7 +82,7 @@ export class DrizzleAssistantExecutionRepository implements ExecutionPlanReposit
       ...(plan.status === "expired" ? { expiredAt: now } : {}),
       ...(plan.status === "invalidated" ? { invalidatedAt: now } : {}),
     };
-    const [row] = await db.update(aiExecutionPlans).set({
+    const [row] = await this.connection.update(aiExecutionPlans).set({
       status: plan.status, planVersion: plan.version, updatedAt: now,
       failureSummary: plan.failureSummary ?? null, ...timestamps,
     }).where(and(eq(aiExecutionPlans.id, plan.id), eq(aiExecutionPlans.orgId, plan.organizationId), eq(aiExecutionPlans.userId, plan.userId), eq(aiExecutionPlans.planVersion, expectedVersion))).returning();
@@ -96,7 +97,7 @@ export class DrizzleAssistantExecutionRepository implements ExecutionPlanReposit
     contextHash: string;
     now: Date;
   }): Promise<ExecutionPlanRecord | null> {
-    const rows = await db.select().from(aiExecutionPlans).where(and(
+    const rows = await this.connection.select().from(aiExecutionPlans).where(and(
       eq(aiExecutionPlans.orgId, input.scope.organizationId),
       eq(aiExecutionPlans.userId, input.scope.userId),
       eq(aiExecutionPlans.conversationId, input.conversationId),
@@ -116,7 +117,7 @@ export class DrizzleAssistantExecutionRepository implements ExecutionPlanReposit
     fingerprint: string;
     now: Date;
   }): Promise<number> {
-    const rows = await db.select().from(aiExecutionPlans).where(and(
+    const rows = await this.connection.select().from(aiExecutionPlans).where(and(
       eq(aiExecutionPlans.orgId, input.scope.organizationId),
       eq(aiExecutionPlans.userId, input.scope.userId),
       eq(aiExecutionPlans.conversationId, input.conversationId),
@@ -129,7 +130,7 @@ export class DrizzleAssistantExecutionRepository implements ExecutionPlanReposit
       const proposalId = argumentsRecord.proposalId ?? argumentsRecord.productId ?? argumentsRecord.quoteIntakeSessionId;
       const fingerprint = argumentsRecord.fingerprint ?? argumentsRecord.proposalFingerprint;
       if (proposalId !== input.proposalId || fingerprint === input.fingerprint) continue;
-      const updated = await db.update(aiExecutionPlans).set({
+      const updated = await this.connection.update(aiExecutionPlans).set({
         status: "invalidated",
         planVersion: row.planVersion + 1,
         failureSummary: "Superseded by a material configurable-product proposal edit.",
@@ -148,19 +149,19 @@ export class DrizzleAssistantExecutionRepository implements ExecutionPlanReposit
   }
 
   async createConfirmation(confirmation: ExecutionConfirmationRecord): Promise<void> {
-    await db.insert(aiConfirmations).values({
+    await this.connection.insert(aiConfirmations).values({
       id: confirmation.id, planId: confirmation.planId, orgId: confirmation.organizationId, userId: confirmation.userId,
       tokenHash: confirmation.tokenHash, expiresAt: confirmation.expiresAt,
     });
   }
 
   async consumeConfirmation(input: { planId: string; organizationId: string; userId: string; tokenHash: string; now: Date }): Promise<"consumed" | "already_used" | "invalid"> {
-    const [used] = await db.update(aiConfirmations).set({ status: "used", confirmedAt: input.now, usedAt: input.now }).where(and(
+    const [used] = await this.connection.update(aiConfirmations).set({ status: "used", confirmedAt: input.now, usedAt: input.now }).where(and(
       eq(aiConfirmations.planId, input.planId), eq(aiConfirmations.orgId, input.organizationId), eq(aiConfirmations.userId, input.userId),
       eq(aiConfirmations.tokenHash, input.tokenHash), eq(aiConfirmations.status, "issued"), gt(aiConfirmations.expiresAt, input.now),
     )).returning({ id: aiConfirmations.id });
     if (used) return "consumed";
-    const [existing] = await db.select({ status: aiConfirmations.status }).from(aiConfirmations).where(and(
+    const [existing] = await this.connection.select({ status: aiConfirmations.status }).from(aiConfirmations).where(and(
       eq(aiConfirmations.planId, input.planId), eq(aiConfirmations.orgId, input.organizationId), eq(aiConfirmations.userId, input.userId), eq(aiConfirmations.tokenHash, input.tokenHash),
     )).limit(1);
     return existing?.status === "used" ? "already_used" : "invalid";
@@ -168,13 +169,13 @@ export class DrizzleAssistantExecutionRepository implements ExecutionPlanReposit
 
   async acquireIdempotency(input: { plan: ExecutionPlanRecord; requestHash: string; now: Date }): Promise<{ kind: "acquired" } | { kind: "completed"; result: ExecutionCommandResult } | { kind: "in_progress" } | { kind: "conflict" }> {
     const expiresAt = new Date(input.now.getTime() + 15 * 60_000);
-    const inserted = await db.insert(aiIdempotencyRecords).values({
+    const inserted = await this.connection.insert(aiIdempotencyRecords).values({
       orgId: input.plan.organizationId, actorUserId: input.plan.userId, commandName: input.plan.commandName,
       commandVersion: input.plan.commandVersion, idempotencyKey: input.plan.idempotencyKey, planId: input.plan.id,
       requestHash: input.requestHash, status: "locked", lockedAt: input.now, expiresAt,
     }).onConflictDoNothing().returning({ id: aiIdempotencyRecords.id });
     if (inserted[0]) return { kind: "acquired" };
-    const [existing] = await db.select().from(aiIdempotencyRecords).where(and(
+    const [existing] = await this.connection.select().from(aiIdempotencyRecords).where(and(
       eq(aiIdempotencyRecords.orgId, input.plan.organizationId), eq(aiIdempotencyRecords.actorUserId, input.plan.userId),
       eq(aiIdempotencyRecords.commandName, input.plan.commandName), eq(aiIdempotencyRecords.commandVersion, input.plan.commandVersion),
       eq(aiIdempotencyRecords.idempotencyKey, input.plan.idempotencyKey),
@@ -185,23 +186,23 @@ export class DrizzleAssistantExecutionRepository implements ExecutionPlanReposit
     // An expired abandoned lock becomes explicit unknown state. It is never
     // silently rerun; a user must create a new plan after investigation.
     if (existing.status === "locked" && existing.expiresAt <= input.now) {
-      await db.update(aiIdempotencyRecords).set({ status: "unknown", errorReference: "expired_execution_lock" }).where(eq(aiIdempotencyRecords.id, existing.id));
+      await this.connection.update(aiIdempotencyRecords).set({ status: "unknown", errorReference: "expired_execution_lock" }).where(eq(aiIdempotencyRecords.id, existing.id));
     }
     return { kind: "in_progress" };
   }
 
   async completeIdempotency(input: { plan: ExecutionPlanRecord; result: ExecutionCommandResult; now: Date }): Promise<void> {
-    await db.update(aiIdempotencyRecords).set({ status: "completed", resultReference: input.plan.id, resultSummary: input.result as any, completedAt: input.now }).where(and(
+    await this.connection.update(aiIdempotencyRecords).set({ status: "completed", resultReference: input.plan.id, resultSummary: input.result as any, completedAt: input.now }).where(and(
       eq(aiIdempotencyRecords.orgId, input.plan.organizationId), eq(aiIdempotencyRecords.actorUserId, input.plan.userId),
       eq(aiIdempotencyRecords.commandName, input.plan.commandName), eq(aiIdempotencyRecords.commandVersion, input.plan.commandVersion), eq(aiIdempotencyRecords.idempotencyKey, input.plan.idempotencyKey),
     ));
   }
 
   async recordAudit(input: { planId: string; correlationId: string; event: string; detail?: string }): Promise<void> {
-    const [plan] = await db.select({ orgId: aiExecutionPlans.orgId, userId: aiExecutionPlans.userId, conversationId: aiExecutionPlans.conversationId, turnId: aiExecutionPlans.turnId })
+    const [plan] = await this.connection.select({ orgId: aiExecutionPlans.orgId, userId: aiExecutionPlans.userId, conversationId: aiExecutionPlans.conversationId, turnId: aiExecutionPlans.turnId })
       .from(aiExecutionPlans).where(eq(aiExecutionPlans.id, input.planId)).limit(1);
     if (!plan) return;
-    await db.insert(aiAuditEvents).values({
+    await this.connection.insert(aiAuditEvents).values({
       orgId: plan.orgId, actorUserId: plan.userId, conversationId: plan.conversationId, turnId: plan.turnId ?? null,
       eventType: input.event, status: "recorded", correlationId: input.correlationId,
       metadata: { planId: input.planId, detail: input.detail ?? null },
@@ -209,15 +210,15 @@ export class DrizzleAssistantExecutionRepository implements ExecutionPlanReposit
   }
 
   async recordSteps(input: { planId: string; steps: readonly ExecutionStepResult[] }): Promise<void> {
-    const [plan] = await db.select({ orgId: aiExecutionPlans.orgId }).from(aiExecutionPlans).where(eq(aiExecutionPlans.id, input.planId)).limit(1);
+    const [plan] = await this.connection.select({ orgId: aiExecutionPlans.orgId }).from(aiExecutionPlans).where(eq(aiExecutionPlans.id, input.planId)).limit(1);
     if (!plan) return;
     if (!input.steps.length) return;
     const steps: Array<typeof aiExecutionSteps.$inferInsert> = input.steps.map((step, index) => ({
-      orgId: plan.orgId, planId: input.planId, sequence: index + 1, commandName: step.commandName, commandVersion: "v1",
+      orgId: plan.orgId, planId: input.planId, sequence: index + 1, commandName: step.commandName, commandVersion: step.commandVersion ?? "v1",
       status: step.status === "succeeded" ? "succeeded" : step.status === "failed" ? "failed" : "skipped",
       resultSummary: { summary: step.summary }, ...(step.status === "failed" ? { errorCode: "command_step_failed" } : {}),
       domainAuditReferences: step.domainAuditReference ? [step.domainAuditReference] : [], completedAt: new Date(),
     }));
-    await db.insert(aiExecutionSteps).values(steps).onConflictDoNothing();
+    await this.connection.insert(aiExecutionSteps).values(steps).onConflictDoNothing();
   }
 }

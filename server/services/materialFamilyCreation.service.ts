@@ -39,8 +39,8 @@ export class MaterialFamilyCreationService {
       eq(materialVariantValues.materialId, materialId),
     ));
   }
-  async createFamily(input: { organizationId: string; name: string; description?: string | null; dimensions: readonly MaterialFamilyInitialDimension[] }) {
-    return db.transaction(async (tx) => {
+  async createFamily(input: { organizationId: string; name: string; description?: string | null; dimensions: readonly MaterialFamilyInitialDimension[] }, executor?: Parameters<Parameters<typeof db.transaction>[0]>[0]) {
+    const create = async (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
       const [family] = await tx.insert(materialFamilies).values({
         organizationId: input.organizationId,
         name: input.name,
@@ -57,14 +57,15 @@ export class MaterialFamilyCreationService {
         }));
       }
       return { ...family, dimensions, variants: [] };
-    });
+    };
+    return executor ? create(executor) : db.transaction(create);
   }
 
   /** One concrete variant is atomic: the Material insert and its Family
    * assignment/values share a transaction. Multi-variant callers deliberately
    * invoke this once per variant so completed siblings remain recoverable. */
-  async createVariant(input: { organizationId: string; familyId: string; material: unknown; values: readonly MaterialFamilyAssignmentValue[] }) {
-    return db.transaction(async (tx) => {
+  async createVariant(input: { organizationId: string; familyId: string; material: unknown; values: readonly MaterialFamilyAssignmentValue[] }, executor?: Parameters<Parameters<typeof db.transaction>[0]>[0]) {
+    const create = async (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
       const materialInput = insertMaterialSchema.parse({ ...(input.material as Record<string, unknown>), materialFamilyId: null });
       if (materialInput.preferredVendorId) {
         const [vendor] = await tx.select({ id: vendors.id }).from(vendors).where(and(
@@ -91,7 +92,8 @@ export class MaterialFamilyCreationService {
         ? await new InventoryRepository(tx).replaceProductsForMaterial(input.organizationId, creation.material.id, linkedProductIds)
         : { linkedProductIds: [], ignoredProductIds: [] };
       return { material: assignment.material, variantValues: assignment.variantValues, ...productLinks };
-    });
+    };
+    return executor ? create(executor) : db.transaction(create);
   }
 }
 

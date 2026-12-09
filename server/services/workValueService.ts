@@ -33,8 +33,9 @@ export async function getWorkValuePage(organizationId: string, filters: WorkValu
   if (filters.status !== "complete_not_sent") {
     const matching = filterActiveWorkValueRows(activeRows, filters, now, timezone);
     const filtered = centsSummary(matching);
-    const offset = (filters.page - 1) * PAGE_SIZE;
-    return { summary, rows: matching.slice(offset, offset + PAGE_SIZE), filtered, pagination: { page: filters.page, pageSize: PAGE_SIZE, totalPages: Math.max(1, Math.ceil(filtered.count / PAGE_SIZE)) } };
+    const pageSize = filters.limit ?? PAGE_SIZE;
+    const offset = (filters.page - 1) * pageSize;
+    return { summary, rows: matching.slice(offset, offset + pageSize), filtered, pagination: { page: filters.page, pageSize, totalPages: Math.max(1, Math.ceil(filtered.count / pageSize)) } };
   }
 
   const { from, toExclusive } = workValueDueWindow(filters, now, timezone);

@@ -1,13 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isPurchasingCommand } from "@shared/purchasingAssistantCommands";
+import { isNativeBrowserRoute } from '@shared/nativeBrowserRoutes';
 import { apiRequest, ApiRequestError } from "@/lib/queryClient";
+import { invalidateFulfillment } from "./useFulfillment";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
 import type { AssistantExecutionPlan } from "@shared/assistantContracts";
+import type { AssistantTurnRequest } from "@shared/assistantContracts";
 import type {
   AssistantCapabilities,
   AssistantContextEnvelope,
   AssistantConversationDetail,
   AssistantConversationSummary,
-  AssistantReportResolutionSelectionResponse,
 } from "@/features/assistant/types";
 
 const capabilitiesKey = ["/api/assistant/capabilities"] as const;
@@ -22,6 +25,11 @@ export function assistantTurnFailureMessage(error: unknown): string {
     if (error.code === "conversation_not_found") return `This conversation is no longer available. Your message is preserved; retry to start a new conversation.${reference}`;
     if (error.code === "request_id_conflict") return `This request was already used for another message. Your draft is preserved; refresh the conversation before retrying.${reference}`;
     if (error.code === "context_invalid") return `The page context was rejected. Refresh the page and try again.${reference}`;
+    if (error.code === "new_chat_required") return `This conversation is available for review only. Copy your draft, start a New chat, and reattach any files there.${reference}`;
+    if (error.code === "turn_busy") return `Another turn is in progress. Wait for it to finish before retrying.${reference}`;
+    if (error.code === "turn_stale") return `The conversation changed. Review the latest messages before sending your draft again.${reference}`;
+    if (error.code === "history_forbidden") return `Your access to this history has changed. Start a New chat or contact your administrator.${reference}`;
+    if (error.code === "reservation_unavailable" || error.code === "replay_unavailable") return `The assistant could not safely start this turn. Check the conversation before retrying; contact support if this continues.${reference}`;
     if (error.status === 401 || error.status === 403) return `Your session cannot send this turn. Sign in again or check access.${reference}`;
     if (error.status >= 500) return `The assistant request failed on the server. Retry after checking the conversation.${reference}`;
     return `The assistant rejected this request (HTTP ${error.status}).${reference}`;
@@ -75,9 +83,11 @@ export function useAssistantConversation(conversationId: string | null, enabled:
   return useQuery({
     queryKey: [...conversationsKey, conversationId],
     enabled: enabled && Boolean(conversationId),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
     retry: false,
-    queryFn: async (): Promise<AssistantConversationDetail> => {
-      const response = await apiRequest("GET", `/api/assistant/conversations/${conversationId}`);
+    queryFn: async ({ signal }): Promise<AssistantConversationDetail> => {
+      const response = await apiRequest("GET", `/api/assistant/conversations/${conversationId}`, undefined, { signal });
       return unwrap<AssistantConversationDetail>(await response.json());
     },
   });
@@ -101,9 +111,17 @@ export function useCreateAssistantConversation() {
   return useMutation({
     mutationFn: async (): Promise<AssistantConversationDetail> => {
       const response = await apiRequest("POST", "/api/assistant/conversations", {});
-      return unwrap<AssistantConversationDetail>(await response.json());
+      const conversation = unwrap<AssistantConversationDetail>(await response.json());
+      return conversation;
     },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: conversationsKey }),
+    onSuccess: ({ messages: _messages, ...summary }) => {
+      const activeList = [...conversationsKey, "active"];
+      queryClient.setQueryData<AssistantConversationSummary[]>(activeList, (rows = []) => [
+        summary, ...rows.filter(row => row.id !== summary.id),
+      ]);
+      // Selection and the composer need the confirmed ID, not a refreshed sidebar.
+      void queryClient.invalidateQueries({ queryKey: activeList, exact: true });
+    },
   });
 }
 
@@ -168,94 +186,36 @@ export function useArchiveAssistantConversations() {
 export function useSendAssistantTurn() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({ conversationId, message, context, signal, clientRequestId, attachmentIds }: {
+    mutationFn: async ({ conversationId, message, context, signal, clientRequestId, attachmentIds, attachmentAction }: {
       conversationId: string;
       message: string;
       context: AssistantContextEnvelope;
       signal?: AbortSignal;
       clientRequestId?: string;
       attachmentIds?: string[];
+      attachmentAction?: AssistantTurnRequest['attachmentAction'];
+      onSaved?: () => void;
     }) => {
-      const response = await apiRequest("POST", `/api/assistant/conversations/${conversationId}/turns`, assistantTurnRequestBody(message, context, clientRequestId, attachmentIds), { signal });
+      const response = await apiRequest("POST", `/api/assistant/conversations/${conversationId}/turns`, assistantTurnRequestBody(message, context, clientRequestId, attachmentIds, attachmentAction), { signal });
       return response.json();
     },
-    onSettled: (_result, _error, variables) => {
-      queryClient.invalidateQueries({ queryKey: conversationsKey });
-      queryClient.invalidateQueries({ queryKey: [...conversationsKey, variables.conversationId] });
-    },
-  });
-}
-
-/** Submits canonical PBV2 IDs to the server-bound pending order session. */
-export function useSubmitAssistantOrderOptionSelections() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async ({ conversationId, orderIntakeSessionId, expectedIntakeVersion, lineIndex, productId, pbv2TreeVersionId, selections, useRemainingDefaults, context }: {
-      conversationId: string;
-      orderIntakeSessionId: string;
-      expectedIntakeVersion: string;
-      lineIndex?: number;
-      productId: string;
-      pbv2TreeVersionId: string;
-      selections: Array<{ nodeId: string; valueId: string }>;
-      useRemainingDefaults: boolean;
-      context: AssistantContextEnvelope;
-    }) => {
-      const response = await apiRequest("POST", `/api/assistant/conversations/${encodeURIComponent(conversationId)}/order-option-selections/${encodeURIComponent(orderIntakeSessionId)}`, { expectedIntakeVersion, lineIndex, productId, pbv2TreeVersionId, selections, useRemainingDefaults, context });
-      return response.json();
-    },
-    onSuccess: (_result, variables) => {
-      queryClient.invalidateQueries({ queryKey: conversationsKey });
-      queryClient.invalidateQueries({ queryKey: [...conversationsKey, variables.conversationId] });
+    onSettled: async (result, _error, variables) => {
+      if (result) variables.onSaved?.();
+      // Do not invalidate the parent prefix: it includes detail and plans, and
+      // a second invalidation can cancel and restart their authorization reads.
+      void queryClient.invalidateQueries({ queryKey: [...conversationsKey, 'active'], exact: true });
+      void queryClient.invalidateQueries({ queryKey: [...conversationsKey, variables.conversationId, 'plans'], exact: true });
+      if (result) await queryClient.invalidateQueries({ queryKey: [...conversationsKey, variables.conversationId], exact: true });
+      else void queryClient.invalidateQueries({ queryKey: [...conversationsKey, variables.conversationId], exact: true });
     },
   });
 }
 
 /** The assistant turn body deliberately keeps all internal whitespace intact;
  * Markdown tables and CSV-style messages depend on their original newlines. */
-export function assistantTurnRequestBody(message: string, context: AssistantContextEnvelope, clientRequestId?: string, attachmentIds: string[] = []) {
+export function assistantTurnRequestBody(message: string, context: AssistantContextEnvelope, clientRequestId?: string, attachmentIds: string[] = [], attachmentAction?: AssistantTurnRequest['attachmentAction']) {
   if (message.length > ASSISTANT_MESSAGE_MAX_CONTENT_CHARS) throw new ApiRequestError(ASSISTANT_MESSAGE_TOO_LONG_MESSAGE, 400, "message_too_long", null);
-  return { message, context, attachmentIds, ...(clientRequestId ? { clientRequestId } : {}) };
-}
-
-/** Selects an opaque candidate from a server-persisted report-resolution set.
- * No company ID, report arguments, or plan data ever crosses this boundary. */
-export function useSelectAssistantReportResolution() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async ({
-      resolutionId,
-      candidateId,
-      expectedVersion,
-    }: {
-      resolutionId: string;
-      candidateId: string;
-      expectedVersion: number;
-    }): Promise<AssistantReportResolutionSelectionResponse> => {
-      const response = await apiRequest("POST", `/api/assistant/report-resolutions/${encodeURIComponent(resolutionId)}/select`, {
-        candidateId,
-        expectedVersion,
-      });
-      return unwrap<AssistantReportResolutionSelectionResponse>(await response.json());
-    },
-    onSuccess: (_result, variables) => {
-      queryClient.invalidateQueries({ queryKey: conversationsKey });
-      // The route is conversation-scoped server-side, so broadly invalidating
-      // assistant conversation details also covers refresh/reopen state.
-      queryClient.invalidateQueries({ queryKey: ["/api/assistant/conversations"] });
-    },
-  });
-}
-
-export function useCancelAssistantReportResolution() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async ({ resolutionId, expectedVersion }: { resolutionId: string; expectedVersion: number }) => {
-      const response = await apiRequest("POST", `/api/assistant/report-resolutions/${encodeURIComponent(resolutionId)}/cancel`, { expectedVersion });
-      return response.json();
-    },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: conversationsKey }),
-  });
+  return { message, context, attachmentIds, ...(attachmentAction && {attachmentAction}), ...(clientRequestId ? { clientRequestId } : {}) };
 }
 
 /**
@@ -302,24 +262,11 @@ export function useCreateAssistantExecutionPlan() {
   });
 }
 
-/** Applies an opaque canonical Product Intent interaction. The browser sends
- * only the action ID (and an explicitly typed rename value when required). */
-export function useCanonicalProductIntentInteraction() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async ({ conversationId, proposalId, action, actionId, newProductName }: { conversationId: string; proposalId: string; action: "accept_recommendation" | "dismiss_recommendation" | "apply_candidate"; actionId: string; newProductName?: string }) => {
-      const response = await apiRequest("POST", `/api/assistant/conversations/${encodeURIComponent(conversationId)}/product-intent-interactions`, { proposalId, action, actionId, ...(newProductName ? { newProductName } : {}) });
-      return unwrap<{ card?: unknown; cards?: unknown[]; turnId?: string; navigation?: { href: string; abandon: boolean; cloneProductId?: string } }>(await response.json());
-    },
-    onSuccess: () => { queryClient.invalidateQueries({ queryKey: conversationsKey }); },
-  });
-}
-
 /**
  * The only production confirmation UI path. It posts an opaque, server-issued
  * token to the plan-bound confirmation endpoint; chat text is never involved.
  */
-export function useConfirmAssistantQuoteInternalNote() {
+export function useConfirmAssistantQuoteInternalNote(onPrivateLink?: (url: string) => void) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async ({
@@ -327,20 +274,34 @@ export function useConfirmAssistantQuoteInternalNote() {
       expectedPlanVersion,
       confirmationToken,
       context,
+      humanChallenge,
     }: {
       planId: string;
       expectedPlanVersion: number;
       confirmationToken: string;
       context: AssistantContextEnvelope;
+      humanChallenge?: string;
     }): Promise<{ plan?: unknown; result?: unknown }> => {
       const response = await apiRequest("POST", `/api/assistant/plans/${encodeURIComponent(planId)}/confirmations`, {
         expectedPlanVersion,
         confirmationToken,
         context,
+        ...(humanChallenge && {humanChallenge}),
       });
-      return unwrap<{ plan?: unknown; result?: unknown }>(await response.json());
+      const data = unwrap<{ plan?: unknown; result?: unknown; staffDelivery?: { url?: unknown }; ownerInvite?:unknown; browserDelivery?: {route?:unknown} }>(await response.json());
+      if (isNativeBrowserRoute(data.browserDelivery?.route)) window.location.assign(data.browserDelivery.route);
+      const url = data.staffDelivery?.url;
+      if (typeof url === 'string' && /^\/shared\/reports\/[A-Za-z0-9_-]{43}$/.test(url)) onPrivateLink?.(url);
+      if (typeof data.ownerInvite === 'string' && /^\/accept-invite\?token=[a-f0-9]{64}$/.test(data.ownerInvite)) onPrivateLink?.(data.ownerInvite);
+      // Mutation cache and persisted workspace plan contain only the receipt.
+      return { plan: data.plan, result: data.result };
     },
-    onSuccess: () => {
+    onSuccess: ({ plan, result }, { context }) => {
+      if (result && plan && typeof plan === "object" && "action" in plan && isPurchasingCommand(plan.action)) {
+        void queryClient.invalidateQueries({queryKey:["/api/purchase-orders"]});
+      } else if (result && plan && typeof plan === "object" && "action" in plan && (plan.action === "fulfillment.adjust_physical_readiness" || plan.action === "production.complete_job" || plan.action === "production.intake_line_items")) {
+        invalidateFulfillment(queryClient, context.entityType === "order" ? context.entityId ?? undefined : undefined);
+      }
       queryClient.invalidateQueries({ queryKey: conversationsKey });
     },
   });

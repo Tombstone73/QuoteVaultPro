@@ -1,4 +1,5 @@
 import { isEpsArtwork, isVectorArtwork, artworkPreviewMessage } from '@shared/artworkPreview';
+import { quoteFileAccess } from '@shared/quoteFileAccess';
 import { useState, useRef, useEffect, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { usePageVisible } from "@/hooks/usePageVisible";
@@ -842,7 +843,16 @@ export function LineItemAttachmentsPanel({
   // Canonical artwork rows use the same record identity and original-download
   // resolver as AttachmentViewerDialog. The relationship proxy remains only
   // for legacy rows that do not have a canonical file record.
+  const openQuoteReference = (file: LineItemAttachment) => {
+    if (parentType !== 'quote') return false;
+    const { referenceUrl } = quoteFileAccess(file);
+    if (!referenceUrl) return false;
+    window.open(referenceUrl, '_blank', 'noopener,noreferrer');
+    return true;
+  };
+  const previewFile = (index:number) => { if (attachments[index] && !openQuoteReference(attachments[index])) setPreviewIndex(index); };
   const handleDownloadFile = async (file: LineItemAttachment) => {
+    if (openQuoteReference(file)) return;
     if (!filesApiPath) return;
 
     const originalName = (parentType === "order" && file.displayFilename) || file.originalFilename || file.fileName;
@@ -1048,7 +1058,7 @@ export function LineItemAttachmentsPanel({
           )}
           {!orderWorkspace && attachments.length === 1 && !isExpanded && (
             <>
-              <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setPreviewIndex(0)}>
+              <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => previewFile(0)}>
                 <Eye className="mr-1 h-3.5 w-3.5" /> Preview
               </Button>
               <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => void handleDownloadFile(attachments[0])}>
@@ -1087,7 +1097,7 @@ export function LineItemAttachmentsPanel({
 
         {orderWorkspace && primaryAttachment && !isExpanded ? (
           <div className="mt-2 flex items-start gap-2.5" data-testid="order-artwork-summary">
-            <button type="button" className="relative flex h-20 w-16 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border/60 bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setPreviewIndex(attachments.indexOf(primaryAttachment))} aria-label={`Preview ${primaryArtworkName}`}>
+            <button type="button" className="relative flex h-20 w-16 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border/60 bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => previewFile(attachments.indexOf(primaryAttachment))} aria-label={`Preview ${primaryArtworkName}`}>
               <FileText className="absolute h-6 w-6 text-muted-foreground" />
               {primaryArtworkThumbnailUrl ? <img src={primaryArtworkThumbnailUrl} alt={primaryArtworkName ?? "Artwork"} className="relative h-full w-full object-contain" onError={(event) => { event.currentTarget.style.display = "none"; }} /> : null}
             </button>
@@ -1102,7 +1112,7 @@ export function LineItemAttachmentsPanel({
                 {artworkRoleStatuses[primaryAttachment.id] === 'failed' && <button type="button" className="text-xs underline" onClick={() => void updateArtworkAllocation(primaryAttachment, { role: artworkRoleDrafts[primaryAttachment.id] ?? 'artwork', productionQuantity: artworkRoleDrafts[primaryAttachment.id] === 'reference' ? null : primaryAttachment.productionQuantity ?? null, productionGroupId: artworkRoleDrafts[primaryAttachment.id] === 'reference' ? null : primaryAttachment.productionGroupId ?? null })}>Retry</button>}
               </label> : null}
               <div className="flex flex-wrap gap-1">
-                <Button type="button" variant="outline" size="sm" className="h-8 px-2" onClick={() => setPreviewIndex(attachments.indexOf(primaryAttachment))}><Eye className="mr-1 h-3.5 w-3.5" />Preview</Button>
+                <Button type="button" variant="outline" size="sm" className="h-8 px-2" onClick={() => previewFile(attachments.indexOf(primaryAttachment))}><Eye className="mr-1 h-3.5 w-3.5" />Preview</Button>
                 <Button type="button" variant="outline" size="sm" className="h-8 px-2" onClick={() => void handleDownloadFile(primaryAttachment)}><Download className="mr-1 h-3.5 w-3.5" />Download</Button>
               </div>
               {!primaryArtworkThumbnailUrl && isVectorArtwork(primaryAttachment.fileName, primaryAttachment.mimeType) ? <p className="text-xs text-muted-foreground">{artworkPreviewMessage(primaryAttachment.thumbStatus, primaryAttachment.thumbError)}</p> : null}
@@ -1458,7 +1468,7 @@ export function LineItemAttachmentsPanel({
                 const isPending = !isEpsArtwork(file.fileName, file.mimeType) && !isAttachmentSettled(file as any);
                 const pageCount = getPdfPageCount(file);
                 const showPageCount = isPdf && pageCount !== null && pageCount > 1;
-                const openPreview = () => setPreviewIndex(fileIndex);
+                const openPreview = () => previewFile(fileIndex);
                 
                 return (
                   <div key={file.id} className="min-w-0 rounded-md border border-border/40 bg-muted/10 p-1.5">

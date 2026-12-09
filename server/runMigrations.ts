@@ -340,6 +340,7 @@ const RELEASE_CHECKS: ReleaseCheck[] = [
   { type: "index_exists", index: "purchase_orders_org_po_number_unique", label: "purchase_orders_org_po_number_unique index" },
   { type: "column_exists", table: "purchase_orders", column: "related_order_id", label: "purchase_orders.related_order_id" },
   { type: "column_exists", table: "purchase_orders", column: "actual_costs", label: "purchase_orders.actual_costs" },
+  { type: "column_exists", table: "purchase_orders", column: "expected_tax_provisional", label: "purchase_orders.expected_tax_provisional" },
   { type: "column_exists", table: "purchase_order_revisions", column: "snapshot", label: "purchase_order_revisions.snapshot" },
   { type: "index_exists", index: "purchase_orders_related_order_id_idx", label: "purchase_orders_related_order_id_idx index" },
   { type: "table_exists", table: "printer_profiles", label: "printer_profiles table" },

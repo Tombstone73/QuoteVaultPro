@@ -25,6 +25,7 @@ import { SHIELD_LOGO_SRC } from "@/lib/branding";
 import { filterNavByRole, NAV_CONFIG, type NavItemConfig, type NavSectionConfig } from "@/lib/titanNavigation";
 import { apiFetch } from "@/lib/queryClient";
 import { buildBadgeCounts, type OperationalSummaryBadgeData } from "@/lib/navBadgeCounts";
+import { operationalBadgeEventMode } from "@/lib/operationalBadgeEvents";
 
 export { filterNavByRole, NAV_CONFIG };
 export type { NavItemConfig, NavSectionConfig };
@@ -219,21 +220,27 @@ export function TitanSidebarNav({ isCollapsed = false, onToggleCollapse, mobile 
 
   // Approvals badge (legacy single-item query — kept as separate query per existing pattern)
   const approvalsQuery = useQuery({
-    queryKey: ["/api/quotes/pending-approvals", "count", activeOrgId],
+    queryKey: operationalBadgeEventMode ? ["operational-sidebar-approvals", activeOrgId] : ["/api/quotes/pending-approvals", "count", activeOrgId],
     queryFn: async () => {
       const res = await apiFetch("/api/quotes/pending-approvals/count");
       if (!res.ok) throw new Error(`Approval count request failed: ${res.status}`);
       return res.json() as Promise<{ count: number }>;
     },
-    enabled: showBadges && Boolean(activeOrgId) && isApprover && requireApproval,
+    enabled: !operationalBadgeEventMode && showBadges && Boolean(activeOrgId) && isApprover && requireApproval,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
     refetchInterval: false,
   });
 
+  const badgeStreamState = useQuery<boolean>({
+    queryKey: ["operational-sidebar-stale", activeOrgId],
+    enabled: false,
+    initialData: false,
+  });
+
   // Operational summary — single payload for all other sidebar badges
   const summaryQuery = useQuery({
-    queryKey: ["/api/operational-summary", activeOrgId],
+    queryKey: operationalBadgeEventMode ? ["operational-sidebar-badges", activeOrgId] : ["/api/operational-summary", activeOrgId],
     queryFn: async () => {
       const res = await apiFetch("/api/operational-summary");
       if (!res.ok) throw new Error(`Operational counts request failed: ${res.status}`);
@@ -241,12 +248,12 @@ export function TitanSidebarNav({ isCollapsed = false, onToggleCollapse, mobile 
       if (!json.success || !json.data) throw new Error("Operational counts response is unavailable");
       return json.data as OperationalSummaryBadgeData;
     },
-    enabled: showBadges && Boolean(activeOrgId),
+    enabled: !operationalBadgeEventMode && showBadges && Boolean(activeOrgId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
     // Refresh counts every 2 minutes in the background — lightweight count queries,
     // stays within the 5-minute React Query cache TTL window.
-    refetchInterval: showBadges && automaticPollingAllowed ? 120_000 : false,
+    refetchInterval: !operationalBadgeEventMode && showBadges && automaticPollingAllowed ? 120_000 : false,
   });
 
   const badgeCounts = buildBadgeCounts(
@@ -301,6 +308,11 @@ export function TitanSidebarNav({ isCollapsed = false, onToggleCollapse, mobile 
         isCollapsed ? "w-16" : "w-64"
       )}
     >
+      {operationalBadgeEventMode && showBadges && badgeStreamState.data === true && (
+        <div role="status" className="px-3 py-1 text-xs text-muted-foreground">
+          Badge counts reconnecting…
+        </div>
+      )}
       {/* Logo / Brand - ALWAYS rendered with consistent toggle location */}
       <div className={cn(
         "flex shrink-0 items-center border-b border-titan-border-subtle px-3 py-3",

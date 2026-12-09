@@ -36,7 +36,7 @@ test("after Design completion a missing current approval blocks production", asy
 });
 test("existing Design completion route synchronizes required proof in its transaction", () => {
   const source = readFileSync("server/routes/design.routes.ts", "utf8");
-  const completion = source.slice(source.indexOf('"/api/design/line-item/:lineItemId/complete"'));
+  const completion = source.slice(source.indexOf('const complete = designAction('));
   expect(completion).toContain("await completeLineItemDesign(tx");
   expect(completion).toContain('completed.toState === "awaiting_proof_approval"');
   expect(completion).toContain("await autoSyncCanonicalProofForLineItem(tx");

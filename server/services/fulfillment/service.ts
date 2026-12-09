@@ -1,3 +1,4 @@
+import { afterOperationalCommit, recordOperationalDependency, withOperationalEventScope } from '../operationalDependencyEvents';
 import { hasAdminOrOwnerOperationalRole } from "@shared/roleAccess";
 import { canEditFulfillmentHistoryNotes, fulfillmentHistoryNoteSchema } from "@shared/fulfillmentHistoryNote";
 import { administrativeCorrectionPreview, administrativeReopenSchema, validateAdministrativeReopen, ADMINISTRATIVE_FULFILLMENT_REOPENED } from '@shared/administrativeFulfillment';
@@ -5,11 +6,13 @@ import { and, asc, eq, inArray, ne, or, sql } from 'drizzle-orm';
 import { db } from '../../db';
 import { emailService } from '../../emailService';
 import { auditLogs, customers, fulfillmentChecklistItems, fulfillmentEvents, orderLineItems, organizations, orders, pickupTickets, productionJobs, products, shipmentItems, shipmentOrders, shipments } from '@shared/schema';
-import { FulfillmentDashboardRepo, PickupRepo, ShipmentRepo, resolveExistingActorUserId } from './repository';
+import { FulfillmentDashboardRepo, PickupRepo, ShipmentRepo, remainingPackageAllocations, resolveExistingActorUserId, stageFulfillmentQueue } from './repository';
+import { inheritedShipmentCarrier } from '@shared/shippingCarrier';
+import { planPackageTracking } from './packageTracking';
 import { FulfillmentHttpError } from './types';
 import { isCanceledOrder } from '@shared/operationalState';
 import { isFulfillmentQueueEligibleOrder } from './eligibility';
-import { billingInvoiceAutomationService, type BillingInvoiceAutomationResult } from '../billingInvoiceAutomation';
+import { BillingInvoiceAutomationService, billingInvoiceAutomationService, type BillingInvoiceAutomationResult } from '../billingInvoiceAutomation';
 import { reconcileOrderAutoCloseFailSoft } from '../orderAutoCloseService';
 import { fulfillmentPackingModeFromSettings, fulfillmentVerificationPolicyFromSettings, shipmentDateValue, type FulfillmentPackingMode, type FulfillmentVerificationPolicy } from '@shared/fulfillmentVerification';
 import { effectiveOrderFulfillmentMethod, type CanonicalOrderFulfillmentMethod } from '@shared/orderFulfillmentMethod';
@@ -46,6 +49,8 @@ export function canRevertFulfillmentStatus(actorOrgRole?: string | null): boolea
 }
 
 export class FulfillmentService {
+  pickupArchiveEvidence(orgId: string, ticketId: string) { return this.dashboardRepo.pickupArchiveEvidence(orgId, ticketId); }
+  recordPickupArchive(orgId: string, ticketId: string, actor: string) { return this.dashboardRepo.recordPickupArchive(orgId, ticketId, actor); }
   async getBulkOrderContext(orgId: string, orderId: string, actorOrgRole: string) {
     const detail = await this.getOrderDetail(orgId, orderId, actorOrgRole);
     const physical = (await this.dashboardRepo.listLineEligibility(orgId, { orderIds: [orderId] })).filter(line => line.projection.requiresFulfillment);
@@ -75,6 +80,7 @@ export class FulfillmentService {
   private readonly dbInstance: typeof db;
   private readonly billingAutomationService: typeof billingInvoiceAutomationService;
   private readonly autoCloseReconciler: typeof reconcileOrderAutoCloseFailSoft;
+  private readonly postCommitOwner?: FulfillmentService;
 
   constructor(deps?: {
     shipmentRepo?: ShipmentRepo;
@@ -83,12 +89,14 @@ export class FulfillmentService {
     dbInstance?: typeof db;
     billingAutomationService?: typeof billingInvoiceAutomationService;
     autoCloseReconciler?: typeof reconcileOrderAutoCloseFailSoft;
+    postCommitOwner?: FulfillmentService;
   }) {
     this.dbInstance = deps?.dbInstance ?? db;
+    this.postCommitOwner = deps?.postCommitOwner;
     this.shipmentRepo = deps?.shipmentRepo ?? new ShipmentRepo(this.dbInstance);
     this.pickupRepo = deps?.pickupRepo ?? new PickupRepo(this.dbInstance);
     this.dashboardRepo = deps?.dashboardRepo ?? new FulfillmentDashboardRepo(this.dbInstance);
-    this.billingAutomationService = deps?.billingAutomationService ?? billingInvoiceAutomationService;
+    this.billingAutomationService = deps?.billingAutomationService ?? (this.postCommitOwner ? new BillingInvoiceAutomationService(this.dbInstance) : billingInvoiceAutomationService);
     this.autoCloseReconciler = deps?.autoCloseReconciler ?? reconcileOrderAutoCloseFailSoft;
   }
 
@@ -136,7 +144,8 @@ export class FulfillmentService {
       throw new FulfillmentHttpError(409, 'Billing reconciliation is available after terminal fulfillment only.', 'FULFILLMENT_NOT_TERMINAL');
     }
     const billing = await this.ensureTerminalBilling({ organizationId: orgId, orderId, trigger: 'picked_up_or_shipped', sourceEvent: 'FULFILLMENT_BILLING_RECONCILILED', actorUserId });
-    await this.reconcileOrderAutoCloseAfterFulfillment(orgId, orderId, actorUserId, 'terminal_fulfillment_billing_reconciliation');
+    const close = (owner:FulfillmentService)=>owner.reconcileOrderAutoCloseAfterFulfillment(orgId,orderId,actorUserId,'terminal_fulfillment_billing_reconciliation');
+    if(this.postCommitOwner) afterOperationalCommit(async()=>{await close(this.postCommitOwner!);}); else await close(this);
     return billing;
   }
 
@@ -311,8 +320,7 @@ export class FulfillmentService {
     ].filter(Boolean).join(' ');
 
     const now = new Date();
-    let notificationDueAt: Date | null = null;
-    const reconciliation = await this.dbInstance.transaction(async (tx) => {
+    const reconciliation = await withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       await lockOrderProductionOverrideLines(tx, orgId, input.orderId);
       const [lockedOrder] = await tx
         .select({ state: orders.state, status: orders.status, canceledAt: orders.canceledAt, fulfillmentStatus: orders.fulfillmentStatus, routingTarget: orders.routingTarget })
@@ -352,11 +360,10 @@ export class FulfillmentService {
       // Recheck under the parent/line locks: concurrent retries must not append
       // another event or audit after the first transaction consumes the work.
       if (result.allocations.length === 0 && !result.completedFulfillmentJobIds?.length && parentComplete) {
-        const completion = await synchronizeCompletedProductionBulletInTransaction(tx, {
+        await synchronizeCompletedProductionBulletInTransaction(tx, {
           organizationId: orgId, orderId: input.orderId, actorUserId: input.actorUserId,
           actorUserName: input.actorUserName, reason: 'Close Job Override completed the Order', source: 'close_job_override',
         });
-        if ('notificationDueAt' in completion) notificationDueAt = completion.notificationDueAt ?? null;
         return { ...result, alreadyCompleted: true };
       }
       const safeActorUserId = await resolveExistingActorUserId(tx, input.actorUserId);
@@ -418,18 +425,16 @@ export class FulfillmentService {
           billingAutomationSuppressed: true,
         },
       } as any);
-      const completion = await synchronizeCompletedProductionBulletInTransaction(tx, {
+      await synchronizeCompletedProductionBulletInTransaction(tx, {
         organizationId: orgId, orderId: input.orderId, actorUserId: input.actorUserId,
         actorUserName: input.actorUserName, reason: 'Close Job Override completed the Order', source: 'close_job_override',
       });
-      if ('notificationDueAt' in completion) notificationDueAt = completion.notificationDueAt ?? null;
+      stageFulfillmentQueue(orgId, input.orderId);
+      if (!['shipped', 'delivered'].includes(String(lockedOrder.fulfillmentStatus ?? '').toLowerCase()))
+        recordOperationalDependency({ organizationId: orgId, entityId: input.orderId,
+          dependencies: ['invoices.ready'], origin: 'staff' });
       return { ...result, alreadyCompleted: false };
-    });
-
-    if (notificationDueAt) {
-      const { wakeBulkInvoiceEmailQueueWorker } = await import('../invoiceBulkEmailQueue.service');
-      wakeBulkInvoiceEmailQueueWorker();
-    }
+    }), { origin: 'staff' });
 
     await this.reconcileOrderAutoCloseAfterFulfillment(orgId, input.orderId, input.actorUserId, 'historical_fulfillment_reconciliation', {
       sourceInvoiceId: input.sourceInvoiceId ?? null,
@@ -552,6 +557,13 @@ export class FulfillmentService {
     return this.getOrderDetail(orgId, orderId);
   }
 
+  async previewReadiness(orgId: string, orderId: string, payload: Parameters<FulfillmentService['adjustReadyQuantities']>[2], actorId: string) {
+    const result = await this.dashboardRepo.adjustReadyQuantitiesInTransaction(this.dbInstance as unknown as Parameters<Parameters<typeof db.transaction>[0]>[0], orgId,
+      orderId, payload.items, actorId, payload.reason, undefined, payload, true);
+    if (!result.ok) throw new FulfillmentHttpError(result.code === 'NOT_FOUND' ? 404 : 409, result.message, result.code);
+    return { orderId, reason: payload.reason, adjustments: result.adjustments ?? [], replayed: !!result.replayed };
+  }
+
   async updatePickupHistoryNote(orgId: string, orderId: string, handoffId: string, note: string, actorUserId?: string | null, actorOrgRole?: string | null) {
     if (!canEditFulfillmentHistoryNotes(actorOrgRole)) {
       throw new FulfillmentHttpError(403, 'Fulfillment note edit permission is required', 'FULFILLMENT_NOTE_FORBIDDEN');
@@ -590,7 +602,7 @@ export class FulfillmentService {
       throw new FulfillmentHttpError(403, 'Owner or Admin authority is required.', 'FULFILLMENT_TERMINAL_REVERSAL_FORBIDDEN');
     }
     const input = administrativeReopenSchema.parse(rawInput);
-    return this.dbInstance.transaction(async tx => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async tx => {
       const [order] = await tx.select().from(orders).where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId))).for('update').limit(1);
       if (!order) throw new FulfillmentHttpError(404, 'Order not found', 'NOT_FOUND');
       await tx.execute(sql`SELECT ${orderLineItems.id} FROM ${orderLineItems} INNER JOIN ${orders} ON ${orders.id} = ${orderLineItems.orderId} WHERE ${orders.organizationId} = ${orgId} AND ${orderLineItems.orderId} = ${orderId} ORDER BY ${orderLineItems.id} FOR UPDATE OF ${orderLineItems}`);
@@ -618,8 +630,9 @@ export class FulfillmentService {
       const service = new FulfillmentService({ dbInstance: tx as any, dashboardRepo: repository });
       await service.reconcileOrderAfterTerminalReversal(orgId, orderId, safeActor, input.reason,
         preview.method === 'pickup' ? 'PICKUP_HANDOFF' : 'SHIPMENT', ticket?.id ?? null, true);
+      stageFulfillmentQueue(orgId, orderId);
       return { orderId, replayed: false };
-    });
+    }), { origin: 'staff' });
   }
 
   private async requireChecklistComplete(orgId: string, orderId: string, target: 'ready_for_pickup' | 'shipped') {
@@ -673,15 +686,28 @@ export class FulfillmentService {
       }
     }
 
-    return ordersForValidation;
+    return { ordersForValidation, lineEligibility };
   }
 
-  async createShipment(orgId: string, payload: {
+  async previewAdministrativeReopen(orgId:string,orderId:string,rawInput:unknown) {
+    const input = administrativeReopenSchema.parse(rawInput);
+    await this.dashboardRepo.assertNoActiveProduction(orgId,orderId,this.dbInstance);
+    const preview = await this.dashboardRepo.getAdministrativeCorrectionPreview(orgId,orderId);
+    try { validateAdministrativeReopen(preview,input); } catch (error) { throw new FulfillmentHttpError(409,(error as Error).message,'STALE_FULFILLMENT_CORRECTION'); }
+    return {orderId,...preview,request:input};
+  }
+
+  async previewVoidDraft(orgId:string,shipmentId:string) {
+    const draft = await this.shipmentRepo.lockDraftShipment(orgId,shipmentId,this.dbInstance,false,false);
+    const saved = await this.shipmentRepo.getShipmentById(orgId,shipmentId);
+    if (!saved || saved.repackSourceId) throw new FulfillmentHttpError(409,'Reopened shipping quantities must remain in the replacement draft.','REPACK_DRAFT_REQUIRED');
+    return {shipmentId, revision:draft.updatedAt.toISOString(), releasedAllocations:saved.items.map(i=>({orderId:i.orderId,lineId:i.orderLineItemId,quantity:i.quantity,packageId:i.packageId})).sort((a,b)=>`${a.lineId}:${a.packageId}`.localeCompare(`${b.lineId}:${b.packageId}`))};
+  }
+
+  private async shipmentDraftTargets(orgId: string, payload: {
     scope: 'SINGLE_ORDER' | 'MULTI_ORDER';
     orderIds: string[];
     primaryOrderId?: string;
-    actorUserId?: string | null;
-    allocateReady?: boolean;
   }) {
     const normalizedOrderIds = Array.from(new Set(payload.orderIds));
 
@@ -689,12 +715,28 @@ export class FulfillmentService {
       throw new FulfillmentHttpError(400, 'SINGLE_ORDER scope requires exactly one orderId', 'INVALID_SCOPE');
     }
 
-    await this.validateCombinedShipmentEligibility(orgId, normalizedOrderIds);
+    const eligible = await this.validateCombinedShipmentEligibility(orgId, normalizedOrderIds);
 
     const primaryOrderId = payload.primaryOrderId || normalizedOrderIds[0];
     if (!normalizedOrderIds.includes(primaryOrderId)) {
       throw new FulfillmentHttpError(400, 'primaryOrderId must be included in orderIds', 'INVALID_PRIMARY_ORDER');
     }
+    return { ...eligible, normalizedOrderIds, primaryOrderId };
+  }
+
+  async previewShipmentDraft(orgId: string, payload: { scope: 'SINGLE_ORDER' | 'MULTI_ORDER'; orderIds: string[]; primaryOrderId?: string }) {
+    const { normalizedOrderIds, primaryOrderId, ordersForValidation, lineEligibility } = await this.shipmentDraftTargets(orgId, payload);
+    const reserved = await this.shipmentRepo.listDraftReservationQuantities(orgId, lineEligibility.map(line => line.id));
+    const carrier = inheritedShipmentCarrier(ordersForValidation.map(order => effectiveOrderFulfillmentMethod(order.shippingMethod) === 'ship' ? order.carrier : null));
+    return { scope: payload.scope, primaryOrderId, orderIds: normalizedOrderIds, initialPackages: 1, ...carrier,
+      shippingContext: await resolveShipmentShippingContext(orgId, normalizedOrderIds, this.dbInstance),
+      allocations: remainingPackageAllocations(lineEligibility, reserved) };
+  }
+
+  async createShipment(orgId: string, payload: {
+    scope: 'SINGLE_ORDER' | 'MULTI_ORDER'; orderIds: string[]; primaryOrderId?: string; actorUserId?: string | null; allocateReady?: boolean;
+  }) {
+    const { normalizedOrderIds, primaryOrderId } = await this.shipmentDraftTargets(orgId, payload);
 
     const allocateReady = payload.allocateReady || await this.getPackingMode(orgId) === 'simple_verified_packing';
     const shipment = await this.dbInstance.transaction(async transaction => {
@@ -885,8 +927,8 @@ export class FulfillmentService {
   }
 
   /** Void single-order drafts and update the Order in one committed transaction. */
-  async changeFulfillmentMethod(orgId: string, orderId: string, targetMethod: CanonicalOrderFulfillmentMethod, actorUserId: string) {
-    return this.dbInstance.transaction(async (tx) => {
+  async changeFulfillmentMethod(orgId: string, orderId: string, targetMethod: CanonicalOrderFulfillmentMethod, actorUserId: string, previewOnly = false) {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       await tx.execute(sql`select id from ${orders} where ${orders.organizationId} = ${orgId} and ${orders.id} = ${orderId} for update`);
       const [order] = await tx.select().from(orders)
         .where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId))).limit(1);
@@ -928,6 +970,8 @@ export class FulfillmentService {
         administrativePickupToShipping: undoAdministrative,
       });
       if (!plan.allowed) throw new FulfillmentHttpError(409, plan.message, plan.code);
+      if (previewOnly) return {orderId,fulfillmentMethod:targetMethod,shippingCents:plan.shippingCents,voidedDraftIds:plan.draftIdsToVoid.slice().sort(),details:{orderId,previousMethod:order.shippingMethod,targetMethod,previousShippingCents:order.shippingCents,shippingCents:plan.shippingCents,
+        drafts:await Promise.all(plan.draftIdsToVoid.slice().sort().map(draftId=>this.previewVoidDraft(orgId,draftId))),ticketStatus:ticket?.status ?? null,administrative:administrative ?? null,orderState:order.state,orderStatus:order.status}};
       if (plan.unchanged) return { orderId, fulfillmentMethod: targetMethod, voidedDraftIds: [] as string[], shippingCents: plan.shippingCents };
       for (const draftId of plan.draftIdsToVoid) {
         const result = await new ShipmentRepo(tx as any).voidShipment(orgId, draftId, actorUserId, tx as any);
@@ -970,10 +1014,14 @@ export class FulfillmentService {
       } else if (pickupToShipping && ticket?.status === 'READY_FOR_PICKUP') {
         await tx.update(orders).set({ fulfillmentStatus: 'pending', updatedAt: new Date().toISOString() })
           .where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId)));
+        if (['shipped', 'delivered'].includes(String(order.fulfillmentStatus ?? '').toLowerCase()))
+          recordOperationalDependency({ organizationId: orgId, entityId: orderId,
+            dependencies: ['invoices.ready'], origin: 'staff' });
       }
+      stageFulfillmentQueue(orgId, orderId);
       return { orderId, fulfillmentMethod: effectiveOrderFulfillmentMethod(updated.shippingMethod),
         voidedDraftIds: plan.draftIdsToVoid, shippingCents: updated.shippingCents };
-    });
+    }), { origin: 'staff' });
   }
   private async getVerificationPolicy(orgId: string): Promise<FulfillmentVerificationPolicy> {
     const [organization] = await this.dbInstance.select({ settings: organizations.settings })
@@ -1084,6 +1132,67 @@ export class FulfillmentService {
     });
   }
 
+  previewDispatch(orgId: string, shipmentId: string) { return this.shipmentRepo.previewDispatch(orgId, shipmentId); }
+  async previewBox(orgId: string, shipmentId: string, payload: Parameters<FulfillmentService['createShipmentPackage']>[2]) {
+    const draft = await this.shipmentRepo.lockDraftShipment(orgId,shipmentId,this.dbInstance,false,false);
+    if (payload.allocateReady && !payload.expectedUpdatedAt || payload.expectedUpdatedAt && draft.updatedAt.toISOString() !== payload.expectedUpdatedAt) throw new FulfillmentHttpError(409,'Reload the draft before allocating a new box.','DRAFT_STALE');
+    const packages = await this.shipmentRepo.listShipmentPackages(orgId,shipmentId);
+    const saved = await this.shipmentRepo.getShipmentById(orgId,shipmentId);
+    const ordinal = (packages[packages.length-1]?.ordinal ?? 0)+1;
+    return {shipmentId, revision:draft.updatedAt.toISOString(), boxCountAfter:packages.length+1, ordinal, packageReference:`${draft.shipmentReference || `SH-${shipmentId.slice(0,8)}`}-P${ordinal}`, requested:payload,
+      allocations: payload.allocateReady && !saved?.repackSourceId ? await this.shipmentRepo.planRemainingPackageAllocations(orgId,shipmentId,'packed_lines') : []};
+  }
+
+  async previewPacking(orgId: string, shipmentId: string, input: Parameters<FulfillmentService['patchShipment']>[2]) {
+    const draft = await this.shipmentRepo.lockDraftShipment(orgId,shipmentId,this.dbInstance,false,false);
+    const saved = await this.shipmentRepo.getShipmentById(orgId,shipmentId);
+    if (!saved) throw new FulfillmentHttpError(404,'Shipment not found','NOT_FOUND');
+    if (!draft.shippingContext) await resolveShipmentShippingContext(orgId,saved.orders.map(o=>o.orderId),this.dbInstance);
+    if (input.expectedUpdatedAt && draft.updatedAt.toISOString() !== input.expectedUpdatedAt) throw new FulfillmentHttpError(409,'Reload this draft.','DRAFT_STALE');
+    if (input.shipDate !== undefined) shipmentDateValue(input.shipDate);
+    if (input.shippingContext) validateShipmentShippingContext(input.shippingContext,saved.orders.map(o=>o.orderId));
+    if (input.packages?.some(p=>!saved.packages.some(s=>s.id===p.id))) throw new FulfillmentHttpError(400,'Unknown draft package.','INVALID_PACKAGE');
+    if (input.shipmentItems) {
+      const result = await this.shipmentRepo.replaceDraftShipmentItems(orgId,shipmentId,input.shipmentItems,undefined,true);
+      if (!result.ok) throw new FulfillmentHttpError(409,result.message,result.code);
+    }
+    let allocations = input.shipmentItems;
+    if (input.initializeAllocations) {
+      const first = await this.shipmentRepo.getPendingInitialPackage(orgId,shipmentId);
+      if (!first || !input.expectedUpdatedAt || !input.clientRequestId || input.shipmentItems) throw new FulfillmentHttpError(409,'Draft cannot initialize allocations.','DRAFT_STALE');
+      allocations = (await this.shipmentRepo.planRemainingPackageAllocations(orgId,shipmentId,'initial')).map(row => ({...row,packageId:first}));
+      if (!allocations.length) throw new FulfillmentHttpError(409,'No ready units to allocate.','QTY_NOT_READY');
+    }
+    return {shipmentId,revision:draft.updatedAt.toISOString(),changes:input,allocations:allocations ?? null,
+      replacesAllocations:allocations !== undefined,previousAllocations:allocations === undefined ? [] : saved.items.map(i=>({lineId:i.orderLineItemId,packageId:i.packageId,quantity:i.quantity})).sort((a,b)=>`${a.lineId}:${a.packageId}`.localeCompare(`${b.lineId}:${b.packageId}`)),
+      expiresSavedRates:input.carrier !== undefined && input.carrier !== draft.carrier};
+  }
+  async previewHandoff(orgId: string, ticketId: string, actorUserId: string, input: Parameters<PickupRepo['recordPartialPickup']>[2]) {
+    const result = await this.pickupRepo.recordPartialPickup(orgId, ticketId, input, actorUserId, true);
+    if (!result.ok) throw new FulfillmentHttpError(result.code === 'NOT_FOUND' ? 404 : 409, result.message, result.code);
+    return result.details ?? { ticketId, replayed: true, handoffId: result.handoff?.id };
+  }
+  async previewReversal(orgId: string, input: Parameters<ShipmentRepo['reverseTerminalFulfillment']>[1]) {
+    const result = await this.shipmentRepo.reverseTerminalFulfillment(orgId, input, true);
+    if (!result.ok) throw new FulfillmentHttpError(result.code === 'NOT_FOUND' ? 404 : 409, result.message, result.code);
+    return result.details ?? { orderId: result.orderId, replayed: true };
+  }
+  async previewPackageTracking(orgId: string, shipmentId: string, input: Omit<Parameters<FulfillmentService['savePackageTracking']>[2], 'actorUserId'>) {
+    const draft = await this.shipmentRepo.lockDraftShipment(orgId, shipmentId, this.dbInstance, true, false);
+    if (draft.updatedAt.toISOString() !== input.expectedUpdatedAt) throw new FulfillmentHttpError(409, 'Reload shipment before editing tracking.', 'DRAFT_STALE');
+    return { shipmentId, expectedUpdatedAt: input.expectedUpdatedAt, changes: await planPackageTracking(this.dbInstance, orgId, shipmentId, input.packages) };
+  }
+
+  async previewChecklist(orgId: string, orderId: string, lineItemId: string, input: Parameters<FulfillmentService['updateChecklistItem']>[3]) {
+    const plan = await this.dashboardRepo.planChecklistItem(orgId, orderId, lineItemId, input);
+    if (!plan.ok) throw new FulfillmentHttpError(plan.code === 'NOT_FOUND' ? 404 : 400, plan.message, plan.code);
+    const rows = await this.dashboardRepo.getChecklistItemsForOrder(orgId, orderId);
+    const current = rows.find(row => row.lineItemId === lineItemId);
+    return { orderId, lineItemId, before: { checked: current?.checked ?? false, quantity: current?.fulfilledQuantity ?? 0, notes: current?.notes ?? null },
+      after: { checked: plan.fulfilledQuantity > 0 && plan.fulfilledQuantity >= plan.lineItem.quantity, quantity: plan.fulfilledQuantity, notes: input.notes ?? null },
+      minimum: plan.minimumVerified, maximum: plan.maxVerifiable };
+  }
+
   async markShipmentShipped(orgId: string, shipmentId: string, actorUserId?: string | null, options: { suppressBillingAutomation?: boolean; clientRequestId?: string; requireProductionComplete?: boolean; expectedUpdatedAt?: string } = {}) {
     const existing = await this.shipmentRepo.getShipmentById(orgId, shipmentId);
     if (!existing) {
@@ -1122,10 +1231,12 @@ export class FulfillmentService {
     const billingAutomationResults: BillingInvoiceAutomationResult[] = [];
     for (const orderId of orderIds) {
       if (!replayed) await this.dashboardRepo.logChecklistVerified(orgId, orderId, actorUserId, { terminalAction: 'SHIPMENT_SHIPPED', shipmentId });
+    }
+    const followUp = async (owner: FulfillmentService) => { for (const orderId of orderIds) {
       // Canonical billing/closure reconciliation is idempotent. Recover it if
       // dispatch committed before a prior request reached its post-commit work.
       if (!options.suppressBillingAutomation && !result.repackSourceId) {
-        billingAutomationResults.push(await this.ensureTerminalBilling({
+        billingAutomationResults.push(await owner.ensureTerminalBilling({
           organizationId: orgId,
           orderId,
           trigger: 'picked_up_or_shipped',
@@ -1133,8 +1244,10 @@ export class FulfillmentService {
           actorUserId,
         }));
       }
-      if (!result.repackSourceId) await this.reconcileOrderAutoCloseAfterFulfillment(orgId, orderId, actorUserId, 'shipment_shipped', { shipmentId });
-    }
+      if (!result.repackSourceId) await owner.reconcileOrderAutoCloseAfterFulfillment(orgId, orderId, actorUserId, 'shipment_shipped', { shipmentId });
+    } };
+    if (this.postCommitOwner) afterOperationalCommit(() => followUp(this.postCommitOwner!));
+    else await followUp(this);
     return { ...(result.shipment as any), ...(replayed ? { replayed: true } : {}), billingAutomation: billingAutomationResults };
   }
 
@@ -1235,11 +1348,12 @@ export class FulfillmentService {
     pickupTicketId: string | null,
     recordAudit: boolean,
   ) {
-    return this.dbInstance.transaction(async (tx) => {
+    return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const [order] = await tx.select({
         id: orders.id,
         state: orders.state,
         status: orders.status,
+        fulfillmentStatus: orders.fulfillmentStatus,
         productionCompletedAt: orders.productionCompletedAt,
       }).from(orders).where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId))).for('no key update').limit(1);
       if (!order) throw new FulfillmentHttpError(404, 'Order not found', 'NOT_FOUND');
@@ -1259,6 +1373,10 @@ export class FulfillmentService {
         ...(!terminal && order.status === OPERATIONALLY_COMPLETE_STATUS ? { status: 'ready_for_shipment', canonicalState: 'ready' } : {}),
         updatedAt: now.toISOString(),
       }).where(and(eq(orders.organizationId, orgId), eq(orders.id, orderId)));
+      if (['shipped', 'delivered'].includes(String(order.fulfillmentStatus ?? '').toLowerCase()) !== terminal)
+        recordOperationalDependency({ organizationId: orgId, entityId: orderId,
+          dependencies: ['invoices.ready'], origin: 'staff' });
+      if (order.state !== (reopeningClosedOrder ? 'production_complete' : order.state)) stageFulfillmentQueue(orgId, orderId);
       if (sourceType === 'PICKUP_HANDOFF' && pickupTicketId) {
         await tx.update(pickupTickets).set({
           status: terminal ? 'PICKED_UP' : 'READY_FOR_PICKUP',
@@ -1277,13 +1395,14 @@ export class FulfillmentService {
           payloadJson: { reason: String(reason || '').trim(), remainingQuantity, fulfilledQuantity, productionComplete, reopenedFromClosed: reopeningClosedOrder },
         });
       }
-    });
+    }), { origin: 'staff' });
   }
 
-  async createOrGetPickupTicket(orgId: string, orderId: string, actorUserId?: string | null) {
-    const [order] = await db
+  async getEligiblePickupOrder(orgId: string, orderId: string) {
+    const [order] = await this.dbInstance
       .select({
         id: orders.id,
+        orderNumber: orders.orderNumber,
         shippingMethod: orders.shippingMethod,
         state: orders.state,
         status: orders.status,
@@ -1301,6 +1420,11 @@ export class FulfillmentService {
       throw new FulfillmentHttpError(400, 'Pickup tickets can only be created for pickup orders', 'MIXED_FULFILLMENT_TYPES');
     }
 
+    return order;
+  }
+
+  async createOrGetPickupTicket(orgId: string, orderId: string, actorUserId?: string | null) {
+    await this.getEligiblePickupOrder(orgId, orderId);
     return this.pickupRepo.createOrGetDraftTicket(orgId, orderId, actorUserId);
   }
 
@@ -1312,7 +1436,7 @@ export class FulfillmentService {
     contactPhone?: string | null;
     overrideProductionComplete?: boolean;
   }, actorUserId?: string | null, actorUserRole?: string | null) {
-    const [ticketWithOrder] = await db
+    const [ticketWithOrder] = await this.dbInstance
       .select({
         ticketId: pickupTickets.id,
         orderId: pickupTickets.orderId,
@@ -1368,7 +1492,8 @@ export class FulfillmentService {
       pickupTicketId: ticket.id,
     });
 
-    const billingAutomation = await this.ensureTerminalBilling({
+    const deliver = async (owner: FulfillmentService) => {
+    const billingAutomation = await owner.ensureTerminalBilling({
       organizationId: orgId,
       orderId: ticketWithOrder.orderId,
       trigger: 'ready_for_pickup_or_ready_to_ship',
@@ -1379,8 +1504,8 @@ export class FulfillmentService {
     // Fail-soft notification attempt.
     if (!notification.toAddress) {
       const errorMessage = 'No pickup contact email found';
-      await this.pickupRepo.updateNotificationFailed(orgId, notification.id, errorMessage);
-      await this.shipmentRepo.insertEvent(orgId, actorUserId || null, 'PICKUP_TICKET', ticket.id, 'NOTIFICATION_FAILED', {
+      await owner.pickupRepo.updateNotificationFailed(orgId, notification.id, errorMessage);
+      await owner.shipmentRepo.insertEvent(orgId, actorUserId || null, 'PICKUP_TICKET', ticket.id, 'NOTIFICATION_FAILED', {
         notificationId: notification.id,
         errorMessage,
       });
@@ -1408,8 +1533,8 @@ export class FulfillmentService {
         ].join(''),
       });
 
-      await this.pickupRepo.updateNotificationSent(orgId, notification.id, providerMessageId);
-      await this.shipmentRepo.insertEvent(orgId, actorUserId || null, 'PICKUP_TICKET', ticket.id, 'NOTIFICATION_SENT', {
+      await owner.pickupRepo.updateNotificationSent(orgId, notification.id, providerMessageId);
+      await owner.shipmentRepo.insertEvent(orgId, actorUserId || null, 'PICKUP_TICKET', ticket.id, 'NOTIFICATION_SENT', {
         notificationId: notification.id,
       });
 
@@ -1423,8 +1548,8 @@ export class FulfillmentService {
       };
     } catch (error: any) {
       const errorMessage = String(error?.message || error || 'Notification failed');
-      await this.pickupRepo.updateNotificationFailed(orgId, notification.id, errorMessage);
-      await this.shipmentRepo.insertEvent(orgId, actorUserId || null, 'PICKUP_TICKET', ticket.id, 'NOTIFICATION_FAILED', {
+      await owner.pickupRepo.updateNotificationFailed(orgId, notification.id, errorMessage);
+      await owner.shipmentRepo.insertEvent(orgId, actorUserId || null, 'PICKUP_TICKET', ticket.id, 'NOTIFICATION_FAILED', {
         notificationId: notification.id,
         errorMessage,
       });
@@ -1439,53 +1564,15 @@ export class FulfillmentService {
         },
       };
     }
+    };
+    if (!this.postCommitOwner) return deliver(this);
+    const response = {ticket,billingAutomation:null,notification:{id:notification.id,status:'PENDING'}};
+    afterOperationalCommit(async()=>{Object.assign(response,await deliver(this.postCommitOwner!));});
+    return response;
   }
 
-  async markPickupPickedUp(orgId: string, ticketId: string, actorUserId?: string | null) {
-    if (ticketId || !ticketId) throw new FulfillmentHttpError(409, 'Use the quantity-aware pickup handoff action; whole-order pickup is no longer permitted.', 'PICKUP_QUANTITY_REQUIRED');
-    const [ticketWithOrder] = await db
-      .select({
-        orderId: pickupTickets.orderId,
-        orderState: orders.state,
-        orderStatus: orders.status,
-        orderCanceledAt: orders.canceledAt,
-        shippingMethod: orders.shippingMethod,
-      })
-      .from(pickupTickets)
-      .innerJoin(orders, eq(orders.id, pickupTickets.orderId))
-      .where(and(eq(pickupTickets.id, ticketId), eq(pickupTickets.organizationId, orgId), eq(orders.organizationId, orgId)))
-      .limit(1);
-
-    if (!ticketWithOrder) throw new FulfillmentHttpError(404, 'Pickup ticket not found', 'NOT_FOUND');
-    if (ticketWithOrder.shippingMethod !== 'pickup') throw new FulfillmentHttpError(409, 'This Order is currently Ship. Pickup cannot be marked picked up.', 'FULFILLMENT_METHOD_MISMATCH');
-    const shippedForOrder = await this.dbInstance.select({ id: shipments.id }).from(shipmentOrders)
-      .innerJoin(shipments, eq(shipments.id, shipmentOrders.shipmentId))
-      .where(and(eq(shipmentOrders.organizationId, orgId), eq(shipmentOrders.orderId, ticketWithOrder.orderId), eq(shipments.organizationId, orgId), eq(shipments.status, 'SHIPPED'))).limit(1);
-    if (shippedForOrder.length) throw new FulfillmentHttpError(409, 'A shipped fulfillment record must be reversed before pickup can be marked picked up.', 'FULFILLMENT_METHOD_TERMINAL');
-    if (isCanceledOrder({
-      state: ticketWithOrder.orderState,
-      status: ticketWithOrder.orderStatus,
-      canceledAt: ticketWithOrder.orderCanceledAt,
-    })) {
-      throw new FulfillmentHttpError(409, 'Cancelled orders cannot advance pickup fulfillment', 'ORDER_CANCELLED');
-    }
-
-    const result = await this.pickupRepo.markPickedUp(orgId, ticketId, actorUserId);
-
-    if (!result.ok) {
-      if (result.code === 'NOT_FOUND') throw new FulfillmentHttpError(404, result.message, result.code);
-      throw new FulfillmentHttpError(400, result.message, result.code);
-    }
-
-    const billingAutomation = await this.ensureTerminalBilling({
-      organizationId: orgId,
-      orderId: ticketWithOrder.orderId,
-      trigger: 'picked_up_or_shipped',
-      sourceEvent: 'PICKUP_PICKED_UP',
-      actorUserId,
-    });
-
-    return { ...(result.ticket as any), billingAutomation };
+  async markPickupPickedUp(_orgId: string, _ticketId: string, _actorUserId?: string | null): Promise<never> {
+    throw new FulfillmentHttpError(409, 'Use the quantity-aware pickup handoff action; whole-order pickup is no longer permitted.', 'PICKUP_QUANTITY_REQUIRED');
   }
 
   async recordPickupHandoff(orgId: string, ticketId: string, payload: {
@@ -1507,9 +1594,12 @@ export class FulfillmentService {
     if (isCanceledOrder(ticketWithOrder)) throw new FulfillmentHttpError(409, 'Cancelled orders cannot advance pickup fulfillment', 'ORDER_CANCELLED');
     const result = await this.pickupRepo.recordPartialPickup(orgId, ticketId, payload, actorUserId);
     if (!result.ok) throw new FulfillmentHttpError(result.code === 'NOT_FOUND' ? 404 : 409, result.message, result.code);
-    const billingAutomation = await this.ensureTerminalBilling({ organizationId: orgId, orderId: ticketWithOrder.orderId,
+    const followUp = async (owner: FulfillmentService) => { const billing = await owner.ensureTerminalBilling({ organizationId: orgId, orderId: ticketWithOrder.orderId,
       trigger: 'picked_up_or_shipped', sourceEvent: 'PICKUP_HANDOFF_RECORDED', actorUserId });
-    await this.reconcileOrderAutoCloseAfterFulfillment(orgId, ticketWithOrder.orderId, actorUserId, 'pickup_handoff_recorded', { ticketId });
+    await owner.reconcileOrderAutoCloseAfterFulfillment(orgId, ticketWithOrder.orderId, actorUserId, 'pickup_handoff_recorded', { ticketId }); return billing; };
+    let billingAutomation: Awaited<ReturnType<typeof followUp>> | null = null;
+    if (this.postCommitOwner) afterOperationalCommit(async () => { await followUp(this.postCommitOwner!); });
+    else billingAutomation = await followUp(this);
     return { ...result, billingAutomation };
   }
 }

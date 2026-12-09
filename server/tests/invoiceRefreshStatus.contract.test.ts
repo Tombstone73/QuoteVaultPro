@@ -11,16 +11,15 @@ describe("invoice refresh-status reconciliation contract", () => {
     expect(route).toContain('app.post("/api/invoices/:id/refresh-status", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : [])');
     expect(route).toContain('const organizationId = getRequestOrganizationId(req);');
     expect(route).toContain('String((rel.invoice as any).organizationId) !== organizationId');
-    expect(route).toContain('await refreshInvoiceStatus(invoiceId);');
+    expect(route).toContain('operations.execute(refreshInvoice.id, staffActorFromRequest(req)');
     expect(route).toContain('withNormalizedInvoiceDisplay(refreshedRel.invoice as any, refreshedRel.payments as any)');
   });
 
-  test("reopens stale paid state from current rollup while preserving draft and void protections", () => {
+  test("reopens stale paid state from current rollup while preserving void protection", () => {
     const invoicesService = source("server/invoicesService.ts");
     const rollup = source("shared/rollups/invoicePaymentRollup.ts");
 
     expect(invoicesService).toContain('getInvoiceFinancialLifecycleStatus');
-    expect(rollup).toContain("if (currentStatus === 'draft') return 'draft';");
     expect(rollup).toContain("if (currentStatus === 'void' || currentStatus === 'voided') return 'void';");
     expect(rollup).toContain("if (paid > 0) return 'partially_paid';");
     expect(rollup).toContain("return 'billed';");

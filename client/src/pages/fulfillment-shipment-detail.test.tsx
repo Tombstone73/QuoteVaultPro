@@ -1,16 +1,26 @@
 import React, { act } from 'react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createRoot } from 'react-dom/client';
 import { Simulate } from 'react-dom/test-utils';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type { UpsPayerView } from '@shared/upsTransportationPayer';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { randomUUID: () => 'shipment-reversal-request' } });
+let mockRequestOrdinal = 0;
+Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { randomUUID: () => `11111111-1111-4111-8111-${String(++mockRequestOrdinal).padStart(12, '0')}` } });
 const destination = { name: 'Receiving Contact', company: 'Destination Company', address1: '123 Saved Street', address2: 'Dock B', city: 'Austin', state: 'TX', postalCode: '78701', country: 'US', phone: '512-555-0100', email: 'receiving@example.test' };
 const sourceSender = { ...destination, name: 'Saved Organization Sender', address1: '456 Sender Street' };
 let documentSource: any = { data: { sender: sourceSender }, isLoading: false };
 const shipment: any = { id: 'shipment-1', status: 'DRAFT', shipmentReference: 'SH-20306-01', packingMode: 'simple_verified_packing', updatedAt: '2026-10-01T12:00:00Z', orders: [{ orderId: 'order-1', orderNumber: '20306', customerName: 'DG Graphics' }], shippingContext: { version: 1, source: 'order', sourceOrderId: 'order-1', destination, blindShipping: false, blindSender: null }, packages: [{ id: 'package-1', packageReference: 'SH-20306-01-P1', ordinal: 1, upsPackagingType: '02' }], items: [{ id: 'allocation-1', orderId: 'order-1', orderLineItemId: 'line-1', quantity: 2, packageId: 'package-1' }], lineAvailability: [{ orderLineItemId: 'line-1', orderedQuantity: 2, readyQuantity: 2, shippedQuantity: 0, remainingQuantity: 2, reservedHere: 2, reservedElsewhere: 0 }], events: [] };
 const initialShipment = JSON.parse(JSON.stringify(shipment));
 let upsMode: 'test' | 'live' = 'live';
+let upsPayer: UpsPayerView = { mode: 'company' };
+const saveUpsPayer = jest.fn(async (_path: string, init?: RequestInit): Promise<UpsPayerView> => {
+  const submitted = JSON.parse(String(init?.body));
+  upsPayer = submitted.mode === 'company' ? { mode: 'company' } : {
+    mode: submitted.mode, accountLast4: submitted.accountNumber.slice(-4), country: submitted.country, postalCode: submitted.postalCode,
+  };
+  return upsPayer;
+});
 let upsHistory: unknown[] = [];
 let fulfillment: any = { lineItems: [{ id: 'line-1', productName: 'Magnetic', size: '24 x 18 in', materialName: 'Magnet', optionSummary: ['Rounded corners'], production: { productionRequired: true, productionCompleteQuantity: 0, orderedQuantity: 2, remainingQuantity: 2 }, artwork: [] }] };
 let fulfillmentByOrder: Record<string, any> = {};
@@ -57,6 +67,7 @@ const exampleCustomerCharge = {
 };
 let shippingCharges: Array<Record<string, unknown>> = [];
 const readyCall = jest.fn(async (_path: string, _init?: RequestInit) => ({ success: true }));
+const mockReadFulfillment = jest.fn(async (id: string) => fulfillmentByOrder[id] ?? fulfillment);
 const upsVerifyCall = jest.fn(async (_path: string, _init?: RequestInit) => ({ status: 'suggested', message: 'UPS suggests a correction.',
   normalized: destination, candidates: [{ ...destination, address1: '123 SAVED ST', postalCode: '78701-1234' }] }));
 jest.mock('react-router-dom', () => ({ useLocation: () => location, useParams: () => ({ shipmentId: 'shipment-1' }) }));
@@ -74,7 +85,7 @@ jest.mock('@/hooks/useFulfillment', () => ({
       : path.endsWith('/ready-quantities') ? readyCall(path, init)
       : path.endsWith('/ups-customer-charge') ? upsChargeCall(path, init)
         : path.endsWith('/ups-labels/purchase') ? upsPurchaseCall(path, init)
-          : path.endsWith('/ups-payer') ? Promise.resolve({ mode: 'company' })
+          : path.endsWith('/ups-payer') ? (init?.method === 'PATCH' ? saveUpsPayer(path, init) : Promise.resolve(upsPayer))
             : path.endsWith('/ups-verify-address') ? upsVerifyCall(path, init) : upsRateCall(path, init),
   useShipmentDetailQuery: (id: string) => {
     const read = () => JSON.parse(JSON.stringify(shipmentFixtures[id] ?? shipment));
@@ -92,8 +103,8 @@ jest.mock('@/hooks/useFulfillment', () => ({
   useReopenShipmentForShipping: () => ({ mutateAsync: reopen, isPending: false }),
   useCreateShipmentPackageMutation: () => ({ mutateAsync: addPackage, isPending: false }),
   getOrderDetails: async (id: string) => ({ id, orderNumber: '20306', shipToAddress1: 'LIVE ADDRESS SHOULD NOT BE USED' }),
-  getFulfillmentOrderDetail: async (id: string) => fulfillmentByOrder[id] ?? fulfillment,
-  toFulfillmentError: (error: any) => ({ message: error.message, code: error.code }),
+  getFulfillmentOrderDetail: (id: string) => mockReadFulfillment(id),
+  toFulfillmentError: (error: any) => ({ message: error.message, code: error.code, status: error.status }),
 }));
 
 test('UPS estimates remain read-only, clear when package type changes, and retain inputs after a provider failure', async () => {
@@ -120,20 +131,19 @@ test('UPS estimates remain read-only, clear when package type changes, and retai
     expect((weightLabel?.querySelector('input') as HTMLInputElement).value).toBe('2');
   } finally { act(() => root.unmount()); container.remove(); shipment.packages = originalPackages; upsRateCall.mockClear(); }
 });
-const { FulfillmentShipmentEditor: Editor, matchRefreshedUpsOption } =
-  require('./fulfillment-shipment-detail') as typeof import('./fulfillment-shipment-detail');
+const { FulfillmentShipmentEditor: Editor, matchRefreshedUpsOption } = require('./fulfillment-shipment-detail') as typeof import('./fulfillment-shipment-detail');
 
 function FulfillmentShipmentEditor(props: React.ComponentProps<typeof Editor>) {
   const [queryClient] = React.useState(() => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } });
-    client.setQueryData(['shipment-ups-payer', props.shipmentId ?? 'shipment-1'], { mode: 'company' });
+    client.setQueryData(['shipment-ups-payer', props.shipmentId ?? 'shipment-1'], upsPayer);
     return client;
   });
   return <QueryClientProvider client={queryClient}><Editor {...props} /></QueryClientProvider>;
 }
 function button(container: HTMLElement, text: string) { return Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === text)!; }
 function packageInput(container: HTMLElement, label: string) { return Array.from(container.querySelectorAll('label')).find(element => element.textContent?.includes(label))?.querySelector('input') as HTMLInputElement; }
-afterEach(() => { for (const key of Object.keys(shipment)) delete shipment[key]; Object.assign(shipment, JSON.parse(JSON.stringify(initialShipment))); save.mockImplementation(persistDraft); upsRateCall.mockImplementation(async () => ({ rates: [{ optionId: '0', serviceCode: '03', serviceName: 'UPS Ground', currency: 'USD', total: '18.75', negotiated: false, estimatedArrival: null }] })); jest.clearAllMocks(); fulfillmentByOrder = {}; immutableQuery = false; shipmentFixtures = {}; documentSource = { data: { sender: sourceSender }, isLoading: false }; location = { pathname: '/fulfillment/shipments/shipment-1', search: '', hash: '', state: null }; });
+afterEach(() => { for (const key of Object.keys(shipment)) delete shipment[key]; Object.assign(shipment, JSON.parse(JSON.stringify(initialShipment))); save.mockImplementation(persistDraft); upsRateCall.mockImplementation(async () => ({ rates: [{ optionId: '0', serviceCode: '03', serviceName: 'UPS Ground', currency: 'USD', total: '18.75', negotiated: false, estimatedArrival: null }] })); jest.clearAllMocks(); upsPayer = { mode: 'company' }; fulfillmentByOrder = {}; immutableQuery = false; shipmentFixtures = {}; documentSource = { data: { sender: sourceSender }, isLoading: false }; location = { pathname: '/fulfillment/shipments/shipment-1', search: '', hash: '', state: null }; });
 async function blurAndSave(input: Element) { await act(async () => { Simulate.blur(input); }); }
 
 test('shipment and box labels show saved sequence numbers and copy the complete references', async () => {
@@ -1020,6 +1030,87 @@ async function selectGroundRate(container: HTMLElement) {
   await act(async () => Simulate.change(container.querySelector('input[name="ups-rate"]')!));
 }
 
+function enterCustomerUpsPayer(container: HTMLElement) {
+  act(() => Simulate.click(button(container, 'Change UPS payer')));
+  const fields = container.querySelector('section[aria-label="UPS rates"] fieldset')!;
+  act(() => Simulate.change(fields.querySelector('select')!, { target: { value: 'customer' } } as any));
+  act(() => Simulate.change(fields.querySelector('input[type=password]')!, { target: { value: 'X1A2B3' } } as any));
+  const postal = Array.from(fields.querySelectorAll('label')).find(label => label.textContent?.includes('billing ZIP'));
+  act(() => Simulate.change(postal!.querySelector('input')!, { target: { value: '90210' } } as any));
+}
+
+test('saving a customer payer after choosing a service automatically rerates and buys only from the fresh quote', async () => {
+  shippingCharges = [exampleCustomerCharge];
+  Object.assign(shipment.packages[0], { weightLbs: '2', dimLengthIn: '10', dimWidthIn: '8', dimHeightIn: '4' });
+  const expiresAt = '2099-01-01T00:00:00Z';
+  upsRateCall.mockResolvedValueOnce({ rates: [{ ...quotedGround('13.99'), negotiated: true }], quoteId: 'company-quote',
+    environment: 'live', expiresAt, customerShippingHandlingFeeCents: 200 });
+  let finishRates!: (response: MockUpsRateResponse) => void;
+  upsRateCall.mockImplementationOnce(async () => new Promise(resolve => { finishRates = resolve; }));
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    await selectGroundRate(container);
+    expect(upsRateCall).toHaveBeenCalledTimes(1);
+    expect(button(container, 'Buy UPS Label').disabled).toBe(false);
+    enterCustomerUpsPayer(container);
+    await act(async () => { Simulate.click(button(container, 'Save UPS payer')); });
+    expect(saveUpsPayer).toHaveBeenCalledTimes(1);
+    expect(upsRateCall).toHaveBeenCalledTimes(2);
+    expect(saveUpsPayer.mock.invocationCallOrder[0]).toBeLessThan(upsRateCall.mock.invocationCallOrder[1]);
+    expect(button(container, 'Buy UPS Label').disabled).toBe(true);
+    expect(upsPurchaseCall).not.toHaveBeenCalled();
+    await act(async () => finishRates({ rates: [{ ...quotedGround('22.49'), optionId: '7' }], quoteId: 'customer-quote',
+      environment: 'live', expiresAt }));
+    expect(container.querySelector<HTMLInputElement>('input[name="ups-rate"]')?.checked).toBe(true);
+    expect(container.textContent).toContain("UPS did not return the customer's negotiated rates");
+    expect(container.textContent).toContain('••••A2B3');
+    expect(container.textContent).not.toContain('X1A2B3');
+    expect(container.textContent).toContain('Customer charge: $0.00');
+    await act(async () => Simulate.click(button(container, 'Buy UPS Label')));
+    expect(upsPurchaseCall).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(upsPurchaseCall.mock.calls[0][1]?.body))).toEqual({ quoteId: 'customer-quote', optionId: '7' });
+    expect(upsChargeCall).not.toHaveBeenCalled();
+  } finally { act(() => root.unmount()); shippingCharges = []; }
+});
+
+test.each(['different service', 'carrier rejection'] as const)('a payer refresh with %s requires a valid new selection', async scenario => {
+  Object.assign(shipment.packages[0], { weightLbs: '2', dimLengthIn: '10', dimWidthIn: '8', dimHeightIn: '4' });
+  const expiresAt = '2099-01-01T00:00:00Z';
+  upsRateCall.mockResolvedValueOnce({ rates: [quotedGround()], quoteId: 'company-quote', environment: 'live', expiresAt });
+  if (scenario === 'carrier rejection') {
+    upsRateCall.mockRejectedValueOnce(new Error('The customer UPS account is not authorized for this shipment.'));
+  } else {
+    upsRateCall.mockResolvedValueOnce({ rates: [{ ...quotedGround(), optionId: '3', serviceCode: '02', serviceName: 'UPS 2nd Day Air' }],
+      quoteId: 'customer-quote', environment: 'live', expiresAt });
+  }
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    await selectGroundRate(container);
+    enterCustomerUpsPayer(container);
+    await act(async () => Simulate.click(button(container, 'Save UPS payer')));
+    expect(upsRateCall).toHaveBeenCalledTimes(2);
+    expect(button(container, 'Buy UPS Label').disabled).toBe(true);
+    expect(container.querySelector('input[name="ups-rate"]:checked')).toBeNull();
+    expect(container.textContent).toContain(scenario === 'carrier rejection'
+      ? 'The customer UPS account is not authorized for this shipment.' : 'Choose a new UPS option.');
+    if (scenario === 'carrier rejection') {
+      upsRateCall.mockResolvedValueOnce({ rates: [quotedGround()], quoteId: 'retry-quote', environment: 'live', expiresAt });
+      await act(async () => Simulate.click(button(container, 'Get UPS Rates')));
+      expect(upsRateCall).toHaveBeenCalledTimes(3);
+    } else {
+      await act(async () => Simulate.change(container.querySelector('input[name="ups-rate"]')!));
+    }
+    expect(container.querySelector('input[name="ups-rate"]:checked')).not.toBeNull();
+    expect(button(container, 'Buy UPS Label').disabled).toBe(false);
+    expect(upsPurchaseCall).not.toHaveBeenCalled();
+    expect(upsChargeCall).not.toHaveBeenCalled();
+  } finally { act(() => root.unmount()); }
+});
+
 test('selecting an eligible rate previews an editable charge and enables a single purchase without a billing click', async () => {
   shippingCharges = [exampleCustomerCharge];
   const suggestions = {
@@ -1439,6 +1530,7 @@ test('missing production owner has an Order recovery link and an audited readine
     await act(async () => Simulate.click(button(container, 'Confirm items ready')));
     expect(JSON.parse((readyCall.mock.calls[0] as unknown as [string, RequestInit])[1].body as string)).toEqual({
       items: [{ orderLineItemId: 'line-1', quantityDelta: 1 }], reason: 'Inspected finished unit at packing bench',
+      expectedReadyByLine: { 'line-1': 0 }, clientRequestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
   } finally { act(() => root.unmount()); shipment.lineAvailability = previousAvailability; }
 });
@@ -1476,6 +1568,84 @@ test.each(['tracked', 'untracked'] as const)('%s stock has its own readiness dis
   } finally {
     act(() => root.unmount());
   }
+});
+
+function inspectableReadyFixture() {
+  shipment.lineAvailability = [{ orderLineItemId: 'line-1', orderedQuantity: 2, readyQuantity: 0,
+    shippedQuantity: 0, remainingQuantity: 2, reservedHere: 0, reservedElsewhere: 0 }];
+  fulfillmentByOrder['order-1'] = { ...fulfillment, permissions: { canConfirmPhysicalReadiness: true },
+    lineItems: [{ ...fulfillment.lineItems[0], production: { ...fulfillment.lineItems[0].production,
+      orderedQuantity: 2, productionCompleteQuantity: 0, remainingQuantity: 2, jobId: null, label: 'Awaiting production' } }] };
+}
+function enterPhysicalInspection(container: HTMLElement) {
+  act(() => Simulate.change(container.querySelector('input[aria-label="Ready quantity for Magnetic"]')!, { target: { value: '1' } } as any));
+  act(() => Simulate.change(container.querySelector('input[aria-label="Physical readiness reason for Magnetic"]')!,
+    { target: { value: 'Inspected finished unit at packing bench' } } as any));
+}
+
+test.each([false, true])('human inspection keeps its exact CAS and UUID across ambiguous retry after a full ready pool (production completed: %s)', async productionCompleted => {
+  inspectableReadyFixture(); readyCall.mockRejectedValueOnce(new Error('Synthetic connection lost'));
+  const container = document.createElement('div'); const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />)); enterPhysicalInspection(container);
+    await act(async () => Simulate.click(button(container, 'Confirm items ready')));
+    const original = JSON.parse(readyCall.mock.calls[0][1]!.body as string);
+    expect((container.querySelector('input[aria-label="Ready quantity for Magnetic"]') as HTMLInputElement).disabled).toBe(true);
+    shipment.lineAvailability[0].readyQuantity = 2;
+    if (productionCompleted) fulfillmentByOrder['order-1'].lineItems[0].production.productionCompleteQuantity = 2;
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    expect(container.textContent).toContain('Reviewed ready quantity: 0');
+    await act(async () => Simulate.click(button(container, 'Retry same confirmation')));
+    expect(JSON.parse(readyCall.mock.calls[1][1]!.body as string)).toEqual(original);
+    expect(original).toMatchObject({ expectedReadyByLine: { 'line-1': 0 }, clientRequestId: expect.any(String) });
+    expect(mark).not.toHaveBeenCalled();
+  } finally { act(() => root.unmount()); }
+});
+
+test('completed production without a pending inspection retains DEV production override guidance rather than a new physical action', async () => {
+  inspectableReadyFixture();
+  fulfillmentByOrder['order-1'].lineItems[0].production.productionCompleteQuantity = 2;
+  const container = document.createElement('div'); const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    expect(container.textContent).toContain('Use Production Completion Override to confirm the remaining physical units.');
+    expect(container.querySelector('input[aria-label="Ready quantity for Magnetic"]')).toBeNull();
+    expect(button(container, 'Confirm items ready')).toBeUndefined();
+    expect(readyCall).not.toHaveBeenCalled();
+  } finally { act(() => root.unmount()); }
+});
+
+test('human inspection captures before submit, rejects silent rebase, and needs explicit refreshed inspection after stale CAS', async () => {
+  inspectableReadyFixture();
+  readyCall.mockRejectedValueOnce(Object.assign(new Error('Ready quantities changed'), { code: 'READINESS_CHANGED', status: 409 }));
+  const container = document.createElement('div'); const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />)); enterPhysicalInspection(container);
+    shipment.lineAvailability[0].readyQuantity = 1;
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    await act(async () => Simulate.click(button(container, 'Confirm items ready')));
+    const original = JSON.parse(readyCall.mock.calls[0][1]!.body as string);
+    expect(original.expectedReadyByLine).toEqual({ 'line-1': 0 });
+    expect((button(container, 'Retry same confirmation') as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => Simulate.click(button(container, 'Refresh readiness and inspect again')));
+    expect((container.querySelector('input[aria-label="Ready quantity for Magnetic"]') as HTMLInputElement).value).toBe('');
+    enterPhysicalInspection(container);
+    await act(async () => Simulate.click(button(container, 'Confirm items ready')));
+    const fresh = JSON.parse(readyCall.mock.calls[1][1]!.body as string);
+    expect(fresh.expectedReadyByLine).toEqual({ 'line-1': 1 }); expect(fresh.clientRequestId).not.toBe(original.clientRequestId);
+  } finally { act(() => root.unmount()); }
+});
+
+test('post-write native workspace refresh failure retains the same physical confirmation rather than minting a second action', async () => {
+  inspectableReadyFixture(); const container = document.createElement('div'); const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />)); enterPhysicalInspection(container);
+    mockReadFulfillment.mockRejectedValueOnce(new Error('Synthetic post-write workspace unavailable'));
+    await act(async () => Simulate.click(button(container, 'Confirm items ready')));
+    expect(container.textContent).toContain('Retry this same confirmation');
+    await act(async () => Simulate.click(button(container, 'Retry same confirmation')));
+    expect(readyCall.mock.calls[1][1]!.body).toBe(readyCall.mock.calls[0][1]!.body);
+  } finally { act(() => root.unmount()); }
 });
 
 test('expired quote remains visible and refreshes without a second selection when the UPS result is unchanged', async () => {

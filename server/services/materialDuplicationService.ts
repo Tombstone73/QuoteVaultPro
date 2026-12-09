@@ -136,16 +136,18 @@ export function buildDuplicateMaterialPayload(source: Material, identity: Duplic
   });
 }
 
-export async function duplicateMaterial(input: {
+type MaterialTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export async function prepareDuplicateMaterial(input: {
   organizationId: string;
   materialId: string;
-}): Promise<DuplicateMaterialResult> {
-  return db.transaction(async (tx) => {
-    const [source] = await tx
+}, executor?: MaterialTx) {
+    const tx = executor ?? db;
+    const query = tx
       .select()
       .from(materials)
       .where(and(eq(materials.organizationId, input.organizationId), eq(materials.id, input.materialId)))
       .limit(1);
+    const [source] = await (executor ? query.for('update') : query);
 
     if (!source) {
       throw new DuplicateMaterialError(404, "MATERIAL_NOT_FOUND", "Material not found");
@@ -178,14 +180,19 @@ export async function duplicateMaterial(input: {
           .limit(1)
       : [];
 
-    const linkedProductIds = Array.from(new Set(activeProductLinks.map((link) => String(link.productId)).filter(Boolean)));
+    const linkedProductIds = Array.from(new Set(activeProductLinks.map((link) => String(link.productId)).filter(Boolean))).sort();
     const identity = buildDuplicateMaterialIdentity(source, existingMaterials);
     const parsed = buildDuplicateMaterialPayload(source, identity, {
       preferredVendorId: preferredVendorRows[0]?.id ?? null,
       linkedProductIds,
     });
     const { linkedProductIds: _linkedProductIds, ...materialFields } = parsed as typeof parsed & { linkedProductIds?: string[] };
+    return { materialFields, linkedProductIds, sourceUpdatedAt: source.updatedAt };
+}
 
+export async function duplicateMaterial(input: { organizationId: string; materialId: string }, executor?: MaterialTx): Promise<DuplicateMaterialResult> {
+  const create = async (tx: MaterialTx) => {
+    const { materialFields, linkedProductIds } = await prepareDuplicateMaterial(input, tx);
     const [created] = await tx
       .insert(materials)
       .values({
@@ -207,5 +214,6 @@ export async function duplicateMaterial(input: {
       material: { ...created, linkedProductIds },
       copiedProductLinkIds: linkedProductIds,
     };
-  });
+  };
+  return executor ? create(executor) : db.transaction(create);
 }

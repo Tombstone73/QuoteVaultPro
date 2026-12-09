@@ -7,8 +7,9 @@ import PurchaseOrderDetailPage from "./purchase-order-detail";
 import { openAuthenticatedPdfPreview } from "@/lib/authenticatedPdfPreview";
 
 const fixture = { id: "order with space", poNumber: "PO-200", version: 1, revision: null as number | null,
-  status: "draft", grandTotal: "500.75", paymentMethod: "check", vendor: { name: "Synthetic vendor" }, lineItems: [],
-  revisions: [] as Array<{ revision: number; source: string; createdAt: string; total: string }>, timeline: [] };
+  status: "draft", issueDate:'2026-12-03T12:00:00.000Z', grandTotal: "500.75", paymentMethod: "check", vendor: { name: "Synthetic vendor" }, lineItems: [],
+  revisions: [] as Array<{ revision: number; source: string; createdAt: string; total: string }>,
+  timeline: [] as Array<{id:string;actionType:string;description:string;createdAt:string;userName:string;effectiveReceivedDate?:string}> };
 const mutation = { isPending: false };
 const role = { isAdminOrOwner: true, activeOrgId: "org-1" };
 const checkAlignmentKey = "titanos:vendor-check:alignment:v1:user-1:org-1";
@@ -68,6 +69,8 @@ beforeEach(() => {
   localStorage.removeItem(checkAlignmentKey);
   fixture.revision = null;
   fixture.revisions = [];
+  fixture.timeline = [];
+  fixture.issueDate = '2026-12-03T12:00:00.000Z';
   mutation.isPending = false;
   role.isAdminOrOwner = true;
   host = document.createElement("div");
@@ -131,6 +134,59 @@ test("legacy issued POs without an agreement keep the existing explicit archive 
   expect(action<HTMLButtonElement>("header button", "Print PO")?.disabled).toBe(true);
   expect(action("header button", "Save Current Agreement PDF")).toBeDefined();
   expect(host.textContent).toContain("No saved agreement PDF");
+});
+
+test('shows separate effective and entry dates and submits corrections without a receipt quantity', async () => {
+  fixture.status='received';
+  fixture.timeline=[{id:'receipt-1',actionType:'RECEIVE',description:'Received UltraBoard',
+    createdAt:'2026-12-08T16:00:00.000Z',userName:'Synthetic Buyer',effectiveReceivedDate:'2026-12-05T12:00:00.000Z'}];
+  render();
+  expect(host.textContent).toContain('Effective received date: 2026-12-05');
+  expect(host.textContent).toContain('Synthetic Buyer');
+  expect(host.querySelector('input[aria-label="Correct effective PO date"]')).toBeTruthy();
+  const input=host.querySelector<HTMLInputElement>('input[aria-label="Effective received date for receipt-1"]')!;
+  act(()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(input,'2026-12-04');input.dispatchEvent(new Event('input',{bubbles:true}));});
+  await act(async()=>{input.closest('div')!.querySelector('button')!.click();});
+  const request=fetchList.mock.calls.find(call=>String(call[0]).includes('/receipts/receipt-1/date'));
+  expect(request?.[0]).toBe('/api/purchase-orders/order%20with%20space/receipts/receipt-1/date');
+  expect(request?.[1]).toMatchObject({method:'PATCH'});
+  expect(JSON.parse(String(request?.[1]?.body))).toEqual({expectedVersion:1,receivedDate:'2026-12-04T12:00:00.000Z'});
+});
+
+test("shows retained metadata and downloads through the PO, not storage or receiving", async () => {
+  fetchList.mockResolvedValue(response([{ documentId: "doc/1", fileName: "supplier.pdf", mimeType: "application/pdf",
+    invoiceRef: "REF-008", createdAt: "2026-11-30T12:00:00Z", downloadUrl: "https://storage.invalid/private-file" }]));
+  await act(async () => { render(); });
+  render();
+  expect(fetchList).toHaveBeenCalledTimes(1);
+  expect(fetchList).toHaveBeenCalledWith("/api/purchase-orders/order%20with%20space/vendor-documents", expect.objectContaining({ credentials: "include" }));
+  const link = action<HTMLAnchorElement>("a", "Download original");
+  expect(link?.href).toBe("https://api.example.invalid/api/purchase-orders/order%20with%20space/vendor-documents/doc%2F1/original");
+  expect(link?.closest("li")?.textContent).toContain("supplier.pdf");
+  expect(link?.closest("li")?.textContent).toContain("File type: application/pdf");
+  expect(link?.closest("li")?.textContent).toContain("Vendor document reference: REF-008");
+  expect(link?.closest("li")?.querySelector("time")?.dateTime).toBe("2026-11-30T12:00:00Z");
+  expect(host.textContent).toContain("They do not record receipt of items.");
+  expect(host.innerHTML).not.toContain("storage.invalid");
+});
+
+test("does not request protected vendor originals without the native purchasing role", () => {
+  role.isAdminOrOwner = false;
+  render();
+  expect(fetchList).not.toHaveBeenCalled();
+  expect(action("a", "Download original")).toBeUndefined();
+});
+
+test("a denied list is not reported as an empty list", async () => {
+  fetchList.mockResolvedValueOnce({ ok: false, status: 403 } as Response);
+  await act(async () => { render(); });
+  render();
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("Could not load vendor originals.");
+  expect(action("a", "Download original")).toBeUndefined();
+  await act(async () => action("button", "Retry")!.click());
+  render();
+  expect(host.textContent).toContain("No vendor originals linked to this purchase order.");
+  expect(fetchList).toHaveBeenCalledTimes(2);
 });
 
 test("records a closed PO payment with the saved method and pays the reliable balance only once", async () => {

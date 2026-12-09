@@ -67,7 +67,7 @@ describe("resource-oriented investigation service", () => {
     }
   });
   test("defines the approved investigation graph without a generic resource type", () => {
-    expect(Object.keys(investigationResourceDescriptors)).toEqual(["order", "customer", "order_line", "production_job", "fulfillment", "pickup_activity", "shipment", "invoice", "contact", "quote", "artwork"]);
+    expect(Object.keys(investigationResourceDescriptors)).toEqual(["order", "customer", "order_line", "production_job", "fulfillment", "pickup_activity", "shipment", "invoice", "contact", "quote", "artwork", "payment"]);
     expect(investigationResourceDescriptors.order.relations).toEqual(expect.arrayContaining(["belongs_to_customer", "contains_line", "has_production_job", "has_fulfillment_workspace", "fulfills_order", "invoices_order", "originated_from_quote", "has_artwork"]));
     expect(investigationResourceDescriptors.fulfillment.relations).toEqual(["has_fulfillment_workspace", "has_pickup_activity", "fulfills_order"]);
     expect(investigationResourceDescriptors.pickup_activity.relations).toEqual(["has_pickup_activity"]);
@@ -160,9 +160,8 @@ describe("resource-oriented investigation service", () => {
   });
 
   test("uses the canonical fulfillment detail and shared direct-route builders", async () => {
-    const [investigationSource, decisionSource, clientRoutes, appRoutes, navigation] = await Promise.all([
+    const [investigationSource, clientRoutes, appRoutes, navigation] = await Promise.all([
       readFile(path.resolve(process.cwd(), "server/services/investigation/investigationService.ts"), "utf8"),
-      readFile(path.resolve(process.cwd(), "server/services/assistant/operatorDecisionProvider.ts"), "utf8"),
       readFile(path.resolve(process.cwd(), "client/src/config/routes.ts"), "utf8"),
       readFile(path.resolve(process.cwd(), "client/src/App.tsx"), "utf8"),
       import("@shared/fulfillmentNavigation"),
@@ -171,7 +170,6 @@ describe("resource-oriented investigation service", () => {
     expect(investigationSource).toContain("toFulfillmentInvestigationSnapshot(detail)");
     expect(investigationSource).toContain("projectPickupActivity");
     expect(investigationSource).toContain("getCanonicalPickupActivity");
-    expect(decisionSource).toContain("Absence from the current projection never proves TitanOS lacks data.");
     expect(clientRoutes).toContain("order: fulfillmentWorkspaceHref");
     expect(appRoutes).toContain("path={fulfillmentWorkspaceRoute}");
     expect(appRoutes).toContain("path={fulfillmentShipmentDetailRoute}");
@@ -190,15 +188,15 @@ describe("resource-oriented investigation service", () => {
   test("exposes only typed read adapters and retains registry authorization", async () => {
     const adapters = createAssistantInvestigationToolAdapters(new InvestigationService(repository()));
     expect(Object.keys(adapters).sort()).toEqual(["investigation.get", "investigation.history", "investigation.related", "investigation.search"]);
-    const execution = await new AssistantOrchestrationService(adapters).executePlan({ intent: "lookup", selectedSkill: "order", clarificationRequired: false, clarificationQuestion: null, responseStyle: "concise", toolCalls: [{ toolName: "investigation.get", arguments: { resource: { type: "order", id: "order_20544" } } }] }, {
+    const execution = await new AssistantOrchestrationService(adapters).executeTool("investigation.get", { resource: { type: "order", id: "order_20544" } }, {
       scope: { organizationId: "org_1", userId: "user_1" }, actor: { userId: "user_1", email: null }, permissions: [], context: { contextVersion: "v1", route: "/orders/order_20544", pageTitle: "Order", entityType: "order", entityId: "order_20544", selectedRecordIds: [], activeFilters: [], capturedAt: "2026-09-29T12:00:00.000Z", unsavedChanges: false }, correlationId: "correlation_1",
     });
-    expect(execution.executions).toEqual([expect.objectContaining({ status: "permission_denied" })]);
+    expect(execution).toMatchObject({ status: "permission_denied" });
   });
 
   test("records bounded investigation telemetry without resource identifiers", async () => {
     const audit = jest.fn();
-    await new AssistantOrchestrationService(createAssistantInvestigationToolAdapters(new InvestigationService(repository())), audit).executePlan({ intent: "lookup", selectedSkill: "order", clarificationRequired: false, clarificationQuestion: null, responseStyle: "concise", toolCalls: [{ toolName: "investigation.related", arguments: { resource: { type: "order", id: "order_20544" }, depth: 1, limit: 12 } }] }, {
+    await new AssistantOrchestrationService(createAssistantInvestigationToolAdapters(new InvestigationService(repository())), audit).executeTool("investigation.related", { resource: { type: "order", id: "order_20544" }, depth: 1, limit: 12 }, {
       scope: { organizationId: "org_1", userId: "user_1" }, actor: { userId: "user_1", email: null }, permissions: ["assistant.internal_staff"], context: { contextVersion: "v1", route: "/orders/order_20544", pageTitle: "Order", entityType: "order", entityId: "order_20544", selectedRecordIds: [], activeFilters: [], capturedAt: "2026-09-29T12:00:00.000Z", unsavedChanges: false }, correlationId: "correlation_1",
     });
     const event = audit.mock.calls[0]?.[0];
@@ -212,7 +210,8 @@ describe("resource-oriented investigation service", () => {
       readFile(path.resolve(process.cwd(), "server/routes/assistant.routes.ts"), "utf8"),
       readFile(path.resolve(process.cwd(), "server/tenantContext.ts"), "utf8"),
     ]);
-    expect(assistantRoutes).toContain("const guarded: RequestHandler[] = [isAuthenticated, tenantContext]");
+    expect(assistantRoutes).toContain("const scoped = [isAuthenticated, tenantContext]");
+    expect(assistantRoutes).toContain("const guarded = [...scoped, requireAssistantEnabled(dependencies.enablement)]");
     expect(tenantBoundary).toContain("if (isPortalCustomerIdentity(user))");
     expect(tenantBoundary).toContain("PORTAL_CUSTOMER_INTERNAL_ACCESS_DENIED");
   });

@@ -31,18 +31,6 @@ export class AssistantMaterialActionError extends Error {
  * only after a protected execution plan has been confirmed.
  */
 export class AssistantMaterialActionService {
-  async lookup(organizationId: string, input: { materialName?: string; familyName?: string }) {
-    const [material, family] = await Promise.all([
-      input.materialName ? materialMutationService.findByExactName(organizationId, input.materialName) : null,
-      input.familyName ? materialFamilyCreationService.findFamilyByExactName(organizationId, input.familyName) : null,
-    ]);
-    const context = family ? await materialFamilyCreationService.getFamilyContext(organizationId, family.id) : null;
-    return {
-      material: material ? { id: material.id, name: material.name, materialFamilyId: material.materialFamilyId } : null,
-      family: context ? { id: context.family.id, name: context.family.name, isActive: context.family.isActive, dimensions: context.dimensions.map((item) => ({ id: item.id, key: item.key, displayName: item.displayName })), variants: context.variants.map((item) => ({ id: item.id, name: item.name })) } : null,
-    };
-  }
-
   normalizeMaterial(input: Record<string, unknown>) {
     return insertMaterialSchema.parse(normalizeAssistantMaterialUnitInput(input));
   }

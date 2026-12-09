@@ -92,6 +92,24 @@ function isUniqueViolation(error: unknown): boolean {
 }
 
 export class AiReviewService {
+  inTransaction(tx:import('../../operations').StaffOperationTransaction) {
+    return new AiReviewService(new DrizzleAiReviewsRepository(tx),this.provider);
+  }
+
+  async reviewTarget(orgId:string,id:string,rerun:boolean) {
+    const source=rerun ? await this.repo.getReviewById(orgId,id) : null;
+    if(rerun && !source) throw new AiReviewServiceError('AI_REVIEW_NOT_FOUND','AI review not found.',404);
+    if(source && ACTIVE_STATUSES.has(source.status)) throw new AiReviewServiceError('AI_REVIEW_ALREADY_ACTIVE','Cannot rerun a pending or processing review.',409);
+    const bug=await this.repo.getBugReportForReview(orgId,source?.bugReportId ?? id);
+    if(!bug) throw new AiReviewServiceError('BUG_REPORT_NOT_FOUND','Bug report not found.',404);
+    if(bug.type!=='bug') throw new AiReviewServiceError('AI_REVIEW_BUGS_ONLY','Phase 1 AI review only supports bug reports.',400);
+    const current=await this.repo.getCurrentReviewForBugReport(orgId,bug.id);
+    if(current && ACTIVE_STATUSES.has(current.status)) {
+      const activeSince=current.status==='pending'?current.createdAt:(current.startedAt??current.updatedAt??current.createdAt);
+      if(!activeSince || activeSince>=staleBeforeDate()) throw new AiReviewServiceError('AI_REVIEW_ALREADY_ACTIVE','An AI review is already pending or processing.',409);
+    }
+    return {bug,currentId:current?.id,currentStatus:current?.status,sourceId:source?.id};
+  }
   constructor(
     private readonly repo: AiReviewsRepository = new DrizzleAiReviewsRepository(),
     private readonly provider: AiProviderAdapter = createConfiguredAiProvider(),

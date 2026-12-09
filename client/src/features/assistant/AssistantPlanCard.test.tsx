@@ -126,15 +126,119 @@ describe("AssistantPlanCard", () => {
     act(() => root.render(<AssistantPlanCard card={planCard} context={buildSafeAssistantContext("/customers/customer-1", "Customer")} onCancel={() => undefined} />));
     const html = container.innerHTML;
     expect(html).toContain("Risk: high");
-    expect(html).toContain("Expires in");
+    expect(html).not.toContain("Expires in");
     expect(html).toContain("Execution status");
     expect(html).toContain("Cancel plan");
     expect(html).not.toMatch(/<button[^>]*>[^<]*(GO|Execute|Confirm)/i);
   });
 
+  it("labels issue approval from the bound PO and renders only completed record links after GO", () => {
+    const context = buildSafeAssistantContext("/purchase-orders/saved", "PO");
+    const native = {id:"issue", action:"native.reviewed_operation", status:"awaiting_confirmation", planVersion:2,
+      confirmationToken:"token", confirmationAvailable:true, expiresAt:"2030-01-01T00:10:00.000Z",
+      preview:{summary:"Issue the saved agreement",sideEffects:["agreement.issue","revision.archive"],
+        nativeReview:{operation:"purchase_orders.issue",input:{purchaseOrderId:"saved"},details:{purchaseOrder:{id:"saved",number:"PO-1000"}}}}};
+    const render = (plan: unknown) => act(() => root.render(<AssistantPlanCard card={{kind:"action_plan",plan}} context={context}
+      allowGenericConfirmation genericActionLabel="Untrusted label" onConfirm={() => undefined}/>));
+    render(native);
+    expect(container.textContent).toContain("GO · Issue PO-1000");
+    expect(container.textContent).toContain("No vendor email will be sent");
+    const completed = {...native,status:"succeeded",preview:{title:"Purchase order issued"}};
+    render({...completed,executionResult:{details:{purchaseOrder:{action:"Issued",number:"PO-1000",href:"/purchase-orders/saved"}}}});
+    expect(container.textContent).toContain("Issued PO-1000");
+    expect(container.querySelector("a")?.getAttribute("href")).toBe("/purchase-orders/saved");
+    expect(container.textContent).not.toMatch(/Review unavailable|Expires in|Expired|Action completed successfully/);
+    render(completed);
+    expect(container.textContent).toContain('Purchase order issued');
+    expect(container.textContent).toContain("Action completed successfully");
+    expect(container.querySelector("a")).toBeNull();
+    expect(container.textContent).not.toMatch(/Review unavailable|Expires in|Expired/);
+  });
+
   it("reports expiration accessibly without relying on a color", () => {
     expect(getPlanExpirationText("2030-01-01T00:00:01.000Z", Date.parse("2030-01-01T00:00:00.000Z"))).toBe("Expires in 1 minute");
     expect(getPlanExpirationText("2030-01-01T00:00:00.000Z", Date.parse("2030-01-01T00:00:01.000Z"))).toBe("Expired");
+  });
+
+  it.each([
+    ["succeeded", "Native fulfillment recorded the physical readiness adjustment. Ready waiting quantity for the reviewed line: 3."],
+    ["succeeded", "Native fulfillment recorded the physical readiness adjustment. Refreshed readiness is unavailable."],
+    ["failed", "Adjustment outcome unknown. Check fulfillment history before making another adjustment."],
+  ])("renders the native %s outcome and stored steps instead of preview or retry instructions", (status, summary) => {
+    const action = "fulfillment.adjust_physical_readiness";
+    const card = { ...planCard, plan: { ...planCard.plan, action, status, executionResult: { status, summary,
+      steps: [{ commandName: action, status, summary: "Native step summary", domainAuditReference: "private-ref" }] } } };
+    act(() => root.render(<AssistantPlanCard card={card} context={buildSafeAssistantContext("/orders/order-1", "Order")} allowGenericConfirmation onConfirm={() => undefined} confirmationError="Try again" />));
+    expect(container.textContent).toContain(summary);
+    expect(container.textContent).toContain(`${status} — Native step summary`);
+    expect(container.textContent).not.toMatch(/Update the requested customer record|Validate record|Action completed successfully|private-ref|retry|try again/i);
+    expect(container.querySelector("button")).toBeNull();
+  });
+
+  it("shows every restored production intake step, including failures after the twentieth line", () => {
+    const action = "production.intake_line_items", status = "partially_failed";
+    const steps = Array.from({ length: 21 }, (_, i) => ({ commandName: action, status: i < 20 ? "succeeded" : "failed", summary: `Line ${i + 1}: ${i < 20 ? "scheduled" : "not scheduled"}.` }));
+    const summary = "20 lines scheduled; 1 line failed.";
+    const card = { ...planCard, plan: { ...planCard.plan, action, status, executionResult: { status, summary, steps } } };
+    act(() => root.render(<AssistantPlanCard card={card} context={buildSafeAssistantContext("/orders/order-1", "Order")} allowGenericConfirmation onConfirm={() => undefined} confirmationError="Try again" />));
+    expect(container.textContent).toContain(summary);
+    for (const step of steps) expect(container.textContent).toContain(`${step.status} — ${step.summary}`);
+    expect(container.textContent).not.toMatch(/Update the requested customer record|Action completed successfully|retry|try again/i);
+    expect(container.querySelector("button")).toBeNull();
+  });
+
+  it.each(["purchasing.attach_vendor_document", "purchasing.create_draft_from_vendor_document"])("renders the full reviewed %s fields and sends only the server confirmation", action => {
+    const context = buildSafeAssistantContext("/assistant", "Assistant");
+    const onConfirm = jest.fn(() => undefined);
+    const review = Array.from({length:803}, (_,i)=>({label:`Field ${i}`,value:i===802?"Source: not supplied; reviewed: 0.00":"0.0000"}));
+    const card = {kind:"action_plan",plan:{id:"po-plan", action, title:"Purchasing review", status:"awaiting_confirmation",planVersion:2,confirmationAvailable:true,confirmationToken:"opaque-token",preview:{summary:"Review vendor original",purchasingReview:review}}};
+    act(()=>root.render(<AssistantPlanCard card={card} context={context} allowGenericConfirmation genericActionLabel="Review vendor original" onConfirm={onConfirm}/>));
+    expect(container.textContent).toContain("Field 802: Source: not supplied; reviewed: 0.00");
+    const button=Array.from(container.querySelectorAll("button")).find(b=>b.textContent?.includes("GO"));
+    expect(button).toBeDefined();act(()=>button!.click());
+    expect(onConfirm).toHaveBeenCalledWith({planId:"po-plan",expectedPlanVersion:2,confirmationToken:"opaque-token",context});
+    const partial = {...card,plan:{...card.plan,preview:{...card.plan.preview,purchasingReview:[...review,{label:"Broken row"}]}}};
+    act(()=>root.render(<AssistantPlanCard card={partial} context={context} allowGenericConfirmation onConfirm={onConfirm}/>));
+    expect(container.textContent).toContain("complete purchasing review is unavailable");
+    expect(Array.from(container.querySelectorAll("button")).some(b=>b.textContent?.includes("GO"))).toBe(false);
+  });
+
+  it.each([['productPlanning.reset','RESET PRODUCT PLANNING'],['fixture.close','CLOSE FIXTURE']])('requests fresh human input at GO for %s', (operation,phrase) => {
+    const context=buildSafeAssistantContext('/assistant','Assistant'),onConfirm=jest.fn();
+    const card={kind:'action_plan',plan:{id:'reset',action:'native.reviewed_operation',status:'awaiting_confirmation',planVersion:1,confirmationAvailable:true,confirmationToken:'saved-token',preview:{summary:'Confirm',sideEffects:[{description:'Reviewed change'}],nativeReview:{operation,input:{},details:{humanChallenge:phrase},humanChallenge:{kind:'type_phrase',phrase},revision:'one'}}}};
+    const prompt=jest.spyOn(window,'prompt').mockReturnValueOnce(null).mockReturnValueOnce('wrong').mockReturnValueOnce(phrase);
+    try {
+      act(()=>root.render(<AssistantPlanCard card={card} context={context} allowGenericConfirmation onConfirm={onConfirm}/>));
+      const go=Array.from(container.querySelectorAll('button')).find(b=>b.textContent?.includes('GO'))!;
+      act(()=>go.click());act(()=>go.click());expect(onConfirm).not.toHaveBeenCalled();
+      act(()=>go.click());expect(onConfirm).toHaveBeenCalledWith({planId:'reset',expectedPlanVersion:1,confirmationToken:'saved-token',context,humanChallenge:phrase});
+    } finally {prompt.mockRestore();}
+  });
+
+  it('shows native input, details and effects before sending only the saved confirmation', () => {
+    const context = buildSafeAssistantContext('/assistant', 'Assistant'), onConfirm = jest.fn(() => undefined);
+    const card = {kind: 'action_plan', plan: {id: 'saved', action: 'native.reviewed_operation', status: 'awaiting_confirmation', planVersion: 2,
+      confirmationAvailable: true, confirmationToken: 'opaque-token', preview: {summary: 'Adjust draft', sideEffects: [{description: 'Change draft quantity'}],
+        nativeReview: {operation: 'future.change', input: {quantity: 11}, details: {before: 'previous value'}, revision: 'reviewed-v4'}}}};
+    act(() => root.render(<AssistantPlanCard card={card} context={context} allowGenericConfirmation onConfirm={onConfirm}/>));
+    for (const text of ['future.change', '11', 'previous value', 'Change draft quantity', 'Reviewed revision: reviewed-v4']) expect(container.textContent).toContain(text);
+    const go = () => Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('GO'));
+    act(() => go()!.click());
+    expect(onConfirm).toHaveBeenCalledWith({planId: 'saved', expectedPlanVersion: 2, confirmationToken: 'opaque-token', context});
+    act(() => root.render(<AssistantPlanCard card={{...card, plan: {...card.plan, preview: {summary: 'Incomplete'}}}} context={context} allowGenericConfirmation onConfirm={onConfirm}/>));
+    expect(go()).toBeUndefined();
+  });
+
+  it.each([true, false])("shows an executing intake as unfinalized without action controls (receipts: %s)", (hasReceipt) => {
+    const action = "production.intake_line_items";
+    const steps = [{ commandName: action, status: "succeeded", summary: "Line A: job A at print/queue." }, { commandName: action, status: "unknown", summary: "Line B: no verified outcome." }];
+    const card = { ...planCard, plan: { ...planCard.plan, action, status: "executing", steps: [], executionResult: hasReceipt ? { steps, summary: "1 of 2 lines verified." } : undefined } };
+    act(() => root.render(<AssistantPlanCard card={card} context={buildSafeAssistantContext("/orders/order-1", "Order")} allowGenericConfirmation onConfirm={() => undefined} onCancel={() => undefined} confirmationError="Try again" />));
+    expect(container.textContent).toContain("The final outcome is unknown.");
+    if (hasReceipt) for (const step of steps) expect(container.textContent).toContain(step.summary);
+    else expect(container.textContent).toContain("No verified line receipts are available.");
+    expect(container.textContent).not.toMatch(/Update the requested customer record|Action completed successfully|retry|try again/i);
+    expect(container.querySelector("button")).toBeNull();
   });
 
   it("renders authoritative configured-order details without exposing the intake session", () => {

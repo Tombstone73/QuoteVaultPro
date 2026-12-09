@@ -1,35 +1,19 @@
 import { describe, expect, jest, test } from "@jest/globals";
-import { createOrderPreparationTools } from "../services/assistant/orderPreparationTools";
 import { orderPreparationRequestSchema } from "../services/assistant/orderPreparationContract";
 import { generateInboundJson } from "../services/inboundOrders/inboundJsonRecovery";
 import { InboundParseDeadline } from "../services/inboundOrders/inboundParseDeadline";
 import { AiProviderResponseError } from "../services/ai/providers/AiProviderAdapter";
 import { resolveAiJsonMaxTokens } from "../services/ai/providers/configuredProvider";
 
-const context = { scope: { organizationId: "org", userId: "actor" }, actor: { userId: "actor" }, conversationId: "conversation", permissions: ["assistant.orders.create", "assistant.internal_staff"] };
-const prepare = jest.fn(async () => ({ handled: true as const, response: "Review before GO", cards: [] }));
-const inspect = jest.fn(async () => ({ proposal: null }));
-const tool = () => createOrderPreparationTools({ prepareStructuredOrder: prepare, inspectPreparation: inspect }).find(tool => tool.name === "orders.prepare_create")!;
-
-describe("restored conversational Order adapter", () => {
-  test("conversation-only multi-line input reaches the existing intake, without a PO or upload", async () => {
-    const args = { header: { customerId: "customer", label: "Conversation job", shippingMethod: "pickup" }, lines: { add: [{ productId: "product-a", quantity: 10, width: 15.5, height: 24, optionsText: "double sided contour cut" }, { productId: "product-b", quantity: 25 }] } };
-    expect((await tool().execute({ arguments: args, context } as never)).status).toBe("succeeded");
-    expect(prepare).toHaveBeenLastCalledWith({ organizationId: "org", userId: "actor", conversationId: "conversation", request: args });
-  });
+describe("historical order proposal contracts", () => {
   test("correction requires the actual intake version, never guessed GO authority", () => {
     expect(orderPreparationRequestSchema.safeParse({ sessionId: "session", lines: { update: [{ index: 0, changes: { quantity: 20 } }] } }).success).toBe(false);
     expect(orderPreparationRequestSchema.safeParse({ sessionId: "session", expectedIntakeVersion: "a".repeat(64), lines: { update: [{ index: 0, changes: { quantity: 20 } }] } }).success).toBe(true);
   });
   test("forged tenant, pricing snapshots, workflow states and unknown fields are rejected", async () => {
     for (const args of [{ organizationId: "other" }, { header: { status: "in_production" } }, { lines: { add: [{ productId: "p", quantity: 1, pbv2SnapshotJson: {} }] } }, { lines: { add: [{ quantity: 0 }] } }]) {
-      expect((await tool().execute({ arguments: args, context } as never)).status).toBe("rejected");
+      expect(orderPreparationRequestSchema.safeParse(args).success).toBe(false);
     }
-  });
-  test("permissions are checked inside the adapter before preparation", async () => {
-    const count = prepare.mock.calls.length;
-    expect((await tool().execute({ arguments: {}, context: { ...context, permissions: [] } } as never)).status).toBe("permission_denied");
-    expect(prepare).toHaveBeenCalledTimes(count);
   });
   test("PO totals stay separate; EOD uses the canonical semantic contract", () => {
     const parsed = orderPreparationRequestSchema.parse({ customerPoTotalCents: 71825, header: { deadlineJson: { requested: { date: "2026-11-10", kind: "eod", sourceText: "November 10 EOD" }, accepted: null } } });

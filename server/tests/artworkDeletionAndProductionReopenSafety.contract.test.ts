@@ -10,8 +10,8 @@ describe("artwork deletion and production reopen safety", () => {
     expect(route).toContain("retireCurrentCustomerSourceArtworkForFileRecord");
     expect(route).toContain('eq(lineItemArtwork.role, "customer_source")');
     expect(route).toContain('status: "superseded"');
-    expect(route).toContain("fileRecordId: record.fileRecordId");
-    expect(route).toContain("fileRecordId: removedAsset?.fileRecordId");
+    expect(route).toContain("fileRecordId:d.fileRecordId");
+    expect(route).toContain('afterOperationalCommit(cleanup.afterCommit)');
     expect(route).toContain("autoSyncCanonicalProofForLineItem(tx");
   });
 

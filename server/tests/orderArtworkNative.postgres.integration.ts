@@ -1,0 +1,80 @@
+import {randomUUID} from 'node:crypto';
+import express from 'express';
+import request from 'supertest';
+import {expect,jest,test} from '@jest/globals';
+import {eq} from 'drizzle-orm';
+import * as s from '@shared/schema';
+import {db} from '../db';
+import {staffOperationsFor} from '../operations';
+import {createCleanCapabilityGateway} from '../services/assistant/cleanCapabilityGateway';
+import {dispatchNativeGoFixture} from './helpers/nativeGoFixture';
+import {safeTestDatabaseUrl} from './helpers/safeTestDatabase';
+import {storageRegistry} from '../services/storage/StorageRegistry';
+import {withOperationalEventScope} from '../services/operationalDependencyEvents';
+
+const local=safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
+if(!local || local!==process.env.DATABASE_URL || new URL(local).hostname!=='127.0.0.1')throw Error('Disposable loopback database required');
+const preview=jest.fn();
+jest.unstable_mockModule('../workers/assetPreviewWorker',()=>({triggerAssetPreviewGeneration:preview}));
+
+test('native attach, manifest receipt, stale and confirmed GO, exact unlink and replay',async()=>{
+  const blobs=new Set<string>();
+  const physical=jest.spyOn(storageRegistry.getAdapter('local_filesystem'),'deleteObject').mockImplementation(async({localPathRef})=>blobs.delete(localPathRef!));
+  const org=randomUUID(),user=randomUUID();
+  await db.insert(s.organizations).values({id:org,slug:org,name:'Isolated artwork'});
+  await db.insert(s.users).values({id:user,role:'admin'});
+  await db.insert(s.userOrganizations).values({organizationId:org,userId:user,role:'admin'});
+  await db.insert(s.organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  const [c]=await db.insert(s.customers).values({organizationId:org,companyName:'Test art'}).returning();
+  const [p]=await db.insert(s.products).values({organizationId:org,name:'Test print',description:'Test print'}).returning();
+  const [o]=await db.insert(s.orders).values({organizationId:org,customerId:c.id,createdByUserId:user,orderNumber:randomUUID(),status:'in_production',state:'open'} as any).returning();
+  const [line]=await db.insert(s.orderLineItems).values({orderId:o.id,productId:p.id,description:'Test line',quantity:2,unitPrice:'1',totalPrice:'2',workflowState:'in_prepress',status:'new'} as any).returning();
+  const [provider]=await db.insert(s.storageProviderConfigs).values({organizationId:org,providerType:'local_filesystem',role:'canonical',status:'validated',displayName:'Fixture metadata',configJson:{}}).returning();
+  const [file]=await db.insert(s.fileRecords).values({organizationId:org,originalFilename:'art.pdf',mimeType:'application/pdf',sizeBytes:42,lifecycleState:'stored_hot'}).returning();
+  await db.insert(s.storagePlacements).values({fileRecordId:file.id,providerConfigId:provider.id,localPathRef:'PRIVATE_TEST_PATH',placementState:'active',placementRole:'canonical'});
+  const [src]=await db.insert(s.orderAttachments).values({orderId:o.id,fileRecordId:file.id,fileName:'art.pdf',role:'artwork'}).returning();
+  const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{user:{id:user},organizationId:org,orgRole:'admin'});next();};
+  const app=express();app.use(express.json());const middleware={isAuthenticated:identity,tenantContext:identity,assertInternalUser:()=>true};
+  (await import('../routes/orderLineItemFiles.routes')).registerOrderLineItemFileRoutes(app,middleware);
+  (await import('../routes/assistantExecution.routes')).registerAssistantExecutionRoutes(app,middleware);
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({staffOperations:registry,vision:false}),actor={organizationId:org,userId:user,organizationRole:'admin',permissions:['assistant.internal_staff']};
+  const scope={orderId:o.id,lineItemId:line.id},url=`/api/orders/${o.id}/line-items/${line.id}/files`,attach={source:'order_attachment',sourceId:src.id,role:'artwork'};
+  await expect(registry.preview('orderArtwork.attach',{...actor,organizationId:randomUUID()},{...scope,...attach})).rejects.toMatchObject({status:404});
+  await request(app).post(url).send({...attach,fileUrl:'PRIVATE_TEST_PATH'}).expect(400);
+  const created=await request(app).post(url).send(attach).expect(200);expect(preview).toHaveBeenCalledTimes(1);
+  const fileId=created.body.attachmentId;
+  const manifest=await registry.readWithReceipt('orderArtwork.archive',actor,scope);expect(manifest.receipt).toBeTruthy();expect(JSON.stringify(manifest)).not.toContain('PRIVATE_TEST_PATH');
+  const stale=await dispatchNativeGoFixture(app,gateway,actor,'orderArtwork.side',{...scope,fileId,side:'front'});
+  await request(app).patch(`${url}/${fileId}/artwork-allocation`).send({role:'artwork',productionQuantity:2,productionGroupId:null}).expect(200);
+  expect((await stale.go()).status).not.toBe(200);
+  const side=await dispatchNativeGoFixture(app,gateway,actor,'orderArtwork.side',{...scope,fileId,side:'front'});await side.go().expect(200);
+  const remove=await dispatchNativeGoFixture(app,gateway,actor,'orderArtwork.remove',{...scope,fileId});await remove.go().expect(200);await remove.go().expect(200);
+  await expect(registry.verifyReadReceipt('orderArtwork.archive',actor,manifest.receipt)).rejects.toThrow();
+  expect(await db.select().from(s.orderAttachments).where(eq(s.orderAttachments.id,src.id))).toHaveLength(1);
+  expect((await db.select().from(s.lineItemFiles).where(eq(s.lineItemFiles.lineItemId,line.id))).map(f=>f.status)).toEqual(['retired']);
+  expect((await db.select().from(s.orderAuditLog).where(eq(s.orderAuditLog.orderId,o.id))).filter(a=>a.actionType==='file_removed')).toHaveLength(1);
+  expect(physical).not.toHaveBeenCalled(); // Same original is still attached at order scope.
+
+  for(const scenario of ['unreferenced','partial failure','shared derivative']) {
+    const original=randomUUID(),thumb=randomUUID();blobs.add(original);if(scenario!=='partial failure')blobs.add(thumb);
+    const [f]=await db.insert(s.fileRecords).values({organizationId:org,originalFilename:'isolated.pdf',mimeType:'application/pdf',sizeBytes:22,lifecycleState:'stored_hot'}).returning();
+    const [placement]=await db.insert(s.storagePlacements).values({fileRecordId:f.id,providerConfigId:provider.id,localPathRef:original,placementRole:'canonical',placementState:'active'}).returning();
+    const [derivative]=await db.insert(s.fileDerivatives).values({fileRecordId:f.id,sourcePlacementId:placement.id,objectKey:thumb,state:'ready',derivativeType:'thumbnail'}).returning();
+    if(scenario==='shared derivative')await db.insert(s.fileDerivatives).values({fileRecordId:file.id,objectKey:thumb,state:'ready',derivativeType:'preview'});
+    const [staged]=await db.insert(s.orderAttachments).values({orderId:o.id,fileRecordId:f.id,fileName:'isolated.pdf',role:'artwork'}).returning();
+    const attached=await request(app).post(url).send({...attach,sourceId:staged.id}).expect(200);
+    await db.delete(s.orderAttachments).where(eq(s.orderAttachments.id,staged.id));
+    const args={...scope,fileId:attached.body.attachmentId};physical.mockClear();
+    const reviewed=await registry.preview('orderArtwork.remove',actor,args);
+    expect(reviewed.preview.details).toMatchObject({fileRecordId:f.id,attachmentId:args.fileId,derivativeIds:[derivative.id],mirrorIds:[expect.any(String)],linkIds:[expect.any(String)]});
+    expect(JSON.stringify(reviewed)).not.toContain(original);expect(JSON.stringify(reviewed)).not.toContain(thumb);
+    await expect(withOperationalEventScope(()=>db.transaction(async tx=>{await registry.execute('orderArtwork.remove',actor,args,tx);throw Error('intentional rollback');}))).rejects.toThrow('intentional rollback');
+    expect(physical).not.toHaveBeenCalled();expect(await db.select().from(s.orderAttachments).where(eq(s.orderAttachments.id,args.fileId))).toHaveLength(1);
+    const confirmed=await dispatchNativeGoFixture(app,gateway,actor,'orderArtwork.remove',args);expect(physical).not.toHaveBeenCalled();await confirmed.go().expect(200);
+    const calls=scenario==='shared derivative'?0:2;expect(physical).toHaveBeenCalledTimes(calls);
+    await confirmed.go().expect(200);expect(physical).toHaveBeenCalledTimes(calls);
+    const rows=await db.select().from(s.fileDerivatives).where(eq(s.fileDerivatives.id,derivative.id));expect(rows).toHaveLength(scenario==='unreferenced'?0:1);
+    expect(blobs.has(original)).toBe(scenario==='shared derivative');
+  }
+  physical.mockRestore();
+},120000);

@@ -82,4 +82,16 @@ describe("draft order TEMP artwork uploads", () => {
       orderId: "order-2",
     })).rejects.toThrow("Upload session orderId mismatch");
   });
+
+  test('rechecks each stored part, and assembles out-of-order deliveries in index order',async()=>{
+    const {uploadId}=await createUploadSession({organizationId:'tenant',createdByUserId:'owner',purpose:'order-attachment',filename:'fixture.bin',mimeType:'application/octet-stream',sizeBytes:7,chunkSizeBytes:3});
+    for(const [idx,bytes] of [[2,'G'],[0,'ABC'],[1,'DEF']] as const) await writeUploadChunkFromStream({uploadId,chunkIndex:idx,stream:Readable.from(Buffer.from(bytes))});
+    const p=path.join(tmpRoot,uploadId,'chunks','1.part');
+    await fs.writeFile(p,'D');
+    await expect(finalizeUploadSession({uploadId,organizationId:'tenant'})).rejects.toThrow('Incorrect stored chunk size');
+    expect((await loadUploadSessionMeta(uploadId)).status).not.toBe('finalized');
+    await writeUploadChunkFromStream({uploadId,chunkIndex:1,stream:Readable.from(Buffer.from('DEF'))});
+    const file=await finalizeUploadSession({uploadId,organizationId:'tenant'});
+    expect(await fs.readFile(path.join(storageRoot,file.relativePath),'utf8')).toBe('ABCDEFG');
+  });
 });

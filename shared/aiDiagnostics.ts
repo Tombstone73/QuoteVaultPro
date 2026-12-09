@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { operatorProviderAttemptSchema } from "./operatorProviderAttempt";
 
 const safeId = z.string().trim().min(1).max(160).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const safeText = z.string().trim().min(1).max(160);
@@ -10,7 +11,7 @@ export const aiDiagnosticEnvelopeSchema = z.object({
   diagnosticType: z.enum(["ai_planner", "product_intent_compiler", "specialist_dispatch", "operator_runtime"]),
   tenantId: safeId, actorId: safeId.nullable(), conversationId: safeId.nullable(),
   provider: safeText.nullable(), model: safeText.nullable(), providerRequestId: safeId.nullable(),
-  stage: safeText, errorCode: safeText.nullable(), providerResponseState: z.enum(["not_received", "received", "empty", "parse_failed", "contract_failed", "accepted"]),
+  stage: safeText, errorCode: safeText.nullable(), providerResponseState: z.enum(["not_received", "unknown", "received", "empty", "parse_failed", "contract_failed", "accepted"]),
   parseMethod: z.enum(["none", "raw_json", "extracted_json", "repaired_json"]), repairAttempted: z.boolean(), repairResult: z.enum(["not_attempted", "succeeded", "failed"]),
   validationSchema: safeText.nullable(), validationIssuePaths: z.array(safeText).max(20), validationIssueCodes: z.array(safeText).max(20),
   returnedTopLevelKeys: z.array(safeText).max(30), missingRequiredKeys: z.array(safeText).max(30), unknownKeys: z.array(safeText).max(30),
@@ -39,6 +40,7 @@ export const aiDiagnosticEnvelopeSchema = z.object({
    * or provider reasoning. */
   operatorRuntime: z.object({
     step: z.number().int().positive().max(25),
+    transportAttempts: z.array(operatorProviderAttemptSchema).max(24).optional(),
     decisionType: safeText.nullable(), toolName: safeText.nullable(),
     argumentValidationSucceeded: z.boolean(), handlerEntered: z.boolean(),
     observationReturned: z.boolean(), continuationStarted: z.boolean(),

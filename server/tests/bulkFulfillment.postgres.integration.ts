@@ -12,7 +12,10 @@ import { seedDefaultPillsForOrg } from '../services/orderStatusPillService';
 // Preserve canonical quantity/production/ledger services. Only downstream billing
 // and auto-close are isolated; these tests cannot create financial records/mail.
 const billing = jest.fn<any>(async () => ({ status: 'skipped_existing_invoice', message: 'Synthetic policy', policy: 'manual', trigger: 'picked_up_or_shipped' }));
-jest.unstable_mockModule('../services/billingInvoiceAutomation', () => ({ billingInvoiceAutomationService: { ensureOrderBackedInvoiceForOrderTrigger: billing } }));
+jest.unstable_mockModule('../services/billingInvoiceAutomation', () => ({
+  billingInvoiceAutomationService: { ensureOrderBackedInvoiceForOrderTrigger: billing },
+  BillingInvoiceAutomationService: class { ensureOrderBackedInvoiceForOrderTrigger = billing; },
+}));
 jest.unstable_mockModule('../services/orderAutoCloseService', () => ({ reconcileOrderAutoCloseFailSoft: jest.fn<any>(async () => ({})) }));
 const { bulkFulfillmentOperations: bulk } = await import('../services/fulfillment/bulkOperations');
 const { canonicalFulfillmentOperations: canonical } = await import('../services/fulfillment/canonicalFulfillmentOperations');
@@ -158,6 +161,7 @@ test('stale previews, duplicate requests with changed payloads, tenant scope, an
   await expect(bulk.preview(randomUUID(), actor, { action: 'picked_up', selection: [select(f)] })).rejects.toMatchObject({ status: 403 });
   const app = express(); app.use(express.json());
   registerBulkFulfillmentRoutes(app, { isAuthenticated: (req: any, _res, next) => { req.user = { id: member }; next(); }, tenantContext: (req: any, _res, next) => { req.organizationId = org; req.orgRole = 'admin'; next(); } });
+  expect((await request(app).get('/api/fulfillment/bulk/permissions').expect(200)).body.data).toEqual({ canOperate: false, canReconcileLegacy: false });
   expect((await request(app).post('/api/fulfillment/bulk/preview').send({ action: 'picked_up', selection: [select(f)], actorOrgRole: 'admin' })).status).toBe(400);
   expect((await request(app).post('/api/fulfillment/bulk/preview').send({ action: 'picked_up', selection: [select(f)] })).status).toBe(403);
   const valid = await command('picked_up', [select(f, 0, 2)]); await bulk.execute(org, actor, valid);

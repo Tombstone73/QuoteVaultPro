@@ -1,6 +1,7 @@
 import { registerEpsCallbackRoutes } from "./routes/epsCallback.routes";
 import { cleanupLineCreateRequests } from "./services/lineCreateRequests";
 import { runShipmentTrackingTick } from './services/shipmentTrackingService';
+import { recoverQueuedUpsSubmissions } from './services/ups/upsStaffSubmissions';
 import { cleanupAbandonedPortalCarts } from './services/portalStorefrontCartRetention';
 import { cleanupAssistantPendingImages } from './services/assistantImageAttachments';
 import { startAlignedInterval } from './services/alignedInterval';
@@ -26,8 +27,10 @@ import { isWorkerEnabled, logWorkerStatus, getWorkerIntervalOverride, logWorkerT
 import { runInvoiceReminderJob } from "./invoiceReminderJob";
 import { startBulkInvoiceEmailQueueWorker } from "./services/invoiceBulkEmailQueue.service";
 import { reconcilePendingStripeObservations } from "./services/stripePaymentReconciliationService";
+import { submitReservedStripeRefund } from './operations/stripeRefundRequest';
 import { runMigrations } from "./runMigrations";
 import { getAllowedCorsOrigins, getRuntimeConfigLogLine } from "./lib/appRuntimeConfig";
+import { API_CORS_ALLOWED_HEADERS } from "./lib/apiCorsHeaders";
 import { getStartupSharedDevDatabaseWarning } from "./lib/runtimeEnvironment";
 import {
   INVOICE_LOGO_JSON_BODY_LIMIT_BYTES,
@@ -67,7 +70,7 @@ const corsOptions = {
   },
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "Idempotency-Key"],
+  allowedHeaders: API_CORS_ALLOWED_HEADERS,
   exposedHeaders: ["Set-Cookie"],
   maxAge: 86400, // 24 hours
 };
@@ -103,12 +106,17 @@ app.use(express.urlencoded({ extended: false }));
 
 app.use((req, res, next) => {
   const start = Date.now();
-  const path = req.path;
+  // Public report paths carry bearer tokens; confirmation/share responses may
+  // deliver a one-time token. Neither belongs in request/response logs.
+  const path = req.path.replace(/^(\/api\/shared\/reports)\/[^/]+.*$/i, '$1/[redacted]');
+  const sensitive = /\/\[redacted\]$/.test(path) || /^\/api\/ai-reports\/[^/]+\/shares\/?$/i.test(path) || /^\/api\/assistant\/plans\/[^/]+\/confirmations?\/?$/i.test(path)
+    || /^\/api\/invoices\/(?:customer-payment|[^/]+\/payments)\/stripe\/runtime-config\/?$/i.test(path)
+    || /^\/api\/ai\/(?:settings(?:\/input)?|connections\/chatgpt\/(?:oauth\/(?:login|consent)|status|revoke(?:\/input)?))\/?$/i.test(path);
   let capturedJsonResponse: Record<string, any> | undefined = undefined;
 
   const originalResJson = res.json;
   res.json = function (bodyJson, ...args) {
-    capturedJsonResponse = bodyJson;
+    if (!sensitive) capturedJsonResponse = bodyJson;
     return originalResJson.apply(res, [bodyJson, ...args]);
   };
 
@@ -225,6 +233,50 @@ process.on('uncaughtException', (error) => {
 
       // ===== BACKGROUND WORKERS INITIALIZATION =====
       // All workers gated by workerGates.ts for dev/preview cost control
+      if (isWorkerEnabled('SUPPORT_QUEUE_RECOVERY', true)) {
+        let recovering = false;
+        setInterval(async () => {
+          if (recovering) return;
+          recovering = true;
+          try { await (await import('./services/ai/supportQueueRecovery')).recoverPendingSupportJobs(); }
+          catch { console.warn('[SupportQueue] Pending job recovery deferred.'); }
+          finally { recovering = false; }
+        }, 60000).unref();
+      }
+      if (isWorkerEnabled('STAFF_ACCOUNT_NOTICE', true)) {
+        let running = false;
+        setInterval(async () => {
+          if (running) return;
+          running = true;
+          try {
+            const { deliverStaffAccountNotice } = await import('./services/staffAccountNotice');
+            for (let i = 0; i < 20 && await deliverStaffAccountNotice(); i++) { /* bounded queue drain */ }
+          } catch { console.warn('[StaffAccountNotice] Worker deferred; claimed deliveries will not be retried.'); }
+          finally { running = false; }
+        }, 15000).unref();
+      }
+      if (isWorkerEnabled('PORTAL_MAIL', true)) {
+        let running = false;
+        setInterval(async () => {
+          if (running) return;
+          running = true;
+          try {
+            const { deliverNextPortalMail } = await import('./services/portalMailWorker');
+            for (let i = 0; i < 20 && await deliverNextPortalMail(); i++) { /* bounded queue drain */ }
+          } catch { console.warn('[PortalMail] Worker deferred; claimed deliveries will not be retried.'); }
+          finally { running = false; }
+        }, 15000).unref();
+      }
+      if (isWorkerEnabled('ORDER_CREATE_EFFECTS', true)) {
+        let recovering = false;
+        setInterval(async () => {
+          if (recovering) return;
+          recovering = true;
+          try { await app.locals.recoverPendingOrderCreateEffects?.(); }
+          catch { console.warn('[DirectOrderCreate] Pending effect recovery deferred.'); }
+          finally { recovering = false; }
+        }, 60000).unref();
+      }
       
       // Thumbnail Worker
       const thumbnailsEnabled = isWorkerEnabled('THUMBNAILS', true);
@@ -277,6 +329,16 @@ process.on('uncaughtException', (error) => {
           });
       }
       
+      if (isWorkerEnabled('UPS_SUBMISSIONS', true)) {
+        const tick = () => recoverQueuedUpsSubmissions().catch(() => console.warn('[UPS] Queued submission recovery did not finish.'));
+        const timer = setInterval(() => { void tick(); }, 60_000);
+        timer.unref(); void tick();
+      }
+      if(isWorkerEnabled('ARTIFACT_STAGE_SUBMISSIONS',true)){
+        const tick=()=>import('./operations/stagingRequest').then(m=>m.recoverQueuedStages()).catch(()=>console.warn('[Staging] Queue recovery did not finish.'));
+        const timer=setInterval(()=>{void tick();},60_000);timer.unref();void tick();
+      }
+
       // Optional automatic QuickBooks workers (manual sync does not need them).
       const hasQbCreds = !!(process.env.QUICKBOOKS_CLIENT_ID && process.env.QUICKBOOKS_CLIENT_SECRET);
       
@@ -290,7 +352,7 @@ process.on('uncaughtException', (error) => {
         );
         if (qbSyncEnabled) {
           console.log('[Server] Starting QuickBooks sync worker...');
-          startSyncWorker();
+          startSyncWorker(app.locals.recoverQuickBooksSubmissions);
         }
 
         // QB Queue Worker (invoice/payment outbox sync)
@@ -442,6 +504,10 @@ process.on('uncaughtException', (error) => {
         void tick();
       }
       logWorkerStatus('Inbound Email Imports', inboundImportsEnabled, inboundImportsEnabled ? 30_000 : undefined);
+      // Explicitly authorized staff submissions survive a restart even when
+      // scheduled discovery and automatic tenant-wide imports are disabled.
+      const resumeStaffPulls=()=>inboundEmailIngestionService.recoverStaffPulls().catch(()=>console.warn('[InboundEmailImport] Staff pull retained for recovery.'));
+      const staffPullTimer=setInterval(()=>{void resumeStaffPulls();},30_000);staffPullTimer.unref?.();void resumeStaffPulls();
       if (inboundImportsEnabled) {
         const tick = () => inboundEmailIngestionService.recoverInterruptedImports().catch(() => console.warn('[InboundEmailImport] Tick failed; durable work is retained.'));
         const timer = setInterval(() => { void tick(); }, 30_000);
@@ -503,6 +569,11 @@ process.on('uncaughtException', (error) => {
               failed += summary.failed;
               failedEventIds.push(...summary.failedEventIds);
               if (summary.scanned < 50) break;
+            }
+            // Recover a bounded backlog of committed refund requests; each claim
+            // remains durable and provider-idempotent.
+            for (let refund = 0; refund < 20; refund += 1) {
+              if (await submitReservedStripeRefund() === null) break;
             }
             if (processed || failed) console.log(`[PaymentReconciliationTick] processed=${processed} failed=${failed}`);
             logWorkerTick('payment_reconciliation', Date.now() - tickStart, processed + failed);

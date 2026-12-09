@@ -176,8 +176,8 @@ export function upsProfitabilityCsv(rows: Awaited<ReturnType<typeof getUpsProfit
 /** Records later carrier billing evidence. A void request alone never creates a credit. */
 export async function recordUpsCarrierAdjustment(input: { organizationId: string; purchaseId: string; actorUserId: string;
   kind: 'CONFIRMED_CREDIT' | 'CARRIER_ADJUSTMENT'; amountCents: number; currency: string;
-  providerReference: string; note?: string | null }) {
-  return db.transaction(async tx => {
+  providerReference: string; note?: string | null }, runner: Pick<typeof db,'transaction'> = db) {
+  return runner.transaction(async tx => {
     const [purchase] = await tx.select().from(upsLabelPurchases).where(and(eq(upsLabelPurchases.organizationId, input.organizationId),
       eq(upsLabelPurchases.id, input.purchaseId))).for('update').limit(1);
     if (!purchase?.purchasedAt || purchase.carrierCostCents == null) throw new FulfillmentHttpError(409,

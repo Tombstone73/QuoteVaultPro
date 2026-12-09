@@ -15,6 +15,7 @@ import {
 } from "@shared/billingInvoicePolicy";
 import { isCanceledOrder } from "@shared/operationalState";
 import { createInvoiceFromOrderInTransaction } from "../invoicesService";
+import { hasOperationalEventScope, withOperationalEventScope } from './operationalDependencyEvents';
 
 export type BillingInvoiceAutomationStatus =
   | "created"
@@ -130,7 +131,7 @@ export class BillingInvoiceAutomationService {
     input: EnsureDraftInvoiceForOrderTriggerInput,
   ): Promise<BillingInvoiceAutomationResult> {
     try {
-      return await this.dbInstance.transaction(async (tx) => {
+      const create = () => this.dbInstance.transaction(async (tx) => {
         const [org] = await tx
           .select({ settings: organizations.settings })
           .from(organizations)
@@ -283,6 +284,8 @@ export class BillingInvoiceAutomationService {
           message: "Order-backed invoice created",
         };
       });
+      return await (this.dbInstance === db || hasOperationalEventScope()
+        ? withOperationalEventScope(create, { origin: 'system' }) : create());
     } catch (error: any) {
       if (isAutomationMilestoneUniqueViolation(error)) {
         const policy = await this.getBillingInvoiceTriggerPolicy(input.organizationId).catch(() => "manual_only" as const);

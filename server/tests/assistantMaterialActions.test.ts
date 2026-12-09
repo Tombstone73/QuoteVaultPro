@@ -41,8 +41,7 @@ describe("assistant Material actions", () => {
   test("uses canonical services, protected plans, and no route/database shortcuts", () => {
     const actions = read("server/services/assistant/materialActionService.ts");
     const commands = read("server/services/assistant/execution/materialActionsCommands.ts");
-    const assistant = read("server/services/assistant/assistantService.ts");
-    const executionRoutes = read("server/routes/assistantExecution.routes.ts");
+    const ordinaryBindings = read('server/services/assistant/cleanCapabilityGateway.ts');
     expect(actions).toContain("materialMutationService.create");
     expect(actions).toContain("materialFamilyCreationService.createFamily");
     expect(actions).toContain("materialFamilyCreationService.createVariant");
@@ -51,9 +50,6 @@ describe("assistant Material actions", () => {
     expect(actions).not.toContain("fetch(");
     expect(commands).toContain("confirmationRequired: true");
     expect(commands).toContain("partialFailurePolicy: name === \"materials.create_family\" ? \"record_and_stop\"");
-    expect(assistant).toContain("materials.prepare_action");
-    expect(assistant).toContain("materialCreationRequest");
-    expect(assistant).toContain("resolveExplicitCreationEntity(task.goal) === \"material\"");
-    expect(executionRoutes).toContain("assistantMaterialActionCommandNames");
+    expect(ordinaryBindings).not.toMatch(/materials\.prepare_action|assistant\.materials\.create|createMaterialPreparation/);
   });
 });

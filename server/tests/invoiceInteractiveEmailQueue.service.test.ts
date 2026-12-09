@@ -68,6 +68,7 @@ describe("interactive invoice email queue", () => {
         recipientEmail: "customer@example.test",
         subject: "Invoice #1004",
         message: "Thank you.",
+        reviewedPdfSha256: '1'.repeat(64),
       }],
     });
 
@@ -88,6 +89,7 @@ describe("interactive invoice email queue", () => {
         createdByUserName: "Dale",
         subject: "Invoice #1004",
         message: "Thank you.",
+        reviewedPdfSha256: '1'.repeat(64),
       },
     });
     expect(insertedValues[1]).not.toHaveProperty("sentAt");

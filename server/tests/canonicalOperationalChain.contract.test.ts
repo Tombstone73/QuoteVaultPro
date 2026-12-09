@@ -12,7 +12,8 @@ describe("canonical operational-chain boundaries", () => {
       source("server/services/canonicalProofingOperations.ts"),
     ]);
     expect(proofRoutes).toContain("canonicalProofingOperations.sendVersion");
-    expect(proofRoutes).toContain("canonicalProofingOperations.recordResponse");
+    expect(proofRoutes).toContain("applyStaffProofResponse(tx");
+    expect(await source('server/operations/proofing.ts')).toContain('canonicalProofingOperations.recordResponse(tx');
     expect(portalRoutes).toContain("canonicalProofingOperations.recordResponse");
     expect(portalService).toContain("canonicalProofingOperations.recordResponse");
     expect(operations).toContain("markProofVersionSent");
@@ -28,8 +29,10 @@ describe("canonical operational-chain boundaries", () => {
     ]);
     expect(routes).toContain("canonicalProductionOperations.startJob");
     expect(routes).toContain("canonicalProductionOperations.startJobInTransaction");
-    expect(routes).toContain("canonicalPrepressOperations.returnProductionJobs");
-    expect(assistant).toContain("canonicalProductionOperations.intakeLineItems");
+    expect(routes).toContain("returnProductionJobsToPrepressInTransaction(tx");
+    expect(assistant).toContain("canonicalProductionOperations.previewIntakeLineItems");
+    expect(assistant).toContain("private readonly executeReviewed = executeReviewedProductionIntake");
+    expect(assistant).toContain("this.executeReviewed({ input: claim.review.input");
     expect(assistant).toContain("canonicalProductionOperations.startJob");
     expect(assistant).toContain("canonicalProductionOperations.returnLineItemToPrepress");
     expect(assistant).toContain("canonicalProductionOperations.addJobNote");
@@ -43,8 +46,11 @@ describe("canonical operational-chain boundaries", () => {
       source("server/services/assistant/fulfillmentOperationsService.ts"),
       source("server/services/fulfillment/canonicalFulfillmentOperations.ts"),
     ]);
-    expect(routes).toContain("canonicalFulfillmentOperations.markShipmentShipped");
-    expect(routes).toContain("canonicalFulfillmentOperations.createOrGetPickupTicket");
+    expect(routes).toContain("invoke(req, staff.dispatch,");
+    expect(routes).toContain("invoke(req, staff.pickupTicket,");
+    const staff = await source('server/services/fulfillment/staffOperations.ts');
+    expect(staff).toContain('fulfillment.inTransaction(tx).markShipmentShipped');
+    expect(staff).toContain('fulfillment.inTransaction(tx).createOrGetPickupTicket');
     expect(assistant).toContain("canonicalFulfillmentOperations.markShipmentShipped");
     expect(assistant).toContain("canonicalFulfillmentOperations.createShipment");
     expect(operations).toContain("fulfillmentServiceV2");

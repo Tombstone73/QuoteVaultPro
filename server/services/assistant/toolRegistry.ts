@@ -1,5 +1,17 @@
 import { z, type ZodTypeAny } from "zod";
+import { vendorProfile, purchaseOrderProfile } from '../purchasing/detailViews';
+import type { StaffOperationRegistry } from '../../operations';
 import {
+  vendorSearchInputSchema, vendorSearchResultSchema, vendorGetInputSchema, vendorGetResultSchema,
+  purchaseOrderSearchInputSchema, purchaseOrderSearchResultSchema, purchaseOrderGetInputSchema, purchaseOrderGetResultSchema,
+} from "@shared/purchasingReadContracts";
+import { productionJobListReadDescriptor } from "./productionJobListReadDescriptor";
+import { customerResolutionReadDescriptor, investigationGetReadDescriptor, orderSearchReadDescriptor } from "./readToolDescriptors";
+import type { AssistantReadSemantics } from "./readToolDescriptor";
+import { currentReadinessInput, currentReadinessResult } from "./currentOrderReadinessTool";
+import {
+  assistantCurrentOrderStatusInputSchema,
+  assistantCurrentOrderStatusResultSchema,
   analyticsCustomerBalanceInputSchema,
   analyticsCustomerBalanceResultSchema,
   assistantCustomerSummaryInputSchema,
@@ -12,8 +24,6 @@ import {
   assistantGlobalSearchResultSchema,
   investigationSearchInputSchema,
   investigationSearchResultSchema,
-  investigationGetInputSchema,
-  investigationGetResultSchema,
   investigationRelatedInputSchema,
   investigationRelatedResultSchema,
   investigationHistoryInputSchema,
@@ -30,8 +40,6 @@ import {
   assistantOrderDueSummaryResultSchema,
   assistantCompletedJobReportInputSchema,
   assistantCompletedJobReportResultSchema,
-  analyticsResolveCustomerInputSchema,
-  analyticsResolveCustomerResultSchema,
   analyticsCustomerProductSalesInputSchema,
   analyticsCustomerProductSalesResultSchema,
   analyticsCustomerUninvoicedOrdersInputSchema,
@@ -42,8 +50,6 @@ import {
   assistantInvoiceFilterTotalResultSchema,
   assistantOrderSummaryInputSchema,
   assistantOrderSummaryResultSchema,
-  assistantOrderSearchInputSchema,
-  assistantOrderSearchResultSchema,
   assistantProductSummaryInputSchema,
   assistantProductSummaryResultSchema,
   assistantProductPricingInputSchema,
@@ -60,8 +66,9 @@ import {
  * intentionally contain no organization, user, route URL, or permission data.
  */
 export interface AssistantTrustedToolContext {
+  investigationAccess?: import("../investigation/investigationService").InvestigationAccessPolicy;
   scope: { organizationId: string; userId: string };
-  actor: { userId: string; email: string | null };
+  actor: { userId: string; email: string | null; organizationRole?: string | null };
   permissions: readonly string[];
   context: AssistantContextEnvelope;
   correlationId: string;
@@ -101,12 +108,15 @@ export interface AssistantToolDefinition<TInput = unknown> {
   sourceLinkBehavior: AssistantToolSourceLinkBehavior;
   auditCategory: string;
   modelSummarizationAllowed: boolean;
+  readSemantics?: AssistantReadSemantics;
   adapter?: AssistantToolAdapter<TInput>;
+  nativeOwner?: (registry: StaffOperationRegistry) => boolean;
 }
 
 export type AssistantToolAdapters = Partial<Record<AssistantToolName, AssistantToolAdapter>>;
 
 const toolMetadata = {
+  "production.list_jobs": productionJobListReadDescriptor,
   "search.global": {
     description: "Find bounded tenant-scoped business records only when the relevant entity is genuinely unresolved. Arguments: query (required text), optional entityType customer|product, optional limit 1–20. For known product discovery, set entityType to product. Never rediscover a trusted task or page-context entity: use its applicable summary, detail, or pricing capability directly with the trusted product reference.",
     requiredPermission: "internal_staff",
@@ -122,22 +132,17 @@ const toolMetadata = {
     modelSummarizationAllowed: true,
   },
   "investigation.search": {
-    description: "Resolve a tenant-scoped Order, Customer, Contact, Quote, Order Line, Artwork, Production Job, Fulfillment workspace, Pickup Activity, Shipment, or Invoice reference. Artwork results contain safe metadata only, never a file, preview, or storage location. Returns every bounded plausible match and never guesses when more than one record matches.",
+    description: "Resolve tenant-scoped orders, customers, contacts, quotes, order lines, artwork, production jobs (production_job), fulfillment workspaces, pickup activity, shipments, invoices or payment receipts by identity text. Use resourceTypes ['payment'] for a payment reference; results identify canonical staff receipt IDs, not individual allocation collections. Native receipt identity search is bounded, not a settlement search or exhaustive population; no pagination. Never guess among returned matches. Follow investigation.get and related for receipt allocations, invoices, orders and customer identity. Artwork exposes safe metadata only, never storage locations or files.",
     requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const,
     inputSchema: investigationSearchInputSchema,
-    providerInputSchema: { type: "object", additionalProperties: false, required: ["query"], properties: { query: { type: "string", minLength: 1, maxLength: 160 }, resourceTypes: { type: "array", items: { enum: ["order", "customer", "contact", "quote", "order_line", "artwork", "production_job", "fulfillment", "pickup_activity", "shipment", "invoice"] }, minItems: 1, maxItems: 6 }, limit: { type: "integer", minimum: 1, maximum: 20 } } },
+    providerInputSchema: { type: "object", additionalProperties: false, required: ["query"], properties: { query: { type: "string", minLength: 1, maxLength: 160 }, resourceTypes: { type: "array", items: { enum: ["order", "customer", "contact", "quote", "order_line", "artwork", "production_job", "fulfillment", "pickup_activity", "shipment", "invoice", "payment"] }, minItems: 1, maxItems: 6 }, limit: { type: "integer", minimum: 1, maximum: 20 } } },
     resultSchema: investigationSearchResultSchema, maxResults: 20, timeoutMs: 5_000, dataClassification: "internal", sourceLinkBehavior: "optional", auditCategory: "assistant_investigation_search", modelSummarizationAllowed: true,
   },
-  "investigation.get": {
-    description: "Return one compact current snapshot for a previously resolved tenant-scoped investigation resource. An Order summary is not proof that a related authoritative resource lacks a requested fact; follow declared relationships for fulfillment quantities and pickup activity before drawing an absence conclusion.",
-    requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const, inputSchema: investigationGetInputSchema,
-    providerInputSchema: { type: "object", additionalProperties: false, required: ["resource"], properties: { resource: { type: "object", additionalProperties: false, required: ["type", "id"], properties: { type: { enum: ["order", "customer", "contact", "quote", "order_line", "artwork", "production_job", "fulfillment", "pickup_activity", "shipment", "invoice"] }, id: { type: "string" } } } } },
-    resultSchema: investigationGetResultSchema, maxResults: 1, timeoutMs: 5_000, dataClassification: "internal", sourceLinkBehavior: "required", auditCategory: "assistant_investigation_get", modelSummarizationAllowed: true,
-  },
+  "investigation.get": investigationGetReadDescriptor,
   "investigation.related": {
-    description: "Traverse explicitly permitted tenant-scoped investigation relationships from a resolved resource. Follow an Order to its Fulfillment workspace and Pickup Activity when a fulfillment fact is requested. Depth is limited to two, results are bounded, and cycles are suppressed.",
+    description: "Traverse tenant-scoped relationships from resource {type,id}. Use payment with applies_to_invoice for canonical receipt allocations to Invoices; then invoices_order links Invoices to Orders, belongs_to_customer links their customer. Invoice-to-receipt traversal uses applies_to_invoice too. For Orders/jobs use has_production_job. State comes from investigation.get, not relationship membership. Depth <=2, limit <=20, cycles suppressed; edges deduplicate target identities, so use the payment snapshot for per-allocation amounts/refund lineage. Bounded edges with no pagination are not an exhaustive population, even when truncated is false.",
     requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const, inputSchema: investigationRelatedInputSchema,
-    providerInputSchema: { type: "object", additionalProperties: false, required: ["resource"], properties: { resource: { type: "object" }, relationships: { type: "array", items: { enum: ["belongs_to_customer", "contains_line", "has_production_job", "has_fulfillment_workspace", "has_pickup_activity", "fulfills_order", "invoices_order", "has_contact", "originated_from_quote", "has_artwork", "supersedes_artwork"] } }, depth: { type: "integer", minimum: 1, maximum: 2 }, limit: { type: "integer", minimum: 1, maximum: 20 } } },
+    providerInputSchema: { type: "object", additionalProperties: false, required: ["resource"], properties: { resource: { type: "object", additionalProperties: false, required: ["type", "id"], properties: { type: { enum: ["order", "customer", "contact", "quote", "order_line", "artwork", "production_job", "fulfillment", "pickup_activity", "shipment", "invoice", "payment"] }, id: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9:_-]+$" } } }, relationships: { type: "array", minItems: 1, maxItems: 5, items: { enum: ["belongs_to_customer", "contains_line", "has_production_job", "has_fulfillment_workspace", "has_pickup_activity", "fulfills_order", "invoices_order", "has_contact", "originated_from_quote", "has_artwork", "supersedes_artwork", "applies_to_invoice"] } }, depth: { type: "integer", minimum: 1, maximum: 2 }, limit: { type: "integer", minimum: 1, maximum: 20 } } },
     resultSchema: investigationRelatedResultSchema, maxResults: 20, timeoutMs: 5_000, dataClassification: "internal", sourceLinkBehavior: "required", auditCategory: "assistant_investigation_related", modelSummarizationAllowed: true,
   },
   "investigation.history": {
@@ -203,14 +208,22 @@ const toolMetadata = {
     auditCategory: "assistant_order_summary",
     modelSummarizationAllowed: true,
   },
-  "orders.search": {
-    description: "Search, filter, and sort the current tenant's Orders using the same canonical query as the Orders UI. Use for recent Orders and general Order lists; use orders.get_summary for one exact Order.",
-    requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const,
-    inputSchema: assistantOrderSearchInputSchema,
-    providerInputSchema: { type: "object", additionalProperties: false, properties: { query: { type: "string" }, status: { type: "string" }, priority: { type: "string" }, customerId: { type: "string" }, sort: { enum: ["newest", "order_number_asc", "order_number_desc", "customer_asc", "customer_desc", "total_asc", "total_desc", "due_date_asc", "due_date_desc", "status_asc", "status_desc", "priority_asc", "priority_desc"] }, limit: { type: "integer", minimum: 1, maximum: 20 } } },
-    resultSchema: assistantOrderSearchResultSchema, maxResults: 20, timeoutMs: 5_000,
-    dataClassification: "internal", sourceLinkBehavior: "optional", auditCategory: "assistant_order_search", modelSummarizationAllowed: true,
+  "orders.current_status": {
+    description: "Use for 'What is the status of this order?' on an Order page. Reads the open Order's saved workflow state and assigned status pill from PrintersHero. Takes no arguments. If no Order is open, ask which Order the user means.",
+    requiredPermission: "internal_staff", requiredContext: ["trusted_actor", "page_context"] as const,
+    inputSchema: assistantCurrentOrderStatusInputSchema,
+    providerInputSchema: { type: "object", properties: {}, additionalProperties: false },
+    resultSchema: assistantCurrentOrderStatusResultSchema, maxResults: 1, timeoutMs: 5_000,
+    dataClassification: "internal", sourceLinkBehavior: "required", auditCategory: "assistant_order_status", modelSummarizationAllowed: true,
   },
+  "orders.current_readiness": {
+    description: "Read the current order's native readiness indicators (Christmas lights), blockers, proof and line states. Use view fulfillment for physical readiness, missing units or fulfillment actions. Read again for current evidence. Report only the native reasons and authority supplied; no immediate action needed is not an overall production-ready verdict. Never execute a correction.",
+    requiredPermission: "internal_staff", requiredContext: ["trusted_actor", "page_context"],
+    inputSchema: currentReadinessInput, providerInputSchema: { type: "object", additionalProperties: false, properties: { view: { enum: ["operational", "fulfillment"] } } },
+    resultSchema: currentReadinessResult, maxResults: 1, timeoutMs: 5_000,
+    dataClassification: "internal", sourceLinkBehavior: "required", auditCategory: "assistant_order_readiness", modelSummarizationAllowed: true,
+  },
+  "orders.search": orderSearchReadDescriptor,
   "products.get_summary": {
     description: "Return a reduced catalog, pricing-engine sheet-layout configuration, and production-routing summary for one product. This is not a calculated customer price. Product-level Allow Rotation / Mixed Sheet Layout is distinct from customer-selectable PBV2 options.",
     requiredPermission: "catalog_read",
@@ -274,10 +287,15 @@ const toolMetadata = {
     modelSummarizationAllowed: true,
   },
   "production.get_queue_summary": {
-    description: "Return a bounded tenant-scoped production queue for one station or all configured stations.",
+    description: "Read a bounded tenant-scoped queue of nonterminal production jobs for one configured station or all stations. Optional filters: stationKey (resolved against tenant stations), status queued|in_progress|paused, due overdue|today|tomorrow, includeOverdue, limit 1-20. Omit status for all nonterminal statuses; unfinished is not a status token. Jobs on closed/canceled orders are excluded. Due uses productionDueDate then dueDate then promisedDate, not Orders list dueDate. No pagination or exhaustive job-list guarantee; orderGroups groups only returned jobs. Oldest active job is omitted when deadline filters restrict this queue. No predicted lateness ranking.",
     requiredPermission: "internal_staff",
     requiredContext: ["trusted_actor"] as const,
     inputSchema: assistantProductionQueueInputSchema,
+    providerInputSchema: { type: "object", additionalProperties: false, properties: {
+      stationKey: { type: "string", minLength: 1, maxLength: 100, pattern: "^[A-Za-z0-9][A-Za-z0-9 _-]*$" },
+      status: { enum: ["queued", "in_progress", "paused"] }, due: { enum: ["overdue", "today", "tomorrow"] },
+      includeOverdue: { type: "boolean" }, limit: { type: "integer", minimum: 1, maximum: 20 },
+    } },
     resultSchema: assistantProductionQueueResultSchema,
     maxResults: 20,
     timeoutMs: 5_000,
@@ -329,19 +347,7 @@ const toolMetadata = {
     auditCategory: "assistant_completed_job_report",
     modelSummarizationAllowed: true,
   },
-  "analytics.resolve_customer": {
-    description: "Resolve a bounded tenant-scoped customer reference for analytical reporting.",
-    requiredPermission: "finance_read",
-    requiredContext: ["trusted_actor"] as const,
-    inputSchema: analyticsResolveCustomerInputSchema,
-    resultSchema: analyticsResolveCustomerResultSchema,
-    maxResults: 10,
-    timeoutMs: 3_000,
-    dataClassification: "restricted_finance",
-    sourceLinkBehavior: "required",
-    auditCategory: "assistant_analytics_customer_resolution",
-    modelSummarizationAllowed: true,
-  },
+  "analytics.resolve_customer": customerResolutionReadDescriptor,
   "analytics.customer_product_sales": {
     description: "Aggregate bounded posted invoice-line sales for one resolved customer and date range.",
     requiredPermission: "finance_read",
@@ -408,6 +414,36 @@ const toolMetadata = {
     sourceLinkBehavior: "required",
     auditCategory: "assistant_analytics_customer_balance",
     modelSummarizationAllowed: true,
+  },
+  "vendors.search": {
+    description: "Search the current organization's Vendors by name or contact information. Returns one bounded native page with vendor IDs for detail reads.",
+    requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const,
+    inputSchema: vendorSearchInputSchema, resultSchema: vendorSearchResultSchema,
+    maxResults: 20, timeoutMs: 5_000, dataClassification: "internal", sourceLinkBehavior: "optional",
+    auditCategory: "assistant_vendor_search", modelSummarizationAllowed: true,
+  },
+  "vendors.get": {
+    nativeOwner: registry => registry.implementsRead(vendorProfile),
+    description: "Read one tenant-scoped Vendor profile by a resolved vendor ID, including purchasing terms and contacts.",
+    requiredPermission: "internal_staff", requiredContext: ["trusted_actor"] as const,
+    inputSchema: vendorGetInputSchema, resultSchema: vendorGetResultSchema,
+    maxResults: 1, timeoutMs: 5_000, dataClassification: "internal", sourceLinkBehavior: "required",
+    auditCategory: "assistant_vendor_detail", modelSummarizationAllowed: true,
+  },
+  "purchase_orders.search": {
+    description: "Search and page native Purchase Orders by vendor ID, saved status, PO number or note text, and issue dates. Use vendors.search to resolve a vendor first; follow a returned PO ID with purchase_orders.get.",
+    requiredPermission: "finance_read", requiredContext: ["trusted_actor"] as const,
+    inputSchema: purchaseOrderSearchInputSchema, resultSchema: purchaseOrderSearchResultSchema,
+    maxResults: 20, timeoutMs: 5_000, dataClassification: "restricted_finance", sourceLinkBehavior: "optional",
+    auditCategory: "assistant_purchase_order_search", modelSummarizationAllowed: true,
+  },
+  "purchase_orders.get": {
+    nativeOwner: registry => registry.implementsRead(purchaseOrderProfile),
+    description: "Read one tenant-scoped Purchase Order with vendor, related Order, charges, received quantities, and line items. Stored payment instructions and raw vendor document bytes are excluded.",
+    requiredPermission: "finance_read", requiredContext: ["trusted_actor"] as const,
+    inputSchema: purchaseOrderGetInputSchema, resultSchema: purchaseOrderGetResultSchema,
+    maxResults: 1, timeoutMs: 5_000, dataClassification: "restricted_finance", sourceLinkBehavior: "required",
+    auditCategory: "assistant_purchase_order_detail", modelSummarizationAllowed: true,
   },
 } satisfies Record<AssistantToolName, Omit<AssistantToolDefinition, "name" | "version" | "readOnly" | "adapter">>;
 

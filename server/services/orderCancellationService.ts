@@ -2,6 +2,8 @@ import { retireInvoicePaymentSessions, lockInvoicePaymentContext } from './invoi
 import { and, desc, eq, inArray, ne, or } from "drizzle-orm";
 
 import { db } from "../db";
+import { afterOperationalCommit, recordOperationalDependency, withOperationalEventScope } from './operationalDependencyEvents';
+import { stageInvoiceTransition } from './invoiceOperationalDependencies';
 import {
   auditLogs,
   fulfillmentEvents,
@@ -39,6 +41,14 @@ import {
   isUnfinishedProductionRunMember,
 } from "@shared/productionRunLifecycle";
 import { applyWorkflowStatusPillFailSoft } from "./workflowStatusPillService";
+import { orderLifecycleDependencies } from './orderOperationalDependencies';
+import { stageProductionJobOperationalDependencies } from './productionOperationalDependencies';
+
+export function stageOrderCancellationDependencies(organizationId: string, orderId: string, previousState: string | null) {
+  recordOperationalDependency({ organizationId,
+    dependencies: orderLifecycleDependencies(previousState, 'canceled'),
+    entityId: orderId, origin: 'staff' });
+}
 
 export type OrderCancellationBlockCode =
   | "ORDER_NOT_FOUND"
@@ -476,7 +486,7 @@ async function stopTimerIfRunning(tx: any, args: {
   return true;
 }
 
-export async function cancelOrder(args: {
+type CancelArgs = {
   organizationId: string;
   orderId: string;
   actorUserId: string;
@@ -484,13 +494,9 @@ export async function cancelOrder(args: {
   internalNote?: string | null;
   ipAddress?: string | null;
   userAgent?: string | null;
-}): Promise<OrderCancellationResult> {
-  const result = await db.transaction(async (tx) => {
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const warnings: string[] = [];
-    const sideEffects = emptySideEffects();
-
+};
+type CancelTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+async function cancellationTargets(tx:CancelTx,args:Pick<CancelArgs,'organizationId'|'orderId'>) {
     const [order] = await tx
       .select()
       .from(orders)
@@ -642,6 +648,29 @@ export async function cancelOrder(args: {
       });
     }
 
+    return {order,orderInvoices,orderLineRows,orderProductionJobs,linkedShipmentRows,pickupRows,reservedInventoryRows,activeProofRows,invoiceDecisions,shipmentDecisions};
+}
+
+export async function reviewOrderCancellation(args:CancelArgs,executor?:CancelTx) {
+  const review=async(tx:CancelTx)=>{
+    const target=await cancellationTargets(tx,args);
+    const sorted=(rows:string[])=>rows.sort();
+    const jobs=target.orderProductionJobs.filter(isOperationallyActiveProductionJob);
+    const timers=await Promise.all(jobs.map(async job=>(await getLatestTimerType(tx,args.organizationId,job.id))?.type==='timer_started'?job.id:null));
+    return {orderId:target.order.id,number:target.order.orderNumber,previous:target.order.state,reason:args.reason,note:args.internalNote??null,
+      cancelLines:sorted(target.orderLineRows.filter(line=>line.status!=='canceled'&&line.status!=='complete'&&line.workflowState!=='completed').map(l=>l.id)),
+      cancelJobs:sorted(jobs.map(j=>j.id)),stopTimers:sorted(timers.filter((id):id is string=>id!==null)),
+      voidInvoices:target.orderInvoices.filter(i=>target.invoiceDecisions.some(d=>d.action==='void'&&d.invoiceId===i.id)).map(i=>({id:i.id,number:i.invoiceNumber,status:i.status,balance:i.balanceDue,version:i.invoiceVersion})).sort((a,b)=>a.id.localeCompare(b.id)),
+      voidShipments:sorted(target.shipmentDecisions.filter(d=>d.action==='void').map(d=>d.shipmentId)),voidPickups:sorted(target.pickupRows.filter(t=>['DRAFT','READY_FOR_PICKUP'].includes(t.status.toUpperCase())).map(t=>t.id)),
+      retireProofs:sorted(target.activeProofRows.map(p=>p.id)),releaseReservations:sorted(target.reservedInventoryRows.map(r=>r.id)),workflowStatus:(await getCancellationWorkflowStatus(tx,args.organizationId))?.id??null};
+  };
+  return executor?review(executor):db.transaction(review);
+}
+
+export async function cancelOrder(args:CancelArgs,executor?:CancelTx):Promise<OrderCancellationResult> {
+  const persist=async(tx:CancelTx)=>{
+    const {order,orderInvoices,orderLineRows,orderProductionJobs,linkedShipmentRows,pickupRows,reservedInventoryRows,activeProofRows,invoiceDecisions,shipmentDecisions}=await cancellationTargets(tx,args);
+    const now=new Date(),nowIso=now.toISOString(),warnings:string[]=[],sideEffects=emptySideEffects();
     const actorName = await getActorName(tx, args.actorUserId);
     const reasonLabel = orderCancellationReasonLabels[args.reason];
     const noteText = args.internalNote?.trim() || null;
@@ -665,6 +694,8 @@ export async function cancelOrder(args: {
           updatedAt: now,
         })
         .where(and(eq(productionJobs.organizationId, args.organizationId), eq(productionJobs.id, job.id)));
+      stageProductionJobOperationalDependencies({ organizationId: args.organizationId, jobId: job.id,
+        previous: job, next: { stationKey: job.stationKey, status: 'canceled' }, origin: 'staff' });
 
       await tx.insert(productionEvents).values({
         organizationId: args.organizationId,
@@ -741,7 +772,7 @@ export async function cancelOrder(args: {
       await retireInvoicePaymentSessions(tx, { organizationId: args.organizationId, invoiceId: decision.invoiceId, expectedVersion: Number(invoice?.invoiceVersion || 1) });
       const voidNote = `Voided by order cancellation (${reasonLabel})${noteText ? `: ${noteText}` : ""}`;
       const existingNote = String(invoice?.notesInternal || "").trim();
-      await tx
+      const [voidedInvoice] = await tx
         .update(invoices)
         .set({
           status: "void",
@@ -749,7 +780,9 @@ export async function cancelOrder(args: {
           notesInternal: existingNote ? `${existingNote}\n${voidNote}` : voidNote,
           updatedAt: now,
         } as any)
-        .where(and(eq(invoices.organizationId, args.organizationId), eq(invoices.id, decision.invoiceId)));
+        .where(and(eq(invoices.organizationId, args.organizationId), eq(invoices.id, decision.invoiceId))).returning();
+      if (voidedInvoice) stageInvoiceTransition({ organizationId: args.organizationId, invoiceId: decision.invoiceId,
+        previous: invoice, next: voidedInvoice, origin: 'staff' });
       sideEffects.voidedInvoiceIds.push(decision.invoiceId);
     }
 
@@ -831,6 +864,7 @@ export async function cancelOrder(args: {
     if (!updatedOrder) {
       throw new OrderCancellationError(409, "ORDER_ALREADY_CANCELED", "Order was already cancelled by another request.");
     }
+    stageOrderCancellationDependencies(args.organizationId, args.orderId, order.state);
 
     if (workflowStatus) {
       await tx.insert(orderStatusEvents).values({
@@ -902,11 +936,12 @@ export async function cancelOrder(args: {
     }
 
     return { order: updatedOrder, warnings, sideEffects };
-  });
+  };
+  const result=executor?await persist(executor):await withOperationalEventScope(()=>db.transaction(persist));
 
   // Canonical cancellation commits first. Status-pill automation is fail-soft and
   // cannot roll back or weaken the cancellation side effects.
-  await applyWorkflowStatusPillFailSoft({
+  const applyPill=async()=>{await applyWorkflowStatusPillFailSoft({
     organizationId: args.organizationId,
     orderId: args.orderId,
     triggerKey: "order_canceled",
@@ -917,7 +952,9 @@ export async function cancelOrder(args: {
       workflowEvent: "order_canceled",
       cancellationReason: args.reason,
     },
-  });
+  });};
+  if(executor){afterOperationalCommit(applyPill);return result;}
+  await applyPill();
 
   const [refreshedOrder] = await db
     .select()

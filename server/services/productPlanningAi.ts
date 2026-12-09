@@ -781,6 +781,7 @@ export class ProductPlanningAiAssistant {
     private readonly provider: AiProviderAdapter = createConfiguredAiProvider(),
     private readonly aiFoundationRepo: AiFoundationRepository = new DrizzleAiFoundationRepository(),
     private readonly resolveProvider = aiProviderResolver.resolveProvider.bind(aiProviderResolver),
+    private readonly trackedRequest?: (prompt: { promptVersion: string; system: string; user: string }, config: Awaited<ReturnType<typeof aiProviderResolver.resolveProvider>>) => void,
   ) {}
 
   private async runLiveJson<T>(
@@ -790,6 +791,7 @@ export class ProductPlanningAiAssistant {
     metadata: Record<string, unknown>,
   ): Promise<ProductPlanningAiRunResult<T> | null> {
     const resolved = await this.resolveProvider({ orgId, feature: PRODUCT_PLANNING_AI_FEATURE });
+    this.trackedRequest?.(prompt, resolved);
     if (!resolved.enabled) {
       return null;
     }
@@ -805,6 +807,7 @@ export class ProductPlanningAiAssistant {
         providerConfig: resolved,
       });
     } catch (error) {
+      if (this.trackedRequest) throw error; // Submission owner records uncertain delivery; never resend or claim fallback success.
       if (error instanceof AiProviderUnavailableError) return null;
       console.warn("[ProductPlanningAI] Live provider failed, using fallback.", { error: compactError(error) });
       return null;

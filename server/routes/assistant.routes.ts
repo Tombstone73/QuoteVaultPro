@@ -4,14 +4,8 @@ import {
   ASSISTANT_MESSAGE_TOO_LONG_MESSAGE,
   assistantCreateConversationRequestSchema,
   assistantBulkArchiveConversationsRequestSchema,
-  assistantContextEnvelopeSchema,
-  assistantReportResolutionCancelRequestSchema,
-  assistantReportResolutionSelectionRequestSchema,
   assistantUpdateConversationRequestSchema,
   assistantTurnRequestSchema,
-  type AssistantReportResolutionSelectionRequest,
-  type AssistantReportResolutionCancelRequest,
-  type AssistantReportResolutionSelectionResponse,
 } from "@shared/assistantContracts";
 import { getRequestOrganizationId } from "../tenantContext";
 import {
@@ -21,28 +15,24 @@ import {
   responseStateForCards,
   type AssistantActor,
   type AssistantRepository,
-  type AssistantScope,
 } from "../services/assistant/assistantService";
 import { OrganizationAssistantCapabilityResolver } from "../services/assistant/assistantCapabilities";
+import { requireAssistantEnabled } from "./assistantEnablement";
+import { measureOperatorTurn } from "../services/assistant/operatorTurnMetrics";
 import { DrizzleAssistantRepository } from "../storage/assistant.repo";
-import { AnalyticalCustomerResolutionService } from "../services/assistant/analyticalCustomerResolution";
-import { AssistantAnalyticsReportingRepository } from "../storage/assistantAnalyticsReporting.repo";
-import { assistantReportEntityResolutionsRepository } from "../storage/assistantReportEntityResolutions.repo";
-import { canonicalProductIntentCards, ConfiguredCanonicalProductIntentRouter } from "../services/assistant/productManagementSkill";
-import { and, asc, desc, eq, or, sql } from "drizzle-orm";
+import { and, asc, eq, or, sql } from "drizzle-orm";
 import { db } from "../db";
 import { aiAuditEvents, assistantQuoteIntakeSessions, quotes } from "@shared/schema";
 import { aiDiagnosticEnvelopeSchema } from "@shared/aiDiagnostics";
 import { legacyChatPermissionsForOrganizationRole } from "../services/assistant/actorAuthorityShadowAdapters";
 import { compareAssistantAuthority, emitAssistantAuthorityShadowDiagnostic, resolveAssistantActorAuthority } from "../services/assistant/actorAuthorityResolver";
-import { hasCanonicalProposalCard } from "../services/assistant/canonicalProductIntentCardPersistence";
 import { AssistantImageError, readAssistantImage, removeAssistantImage, uploadAssistantImage } from "../services/assistantImageAttachments";
 import { parseAssistantImageUpload } from "../services/assistantImageMultipart";
 import { attachSavedQuoteLinks } from "../services/assistant/savedQuoteConversationLinks";
-
-const canonicalInteractionRequestSchema = z.object({
-  proposalId: z.string().uuid(), action: z.enum(["accept_recommendation", "dismiss_recommendation", "apply_candidate"]), actionId: z.string().min(3).max(128), newProductName: z.string().trim().min(1).max(160).optional(),
-}).strict();
+import { bindPreviewReads } from '../services/staffPreviewReadAuthority';
+import { bindPlatformSession } from '../services/platformSessionAuthority';
+import {bindPreviewLifecycle} from '../services/previewLifecycleAuthority';
+import {bindDiagnosticCart} from '../services/diagnosticCartAuthority';
 
 function getUserId(user: unknown): string | null {
   const candidate = user as { id?: unknown; claims?: { sub?: unknown } } | null;
@@ -56,6 +46,10 @@ function buildActor(req: Request, userId: string): AssistantActor {
   const organizationId = typeof req.organizationId === "string" ? req.organizationId : "";
   const authority = resolveAssistantActorAuthority({ actorUserId: userId, organizationId, organizationRole: req.orgRole, authenticationSource: "authenticated_request", tenantSource: "tenant_context" });
   const actor = {
+    previewReads: bindPreviewReads(req),
+    platformSession: bindPlatformSession(req),
+    previewLifecycle: bindPreviewLifecycle(req),
+    diagnosticCart: bindDiagnosticCart(req),
     userId,
     email: typeof email === "string" ? email : null,
     ipAddress: req.ip ?? null,
@@ -63,6 +57,7 @@ function buildActor(req: Request, userId: string): AssistantActor {
     // tenantContext has already excluded customer-portal identities. Do not
     // consume any permission claim or request body field here.
     permissions: authority.grants,
+    organizationRole: authority.organizationRole,
   };
   emitAssistantAuthorityShadowDiagnostic(compareAssistantAuthority("chat", legacyChatPermissionsForOrganizationRole(req.orgRole), authority));
   return actor;
@@ -73,7 +68,9 @@ function conversationSummary(row: any) {
     id: row.id,
     title: row.title,
     status: row.status,
-    lastMessagePreview: row.lastMessagePreview ?? null,
+    // A generated answer may use grants the actor no longer holds. Summary
+    // endpoints do not load/re-authorize the evidence behind that answer.
+    lastMessagePreview: null,
     lastActivityAt: row.lastActivityAt instanceof Date ? row.lastActivityAt.toISOString() : row.lastActivityAt,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
     updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : row.updatedAt,
@@ -118,8 +115,19 @@ function withTurnBoundProposals(cards: unknown, turnId: string | null) {
 }
 
 function sendError(res: Response, error: unknown) {
+  if (error instanceof StaffOperationError) return res.status(error.status).json({error:{code:'attachment_inspection_failed',message:error.message,retryable:false}});
   if (error instanceof AssistantImageError) return res.status(error.statusCode).json({ error: { code: "assistant_image_error", message: error.message, retryable: error.statusCode >= 500 } });
   if (error instanceof AssistantServiceError) {
+    const turnErrors: Record<string, { code: string; retryable: boolean }> = {
+      ASSISTANT_NEW_CHAT_REQUIRED: { code: "new_chat_required", retryable: false },
+      ASSISTANT_TURN_BUSY: { code: "turn_busy", retryable: true },
+      ASSISTANT_TURN_STALE: { code: "turn_stale", retryable: false },
+      ASSISTANT_READ_HISTORY_FORBIDDEN: { code: "history_forbidden", retryable: false },
+      ASSISTANT_REPLAY_UNAVAILABLE: { code: "replay_unavailable", retryable: true },
+      ASSISTANT_RESERVATION_UNAVAILABLE: { code: "reservation_unavailable", retryable: true },
+    };
+    const failure = turnErrors[error.code];
+    if (failure) return res.status(error.statusCode).json({ error: { ...failure, message: error.message } });
     const code = error.code === "ASSISTANT_CONVERSATION_NOT_FOUND"
       ? "conversation_not_found"
         : error.code === "ASSISTANT_REQUEST_ID_CONFLICT"
@@ -170,94 +178,16 @@ function withoutUntrustedIdentity(raw: unknown): unknown {
 }
 
 export interface AssistantRouteDependencies {
+  enablement?: Parameters<typeof requireAssistantEnabled>[0];
   service?: AssistantService;
   repository?: AssistantRepository;
-  canonicalProductIntentRouter?: Pick<ConfiguredCanonicalProductIntentRouter, "interact">;
-  orderOptionSelectionService?: AssistantOrderOptionSelectionService;
-  /**
-   * Reporting entity selection is intentionally a separate server-owned
-   * continuation boundary.  The route only supplies authenticated scope,
-   * server-derived actor permissions, the resolution path id, and the two
-   * opaque client values; it never receives a company id or report plan.
-   */
-  reportResolutionService?: AssistantReportResolutionSelectionService;
+  capabilities?: ConstructorParameters<typeof AssistantService>[1];
+  decisionProvider?: ConstructorParameters<typeof AssistantService>[2];
+  providerResolver?: ConstructorParameters<typeof AssistantService>[3];
 }
 
-export interface AssistantReportResolutionSelectionService {
-  selectReportResolution(
-    scope: AssistantScope,
-    resolutionId: string,
-    actor: AssistantActor,
-    input: AssistantReportResolutionSelectionRequest,
-  ): Promise<AssistantReportResolutionSelectionResponse>;
-  cancelReportResolution?(
-    scope: AssistantScope,
-    resolutionId: string,
-    actor: AssistantActor,
-    input: AssistantReportResolutionCancelRequest,
-  ): Promise<unknown>;
-}
-
-export interface AssistantOrderOptionSelectionService {
-  submitOrderOptionSelections(scope: AssistantScope, conversationId: string, actor: AssistantActor, input: { orderIntakeSessionId: string; expectedIntakeVersion: string; lineIndex?: number; productId: string; pbv2TreeVersionId: string; selections: Array<{ nodeId: string; valueId: string }>; useRemainingDefaults: boolean; context: unknown }): Promise<any>;
-}
-
-const assistantOrderOptionSelectionRequestSchema = z.object({
-  expectedIntakeVersion: z.string().regex(/^[a-f0-9]{64}$/),
-  lineIndex: z.number().int().min(0).max(99).optional(),
-  productId: z.string().trim().min(1).max(128),
-  pbv2TreeVersionId: z.string().trim().min(1).max(128),
-  selections: z.array(z.object({ nodeId: z.string().trim().min(1).max(128), valueId: z.string().trim().min(1).max(256) }).strict()).max(30),
-  useRemainingDefaults: z.boolean(),
-  context: assistantContextEnvelopeSchema,
-}).strict();
-
-function sendOrderOptionSelectionError(res: Response, error: unknown) {
-  const code = typeof error === "object" && error && "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
-  if (["ORDER_OPTION_SELECTION_STALE", "ORDER_PROPOSAL_STALE", "ORDER_PRICING_UNAVAILABLE"].includes(code)) return res.status(409).json({ error: { code: "order_option_selection_stale", message: "This option selection is no longer available. Refresh the order request.", retryable: false } });
-  if (code === "ORDER_OPTION_SELECTION_INVALID") return res.status(400).json({ error: { code: "order_option_selection_invalid", message: "One or more selected options are not available for this order.", retryable: false } });
-  return sendError(res, error);
-}
-
-type ReportResolutionFailureCode =
-  | "REPORT_RESOLUTION_NOT_FOUND"
-  | "REPORT_RESOLUTION_EXPIRED"
-  | "REPORT_RESOLUTION_CANCELLED"
-  | "REPORT_RESOLUTION_STALE"
-  | "REPORT_RESOLUTION_INVALID_CANDIDATE";
-
-/** Safe, stable failures for the resolution route.  Implementations may use
- * this error or expose the same uppercase code shape; neither path leaks
- * whether another tenant/user owns a resolution. */
-export class AssistantReportResolutionError extends Error {
-  constructor(readonly code: ReportResolutionFailureCode, message: string) {
-    super(message);
-    this.name = "AssistantReportResolutionError";
-  }
-}
-
-function sendReportResolutionError(res: Response, error: unknown) {
-  const rawCode = error instanceof AssistantReportResolutionError
-    ? error.code
-    : typeof error === "object" && error && "code" in error && typeof (error as { code?: unknown }).code === "string"
-      ? (error as { code: string }).code
-      : null;
-  const code = rawCode === "REPORT_RESOLUTION_STALE_VERSION" || rawCode === "REPORT_RESOLUTION_NOT_PENDING"
-    ? "REPORT_RESOLUTION_STALE"
-    : rawCode;
-  const errors: Record<ReportResolutionFailureCode, { status: number; code: string; message: string }> = {
-    REPORT_RESOLUTION_NOT_FOUND: { status: 404, code: "report_resolution_not_found", message: "Report selection not found." },
-    REPORT_RESOLUTION_EXPIRED: { status: 409, code: "report_resolution_expired", message: "This report selection has expired." },
-    REPORT_RESOLUTION_CANCELLED: { status: 409, code: "report_resolution_cancelled", message: "This report selection is no longer available." },
-    REPORT_RESOLUTION_STALE: { status: 409, code: "report_resolution_stale", message: "This report selection changed. Refresh and try again." },
-    REPORT_RESOLUTION_INVALID_CANDIDATE: { status: 400, code: "report_resolution_invalid_candidate", message: "The selected company is not available for this report." },
-  };
-  if (code && code in errors) {
-    const safe = errors[code as ReportResolutionFailureCode];
-    return res.status(safe.status).json({ error: { code: safe.code, message: safe.message, retryable: false } });
-  }
-  return sendError(res, error);
-}
+import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { attachmentEvidence } from '../services/documents/attachmentEvidence';
 
 export function registerAssistantRoutes(
   app: Express,
@@ -265,29 +195,20 @@ export function registerAssistantRoutes(
   dependencies: AssistantRouteDependencies = {},
 ): void {
   const repository = dependencies.repository ?? new DrizzleAssistantRepository();
+  const operations = staffOperationsFor(app);
+  const [inspectAttachment, compareAttachment] = attachmentEvidence();
+  operations.register(inspectAttachment);
+  operations.register(compareAttachment);
   const service = dependencies.service ?? new AssistantService(
     repository,
-    new OrganizationAssistantCapabilityResolver(),
-    undefined,
-    undefined,
-    new AnalyticalCustomerResolutionService(
-      new AssistantAnalyticsReportingRepository(),
-      assistantReportEntityResolutionsRepository,
-    ),
+    dependencies.capabilities ?? new OrganizationAssistantCapabilityResolver(),
+    dependencies.decisionProvider, dependencies.providerResolver, operations,
   );
-  // The production assistant service owns the server-only continuation once
-  // Stage 8.2 is installed.  The explicit dependency keeps route tests and
-  // isolated deployments injectable without ever moving continuation inputs
-  // into the browser.
-  const reportResolutionService = dependencies.reportResolutionService
-    ?? (service as unknown as Partial<AssistantReportResolutionSelectionService>);
-  const orderOptionSelectionService = dependencies.orderOptionSelectionService
-    ?? (service as unknown as Partial<AssistantOrderOptionSelectionService>);
-  const canonicalProductIntentRouter = dependencies.canonicalProductIntentRouter ?? new ConfiguredCanonicalProductIntentRouter();
   const { isAuthenticated, tenantContext } = middleware;
-  const guarded: RequestHandler[] = [isAuthenticated, tenantContext];
+  const scoped = [isAuthenticated, tenantContext];
+  const guarded = [...scoped, requireAssistantEnabled(dependencies.enablement)];
 
-  if (middleware.isAdmin) app.get("/api/assistant/diagnostics/:reference", isAuthenticated, tenantContext, middleware.isAdmin, async (req, res) => {
+  if (middleware.isAdmin) app.get("/api/assistant/diagnostics/:reference", ...guarded, middleware.isAdmin, async (req, res) => {
     const scope = resolveScope(req);
     const reference = String(req.params.reference ?? "");
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{7,159}$/.test(reference)) return res.status(404).json({ success: false, error: { code: "DIAGNOSTIC_NOT_FOUND", message: "Diagnostic not found." } });
@@ -315,10 +236,11 @@ export function registerAssistantRoutes(
     return { organizationId: getRequestOrganizationId(req), userId };
   };
 
-  app.get("/api/assistant/capabilities", ...guarded, async (req, res) => {
+  app.get("/api/assistant/capabilities", ...scoped, async (req, res) => {
     try {
       const resolvedScope = resolveScope(req);
-      const data = await service.getCapabilities(resolvedScope, buildActor(req, resolvedScope.userId));
+      const actor = buildActor(req, resolvedScope.userId);
+      const data = await service.getCapabilities(resolvedScope, actor);
       return res.json({ success: true, data });
     } catch (error) {
       return sendError(res, error);
@@ -338,7 +260,8 @@ export function registerAssistantRoutes(
   app.post("/api/assistant/conversations", ...guarded, async (req, res) => {
     try {
       const data = assistantCreateConversationRequestSchema.parse(withoutUntrustedIdentity(req.body ?? {}));
-      const conversation = await service.createConversation(resolveScope(req), data);
+      const scope = resolveScope(req);
+      const conversation = await service.createConversation(scope, data);
       return res.status(201).json({ success: true, data: conversationDetail({ ...conversation, messages: [] }) });
     } catch (error) {
       return sendError(res, error);
@@ -356,9 +279,10 @@ export function registerAssistantRoutes(
   });
 
   app.get("/api/assistant/conversations/:conversationId", ...guarded, async (req, res) => {
+    res.set('Cache-Control','private, no-store');
     try {
       const scope = resolveScope(req);
-      const conversation = await service.getConversation(scope, req.params.conversationId);
+      const conversation = await service.getConversation(scope, req.params.conversationId, buildActor(req, scope.userId));
       const detail = conversationDetail(conversation);
       // A confirmed plan's in-memory result disappears on refresh. Resolve saved
       // Quotes from server-owned intake sessions under the same user and tenant.
@@ -394,7 +318,18 @@ export function registerAssistantRoutes(
 
   app.get(["/api/assistant/conversations/:conversationId/attachments/:imageId", "/api/assistant/conversations/:conversationId/images/:imageId"], ...guarded, async (req, res) => {
     try {
-      const image = await readAssistantImage({ ...resolveScope(req), conversationId: req.params.conversationId }, req.params.imageId);
+      const scope = { ...resolveScope(req), conversationId: req.params.conversationId };
+      if (req.query.view === 'text' || req.query.view === 'inspect' || req.query.view === 'compare') {
+        const { view, ...query } = req.query;
+        const args: Record<string, unknown> = { ...query, attachmentId: req.params.imageId };
+        for (const key of ['rowLimit','startRow','startCharacter','charLimit']) if (typeof args[key] === 'string') args[key] = Number(args[key]);
+        if (args.pages !== undefined) args.pages = (Array.isArray(args.pages) ? args.pages : [args.pages]).map(Number);
+        if (typeof args.sumColumns === 'string') args.sumColumns = [args.sumColumns];
+        const actor = {...staffActorFromRequest(req), sourceContext:{conversationId:scope.conversationId, activeAttachmentIds:[req.params.imageId]}};
+        const data = await operations.read(view === 'compare' ? compareAttachment.id : inspectAttachment.id, actor, args);
+        return res.set('Cache-Control','private, no-store').json({success:true,data});
+      }
+      const image = await readAssistantImage(scope, req.params.imageId);
       res.setHeader("Cache-Control", "private, no-store");
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Content-Disposition", `${image.mimeType.startsWith("image/") ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(image.fileName)}`);
@@ -422,14 +357,14 @@ export function registerAssistantRoutes(
     try {
       const data = assistantTurnRequestSchema.parse(withoutUntrustedIdentity(req.body ?? {}));
       const scope = resolveScope(req);
-      const result = await service.createTurn(
+      const result = await measureOperatorTurn(correlationId, () => service.createTurn(
         scope,
         req.params.conversationId,
         buildActor(req, scope.userId),
         data,
         { signal: controller.signal, correlationId },
-      );
-      return res.status(201).json({
+      ));
+      return res.set('Cache-Control','private, no-store').status(201).json({
         success: true,
         data: {
           turnId: result.turnId,
@@ -440,8 +375,8 @@ export function registerAssistantRoutes(
             correlationId: result.correlationId,
             conversationId: result.conversation.id,
             turnId: result.turnId,
-            provider: null,
-            model: null,
+            provider: result.assistantMessage.provider ?? null,
+            model: result.assistantMessage.model ?? null,
           },
         },
       });
@@ -450,76 +385,6 @@ export function registerAssistantRoutes(
       return sendError(res, error);
     } finally {
       res.off("close", onClose);
-    }
-  });
-
-  app.post("/api/assistant/conversations/:conversationId/order-option-selections/:orderIntakeSessionId", ...guarded, async (req, res) => {
-    try {
-      const input = assistantOrderOptionSelectionRequestSchema.parse(withoutUntrustedIdentity(req.body ?? {}));
-      const scope = resolveScope(req);
-      if (typeof orderOptionSelectionService.submitOrderOptionSelections !== "function") throw new AssistantServiceError("ASSISTANT_DISABLED", "Order option selection is not available.", 503);
-      const result = await orderOptionSelectionService.submitOrderOptionSelections(scope, req.params.conversationId, buildActor(req, scope.userId), { ...input, orderIntakeSessionId: req.params.orderIntakeSessionId });
-      return res.json({ success: true, data: { turnId: result.turnId, correlationId: result.correlationId, message: messageDto(result.assistantMessage, result.turnId), status: result.status } });
-    } catch (error) {
-      return sendOrderOptionSelectionError(res, error);
-    }
-  });
-
-  /** Opaque canonical interaction IDs are resolved only against the latest
-   * tenant/actor-bound session. No browser-supplied patch is accepted. */
-  app.post("/api/assistant/conversations/:conversationId/product-intent-interactions", ...guarded, async (req, res) => {
-    try {
-      const scope = resolveScope(req); const input = canonicalInteractionRequestSchema.parse(withoutUntrustedIdentity(req.body ?? {}));
-      const conversation = await repository.getConversation({ ...scope, conversationId: req.params.conversationId });
-      const ownsProposal = conversation?.messages.some((message) => message.role === "assistant" && hasCanonicalProposalCard(message.structuredCards, input.proposalId));
-      if (!ownsProposal) return res.status(404).json({ error: { code: "product_intent_not_found", message: "Product draft interaction not found.", retryable: false } });
-      const result = await canonicalProductIntentRouter.interact!({ organizationId: scope.organizationId, actorUserId: scope.userId, ...input });
-      if ("navigation" in result) {
-        if (result.navigation.conversationId !== req.params.conversationId) return res.status(404).json({ error: { code: "product_intent_not_found", message: "Product draft interaction not found.", retryable: false } });
-        const { conversationId: _conversationId, ...navigation } = result.navigation;
-        return res.json({ success: true, data: { navigation } });
-      }
-      if (!result.ok) return res.status(409).json({ error: { code: result.code, message: result.message, retryable: false } });
-      if (result.session.conversationId !== req.params.conversationId) return res.status(404).json({ error: { code: "product_intent_not_found", message: "Product draft interaction not found.", retryable: false } });
-      const persisted = await repository.replaceCanonicalProductIntentCards?.({ ...scope, conversationId: req.params.conversationId, proposalId: result.session.proposalId, cards: canonicalProductIntentCards(result) as any });
-      if (!persisted?.turnId) return res.status(409).json({ error: { code: "product_intent_turn_stale", message: "This product draft is no longer attached to an active review turn. Refresh the conversation and try again.", retryable: true } });
-      return res.json({ success: true, data: { proposalId: result.session.proposalId, card: result.card, turnId: persisted.turnId, cards: withTurnBoundProposals(persisted.structuredCards, persisted.turnId) } });
-    } catch (error) { return sendError(res, error); }
-  });
-
-  app.post("/api/assistant/report-resolutions/:resolutionId/select", ...guarded, async (req, res) => {
-    try {
-      const input = assistantReportResolutionSelectionRequestSchema.parse(withoutUntrustedIdentity(req.body ?? {}));
-      const scope = resolveScope(req);
-      if (typeof reportResolutionService.selectReportResolution !== "function") {
-        // This is only reachable when a deployment has not installed the
-        // persisted-plan continuation integration.  Do not fall back to
-        // planning from chat text or execute an analytical tool here.
-        throw new AssistantServiceError("ASSISTANT_DISABLED", "Report continuation is not available.", 503);
-      }
-      const data = await reportResolutionService.selectReportResolution(
-        scope,
-        req.params.resolutionId,
-        buildActor(req, scope.userId),
-        input,
-      );
-      return res.json({ success: true, data });
-    } catch (error) {
-      return sendReportResolutionError(res, error);
-    }
-  });
-
-  app.post("/api/assistant/report-resolutions/:resolutionId/cancel", ...guarded, async (req, res) => {
-    try {
-      const input = assistantReportResolutionCancelRequestSchema.parse(withoutUntrustedIdentity(req.body ?? {}));
-      const scope = resolveScope(req);
-      if (typeof reportResolutionService.cancelReportResolution !== "function") {
-        throw new AssistantServiceError("ASSISTANT_DISABLED", "Report continuation is not available.", 503);
-      }
-      const data = await reportResolutionService.cancelReportResolution(scope, req.params.resolutionId, buildActor(req, scope.userId), input);
-      return res.json({ success: true, data });
-    } catch (error) {
-      return sendReportResolutionError(res, error);
     }
   });
 }

@@ -467,6 +467,6 @@ describe("customer/contact migration review decisions", () => {
     expect(finalizeRoute).toContain("code = error?.code");
     expect(finalizeRoute).toContain('const stage = error?.stage ?? "finalization"');
     expect(finalizeRoute).toContain("batchId: params.data.batchId");
-    expect(finalizeRoute).toContain("post-finalize audit failed");
+    expect(finalizeRoute).toContain('db.transaction(tx=>finalizePlatformMigration');
   });
 });

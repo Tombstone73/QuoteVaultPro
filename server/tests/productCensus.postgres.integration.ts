@@ -1,0 +1,47 @@
+import {randomUUID} from 'node:crypto';
+import express from 'express';
+import request from 'supertest';
+import {expect,test} from '@jest/globals';
+import {and,eq,sql} from 'drizzle-orm';
+import {organizations,organizationAiSettings,users,userOrganizations} from '@shared/schema';
+import {db} from '../db';
+import {staffOperationsFor} from '../operations';
+import {registerProductRoutes} from '../routes/products.routes';
+import {registerCatalogMigrationLabRoutes} from '../routes/catalogMigrationLab.routes';
+import {registerAssistantExecutionRoutes} from '../routes/assistantExecution.routes';
+import {createCleanCapabilityGateway} from '../services/assistant/cleanCapabilityGateway';
+import {ProductParsingDescriptionGeneratorService} from '../services/products/ProductParsingDescriptionGeneratorService';
+import {descriptionOperation} from '../operations/productDescriptionSubmission';
+import {withOperationalEventScope} from '../services/operationalDependencyEvents';
+import {dispatchNativeGoFixture} from './helpers/nativeGoFixture';
+import {safeTestDatabaseUrl} from './helpers/safeTestDatabase';
+
+const url=safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
+if(!url||url!==process.env.DATABASE_URL||!['localhost','127.0.0.1','[::1]'].includes(new URL(url).hostname))throw Error('Disposable loopback fixture required');
+
+test('actual staff preview, platform analysis, and one durable generation shared by native HTTP and reviewed GO',async()=>{
+  const organizationId=randomUUID(),userId=randomUUID(),app=express();let role='admin',sends=0,usage=0;
+  await db.insert(organizations).values({id:organizationId,name:'Synthetic census',slug:organizationId});
+  await db.insert(users).values({id:userId,role:'admin'});await db.insert(userOrganizations).values({organizationId,userId,role:'admin'});
+  await db.insert(organizationAiSettings).values({orgId:organizationId,isEnabled:true,assistantEnabled:true,mode:'printershero_managed'});
+  const generator=new ProductParsingDescriptionGeneratorService({generateJson:async()=>{sends++;return {provider:'openai',model:'mock',rawText:JSON.stringify({generatedDescription:'Synthetic banner matching instructions only.',sourceFields:['name']}),requestMetadata:{}};}} as any,{recordUsage:async()=>{usage++;}} as any,async()=>({enabled:true,provider:'openai',model:'mock',endpoint:'https://unused.invalid',apiKey:'not-for-storage',mode:'printershero_managed',source:'settings',settings:null,feature:'order_parsing'}));
+  const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId,orgRole:role,user:{id:userId,role,isPlatformDeveloper:true}});next();};
+  const middleware={isAuthenticated:identity,isAdmin:identity,tenantContext:identity,isAdminOrOwner:identity,requireOrgOwnerAdmin:identity};app.use(express.json());
+  registerProductRoutes(app,{...middleware,descriptionGenerator:generator});registerCatalogMigrationLabRoutes(app,{...middleware,assertInternalUser:()=>true});registerAssistantExecutionRoutes(app,middleware);
+  const actor={organizationId,userId,organizationRole:role,permissions:['assistant.internal_staff']};const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const http=request(app),path='/api/products/ai-parsing-description/generate',form={name:'Test banner',mode:'new'},input={contextJson:JSON.stringify(form)};
+  const staged=await dispatchNativeGoFixture(app,gateway,actor,descriptionOperation,input);expect(sends).toBe(0);
+  await expect(withOperationalEventScope(()=>db.transaction(async tx=>{await registry.execute(descriptionOperation,actor,input,tx);throw Error('rollback');}))).rejects.toThrow('rollback');expect(sends).toBe(0);
+  await staged.go().expect(200);await staged.go().expect(200);expect((await http.post(path).send(form).expect(200)).body.data.generatedDescription).toMatch(/Synthetic/);expect([sends,usage]).toEqual([1,1]);
+  const jobs=await db.execute(sql`select state,provider_request from product_planning_provider_submissions where organization_id=${organizationId}`);expect(jobs.rows).toHaveLength(1);expect(jobs.rows[0].state).toBe('succeeded');expect(JSON.stringify(jobs.rows)).not.toContain('not-for-storage');
+  role='member';actor.organizationRole=role;await db.update(userOrganizations).set({role:'member'}).where(and(eq(userOrganizations.organizationId,organizationId),eq(userOrganizations.userId,userId)));
+  await db.update(users).set({isPlatformDeveloper:true}).where(eq(users.id,userId));
+  await expect(registry.inspect(descriptionOperation,actor)).rejects.toThrow();expect((await http.post(path).send(form)).status).not.toBe(200);
+  const source={jsonText:JSON.stringify({products:[{productName:'Secret sample',retailPrice:10}]})};
+  const analyzed=await http.post('/api/admin/catalog-migration-lab/analyze').send(source).expect(200);expect(analyzed.body.data.counts.totalProducts).toBe(1);
+  const projected=await registry.readWithReceipt('catalog_migration.analyze',actor,{requestJson:JSON.stringify(source)});expect(projected.data).toEqual({counts:analyzed.body.data.counts});expect(JSON.stringify(projected)).not.toContain('Secret sample');
+  await db.update(users).set({isPlatformDeveloper:false}).where(eq(users.id,userId));await expect(registry.inspect('catalog_migration.analyze',actor)).rejects.toThrow();expect((await http.post('/api/admin/catalog-migration-lab/analyze').send(source)).status).not.toBe(200);
+  const preview={treeJson:{schemaVersion:2,status:'DRAFT',nodes:{},edges:[],rootNodeIds:[],meta:{pricingV2:{base:{perSqftCents:200}}}},width:12,height:12,quantity:3,debug:true};
+  const priced=(await http.post('/api/pbv2/pricing-preview').send(preview).expect(200)).body;
+  const outside=await registry.readWithReceipt('products.preview_draft_pricing',actor,{formJson:JSON.stringify(preview)});expect(outside.data).toMatchObject({success:true,totalPrice:priced.data.totalPrice});expect(priced.data.totalPrice).toBeGreaterThan(0);expect(JSON.stringify(outside.data)).not.toMatch(/formula|debug/i);expect(sends).toBe(1);
+});

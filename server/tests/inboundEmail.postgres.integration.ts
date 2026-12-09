@@ -858,6 +858,16 @@ test('source evidence changing during sender backfill rejects the automatic upda
   } finally { lookup.mockRestore(); }
 });
 
+test('inbound Quote HTTP uses canonical numbering and preserves reviewed price, source and idempotent linkage',async()=>{
+  const {input,service}=await editablePersistenceFixture();
+  const saved=await service.saveReviewDraft({...identity(),actorUserId:user,draft:{...input,reviewedArtworkJson:{...input.reviewedArtworkJson,status:'to_follow',notes:'Customer artwork pending.'}}});
+  const app=bulkApp(),create=()=>request(app).post(`/api/inbound-orders/${id}/create-quote-draft`).send({expectedSnapshotId:saved.snapshotId});
+  const first=await create();expect(first.body).toMatchObject({success:true,data:{quote:{id:expect.any(String)}}});const [quote]=await db.select().from(schema.quotes).where(eq(schema.quotes.organizationId,org));
+  expect(first.body.data.quote.id).toBe(quote.id);expect(quote.jobNumber).toBeGreaterThan(0);const [line]=await db.select().from(schema.quoteLineItems).where(eq(schema.quoteLineItems.quoteId,quote.id));
+  expect(line.specsJson).toMatchObject({inboundRecordId:id,inboundReviewSnapshotId:saved.snapshotId});expect(Number(line.linePrice)).toBe(165);
+  expect((await create()).status).toBe(200);expect(await db.select().from(schema.quotes).where(eq(schema.quotes.organizationId,org))).toHaveLength(1);
+});
+
 test('explicit missing-artwork decision survives Save Draft, creates one held Prepress Order, and stays completed with failed Gmail acknowledgement', async () => {
   const [mailbox] = await db.insert(schema.inboundEmailMailboxes).values({ organizationId: org, provider: 'gmail', name: 'Synthetic paused mailbox', emailAddress: 'qa@example.invalid', enabled: false, settingsJson: { gmailAcknowledgementEnabled: true }, authJson: {} }).returning();
   await db.update(schema.inboundOrderRecords).set({ sourceMessageId: 'synthetic-message', rawPayloadJson: { provider: 'gmail', mailbox: { id: mailbox.id, emailAddress: mailbox.emailAddress }, messageId: 'synthetic-message', subject: 'Synthetic request', bodyText: 'Artwork will follow' } }).where(eq(schema.inboundOrderRecords.id, id));
@@ -1095,16 +1105,24 @@ test('fractional inbound pricing matches canonical Order pricing and preserves P
     quantity: 125, quantitySource: 'staff_selected' as const, pricingReviewJson: null,
     artworkLinks: [{ fileId: file.id, fileRecordId: file.fileRecordId, filename: file.sourceFilename, role: 'artwork' as const,
       classification: 'ARTWORK' as const, source: 'staff_selected' as const, assignmentSide: 'both' as const }] });
+  const pricingApp=bulkApp(),{staffOperationsFor}=await import('../operations'),{createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const gateway=createCleanCapabilityGateway({vision:false,staffOperations:staffOperationsFor(pricingApp)}),before=await other.listReviewSnapshots(org,id);
   for (const [width, height, quantity] of [[2, 2, 125], [2.25, 2, 125], [12.75, 12.75, 125], [24, 36, 1]]) {
     const direct = await priceLineItem({ organizationId: org, productId: product.id, widthIn: width, heightIn: height, quantity,
       pbv2TreeVersionIdOverride: version.id, pbv2ExplicitSelections: base.optionSelectionsJson?.selected ?? {} });
     const inbound = await service.priceReviewLine({ organizationId: org, lineItem: { ...base, width, height, quantity } });
     expect(inbound.systemPriceCents).toBe(direct.lineTotalCents);
+    const edits={lineItem:JSON.parse(JSON.stringify({...base,width,height,quantity}))};
+    const http=await request(pricingApp).post('/api/inbound-orders/review-line-pricing').send(edits).expect(200);
+    const ai=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'inbound.line_pricing',arguments:edits},context:{scope:{organizationId:org,userId:user},actor:{organizationRole:'owner'},permissions:['assistant.internal_staff'],conversationId:'pricing'} as any});
+    expect(ai.status).toBe('succeeded');const {evaluatedAt,...httpPrice}=http.body.data.pricingReviewJson;
+    expect(evaluatedAt).toEqual(expect.any(String));expect(ai.result?.data).toEqual({...httpPrice,evaluatedAt:expect.any(String)});expect(httpPrice.systemPriceCents).toBe(direct.lineTotalCents);
     expect(direct.lineTotalCents).toBeGreaterThan(0);
     if (width === 2) expect(direct.lineTotalCents).toBe(1200); // configured minimum
     if (width === 12.75) expect(direct.lineTotalCents).toBe(42334); // configured quantity break
     if (width === 24) expect(direct.lineTotalCents).toBe(2400);
   }
+  expect(await other.listReviewSnapshots(org,id)).toEqual(before);
   const saved = await service.saveReviewDraft({ ...identity(), actorUserId: user, draft: { ...input, reviewedLineItemsJson: [base],
     missingDecisionsJson: [ { field: 'lineItems.0.product', label: 'Product missing', reason: 'AI did not resolve a product', severity: 'blocking', status: 'still_blocking', resolutionNote: null },
       { field: 'lineItems.0.dimensions', label: 'Artwork size differs', reason: 'PDF page differs from finished size', severity: 'blocking', status: 'still_blocking', resolutionNote: null } ] } });

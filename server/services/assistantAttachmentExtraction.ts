@@ -1,4 +1,4 @@
-import { extractMachineReadablePdfText } from "./pdfDocumentText";
+import { extractMachineReadablePdfText, type PdfRasterPage } from "./pdfDocumentText";
 import { createRequire } from "node:module";
 import { extname } from "node:path";
 import Papa from "papaparse";
@@ -41,10 +41,14 @@ export type AssistantExtractedFile = {
   tables: AssistantTable[];
   pageCount: number | null;
   scannedPageNumbers: number[];
+  pdfRasterPages?: PdfRasterPage[];
+  // Absent on legacy extractions; [] means these specific limitations were checked.
+  coverageLimitations?: Array<{ code: "pdf_raster_content"; pageNumber: number } | { code: "docx_embedded_object" }>;
   warnings: string[];
 };
 
-const xml = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "@", textNodeName: "#text", parseTagValue: false, parseAttributeValue: false, processEntities: false });
+const xmlOptions = { ignoreAttributes: false, attributeNamePrefix: "@", textNodeName: "#text", parseTagValue: false, parseAttributeValue: false, processEntities: false };
+const xml = new XMLParser(xmlOptions);
 const array = <T>(value: T | T[] | undefined | null): T[] => value == null ? [] : Array.isArray(value) ? value : [value];
 const safeName = (name: string) => name.replace(/[\\/\u0000-\u001f]/g, "_").slice(0, 240) || "attachment";
 const safeUtf8 = (buffer: Buffer, label: string) => {
@@ -136,11 +140,20 @@ function xmlText(node: any): string {
 }
 
 async function extractDocx(buffer: Buffer): Promise<AssistantExtractedFile> {
-  const entries = await zipEntries(buffer, name => name === "[Content_Types].xml" || name === "word/document.xml" || /^word\/(header|footer)\d+\.xml$/.test(name));
+  let embedded = false;
+  const entries = await zipEntries(buffer, name => {
+    if (/^word\/(?:media|embeddings|charts|diagrams)\//i.test(name) && !name.endsWith("/")) embedded = true;
+    return name === "[Content_Types].xml" || name === "word/document.xml" || /^word\/(header|footer)\d+\.xml$/.test(name);
+  });
   const document = entries.get("word/document.xml");
   if (!document || !entries.has("[Content_Types].xml")) throw new AssistantImageError(415, "This is not a readable DOCX document.");
   if (!safeUtf8(entries.get("[Content_Types].xml")!, "DOCX content types").includes("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml")) throw new AssistantImageError(415, "This ZIP is not a DOCX document.");
-  const parsed = xml.parse(safeUtf8(document, "DOCX XML"));
+  const docxXml = new XMLParser({ ...xmlOptions, updateTag(name) {
+    // Inline or linked objects need not have a conventional package part.
+    if (/(?:^|:)(?:object|OLEObject|drawing|pict|altChunk|binData)$/.test(name)) { embedded = true; return false; }
+    return name;
+  } });
+  const parsed = docxXml.parse(safeUtf8(document, "DOCX XML"));
   const body = parsed["w:document"]?.["w:body"];
   if (!body) throw new AssistantImageError(415, "The DOCX document has no readable body.");
   const lines: string[] = [];
@@ -159,10 +172,10 @@ async function extractDocx(buffer: Buffer): Promise<AssistantExtractedFile> {
   }
   for (const [name, part] of Array.from(entries.entries())) {
     if (!/^word\/(header|footer)\d+\.xml$/.test(name)) continue;
-    const text = xmlText(xml.parse(safeUtf8(part, "DOCX XML"))).trim();
+    const text = xmlText(docxXml.parse(safeUtf8(part, "DOCX XML"))).trim();
     if (text) lines.push(`[${name}] ${text}`);
   }
-  return { mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", text: ensureCharacters(lines.join("\n")), tables: [], pageCount: null, scannedPageNumbers: [], warnings: ["Embedded objects, comments, macros, and external links were not read."] };
+  return { mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", text: ensureCharacters(lines.join("\n")), tables: [], pageCount: null, scannedPageNumbers: [], coverageLimitations: embedded ? [{ code: "docx_embedded_object" }] : [], warnings: ["Embedded objects, comments, macros, and external links were not read."] };
 }
 
 function columnIndex(reference: string): number {
@@ -230,11 +243,14 @@ async function extractXlsx(buffer: Buffer): Promise<AssistantExtractedFile> {
 async function extractPdf(buffer: Buffer): Promise<AssistantExtractedFile> {
   if (!buffer.subarray(0, 1024).includes(Buffer.from("%PDF-"))) throw new AssistantImageError(415, "This is not a PDF file.");
   try {
-    const result = await extractMachineReadablePdfText(buffer, undefined, { maxPages: ASSISTANT_PDF_MAX_PAGES, maxChars: ASSISTANT_EXTRACTED_MAX_CHARS, strict: true });
+    const result = await extractMachineReadablePdfText(buffer, undefined, { maxPages: ASSISTANT_PDF_MAX_PAGES, maxChars: ASSISTANT_EXTRACTED_MAX_CHARS, strict: true, inspectRaster: true });
     if (result.truncated) failLimit("The PDF has more than 300,000 extracted characters.");
     return { mimeType: "application/pdf", text: result.text, tables: [], pageCount: result.pageCount, scannedPageNumbers: result.scannedPageNumbers,
+      coverageLimitations: result.rasterPageNumbers?.map(pageNumber => ({ code: "pdf_raster_content", pageNumber })),
+      pdfRasterPages: result.pdfRasterPages,
       warnings: [
-        ...(result.scannedPageNumbers.length ? [`Pages ${result.scannedPageNumbers.join(", ")} need visual reading; extracted text alone does not cover them. Only the first four are initially supplied; inspect additional pages deliberately.`] : []),
+        ...(result.rasterPageNumbers?.length ? [`Pages ${result.rasterPageNumbers.join(", ")} contain images that are not covered by extracted text.`] : []),
+        ...(result.scannedPageNumbers.length ? [`Pages ${result.scannedPageNumbers.join(", ")} need visual reading; extracted text alone does not cover them.`] : []),
         ...(result.formPageNumbers?.length ? [`Form values and page geometry are included on pages ${result.formPageNumbers.join(", ")}; field names are advisory.`] : []),
       ] };
   } catch (error) {

@@ -12,17 +12,20 @@ export const productionCorrectionReturnSchema = z.object({
   reason: z.string().trim().min(1).max(2000),
 }).strict();
 
-export async function returnProductionForCorrection(input: z.infer<typeof productionCorrectionReturnSchema> & {
+type CorrectionInput = z.infer<typeof productionCorrectionReturnSchema> & {
   organizationId: string;
   actorUserId: string;
-}) {
+};
+export function returnProductionForCorrection(input: CorrectionInput) {
+  return db.transaction(tx=>returnProductionForCorrectionInTransaction(tx,input));
+}
+export async function returnProductionForCorrectionInTransaction(tx: Parameters<Parameters<typeof db.transaction>[0]>[0],input: CorrectionInput) {
   const command = productionCorrectionReturnSchema.parse({
     jobIds: input.jobIds, destination: input.destination, reason: input.reason,
   });
   if (new Set(command.jobIds).size !== command.jobIds.length) {
     throw new ReturnToPrepressError("Select each production job only once.", 400, "DUPLICATE_RETURN_JOB");
   }
-  return db.transaction(async (tx) => {
     const [membership] = await tx.select({ role: userOrganizations.role }).from(userOrganizations)
       .where(and(eq(userOrganizations.organizationId, input.organizationId), eq(userOrganizations.userId, input.actorUserId)))
       .limit(1);
@@ -87,5 +90,4 @@ export async function returnProductionForCorrection(input: z.infer<typeof produc
       results.push({ lineItemId: line.id, destination: command.destination, ownerJobId: upstream.transition.activeOwnerJobId });
     }
     return results;
-  });
 }

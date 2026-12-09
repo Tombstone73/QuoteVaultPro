@@ -7,7 +7,7 @@ import { currentPickupHistoryNote, fulfillmentHistoryNoteSchema, PICKUP_HISTORY_
 import { terminalReversalQuantitiesByLine } from "@shared/fulfillmentTerminalReversal";
 import { FulfillmentDashboardRepo } from "../services/fulfillment/repository";
 import { FulfillmentService } from "../services/fulfillment/service";
-import { canonicalFulfillmentOperations } from "../services/fulfillment/canonicalFulfillmentOperations";
+import { db as database } from '../db';
 import { registerFulfillmentRoutes } from "../routes/fulfillment.routes";
 
 const event = (note: string, handoffId = "22222222-2222-4222-8222-222222222222") => ({
@@ -98,8 +98,8 @@ describe("single-purpose annotation write", () => {
 });
 
 function appFor(role = "admin", org = "org", authenticated = true) {
-  const { service, values } = fixture();
-  jest.spyOn(canonicalFulfillmentOperations, "updatePickupHistoryNote").mockImplementation((...args) => service.updatePickupHistoryNote(...args));
+  const { db, values } = fixture();
+  jest.spyOn(database, 'transaction').mockImplementation(async run => run(db as never));
   const app = express(); app.use(express.json());
   registerFulfillmentRoutes(app, {
     isAuthenticated: (req: any, res: any, next: any) => { if (!authenticated) return res.sendStatus(401); req.user = { id: "staff", role: "admin" }; next(); },

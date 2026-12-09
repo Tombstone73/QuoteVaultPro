@@ -7,7 +7,7 @@ import {
   auditLogs, customerAccountCreditApplications, customerAccountCredits, customerContactLinks, customerContacts, customerPortalAccess, customers, customerStatementSnapshots, invoiceEmailCampaigns, invoiceEmailDeliveryJobs,
   invoiceEmailLogs, invoiceGuestPaymentTokens, invoiceLineItems, invoices, lineItemProofApprovals, lineItemProofVersions, orderAttachments,
   orderLineItems, orders, organizations, payments, pickupTickets, portalFollowUpItems, products, productionJobs, proofAccessTokens, quotes,
-  shipmentOrders, shipments, stripeRefundRequests, users,
+  shipmentOrders, shipments, stripeRefundRequests, users, organizationAiSettings,userOrganizations,
 } from "@shared/schema";
 import { db, pool } from "../db";
 import { sha256Hex } from "../lib/tokenHash";
@@ -99,6 +99,49 @@ test("an Admin transfers a new Order, with a stable retry and no commercial chan
     eq(auditLogs.actionType, "order_customer_transferred")))).toHaveLength(1);
   await expect(transferOrderCustomer({ ...confirmation, reason: "Different request." })).rejects.toThrow("different transfer");
 });
+
+test('native transfer requirement, review, apply and order-level hold agree with persisted GO and reject stale or unauthorized approval',async()=>{
+  const {staffOperationsFor}=await import('../operations');
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  const {resolveOrganizationRoleAuthority}=await import('@shared/organizationRoleAuthority');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {saveNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const middleware:express.RequestHandler=(req,res,next)=>{const role=req.header('x-test-role')??'admin';Object.assign(req,{user:{id:actorUserId},organizationId,orgRole:role,actorOrgRole:role});next();};
+  registerAssistantExecutionRoutes(app,{isAuthenticated:middleware,tenantContext:middleware});
+  await db.insert(userOrganizations).values({organizationId,userId:actorUserId,role:'admin'});
+  await db.insert(organizationAiSettings).values({orgId:organizationId,isEnabled:true,assistantEnabled:true});
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const who={organizationId,userId:actorUserId,organizationRole:'admin',permissions:[...resolveOrganizationRoleAuthority('admin').grants]};
+  const employee={...who,organizationRole:'employee',permissions:[...resolveOrganizationRoleAuthority('employee').grants]};
+  const approve=async(args:Record<string,unknown>)=>{const {context,prepare}=await saveNativeGoFixture(app,gateway,who,'orders.transferCustomer',args);const reply=await prepare();expect({status:reply.status,error:reply.body.error}).toEqual({status:201,error:undefined});const {plan,confirmationToken}=reply.body.data;return {go:()=>request(app).post(`/api/assistant/plans/${plan.id}/confirmations`).send({expectedPlanVersion:plan.planVersion,confirmationToken,context})};};
+  for(const mode of ['native','go']){
+    const order=await seedOrder(),invoice=await seedInvoice(order.id,{lastQbSyncedVersion:1});const path=`/api/orders/${order.id}/customer-transfer`,target={orderId:order.id,customerId:nextId};
+    const required=await request(app).post(path+'/requirement').set('x-test-role','employee').send({customerId:nextId}).expect(200);
+    expect(required.body.data.reviewRequired).toBe(true);expect(await registry.read('orders.customerTransferRequirement',employee,target)).toEqual(required.body.data);
+    const preview=(await request(app).post(path+'/preview').send({customerId:nextId}).expect(200)).body.data;
+    expect(await registry.read('orders.previewCustomerTransfer',who,target)).toEqual(preview);
+    await expect(registry.read('orders.previewCustomerTransfer',employee,target)).rejects.toMatchObject({status:404});
+    const original={...target,requestId:randomUUID(),review:preview.review,reason:'Correct customer assignment',confirmed:true};
+    await expect(registry.preview('orders.transferCustomer',employee,original)).rejects.toMatchObject({status:404});
+    const native=(args:typeof original)=>{const {orderId:_,...body}=args;return request(app).post(path).send(body);};
+    expect(await db.transaction(tx=>registry.preview('orders.transferCustomer',who,original,tx))).toEqual(await registry.preview('orders.transferCustomer',who,original));
+    const stale=mode==='go'?await approve(original):null;
+    await db.update(invoices).set({invoiceVersion:2}).where(eq(invoices.id,invoice.id));
+    if(stale)await stale.go().expect(409);else await native(original).expect(409);
+    expect((await readOrder(order.id)).customerId).toBe(previousId);
+    const current={...original,review:(await request(app).post(path+'/preview').send({customerId:nextId}).expect(200)).body.data.review};
+    const go=mode==='go'?await approve(current):null;
+    if(go){await db.update(userOrganizations).set({role:'member'}).where(and(eq(userOrganizations.organizationId,organizationId),eq(userOrganizations.userId,actorUserId)));await go.go().expect(409);expect((await readOrder(order.id)).customerId).toBe(previousId);await db.update(userOrganizations).set({role:'admin'}).where(and(eq(userOrganizations.organizationId,organizationId),eq(userOrganizations.userId,actorUserId)));}
+    await db.execute(sql.raw(`CREATE FUNCTION reject_transfer_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action_type='order_customer_transferred' THEN RAISE EXCEPTION 'fixture rollback'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_transfer_receipt BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION reject_transfer_receipt();`));
+    try{expect((await(go?go.go():native(current))).status).toBeGreaterThanOrEqual(400);expect((await readInvoice(invoice.id)).customerId).toBe(previousId);expect((await readOrder(order.id)).customerId).toBe(previousId);expect(await db.select().from(auditLogs).where(eq(auditLogs.entityId,invoice.id))).toHaveLength(0);}
+    finally{await db.execute(sql.raw('DROP TRIGGER reject_transfer_receipt ON audit_logs; DROP FUNCTION reject_transfer_receipt();'));}
+    await(go?go.go():native(current)).expect(200);await(go?go.go():native(current)).expect(200);
+    await native(current).expect(200);await native({...current,reason:'Different payload'}).expect(409);
+    expect((await readOrder(order.id)).customerId).toBe(nextId);expect(await readInvoice(invoice.id)).toMatchObject({customerId:nextId,invoiceVersion:3,total:invoice.total});
+    const records=await db.select().from(auditLogs).where(and(eq(auditLogs.entityId,order.id),eq(auditLogs.actionType,'order_customer_transferred')));expect(records).toHaveLength(1);expect(records[0].newValues).toMatchObject({requestId:current.requestId,reason:current.reason,review:current.review});
+    const hold=await request(app).get(`/api/orders/${order.id}/billing-ownership-review`).set('x-test-role','employee').expect(200);expect(hold.body.hold.invoiceId).toBe(invoice.id);expect(await registry.read('orders.billingOwnershipReview',employee,{orderId:order.id})).toEqual(hold.body);
+  }
+},120000);
 
 test("the reviewed Contact-only correction preserves the entered Order, Invoice, and Contact data", async () => {
   const [contact] = await db.insert(customerContacts).values({

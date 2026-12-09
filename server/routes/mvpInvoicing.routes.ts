@@ -1,30 +1,49 @@
+import {invoiceBrowserValidate} from '../operations/stripeCheckoutValidation';
+import {invoiceBrowserStart,invoiceBrowserConfirm} from '../operations/singleCardCheckout';
 import { registerPaymentHistoryRoutes } from "./paymentHistory.routes";
+import { invoiceDetailForDispatch, invoiceQueueForDispatch } from '../operations/invoiceReadProjection';
+import { orderPaymentResolution,listRefundRequests,reconcileEvent,reconcileRefund } from '../operations/stripeAccounting';
+import { requestStripeRefund,submitReservedStripeRefund } from '../operations/stripeRefundRequest';
+import { cancelInvoiceQueue, resolveInvoiceQueue, reviewStatusQueue } from '../operations/invoiceQueue';
+import { previewInvoicePayment,previewInvoiceCredit,applyInvoiceCredit,postInvoicePayment } from '../operations/invoiceSettlement';
+import { defineStaffProtected, defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationActor } from '../operations';
+import { voidManualPaymentOperation } from '../services/billing/manualPaymentVoidOperation';
+import { recordManualPaymentOperation } from '../services/billing/manualPaymentRecordOperation';
+import { issueFirstInvoice, markInvoiceSent, markSelectedSent, refreshInvoice } from '../services/billing/invoiceTransitionOperations';
+import { invoiceEditOperation } from '../services/billing/invoiceEditOperation';
 import { registerGroupedStripePaymentRoutes } from "./groupedStripePayments.routes";
 import { registerInvoiceCustomerReleaseRoutes } from './invoiceCustomerRelease.routes';
 import { getInvoiceCustomerReleaseDisplay, isInvoiceCustomerVisible } from '../lib/invoiceCustomerRelease';
 import { getInvoiceCustomerPaymentEligibility } from '../lib/invoiceCustomerPaymentEligibility';
-import { requireInvoiceBulkAction, resolveInvoiceBulkActionPermissions } from '../lib/invoiceBulkActionAuthority';
-import { InvoicePaymentContextError, retireInvoicePaymentSessions } from '../services/invoicePaymentSession.service';
+import { invoiceBulkGrantsForActor, requireInvoiceBulkAction, resolveInvoiceBulkActionPermissions } from '../lib/invoiceBulkActionAuthority';
+import { InvoicePaymentContextError } from '../services/invoicePaymentSession.service';
 import type { Express } from "express";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db } from "../db";
-import { auditLogs, companySettings, customerContactLinks, customerContacts, customerPortalAccess, customers, invoiceLineItems, invoiceReminderLogs, invoices, orders, organizations, payments, paymentWebhookEvents, manualPaymentMethodSchema, stripeRefundRequests } from "../../shared/schema";
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { stageInvoiceTransition } from '../services/invoiceOperationalDependencies';
+
+import { auditLogs, companySettings, customerContactLinks, customerContacts, customerPortalAccess, customers, invoiceLineItems, invoiceReminderLogs, invoices, orders, organizations, payments, paymentWebhookEvents, manualPaymentMethodSchema } from "../../shared/schema";
 import { stripeDiagnosticHandler, stripeDiagnosticLimiter } from "../services/stripePaymentDiagnostics";
 import { createInvoiceEmailLog, createInvoiceFromOrder, getInvoiceSendStatus, getInvoiceSendStatuses, getInvoiceWithRelations, listInvoicesPageForOrganization, refreshInvoiceStatus, voidManualPaymentCanonical } from "../invoicesService";
 import { invoiceListQueryValues, invoiceListQueryIds, invoiceListQueryBoolean, invoiceListColumnFilters } from "../invoiceListFilters";
+import { READY_TO_FINALIZE_JOB_STATUSES, READY_TO_FINALIZE_SEND_STATUS } from '@shared/invoiceReadyToFinalize';
+import { analyticsDateWindow } from '../services/reporting/calendarWindow';
+import { getOrganizationTimezone } from '../services/orderDueDateService';
 import { buildInvoiceEmailSentAudit } from "../lib/invoiceEmailAudit";
 import { getInvoiceListReminderInfo, getInvoiceReminderPreviewForOrg, getInvoiceReminderSettingsForOrg, upsertInvoiceReminderSettingsForOrg } from "../invoiceReminderService";
-import { runInvoiceReminderJob, sendManualInvoiceReminder } from "../invoiceReminderJob";
+import { queueReminder, queueReminderRun } from '../operations/invoiceReminders';
 import { updateInvoiceReminderSettingsSchema } from "../../shared/schema";
-import { recomputeOrderBillingStatus } from "../services/orderBillingService";
-import { getValidAccessTokenForOrganization, syncSingleInvoiceToQuickBooksForOrganization, syncSinglePaymentToQuickBooksForOrganization } from "../quickbooksService";
+import { readOrderBillingDecision, recomputeOrderBillingStatus } from "../services/orderBillingService";
+import { fingerprint } from '../operations/readEvidence';
+import { registerQuickBooksRecordRoutes } from './quickbooksRecord.routes';
 import { computeInvoicePaymentRollup, getInvoicePaymentStatusLabel } from "../../shared/rollups/invoicePaymentRollup";
 import { getStripeClient, getStripeWebhookSecret } from "../lib/stripe";
 import { generateInvoicePdfBytes } from "../services/invoicePdf";
 import { z } from "zod";
 import { statusEmailReviewCommandSchema } from "@shared/statusEmailReview";
-import { reviewStatusEmail, StatusEmailReviewError } from "../services/statusEmailReview";
+import { StatusEmailReviewError } from "../services/statusEmailReview";
 import { integrationConnections } from "../../shared/schema";
 import { resolveQuickBooksPreferencesFromOrgPreferences, type QuickBooksSyncPolicy } from "../../shared/quickBooksPreferences";
 import { normalizeInvoiceAccountingDisplay, normalizeQuickBooksLineItemsSnapshot, resolveInvoicePdfFinancialSummary } from "../../shared/invoiceAccountingDisplay";
@@ -33,7 +52,6 @@ import { resolveHostedPaymentProvider, type HostedPaymentProvider } from "../../
 import { emailService } from "../emailService";
 import { storage } from "../storage";
 import { getPaymentSettings } from "../services/payments/paymentProvider.service";
-import { resolveOrderPayment } from "../services/payments/paymentOrchestrator.service";
 import { getPublicWebOrigin } from "../lib/appRuntimeConfig";
 import { createInvoicePdfEmailAttachment } from "../services/invoiceEmailAttachment";
 import { buildInvoiceEmailDraft, buildInvoiceEmailHtml, buildInvoiceEmailPlainText, buildInvoicePortalInvoiceUrl, resolveInvoiceEmailCompose } from "../services/invoiceEmailContent";
@@ -42,23 +60,21 @@ import { resolveInvoiceEmailPortalDestination } from "../services/customerPortal
 import { hydrateInvoicePdfLineItemsWithArtwork } from "../services/invoicePdfArtwork";
 import { issueGuestInvoicePaymentToken } from "../services/guestInvoicePayment.service";
 import { canonicalInvoiceOperations } from "../services/billing/canonicalInvoiceOperations";
-import { approveInvoicesForAccounting } from "../services/invoiceAccountingApproval.service";
-import { accountingApprovalRevocationPatch, getInvoiceAccountingApprovalState, getInvoiceQuickBooksApprovalEligibility, isInvoiceApprovedForAccounting } from "../lib/invoiceAccountingApproval";
+import { approveInvoicesOperation, type approveInvoicesForAccounting } from "../services/invoiceAccountingApproval.service";
+import { getInvoiceAccountingApprovalState, isInvoiceApprovedForAccounting } from "../lib/invoiceAccountingApproval";
 import { canonicalManualPaymentMethodValues, canonicalPaymentOperations, type CanonicalManualPaymentMethod } from "../services/billing/canonicalPaymentOperations";
 import { customerPaymentAllocationModes } from "../../shared/customerPaymentAllocation";
-import { applyCustomerCredit, previewCustomerCreditApplication } from "../services/billing/customerAccountCreditOperations";
 import { buildInvoiceEmailRecipients, isValidInvoiceRecipientEmail, normalizeExplicitInvoiceRecipientEmails, type InvoiceEmailRecipient } from "../../shared/invoiceEmailRecipients";
 import { captureAndApply as captureAndApplyStripeObservation, retryByEvent as retryStripeObservationByEvent } from "../services/stripePaymentReconciliationService";
+import {registerInvoiceCardOperations,singlePaths,startStaffInvoiceAttempt,invoiceCardSource,invoiceReceiptObservation} from '../operations/singleCardCheckout';
 import { resolveStripeReadiness } from "../services/stripeReadiness.service";
-import { resolveStripeRuntimeConfig } from "../services/stripeRuntimeConfig.service";
-import { getStripeRefundEligibility, stripeRefundIdempotencyKey, validateStripeRefundAmount } from "../services/stripeRefund.service";
-import { recoverStripeRefundFromProcessor, StripeRefundRecoveryError } from "../services/stripeRefundRecovery.service";
-import { resolveStripeRefundProviderLineage } from "../services/stripePaymentLineage.service";
+import { browserCheckoutConfiguration, findCheckoutInvoice, invoiceCheckoutConfiguration } from '../operations/stripeCheckoutConfiguration';
+import { existingTenantContext } from '../tenantContext';
+import { StripeRefundRecoveryError } from "../services/stripeRefundRecovery.service";
 import { applyInvoiceSendSuccessLifecycle } from "../services/invoiceSendLifecycleAutomation";
 import { getInvoiceFinancialPaymentEligibility } from "../../shared/paymentOrchestration";
 import { getCanonicalInvoiceCustomerContext } from "../services/invoiceCustomerProjection";
 import { toInvoicePdfBillingParty } from "../../shared/invoiceBillingParty";
-import { calculateInvoiceDueDateFromTerms, resolveInvoicePaymentTerms } from "../../shared/invoicePaymentTerms";
 import {
   calculateDueDateFromSuccessfulCustomerSend,
   resolveInvoiceCustomerDeliveryTerms,
@@ -66,8 +82,6 @@ import {
   shouldRecalculateInvoiceDueDateAfterSuccessfulSend,
 } from "../../shared/invoiceSendAutomation";
 import type { StripePaymentConfirmSuccessResponse } from "../../shared/stripePaymentConfirm";
-import { assertStripeAttemptIntent, findStripePaymentAttempt, retireCanceledStripeAttempt, markStripePaymentAttemptTerminalForPayment, recordStripePaymentAttemptIntent, reserveStripePaymentAttempt, resumeStripePaymentAttemptIntent } from "../services/stripePaymentAttempt.service";
-import { recoverStripeInvoiceClaims, touchStripeCheckoutActivity, lockAndValidateStripeInvoices } from "../services/stripeInvoicePaymentClaims.service";
 import {
   buildBulkInvoiceEmailRequestKey,
   enqueueBulkInvoiceEmailCampaign,
@@ -196,38 +210,6 @@ function logStripeCreateIntentDebug(params: {
   );
 }
 
-function extractQuickBooksErrorMessage(err: any): { message: string; statusCode: number } {
-  const statusCode = Number(err?.statusCode || 500);
-
-  const raw = String(err?.message || err || '').trim();
-  if (!raw) return { message: 'QuickBooks sync failed', statusCode };
-
-  // If the message contains embedded JSON (legacy "QuickBooks API error: <status> { ... }") attempt to extract Fault.Error[0].
-  const jsonStart = raw.indexOf('{');
-  if (jsonStart >= 0) {
-    const maybeJson = raw.slice(jsonStart);
-    try {
-      const parsed = JSON.parse(maybeJson);
-      const qbError = parsed?.Fault?.Error?.[0];
-      const messagePart = qbError?.Message ? String(qbError.Message) : '';
-      const detailPart = qbError?.Detail ? String(qbError.Detail) : '';
-      const combined = [messagePart, detailPart].filter(Boolean).join(' - ');
-      if (combined) return { message: combined, statusCode };
-    } catch {
-      // ignore
-    }
-  }
-
-  return { message: raw.slice(0, 800), statusCode };
-}
-
-function toOneLineHumanMessage(input: unknown, maxLen = 220): string {
-  const text = String(input || '').replace(/\s+/g, ' ').trim();
-  if (!text) return 'QuickBooks sync failed';
-  if (text.length <= maxLen) return text;
-  return `${text.slice(0, Math.max(0, maxLen - 1))}…`;
-}
-
 export async function registerMvpInvoicingRoutes(
   app: Express,
   deps: {
@@ -238,6 +220,73 @@ export async function registerMvpInvoicingRoutes(
 ) {
   const { isAuthenticated, tenantContext, requireOrgOwnerAdmin } = deps;
   registerInvoiceCustomerReleaseRoutes(app, deps);
+  const operations = staffOperationsFor(app);
+  operations.register(invoiceCheckoutConfiguration);
+  registerInvoiceCardOperations(operations);
+  for(const [suffix,op] of Object.entries(singlePaths))app.post(`/api/invoices/:id/payments/stripe/${suffix}`,isAuthenticated,tenantContext,...(requireOrgOwnerAdmin?[requireOrgOwnerAdmin]:[]),async(req,res)=>{try{
+    const a=staffActorFromRequest(req),input={...req.body,invoiceId:req.params.id};
+    const data=suffix.endsWith('-reviewed')?await operations.preview(op,a,input):await operations.read(op,a,input);
+    return res.json({success:true,data});
+  }catch(error){return res.status(error instanceof StaffOperationError?error.status:409).json({success:false,error:'Invoice payment review unavailable.'});}});
+  operations.register(voidManualPaymentOperation);
+  operations.register(recordManualPaymentOperation);
+  operations.register(issueFirstInvoice);
+  operations.register(markInvoiceSent);
+  operations.register(markSelectedSent);
+  operations.register(refreshInvoice);
+  operations.register(invoiceEditOperation);
+  operations.register(cancelInvoiceQueue);
+  operations.register(resolveInvoiceQueue);
+  operations.register(reviewStatusQueue);
+  operations.register(previewInvoicePayment);
+  operations.register(previewInvoiceCredit);
+  operations.register(applyInvoiceCredit);
+  operations.register(postInvoicePayment);
+  operations.register(queueReminder);
+  operations.register(queueReminderRun);
+  operations.register(orderPaymentResolution);
+  operations.register(listRefundRequests);
+  operations.register(reconcileEvent);
+  operations.register(reconcileRefund);
+  operations.register(requestStripeRefund);
+  const postSettlement=(op:string,req:any,input:Record<string,unknown>)=>withOperationalEventScope(()=>db.transaction(tx=>operations.execute(op,staffActorFromRequest(req),input,tx)),{origin:'staff'});
+  operations.register(approveInvoicesOperation);
+  const postManual = (req: any, input: Record<string, unknown>) => withOperationalEventScope(() => db.transaction(tx => operations.execute(recordManualPaymentOperation.id, staffActorFromRequest(req), input, tx)), { origin: 'staff' });
+  const ownerAdmin = (actor: StaffOperationActor) => actor.organizationRole === 'owner' || actor.organizationRole === 'admin';
+  const reminderInput = updateInvoiceReminderSettingsSchema.omit({ organizationId: true }).strict();
+  operations.register(defineStaffProtected({
+    id: 'invoices.replaceReminderSettings', version: '1', description: 'Replace the organization reminder schedule and copy settings without running the reminder job.',
+    transports: [{ method: 'PUT', path: '/api/invoices/reminder-settings' }], input: reminderInput, available: ownerAdmin, authorize: () => {},
+    effects: ['Replace reminder intervals, limits, manual-billing pause and internal copy settings', 'Changes future reminder job eligibility; no immediate email'],
+    async preview(actor, _input, tx) {
+      const current = await getInvoiceReminderSettingsForOrg(actor.organizationId, tx);
+      return { revision: JSON.stringify([current?.id, current?.updatedAt]), summary: 'Replace invoice reminder settings for this organization', details: { previouslyEnabled: current?.enabled ?? false } };
+    },
+    execute: (actor, input, tx) => upsertInvoiceReminderSettingsForOrg(actor.organizationId, input, tx),
+  }));
+  operations.register(defineStaffRead({
+    id: 'invoices.emailQueue', description: 'Inspect the organization invoice email queue without processing delivery jobs.',
+    transports: [{ method: 'GET', path: '/api/invoices/email-queue' }], available: ownerAdmin, authorize: () => {},
+    input: z.object({ view: z.enum(['active','failed','sent','canceled','superseded','all']).default('active'), page: z.number().int().positive().default(1), pageSize: z.number().int().min(1).max(100).default(25) }).strict(),
+    read: (actor, input) => listInvoiceEmailDeliveryJobs({ ...input, organizationId: actor.organizationId }),
+    projectForDispatch: (_actor, data) => invoiceQueueForDispatch(data),
+  }));
+  operations.register(defineStaffRead({
+    id: 'invoices.inspectQueueReconciliation', description: 'Inspect invoice email queue supersession without resolving or retrying delivery.',
+    transports: [{ method: 'GET', path: '/api/invoices/email-queue/reconciliation' }], available: ownerAdmin, authorize: () => {},
+    input: z.object({ invoiceId: z.string().min(1).max(128) }).strict(),
+    read: (actor, { invoiceId }) => inspectInvoiceQueueSupersession(actor.organizationId, invoiceId),
+  }));
+  operations.register(defineStaffRead({
+    id: 'invoices.reminderSettings', description: 'Read organization invoice reminder settings.',
+    transports: [{ method: 'GET', path: '/api/invoices/reminder-settings' }], available: ownerAdmin, authorize: () => {}, input: z.object({}).strict(),
+    read: actor => getInvoiceReminderSettingsForOrg(actor.organizationId),
+  }));
+  operations.register(defineStaffRead({
+    id: 'invoices.reminderPreview', description: 'Read reminder eligibility for open invoices without sending email.',
+    transports: [{ method: 'GET', path: '/api/invoices/reminder-preview' }], available: ownerAdmin, authorize: () => {}, input: z.object({}).strict(),
+    read: actor => getInvoiceReminderPreviewForOrg(actor.organizationId),
+  }));
   registerGroupedStripePaymentRoutes(app, deps);
 
   async function resolveInvoiceEmailRecipientsForOperations(input: {
@@ -387,6 +436,7 @@ export async function registerMvpInvoicingRoutes(
     toEmail?: string | null;
     recipientEmails?: unknown;
     deliveryJobId?: string | null;
+    reviewedPdfSha256?: string | null;
     allowUnapproved?: boolean;
     subject?: unknown;
     message?: unknown;
@@ -500,49 +550,8 @@ export async function registerMvpInvoicingRoutes(
       subject: input.subject,
       message: input.message,
     });
-    await logQueueDeliveryStage("invoice_data_loading_started");
-    const lineItems = await db
-      .select()
-      .from(invoiceLineItems)
-      .where(eq(invoiceLineItems.invoiceId, inv.id))
-      .orderBy(invoiceLineItems.sortOrder, desc(invoiceLineItems.createdAt));
-
-    const job = orderContext
-      ? { poNumber: orderContext.poNumber, jobNumber: orderContext.orderNumber, jobLabel: orderContext.jobLabel }
-      : null;
-
-    const paymentRows = await db
-      .select()
-      .from(payments)
-      .where(and(eq(payments.invoiceId, inv.id), eq(payments.organizationId, input.organizationId)))
-      .orderBy(desc(payments.createdAt));
-
-    const paymentSummary = resolveInvoicePdfFinancialSummary(inv, toInvoiceAccountingPayments(paymentRows));
-    await logQueueDeliveryStage("invoice_data_loading_completed", { lineItemCount: lineItems.length });
-
-    await logQueueDeliveryStage("invoice_rendering_started");
-    await logQueueDeliveryStage("invoice_artwork_preparation_started");
-    const pdfLineItems = await withInvoiceEmailPreparationTimeout("Invoice artwork preparation", hydrateInvoicePdfLineItemsWithArtwork({
-      organizationId: input.organizationId,
-      lineItems: lineItems as any,
-    }), 10_000);
-    await logQueueDeliveryStage("invoice_artwork_preparation_completed");
-    await logQueueDeliveryStage("invoice_pdf_generation_started");
-    const pdfCompanySettings = orgCompany ? {
-      ...orgCompany,
-      remittanceAddress: orgCompany.remittanceAddress
-        ? { ...orgCompany.remittanceAddress, enabled: orgCompany.remittanceAddress.enabled === true }
-        : null,
-    } : null;
-    const pdfBytes = await withInvoiceEmailPreparationTimeout("Invoice PDF generation", generateInvoicePdfBytes({
-      invoice: invoiceForCustomerDelivery,
-      customer: toInvoicePdfBillingParty(cust),
-      companySettings: pdfCompanySettings,
-      paymentSummary,
-      lineItems: pdfLineItems,
-      job,
-    }), 15_000);
-    await logQueueDeliveryStage("invoice_pdf_generation_completed", { pdfBytes: pdfBytes.length });
+    const {pdfBytes,paymentSummary}=await renderDeliveryAttachment({organizationId:input.organizationId,inv,cust,orgCompany,orderContext,invoiceForCustomerDelivery,logQueueDeliveryStage});
+    if(input.reviewedPdfSha256 && createHash('sha256').update(pdfBytes).digest('hex')!==input.reviewedPdfSha256)throw new StaffOperationError(409,'Reviewed invoice attachment changed. Prepare a new send.');
 
     const invoiceNumber = composeContext.invoiceNumber;
     const filename = `invoice-${invoiceNumber}.pdf`;
@@ -552,11 +561,7 @@ export async function registerMvpInvoicingRoutes(
       pdfAttachment = await withInvoiceEmailPreparationTimeout("Invoice PDF attachment preparation", createInvoicePdfEmailAttachment({ filename, pdfBytes }), 5_000);
       await logQueueDeliveryStage("invoice_attachment_preparation_completed");
     } catch (error) {
-      console.error("[Invoice Send] PDF attachment validation failed", {
-        invoiceId: input.invoiceId,
-        organizationId: input.organizationId,
-        message: error instanceof Error ? error.message : String(error),
-      });
+      console.error("[Invoice Send] PDF attachment validation failed", { invoiceId: input.invoiceId, organizationId: input.organizationId, message: error instanceof Error ? error.message : String(error) });
       throw error;
     }
 
@@ -762,12 +767,25 @@ export async function registerMvpInvoicingRoutes(
   // or invoice/audit mutations.
   registerCanonicalInvoiceEmailSender(sendInvoiceEmailForOperations);
 
+  async function renderDeliveryAttachment({organizationId,inv,cust,orgCompany,orderContext,invoiceForCustomerDelivery,logQueueDeliveryStage=async()=>{}}:{organizationId:string;inv:any;cust:any;orgCompany:typeof companySettings.$inferSelect|undefined;orderContext:Awaited<ReturnType<typeof getInvoiceOrderContext>>;invoiceForCustomerDelivery:any;logQueueDeliveryStage?:(stage:string,detail?:Record<string,unknown>)=>Promise<void>}) {
+    await logQueueDeliveryStage('invoice_data_loading_started');
+    const lineItems=await db.select().from(invoiceLineItems).where(eq(invoiceLineItems.invoiceId,inv.id)).orderBy(invoiceLineItems.sortOrder,desc(invoiceLineItems.createdAt),invoiceLineItems.id);
+    const paymentRows=await db.select().from(payments).where(and(eq(payments.invoiceId,inv.id),eq(payments.organizationId,organizationId))).orderBy(desc(payments.createdAt));
+    const paymentSummary=resolveInvoicePdfFinancialSummary(inv,toInvoiceAccountingPayments(paymentRows));
+    await logQueueDeliveryStage('invoice_data_loading_completed',{lineItemCount:lineItems.length});
+    await logQueueDeliveryStage('invoice_rendering_started');await logQueueDeliveryStage('invoice_artwork_preparation_started');
+    const pdfLineItems=await withInvoiceEmailPreparationTimeout('Invoice artwork preparation',hydrateInvoicePdfLineItemsWithArtwork({organizationId,lineItems:lineItems as any}),10000);
+    await logQueueDeliveryStage('invoice_artwork_preparation_completed');await logQueueDeliveryStage('invoice_pdf_generation_started');
+    const pdfBytes=await withInvoiceEmailPreparationTimeout('Invoice PDF generation',generateInvoicePdfBytes({invoice:invoiceForCustomerDelivery,customer:toInvoicePdfBillingParty(cust),companySettings:orgCompany?{...orgCompany,remittanceAddress:orgCompany.remittanceAddress?{...orgCompany.remittanceAddress,enabled:orgCompany.remittanceAddress.enabled===true}:null}:null,paymentSummary,lineItems:pdfLineItems,job:orderContext?{poNumber:orderContext.poNumber,jobNumber:orderContext.orderNumber,jobLabel:orderContext.jobLabel}:null}),15000);
+    await logQueueDeliveryStage('invoice_pdf_generation_completed',{pdfBytes:pdfBytes.length});return {pdfBytes,paymentSummary};
+  }
+
   /**
    * Validates one interactive Send/Resend request before it enters the durable
    * queue. Rendering, provider submission, audit, and invoice lifecycle work
    * remain in sendInvoiceEmailForOperations when the worker owns the claim.
    */
-  async function queueInteractiveInvoiceEmailForOperations(input: {
+  async function prepareInteractiveInvoiceEmail(input: {
     organizationId: string;
     invoiceId: string;
     userId?: string | null;
@@ -826,37 +844,29 @@ export async function registerMvpInvoicingRoutes(
       });
     }
 
-    const suppliedKey = String(input.idempotencyKey || "").trim();
     const [[orgCompany], [organization]] = await Promise.all([
       db.select().from(companySettings).where(eq(companySettings.organizationId, input.organizationId)),
       db.select({ settings: organizations.settings }).from(organizations).where(eq(organizations.id, input.organizationId)).limit(1),
     ]);
-    const defaultDraft = buildInvoiceEmailComposeContext({
+    const orderContext=await getInvoiceOrderContext({organizationId:input.organizationId,orderId:invoice.orderId,customerId:invoice.customerId});
+    const composeContext = buildInvoiceEmailComposeContext({
       invoice, customer: resolution.customer, companyName: orgCompany?.companyName || "QuoteVaultPro",
       organizationSettings: organization?.settings,
-      orderContext: await getInvoiceOrderContext({ organizationId: input.organizationId, orderId: invoice.orderId, customerId: invoice.customerId }),
+      orderContext,
       now: new Date(),
-    }).draft;
+    });
+    const defaultDraft=resolveInvoiceEmailCompose({draft:composeContext.draft,subject:input.subject,message:input.message});
+    const attachment=await renderDeliveryAttachment({organizationId:input.organizationId,inv:invoice,cust:resolution.customer,orgCompany,orderContext,invoiceForCustomerDelivery:composeContext.invoiceForCustomerDelivery});
+    const reviewedPdfSha256=createHash('sha256').update(attachment.pdfBytes).digest('hex');
     // UI requests retain this key across an uncertain HTTP response. External
     // callers without one still get a unique, explicit send attempt.
-    const requestKey = suppliedKey || randomUUID();
-    return enqueueInteractiveInvoiceEmailCampaign({
-      organizationId: input.organizationId,
-      createdByUserId: input.userId || null,
-      createdByUserName: input.userName || null,
-      invoiceId: input.invoiceId,
-      // A client idempotency key is request-scoped, not organization-global:
-      // the same caller key must not replay another invoice's delivery.
-      idempotencyKey: `${input.invoiceId}:${requestKey.slice(0, 180)}`,
-      candidates: recipients.map((recipientEmail) => ({
+    return recipients.map((recipientEmail) => ({
         invoiceId: input.invoiceId,
         invoiceVersion: Math.max(1, Number(invoice.invoiceVersion || 1)),
         recipientEmail,
         allowUnapproved: input.allowUnapproved === true,
-        subject: typeof input.subject === "string" ? input.subject : defaultDraft.subject,
-        message: typeof input.message === "string" ? input.message : defaultDraft.message,
-      })),
-    });
+        subject: defaultDraft.subject,message:defaultDraft.message,reviewedPdfSha256,
+      }));
   }
 
   // The browser configuration is scoped to an authorized invoice, rather than
@@ -864,512 +874,45 @@ export async function registerMvpInvoicingRoutes(
   // PaymentIntent is created so missing platform browser config cannot orphan
   // a pending payment attempt.
   app.get("/api/invoices/:id/payments/stripe/runtime-config", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), async (req: any, res) => {
+    res.set('Cache-Control','no-store');
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel || (rel.invoice as any).organizationId !== organizationId) {
-        return res.status(404).json({ success: false, error: "Invoice not found" });
-      }
-
-      const runtimeConfig = await resolveStripeRuntimeConfig(organizationId);
-      if (!runtimeConfig.ok) {
-        return res.status(409).json({ success: false, error: runtimeConfig.error, code: runtimeConfig.code });
-      }
-
-      return res.json({ success: true, data: runtimeConfig.data });
+      const local = await operations.read(invoiceCheckoutConfiguration.id, staffActorFromRequest(req), {invoiceId:req.params.id});
+      return res.json({success:true,data:await browserCheckoutConfiguration(local)});
     } catch (error: any) {
-      console.error("[StripeRuntimeConfig] staff invoice configuration failed", { message: String(error?.message || error) });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,error:error.message,code:(error as any).code});
       return res.status(500).json({ success: false, error: "Unable to prepare Stripe payment configuration" });
     }
   });
 
-  app.post("/api/invoices/:id/payments/stripe/diagnostics", stripeDiagnosticLimiter, isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []),
+  app.post("/api/invoices/:id/payments/stripe/diagnostics", stripeDiagnosticLimiter, isAuthenticated, existingTenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []),
     stripeDiagnosticHandler(async (req) => {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return null;
-      const rel = await getInvoiceWithRelations(req.params.id);
-      return rel && rel.invoice.organizationId === organizationId ? { organizationId, invoiceId: rel.invoice.id } : null;
+      const invoice = await findCheckoutInvoice(organizationId, req.params.id);
+      return invoice ? { organizationId, invoiceId: invoice.id } : null;
     }, ["staff_payment"]));
 
   // ------------------------------------------------------------
   // Stripe: Create PaymentIntent for invoice (full payment only)
   // ------------------------------------------------------------
-  app.post("/api/invoices/:id/payments/stripe/create-intent", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), async (req: any, res) => {
-    const paymentOrganizationId = getRequestOrganizationId(req);
-    if (!paymentOrganizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      // Defense in depth: this repeats the preflight used by the browser, so a
-      // direct request cannot create an intent without valid platform browser
-      // configuration or with a stale tenant account context.
-      const runtimeConfig = await resolveStripeRuntimeConfig(organizationId);
-      if (!runtimeConfig.ok) {
-        return res.status(409).json({ success: false, error: runtimeConfig.error, code: runtimeConfig.code });
-      }
-      const stripeAccountId = runtimeConfig.data.connectedAccountId;
-
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email;
-      if (!userId) return res.status(401).json({ success: false, error: "Missing user" });
-
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const inv: any = rel.invoice;
-      if (inv.organizationId !== organizationId) return res.status(404).json({ success: false, error: "Invoice not found" });
-
-      await recoverStripeInvoiceClaims({ organizationId, invoiceIds: [inv.id], retireInactive: true,
-        restartUnsubmitted: req.body?.restartCheckout === true, requestKey: typeof req.body?.checkoutKey === "string" ? req.body.checkoutKey.slice(0, 200) : undefined });
-
-      const paymentRows = await db
-        .select()
-        .from(payments)
-        .where(and(eq(payments.invoiceId, inv.id), eq(payments.organizationId, organizationId)))
-        .orderBy(desc(payments.createdAt));
-
-      const importedPaymentBlockReason = getImportedQuickBooksPaymentBlockReason(inv, paymentRows as any);
-      if (importedPaymentBlockReason) {
-        return res.status(409).json({
-          success: false,
-          error: importedPaymentBlockReason,
-          code: 'IMPORTED_QB_PAYMENT_RECONCILIATION_REQUIRED',
-        });
-      }
-
-      const normalizedInvoice = withNormalizedInvoiceDisplay(inv, paymentRows as any) as any;
-      const amountDueCents = Number(normalizedInvoice.displayRemainingCents || 0);
-      const paymentEligibility = getInvoiceFinancialPaymentEligibility({ invoiceStatus: inv.status, remainingCents: amountDueCents });
-      if (!paymentEligibility.payable) {
-        return res.status(400).json({ success: false, error: paymentEligibility.blockedReason || "Invoice cannot accept payment" });
-      }
-
-      const currency = String(inv.currency || 'USD');
-
-      // A changed invoice balance does not make an earlier PaymentIntent safe
-      // to ignore. Verify its Stripe state before offering a second amount.
-      const [differentAmountPending] = await db
-        .select({ id: payments.id, stripePaymentIntentId: payments.stripePaymentIntentId, metadata: payments.metadata })
-        .from(payments)
-        .where(and(
-          eq(payments.organizationId, organizationId),
-          eq(payments.invoiceId, inv.id),
-          eq(payments.provider, 'stripe'),
-          eq(payments.status, 'pending'),
-          ne(payments.amountCents, amountDueCents),
-        ))
-        .orderBy(desc(payments.createdAt))
-        .limit(1);
-      if (differentAmountPending && (!differentAmountPending.stripePaymentIntentId || (differentAmountPending.metadata as any)?.stripeAccountId !== stripeAccountId)) { return res.status(409).json({ success: false, error: 'Previous Stripe payment requires account/identity review' }); }
-      if (differentAmountPending?.stripePaymentIntentId) {
-        try {
-          const stripe = getStripeClient();
-          const pi = await stripe.paymentIntents.retrieve(String(differentAmountPending.stripePaymentIntentId), { stripeAccount: stripeAccountId } as any);
-          const piStatus = String((pi as any).status || '').toLowerCase();
-          if (piStatus === 'succeeded') {
-            await captureAndApplyStripeObservation({
-              eventId: `stripe-browser-create:${differentAmountPending.stripePaymentIntentId}:payment_intent.succeeded`,
-              type: 'payment_intent.succeeded', organizationId, invoiceId: inv.id,
-              paymentIntentId: String(differentAmountPending.stripePaymentIntentId), stripeAccountId,
-              amountCents: Math.max(0, Math.round(Number((pi as any).amount_received ?? (pi as any).amount ?? 0))),
-              currency: String((pi as any).currency || currency), occurredAt: new Date(),
-            });
-            return res.status(409).json({ success: false, error: 'Invoice is already paid' });
-          }
-          if (piStatus !== 'canceled' && piStatus !== 'failed') {
-            return res.status(409).json({ success: false, code: 'STRIPE_PENDING_AMOUNT_MISMATCH', error: 'A previous Stripe payment is still awaiting completion.' });
-          }
-          await db.update(payments).set({
-            status: piStatus === 'failed' ? 'failed' : 'canceled',
-            ...(piStatus === 'failed' ? { failedAt: new Date() } : { canceledAt: new Date() }),
-            updatedAt: new Date(),
-          } as any).where(and(eq(payments.id, differentAmountPending.id), eq(payments.organizationId, organizationId)));
-          await markStripePaymentAttemptTerminalForPayment({
-            organizationId,
-            paymentId: String(differentAmountPending.id),
-            status: piStatus === 'failed' ? 'failed' : 'canceled',
-          });
-        } catch (error: any) {
-          console.error('[StripeCreateIntent] failed to verify different-amount pending intent', { organizationId, invoiceId: inv.id, message: String(error?.message || error) });
-          return res.status(502).json({ success: false, error: 'Unable to verify the previous Stripe payment attempt; it was left unchanged.' });
-        }
-      }
-
-      // Idempotency: reuse existing pending Stripe payment for the same invoice + amountDue.
-      const [existingPending] = await db
-        .select()
-        .from(payments)
-        .where(
-          and(
-            eq(payments.organizationId, organizationId),
-            eq(payments.invoiceId, inv.id),
-            eq(payments.provider, 'stripe'),
-            eq(payments.status, 'pending'),
-            eq(payments.amountCents, amountDueCents)
-          )
-        )
-        .orderBy(desc(payments.createdAt))
-        .limit(1);
-
-      if (existingPending && (!existingPending.stripePaymentIntentId || (existingPending.metadata as any)?.stripeAccountId !== stripeAccountId)) { return res.status(409).json({ success: false, error: 'Previous Stripe payment requires account/identity review' }); }
-      if (existingPending) {
-        const existingIntentId = (existingPending as any).stripePaymentIntentId ? String((existingPending as any).stripePaymentIntentId) : '';
-        if (existingIntentId) {
-          try {
-            const stripe = getStripeClient();
-            const pi = await stripe.paymentIntents.retrieve(existingIntentId, { stripeAccount: stripeAccountId } as any);
-            const piStatus = String((pi as any).status || '').toLowerCase();
-
-            // If Stripe already succeeded, reconcile to avoid any double-charge path.
-            if (piStatus === 'succeeded') {
-              logStripeCreateIntentDebug({
-                event: 'stripe.create_intent.reconcile_pending_succeeded',
-                orgId: organizationId,
-                invoiceId: inv.id,
-                paymentId: String((existingPending as any).id),
-                stripePaymentIntentId: existingIntentId,
-                amountCents: amountDueCents,
-              });
-
-              await captureAndApplyStripeObservation({
-                eventId: `stripe-browser-create:${existingIntentId}:payment_intent.succeeded`,
-                type: "payment_intent.succeeded",
-                organizationId,
-                invoiceId: inv.id,
-                paymentIntentId: existingIntentId,
-                stripeAccountId,
-                amountCents: Math.max(0, Math.round(Number((pi as any).amount_received ?? (pi as any).amount ?? amountDueCents))),
-                currency: String((pi as any).currency || currency),
-                occurredAt: new Date(),
-              });
-              return res.status(400).json({ success: false, error: 'Invoice is already paid' });
-            }
-
-            if (['processing', 'requires_capture'].includes(piStatus)) return res.status(409).json({ success: false, error: 'Payment was submitted and is awaiting reconciliation. Check payment status before paying again.' });
-            if (piStatus !== 'canceled' && (pi as any).client_secret) {
-              await touchStripeCheckoutActivity(organizationId, inv.id, pi.id);
-              logStripeCreateIntentDebug({
-                event: 'stripe.create_intent.reuse_pending',
-                orgId: organizationId,
-                invoiceId: inv.id,
-                paymentId: String((existingPending as any).id),
-                stripePaymentIntentId: existingIntentId,
-                amountCents: amountDueCents,
-              });
-
-              return res.json({
-                success: true,
-                data: {
-                  clientSecret: String((pi as any).client_secret),
-                  paymentId: (existingPending as any).id,
-                  stripeAccountId,
-                },
-              });
-            }
-
-            if (piStatus !== 'canceled') return res.status(409).json({ success: false, error: 'Existing Stripe attempt requires review' });
-            // Not usable: transition existing row out of pending, then continue to create a new PI.
-            const now = new Date();
-            await db
-              .update(payments)
-              .set({ status: 'canceled', syncStatus: 'skipped', canceledAt: now, failedAt: null, updatedAt: now } as any)
-              .where(and(eq(payments.id, (existingPending as any).id), eq(payments.organizationId, organizationId)));
-            await markStripePaymentAttemptTerminalForPayment({
-              organizationId,
-              paymentId: String((existingPending as any).id),
-              status: 'canceled',
-            });
-          } catch (err: any) {
-            console.error('[StripeCreateIntent] failed to retrieve existing intent', {
-              organizationId,
-              invoiceId: inv.id,
-              paymentId: (existingPending as any).id,
-              stripePaymentIntentId: existingIntentId,
-              message: String(err?.message || err),
-            });
-            return res.status(502).json({ success: false, error: "Unable to verify the existing Stripe payment attempt; it was left unchanged." });
-          }
-        } else {
-          return res.status(409).json({ success: false, error: 'Previous payment requires processor review' });
-        }
-      }
-
-      // Reserve a durable collection attempt before contacting Stripe. Its
-      // identity survives a network retry, but a Stripe-confirmed success is
-      // terminal, so a later refund can reserve a distinct re-payment attempt.
-      const invoiceDisplayNumber = String(inv.displayNumber || inv.invoiceNumber || inv.id);
-      const reservation = await reserveStripePaymentAttempt({
-        organizationId,
-        invoiceId: inv.id,
-        channel: 'staff',
-        checkoutRequestKey: typeof req.body?.checkoutKey === "string" ? req.body.checkoutKey.slice(0, 200) : undefined,
-        restartUnsubmitted: req.body?.restartCheckout === true,
-        expectedCustomerId: inv.customerId,
-        expectedInvoiceVersion: Number(inv.invoiceVersion || 1),
-        amountCents: amountDueCents,
-        currency,
-        stripeAccountId,
-        createdByUserId: userId,
-        metadata: { invoiceNumber: invoiceDisplayNumber, importedQuickBooksInvoice: isImportedQuickBooksInvoice(inv), qbInvoiceId: inv.qbInvoiceId || null },
-      });
-      const attempt = reservation.attempt;
-      if (Number(attempt.amountCents) !== amountDueCents || String(attempt.stripeAccountId) !== stripeAccountId) {
-        return res.status(409).json({ success: false, code: 'STRIPE_PENDING_AMOUNT_MISMATCH', error: 'A previous Stripe payment is still awaiting completion.' });
-      }
-
-      const stripe = getStripeClient();
-      const pi = await resumeStripePaymentAttemptIntent(attempt);
-
-      assertStripeAttemptIntent(attempt, pi);
-      if (pi.status === 'canceled') {
-        await retireCanceledStripeAttempt(organizationId, attempt.id);
-        return res.status(409).json({ success: false, error: 'Previous payment was canceled. Reopen checkout.' });
-      }
-      if (['processing', 'requires_capture'].includes(pi.status)) {
-        return res.status(409).json({ success: false, error: 'Existing payment is still processing or awaiting capture.' });
-      }
-      if (!pi.client_secret) throw new Error('Stripe did not return client_secret');
-
-      const paymentIntentId = pi.id;
-      const clientSecret = pi.client_secret;
-
-      await recordStripePaymentAttemptIntent({
-        organizationId,
-        attemptId: attempt.id,
-        stripePaymentIntentId: paymentIntentId,
-      });
-
-      if (String((pi as any).status || '').toLowerCase() === 'succeeded') {
-        await captureAndApplyStripeObservation({
-          eventId: `stripe-browser-create:${paymentIntentId}:payment_intent.succeeded`,
-          type: 'payment_intent.succeeded', organizationId, invoiceId: inv.id,
-          paymentIntentId, paymentAttemptId: attempt.id, stripeAccountId,
-          amountCents: Math.max(0, Math.round(Number((pi as any).amount_received ?? (pi as any).amount ?? amountDueCents))),
-          currency: String((pi as any).currency || currency), occurredAt: new Date(),
-        });
-        return res.status(409).json({ success: false, error: 'Invoice is already paid' });
-      }
-
-      // Initiation is non-financial; settlement owns the payments ledger.
-      const now = new Date();
-
-      try {
-        await db.insert(auditLogs).values({
-          organizationId,
-          userId: userId || null,
-          userName,
-          actionType: 'payment_intent_created',
-          entityType: 'invoice',
-          entityId: inv.id,
-          entityName: String(inv.invoiceNumber),
-          description: 'Stripe PaymentIntent created',
-          newValues: { provider: 'stripe', stripePaymentIntentId: paymentIntentId, stripePaymentAttemptId: attempt.id, amountCents: amountDueCents } as any,
-          createdAt: now,
-        } as any);
-      } catch {}
-
-      return res.json({ success: true, data: { clientSecret, paymentId: null, paymentAttemptId: attempt.id, stripeAccountId } });
-    } catch (error: any) {
-      console.error('[StripeCreateIntent] failed', {
-        invoiceId: String(req?.params?.id || ''),
-        organizationId: getRequestOrganizationId(req) || null,
-        message: String(error?.message || error),
-      });
-      return res.status(error.statusCode || 500).json({ success: false, error: error.message || 'Failed to create payment intent', code: error.code });
-    }
-
-  });
+  app.post("/api/invoices/:id/payments/stripe/create-intent", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), operations.bindAttendedPost(invoiceBrowserStart));
 
   // ------------------------------------------------------------
   // Confirm Stripe payment (called after client confirmPayment succeeds)
   // Checks PaymentIntent status and updates payment record immediately
   // ------------------------------------------------------------
-  app.post("/api/invoices/:id/payments/stripe/validate", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(401).json({ success: false });
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel || rel.invoice.organizationId !== organizationId) return res.status(404).json({ success: false });
-      const intentId = String(req.body?.paymentIntentId || "");
-      const attempt = await findStripePaymentAttempt(organizationId, rel.invoice.id, intentId);
-      const context = attempt || rel.payments.find(payment => payment.provider === "stripe" && payment.stripePaymentIntentId === intentId && ["pending", "failed"].includes(payment.status));
-      if (!context) return res.status(409).json({ success: false, error: "Checkout is no longer active. Reopen the payment form." });
-      await db.transaction(tx => lockAndValidateStripeInvoices(tx, organizationId, [{ invoiceId: rel.invoice.id,
-        remainingCents: context.amountCents, currency: context.currency, allowApprovedImportedQuickBooks: true }]));
-      await touchStripeCheckoutActivity(organizationId, rel.invoice.id, intentId);
-      return res.json({ success: true, data: { eligible: true } });
-    } catch (error: any) { return res.status(error.statusCode || 500).json({ success: false, error: error.message }); }
-  });
+  app.post("/api/invoices/:id/payments/stripe/validate", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), operations.bindAttendedPost(invoiceBrowserValidate));
 
-  app.post("/api/invoices/:id/payments/stripe/confirm", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      const userId = getUserId(req.user);
-      if (!userId) return res.status(401).json({ success: false, error: "Missing user" });
-
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const inv: any = rel.invoice;
-      if (inv.organizationId !== organizationId) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const importedPaymentBlockReason = getImportedQuickBooksPaymentBlockReason(inv, rel.payments as any);
-      if (importedPaymentBlockReason) {
-        return res.status(409).json({
-          success: false,
-          error: importedPaymentBlockReason,
-          code: 'IMPORTED_QB_PAYMENT_RECONCILIATION_REQUIRED',
-        });
-      }
-
-      const { paymentIntentId } = req.body;
-      if (!paymentIntentId || typeof paymentIntentId !== 'string') {
-        return res.status(400).json({ success: false, error: "Missing paymentIntentId" });
-      }
-
-      const paymentSettings = await getPaymentSettings(organizationId);
-      if (!paymentSettings.stripeEnabled) {
-        return res.status(409).json({ success: false, error: 'Stripe is disabled for this organization.', code: 'STRIPE_NOT_ENABLED' });
-      }
-
-      const stripeReadiness = await resolveStripeReadiness(organizationId);
-      const stripeAccountId = stripeReadiness.stripeAccountId;
-      if (!stripeReadiness.readyForPayments || !stripeAccountId) {
-        return res.status(409).json({
-          success: false,
-          error: stripeReadiness.lastError || 'Stripe is not ready for payments for this organization.',
-          code: stripeReadiness.code || 'STRIPE_NOT_READY',
-        });
-      }
-
-      // Retrieve PaymentIntent from Stripe
-      const stripe = getStripeClient();
-      const pi = await stripe.paymentIntents.retrieve(paymentIntentId, { stripeAccount: stripeAccountId } as any);
-      const piStatus = String((pi as any).status || '').toLowerCase();
-
-      const DEV = process.env.NODE_ENV === 'development';
-      if (DEV) {
-        console.log('[StripeConfirm] PaymentIntent status check', {
-          invoiceId: inv.id,
-          paymentIntentId,
-          piStatus,
-          organizationId,
-        });
-      }
-
-      // Find the payment record
-      const [payment] = await db
-        .select()
-        .from(payments)
-        .where(and(
-          eq(payments.organizationId, organizationId),
-          eq(payments.invoiceId, inv.id),
-          eq(payments.stripePaymentIntentId, paymentIntentId)
-        ))
-        .limit(1);
-
-      const attempt = await findStripePaymentAttempt(organizationId, inv.id, paymentIntentId);
-      if (!payment && !attempt) return res.status(404).json({ success: false, error: 'Payment attempt not found' });
-      if (pi.metadata.organizationId !== organizationId || pi.metadata.invoiceId !== inv.id ||
-        (attempt && attempt.stripeAccountId !== stripeAccountId) ||
-        (payment && (payment as any).metadata?.stripeAccountId !== stripeAccountId)) {
-        return res.status(409).json({ success: false, error: 'Payment identity changed' });
-      }
-      if (attempt) assertStripeAttemptIntent(attempt as any, pi);
-
-      const currentStatus = String((payment as any)?.status || '').toLowerCase();
-      const paymentAttemptId = typeof (payment as any)?.metadata?.stripePaymentAttemptId === 'string'
-        ? (payment as any).metadata.stripePaymentAttemptId
-        : attempt?.id || null;
-
-      if (["succeeded", "payment_failed", "requires_payment_method", "canceled"].includes(piStatus)) {
-        const type = piStatus === "succeeded"
-          ? "payment_intent.succeeded"
-          : piStatus === "canceled" ? "payment_intent.canceled" : "payment_intent.payment_failed";
-        const expectedEffect = type === "payment_intent.succeeded"
-          ? "succeeded"
-          : type === "payment_intent.canceled" ? "canceled" : "failed";
-        // A browser retry can encounter a previously captured observation for
-        // this same PaymentIntent. Reapply that durable canonical observation
-        // rather than returning a 500 and waiting for the background worker.
-        const browserConfirmEventId = `stripe-browser-confirm:v2:${paymentIntentId}:${type}`;
-        try {
-          await captureAndApplyStripeObservation({
-            // Version the synthetic browser observation so legacy observations
-            // missing attempt identity cannot block the current fast path.
-            eventId: browserConfirmEventId,
-            type,
-            organizationId,
-            invoiceId: inv.id,
-            paymentIntentId,
-            paymentAttemptId,
-            stripeAccountId,
-            amountCents: Math.max(0, Math.round(Number((pi as any).amount_received ?? (pi as any).amount ?? (payment as any)?.amountCents ?? 0))),
-            currency: String((pi as any).currency || (payment as any)?.currency || "USD"),
-            occurredAt: new Date(),
-          });
-        } catch (captureError: any) {
-          if (captureError?.code !== "STRIPE_EVENT_CONFLICT") throw captureError;
-
-          const replay = await retryStripeObservationByEvent(browserConfirmEventId);
-          if (!replay.processed || replay.effect !== expectedEffect || replay.invoiceId !== inv.id) {
-            throw captureError;
-          }
-        }
-      }
-
-      // Fetch updated invoice with payments for rollup
-      const updatedInvoice = await getInvoiceWithRelations(inv.id);
-      const paymentRows = await db
-        .select()
-        .from(payments)
-        .where(and(eq(payments.invoiceId, inv.id), eq(payments.organizationId, organizationId)))
-        .orderBy(desc(payments.createdAt));
-
-      const rollup = computeInvoicePaymentRollup({
-        invoiceTotalCents: Number(inv.totalCents || 0),
-        payments: paymentRows.map((p: any) => ({
-          id: p.id,
-          status: String(p.status || 'succeeded'),
-          amountCents: Number(p.amountCents || 0),
-        })),
-      });
-
-      const response: StripePaymentConfirmSuccessResponse = {
-        success: true,
-        data: {
-          paymentStatus: piStatus,
-          updated: piStatus === 'succeeded' && currentStatus !== 'succeeded',
-          invoice: updatedInvoice?.invoice,
-          rollup,
-        },
-      };
-      return res.json(response);
-    } catch (error: any) {
-      console.error('[StripeConfirm] failed', {
-        invoiceId: String(req?.params?.id || ''),
-        organizationId: getRequestOrganizationId(req) || null,
-        message: String(error?.message || error),
-      });
-      return res.status(500).json({ success: false, error: error.message || 'Failed to confirm payment' });
-    }
-  });
+  app.post("/api/invoices/:id/payments/stripe/confirm", isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), operations.bindAttendedPost(invoiceBrowserConfirm));
 
   registerPaymentHistoryRoutes(app, { isAuthenticated, tenantContext, getRequestOrganizationId });
 
   // ------------------------------------------------------------
   // Invoice PDF v1 (tenant-scoped)
   // ------------------------------------------------------------
-  app.get('/api/invoices/:id/pdf', isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-
-      const invoiceId = String(req.params.id || '').trim();
-      if (!invoiceId) return res.status(400).json({ error: 'Missing invoice id' });
+  const invoiceTarget = z.object({ invoiceId: z.string().trim().min(1).max(128) }).strict();
+  const staffInvoiceRead = { input: invoiceTarget, available: () => true, authorize: () => {} };
+  async function renderInvoicePdf(organizationId: string, invoiceId: string) {
 
       const [inv] = await db
         .select()
@@ -1377,7 +920,7 @@ export async function registerMvpInvoicingRoutes(
         .where(and(eq(invoices.id, invoiceId), eq(invoices.organizationId, organizationId)))
         .limit(1);
 
-      if (!inv) return res.status(404).json({ error: 'Invoice not found' });
+      if (!inv) throw new StaffOperationError(404, 'Invoice not found');
 
       const orderContext = await getInvoiceOrderContext({ organizationId, orderId: (inv as any).orderId });
       const job = orderContext
@@ -1428,7 +971,17 @@ export async function registerMvpInvoicingRoutes(
       });
 
       const invoiceNumber = (inv as any).displayNumber || ((inv as any).invoiceNumber ? String((inv as any).invoiceNumber) : inv.id);
-      const filename = `invoice-${invoiceNumber}.pdf`;
+      const filename = `invoice-${String(invoiceNumber).replace(/[^\w.-]/g, '_')}.pdf`;
+      return { filename, pdfBytes, invoiceId };
+  }
+  const invoicePdfBytes = new WeakMap<object, Uint8Array>();
+  operations.register(defineStaffRead({ ...staffInvoiceRead, input:invoiceTarget.extend({sha256:z.string().regex(/^[a-f0-9]{64}$/).optional()}), id: 'invoices.pdf', description: 'Render the exact invoice PDF for authenticated download.',
+    transports: [{method:'GET', path:'/api/invoices/:id/pdf'}],
+    async read(a,i) { const pdf=await renderInvoicePdf(a.organizationId,i.invoiceId);const sha256=createHash('sha256').update(pdf.pdfBytes).digest('hex');if(i.sha256 && sha256!==i.sha256)throw new StaffOperationError(409,'Invoice PDF has changed. Review the current invoice.');const artifact={filename:pdf.filename,contentType:'application/pdf',sha256,href:`/api/invoices/${encodeURIComponent(i.invoiceId)}/pdf?download=1&sha256=${sha256}`};invoicePdfBytes.set(artifact,pdf.pdfBytes);return artifact; },
+  }));
+  app.get('/api/invoices/:id/pdf', isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      const artifact=await operations.read('invoices.pdf',staffActorFromRequest(req),{invoiceId:req.params.id,sha256:req.query.sha256}) as {filename:string};const {filename}=artifact;const pdfBytes=invoicePdfBytes.get(artifact);invoicePdfBytes.delete(artifact);if(!pdfBytes)throw new Error('Invoice PDF unavailable');
       const wantsDownload = String(req.query.download || '') === '1';
 
       res.setHeader('Content-Type', 'application/pdf');
@@ -1441,7 +994,7 @@ export async function registerMvpInvoicingRoutes(
       return res.status(200).send(Buffer.from(pdfBytes));
     } catch (error: any) {
       console.error('Error generating invoice PDF:', error);
-      return res.status(500).json({ error: error.message || 'Failed to generate PDF' });
+      return res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: error.message || 'Failed to generate PDF' });
     }
   });
 
@@ -1450,13 +1003,17 @@ export async function registerMvpInvoicingRoutes(
   // This route deliberately never delegates to the single-invoice payment route.
   // ------------------------------------------------------------
   const customerPaymentSchema = z.object({ expectedCustomerId: z.string().min(1).optional(), invoiceIds: z.array(z.string().min(1)).min(1).max(100), amountCents: z.coerce.number().int().positive(), allocationMode: z.enum(customerPaymentAllocationModes), customAllocations: z.array(z.object({ invoiceId: z.string().min(1), amountCents: z.coerce.number().int().nonnegative() })).optional(), method: manualPaymentMethodSchema.optional(), appliedAt: z.string().optional(), notes: z.string().max(5000).optional(), reference: z.string().max(255).optional(), expectedRemainingCents: z.record(z.string(), z.coerce.number().int().nonnegative()).optional(), expectedAllocations: z.array(z.object({ invoiceId: z.string().min(1), amountCents: z.coerce.number().int().positive() })).min(1).max(100).optional() });
+  const bulkPermissions = defineStaffRead({ id: 'invoices.bulkActionPermissions', description: 'Inspect the current staff member’s permissions for bulk invoice actions.',
+    transports: [{method:'GET', path:'/api/invoices/bulk-action-permissions'}], input:z.object({}).strict(), available:()=>true,
+    authorize:()=>{}, pureReadFields:{}, read:a=>invoiceBulkGrantsForActor(a.organizationId,a.userId,a.organizationRole) });
+  operations.register(bulkPermissions);
   app.get('/api/invoices/bulk-action-permissions', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { return res.json({ success: true, data: await resolveInvoiceBulkActionPermissions(req) }); }
-    catch (error) { return res.status(500).json({ success: false, error: 'Unable to resolve Invoice permissions.' }); }
+    try { return res.json({ success: true, data: await operations.read(bulkPermissions.id,staffActorFromRequest(req),{}) }); }
+    catch (error) { return res.status(error instanceof StaffOperationError ? error.status : 500).json({ success: false, error: 'Unable to resolve Invoice permissions.' }); }
   });
   app.post('/api/invoices/customer-payment/preview', isAuthenticated, tenantContext, requireInvoiceBulkAction('payment'), async (req: any, res) => {
-    try { const organizationId = getRequestOrganizationId(req); if (!organizationId) return res.status(500).json({ error: 'Missing organization context' }); const body = customerPaymentSchema.omit({ method: true, appliedAt: true, notes: true, reference: true, expectedRemainingCents: true, expectedAllocations: true }).parse(req.body || {}); return res.json({ success: true, data: await canonicalPaymentOperations.previewCustomerPayment({ organizationId, ...body, staffSelection: true }) }); }
-    catch (error: any) { return res.status(error?.statusCode || (error?.name === 'ZodError' ? 400 : 500)).json({ error: error.message || 'Unable to preview customer payment.', code: error.code, blockedInvoice: error.blockedInvoice }); }
+    try { const body = customerPaymentSchema.omit({ method: true, appliedAt: true, notes: true, reference: true, expectedRemainingCents: true, expectedAllocations: true }).parse(req.body || {}); return res.json({ success: true, data: await operations.read(previewInvoicePayment.id,staffActorFromRequest(req),body) }); }
+    catch (error: any) { return res.status(error?.statusCode || error.status || (error?.name === 'ZodError' ? 400 : 500)).json({ error: error.message || 'Unable to preview customer payment.', code: error.code, blockedInvoice: error.blockedInvoice }); }
   });
   app.post('/api/invoices/customer-payment', isAuthenticated, tenantContext, requireInvoiceBulkAction('payment'), async (req: any, res) => {
     try {
@@ -1471,17 +1028,10 @@ export async function registerMvpInvoicingRoutes(
       if (!idempotencyKey) return res.status(400).json({ error: 'Idempotency-Key header is required', code: 'IDEMPOTENCY_KEY_REQUIRED' });
       const method = findCanonicalManualPaymentMethod(body.method);
       if (!method) return res.status(400).json({ error: 'Unsupported manual payment method' });
-      return res.json({ success: true, data: await canonicalPaymentOperations.recordCustomerPayment({
-        organizationId,
-        actorUserId,
-        ...body,
-        method,
-        appliedAt,
-        staffSelection: true,
-        idempotencyKey: `ui:${idempotencyKey}`,
-      }) });
+      const {expectedRemainingCents,...fields}=body;
+      return res.json({success:true,data:await postSettlement(postInvoicePayment.id,req,{...fields,method,appliedAt:appliedAt.toISOString(),requestKey:idempotencyKey,expectedBalances:expectedRemainingCents?Object.entries(expectedRemainingCents).map(([invoiceId,remainingCents])=>({invoiceId,remainingCents})):undefined})});
     }
-    catch (error: any) { const notFound = error?.code === 'INVOICE_NOT_FOUND' || error?.code === 'ORDER_NOT_FOUND'; return res.status(notFound ? 404 : error?.statusCode || (error?.name === 'ZodError' ? 400 : 500)).json({ error: error.message || 'Unable to record customer payment.', code: error.code, blockedInvoice: error.blockedInvoice }); }
+    catch (error: any) { const notFound = error?.code === 'INVOICE_NOT_FOUND' || error?.code === 'ORDER_NOT_FOUND'; return res.status(notFound ? 404 : error?.statusCode || error.status || (error?.name === 'ZodError' ? 400 : 500)).json({ error: error.message || 'Unable to record customer payment.', code: error.code, blockedInvoice: error.blockedInvoice }); }
   });
 
   // ------------------------------------------------------------
@@ -1521,20 +1071,8 @@ export async function registerMvpInvoicingRoutes(
       const status = String(inv.status || '').toLowerCase();
       if (status === 'void') return res.status(400).json({ error: 'Cannot record payment on a void invoice' });
 
-      const appliedAt = body.appliedAt ? new Date(body.appliedAt) : new Date();
-      if (Number.isNaN(appliedAt.getTime())) return res.status(400).json({ error: 'Invalid appliedAt' });
-
-      const amountCents = Math.max(0, Math.round(Number(body.amountCents || 0)));
-      if (amountCents <= 0) return res.status(400).json({ error: 'amountCents must be > 0' });
-
-      const normalizedBeforePayment = withNormalizedInvoiceDisplay(inv, rel.payments as any) as any;
-      const remainingCents = Math.max(0, Math.round(Number(normalizedBeforePayment.displayRemainingCents || 0)));
-      if (amountCents > remainingCents) {
-        return res.status(400).json({
-          error: 'Overpayment not allowed',
-          remainingCents,
-        });
-      }
+      const appliedAt = body.appliedAt ? new Date(body.appliedAt) : undefined;
+      if (appliedAt && Number.isNaN(appliedAt.getTime())) return res.status(400).json({ error: 'Invalid appliedAt' });
 
       const method = findCanonicalManualPaymentMethod(body.method);
       if (!method) {
@@ -1543,20 +1081,11 @@ export async function registerMvpInvoicingRoutes(
       const idempotencyKey = String(req.headers['idempotency-key'] || req.body?.idempotencyKey || '').trim();
       if (!idempotencyKey) return res.status(400).json({ error: 'Idempotency-Key header is required', code: 'IDEMPOTENCY_KEY_REQUIRED' });
 
-      const canonicalResult = await canonicalPaymentOperations.recordManualPayment({
-        organizationId,
-        actorUserId: userId,
-        invoiceId: inv.id,
-        amountCents,
-        method,
-        appliedAt,
-        notes: body.notes,
-        reference: body.reference,
-        idempotencyKey: `ui:${idempotencyKey}`,
-        source: 'ui',
-      });
-
-      return res.json({ success: true, data: canonicalResult });
+      const payment = await postManual(req, { invoiceId: inv.id, amountCents: body.amountCents, method, appliedAt: appliedAt?.toISOString(), notes: body.notes, reference: body.reference, idempotencyKey });
+      const refreshed = await getInvoiceWithRelations(inv.id, organizationId);
+      if (!refreshed) return res.status(404).json({ error: 'Invoice not found' });
+      const rollup = computeInvoicePaymentRollup({ invoiceTotalCents: Number(refreshed.invoice.totalCents || 0), payments: refreshed.payments.map(p => ({ id: p.id, status: p.status || 'succeeded', amountCents: Number(p.amountCents || 0) })) });
+      return res.json({ success: true, data: { payment, invoice: refreshed.invoice, rollup } });
     } catch (error: any) {
       if (error?.name === 'ZodError') {
         return res.status(400).json({ error: error.message || 'Invalid request' });
@@ -1567,6 +1096,7 @@ export async function registerMvpInvoicingRoutes(
         return res.status(notFound ? 404 : conflictCodes.has(error.code) ? 409 : Number(error.statusCode || 400)).json({ error: error.message, code: error.code });
       }
       console.error('Error recording manual payment:', error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       return res.status(500).json({ error: error.message || 'Failed to record manual payment' });
     }
   });
@@ -1591,7 +1121,7 @@ export async function registerMvpInvoicingRoutes(
       const paymentId = String(req.params.paymentId || '');
       if (!paymentId) return res.status(400).json({ error: 'Missing paymentId' });
 
-      const result = await voidManualPaymentCanonical({ organizationId, invoiceId: inv.id, paymentId, userId });
+      const result = await withOperationalEventScope(() => db.transaction(tx => operations.execute(voidManualPaymentOperation.id, staffActorFromRequest(req), { invoiceId: inv.id, paymentId }, tx)), { origin: 'staff' }) as Awaited<ReturnType<typeof voidManualPaymentCanonical>>;
       const paymentRowsAfter = await db.select().from(payments).where(and(
         eq(payments.invoiceId, inv.id),
         eq(payments.organizationId, organizationId),
@@ -1603,6 +1133,7 @@ export async function registerMvpInvoicingRoutes(
       return res.json({ success: true, data: { payment: result.payment, invoice: result.invoice, rollup } });
     } catch (error: any) {
       console.error('Error voiding manual payment:', error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       return res.status(500).json({ error: error.message || 'Failed to void payment' });
     }
   });
@@ -1612,237 +1143,16 @@ export async function registerMvpInvoicingRoutes(
   // authoritative for the immutable negative payment effect and invoice rollup.
   // ------------------------------------------------------------
   app.post('/api/invoices/:invoiceId/payments/:paymentId/stripe/refund', isAuthenticated, tenantContext, ...(requireOrgOwnerAdmin ? [requireOrgOwnerAdmin] : []), async (req: any, res) => {
-    let initiatedRequest: any = null;
-    let initiatedOrganizationId: string | null = null;
-    let initiatedUserId: string | null = null;
-    let initiatedUserName: string | null = null;
-    const refundInput = z.object({ amountCents: z.number().int().positive().max(99_999_999) }).safeParse(req.body);
-    const requestId = String(req.headers['idempotency-key'] || '').trim();
-    if (!refundInput.success) return res.status(400).json({ success: false, code: 'STRIPE_REFUND_AMOUNT_REQUIRED', error: 'A positive integer refund amount in cents is required.' });
-    if (!/^[A-Za-z0-9._:-]{8,128}$/.test(requestId)) {
-      return res.status(400).json({ success: false, code: 'STRIPE_REFUND_IDEMPOTENCY_KEY_REQUIRED', error: 'A valid Idempotency-Key is required to initiate a refund.' });
-    }
-
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: 'Missing organization context' });
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || null;
-      if (!userId) return res.status(401).json({ success: false, error: 'Missing user' });
-      initiatedOrganizationId = organizationId;
-      initiatedUserId = userId;
-      initiatedUserName = userName;
-
-      const invoiceId = String(req.params.invoiceId || '').trim();
-      const paymentId = String(req.params.paymentId || '').trim();
-      const [payment] = await db.select().from(payments).where(and(
-        eq(payments.id, paymentId),
-        eq(payments.invoiceId, invoiceId),
-        eq(payments.organizationId, organizationId),
-      )).limit(1);
-      if (!payment) return res.status(404).json({ success: false, error: 'Payment not found' });
-
-      const providerLineage = await resolveStripeRefundProviderLineage(db, { organizationId, payment });
-      if (!providerLineage) {
-        return res.status(409).json({ success: false, code: 'STRIPE_REFUND_PAYMENT_INTENT_MISSING', error: 'The original Stripe payment reference is missing.' });
-      }
-      const originalAccountId = providerLineage.stripeAccountId;
-      const paymentIntentId = providerLineage.paymentIntentId;
-      const eligibility = getStripeRefundEligibility({ originalPayment: { ...(payment as any), stripePaymentIntentId: paymentIntentId }, refundEffects: [] });
-      if (!eligibility.ok) return res.status(409).json({ success: false, code: eligibility.code, error: eligibility.error });
-      if (!originalAccountId) {
-        return res.status(409).json({ success: false, code: 'STRIPE_REFUND_ORIGINAL_ACCOUNT_MISSING', error: 'The original Stripe connected-account context is missing.' });
-      }
-
-      const readiness = await resolveStripeReadiness(organizationId);
-      const stripeAccountId = String(readiness.stripeAccountId || '').trim();
-      if (!readiness.readyForPayments || !stripeAccountId) {
-        return res.status(409).json({ success: false, code: readiness.code || 'STRIPE_NOT_READY', error: readiness.lastError || 'Stripe is not ready for refunds for this organization.' });
-      }
-      if (stripeAccountId !== originalAccountId) {
-        return res.status(409).json({ success: false, code: 'STRIPE_REFUND_CONNECTED_ACCOUNT_MISMATCH', error: 'The connected Stripe account does not match the original payment.' });
-      }
-
-      const stripe = getStripeClient();
-      const intent: any = await stripe.paymentIntents.retrieve(paymentIntentId, { stripeAccount: stripeAccountId } as any);
-      const intentAmountCents = Math.max(0, Math.round(Number(intent.amount_received ?? intent.amount ?? 0)));
-      const legacyPaymentContextMatches = providerLineage.source === 'legacy_invoice_payment' &&
-        intentAmountCents === Number((payment as any).amountCents || 0) &&
-        String(intent.metadata?.invoiceId || '') === invoiceId && String(intent.metadata?.stripeAccountId || '') === stripeAccountId;
-      const groupedPaymentContextMatches = providerLineage.source === 'customer_payment_batch' &&
-        intentAmountCents === Number((providerLineage.batch as any).amountCents || 0) &&
-        String(intent.metadata?.customerPaymentBatchId || '') === String((providerLineage.batch as any).id) &&
-        String(intent.metadata?.customerId || '') === String((providerLineage.batch as any).customerId);
-      if (String(intent.status || '').toLowerCase() !== 'succeeded' ||
-        String(intent.metadata?.organizationId || '') !== organizationId ||
-        (!legacyPaymentContextMatches && !groupedPaymentContextMatches)) {
-        return res.status(409).json({ success: false, code: 'STRIPE_REFUND_PAYMENT_CONTEXT_MISMATCH', error: 'The original Stripe payment could not be verified for this invoice and connected account.' });
-      }
-
-      const idempotencyKey = stripeRefundIdempotencyKey({ originalPaymentId: paymentId, requestId });
-      const reservation = await db.transaction(async (tx) => {
-        // Serialize each original charge's refundable balance while retaining a
-        // short transaction: never hold a database lock during a Stripe call.
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`stripe-refund:${organizationId}:${paymentId}`}))`);
-        const [existing] = await tx.select().from(stripeRefundRequests).where(and(
-          eq(stripeRefundRequests.organizationId, organizationId),
-          eq(stripeRefundRequests.idempotencyKey, idempotencyKey),
-        )).limit(1);
-        if (existing) {
-          if (String(existing.paymentId) !== paymentId || Number(existing.amountCents) !== refundInput.data.amountCents) {
-            throw Object.assign(new Error('Idempotency key was already used for a different refund request.'), { code: 'STRIPE_REFUND_IDEMPOTENCY_CONFLICT' });
-          }
-          if (String(existing.status || '').toLowerCase() === 'failed') {
-            throw Object.assign(new Error('This refund request was rejected. Submit a new request with a new Idempotency-Key after correcting the issue.'), { code: 'STRIPE_REFUND_REQUEST_FAILED' });
-          }
-          return { request: existing as any, reused: true };
-        }
-
-        const refundEffects = await tx.select({ status: payments.status, amountCents: payments.amountCents, metadata: payments.metadata })
-          .from(payments)
-          .where(and(eq(payments.organizationId, organizationId), eq(payments.invoiceId, invoiceId), eq(payments.provider, 'stripe'), eq(payments.status, 'refunded')));
-        const pendingReservations = await tx.select({ amountCents: stripeRefundRequests.amountCents }).from(stripeRefundRequests).where(and(
-          eq(stripeRefundRequests.organizationId, organizationId),
-          eq(stripeRefundRequests.paymentId, paymentId),
-          inArray(stripeRefundRequests.status, ['reserved', 'submitted']),
-        ));
-        const refreshedEligibility = getStripeRefundEligibility({
-          originalPayment: payment as any,
-          refundEffects: refundEffects as any,
-          pendingReservationCents: pendingReservations.reduce((total, row) => total + Math.max(0, Number(row.amountCents || 0)), 0),
-        });
-        if (!refreshedEligibility.ok) throw Object.assign(new Error(refreshedEligibility.error), { code: refreshedEligibility.code });
-        const amountValidation = validateStripeRefundAmount(refundInput.data.amountCents, refreshedEligibility.remainingCents);
-        if (!amountValidation.ok) throw Object.assign(new Error(amountValidation.error), { code: amountValidation.code });
-
-        const [created] = await tx.insert(stripeRefundRequests).values({
-          organizationId,
-          invoiceId,
-          paymentId,
-          stripePaymentIntentId: paymentIntentId,
-          stripeAccountId,
-          amountCents: amountValidation.amountCents,
-          currency: String((payment as any).currency || 'USD').toUpperCase(),
-          idempotencyKey,
-          status: 'reserved',
-          createdByUserId: userId,
-          metadata: { requestId, originalPaymentId: paymentId },
-        } as any).returning();
-        await tx.insert(auditLogs).values({
-          organizationId,
-          userId,
-          userName,
-          actionType: 'stripe_refund_initiated',
-          entityType: 'invoice_payment',
-          entityId: paymentId,
-          entityName: invoiceId,
-          description: 'Stripe refund initiation reserved; webhook reconciliation is pending.',
-          newValues: { invoiceId, paymentId, stripePaymentIntentId: paymentIntentId, amountCents: amountValidation.amountCents, requestId, status: 'reserved' } as any,
-          createdAt: new Date(),
-        } as any);
-        return { request: created as any, reused: false };
-      });
-      initiatedRequest = reservation.request;
-
-      // Stripe's idempotency layer is intentionally invoked even for a retry
-      // after a process interruption. It is the money-moving authority; the
-      // local reservation only controls concurrency and auditability.
-      const refund: any = await stripe.refunds.create({
-        payment_intent: paymentIntentId,
-        amount: Number(reservation.request.amountCents),
-        metadata: {
-          organizationId,
-          invoiceId,
-          paymentId,
-          stripeAccountId,
-          refundRequestId: String(reservation.request.id),
-        },
-      }, { stripeAccount: stripeAccountId, idempotencyKey } as any);
-
-      const processorStatus = String(refund.status || '').toLowerCase();
-      const terminalFailure = ['failed', 'canceled'].includes(processorStatus);
-      await db.transaction(async (tx) => {
-        // Never overwrite a webhook-confirmed terminal state. A successful
-        // synchronous Stripe response is still merely submitted locally until
-        // the signed event is reconciled.
-        await tx.update(stripeRefundRequests).set({
-          stripeRefundId: String(refund.id || '') || null,
-          status: terminalFailure ? 'failed' : 'submitted',
-          updatedAt: new Date(),
-        } as any).where(and(
-          eq(stripeRefundRequests.id, reservation.request.id),
-          eq(stripeRefundRequests.organizationId, organizationId),
-          eq(stripeRefundRequests.status, 'reserved'),
-        ));
-        if (!reservation.reused) {
-          await tx.insert(auditLogs).values({
-            organizationId,
-            userId,
-            userName,
-            actionType: terminalFailure ? 'stripe_refund_rejected' : 'stripe_refund_submitted',
-            entityType: 'invoice_payment',
-            entityId: paymentId,
-            entityName: invoiceId,
-            description: terminalFailure ? 'Stripe refund request was rejected before reconciliation.' : 'Stripe refund request submitted; signed webhook reconciliation is pending.',
-            newValues: { invoiceId, paymentId, stripePaymentIntentId: paymentIntentId, amountCents: Number(reservation.request.amountCents), requestId, status: terminalFailure ? 'failed' : 'submitted' } as any,
-            createdAt: new Date(),
-          } as any);
-        }
-      });
-
-      if (terminalFailure) {
-        return res.status(409).json({
-          success: false,
-          code: 'STRIPE_REFUND_REQUEST_FAILED',
-          error: 'Stripe rejected the refund request. No local payment state was changed.',
-        });
-      }
-
-      return res.status(reservation.reused ? 200 : 202).json({
-        success: true,
-        data: {
-          requestId: String(reservation.request.id),
-          paymentId,
-          amountCents: Number(reservation.request.amountCents),
-          processor: 'stripe',
-          status: 'pending_reconciliation',
-          reused: reservation.reused,
-        },
-      });
-    } catch (error: any) {
-      const code = String(error?.code || '');
-      const known = new Set([
-        'STRIPE_REFUND_IDEMPOTENCY_CONFLICT', 'STRIPE_REFUND_AMOUNT_EXCEEDS_REMAINING', 'STRIPE_REFUND_AMOUNT_REQUIRED',
-        'STRIPE_REFUND_PROVIDER_INVALID', 'STRIPE_REFUND_PAYMENT_NOT_SETTLED', 'STRIPE_REFUND_PAYMENT_INTENT_MISSING', 'STRIPE_REFUND_AMOUNT_INVALID', 'STRIPE_REFUND_REQUEST_FAILED',
-      ]);
-      if (known.has(code)) return res.status(409).json({ success: false, code, error: error.message });
-      // A known Stripe validation/permission failure definitively created no
-      // refund, so release the reservation. Network/timeout failures are left
-      // reserved: retrying the same Idempotency-Key is the only safe outcome.
-      const terminalStripeError = ['StripeInvalidRequestError', 'StripePermissionError'].includes(String(error?.type || error?.name || ''));
-      if (terminalStripeError && initiatedRequest && initiatedOrganizationId) {
-        try {
-          await db.transaction(async (tx) => {
-            await tx.update(stripeRefundRequests).set({ status: 'failed', updatedAt: new Date() } as any).where(and(
-              eq(stripeRefundRequests.id, initiatedRequest.id),
-              eq(stripeRefundRequests.organizationId, initiatedOrganizationId!),
-              inArray(stripeRefundRequests.status, ['reserved', 'submitted']),
-            ));
-            await tx.insert(auditLogs).values({
-              organizationId: initiatedOrganizationId!, userId: initiatedUserId, userName: initiatedUserName,
-              actionType: 'stripe_refund_rejected', entityType: 'invoice_payment', entityId: String(initiatedRequest.paymentId), entityName: String(initiatedRequest.invoiceId),
-              description: 'Stripe rejected the refund request before reconciliation.',
-              newValues: { paymentId: initiatedRequest.paymentId, stripePaymentIntentId: initiatedRequest.stripePaymentIntentId, amountCents: initiatedRequest.amountCents, requestId: initiatedRequest.metadata?.requestId, status: 'failed' } as any,
-              createdAt: new Date(),
-            } as any);
-          });
-        } catch (auditError: any) {
-          console.error('[StripeRefund] terminal failure audit update failed', { message: String(auditError?.message || auditError) });
-        }
-      }
-      console.error('[StripeRefund] initiation failed', { organizationId: getRequestOrganizationId(req), invoiceId: req.params.invoiceId, paymentId: req.params.paymentId, code, message: String(error?.message || error) });
-      return res.status(502).json({ success: false, code: 'STRIPE_REFUND_INITIATION_FAILED', error: 'Unable to initiate the Stripe refund. No local payment state was changed.' });
-    }
+      const input={...req.body,invoiceId:req.params.invoiceId,paymentId:req.params.paymentId,requestId:req.get('Idempotency-Key')};
+      const organizationId=getRequestOrganizationId(req);
+      if(!organizationId)return res.status(401).json({success:false,error:'Missing organization context'});
+      const result=await postSettlement(requestStripeRefund.id,req,input) as {requestId:string;status:string;reused:boolean};
+      const status=await submitReservedStripeRefund({organizationId,requestId:result.requestId});
+      if(status==='failed')return res.status(409).json({success:false,code:'STRIPE_REFUND_REQUEST_FAILED',error:'Refund request rejected. No local payment state was changed.'});
+      if(status==='uncertain'||result.status==='uncertain')return res.status(502).json({success:false,code:'STRIPE_REFUND_UNCERTAIN',error:'Provider outcome is uncertain. The refund remains reserved; do not submit another request.'});
+      return res.status(result.reused?200:202).json({success:true,data:{...result,status:status==='submitted'||result.status==='submitted'?'pending_reconciliation':result.status}});
+    } catch(error:any){return res.status(error.status||500).json({success:false,code:error.code,error:error.status?error.message:'Unable to request refund.'});}
   });
 
   // ------------------------------------------------------------
@@ -1961,6 +1271,7 @@ export async function registerMvpInvoicingRoutes(
           invoiceId,
           paymentIntentId: intentId,
           paymentAttemptId: pi?.metadata?.stripePaymentAttemptId ? String(pi.metadata.stripePaymentAttemptId) : null,
+          providerPayerId:pi?.metadata?.customerId??null,
           stripeAccountId,
           amountCents,
           currency,
@@ -2103,26 +1414,33 @@ export async function registerMvpInvoicingRoutes(
   // ------------------------------------------------------------
   // Invoices: list/detail (tenant-scoped)
   // ------------------------------------------------------------
-  app.get("/api/invoices", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const statusValues = invoiceListQueryValues(req.query.status, ['draft', 'finalized', 'sent', 'unpaid', 'partially_paid', 'credit', 'paid', 'paid_historical', 'overdue', 'billed', 'void'], 'status');
-      const customerId = req.query.customerId as string | undefined;
-      const customerIds = invoiceListQueryIds(req.query.customerIds);
-      const orderId = req.query.orderId as string | undefined;
-      const search = req.query.search as string | undefined;
-      const sortBy = req.query.sortBy as string | undefined;
-      const sortDir = req.query.sortDir as string | undefined;
-      const includePaidHistorical = invoiceListQueryBoolean(req.query.includePaidHistorical, 'includePaidHistorical');
-      const includeCanceled = invoiceListQueryBoolean(req.query.includeCanceled, 'includeCanceled');
-      const columnFilters = invoiceListColumnFilters(req.query);
-      const includeSummary = String(req.query.includeSummary || '') === '1';
-      const requestedPageSize = Number.parseInt(String(req.query.pageSize ?? req.query.limit ?? "50"), 10);
+  const text = z.string().optional();
+  const values = z.union([z.string(), z.array(z.string())]).optional();
+  const listQuery = z.object({ status: values, customerId: text, customerIds: values, invoiceIds: z.array(z.string().min(1).max(128)).max(200).optional(), orderId: text, search: text,
+    preset: z.literal('ready_to_finalize').optional(), postedFrom: z.string().date().optional(), postedThrough: z.string().date().optional(),
+    sortBy: text, sortDir: text, includePaidHistorical: text, includeCanceled: text, includeSummary: text, pageSize: text, limit: text,
+    page: text, offset: text, accountingApproval: values, customer: text, contact: text, jobName: text, purchaseOrderNumber: text,
+    columnOrderNumber: text, invoiceNumber: text, issueDateFrom: text, issueDateTo: text, dueDateFrom: text, dueDateTo: text,
+    sendStatus: values, lastSent: text, totalMin: text, totalMax: text, paidMin: text, paidMax: text, balanceMin: text,
+    balanceMax: text, jobStatus: values, excludeCustomerId: text, excludeCustomerIds: values }).strict();
+  operations.register(defineStaffRead({ id: 'invoices.list', description: 'Invoice list with date, status, customer and selection filters. totalsByCurrency covers every filtered invoice before pagination, not balance or tenant-wide dashboard metrics.',
+    transports: [{ method: 'GET', path: '/api/invoices' }], input: listQuery, available: () => true, authorize: () => {},
+    async read({ organizationId, permissions }, query) {
+      const statusValues = invoiceListQueryValues(query.status, ['draft', 'finalized', 'sent', 'unpaid', 'partially_paid', 'credit', 'paid', 'paid_historical', 'overdue', 'billed', 'void'], 'status');
+      const { customerId, orderId, search, sortBy, sortDir } = query;
+      const customerIds = invoiceListQueryIds(query.customerIds);
+      const includePaidHistorical = invoiceListQueryBoolean(query.includePaidHistorical, 'includePaidHistorical');
+      const includeCanceled = invoiceListQueryBoolean(query.includeCanceled, 'includeCanceled');
+      const columnFilters = invoiceListColumnFilters(query.preset === 'ready_to_finalize'
+        ? {...query, jobStatus: READY_TO_FINALIZE_JOB_STATUSES.join(','), sendStatus: READY_TO_FINALIZE_SEND_STATUS} : query);
+      if (query.postedFrom && query.postedThrough && query.postedFrom > query.postedThrough) throw new StaffOperationError(400, 'Posted dates are out of order.');
+      const date = query.postedFrom || query.postedThrough;
+      const postedWindow = date ? analyticsDateWindow(query.postedFrom || date, query.postedThrough || date, await getOrganizationTimezone(organizationId)) : undefined;
+      const includeSummary = query.includeSummary === '1';
+      const requestedPageSize = Number.parseInt(query.pageSize ?? query.limit ?? "50", 10);
       const limit = Math.min(Math.max(Number.isFinite(requestedPageSize) ? requestedPageSize : 50, 1), 200);
-      const requestedPage = Number.parseInt(String(req.query.page ?? ""), 10);
-      const requestedOffset = Number.parseInt(String(req.query.offset ?? ""), 10);
+      const requestedPage = Number.parseInt(query.page ?? "", 10);
+      const requestedOffset = Number.parseInt(query.offset ?? "", 10);
       const offset = Number.isFinite(requestedOffset) && requestedOffset >= 0
         ? requestedOffset
         : (Math.max(Number.isFinite(requestedPage) ? requestedPage : 1, 1) - 1) * limit;
@@ -2133,6 +1451,9 @@ export async function registerMvpInvoicingRoutes(
         statuses: statusValues && statusValues.length > 1 ? statusValues : undefined,
         customerId,
         customerIds,
+        invoiceIds: query.invoiceIds,
+        issuedAtStart: query.postedFrom ? postedWindow?.start : undefined,
+        issuedAtEndExclusive: query.postedThrough ? postedWindow?.endExclusive : undefined,
         orderId,
         search,
         sortBy,
@@ -2197,7 +1518,7 @@ export async function registerMvpInvoicingRoutes(
         orgSettings,
       );
 
-      res.json({
+      return {
         success: true,
         data: rows.map((row) => withNormalizedInvoiceDisplay(
           {
@@ -2241,13 +1562,22 @@ export async function registerMvpInvoicingRoutes(
           totalCount: invoicePage.totalCount,
           totalPages: invoicePage.totalPages,
         },
+        ...(permissions.includes('finance.read') ? { totalsByCurrency: invoicePage.totalsByCurrency } : {}),
         // Dashboard facts are tenant-wide by design. They intentionally do
         // not fluctuate with the current search/filter/page result.
         ...(summary ? { summary } : {}),
-      });
+      };
+    },
+  }));
+  app.get("/api/invoices", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!getRequestOrganizationId(req)) return res.status(500).json({ error: 'Missing organization context' });
+      // Preserve legacy HTTP tolerance of unrelated query parameters. Native inputs remain strict.
+      const query = Object.fromEntries(Object.keys(listQuery.shape).filter(key => req.query[key] !== undefined).map(key => [key, req.query[key]]));
+      res.json(await operations.read('invoices.list', staffActorFromRequest(req), query));
     } catch (error: any) {
       console.error("Error fetching invoices:", error);
-      res.status(error?.statusCode || 500).json({ error: error.message || "Failed to fetch invoices" });
+      res.status(error?.statusCode || error?.status || 500).json({ error: error.message || "Failed to fetch invoices" });
     }
   });
 
@@ -2259,10 +1589,10 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
       const view = ["active", "failed", "sent", "canceled", "superseded", "all"].includes(String(req.query.view)) ? String(req.query.view) as any : "active";
-      const data = await listInvoiceEmailDeliveryJobs({ organizationId, view, page: Math.max(1, Number(req.query.page || 1)), pageSize: Math.max(1, Math.min(100, Number(req.query.pageSize || 25))) });
+      const data = await operations.read('invoices.emailQueue', staffActorFromRequest(req), { view, page: Math.max(1, Number(req.query.page || 1)), pageSize: Math.max(1, Math.min(100, Number(req.query.pageSize || 25))) });
       return res.json({ success: true, data });
     } catch (error: any) {
-      return res.status(500).json({ success: false, error: error.message || "Failed to list invoice email queue" });
+      return res.status(error instanceof StaffOperationError ? error.status : 500).json({ success: false, error: error.message || "Failed to list invoice email queue" });
     }
   });
 
@@ -2271,14 +1601,13 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req), userId = getUserId(req.user);
       if (!organizationId || !userId) return res.status(401).json({ success: false, error: "Missing organization or user context" });
       const body = z.object({ jobIds: z.array(z.string().min(1)).max(100), reason: z.string().max(500).optional() }).parse(req.body);
-      const userName = String(req.user?.firstName && req.user?.lastName ? `${req.user.firstName} ${req.user.lastName}` : req.user?.email || req.user?.claims?.email || req.user?.name || "").trim() || null;
-      const data = await cancelEmailQueueJobs({ organizationId, userId, userName, ...body });
+      const data = await db.transaction(tx=>operations.execute(cancelInvoiceQueue.id,staffActorFromRequest(req),body,tx)) as Awaited<ReturnType<typeof cancelEmailQueueJobs>>;
       const singleConflict = body.jobIds.length === 1 && data.skipped.length === 1;
       return res.status(singleConflict ? data.skipped[0].status === "not_found" ? 404 : 409 : 200).json({
         success: !singleConflict, data, ...(singleConflict ? { error: data.skipped[0].reason } : {}),
       });
     } catch (error: any) {
-      return res.status(error?.name === "ZodError" ? 400 : Number(error.statusCode || 500)).json({ success: false, error: error.message || "Unable to cancel email jobs" });
+      return res.status(error?.name === "ZodError" ? 400 : Number(error.statusCode || error.status || 500)).json({ success: false, error: error.message || "Unable to cancel email jobs" });
     }
   });
 
@@ -2287,9 +1616,9 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(401).json({ success: false, error: "Missing organization context" });
       const invoiceId = z.string().min(1).parse(req.query.invoiceId);
-      return res.json({ success: true, data: await inspectInvoiceQueueSupersession(organizationId, invoiceId), dryRun: true });
+      return res.json({ success: true, data: await operations.read('invoices.inspectQueueReconciliation', staffActorFromRequest(req), { invoiceId }), dryRun: true });
     } catch (error: any) {
-      return res.status(error?.name === "ZodError" ? 400 : 500).json({ success: false, error: error.message || "Unable to inspect queue supersession" });
+      return res.status(error?.name === "ZodError" ? 400 : error instanceof StaffOperationError ? error.status : 500).json({ success: false, error: error.message || "Unable to inspect queue supersession" });
     }
   });
 
@@ -2300,40 +1629,11 @@ export async function registerMvpInvoicingRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-      const userId = getUserId(req.user) || null;
-      const userName = String(req.user?.firstName && req.user?.lastName
-        ? `${req.user.firstName} ${req.user.lastName}`
-        : req.user?.email || req.user?.claims?.email || req.user?.name || "").trim() || null;
-      const result = await resolveInvoiceEmailDeliveryNeedsReview({
-        organizationId,
-        jobId: String(req.params.jobId || "").trim(),
-        reviewedByUserId: userId,
-        reviewedByUserName: userName,
-        retryThroughQueue: req.body?.retryThroughQueue === true,
-      });
-      if (!result.replayed) {
-        try {
-          await storage.createAuditLog(organizationId, {
-            userId,
-            userName,
-            actionType: "invoice_email_delivery_verified_not_sent",
-            entityType: "invoice_email_delivery_job",
-            entityId: result.originalJobId,
-            entityName: "Invoice email delivery review",
-            description: result.replacementJob
-              ? "Operator verified an uncertain invoice email was not sent and explicitly queued one replacement delivery job."
-              : "Operator verified an uncertain invoice email was not sent and cleared the delivery review block.",
-            newValues: { resolution: "verified_not_sent", replacementJobId: result.replacementJob?.id || null },
-            ipAddress: req.ip ?? null,
-            userAgent: req.get("user-agent") || null,
-          });
-        } catch (auditError: any) {
-          console.error("[InvoiceEmailQueue] delivery-review audit write failed", { jobId: result.originalJobId, error: auditError?.message || auditError });
-        }
-      }
+      const result = await db.transaction(tx=>operations.execute(resolveInvoiceQueue.id,staffActorFromRequest(req),{jobId:req.params.jobId,retryThroughQueue:req.body?.retryThroughQueue===true},tx)) as Awaited<ReturnType<typeof resolveInvoiceEmailDeliveryNeedsReview>>;
+      if (result.replacementJob && !result.replayed) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
       return res.json({ success: true, data: result, message: result.replayed ? "Delivery review was already resolved" : result.replacementJob ? "Verified-not-sent review recorded and replacement delivery queued" : "Verified-not-sent review recorded; delivery is no longer blocked" });
     } catch (error: any) {
-      return res.status(Number(error?.statusCode || 500)).json({ success: false, error: error?.message || "Unable to resolve invoice email delivery" });
+      return res.status(Number(error?.statusCode || error.status || 500)).json({ success: false, error: error?.message || "Unable to resolve invoice email delivery" });
     }
   });
 
@@ -2344,14 +1644,11 @@ export async function registerMvpInvoicingRoutes(
       if (!organizationId || !userId) return res.status(401).json({ success: false, error: "Missing organization or user context." });
       const command = statusEmailReviewCommandSchema.safeParse(req.body);
       if (!command.success) return res.status(400).json({ success: false, error: "Verify the review evidence or explicitly confirm a new send." });
-      const userName = String(req.user?.firstName && req.user?.lastName
-        ? `${req.user.firstName} ${req.user.lastName}`
-        : req.user?.email || req.user?.claims?.email || req.user?.name || "").trim() || null;
       try {
-        const data = await reviewStatusEmail({ organizationId, jobId: String(req.params.jobId), reviewer: { userId, userName }, command: command.data });
+        const data = await db.transaction(tx=>operations.execute(reviewStatusQueue.id,staffActorFromRequest(req),{jobId:req.params.jobId,command:command.data},tx));
         return res.json({ success: true, data });
       } catch (error) {
-        if (error instanceof StatusEmailReviewError) return res.status(error.statusCode).json({ success: false, error: error.message });
+        if (error instanceof StatusEmailReviewError || error instanceof StaffOperationError) return res.status(error instanceof StaffOperationError ? error.status : error.statusCode).json({ success: false, error: error.message });
         console.error("[EmailQueue] Status notification review failed", error);
         return res.status(500).json({ success: false, error: "Unable to save the status email review. Retry from the queue." });
       }
@@ -2370,10 +1667,11 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
 
-      const settings = await getInvoiceReminderSettingsForOrg(organizationId);
+      const settings = await operations.read('invoices.reminderSettings', staffActorFromRequest(req), {});
       return res.json({ success: true, data: settings ?? null });
     } catch (error) {
       console.error("Error fetching reminder settings:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, error: error.message });
       return res.status(500).json({ success: false, error: "Failed to fetch reminder settings" });
     }
   });
@@ -2385,38 +1683,49 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
 
-      const preview = await getInvoiceReminderPreviewForOrg(organizationId);
+      const preview = await operations.read('invoices.reminderPreview', staffActorFromRequest(req), {});
       return res.json({ success: true, data: preview });
     } catch (error) {
       console.error("Error generating reminder preview:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, error: error.message });
       return res.status(500).json({ success: false, error: "Failed to generate reminder preview" });
     }
   });
 
-  app.get("/api/invoices/:id", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
+  async function readInvoiceDetail({organizationId}: StaffOperationActor, {invoiceId}: {invoiceId: string}) {
+      const rel = await getInvoiceWithRelations(invoiceId, organizationId);
+      if (!rel || rel.invoice.organizationId !== organizationId) throw new StaffOperationError(404, 'Invoice not found');
 
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel) return res.status(404).json({ error: "Invoice not found" });
-      if ((rel.invoice as any).organizationId !== organizationId) return res.status(404).json({ error: "Invoice not found" });
-
-      const sendTracking = await getInvoiceSendStatus(req.params.id);
+      const sendTracking = await getInvoiceSendStatus(invoiceId);
       const normalizedInvoice = withNormalizedInvoiceDisplay({ ...(rel.invoice as any), ...sendTracking }, rel.payments as any);
       const normalizedQuickBooksLines = normalizeQuickBooksLineItemsSnapshot((rel.invoice as any).qbLineItemsSnapshot);
 
+      return {
+        ...rel, invoice: normalizedInvoice, importedQuickBooksLineItems: normalizedQuickBooksLines.lines,
+        importedQuickBooksLineItemsUnavailableMessage: normalizedQuickBooksLines.unavailableMessage,
+      };
+  }
+  operations.register(defineStaffRead({ id: 'invoices.detail', description: 'Read the staff invoice detail, payment rollup and imported line presentation.',
+    transports: [{ method: 'GET', path: '/api/invoices/:id' }], input: z.object({ invoiceId: z.string().min(1).max(128) }).strict(), available: () => true, authorize: () => {},
+    read: readInvoiceDetail, projectForDispatch: (_actor, data) => invoiceDetailForDispatch(data),
+  }));
+  app.get("/api/invoices/:id", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!getRequestOrganizationId(req)) return res.status(500).json({ error: 'Missing organization context' });
+      const actor = staffActorFromRequest(req), invoiceId = req.params.id;
+      const data = await operations.read('invoices.detail', actor, { invoiceId }) as Awaited<ReturnType<typeof readInvoiceDetail>>;
+      const normalizedInvoice = data.invoice;
       if (normalizedInvoice.isImportedFromQuickBooks) {
         try {
-          const userId = getUserId(req.user);
-          const userName = String(req.user?.email || req.user?.claims?.email || req.user?.name || '').trim() || null;
-          await storage.createAuditLog(organizationId, {
+          const userId = actor.userId;
+          const userName = actor.email ?? null;
+          await storage.createAuditLog(actor.organizationId, {
             userId,
             userName,
             actionType: 'quickbooks_invoice_detail_normalized',
             entityType: 'invoice',
-            entityId: String((rel.invoice as any).id || req.params.id),
-            entityName: String((rel.invoice as any).qbDocNumber || (rel.invoice as any).invoiceNumber || req.params.id),
+            entityId: String(normalizedInvoice.id || invoiceId),
+            entityName: String(normalizedInvoice.qbDocNumber || normalizedInvoice.invoiceNumber || invoiceId),
             description: 'Normalized QuickBooks invoice detail for display',
             newValues: {
               displayStatus: normalizedInvoice.displayStatus,
@@ -2424,27 +1733,20 @@ export async function registerMvpInvoicingRoutes(
               displayRemaining: normalizedInvoice.displayRemaining,
               isHistorical: normalizedInvoice.isHistorical,
               accountingSource: normalizedInvoice.accountingSource,
-              importedQuickBooksLineItemCount: normalizedQuickBooksLines.lines.length,
+              importedQuickBooksLineItemCount: data.importedQuickBooksLineItems.length,
             },
-            ipAddress: req.ip ?? null,
-            userAgent: req.get('user-agent') || null,
+            ipAddress: actor.ipAddress ?? null,
+            userAgent: actor.userAgent ?? null,
           });
         } catch (auditError: any) {
           console.error('[InvoiceDetail] quickbooks_invoice_detail_normalized audit failed:', auditError?.message || auditError);
         }
       }
 
-      res.json({
-        success: true,
-        data: {
-          ...rel,
-          invoice: normalizedInvoice,
-          importedQuickBooksLineItems: normalizedQuickBooksLines.lines,
-          importedQuickBooksLineItemsUnavailableMessage: normalizedQuickBooksLines.unavailableMessage,
-        },
-      });
+      res.json({ success: true, data });
     } catch (error: any) {
       console.error("Error fetching invoice:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       res.status(500).json({ error: error.message || "Failed to fetch invoice" });
     }
   });
@@ -2467,7 +1769,7 @@ export async function registerMvpInvoicingRoutes(
         return res.status(404).json({ success: false, error: "Invoice not found" });
       }
 
-      const refreshed = await refreshInvoiceStatus(invoiceId);
+      const refreshed = await withOperationalEventScope(() => db.transaction(tx => operations.execute(refreshInvoice.id, staffActorFromRequest(req), { invoiceId }, tx)), { origin: 'system' });
       if (!refreshed) return res.status(404).json({ success: false, error: "Invoice not found" });
 
       const refreshedRel = await getInvoiceWithRelations(invoiceId);
@@ -2481,6 +1783,7 @@ export async function registerMvpInvoicingRoutes(
       });
     } catch (error: any) {
       console.error("Error refreshing invoice status:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       return res.status(500).json({ success: false, error: error.message || "Failed to refresh invoice status" });
     }
   });
@@ -2493,16 +1796,13 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
 
-      const data = await resolveOrderPayment({
-        organizationId,
-        orderId: String(req.params.orderId || ""),
-      });
+      const data = await operations.read(orderPaymentResolution.id,staffActorFromRequest(req),{orderId:req.params.orderId});
 
       if (!data) return res.status(404).json({ success: false, error: "Order not found" });
       return res.json({ success: true, data });
     } catch (error: any) {
       console.error("Error resolving order payment:", error);
-      return res.status(500).json({ success: false, error: error.message || "Failed to resolve order payment" });
+      return res.status(error.status||500).json({ success: false, error: error.message || "Failed to resolve order payment" });
     }
   });
 
@@ -2520,20 +1820,18 @@ export async function registerMvpInvoicingRoutes(
       const { orderId } = req.params;
       const { terms, customDueDate } = req.body || {};
 
-      const result = await canonicalInvoiceOperations.createFirstOrderBackedInvoice({
-        organizationId,
-        actorUserId: userId,
-        orderId,
-        terms: terms || "due_on_receipt",
-        customDueDate: customDueDate ? new Date(customDueDate) : null,
-      });
+      const dueDate = customDueDate ? new Date(customDueDate) : undefined;
+      if (dueDate && Number.isNaN(dueDate.getTime())) return res.status(400).json({ error: 'Invalid custom due date' });
+      const result = await withOperationalEventScope(() => db.transaction(tx => operations.execute(issueFirstInvoice.id, staffActorFromRequest(req), {
+        orderId, terms: terms || 'due_on_receipt', customDueDate: dueDate?.toISOString(),
+      }, tx)), { origin: 'staff' }) as Awaited<ReturnType<typeof canonicalInvoiceOperations.createFirstOrderBackedInvoice>>;
 
       // A stale screen or concurrent click receives the linked Invoice rather
       // than creating another first Invoice. The client refreshes its row.
       res.json({ success: true, data: result.invoice, created: result.created });
     } catch (error: any) {
       console.error("Error creating invoice from order:", error);
-      const statusCode = Number(error?.statusCode || 500);
+      const statusCode = Number(error?.statusCode || error?.status || 500);
       res.status(Number.isFinite(statusCode) ? statusCode : 500).json({
         error: error.message || "Failed to create invoice",
         code: error.code,
@@ -2552,8 +1850,7 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       const userId = getUserId(req.user);
       if (!organizationId || !userId) return res.status(401).json({ error: 'Missing organization or user context' });
-      const userName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || null;
-      const result = await approveInvoicesForAccounting({ organizationId, invoiceIds: [String(req.params.id)], actorUserId: userId, actorUserName: userName });
+      const result = await withOperationalEventScope(() => db.transaction(tx => operations.execute(approveInvoicesOperation.id, staffActorFromRequest(req), { invoiceIds: [String(req.params.id)] }, tx)), { origin: 'staff' }) as Awaited<ReturnType<typeof approveInvoicesForAccounting>>;
       const row = result.results[0];
       if (row?.outcome === 'failed') return res.status(row.code === 'CUSTOM_PAYMENT_TERMS_DUE_DATE_REQUIRED' ? 400 : 404).json({ error: row.reason, code: row.code });
       const refreshed = await getInvoiceWithRelations(String(req.params.id));
@@ -2570,8 +1867,7 @@ export async function registerMvpInvoicingRoutes(
       const invoiceIds = Array.isArray(req.body?.invoiceIds) ? req.body.invoiceIds.map(String).filter(Boolean).slice(0, 100) : [];
       if (!organizationId || !userId) return res.status(401).json({ error: 'Missing organization or user context' });
       if (!invoiceIds.length) return res.status(400).json({ error: 'Select at least one invoice to approve.' });
-      const userName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || null;
-      const result = await approveInvoicesForAccounting({ organizationId, invoiceIds, actorUserId: userId, actorUserName: userName });
+      const result = await withOperationalEventScope(() => db.transaction(tx => operations.execute(approveInvoicesOperation.id, staffActorFromRequest(req), { invoiceIds }, tx)), { origin: 'staff' });
       return res.json({ success: true, data: result });
     } catch (error: any) {
       return res.status(error?.statusCode || 500).json({ error: error?.message || 'Failed to approve selected invoices for accounting' });
@@ -2579,366 +1875,7 @@ export async function registerMvpInvoicingRoutes(
   });
 
   // ------------------------------------------------------------
-  // Retry QB sync (fail-soft)
-  // ------------------------------------------------------------
-  app.post("/api/invoices/:id/retry-qb-sync", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email;
-
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel) return res.status(404).json({ error: "Invoice not found" });
-      const inv: any = rel.invoice;
-      if (inv.organizationId !== organizationId) return res.status(404).json({ error: "Invoice not found" });
-      const approvalEligibility = getInvoiceQuickBooksApprovalEligibility(inv);
-      if (!approvalEligibility.eligible) return res.status(409).json({ error: approvalEligibility.reason, code: approvalEligibility.code });
-
-      await db.update(invoices).set({ qbSyncStatus: "pending", updatedAt: new Date() } as any).where(eq(invoices.id, inv.id));
-
-      try {
-        const qb = await syncSingleInvoiceToQuickBooksForOrganization(organizationId, inv.id);
-        await db
-          .update(invoices)
-          .set({ qbInvoiceId: qb.qbInvoiceId, externalAccountingId: qb.qbInvoiceId, qbSyncStatus: "synced", qbLastError: null, syncStatus: "synced", syncError: null, syncedAt: new Date(), lastQbSyncedVersion: qb.invoiceVersion, updatedAt: new Date() } as any)
-          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId), eq(invoices.invoiceVersion, qb.invoiceVersion)));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "invoice_qb_sync_retried",
-            entityType: "invoice",
-            entityId: inv.id,
-            entityName: String(inv.invoiceNumber),
-            description: "QuickBooks invoice sync retried (success)",
-            createdAt: new Date(),
-          } as any);
-        } catch {}
-      } catch (e: any) {
-        await db
-          .update(invoices)
-          .set({ qbSyncStatus: "failed", qbLastError: String(e?.message || e), syncStatus: "error", syncError: String(e?.message || e), updatedAt: new Date() } as any)
-          .where(eq(invoices.id, inv.id));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "invoice_qb_sync_failed",
-            entityType: "invoice",
-            entityId: inv.id,
-            entityName: String(inv.invoiceNumber),
-            description: "QuickBooks invoice sync retry failed",
-            newValues: { error: String(e?.message || e) } as any,
-            createdAt: new Date(),
-          } as any);
-        } catch {}
-      }
-
-      const refreshed = await getInvoiceWithRelations(inv.id);
-      res.json({ success: true, data: refreshed });
-    } catch (error: any) {
-      console.error("Error retrying QB sync:", error);
-      res.status(500).json({ error: error.message || "Failed to retry QB sync" });
-    }
-  });
-
-  // ------------------------------------------------------------
-  // QuickBooks: explicit sync endpoints (tenant-scoped)
-  // ------------------------------------------------------------
-  app.post("/api/invoices/:id/qb/queue", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email;
-
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const inv: any = rel.invoice;
-      if (inv.organizationId !== organizationId) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const approvalEligibility = getInvoiceQuickBooksApprovalEligibility(inv);
-      if (!approvalEligibility.eligible) return res.status(409).json({ success: false, error: approvalEligibility.reason, code: approvalEligibility.code });
-      const status = String(inv.status || "").toLowerCase();
-      if (status === "void") {
-        return res.status(400).json({ success: false, error: "Void invoices cannot be queued for QuickBooks" });
-      }
-
-      await db
-        .update(invoices)
-        .set({ qbSyncStatus: "pending", qbLastError: null, updatedAt: new Date() } as any)
-        .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId)));
-
-      try {
-        await db.insert(auditLogs).values({
-          organizationId,
-          userId: userId || null,
-          userName,
-          actionType: "invoice_qb_sync_queued",
-          entityType: "invoice",
-          entityId: inv.id,
-          entityName: String(inv.invoiceNumber),
-          description: "Invoice queued for QuickBooks sync",
-          createdAt: new Date(),
-        } as any);
-      } catch {}
-
-      const refreshed = await getInvoiceWithRelations(inv.id);
-      res.json({ success: true, data: refreshed });
-    } catch (error: any) {
-      console.error("Error queueing invoice for QB:", error);
-      res.status(500).json({ success: false, error: error.message || "Failed to queue invoice for QuickBooks" });
-    }
-  });
-
-  app.post("/api/invoices/:id/qb/sync", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email;
-
-      const rel = await getInvoiceWithRelations(req.params.id);
-      if (!rel) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const inv: any = rel.invoice;
-      if (inv.organizationId !== organizationId) return res.status(404).json({ success: false, error: "Invoice not found" });
-      const approvalEligibility = getInvoiceQuickBooksApprovalEligibility(inv);
-      if (!approvalEligibility.eligible) return res.status(409).json({ success: false, error: approvalEligibility.reason, code: approvalEligibility.code });
-
-      await db.update(invoices).set({ qbSyncStatus: "pending", updatedAt: new Date() } as any).where(eq(invoices.id, inv.id));
-
-      try {
-        const qb = await syncSingleInvoiceToQuickBooksForOrganization(organizationId, inv.id);
-        await db
-          .update(invoices)
-          .set({ qbInvoiceId: qb.qbInvoiceId, externalAccountingId: qb.qbInvoiceId, qbSyncStatus: "synced", qbLastError: null, syncStatus: "synced", syncError: null, syncedAt: new Date(), lastQbSyncedVersion: qb.invoiceVersion, updatedAt: new Date() } as any)
-          .where(and(eq(invoices.id, inv.id), eq(invoices.organizationId, organizationId), eq(invoices.invoiceVersion, qb.invoiceVersion)));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "invoice_qb_sync_manual",
-            entityType: "invoice",
-            entityId: inv.id,
-            entityName: String(inv.invoiceNumber),
-            description: "QuickBooks invoice sync (manual)",
-            createdAt: new Date(),
-          } as any);
-        } catch (logErr: any) {
-          console.error('Failed to write audit log for QB invoice sync success:', {
-            organizationId,
-            invoiceId: inv.id,
-            message: String(logErr?.message || logErr),
-          });
-        }
-      } catch (e: any) {
-        const extracted = extractQuickBooksErrorMessage(e);
-        await db
-          .update(invoices)
-          .set({ qbSyncStatus: "failed", qbLastError: extracted.message, syncStatus: "error", syncError: extracted.message, updatedAt: new Date() } as any)
-          .where(eq(invoices.id, inv.id));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "invoice_qb_sync_failed",
-            entityType: "invoice",
-            entityId: inv.id,
-            entityName: String(inv.invoiceNumber),
-            description: "QuickBooks invoice sync failed (manual)",
-            newValues: { error: extracted.message } as any,
-            createdAt: new Date(),
-          } as any);
-        } catch (logErr: any) {
-          console.error('Failed to write audit log for QB invoice sync failure:', {
-            organizationId,
-            invoiceId: inv.id,
-            message: String(logErr?.message || logErr),
-          });
-        }
-
-        return res.status(extracted.statusCode).json({ success: false, error: extracted.message, code: 'QB_INVOICE_SYNC_FAILED' });
-      }
-
-      const refreshed = await getInvoiceWithRelations(inv.id);
-      res.json({ success: true, data: refreshed });
-    } catch (error: any) {
-      console.error("Error syncing invoice to QB:", error);
-      res.status(500).json({ success: false, error: error.message || "Failed to sync invoice to QuickBooks" });
-    }
-  });
-
-  app.post("/api/payments/:id/qb/sync", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email;
-
-      const paymentId = String(req.params.id);
-      const existing = await db
-        .select()
-        .from(payments)
-        .where(and(eq(payments.id, paymentId), eq(payments.organizationId, organizationId)))
-        .limit(1);
-
-      const p: any = existing[0];
-      if (!p) return res.status(404).json({ success: false, error: "Payment not found" });
-
-      // Future-compatibility guard:
-      // This route intentionally assumes one payment applies to one invoice.
-      // Multi-invoice and partial payment support will be implemented via
-      // a PaymentReceipt + PaymentApplication model in a future milestone.
-      const invoiceId = p?.invoiceId ? String(p.invoiceId).trim() : '';
-      if (!invoiceId) {
-        return res.status(400).json({ success: false, error: 'Payment is missing invoiceId', code: 'PAYMENT_MISSING_INVOICE' });
-      }
-      const [paymentInvoice] = await db.select().from(invoices).where(and(eq(invoices.id, invoiceId), eq(invoices.organizationId, organizationId))).limit(1);
-      if (!paymentInvoice || !isInvoiceApprovedForAccounting(paymentInvoice as any)) {
-        return res.status(409).json({ success: false, error: 'Approve the invoice for accounting before syncing its payment.', code: 'INVOICE_ACCOUNTING_APPROVAL_REQUIRED' });
-      }
-
-      const paymentStatus = String(p.status || '').toLowerCase();
-      if (paymentStatus !== 'succeeded') {
-        return res.status(400).json({ success: false, error: "Only succeeded payments can be synced to QuickBooks" });
-      }
-
-      const existingExternalId = p?.externalAccountingId ? String(p.externalAccountingId).trim() : '';
-      const existingSyncStatus = String(p?.syncStatus || '').toLowerCase();
-
-      // Idempotency: if already synced (or has external id), do NOT call QuickBooks again.
-      if (existingExternalId || existingSyncStatus === 'synced') {
-        const now = new Date();
-        if (existingExternalId && existingSyncStatus !== 'synced') {
-          // Normalize local state to reflect the known external accounting link.
-          await db
-            .update(payments)
-            .set({
-              syncStatus: 'synced',
-              syncError: null,
-              syncedAt: p?.syncedAt || now,
-              updatedAt: now,
-            } as any)
-            .where(and(eq(payments.id, paymentId), eq(payments.organizationId, organizationId)));
-        }
-
-        return res.json({
-          success: true,
-          message: 'Payment already synced',
-          data: { qbPaymentId: existingExternalId || null },
-        });
-      }
-
-      // Preconditions: QB must be connected and invoice must already be synced (qbInvoiceId).
-      const token = await getValidAccessTokenForOrganization(organizationId);
-      if (!token) {
-        return res.status(409).json({ success: false, error: 'QuickBooks is not connected for this organization', code: 'QB_NOT_CONNECTED' });
-      }
-
-      const [inv] = await db
-        .select()
-        .from(invoices)
-        .where(and(eq(invoices.id, invoiceId), eq(invoices.organizationId, organizationId)))
-        .limit(1);
-      if (!inv) return res.status(404).json({ success: false, error: 'Invoice not found for payment' });
-
-      const qbInvoiceId = String((inv as any).qbInvoiceId || '').trim();
-      if (!qbInvoiceId) {
-        return res.status(409).json({ success: false, error: 'Invoice must be synced to QuickBooks before syncing payments', code: 'QB_INVOICE_NOT_SYNCED' });
-      }
-
-      try {
-        const qb = await syncSinglePaymentToQuickBooksForOrganization(organizationId, paymentId);
-
-        // MVP canonical storage note:
-        // QuickBooks is currently the only external accounting provider, so payments.externalAccountingId holds qbPaymentId.
-
-        await db
-          .update(payments)
-          .set({
-            externalAccountingId: qb.qbPaymentId,
-            syncStatus: 'synced',
-            syncError: null,
-            syncedAt: new Date(),
-            updatedAt: new Date(),
-          } as any)
-          .where(and(eq(payments.id, paymentId), eq(payments.organizationId, organizationId)));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "quickbooks.payment.sync.succeeded",
-            entityType: "payment",
-            entityId: paymentId,
-            entityName: String(p.referenceNumber || paymentId),
-            description: "QuickBooks payment sync succeeded (manual)",
-            newValues: { qbPaymentId: qb.qbPaymentId } as any,
-            createdAt: new Date(),
-          } as any);
-        } catch (logErr: any) {
-          console.error('Failed to write audit log for QB payment sync success:', {
-            organizationId,
-            paymentId,
-            message: String(logErr?.message || logErr),
-          });
-        }
-
-        return res.json({ success: true, data: { qbPaymentId: qb.qbPaymentId } });
-      } catch (e: any) {
-        const extracted = extractQuickBooksErrorMessage(e);
-        const oneLine = toOneLineHumanMessage(extracted.message);
-
-        await db
-          .update(payments)
-          .set({
-            syncStatus: 'failed',
-            syncError: oneLine,
-            updatedAt: new Date(),
-          } as any)
-          .where(and(eq(payments.id, paymentId), eq(payments.organizationId, organizationId)));
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "quickbooks.payment.sync.failed",
-            entityType: "payment",
-            entityId: paymentId,
-            entityName: String(p.referenceNumber || paymentId),
-            description: "QuickBooks payment sync failed (manual)",
-            newValues: { error: extracted.message } as any,
-            createdAt: new Date(),
-          } as any);
-        } catch (logErr: any) {
-          console.error('Failed to write audit log for QB payment sync failure:', {
-            organizationId,
-            paymentId,
-            message: String(logErr?.message || logErr),
-          });
-        }
-
-        return res.status(extracted.statusCode).json({ success: false, error: oneLine, code: 'QB_PAYMENT_SYNC_FAILED' });
-      }
-    } catch (error: any) {
-      console.error("Error syncing payment to QB:", error);
-      res.status(500).json({ success: false, error: error.message || "Failed to sync payment to QuickBooks" });
-    }
-  });
+  registerQuickBooksRecordRoutes(app,{isAuthenticated,tenantContext});
 
   // ------------------------------------------------------------
   // Record payment on invoice (invoice-scoped)
@@ -2972,10 +1909,11 @@ export async function registerMvpInvoicingRoutes(
       if (!canonicalMethod) return res.status(400).json({ error: "Unsupported manual payment method" });
       const idempotencyKey = String(req.headers["idempotency-key"] || req.body?.idempotencyKey || "").trim();
       if (!idempotencyKey) return res.status(400).json({ error: "Idempotency-Key header is required", code: "IDEMPOTENCY_KEY_REQUIRED" });
-      const result = await canonicalPaymentOperations.recordManualPayment({ organizationId, actorUserId: userId, invoiceId: inv.id, amountCents: Math.round(amt * 100), method: canonicalMethod, notes: note ?? notes, idempotencyKey: `ui:${idempotencyKey}`, source: "ui" });
-      res.json({ success: true, data: result.payment });
+      const payment = await postManual(req, { invoiceId: inv.id, amountCents: amountCents !== undefined ? Number(amountCents) : Math.round(amt * 100), method: canonicalMethod, notes: note ?? notes, idempotencyKey });
+      res.json({ success: true, data: payment });
     } catch (error: any) {
       console.error("Error recording payment:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       res.status(500).json({ error: error.message || "Failed to record payment" });
     }
   });
@@ -2988,194 +1926,25 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const userId = getUserId(req.user);
-      const userName = `${req.user?.firstName || ""} ${req.user?.lastName || ""}`.trim() || req.user?.email;
-
       const { id } = req.params;
-      const existingRel = await getInvoiceWithRelations(id);
-      if (!existingRel) return res.status(404).json({ error: "Invoice not found" });
-      const existing: any = existingRel.invoice;
-      if (existing.organizationId !== organizationId) return res.status(404).json({ error: "Invoice not found" });
-
-      const existingStatus = String(existing.status || "").toLowerCase();
-      const isImportedQuickBooks = isImportedQuickBooksInvoice(existing);
-      const isPaid = existingStatus === "paid";
-      const isVoid = existingStatus === "void";
-      const balanceDue = Number(existing.balanceDue || Number(existing.total) - Number(existing.amountPaid));
-      const isBilledUnpaid = existingStatus === "billed" && balanceDue > 0;
-
-      const existingInvoiceVersion = Number(existing.invoiceVersion || 1);
-
       const requestKeys = Object.keys(req.body || {});
       const forbiddenFinancialKeys = ["subtotalCents", "taxCents", "shippingCents", "totalCents", "subtotal", "tax", "total", "balanceDue", "amountPaid"];
       if (requestKeys.some((key) => forbiddenFinancialKeys.includes(key))) {
         return res.status(400).json({ error: "Invoice financial totals are derived from canonical lines and payments.", code: "INVOICE_FINANCIAL_PATCH_FORBIDDEN" });
       }
-      // Terms and due date are receivable fields. They intentionally flow through
-      // the version/reapproval path below instead of the draft-only safe patch.
-      const safeCanonicalKeys = new Set(["notesPublic"]);
-      if (userId && existingStatus === "draft" && !isImportedQuickBooks && requestKeys.length > 0 && requestKeys.every((key) => safeCanonicalKeys.has(key))) {
-        const result = await canonicalInvoiceOperations.updateSafeDraft({
-          organizationId,
-          actorUserId: userId,
-          invoiceId: id,
-          patch: {
-            ...(typeof req.body.notesPublic === "string" ? { notesPublic: req.body.notesPublic } : {}),
-          } as any,
-        });
-        return res.json({ success: true, data: result.updated });
+      const patch = { ...req.body };
+      if (typeof patch.customDueDate === 'string') {
+        const date = new Date(patch.customDueDate);
+        if (Number.isNaN(date.getTime())) return res.status(400).json({ error: 'Invalid customDueDate', code: 'INVOICE_DUE_DATE_INVALID' });
+        patch.customDueDate = date.toISOString();
       }
-
-      const updates: any = {};
-      if (typeof req.body.notesPublic === "string") updates.notesPublic = req.body.notesPublic;
-      if (typeof req.body.notesInternal === "string") updates.notesInternal = req.body.notesInternal;
-      const requestedTerms = typeof req.body.terms === "string"
-        ? resolveInvoicePaymentTerms({ invoiceTerms: req.body.terms })
-        : undefined;
-      if (typeof req.body.terms === "string" && requestedTerms !== String(req.body.terms).trim().toLowerCase()) {
-        return res.status(400).json({ error: "Invalid invoice payment terms", code: "INVOICE_TERMS_INVALID" });
-      }
-      if (requestedTerms !== undefined) updates.terms = requestedTerms;
-
-      let nextDueDate: Date | undefined;
-      if (typeof req.body.customDueDate === "string") {
-        const d = new Date(req.body.customDueDate);
-        if (Number.isNaN(d.getTime())) return res.status(400).json({ error: "Invalid customDueDate", code: "INVOICE_DUE_DATE_INVALID" });
-        nextDueDate = d;
-        updates.dueDate = d;
-      }
-
-      // Customer/customer-visible identity changes
-      if (typeof req.body.customerId === "string" && req.body.customerId && req.body.customerId !== existing.customerId) {
-        if (existing.contactId) return res.status(409).json({ error: "Change Contact-owned Invoice billing through its Order while the Invoice has no financial history.", code: "INVOICE_CONTACT_BILLING_OWNER_REVIEW_REQUIRED" });
-        if (isImportedQuickBooks) return res.status(400).json({ error: "Imported QuickBooks invoices are read-only for customer/accounting fields" });
-        if (isPaid) return res.status(400).json({ error: "Paid invoices are locked" });
-        if (isVoid) return res.status(400).json({ error: "Void invoices are locked" });
-        const [targetCustomer] = await db.select({ id: customers.id }).from(customers).where(and(eq(customers.id, req.body.customerId), eq(customers.organizationId, organizationId))).limit(1);
-        if (!targetCustomer) return res.status(404).json({ error: "Customer not found", code: "CUSTOMER_NOT_FOUND" });
-        updates.customerId = req.body.customerId;
-      }
-
-      if (isImportedQuickBooks && (typeof req.body.terms === "string" || typeof req.body.customDueDate === "string")) {
-        return res.status(400).json({ error: "Imported QuickBooks invoices are read-only for customer/accounting fields" });
-      }
-
-      const financialUpdates: any = {};
-      const hasFinancialBody = false;
-      const hasCustomerChange = typeof req.body.customerId === "string" && req.body.customerId && req.body.customerId !== existing.customerId;
-      const hasTermsChange = requestedTerms !== undefined && requestedTerms !== existing.terms;
-
-      const receivableEditableStatuses = new Set(["draft", "billed", "finalized", "sent", "partially_paid"]);
-      if ((hasTermsChange || typeof req.body.customDueDate === "string") && !receivableEditableStatuses.has(existingStatus)) {
-        return res.status(400).json({
-          error: "Terms and due date cannot be edited for this invoice status.",
-          code: "INVOICE_RECEIVABLE_FIELDS_LOCKED",
-        });
-      }
-
-      if (hasTermsChange && nextDueDate === undefined && existing.termsStartedAt && requestedTerms !== "custom") {
-        nextDueDate = calculateInvoiceDueDateFromTerms({
-          termsStartedAt: new Date(existing.termsStartedAt),
-          terms: requestedTerms!,
-        }) || undefined;
-        if (nextDueDate) updates.dueDate = nextDueDate;
-      }
-      if (hasTermsChange && requestedTerms === "custom" && nextDueDate === undefined && !existing.dueDate) {
-        return res.status(400).json({
-          error: "Custom payment terms require a manually entered due date.",
-          code: "CUSTOM_PAYMENT_TERMS_DUE_DATE_REQUIRED",
-        });
-      }
-
-      const existingDueMs = existing.dueDate ? new Date(existing.dueDate as any).getTime() : null;
-      const nextDueMs = nextDueDate ? nextDueDate.getTime() : null;
-      const hasDueDateChange = nextDueDate !== undefined && existingDueMs !== nextDueMs;
-
-      if (existingStatus !== "draft" && (hasFinancialBody || hasCustomerChange)) {
-        return res.status(400).json({
-          error: "Finalized and sent invoices are locked. Void this invoice or create a revised invoice in a future revision workflow.",
-          code: "INVOICE_LOCKED_FINALIZED",
-        });
-      }
-
-      const nextSubtotalCents = req.body.subtotalCents !== undefined ? Number(req.body.subtotalCents) : Number(existing.subtotalCents || 0);
-      const nextTaxCents = req.body.taxCents !== undefined ? Number(req.body.taxCents) : Number(existing.taxCents || 0);
-      const nextShippingCents = req.body.shippingCents !== undefined ? Number(req.body.shippingCents) : Number(existing.shippingCents || 0);
-      const computedNextTotalCents = Math.max(0, Math.round(nextSubtotalCents) + Math.round(nextTaxCents) + Math.round(nextShippingCents));
-
-      const financialOrCustomerVisibleChanged =
-        (hasFinancialBody && (
-          Math.round(nextSubtotalCents) !== Number(existing.subtotalCents || 0) ||
-          Math.round(nextTaxCents) !== Number(existing.taxCents || 0) ||
-          Math.round(nextShippingCents) !== Number(existing.shippingCents || 0) ||
-          computedNextTotalCents !== Number(existing.totalCents || 0)
-        )) ||
-        hasCustomerChange ||
-        hasTermsChange ||
-        hasDueDateChange;
-
-      const nextInvoiceVersion = financialOrCustomerVisibleChanged ? existingInvoiceVersion + 1 : existingInvoiceVersion;
-      if (financialOrCustomerVisibleChanged) {
-        updates.invoiceVersion = nextInvoiceVersion;
-        updates.accountingUpdatedAt = new Date();
-        Object.assign(updates, accountingApprovalRevocationPatch(existing));
-
-        if (String(existing.qbInvoiceId || existing.externalAccountingId || '').trim()) {
-          // Financial/customer-visible changes invalidate previous accounting sync.
-          financialUpdates.qbSyncStatus = "needs_resync";
-        }
-      }
-
-      if (hasFinancialBody) {
-        if (isImportedQuickBooks) return res.status(400).json({ error: "Imported QuickBooks invoices are read-only for customer/accounting fields" });
-        if (isPaid) return res.status(400).json({ error: "Paid invoices are locked" });
-        if (isVoid) return res.status(400).json({ error: "Void invoices are locked" });
-
-        financialUpdates.subtotalCents = Math.max(0, Math.round(nextSubtotalCents));
-        financialUpdates.taxCents = Math.max(0, Math.round(nextTaxCents));
-        financialUpdates.shippingCents = Math.max(0, Math.round(nextShippingCents));
-        financialUpdates.totalCents = computedNextTotalCents;
-        financialUpdates.subtotal = (financialUpdates.subtotalCents / 100).toFixed(2);
-        financialUpdates.tax = (financialUpdates.taxCents / 100).toFixed(2);
-        financialUpdates.total = (financialUpdates.totalCents / 100).toFixed(2);
-        financialUpdates.balanceDue = String(Math.max(0, Number(financialUpdates.total) - Number(existing.amountPaid)));
-
-        if (existingStatus !== "draft") {
-          return res.status(400).json({ error: "Invoice cannot be financially edited in its current status" });
-        }
-
-        try {
-          await db.insert(auditLogs).values({
-            organizationId,
-            userId: userId || null,
-            userName,
-            actionType: "invoice_financial_edited_after_billing",
-            entityType: "invoice",
-            entityId: id,
-            entityName: String(existing.invoiceNumber),
-            description: `Invoice financials updated${isBilledUnpaid ? " (post-billing)" : ""}`,
-            oldValues: { subtotalCents: existing.subtotalCents, taxCents: existing.taxCents, shippingCents: existing.shippingCents, totalCents: existing.totalCents } as any,
-            newValues: { subtotalCents: financialUpdates.subtotalCents, taxCents: financialUpdates.taxCents, shippingCents: financialUpdates.shippingCents, totalCents: financialUpdates.totalCents } as any,
-            createdAt: new Date(),
-          } as any);
-        } catch {}
-      }
-
-      await db.transaction(async (tx) => {
-        if (financialOrCustomerVisibleChanged || updates.status === 'void') {
-          await retireInvoicePaymentSessions(tx, { organizationId, invoiceId: id, expectedVersion: existingInvoiceVersion });
-        }
-        await tx.update(invoices).set({ ...updates, ...financialUpdates, updatedAt: new Date() } as any).where(and(eq(invoices.id, id), eq(invoices.organizationId, organizationId)));
-      });
-      if (financialOrCustomerVisibleChanged && getInvoiceAccountingApprovalState(existing) === 'approved') {
-        await db.insert(auditLogs).values({ organizationId, userId: userId || null, userName, actionType: 'invoice_accounting_approval_revoked', entityType: 'invoice', entityId: id, entityName: String(existing.displayNumber || existing.invoiceNumber), description: 'Accounting approval was revoked because an accounting-relevant invoice field changed.', oldValues: { approvedAccountingVersion: existing.accountingApprovedVersion } as any, newValues: { currentAccountingVersion: nextInvoiceVersion, trigger: 'invoice_patch' } as any } as any);
-      }
-
-      const refreshed = await getInvoiceWithRelations(id);
+      await withOperationalEventScope(() => db.transaction(tx => operations.execute(invoiceEditOperation.id, staffActorFromRequest(req), { invoiceId: id, patch }, tx)), { origin: 'staff' });
+      const refreshed = await getInvoiceWithRelations(id, organizationId);
       res.json({ success: true, data: refreshed?.invoice ?? null });
     } catch (error: any) {
       console.error("Error updating invoice:", error);
       if (error instanceof InvoicePaymentContextError) return res.status(409).json({ error: error.message, code: error.code });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message, code: (error as any).code });
       res.status(500).json({ error: error.message || "Failed to update invoice" });
     }
   });
@@ -3183,22 +1952,19 @@ export async function registerMvpInvoicingRoutes(
   // ------------------------------------------------------------
   // Resolve the exact default and saved customer recipients before send.
   // ------------------------------------------------------------
+  operations.register(defineStaffRead({ ...staffInvoiceRead, id: 'invoices.emailRecipients', description: 'Read the resolved recipient choices for an invoice.',
+    transports: [{ method:'GET', path:'/api/invoices/:id/email-recipients' }],
+    async read(actor, {invoiceId}) {
+      const {recipients, defaultRecipient} = await resolveInvoiceEmailRecipientsForOperations({organizationId:actor.organizationId,invoiceId});
+      return {recipients, defaultRecipient};
+    },
+  }));
   app.get("/api/invoices/:id/email-recipients", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
 
-      const result = await resolveInvoiceEmailRecipientsForOperations({
-        organizationId,
-        invoiceId: req.params.id,
-      });
-      return res.json({
-        success: true,
-        data: {
-          recipients: result.recipients,
-          defaultRecipient: result.defaultRecipient,
-        },
-      });
+      return res.json({success:true, data:await operations.read('invoices.emailRecipients',staffActorFromRequest(req),{invoiceId:req.params.id})});
     } catch (error: any) {
       return res.status(Number(error.statusCode || error.status || 500)).json({
         success: false,
@@ -3211,25 +1977,22 @@ export async function registerMvpInvoicingRoutes(
   // internal customer_credit payment rows—not a second cash/check receipt.
   const customerCreditApplicationSchema = z.object({ customerId: z.string().min(1), invoiceIds: z.array(z.string().min(1)).min(1).max(100), amountCents: z.coerce.number().int().positive(), allocationMode: z.enum(customerPaymentAllocationModes), customAllocations: z.array(z.object({ invoiceId: z.string().min(1), amountCents: z.coerce.number().int().nonnegative() })).optional(), expectedRemainingCents: z.record(z.string(), z.coerce.number().int().nonnegative()).optional(), expectedAvailableCents: z.coerce.number().int().nonnegative().optional(), appliedAt: z.string().optional() });
   app.post('/api/invoices/customer-account-credit/preview', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { const organizationId = getRequestOrganizationId(req); if (!organizationId) return res.status(500).json({ error: 'Missing organization context' }); const body = customerCreditApplicationSchema.omit({ expectedRemainingCents: true, expectedAvailableCents: true, appliedAt: true }).parse(req.body || {}); return res.json({ success: true, data: await previewCustomerCreditApplication({ organizationId, ...body }) }); }
-    catch (error: any) { return res.status(error?.statusCode || (error?.name === 'ZodError' ? 400 : 500)).json({ error: error.message || 'Unable to preview customer credit application.', code: error.code }); }
+    try { const body = customerCreditApplicationSchema.omit({ expectedRemainingCents: true, expectedAvailableCents: true, appliedAt: true }).parse(req.body || {}); return res.json({ success: true, data: await operations.read(previewInvoiceCredit.id,staffActorFromRequest(req),body) }); }
+    catch (error: any) { return res.status(error?.statusCode || error.status || (error?.name === 'ZodError' ? 400 : 500)).json({ error: error.message || 'Unable to preview customer credit application.', code: error.code }); }
   });
   app.post('/api/invoices/customer-account-credit', isAuthenticated, tenantContext, async (req: any, res) => {
-    try { const organizationId = getRequestOrganizationId(req); const actorUserId = getUserId(req.user); if (!organizationId || !actorUserId) return res.status(401).json({ error: 'Missing organization or user context' }); const body = customerCreditApplicationSchema.parse(req.body || {}); const appliedAt = body.appliedAt ? new Date(body.appliedAt) : new Date(); if (Number.isNaN(appliedAt.getTime())) return res.status(400).json({ error: 'Invalid appliedAt' }); const key = String(req.headers['idempotency-key'] || '').trim(); if (!key) return res.status(400).json({ error: 'Idempotency-Key header is required', code: 'IDEMPOTENCY_KEY_REQUIRED' }); return res.json({ success: true, data: await applyCustomerCredit({ organizationId, actorUserId, ...body, appliedAt, idempotencyKey: `ui:${key}` }) }); }
-    catch (error: any) { return res.status(error?.statusCode || (error?.name === 'ZodError' ? 400 : 500)).json({ error: error.message || 'Unable to apply customer credit.', code: error.code }); }
+    try { const {expectedRemainingCents,...body}=customerCreditApplicationSchema.parse(req.body||{});const appliedAt=body.appliedAt?new Date(body.appliedAt):new Date();if(Number.isNaN(appliedAt.getTime()))return res.status(400).json({error:'Invalid appliedAt'});const key=String(req.headers['idempotency-key']||'').trim();if(!key)return res.status(400).json({error:'Idempotency-Key header is required',code:'IDEMPOTENCY_KEY_REQUIRED'});return res.json({success:true,data:await postSettlement(applyInvoiceCredit.id,req,{...body,appliedAt:appliedAt.toISOString(),requestKey:key,expectedBalances:expectedRemainingCents?Object.entries(expectedRemainingCents).map(([invoiceId,remainingCents])=>({invoiceId,remainingCents})):undefined})}); }
+    catch (error: any) { return res.status(error?.statusCode || error.status || (error?.name === 'ZodError' ? 400 : 500)).json({ error: error.message || 'Unable to apply customer credit.', code: error.code }); }
   });
 
   // Compose is read-only. It deliberately shares the server's canonical
   // Invoice/customer context without creating delivery logs, portal tokens,
   // first-send due-date updates, or any Invoice mutation.
-  app.get("/api/invoices/:id/email-draft", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
+  operations.register(defineStaffRead({ ...staffInvoiceRead, id:'invoices.emailDraft', description:'Compose the default invoice email without creating a token or queue job.',
+    transports:[{method:'GET',path:'/api/invoices/:id/email-draft'}], async read({organizationId},{invoiceId}) {
       const resolution = await resolveInvoiceEmailRecipientsForOperations({
         organizationId,
-        invoiceId: req.params.id,
+        invoiceId,
       });
       const [[orgCompany], [organization]] = await Promise.all([
         db.select().from(companySettings).where(eq(companySettings.organizationId, organizationId)),
@@ -3243,7 +2006,12 @@ export async function registerMvpInvoicingRoutes(
         orderContext: await getInvoiceOrderContext({ organizationId, orderId: resolution.invoice.orderId, customerId: resolution.invoice.customerId }),
         now: new Date(),
       });
-      return res.json({ success: true, data: composeContext.draft });
+      return composeContext.draft;
+    },
+  }));
+  app.get("/api/invoices/:id/email-draft", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      return res.json({success:true, data:await operations.read('invoices.emailDraft',staffActorFromRequest(req),{invoiceId:req.params.id})});
     } catch (error: any) {
       const statusCode = Number(error.statusCode || error.status || 500);
       console.error("[Invoice Email Draft] failed", {
@@ -3268,16 +2036,11 @@ export async function registerMvpInvoicingRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       const eventId = String(req.params.eventId || "").trim();
-      const [event] = await db.select({ organizationId: paymentWebhookEvents.organizationId })
-        .from(paymentWebhookEvents)
-        .where(and(eq(paymentWebhookEvents.provider, "stripe"), eq(paymentWebhookEvents.eventId, eventId)))
-        .limit(1);
-      if (!event || event.organizationId !== organizationId) return res.status(404).json({ error: "Stripe reconciliation event not found" });
-      const result = await retryStripeObservationByEvent(eventId);
+      const result = await postSettlement(reconcileEvent.id,req,{eventId});
       return res.json({ success: true, data: result });
     } catch (error: any) {
       const conflict = error?.code === "STRIPE_EVENT_CONFLICT" || error?.code === "STRIPE_EVENT_INVOICE_MISMATCH";
-      return res.status(conflict ? 409 : 500).json({ success: false, error: error?.message || "Failed to reconcile Stripe payment", code: error?.code });
+      return res.status(error.status || (conflict ? 409 : 500)).json({ success: false, error: error?.message || "Failed to reconcile Stripe payment", code: error?.code });
     }
   });
 
@@ -3290,20 +2053,10 @@ export async function registerMvpInvoicingRoutes(
       const invoiceId = String(req.params.invoiceId || "").trim();
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
       if (!invoiceId) return res.status(400).json({ success: false, error: "Missing invoice id" });
-      const rows = await db.select({
-        id: stripeRefundRequests.id,
-        paymentId: stripeRefundRequests.paymentId,
-        status: stripeRefundRequests.status,
-        amountCents: stripeRefundRequests.amountCents,
-        createdAt: stripeRefundRequests.createdAt,
-        updatedAt: stripeRefundRequests.updatedAt,
-      }).from(stripeRefundRequests).where(and(
-        eq(stripeRefundRequests.organizationId, organizationId),
-        eq(stripeRefundRequests.invoiceId, invoiceId),
-      )).orderBy(desc(stripeRefundRequests.createdAt));
+      const rows = await operations.read(listRefundRequests.id,staffActorFromRequest(req),{invoiceId});
       return res.json({ success: true, data: rows });
     } catch (error: any) {
-      return res.status(500).json({ success: false, error: error?.message || "Failed to load Stripe refund requests" });
+      return res.status(error.status||500).json({ success: false, error: error?.message || "Failed to load Stripe refund requests" });
     }
   });
 
@@ -3314,8 +2067,7 @@ export async function registerMvpInvoicingRoutes(
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-      const result = await recoverStripeRefundFromProcessor({
-        organizationId,
+      const result = await postSettlement(reconcileRefund.id,req,{
         invoiceId: String(req.params.invoiceId || "").trim(),
         paymentId: String(req.params.paymentId || "").trim(),
         refundRequestId: String(req.params.refundRequestId || "").trim(),
@@ -3323,7 +2075,7 @@ export async function registerMvpInvoicingRoutes(
       return res.json({ success: true, data: result });
     } catch (error: any) {
       const known = error instanceof StripeRefundRecoveryError;
-      const statusCode = known ? error.statusCode : 500;
+      const statusCode = known ? error.statusCode : error.status || 500;
       return res.status(statusCode).json({
         success: false,
         code: known ? error.code : "STRIPE_REFUND_RECOVERY_FAILED",
@@ -3337,6 +2089,16 @@ export async function registerMvpInvoicingRoutes(
   // same durable worker, provider boundary, and audit path as batch delivery;
   // the 202 response means queued, never that the provider accepted it.
   // ------------------------------------------------------------
+  const sendInput=invoiceTarget.extend({toEmail:z.string().email().optional(),recipientEmails:z.array(z.string().email()).min(1).max(100).optional(),allowUnapproved:z.boolean().default(false),subject:z.string().max(998).optional(),message:z.string().max(50000).optional(),requestKey:z.string().min(1).max(180).optional()}).strict();
+  // The GO re-preview and enqueue share a transaction. Do not re-resolve defaults after review.
+  const reviewedCandidates=new WeakMap<object,{key:string,candidates:BulkInvoiceEmailCandidate[]}>();
+  operations.register(defineStaffProtected({id:'invoices.queueEmail',version:'1',description:'Queue a single invoice email for the resolved recipients, without claiming provider delivery.',
+    transports:[{method:'POST',path:'/api/invoices/:id/send'}],input:sendInput,available:()=>true,
+    authorize:async(a,i,tx)=>{const q=(tx??db).select({id:invoices.id}).from(invoices).where(and(eq(invoices.organizationId,a.organizationId),eq(invoices.id,i.invoiceId)));if(!(await q).length)throw new StaffOperationError(404,'Invoice not found');},
+    effects:['Queue the reviewed subject, message and invoice version for each selected address; the worker handles the PDF attachment and eventual delivery.'],
+    async preview(a,i,tx){const candidates=await prepareInteractiveInvoiceEmail({...i,organizationId:a.organizationId});if(tx)reviewedCandidates.set(tx,{key:fingerprint([a.organizationId,a.userId,i]),candidates});const details={candidates};return {summary:'Queue invoice email for delivery',details,revision:fingerprint(details)};},
+    async execute(a,i,tx){const cached=reviewedCandidates.get(tx);reviewedCandidates.delete(tx);const candidates=cached?.key===fingerprint([a.organizationId,a.userId,i])?cached.candidates:await prepareInteractiveInvoiceEmail({...i,organizationId:a.organizationId});return enqueueInteractiveInvoiceEmailCampaign({organizationId:a.organizationId,createdByUserId:a.userId,createdByUserName:a.email,invoiceId:i.invoiceId,idempotencyKey:`${i.invoiceId}:${i.requestKey??randomUUID()}`,candidates},tx);},
+  }));
   app.post("/api/invoices/:id/send", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
@@ -3345,21 +2107,8 @@ export async function registerMvpInvoicingRoutes(
       const userId = getUserId(req.user);
       const { id } = req.params;
       const { toEmail, recipientEmails, allowUnapproved, subject, message } = req.body || {};
-      const userName = String(req.user?.firstName && req.user?.lastName
-        ? `${req.user.firstName} ${req.user.lastName}`
-        : req.user?.email || req.user?.claims?.email || req.user?.name || "").trim() || null;
-      const result = await queueInteractiveInvoiceEmailForOperations({
-        organizationId,
-        invoiceId: id,
-        userId: userId || null,
-        userName,
-        toEmail,
-        recipientEmails,
-        allowUnapproved: allowUnapproved === true,
-        subject,
-        message,
-        idempotencyKey: req.get("Idempotency-Key"),
-      });
+      const result = await db.transaction(tx=>operations.execute('invoices.queueEmail',staffActorFromRequest(req),{invoiceId:id,toEmail:toEmail??undefined,recipientEmails:recipientEmails??undefined,allowUnapproved:allowUnapproved===true,subject:subject??undefined,message:message??undefined,requestKey:req.get('Idempotency-Key')||undefined},tx)) as Awaited<ReturnType<typeof enqueueInteractiveInvoiceEmailCampaign>>;
+      if (result.queued) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
       const needsReview = result.blocked.some((job) => job.status === "needs_review");
       if (result.queued === 0 && needsReview) {
         return res.status(409).json({
@@ -3397,30 +2146,15 @@ export async function registerMvpInvoicingRoutes(
     }
   });
 
-  app.post("/api/invoices/batch-send", isAuthenticated, tenantContext, requireInvoiceBulkAction('send'), async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      const userId = getUserId(req.user);
-      const userName = String(req.user?.firstName && req.user?.lastName
-        ? `${req.user.firstName} ${req.user.lastName}`
-        : req.user?.email || req.user?.claims?.email || req.user?.name || "").trim() || null;
-      const invoiceIds: string[] = Array.isArray(req.body?.invoiceIds)
-        ? Array.from(new Set(req.body.invoiceIds.map((id: unknown) => String(id || "").trim()).filter(Boolean)))
-        : [];
-
-      if (invoiceIds.length === 0) {
-        return res.status(400).json({ success: false, error: "Select at least one invoice to send" });
-      }
+  async function prepareBatch(organizationId:string,invoiceIds:string[]) {
       const { maxBatchSize } = getBulkInvoiceEmailQueueConfig();
       if (invoiceIds.length > maxBatchSize) {
-        return res.status(400).json({ success: false, error: `Select no more than ${maxBatchSize} invoices at a time` });
+        throw new StaffOperationError(400,`Select no more than ${maxBatchSize} invoices at a time`);
       }
 
       const emailConfig = await storage.getDefaultEmailSettings(organizationId);
       if (!emailConfig) {
-        return res.status(400).json({ success: false, error: "Email is not configured. Please configure email settings in the admin panel before sending invoices." });
+        throw new StaffOperationError(400,'Email is not configured. Please configure email settings before sending invoices.');
       }
 
       const [[orgCompany], [organization]] = await Promise.all([
@@ -3449,18 +2183,23 @@ export async function registerMvpInvoicingRoutes(
           } else {
             const allowUnapproved = !isInvoiceApprovedForAccounting(resolution.invoice as any);
             if (allowUnapproved) unapprovedCount += 1;
-            const draft = buildInvoiceEmailComposeContext({
+            const orderContext=await getInvoiceOrderContext({organizationId,orderId:resolution.invoice.orderId,customerId:resolution.invoice.customerId});
+            const compose = buildInvoiceEmailComposeContext({
               invoice: resolution.invoice, customer: resolution.customer,
               companyName: orgCompany?.companyName || "QuoteVaultPro", organizationSettings: organization?.settings,
-              orderContext: await getInvoiceOrderContext({ organizationId, orderId: resolution.invoice.orderId, customerId: resolution.invoice.customerId }),
+              orderContext,
               now: new Date(),
-            }).draft;
+            });
+            const draft=compose.draft;
+            const attachment=await renderDeliveryAttachment({organizationId,inv:resolution.invoice,cust:resolution.customer,orgCompany,orderContext,invoiceForCustomerDelivery:compose.invoiceForCustomerDelivery});
+            const reviewedPdfSha256=createHash('sha256').update(attachment.pdfBytes).digest('hex');
             for (const recipientEmail of recipientEmails) {
               candidates.push({
                 invoiceId,
                 invoiceVersion: Math.max(1, Number(resolution.invoice.invoiceVersion || 1)),
                 recipientEmail,
                 allowUnapproved,
+                reviewedPdfSha256,
                 subject: draft.subject,
                 message: draft.message,
               });
@@ -3481,40 +2220,37 @@ export async function registerMvpInvoicingRoutes(
         skipped,
         deliveryMode: "individual_invoice_messages",
       };
+      return {candidates,skipped,preview};
+  }
+  const batchInput=z.object({invoiceIds:z.array(z.string().trim().min(1).max(128)).min(1).max(500),allowUnapproved:z.boolean().default(false),requestKey:z.string().trim().min(1).max(180).optional()}).strict();
+  const batchPolicy={available:ownerAdmin,async authorize(a:StaffOperationActor,i:{invoiceIds:string[]}){const ids=new Set(i.invoiceIds);const rows=await db.select({id:invoices.id}).from(invoices).where(and(eq(invoices.organizationId,a.organizationId),inArray(invoices.id,Array.from(ids))));if(rows.length!==i.invoiceIds.length)throw new StaffOperationError(404,'Selected invoice unavailable');}};
+  const batchTransport=[{method:'POST' as const,path:'/api/invoices/batch-send'}];
+  operations.register(defineStaffRead({...batchPolicy,id:'invoices.previewBatchEmail',description:'Preview recipient count and skipped invoices without queueing email.',input:batchInput.pick({invoiceIds:true}),transports:batchTransport,read:async(a,i)=>(await prepareBatch(a.organizationId,i.invoiceIds)).preview}));
+  const batchReviews=new WeakMap<object,{key:string,batch:Awaited<ReturnType<typeof prepareBatch>>}>();
+  operations.register(defineStaffProtected({...batchPolicy,id:'invoices.queueBatchEmail',version:'1',description:'Queue the reviewed individual invoice messages.',input:batchInput,transports:batchTransport,
+    effects:['Queue individual invoice PDFs and reviewed subjects/messages for eligible recipients. Approval overrides must be explicit.'],
+    async preview(a,i,tx){const batch=await prepareBatch(a.organizationId,i.invoiceIds);if(batch.preview.requiresUnapprovedOverride&&!i.allowUnapproved)throw new StaffOperationError(409,'Review the unapproved invoices before requesting an override.');if(tx)batchReviews.set(tx,{key:fingerprint([a.organizationId,a.userId,i]),batch});return {summary:`Queue ${batch.candidates.length} invoice emails`,revision:fingerprint(batch),details:batch};},
+    async execute(a,i,tx){const cached=batchReviews.get(tx);batchReviews.delete(tx);const {candidates,skipped,preview}=cached?.key===fingerprint([a.organizationId,a.userId,i])?cached.batch:await prepareBatch(a.organizationId,i.invoiceIds);
+      if(preview.requiresUnapprovedOverride&&!i.allowUnapproved)throw Object.assign(new StaffOperationError(409,'Review the unapproved invoices and explicitly choose Send Anyway.'),{code:'INVOICE_APPROVAL_REQUIRED',data:preview});
+      const idempotencyKey=buildBulkInvoiceEmailRequestKey({organizationId:a.organizationId,invoiceIds:i.invoiceIds,suppliedKey:i.requestKey});const queued=await enqueueBulkInvoiceEmailCampaign({organizationId:a.organizationId,createdByUserId:a.userId,createdByUserName:a.email,invoiceIds:i.invoiceIds,candidates,skipped,idempotencyKey},tx);return {...preview,...queued};},
+  }));
+  app.post("/api/invoices/batch-send", isAuthenticated, tenantContext, requireInvoiceBulkAction('send'), async (req: any, res) => {
+    try {
+      const actor=staffActorFromRequest(req);const invoiceIds=Array.isArray(req.body?.invoiceIds)?Array.from(new Set(req.body.invoiceIds)):[];
       if (req.body?.dryRun === true) {
+        const preview=await operations.read('invoices.previewBatchEmail',actor,{invoiceIds}) as Awaited<ReturnType<typeof prepareBatch>>['preview'];
         return res.json({ success: true, data: preview, message: `${preview.eligible} invoice emails are ready to queue` });
       }
-      if (unapprovedCount > 0 && req.body?.allowUnapproved !== true) {
-        return res.status(409).json({
-          success: false,
-          code: "INVOICE_APPROVAL_REQUIRED",
-          error: `${unapprovedCount} selected invoice${unapprovedCount === 1 ? " is" : "s are"} not approved for accounting. Review the preview and explicitly choose Send Anyway to queue them.`,
-          data: preview,
-        });
-      }
-
-      const idempotencyKey = buildBulkInvoiceEmailRequestKey({
-        organizationId,
-        invoiceIds,
-        suppliedKey: req.get("Idempotency-Key"),
-      });
-      const queued = await enqueueBulkInvoiceEmailCampaign({
-        organizationId,
-        createdByUserId: userId || null,
-        createdByUserName: userName,
-        invoiceIds,
-        candidates,
-        skipped,
-        idempotencyKey,
-      });
+      const queued=await db.transaction(tx=>operations.execute('invoices.queueBatchEmail',actor,{invoiceIds,allowUnapproved:req.body?.allowUnapproved===true,requestKey:req.get('Idempotency-Key')||undefined},tx)) as Awaited<ReturnType<typeof enqueueBulkInvoiceEmailCampaign>>;
+      if (queued.queued) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
       return res.json({
         success: true,
-        data: { ...preview, ...queued },
+        data: queued,
         message: `${queued.queued} invoice email${queued.queued === 1 ? "" : "s"} queued${queued.alreadyQueued ? `, ${queued.alreadyQueued} active or needing review` : ""}`,
       });
     } catch (error: any) {
       console.error("[Invoice Batch Send] failed:", error);
-      res.status(500).json({ success: false, error: error.message || "Failed to batch send invoices" });
+      res.status(error.status||error.statusCode||500).json({ success: false, error: error.message || "Failed to batch send invoices",code:error.code,data:error.data });
     }
   });
 
@@ -3532,12 +2268,7 @@ export async function registerMvpInvoicingRoutes(
       if (!invoiceIds.length) return res.status(400).json({ success: false, error: "Select at least one invoice to mark as sent" });
       if (invoiceIds.length > 100) return res.status(400).json({ success: false, error: "Select no more than 100 invoices at a time" });
 
-      const result = await canonicalInvoiceOperations.markSentBulk({
-        organizationId,
-        actorUserId: userId,
-        invoiceIds,
-        via: "manual",
-      });
+      const result = await withOperationalEventScope(() => db.transaction(tx => operations.execute(markSelectedSent.id, staffActorFromRequest(req), { invoiceIds }, tx)), { origin: 'staff' }) as Awaited<ReturnType<typeof canonicalInvoiceOperations.markSentBulk>>;
       return res.json({
         success: true,
         data: result,
@@ -3564,11 +2295,12 @@ export async function registerMvpInvoicingRoutes(
       }
 
       if (!userId) return res.status(401).json({ error: "Missing user" });
-      await canonicalInvoiceOperations.markSent({ organizationId, actorUserId: userId, invoiceId: id, via });
+      await withOperationalEventScope(() => db.transaction(tx => operations.execute(markInvoiceSent.id, staffActorFromRequest(req), { invoiceId: id, via }, tx)), { origin: 'staff' });
 
       res.json({ success: true });
     } catch (error: any) {
       console.error("Error marking invoice sent:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       res.status(500).json({ error: error.message || "Failed to mark invoice sent" });
     }
   });
@@ -3576,26 +2308,33 @@ export async function registerMvpInvoicingRoutes(
   // ------------------------------------------------------------
   // Orders: billing-ready override / clear override
   // ------------------------------------------------------------
+  function billingOverride(clear:boolean) {
+    const orderId=z.string().trim().min(1).max(128);
+    return defineStaffProtected({id:clear?'orders.clearBillingReadyOverride':'orders.setBillingReadyOverride',version:'1',
+      description:clear?'Clear the manual billing-ready override and restore policy-based status.':'Mark an order ready for billing with an optional note.',
+      transports:[{method:'POST',path:clear?'/api/orders/:id/clear-billing-ready-override':'/api/orders/:id/billing-ready-override'}],
+      available:()=>true,input:clear?z.object({orderId}).strict():z.object({orderId,note:z.string().max(5000).nullable().optional()}).strict(),
+      authorize:async(a,i,tx)=>{const q=(tx??db).select({id:orders.id}).from(orders).where(and(eq(orders.id,i.orderId),eq(orders.organizationId,a.organizationId)));if(!(await(tx?q.for('update'):q)).length)throw new StaffOperationError(404,'Order not found');},
+      effects:[clear?'Remove the override and recalculate billing readiness.':'Set billing ready, record the note, actor and timestamp.'],
+      async preview(a,i,tx){const decision=await readOrderBillingDecision({organizationId:a.organizationId,orderId:i.orderId,executor:tx},clear);if(!decision)throw new StaffOperationError(404,'Order not found');const details={...i,before:decision.order,after:clear?decision.target:'ready'};return {details,revision:fingerprint(details),summary:clear?'Clear billing-ready override':'Set billing-ready override'};},
+      async execute(a,i,tx){const now=sql`now()`;await tx.update(orders).set(clear?{billingReadyOverride:false,billingReadyOverrideAt:null,billingReadyOverrideNote:null,billingReadyOverrideByUserId:null,updatedAt:now}:{billingStatus:'ready',billingReadyAt:now,billingReadyOverride:true,billingReadyOverrideNote:'note' in i&&typeof i.note==='string'?i.note:null,billingReadyOverrideAt:now,billingReadyOverrideByUserId:a.userId,updatedAt:now}).where(and(eq(orders.id,i.orderId),eq(orders.organizationId,a.organizationId)));if(clear)await recomputeOrderBillingStatus({organizationId:a.organizationId,orderId:i.orderId,executor:tx});return {orderId:i.orderId};},
+    });
+  }
+  operations.register(billingOverride(false));
+  operations.register(billingOverride(true));
   app.post("/api/orders/:id/billing-ready-override", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
-      const userId = getUserId(req.user);
       const orderId = req.params.id;
       const note = typeof req.body?.note === "string" ? req.body.note : null;
-
-      const now = new Date();
-
-      await db
-        .update(orders)
-        .set({ billingStatus: "ready", billingReadyAt: now, billingReadyOverride: true, billingReadyOverrideNote: note, billingReadyOverrideAt: now, billingReadyOverrideByUserId: userId || null, updatedAt: sql`now()` as any } as any)
-        .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)));
+      await db.transaction(tx=>operations.execute('orders.setBillingReadyOverride',staffActorFromRequest(req),{orderId,note},tx));
 
       res.json({ success: true });
     } catch (error: any) {
       console.error("Error setting billing override:", error);
-      res.status(500).json({ error: error.message || "Failed to set override" });
+      res.status(error.status||500).json({ error: error.message || "Failed to set override" });
     }
   });
 
@@ -3606,17 +2345,12 @@ export async function registerMvpInvoicingRoutes(
 
       const orderId = req.params.id;
 
-      await db
-        .update(orders)
-        .set({ billingReadyOverride: false, billingReadyOverrideNote: null, billingReadyOverrideAt: null, billingReadyOverrideByUserId: null, updatedAt: sql`now()` as any } as any)
-        .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId)));
-
-      await recomputeOrderBillingStatus({ organizationId, orderId });
+      await db.transaction(tx=>operations.execute('orders.clearBillingReadyOverride',staffActorFromRequest(req),{orderId},tx));
 
       res.json({ success: true });
     } catch (error: any) {
       console.error("Error clearing billing override:", error);
-      res.status(500).json({ error: error.message || "Failed to clear override" });
+      res.status(error.status||500).json({ error: error.message || "Failed to clear override" });
     }
   });
 
@@ -3647,10 +2381,11 @@ export async function registerMvpInvoicingRoutes(
       const amountCents = Math.round(Number(amount) * 100);
       const idempotencyKey = String(req.headers['idempotency-key'] || req.body?.idempotencyKey || '').trim();
       if (!idempotencyKey) return res.status(400).json({ error: 'Idempotency-Key header is required', code: 'IDEMPOTENCY_KEY_REQUIRED' });
-      const result = await canonicalPaymentOperations.recordManualPayment({ organizationId, actorUserId: userId, invoiceId, amountCents, method: canonicalMethod, notes, idempotencyKey: `ui:${idempotencyKey}`, source: 'ui' });
-      res.json({ success: true, data: result.payment });
+      const payment = await postManual(req, { invoiceId, amountCents, method: canonicalMethod, notes, idempotencyKey });
+      res.json({ success: true, data: payment });
     } catch (error: any) {
       console.error('Error applying payment:', error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       res.status(500).json({ error: error.message || 'Failed to apply payment' });
     }
   });
@@ -3667,16 +2402,12 @@ export async function registerMvpInvoicingRoutes(
       const paymentRows = await db.select().from(payments).where(and(eq(payments.id, paymentId), eq(payments.organizationId, organizationId)));
       const payment = paymentRows[0];
       if (!payment) return res.status(404).json({ error: 'Payment not found' });
-      const result = await voidManualPaymentCanonical({
-        organizationId,
-        invoiceId: payment.invoiceId,
-        paymentId,
-        userId,
-      });
+      const result = await withOperationalEventScope(() => db.transaction(tx => operations.execute(voidManualPaymentOperation.id, staffActorFromRequest(req), { invoiceId: payment.invoiceId, paymentId }, tx)), { origin: 'staff' });
       res.json({ success: true, data: result });
     } catch (error: any) {
       const code = error?.code;
       if (code === 'PAYMENT_VOID_NOT_ALLOWED') return res.status(400).json({ error: error.message, code });
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       if (code === 'INVOICE_NOT_FOUND' || code === 'PAYMENT_NOT_FOUND') return res.status(404).json({ error: error.message, code });
       console.error('Error voiding legacy payment deletion:', error);
       res.status(500).json({ error: error.message || 'Failed to void payment' });
@@ -3689,15 +2420,16 @@ export async function registerMvpInvoicingRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
 
-      const parsed = updateInvoiceReminderSettingsSchema.safeParse(req.body);
+      const parsed = reminderInput.safeParse(req.body);
       if (!parsed.success) {
         return res.status(400).json({ success: false, error: "Invalid settings payload", details: parsed.error.flatten() });
       }
 
-      const updated = await upsertInvoiceReminderSettingsForOrg(organizationId, parsed.data);
+      const updated = await db.transaction(tx => operations.execute('invoices.replaceReminderSettings', staffActorFromRequest(req), parsed.data, tx));
       return res.json({ success: true, data: updated });
     } catch (error) {
       console.error("Error saving reminder settings:", error);
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, error: error.message });
       return res.status(500).json({ success: false, error: "Failed to save reminder settings" });
     }
   });
@@ -3721,11 +2453,12 @@ export async function registerMvpInvoicingRoutes(
 
       console.log(`[InvoiceReminders] Manual run triggered by user ${getUserId(req.user)} for org ${organizationId}`);
 
-      const summary = await runInvoiceReminderJob(new Date(), undefined, organizationId);
-      return res.json({ success: true, data: summary });
+      const summary = await db.transaction(tx=>operations.execute(queueReminderRun.id,staffActorFromRequest(req),{},tx));
+      if ((summary as { queued?: number }).queued) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
+      return res.status(202).json({ success: true, data: summary });
     } catch (error: any) {
       console.error("Error running reminder job:", error);
-      return res.status(500).json({ success: false, error: "Reminder job failed", details: error?.message });
+      return res.status(error.status||error.statusCode||500).json({ success: false, error: "Reminder job failed", details: error?.message });
     }
   });
 
@@ -3747,27 +2480,12 @@ export async function registerMvpInvoicingRoutes(
 
       console.log(`[SendReminder] User ${userId} sending manual reminder for invoice ${invoiceId} org ${organizationId}`);
 
-      const result = await sendManualInvoiceReminder({
-        invoiceId,
-        organizationId,
-        userId,
-        userName,
-      });
-
-      if (!result.success) {
-        // Return 409 for idempotency blocks or business-rule blocks; 400 for other failures
-        const status = result.message?.includes('recently sent') ? 409 : 400;
-        return res.status(status).json({ success: false, error: result.message });
-      }
-
-      return res.json({
-        success: true,
-        lastReminderSentAt: result.lastReminderSentAt,
-        reminderCount: result.reminderCount,
-      });
+      const data=await db.transaction(tx=>operations.execute(queueReminder.id,staffActorFromRequest(req),{invoiceId},tx));
+      if ((data as { queued?: number }).queued) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
+      return res.status(202).json({success:true,data,message:'Reminder queued for delivery'});
     } catch (error: any) {
       console.error("[SendReminder] Unexpected error:", error);
-      return res.status(500).json({ success: false, error: "Failed to send reminder" });
+      return res.status(error.status||error.statusCode||500).json({ success: false, error: error.message||'Failed to queue reminder' });
     }
   });
 
@@ -3775,12 +2493,8 @@ export async function registerMvpInvoicingRoutes(
   // GET /api/invoices/:id/reminder-history
   // Returns all reminder log entries for an invoice (sent + failed), newest first.
   // ---------------------------------------------------------------------------
-  app.get("/api/invoices/:id/reminder-history", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-
-      const invoiceId = req.params.id;
+  operations.register(defineStaffRead({ ...staffInvoiceRead, id:'invoices.reminderHistory', description:'Read the last 50 reminder delivery attempts for this invoice.',
+    transports:[{method:'GET',path:'/api/invoices/:id/reminder-history'}], async read({organizationId},{invoiceId}) {
 
       // Verify the invoice belongs to this org
       const [inv] = await db
@@ -3789,7 +2503,7 @@ export async function registerMvpInvoicingRoutes(
         .where(and(eq(invoices.id, invoiceId), eq(invoices.organizationId, organizationId)))
         .limit(1);
 
-      if (!inv) return res.status(404).json({ success: false, error: "Invoice not found" });
+      if (!inv) throw new StaffOperationError(404,'Invoice not found');
 
       const logs = await db
         .select({
@@ -3811,10 +2525,15 @@ export async function registerMvpInvoicingRoutes(
         .orderBy(desc(invoiceReminderLogs.sentAt))
         .limit(50);
 
-      return res.json({ success: true, data: logs });
+      return logs;
+    },
+  }));
+  app.get("/api/invoices/:id/reminder-history", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      return res.json({success:true, data:await operations.read('invoices.reminderHistory',staffActorFromRequest(req),{invoiceId:req.params.id})});
     } catch (error: any) {
       console.error("[ReminderHistory] Error:", error);
-      return res.status(500).json({ success: false, error: "Failed to fetch reminder history" });
+      return res.status(error instanceof StaffOperationError ? error.status : 500).json({ success: false, error: error instanceof StaffOperationError ? error.message : 'Failed to fetch reminder history' });
     }
   });
 }

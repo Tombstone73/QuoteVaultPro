@@ -3,7 +3,7 @@ import { AssistantOrchestrationService } from "../services/assistant/orchestrati
 import { deepSeekFunctionParameters } from "../services/ai/providers/configuredProvider";
 import { getCanonicalCapabilityForCommand } from "../services/assistant/canonicalCapabilityRegistry";
 import { capabilityInventory } from "../services/assistant/capabilityInventory";
-import { AssistantOperatorRuntime } from "../services/assistant/operatorRuntime";
+import { CleanAssistantOperatorRuntime } from "../services/assistant/cleanOperatorRuntime";
 
 const freshness = "2026-10-12T00:00:00.000Z";
 const context = {
@@ -53,7 +53,7 @@ describe("provider discovery to policy-enforced V1 execution", () => {
 
   it("passes trusted actor grants into discovery on every iterative runtime decision", async () => {
     const catalog = jest.fn((trusted: any) => service.catalog(trusted));
-    const runtime = new AssistantOperatorRuntime({
+    const runtime = new CleanAssistantOperatorRuntime({
       decide: async ({ toolCatalog, observations }) => {
         expect(toolCatalog.map(tool => tool.name)).not.toContain("products.get_pricing");
         return observations.length === 0

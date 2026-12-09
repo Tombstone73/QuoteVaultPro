@@ -16,14 +16,14 @@
  */
 
 import type { Express } from "express";
-import { storage } from "../storage";
-import { getDashboardSummary, getLowInventoryDashboardItems } from "../services/dashboardSummaryService";
+import { db as mediaDb } from '../db';
+import { staffActorFromRequest as mediaActor, staffOperationsFor as mediaRegistry } from '../operations';
+import { mediaUploads, nativeBrowserData, registerMediaOperations } from '../operations/storageMedia';
+import { dashboardSummary, lowInventory, workValue } from '../operations/dashboard';
+import { staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
 import { getAppEnv, getCookieDomain, getPublicWebOrigin } from "../lib/appRuntimeConfig";
-import { getRuntimeEnvironmentSummary } from "../lib/runtimeEnvironment";
+import { readSystemEnvironment, readSystemStatus, systemEnvironment, systemStatus } from '../operations/systemRuntime';
 import { getRequestOrganizationId } from "../tenantContext";
-import { canReadWorkValue } from "@shared/workValueAccess";
-import { getWorkValuePage } from "../services/workValueService";
-import type { WorkValueDuePreset, WorkValueStatus } from "../lib/workValueProjection";
 
 function getUserId(user: any): string | undefined {
   return user?.claims?.sub || user?.id;
@@ -38,7 +38,12 @@ export function registerSystemRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, isAdmin } = middleware;
-  const canReadFinance = (req: any) => canReadWorkValue(req.orgRole);
+  const operations = staffOperationsFor(app);
+  operations.register(dashboardSummary);
+  operations.register(workValue);
+  operations.register(lowInventory);
+  operations.register(systemStatus);
+  operations.register(systemEnvironment);
 
   // Health check endpoint (no auth required)
   app.get('/api/health', (req, res) => {
@@ -55,49 +60,29 @@ export function registerSystemRoutes(
   // Dashboard summary (KPI cards only, org-scoped)
   app.get('/api/dashboard/summary', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        return res.status(500).json({ success: false, message: 'Missing organization context' });
-      }
-
-      const data = await getDashboardSummary(organizationId, new Date(), { canReadFinance: canReadFinance(req) });
+      const data = await operations.read('reports.dashboard.summary', staffActorFromRequest(req), {});
       return res.json({ success: true, data, message: 'Dashboard summary fetched' });
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
       console.error('[DashboardSummary:GET] failed:', error);
       return res.status(500).json({ success: false, message: 'Failed to fetch dashboard summary' });
     }
   });
 
   app.get('/api/dashboard/work-value', isAuthenticated, tenantContext, async (req: any, res) => {
-    if (!canReadFinance(req)) return res.status(403).json({ success: false, message: 'Financial access required' });
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) return res.status(500).json({ success: false, message: 'Missing organization context' });
-    const one = (value: unknown) => typeof value === 'string' ? value.trim() : '';
-    const status = one(req.query.status) || 'active_production';
-    const duePreset = one(req.query.duePreset) || 'all';
-    const dateFrom = one(req.query.dateFrom);
-    const dateTo = one(req.query.dateTo);
-    const validDay = (value: string) => {
-      if (!value) return true;
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-      const date = new Date(`${value}T00:00:00Z`);
-      return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
-    };
-    const requestedPage = Number(one(req.query.page) || '1');
-    if (!(['active_production', 'new', 'in_production', 'complete_not_sent'] as string[]).includes(status)
-      || !(['all', 'today', 'tomorrow', 'this_week', 'overdue', 'custom'] as string[]).includes(duePreset)
-      || !Number.isSafeInteger(requestedPage) || requestedPage < 1 || requestedPage > 100000
-      || !validDay(dateFrom) || !validDay(dateTo) || (dateFrom && dateTo && dateFrom > dateTo)
-      || one(req.query.search).length > 200) return res.status(400).json({ success: false, message: 'Invalid Work Value filters' });
+    const one = (value: unknown) => typeof value === 'string' ? value.trim() || undefined : undefined;
     try {
-      const data = await getWorkValuePage(organizationId, {
-        status: status as WorkValueStatus, duePreset: duePreset as WorkValueDuePreset,
-        customerId: one(req.query.customerId) || undefined,
-        dateFrom: dateFrom || undefined, dateTo: dateTo || undefined,
-        search: one(req.query.search) || undefined, page: requestedPage,
+      const data = await operations.read('reports.dashboard.work_value', staffActorFromRequest(req), {
+        status: one(req.query.status), duePreset: one(req.query.duePreset), customerId: one(req.query.customerId),
+        dateFrom: one(req.query.dateFrom), dateTo: one(req.query.dateTo), search: one(req.query.search), page: Number(one(req.query.page) ?? 1),
+        sortBy: one(req.query.sortBy), limit: req.query.limit === undefined ? undefined : Number(one(req.query.limit)),
       });
       return res.json({ success: true, data });
     } catch (error) {
+      if (error instanceof StaffOperationError) {
+        if (error.status === 404) return res.status(403).json({ success: false, message: 'Financial access required' });
+        return res.status(error.status).json({ success: false, message: error.status === 400 ? 'Invalid Work Value filters' : error.message });
+      }
       console.error('[WorkValue:GET] failed:', error);
       return res.status(500).json({ success: false, message: 'Failed to fetch Work Value' });
     }
@@ -105,25 +90,22 @@ export function registerSystemRoutes(
 
   app.get('/api/dashboard/low-inventory', isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        return res.status(500).json({ success: false, message: 'Missing organization context' });
-      }
-
-      const limit = Number(req.query?.limit ?? 25);
-      const items = await getLowInventoryDashboardItems(organizationId, limit);
-      return res.json({ success: true, data: { items }, message: 'Low inventory details fetched' });
+      const data = await operations.read('reports.dashboard.low_inventory', staffActorFromRequest(req), { limit: Number(req.query?.limit) || 25 });
+      return res.json({ success: true, data, message: 'Low inventory details fetched' });
     } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
       console.error('[DashboardLowInventory:GET] failed:', error);
       return res.status(500).json({ success: false, message: 'Failed to fetch low inventory details' });
     }
   });
 
+  const media = mediaRegistry(app);
+  registerMediaOperations(media);
   app.get("/api/media", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-      const assets = await storage.getAllMediaAssets(organizationId);
+      const assets = nativeBrowserData(await media.read('media.list',mediaActor(req),{}));
       res.json(assets);
     } catch (error) {
       console.error("Error fetching media assets:", error);
@@ -141,14 +123,10 @@ export function registerSystemRoutes(
         return res.status(400).json({ message: "filename, url, fileSize, and mimeType are required" });
       }
 
-      const userId = getUserId(req.user);
-      const asset = await storage.createMediaAsset(organizationId, {
-        filename,
-        url,
-        uploadedBy: userId!,
-        fileSize,
-        mimeType,
-      });
+      const actor = mediaActor(req);
+      const capture = mediaUploads.capture(actor,{filename,url,fileSize,mimeType});
+      if (req.get('X-Native-Input-Mode') === 'capture') return res.set('Cache-Control','no-store').json({success:true,data:capture});
+      const asset = nativeBrowserData(await mediaDb.transaction(tx => media.execute('media.create',actor,capture,tx)));
 
       res.json(asset);
     } catch (error) {
@@ -162,7 +140,7 @@ export function registerSystemRoutes(
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
       const { id } = req.params;
-      await storage.deleteMediaAsset(organizationId, id);
+      await mediaDb.transaction(tx => media.execute('media.delete',mediaActor(req),{id},tx));
       res.json({ success: true });
     } catch (error) {
       console.error("Error deleting media asset:", error);
@@ -176,14 +154,7 @@ export function registerSystemRoutes(
    */
   app.get('/api/system/status', isAuthenticated, async (req: any, res) => {
     try {
-      const { isThumbnailGenerationEnabled } = await import('../services/thumbnailGenerator');
-      res.json({
-        thumbnailsEnabled: isThumbnailGenerationEnabled(),
-        environment: getRuntimeEnvironmentSummary({
-          requestHost: req.get("host") ?? null,
-          requestOrigin: req.get("origin") ?? null,
-        }),
-      });
+      res.json(await readSystemStatus({ requestHost: req.get('host') ?? null, requestOrigin: req.get('origin') ?? null }));
     } catch (error: any) {
       console.error('[System Status] Error:', error);
       res.status(500).json({ error: 'Failed to get system status' });
@@ -198,7 +169,7 @@ export function registerSystemRoutes(
     try {
       res.json({
         success: true,
-        data: getRuntimeEnvironmentSummary({
+        data: readSystemEnvironment({
           requestHost: req.get("host") ?? null,
           requestOrigin: req.get("origin") ?? null,
         }),

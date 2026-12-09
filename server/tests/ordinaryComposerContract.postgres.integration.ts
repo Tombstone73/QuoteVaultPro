@@ -1,0 +1,1067 @@
+// HTTP integration contracts with a scripted decision provider, not autonomous model tests.
+import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import express from 'express';
+import request from 'supertest';
+import { PDFDocument, StandardFonts } from 'pdf-lib';
+import { and, eq } from 'drizzle-orm';
+import * as s from '@shared/schema';
+import { db, pool } from '../db';
+import { staffOperationsFor } from '../operations';
+import { defineStaffRead, StaffOperationError } from '../operations';
+import { z } from 'zod';
+import { registerAssistantRoutes } from '../routes/assistant.routes';
+import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
+import { registerAiReportsRoutes } from '../routes/aiReports.routes';
+import { registerAiFoundationRoutes } from '../routes/aiFoundation.routes';
+import { registerAccountsReceivableReportRoutes } from '../routes/accountsReceivableReport.routes';
+import { registerProcurementRoutes } from '../routes/procurement.routes';
+import { registerOrderRoutes } from '../routes/orders.routes';
+import { registerSystemRoutes } from '../routes/system.routes';
+import { registerProductionJobsRoutes } from '../routes/productionJobs.routes';
+import { registerFulfillmentRoutes } from '../routes/fulfillment.routes';
+import { registerSearchRoutes } from '../routes/search.routes';
+import { registerTimelineRoutes } from '../routes/timeline.routes';
+import { registerCustomerRoutes } from '../routes/customers.routes';
+import { registerCustomerRelationsRoutes } from '../routes/customerRelations.routes';
+import { registerCustomerStatementRoutes } from '../routes/customerStatements.routes';
+import { registerJobsRoutes } from '../routes/jobs.routes';
+import { registerCatalogSettingsRoutes } from '../routes/catalogSettings.routes';
+import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
+import { AssistantService } from '../services/assistant/assistantService';
+import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
+import { DrizzleAssistantRepository } from '../storage/assistant.repo';
+import { tenantContext } from '../tenantContext';
+
+const org = randomUUID(), other = randomUUID(), actor = randomUUID(), secondActor = randomUUID();
+const app = express();
+app.use(express.json());
+const auth: express.RequestHandler = (req, res, next) => {
+  const session=req.header('x-test-session');
+  if (session !== actor && session !== secondActor) { res.sendStatus(401); return; }
+  Object.assign(req, { user: { id: session, accountType: 'INTERNAL_USER' } }); next();
+};
+const manager: express.RequestHandler = (req, res, next) => { if (req.orgRole === 'admin') next(); else res.sendStatus(403); };
+const guards = { isAuthenticated: auth, tenantContext, isAdmin: manager, isAdminOrOwner: manager };
+const signed = (tenant: string = org) => ({ 'x-test-session': actor, 'x-organization-id': tenant });
+const context = { contextVersion: 'v1', route: '/', pageTitle: 'Workspace', capturedAt: new Date().toISOString(), unsavedChanges: false };
+type Decide = AssistantOperatorDecisionProvider['decide'];
+const dispatch = (operation: string, args: Record<string, unknown>) => ({ kind: 'call_tools' as const, calls: [{ toolName: 'application.dispatch', arguments: { operation, arguments: args } }] });
+let decide: Decide;
+
+beforeAll(async () => {
+  await db.insert(s.organizations).values([org, other].map(id => ({ id, slug: id, name: 'Composer contract' })));
+  await db.insert(s.users).values([actor,secondActor].map(id=>({ id, email: `${id}@example.invalid` })));
+  await db.insert(s.userOrganizations).values([...([org, other].map(organizationId => ({ organizationId, userId: actor, role: 'admin' as const }))),{organizationId:org,userId:secondActor,role:'member' as const}]);
+  await db.insert(s.organizationAiSettings).values([org, other].map(orgId => ({ orgId, isEnabled: true, assistantEnabled: true })));
+  registerAiReportsRoutes(app, guards);
+  registerAiFoundationRoutes(app, { ...guards, requireOrgOwnerAdmin: manager });
+  registerAccountsReceivableReportRoutes(app, guards);
+  registerProcurementRoutes(app, guards, async () => { throw Error('Unexpected email'); });
+  registerSystemRoutes(app, guards);
+  registerProductionJobsRoutes(app, { ...guards, assertInternalUser: req => req.user?.accountType === 'INTERNAL_USER' });
+  await registerOrderRoutes(app, guards);
+  registerFulfillmentRoutes(app, {...guards, requireOrgOwnerAdmin:manager});
+  registerSearchRoutes(app, guards);
+  registerTimelineRoutes(app, {...guards,isOwner:(req:express.Request,res:express.Response,next:express.NextFunction)=>req.orgRole==='owner'?next():res.sendStatus(403)});
+  registerCustomerRoutes(app, guards);
+  registerCustomerStatementRoutes(app, guards);
+  registerCustomerRelationsRoutes(app, guards);
+  registerJobsRoutes(app, {...guards,requireOrgOwnerAdmin:manager,assertInternalUser:req=>req.user?.accountType==='INTERNAL_USER'});
+  registerCatalogSettingsRoutes(app, {...guards,requireOrgOwnerAdmin:manager});
+  const repository = new DrizzleAssistantRepository();
+  const service = new AssistantService(repository, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
+    () => ({ decide: input => decide(input) }), { resolveProvider: async () => ({ enabled: true, model: 'scripted', provider: 'openai' }) } as never, staffOperationsFor(app));
+  registerAssistantRoutes(app, guards, { service, repository });
+  registerAssistantExecutionRoutes(app, guards);
+});
+afterAll(() => pool.end());
+
+test('ordinary composer keeps a newly mounted native read after reload and retry', async () => {
+  const operation='fixture.native_first_display';
+  staffOperationsFor(app).register(defineStaffRead({id:operation,description:'Read current organization label',
+    input:z.object({}).strict(),transports:[{method:'GET',path:'/api/fixture/native-first-display'}],
+    available:()=>true,authorize:()=>{},
+    read:async a=>({name:(await db.select({name:s.organizations.name}).from(s.organizations).where(eq(s.organizations.id,a.organizationId)))[0]?.name})}));
+  decide=async({observations})=>observations.length
+    ? {kind:'complete',response:'The current organization is Composer contract.'}
+    : {kind:'call_tools',calls:[
+      {toolName:'application.dispatch',arguments:{operation,arguments:{unexpected:true}}},
+      {toolName:'application.dispatch',arguments:{operation,arguments:{}}},
+    ]};
+  const url=await conversation(),clientRequestId=randomUUID();
+  const first=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'What organization is this?',clientRequestId}).expect(201);
+  expect(first.body.data.message.content).toContain('Composer contract');
+  expect(first.body.data.message.historyWithheld).toBeUndefined();
+  const refreshed=await request(app).get(url).set(signed()).expect(200);
+  expect(refreshed.body.data.messages.at(-1).content).toBe(first.body.data.message.content);
+  const retry=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'What organization is this?',clientRequestId}).expect(201);
+  expect(retry.body.data.message.content).toBe(first.body.data.message.content);
+  await request(app).get(url).set(signed(other)).expect(404);
+  await request(app).get(url).set({'x-test-session':secondActor,'x-organization-id':org}).expect(404);
+});
+
+test('initial native catalog supports direct dispatch and optional discovery and inspection', async () => {
+  const registry=staffOperationsFor(app), operation='fixture.catalog_live_registration', hidden='fixture.catalog_hidden';
+  registry.register(defineStaffRead({id:operation,description:'Read a native fixture label',input:z.object({label:z.string()}).strict(),
+    transports:[{method:'GET',path:'/api/fixture/catalog-live-registration'}],available:()=>true,authorize:()=>{},read:async(_actor,input)=>({label:input.label})}));
+  registry.register(defineStaffRead({id:hidden,description:'Hidden native fixture',input:z.object({}).strict(),
+    transports:[{method:'GET',path:'/api/fixture/catalog-hidden'}],available:()=>false,authorize:()=>{},read:async()=>({hidden:true})}));
+  decide=async input=>{
+    if(input.step===1) {
+      expect(input.operationCatalog).toContainEqual(expect.objectContaining({id:operation,kind:'read',input:'label:string'}));
+      expect(input.operationCatalog?.map(op=>op.id)).not.toContain(hidden);
+      return dispatch(operation,{label:'Direct native result'});
+    }
+    if(input.step===2) {
+      expect(input.observations.at(-1)?.result?.data).toEqual({label:'Direct native result'});
+      return {kind:'call_tools',calls:[{toolName:'application.discover',arguments:{query:operation}}]};
+    }
+    if(input.step===3) {
+      expect(input.observations.at(-1)?.result?.data).toMatchObject({operations:[{name:operation}]});
+      return {kind:'call_tools',calls:[{toolName:'application.inspect',arguments:{operation}}]};
+    }
+    expect(input.observations.at(-1)?.result?.data).toMatchObject({name:operation,inputSchema:{required:['label']}});
+    return {kind:'complete',response:'Direct native result.'};
+  };
+  const url=await conversation();
+  expect((await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Read fixture',clientRequestId:randomUUID()}).expect(201)).body.data.message.content).toBe('Direct native result.');
+  const membership=and(eq(s.userOrganizations.organizationId,org),eq(s.userOrganizations.userId,actor));
+  const sizes:Record<string,number>={};
+  try {
+    for(const role of ['owner','member'] as const) {
+      await db.update(s.userOrganizations).set({role}).where(membership);
+      decide=async input=>{ sizes[role]=input.operationCatalog?.length??0; return {kind:'complete',response:'Catalog counted.'}; };
+      const scoped=await conversation();
+      await request(app).post(`${scoped}/turns`).set(signed()).send({context,message:'Count available operations',clientRequestId:randomUUID()}).expect(201);
+    }
+  } finally { await db.update(s.userOrganizations).set({role:'admin'}).where(membership); }
+  expect(sizes.owner).toBeGreaterThan(sizes.member);
+  expect(sizes.member).toBeGreaterThan(0);
+  console.info('[CATALOG_SIZE]',sizes);
+});
+
+test('ordinary composer gets no denied finance data and explains the limitation', async () => {
+  const denied='fixture.denied_receivables', allowed='fixture.allowed_customer';
+  staffOperationsFor(app).register(defineStaffRead({id:denied,description:'Restricted balance',input:z.object({}).strict(),
+    transports:[{method:'GET',path:'/api/fixture/denied-receivables'}],available:()=>true,
+    authorize:()=>{throw new StaffOperationError(403,'Finance access denied');},read:async()=>({pastDueCents:10000})}));
+  staffOperationsFor(app).register(defineStaffRead({id:allowed,description:'Customer label',input:z.object({}).strict(),
+    transports:[{method:'GET',path:'/api/fixture/allowed-customer'}],available:()=>true,authorize:()=>{},read:async()=>({name:'Allowed customer'})}));
+  decide=async({observations})=>observations.length
+    ? (expect(observations[0]).toMatchObject({status:'permission_denied'}),
+      expect(JSON.stringify(observations)).not.toContain('pastDueCents'),
+      {kind:'complete',response:'I can identify Allowed customer, but I cannot access their receivables.'})
+    : {kind:'call_tools',calls:[
+      {toolName:'application.dispatch',arguments:{operation:denied,arguments:{}}},
+      {toolName:'application.dispatch',arguments:{operation:allowed,arguments:{}}},
+    ]};
+  const url=await conversation();
+  const first=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Are they current?',clientRequestId:randomUUID()}).expect(201);
+  expect(first.body.data.message.content).toContain('cannot access their receivables');
+  expect(first.body.data.message.content).not.toContain('$100');
+});
+
+test('ordinary composer keeps an Active customer and overdue statement answer as owned history', async () => {
+  const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Brainstorm Print fixture',status:'active'}).returning();
+  await db.insert(s.invoices).values({organizationId:org,customerId:customer.id,invoiceNumber:88001,
+    displayNumber:'AR-BRAINSTORM-FIXTURE',createdByUserId:actor,accountingApprovedAt:new Date(),
+    accountingApprovedVersion:1,invoiceVersion:1,status:'billed',total:'31.58',totalCents:3158,
+    balanceDue:'31.58',dueDate:new Date('2020-02-01')});
+  const native=(await request(app).get(`/api/customers/${customer.id}/current-statement`).set(signed()).expect(200)).body.data;
+  expect(native.summary.amountDueCents).toBeGreaterThan(0);
+  expect(native.openItems.some((item:{agingBucket:string})=>item.agingBucket!=='current')).toBe(true);
+  const url=await conversation();
+  decide=async({observations})=>observations.length
+    ? (expect(observations[0].result?.data).toMatchObject({customers:[expect.objectContaining({id:customer.id,status:'active'})]}),
+      {kind:'complete',response:'Brainstorm Print fixture account status is Active.'})
+    : dispatch('customers.list',{view:'summary',search:'Brainstorm Print fixture'});
+  const send=(message:string)=>request(app).post(`${url}/turns`).set(signed()).send({context,message,clientRequestId:randomUUID()}).expect(201);
+  const first=await send("What's the account status for Brainstorm Print fixture?");
+  expect(first.body.data.message.content).toContain('Active');
+  let calls=0;
+  decide=async({observations,conversationMessages})=>{
+    expect(JSON.stringify(conversationMessages)).toContain('Brainstorm Print fixture account status is Active.');
+    if (calls++===0) return dispatch('statements.current',{customerId:47});
+    if (calls===2) {
+      expect(observations[0]).toMatchObject({status:'rejected'});
+      expect(observations[0].result).toBeUndefined();
+      return dispatch('statements.current',{customerId:customer.id});
+    }
+    expect(observations.at(-1)?.result?.data).toMatchObject({summary:native.summary});
+    return {kind:'complete',response:`They have $${(native.summary.amountDueCents/100).toFixed(2)} outstanding, including past-due invoices. The Active customer status does not mean current on payments.`};
+  };
+  const second=await send('Are they current on what they owe?');
+  const answer=second.body.data.message.content;
+  expect(answer).toContain('past-due');
+  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(answer);
+  await db.update(s.invoices).set({balanceDue:'0.00'}).where(eq(s.invoices.customerId,customer.id));
+  await db.update(s.customers).set({organizationId:other}).where(eq(s.customers.id,customer.id));
+  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(answer);
+  await request(app).get(url).set(signed(other)).expect(404);
+  decide=async({observations,conversationMessages})=>{
+    expect(JSON.stringify(conversationMessages)).toContain(answer);
+    return observations.length?{kind:'complete',response:'I cannot access a current statement for that customer now.'}:dispatch('statements.current',{customerId:customer.id});
+  };
+  expect((await send("What are today's figures?")).body.data.message.content).toContain('cannot access');
+});
+
+test('Orders list gives ordinary chat the same status pill and production summary as native HTTP', async () => {
+  const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Status contract buyer'}).returning();
+  const orderNumber=String(70000+Math.floor(Math.random()*10000));
+  const [order]=await db.insert(s.orders).values({organizationId:org,customerId:customer.id,createdByUserId:actor,orderNumber,statusPillValue:'New'}).returning();
+  const args={search:orderNumber,page:1,pageSize:25};
+  const native=await request(app).get('/api/orders').set(signed()).query(args).expect(200);
+  const row=native.body.items.find((item:any)=>item.id===order.id);
+  expect(row).toMatchObject({statusPillValue:'New',productionSummary:{status:expect.any(String),stationLabel:expect.any(String)}});
+  decide=async({observations})=>observations.length
+    ? (expect(observations.at(-1)?.result?.data).toMatchObject({items:[expect.objectContaining({id:order.id,
+        statusPillValue:row.statusPillValue,productionSummary:row.productionSummary})]}),
+      {kind:'complete',response:`Order ${orderNumber} is ${row.statusPillValue}; production is ${row.productionSummary.status} / ${row.productionSummary.stationLabel}.`})
+    : dispatch('orders.list',args);
+  const url=await conversation();
+  const first=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Give the current order and production status.',clientRequestId:randomUUID()}).expect(201);
+  expect(first.body.data.message.content).toContain(`${row.productionSummary.status} / ${row.productionSummary.stationLabel}`);
+});
+
+test('ordinary chat preserves a job stage answer across edits and deletion',async()=>{
+  const prior=process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET='disposable-composer-job-stage-history';
+  try {
+    const [stage]=await db.insert(s.jobStatuses).values({organizationId:org,key:randomUUID(),label:'Fixture stage before',position:4}).returning();
+    const url=await conversation();
+    const send=(message:string)=>request(app).post(`${url}/turns`).set(signed()).send({context,message,clientRequestId:randomUUID()}).expect(201);
+    const reload=()=>request(app).get(url).set(signed()).expect(200);
+    decide=async({observations})=>observations.length?{kind:'complete',response:'The stage is Fixture stage before.'}:dispatch('jobs.statuses.list',{});
+    expect((await send('Which job stage is in the fixture?')).body.data.message.content).toBe('The stage is Fixture stage before.');
+    expect((await reload()).text).toContain('The stage is Fixture stage before.');
+    await db.update(s.jobStatuses).set({label:'Fixture stage after'}).where(eq(s.jobStatuses.id,stage.id));
+    expect((await reload()).text).toContain('The stage is Fixture stage before.');
+    decide=async({observations,conversationMessages})=>{
+      expect(JSON.stringify(conversationMessages)).toContain('The stage is Fixture stage before.');
+      return observations.length?{kind:'complete',response:'The current stage is Fixture stage after.'}:dispatch('jobs.statuses.list',{});
+    };
+    expect((await send('What is its current label?')).body.data.message.content).toBe('The current stage is Fixture stage after.');
+    await db.delete(s.jobStatuses).where(eq(s.jobStatuses.id,stage.id));
+    const denied=await reload();
+    expect(denied.text).toMatch(/Fixture stage before|Fixture stage after/);
+    decide=async input=>{
+      expect(JSON.stringify(input.conversationMessages)).toMatch(/Fixture stage before|Fixture stage after/);
+      return input.observations.length?{kind:'complete',response:'Independent settings read succeeded.'}:dispatch('ai.settings',{});
+    };
+    expect((await send('Check the AI settings independently')).body.data.message.content).toBe('Independent settings read succeeded.');
+    expect((await reload()).text).toContain('Independent settings read succeeded.');
+  } finally {if(prior===undefined) delete process.env.SESSION_SECRET; else process.env.SESSION_SECRET=prior;}
+});
+
+test('Orders chat can reopen global search and full detail, and a status follow-up can independently reopen an empty owner audit read', async()=>{
+  const secret=process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET='disposable-global-search-receipt';
+  const membership=and(eq(s.userOrganizations.organizationId,org),eq(s.userOrganizations.userId,actor));
+  try {
+    await db.update(s.userOrganizations).set({role:'owner'}).where(membership);
+    const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Fixture Print 1758',status:'active'}).returning();
+    const url=await conversation();
+    const send=(message:string)=>request(app).post(`${url}/turns`).set(signed()).send({context:{...context,route:'/orders',pageTitle:'Orders'},message,clientRequestId:randomUUID()}).expect(201);
+    const reload=()=>request(app).get(url).set(signed()).expect(200);
+    const answer='Fixture Print 1758 is active.';
+    decide=async({observations,pageContext})=>{
+      expect(pageContext?.route).toBe('/orders');
+      if(!observations.length) return dispatch('search.global',{query:customer.companyName});
+      if(observations.length===1){
+        expect(observations[0].result?.data).toMatchObject({customers:[{id:customer.id,title:customer.companyName}]});
+        return dispatch('customers.detail',{customerId:customer.id});
+      }
+      expect(observations[1].result?.data).toMatchObject({companyName:customer.companyName,status:'active',creditTransactions:[]});
+      return {kind:'complete',response:answer};
+    };
+    expect((await send('Check the customer on file')).body.data.message.content).toBe(answer);
+    expect((await reload()).body.data.messages.at(-1).content).toBe(answer);
+    // Simulate a real loss of access to the historical tenant result.
+    await db.update(s.customers).set({organizationId:other}).where(eq(s.customers.id,customer.id));
+    const denied=await reload();
+    expect(denied.text).toContain(customer.companyName);
+    expect(denied.text).toContain('Check the customer on file');
+    const followUp='The earlier answer remains in this conversation. The audit search returned no entries.';
+    decide=async input=>{
+      expect(input.priorReplyUnavailable).toBe(false);
+      expect(JSON.stringify(input.conversationMessages)).toMatch(/Fixture Print 1758|Check the customer on file/);
+      if(!input.observations.length) return dispatch('timeline.audit_logs',{actionType:'no-fixture-event'});
+      expect(input.observations[0]).toMatchObject({status:'succeeded',result:{data:[]}});
+      return {kind:'complete',response:followUp};
+    };
+    expect((await send('Explain why an earlier reply is missing')).body.data.message.content).toBe(followUp);
+    expect((await reload()).body.data.messages.at(-1).content).toBe(followUp);
+    await db.update(s.userOrganizations).set({role:'admin'}).where(membership);
+    expect((await reload()).text).toContain(followUp);
+  } finally {
+    await db.update(s.userOrganizations).set({role:'admin'}).where(membership);
+    if(secret===undefined) delete process.env.SESSION_SECRET; else process.env.SESSION_SECRET=secret;
+  }
+});
+
+test('customer and linked history is projected per turn before display or model continuation', async () => {
+  const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Original customer label'}).returning();
+  const [contact]=await db.insert(s.customerContacts).values({organizationId:org,firstName:'Linked secret',lastName:'Fixture'}).returning();
+  const [link]=await db.insert(s.customerContactLinks).values({organizationId:org,customerId:customer.id,contactId:contact.id}).returning();
+  const url=await conversation();
+  const reload=()=>request(app).get(url).set(signed()).expect(200);
+  const send=(message:string,clientRequestId=randomUUID())=>request(app).post(`${url}/turns`).set(signed()).send({context,message,clientRequestId}).expect(201);
+  decide=async({observations})=>observations.length?{kind:'complete',response:'Tenant product types checked.'}:dispatch('catalog.product_types',{});
+  expect((await send('Read the tenant product types')).body.data.message.content).toBe('Tenant product types checked.');
+  decide=async({observations})=>observations.length?{kind:'complete',response:(observations[0].result?.data as {customers:{companyName:string}[]}).customers[0].companyName}
+    :dispatch('customers.list',{view:'summary'});
+  expect((await send('Read the customer name')).body.data.message.structuredCards[0].sourceLinks[0].href).toContain(customer.id);
+  await db.update(s.customers).set({companyName:'Updated customer label'}).where(eq(s.customers.id,customer.id));
+  expect((await reload()).text).toContain('Original customer label');
+  const ordersContext={...context,route:'/orders',pageTitle:'Orders'};
+  decide=async({observations,pageContext})=>{
+    expect(pageContext).toMatchObject({route:'/orders',pageTitle:'Orders'});
+    return observations.length?{kind:'complete',response:`Linked source: ${(observations[0].result?.data as {customers:{companyName:string}[]}).customers[0].companyName}, status active.`}
+      :dispatch('customers.list',{view:'summary',search:contact.firstName});
+  };
+  const retryId=randomUUID();
+  const search=()=>request(app).post(`${url}/turns`).set(signed()).send({context:ordersContext,message:'Read the linked contact',clientRequestId:retryId}).expect(201);
+  expect((await search()).body.data.message.content).toContain('Linked source: Updated customer label');
+  expect((await reload()).text).toContain('Linked source: Updated customer label');
+  decide=async({conversationMessages,priorReplyUnavailable})=>{
+    expect(JSON.stringify(conversationMessages)).toContain('Linked source: Updated customer label');
+    expect(priorReplyUnavailable).toBe(false);
+    return {kind:'complete',response:'Derived from Linked secret'};
+  };
+  await send('Summarize that linked contact');
+  await db.update(s.customerContactLinks).set({status:'removed'}).where(eq(s.customerContactLinks.id,link.id));
+  const redacted=await reload();
+  expect(redacted.text).toContain('Linked secret');
+  expect(redacted.text).toContain('Linked source: Updated customer label');
+  expect(redacted.text).toContain('Read the linked contact');
+  expect(redacted.body.data.messages.filter((m:{role:string})=>m.role==='assistant').slice(-2)).toHaveLength(2);
+  expect(redacted.text).toContain('Original customer label');
+  expect(redacted.text).toContain('Tenant product types checked.');
+  expect((await search()).text).toContain('Linked source: Updated customer label');
+  decide=async input=>{
+    const payload=JSON.stringify(input);
+    expect(payload).toMatch(/Linked secret|Read the linked contact|Summarize that linked contact/);
+    expect(payload).toContain('Original customer label');
+    expect(input.priorReplyUnavailable).toBe(false);
+    return {kind:'complete',response:'Continued with the saved conversation record.'};
+  };
+  await send('Continue independently');
+  expect((await reload()).text).toContain('Continued with the saved conversation record.');
+});
+
+test('customer profile and deleted-note completions reload without a pre-write snapshot; pending GO stays stale-safe',async()=>{
+  const [customer]=await db.insert(s.customers).values({organizationId:org,companyName:'Pre-edit private profile'}).returning();
+  const url=await conversation();
+  decide=async()=>dispatch('customers.edit_profile',{customerId:customer.id,patch:{companyName:'Approved new profile'}});
+  const profile=await reviewed(url,'Edit the customer profile','customers.edit_profile');
+  profile.assertReload();
+  await profile.confirm().set(signed()).expect(200);
+  const history=()=>request(app).get(url).set(signed()).expect(200);
+  expect((await history()).text).toContain('Pre-edit private profile');
+  const [note]=await db.insert(s.customerNotes).values({customerId:customer.id,userId:actor,note:'Private deleted note fixture'}).returning();
+  decide=async()=>dispatch('customers.delete_note',{noteId:note.id});
+  const removal=await reviewed(url,'Delete the selected note','customers.delete_note');
+  await removal.confirm().set(signed()).expect(200);
+  const reloaded=await history();
+  expect(reloaded.text).toContain('Private deleted note fixture');
+  const receipt=await request(app).get(`/api/assistant/plans/${removal.planId}`).set(signed()).expect(200);
+  expect(receipt.text).not.toContain('Private deleted note fixture');
+  expect(await db.select().from(s.customerNotes).where(eq(s.customerNotes.id,note.id))).toEqual([]);
+  decide=async()=>dispatch('customers.edit_profile',{customerId:customer.id,patch:{companyName:'Never applied profile'}});
+  const stale=await reviewed(url,'Prepare another profile edit','customers.edit_profile');
+  await db.update(s.customers).set({companyName:'Changed outside chat'}).where(eq(s.customers.id,customer.id));
+  expect((await stale.confirm().set(signed())).status).toBe(409);
+  expect((await db.select().from(s.customers).where(eq(s.customers.id,customer.id)))[0].companyName).toBe('Changed outside chat');
+});
+
+async function conversation() {
+  const response = await request(app).post('/api/assistant/conversations').set(signed()).send({}).expect(201);
+  return `/api/assistant/conversations/${response.body.data.id}`;
+}
+
+async function reviewed(url: string, message: string, operation: string, attachmentIds: string[] = [], secrets: string[] = [], turnContext = context) {
+  const turn = await request(app).post(`${url}/turns`).set(signed()).send({ context: turnContext, message, attachmentIds, clientRequestId: randomUUID() }).expect(201);
+  const card = turn.body.data.message.structuredCards.find((c: {kind: string}) => c.kind === 'action_proposal');
+  expect(card?.proposal).toMatchObject({ operation, turnId: turn.body.data.turnId });
+  // Capture refresh before GO; check it separately from the immediate-confirm path.
+  const reload = await request(app).get(url).set(signed());
+  const assertReload = () => {
+    expect({ status: reload.status, error: reload.body.error?.code }).toEqual({ status: 200, error: undefined });
+    expect(reload.body.data.messages.at(-1).structuredCards).toContainEqual(card);
+  };
+  await request(app).get(url).set(signed(other)).expect(404);
+  const prepare = () => request(app).post(`${url}/plans`).send({ context: turnContext, turnId: card.proposal.turnId });
+  await prepare().expect(401);
+  const prepared = await prepare().set(signed()).expect(201);
+  for (const response of [turn, reload, prepared]) for (const secret of secrets) expect(response.text).not.toContain(secret);
+  const { plan, confirmationToken } = prepared.body.data;
+  const confirm = () => request(app).post(`/api/assistant/plans/${plan.id}/confirmations`).send({ context: turnContext, expectedPlanVersion: plan.planVersion, confirmationToken })
+    .expect(response => { for (const secret of secrets) expect(response.text).not.toContain(secret); });
+  await confirm().expect(401);
+  await confirm().set(signed(other)).expect(409);
+  return { confirm, planId:plan.id, snapshot: card.proposal.snapshot, assertReload };
+}
+
+test('ordinary chat discovers ranked order schemas and reopens a scoped answer for both value metrics', async () => {
+  // This suite runs without a deployment's session secret.
+  const priorSecret = process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET = priorSecret || 'isolated-ranked-read-fixture';
+  try {
+  const [buyer] = await db.insert(s.customers).values({organizationId:org,companyName:'Ranking fixture'}).returning();
+  const [product] = await db.insert(s.products).values({organizationId:org,name:'Ranking fixture',description:'Print'}).returning();
+  const [pill] = await db.insert(s.orderStatusPills).values({organizationId:org,stateScope:'open',key:'in_production',name:'In Production'}).returning();
+  const orders = await db.insert(s.orders).values(Array.from({length:52},(_,i)=>({
+    organizationId:org,customerId:buyer.id,createdByUserId:actor,orderNumber:String(26000+i),jobNumber:26000+i,
+    statusPillId:pill.id,statusPillValue:'In Production',total:i===0?'999.00':i===1?'888.00':'2.00',
+    dueDate:new Date(i<50?'2030-01-01':'2030-01-02'),
+  }))).returning();
+  await db.insert(s.orderLineItems).values(orders.map((order,i)=>({orderId:order.id,productId:product.id,description:'Print',quantity:1,
+    unitPrice:i>=50?'100.00':'2.00',totalPrice:i>=50?'100.00':'2.00'})));
+  const ranking = {status:'in_production',customerId:buyer.id,sortBy:'value_desc',limit:2};
+  const stored = {statusPillId:pill.id,customerId:buyer.id,view:'summary',sortBy:'total',sortDir:'desc',page:1,pageSize:2};
+  const native = (await request(app).get('/api/dashboard/work-value').set(signed()).query(ranking).expect(200)).body.data;
+  expect(native.filtered.count).toBe(52);
+  expect(native.rows.map((r:{orderId:string})=>r.orderId)).toEqual(orders.slice(50).map(o=>o.id));
+  const defaultPage = (await request(app).get('/api/dashboard/work-value').set(signed()).query({status:ranking.status,customerId:buyer.id}).expect(200)).body.data;
+  expect(defaultPage.rows).toHaveLength(50);
+  expect(defaultPage.rows.map((r:{orderId:string})=>r.orderId)).not.toContain(orders[50].id);
+  const toolCall = (toolName:string,args:Record<string,unknown>) => ({kind:'call_tools' as const,calls:[{toolName,arguments:args}]});
+  decide = async ({observations})=>{
+    switch(observations.length) {
+      case 0: return toolCall('application.discover',{query:'work value',limit:5});
+      case 1:
+        expect(observations[0].result?.data).toMatchObject({operations:expect.arrayContaining([expect.objectContaining({name:'reports.dashboard.work_value',inputSchema:expect.objectContaining({properties:expect.objectContaining({sortBy:expect.objectContaining({const:'value_desc'}),limit:expect.objectContaining({type:'integer'})})})})])});
+        return dispatch('reports.dashboard.work_value',ranking);
+      case 2:
+        expect(observations[1].result?.data).toEqual(native);
+        expect(observations[1].result?.provenance?.sourceLinks.map(l=>l.entityId)).toEqual(orders.slice(50).map(o=>o.id));
+        return dispatch('orders.list',stored);
+      case 3:
+        expect((observations[2].result?.data as {items:{id:string;total:string}[]}).items.map(r=>[r.id,Number(r.total)])).toEqual([[orders[0].id,999],[orders[1].id,888]]);
+        return dispatch('orders.lineItems',{orderId:orders[50].id});
+      default:
+        expect((observations[3].result?.data as {totalPrice:string}[]).map(r=>Number(r.totalPrice))).toEqual([100]);
+        return {kind:'complete',response:'The top two by billable Work Value each have $100.00. Stored order totals rank differently.'};
+    }
+  };
+  const url = await conversation();
+  await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Compare the top orders by the two metrics.',clientRequestId:randomUUID()}).expect(201);
+  const refreshed=await request(app).get(url).set(signed()).expect(200);
+  expect(refreshed.body.data.messages.at(-1).content).toContain('each have $100.00');
+  await request(app).get(url).set(signed(other)).expect(404);
+  const membership=and(eq(s.userOrganizations.organizationId,org),eq(s.userOrganizations.userId,actor));
+  await db.update(s.userOrganizations).set({role:'member'}).where(membership);
+  try {
+    await request(app).get('/api/dashboard/work-value').set(signed()).query(ranking).expect(403);
+    await expect(staffOperationsFor(app).readWithReceipt('reports.dashboard.work_value',{organizationId:org,userId:actor,organizationRole:'member',permissions:['assistant.internal_staff']},ranking)).rejects.toMatchObject({status:404});
+    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('each have $100.00');
+  } finally { await db.update(s.userOrganizations).set({role:'admin'}).where(membership); }
+  await db.update(s.orderLineItems).set({totalPrice:'99.00'}).where(eq(s.orderLineItems.orderId,orders[50].id));
+  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('each have $100.00');
+  await db.update(s.orders).set({organizationId:other}).where(eq(s.orders.id,orders[50].id));
+  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('each have $100.00');
+  } finally {
+    if (priorSecret === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = priorSecret;
+  }
+});
+
+test('saved answer survives the observed board-then-Work-Value tool sequence', async () => {
+  const priorSecret = process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET = priorSecret || 'isolated-production-read-fixture';
+  try {
+    const [buyer] = await db.insert(s.customers).values({organizationId:org,companyName:'Production read fixture'}).returning();
+    const [product] = await db.insert(s.products).values({organizationId:org,name:'Production fixture',description:'Print'}).returning();
+    const orders = await db.insert(s.orders).values([300,200,100].map((total,i)=>({organizationId:org,customerId:buyer.id,createdByUserId:actor,orderNumber:String(51000+i),jobNumber:51000+i,statusPillValue:'In Production',total:String(total)}))).returning();
+    const lines = await db.insert(s.orderLineItems).values(orders.map((o,i)=>({orderId:o.id,productId:product.id,description:'Print',quantity:1,unitPrice:String(300-i*100),totalPrice:String(300-i*100),status:'in_production' as const}))).returning();
+    const jobs = await db.insert(s.productionJobs).values(orders.map((o,i)=>({organizationId:org,orderId:o.id,lineItemId:lines[i].id,stationKey:'roll',stepKey:'print',status:'in_progress' as const}))).returning();
+    const call=(toolName:string,args:Record<string,unknown>)=>({kind:'call_tools' as const,calls:[{toolName,arguments:args}]});
+    const find=(query:string)=>({toolName:'application.discover',arguments:{query,limit:3}});
+    const buying={status:'in_production',customerId:buyer.id,sortBy:'value_desc',limit:2};
+    const output='Orders 51000 ($300.00) and 51001 ($200.00), by billable Work Value.';
+    // Same tool order as the saved turn; arguments are synthetic, not a prescribed sequence.
+    decide=async({observations})=>{
+      switch(observations.length){
+        case 0:return {kind:'call_tools',calls:[find('production'),find('work value'),find('orders')]};
+        case 3:return call('application.inspect',{operation:'production.jobs.queue'});
+        case 4:return dispatch('production.jobs.queue',{customerId:buyer.id,format:'summary'});
+        case 5:
+          expect(observations.at(-1)?.result?.data).toMatchObject({jobs:expect.arrayContaining(jobs.map(j=>expect.objectContaining({id:j.id})))});
+          return dispatch('orders.status_pills.catalog',{stateScope:'open'});
+        case 6:
+          return {kind:'call_tools',calls:[find('work value'),find('finance')]};
+        case 8:return call('application.inspect',{operation:'reports.dashboard.work_value'});
+        case 9:return dispatch('reports.dashboard.work_value',buying);
+        default:
+          expect(observations.at(-1)?.result?.data).toMatchObject({rows:[{orderNumber:'51000',valueCents:30000},{orderNumber:'51001',valueCents:20000}]});
+          return {kind:'complete',response:output};
+      }
+    };
+    const url=await conversation();
+    await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Compare production work values.',clientRequestId:randomUUID()}).expect(201);
+    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(output);
+    await request(app).get(url).set(signed(other)).expect(404);
+    await db.update(s.productionJobs).set({status:'paused'}).where(eq(s.productionJobs.id,jobs[0].id));
+    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(output);
+    await db.update(s.productionJobs).set({organizationId:other}).where(eq(s.productionJobs.id,jobs[0].id));
+    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe(output);
+  } finally {
+    if (priorSecret === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = priorSecret;
+  }
+});
+
+test('ordinary chat delivers and reloads an answer derived from native relationship reads', async () => {
+  const priorSecret=process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET='isolated-relationship-read-fixture';
+  try {
+    const [buyer]=await db.insert(s.customers).values({organizationId:org,companyName:'Relationship fixture'}).returning();
+    const [product]=await db.insert(s.products).values({organizationId:org,name:'Relationship fixture',description:'Print'}).returning();
+    const [order]=await db.insert(s.orders).values({organizationId:org,customerId:buyer.id,createdByUserId:actor,orderNumber:'52001',jobNumber:52001,total:'125.00'}).returning();
+    const [line]=await db.insert(s.orderLineItems).values({orderId:order.id,productId:product.id,description:'Print',quantity:1,unitPrice:'125.00',totalPrice:'125.00'}).returning();
+    const [job]=await db.insert(s.productionJobs).values({organizationId:org,orderId:order.id,lineItemId:line.id,stationKey:'roll',stepKey:'print',status:'in_progress'}).returning();
+    const output='Order 52001 has a linked production job and a stored total of $125.00.';
+    decide=async({observations})=>{
+      if(!observations.length) return dispatch('investigation.related',{resource:{type:'order',id:order.id},relationships:['has_production_job']});
+      if(observations.length===1){
+        expect(observations[0].result?.data).toMatchObject({edges:[{to:{id:job.id}}]});
+        return dispatch('orders.list',{customerId:buyer.id,view:'summary',sortBy:'total',sortDir:'desc'});
+      }
+      expect(observations[1].result?.data).toMatchObject({items:[{orderNumber:'52001',total:'125.00'}]});
+      return {kind:'complete',response:output};
+    };
+    const url=await conversation();
+    const posted=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Check the linked production job and stored order total.',clientRequestId:randomUUID()}).expect(201);
+    expect(posted.body.data.message.content).toBe(output);
+    const detail=()=>request(app).get(url).set(signed());
+    expect((await detail().expect(200)).body.data.messages.at(-1).content).toBe(output);
+    await request(app).get(url).set(signed(other)).expect(404);
+    await db.update(s.productionJobs).set({organizationId:other}).where(eq(s.productionJobs.id,job.id));
+    const denied=await detail().expect(200);
+    expect(denied.text).toContain(output);
+  } finally {
+    if(priorSecret===undefined)delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET=priorSecret;
+  }
+});
+
+test('ordinary composer reports the native filtered A/R balance, not just the current page', async () => {
+  const [customer] = await db.insert(s.customers).values({organizationId:org,companyName:'Report fixture'}).returning();
+  await db.insert(s.invoices).values([1250,750].map((cents,i)=>({organizationId:org,customerId:customer.id,invoiceNumber:14001+i,displayNumber:`AR-TRIAL-${i}`,createdByUserId:actor,accountingApprovedAt:new Date(),accountingApprovedVersion:1,invoiceVersion:1,status:'billed' as const,total:(cents/100).toFixed(2),totalCents:cents,balanceDue:(cents/100).toFixed(2),dueDate:new Date('2020-02-01')})));
+  const query={customerId:customer.id,overdue:'true',sortBy:'invoiceNumber',sortDir:'desc',page:1,pageSize:1};
+  const native=(await request(app).get('/api/reports/accounts-receivable').query(query).set(signed()).expect(200)).body.data;
+  expect(native).toMatchObject({totalCount:2,pageRows:[{invoiceNumber:'AR-TRIAL-1'}],summary:{totalOutstandingCents:2000}});
+  decide=async({observations})=>{
+    if(!observations.length) return dispatch('reports.accounts_receivable',query);
+    const report=observations[0].result?.data as typeof native;
+    expect(report.totalCount).toBe(native.totalCount);
+    expect(report.pageRows.map((r:{invoiceNumber:string})=>r.invoiceNumber)).toEqual(native.pageRows.map((r:{invoiceNumber:string})=>r.invoiceNumber));
+    return {kind:'complete',response:`${report.totalCount} overdue invoices; total $${(report.summary.totalOutstandingCents/100).toFixed(2)}.`};
+  };
+  const answer=await request(app).post(`${await conversation()}/turns`).set(signed()).send({context,message:'What is the overdue balance for this customer?',clientRequestId:randomUUID()}).expect(201);
+  expect(answer.body.data.message.content).toBe('2 overdue invoices; total $20.00.');
+});
+
+test('completed report review stays in history while receipt access remains separately scoped', async () => {
+  const title='Private pre-GO title', url=await conversation();
+  const [report]=await db.insert(s.aiReports).values({organizationId:org,ownerUserId:actor,title,dataSnapshotAt:new Date(),definitionJson:{
+    version:'v1',title,audience:'private',timezone:'UTC',dataSnapshotAt:new Date().toISOString(),filters:{},sources:[],
+    sections:[{kind:'kpi_grid',title:'Orders',items:[{label:'Count',value:'3'}]}],
+  }}).returning();
+  decide=async()=>dispatch('reports.saved_update',{reportId:report.id,title:'After GO'});
+  const review=await reviewed(url,'Rename the selected report','reports.saved_update');
+  await review.confirm().set(signed()).expect(200);
+  const receipt=()=>request(app).get(`/api/assistant/plans/${review.planId}`).set(signed());
+  const history=()=>request(app).get(url).set(signed());
+  const more=()=>request(app).post(`${url}/turns`).set(signed()).send({context,message:'Continue'});
+  expect((await receipt().expect(200)).text).not.toContain(title);
+  expect((await history().expect(200)).text).toContain(title);
+  decide=async()=>({kind:'complete',response:'Finished.'});
+  await more().expect(201);
+  await db.delete(s.aiReports).where(eq(s.aiReports.id,report.id));
+  await receipt().expect(200);
+  expect((await history().expect(200)).text).toContain(title);
+  expect((await more().expect(201)).body.data.message.content).toBe('Finished.');
+});
+
+test.each([true, false])('blocked v2 history is recovered read-only (stored review: %s)', async withReview => {
+  const url = await conversation(), conversationId = url.split('/').at(-1)!;
+  const title = `Original ${randomUUID()}`, secret = randomUUID(), unsafe = `Unverified private lookup: ${secret}`;
+  const [report] = await db.insert(s.aiReports).values({ organizationId: org, ownerUserId: actor, title, dataSnapshotAt: new Date(), definitionJson: {
+    version: 'v1', title, audience: 'private', timezone: 'UTC', dataSnapshotAt: new Date().toISOString(), filters: {}, sources: [],
+    sections: [{ kind: 'kpi_grid', title: 'Orders', items: [{ label: 'Count', value: '3' }] }],
+  } }).returning();
+  const missing = randomUUID();
+  decide = async ({ observations }) => {
+    if (!observations.length) return dispatch('reports.saved_get', { reportId: missing });
+    expect(observations[0]).toMatchObject({ toolName: 'reports.saved_get', status: 'rejected' });
+    return withReview ? dispatch('reports.saved_update', { reportId: report.id, title: 'Proposed title' }) : { kind: 'complete', response: unsafe };
+  };
+  const originalRequest = { context, message: 'Check the report.', clientRequestId: randomUUID() };
+  const turn = await request(app).post(`${url}/turns`).set(signed()).send(originalRequest).expect(201);
+  const { message, turnId } = turn.body.data;
+  if (withReview) expect(message.structuredCards).toEqual([expect.objectContaining({ kind: 'action_proposal', proposal: expect.objectContaining({ operation: 'reports.saved_update', turnId }) })]);
+  else expect(message.content).toBe(unsafe);
+
+  // Serialize the old representation even if new turns start recording more precise checks.
+  const [row] = await db.select().from(s.aiMessages).where(eq(s.aiMessages.id, message.id));
+  if (row.operatorEvidence?.version !== 3) throw Error('Expected new operator evidence');
+  await db.update(s.aiMessages).set({ content: unsafe, operatorEvidence: { ...row.operatorEvidence, version: 2, nativeChecks: [{ kind: 'blocked' }] } }).where(eq(s.aiMessages.id, row.id));
+  const storedMessages = () => db.select().from(s.aiMessages).where(eq(s.aiMessages.conversationId, conversationId)).orderBy(s.aiMessages.sequence);
+  const originals = await storedMessages();
+  expect(originals).toHaveLength(2);
+  let first;
+  for (let i = 0; i < 2; i++) {
+    const history = await request(app).get(url).set(signed()).expect(200);
+    for (const fragment of ['Unverified private lookup', secret]) expect(history.text).not.toContain(fragment);
+    const messages = history.body.data.messages;
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toMatchObject({ id: originals[0].id, role: 'user', content: 'Check the report.' });
+    expect(messages[1]).toMatchObject({ id: row.id, role: 'assistant', content: withReview
+      ? message.content : 'The reply was saved, but its source access cannot be verified for display. You can ask again in this conversation.' });
+    if (withReview) expect(message.content).not.toBe('Review the saved proposal below.');
+    expect(messages[1].structuredCards).toEqual(withReview ? message.structuredCards : []);
+    if (i === 0) first = messages; else expect(messages).toEqual(first);
+  }
+  let decisions = 0;
+  decide = async input => {
+    decisions++;
+    expect(JSON.stringify(input)).not.toMatch(new RegExp(`${secret}|Check the report`));
+    expect(input.priorReplyUnavailable).toBe(true);
+    return {kind:'complete',response:'Fresh safe answer. An earlier reply is unavailable.'};
+  };
+  const replay = await request(app).post(`${url}/turns`).set(signed()).send(originalRequest).expect(201);
+  expect(replay.body.data.turnId).toBe(turnId);
+  expect(replay.body.data.message.structuredCards).toEqual(withReview ? message.structuredCards : []);
+  expect(replay.text).not.toContain(secret);
+  expect(decisions).toBe(0);
+  const membership = and(eq(s.userOrganizations.organizationId, org), eq(s.userOrganizations.userId, actor));
+  await db.update(s.userOrganizations).set({ isActive: false }).where(membership);
+  try {
+    const denied = await request(app).get(url).set(signed()).expect(403);
+    for (const secret of [unsafe, title]) expect(denied.text).not.toContain(secret);
+  } finally { await db.update(s.userOrganizations).set({ isActive: true }).where(membership); }
+  expect(await storedMessages()).toEqual(originals);
+  expect(await db.select().from(s.aiTurns).where(eq(s.aiTurns.conversationId, conversationId))).toHaveLength(1);
+  expect(await db.select().from(s.aiExecutionPlans).where(eq(s.aiExecutionPlans.conversationId, conversationId))).toEqual([]);
+  expect(await db.select().from(s.aiCompositeExecutionPlans).where(eq(s.aiCompositeExecutionPlans.conversationId, conversationId))).toEqual([]);
+  expect(await db.select().from(s.aiReports).where(eq(s.aiReports.id, report.id))).toEqual([report]);
+  await request(app).post(`${url}/turns`).set(signed()).send({ context, message:'Ask a new question.', clientRequestId:randomUUID() }).expect(201);
+  expect(decisions).toBe(1);
+  expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toBe('Fresh safe answer. An earlier reply is unavailable.');
+  // Other cases in this suite enumerate every saved report in the fixture org.
+  await db.delete(s.aiReports).where(eq(s.aiReports.id, report.id));
+});
+
+test.each(['ai.capabilities', 'ai.settings'])('scoped AI read receipt restores %s history', async operation => {
+  const url = await conversation(), answer = `Verified response for ${operation}`;
+  decide = async ({ observations }) => {
+    if (!observations.length) return dispatch(operation, {});
+    expect(observations[0]).toMatchObject({ toolName: operation, status: 'succeeded' });
+    return { kind: 'complete', response: answer };
+  };
+  const turn = await request(app).post(`${url}/turns`).set(signed()).send({ context, message: 'Check current AI configuration.', clientRequestId: randomUUID() }).expect(201);
+  const [row] = await db.select().from(s.aiMessages).where(eq(s.aiMessages.id, turn.body.data.message.id));
+  expect(row.operatorEvidence).toMatchObject({ version: 3 });
+  const history = await request(app).get(url).set(signed()).expect(200);
+  expect(history.body.data.messages.at(-1)).toMatchObject({ id: row.id, content: answer });
+});
+
+test('composer contract: resolve and rename the owned saved report only after GO', async () => {
+  const title = 'Weekly production', renamed = 'Weekly shop production';
+  const [mine, foreign] = await db.insert(s.aiReports).values([org, other].map(organizationId => ({ organizationId, ownerUserId: actor, title, dataSnapshotAt: new Date(), definitionJson: {
+    version: 'v1', title, audience: 'private', timezone: 'UTC', dataSnapshotAt: new Date().toISOString(), filters: {}, sources: [], sections: [{ kind: 'kpi_grid', title: 'Orders', items: [{ label: 'Count', value: '3' }] }],
+  } }))).returning();
+  decide = async ({ observations }) => {
+    if (!observations.length) return dispatch('reports.saved_list', {});
+    const rows = observations[0].result?.data as unknown as { id: string; title: string }[];
+    expect(rows.map(r => r.id)).toEqual([mine.id]);
+    return dispatch('reports.saved_update', { reportId: rows.find(r => r.title === title)!.id, title: renamed });
+  };
+  const review = await reviewed(await conversation(), `Rename ${title} to ${renamed}.`, 'reports.saved_update', [], [foreign.id]);
+  expect(review.snapshot.input).toEqual({ reportId: mine.id, title: renamed });
+  const read = (id: string) => db.select().from(s.aiReports).where(eq(s.aiReports.id, id));
+  expect(await read(mine.id)).toEqual([mine]);
+  await review.confirm().set(signed()).expect(200);
+  expect((await read(mine.id))[0].title).toBe(renamed);
+  expect(await read(foreign.id)).toEqual([foreign]);
+  review.assertReload();
+});
+
+test('composer contract: persisted quote reference stays link-only across reload, GO and receipt replay', async () => {
+  const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => { throw Error('External fetch forbidden'); });
+  try {
+    await (await import('../routes/attachments.routes')).registerAttachmentRoutes(app, {...guards, platformIsAdmin: manager});
+    const [quote] = await db.insert(s.quotes).values({organizationId:org, userId:actor, status:'draft', totalPrice:'0'}).returning();
+    const [product] = await db.insert(s.products).values({organizationId:org, name:'Fixture sign', description:'Fixture sign'}).returning();
+    const [line] = await db.insert(s.quoteLineItems).values({quoteId:quote.id, productId:product.id, productName:product.name,
+      width:'1', height:'1', quantity:1, linePrice:'0', pbv2SnapshotJson:{}, priceBreakdown:{basePrice:0, optionsPrice:0, total:0, formula:'0'}}).returning();
+    const input = {quoteId:quote.id, lineItemId:line.id, fileName:'vendor.pdf', fileUrl:'https://supplier.invalid/vendor.pdf'};
+    const operation = 'documents.linkQuoteReference';
+    decide = async () => dispatch(operation, input);
+    const state = async () => ({
+      attachments: await db.select().from(s.quoteAttachments).where(eq(s.quoteAttachments.organizationId,org)),
+      assets: await db.select().from(s.assets).where(eq(s.assets.organizationId,org)),
+      links: await db.select().from(s.assetLinks).where(eq(s.assetLinks.organizationId,org)),
+      originals: await db.select().from(s.fileRecords).where(eq(s.fileRecords.organizationId,org)),
+    });
+    const initial = await state();
+    const review = await reviewed(await conversation(), `Record ${input.fileUrl} as vendor.pdf on quote ${quote.id}, line ${line.id}. Link only; do not retrieve it.`, operation);
+    review.assertReload();
+    expect(review.snapshot.input).toEqual(input);
+    expect(review.snapshot.preview.details).toEqual({...input, sourceKind:'external_link_only',bytesVerified:false,productionRole:'artwork',productionQuantity:1,assetRole:'primary'});
+    expect(await state()).toEqual(initial);
+    const first = await review.confirm().set(signed()).expect(200);
+    const written = await state();
+    const added = written.attachments.filter(r => !initial.attachments.some(old => old.id===r.id));
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({quoteId:quote.id,quoteLineItemId:line.id,fileUrl:input.fileUrl,fileName:input.fileName,fileRecordId:null,checksum:null,productionRole:'artwork',productionQuantity:1});
+    expect(written.assets.filter(r=>!initial.assets.some(old=>old.id===r.id))).toEqual([expect.objectContaining({id:added[0].id,fileKey:null,fileRecordId:null})]);
+    expect(written.links.filter(r=>!initial.links.some(old=>old.id===r.id))).toEqual([expect.objectContaining({assetId:added[0].id,parentType:'quote_line_item',parentId:line.id,role:'primary'})]);
+    expect(written.originals).toEqual(initial.originals);
+    await review.confirm().set(signed(other)).expect(409);
+    const replay = await review.confirm().set(signed()).expect(200);
+    expect(replay.body.data.plan.id).toBe(first.body.data.plan.id);
+    expect(replay.body.data.plan.status).toBe('succeeded');
+    expect(await state()).toEqual(written);
+    const [original]=await db.insert(s.fileRecords).values({organizationId:org,originalFilename:'stored.pdf',mimeType:'application/pdf',sizeBytes:10,lifecycleState:'stored_hot'}).returning();
+    const [provider]=await db.insert(s.storageProviderConfigs).values({organizationId:org,providerType:'local_filesystem',role:'canonical',status:'configured',displayName:'Metadata only',configJson:{}}).returning();
+    const [placement]=await db.insert(s.storagePlacements).values({fileRecordId:original.id,providerConfigId:provider.id,localPathRef:'never-open-this-test-path'}).returning();
+    const storedInput={quoteId:quote.id,originalId:original.id,fileName:'stored.pdf'};
+    decide=async()=>dispatch('documents.linkStoredQuoteOriginal',storedInput);
+    const stored=await reviewed(await conversation(),'Link the existing stored.pdf original to this quote.', 'documents.linkStoredQuoteOriginal',[],['never-open-this-test-path']);
+    stored.assertReload();
+    await db.update(s.storagePlacements).set({localPathRef:'changed-test-path'}).where(eq(s.storagePlacements.id,placement.id));
+    await stored.confirm().set(signed()).expect(409);
+    expect((await state()).attachments).toEqual(written.attachments);
+    expect(fetch).not.toHaveBeenCalled();
+  } finally { fetch.mockRestore(); }
+});
+
+test('persisted v1 purchasing review is authorized for exact history only, never for direct old GO',async()=>{
+  const url=await conversation(), operation='purchase_orders.apply_vendor_document';
+  const [v]=await db.insert(s.vendors).values({organizationId:org,name:'Historical supplier'}).returning();
+  const fileName='order-original.txt',mimeType='text/plain',bytes=Buffer.from('Historical original '+randomUUID());
+  const staged=(await request(app).post('/api/purchase-orders/vendor-documents/stage').set(signed()).attach('file',bytes,{filename:fileName,contentType:mimeType}).expect(200)).body.data;
+  const data={vendorId:v.id,issueDate:'2026-11-07',lineItems:[{description:'Manual line',quantityOrdered:'2',unitCost:'3.45'}]};
+  const args={sourceId:staged.sourceId,vendorId:v.id,invoiceRef:randomUUID(),separateDraftConfirmed:true,documentType:'final',target:{kind:'draft',data}};
+  const source={attachmentId:staged.sourceId,sha256:createHash('sha256').update(bytes).digest('hex'),fileName,mimeType,sizeBytes:bytes.length};
+  const snapshot={version:'1',revision:source.sha256,input:args,effects:['vendor_document.attach_original','purchase_order.create_only_if_draft_target'],preview:{summary:'Create a tracking draft with this original. No issue, receipt or payment.',details:{source,vendor:{id:v.id,name:v.name,isActive:true,paymentTerms:v.paymentTerms},existing:null,identity:{status:'new'},materials:[],review:args}}};
+  // Model an earlier server producing its v1 snapshot. Persistence, fingerprint binding,
+  // planning and confirmation token issuance are real. No replay or execution mock survives.
+  decide=async()=>dispatch(operation,args);
+  const v1=jest.spyOn(staffOperationsFor(app),'preview').mockResolvedValue(snapshot);
+  const pending=await (async()=>{try{return await reviewed(url,'Prepare a tracking draft.',operation);}finally{v1.mockRestore();}})();
+  const messages=()=>db.select().from(s.aiMessages).where(eq(s.aiMessages.conversationId,url.split('/').at(-1)!)).orderBy(s.aiMessages.sequence);
+  const saved=await messages();
+  expect(saved.at(-1)?.structuredCards).toMatchObject([{plan:{snapshot,proposalFingerprint:expect.stringMatching(/^[a-f0-9]{64}$/)}}]);
+  const history=()=>request(app).get(url).set(signed());
+  expect((await history().expect(200)).body.data.messages.at(-1).structuredCards[0].proposal.snapshot).toEqual(snapshot);
+  await db.update(s.vendors).set({name:'New vendor name'}).where(eq(s.vendors.id,v.id));
+  expect((await history().expect(200)).body.data.messages.at(-1).content).toContain('Prepared for review');
+  await db.update(s.vendors).set({name:v.name}).where(eq(s.vendors.id,v.id));
+  const candidate=await request(app).post('/api/purchase-orders/workflow').set(signed()).send(data).expect(200);
+  expect((await history().expect(200)).body.data.messages.at(-1).structuredCards[0].proposal.snapshot).toEqual(snapshot);
+  await pending.confirm().set(signed()).expect(409);
+  expect(await messages()).toEqual(saved);
+  expect(await db.select({id:s.purchaseOrders.id}).from(s.purchaseOrders).where(eq(s.purchaseOrders.vendorId,v.id))).toEqual([{id:candidate.body.data.id}]);
+  expect(await db.select().from(s.purchaseOrderVendorDocuments).where(eq(s.purchaseOrderVendorDocuments.vendorId,v.id))).toHaveLength(0);
+  await request(app).delete('/api/purchase-orders/'+candidate.body.data.id).set(signed()).expect(200);
+});
+
+test('composer contract: selected conversation original becomes a mixed draft; free-text receipt leaves material stock alone', async () => {
+  const url = await conversation(), conversationId = url.split('/').at(-1)!;
+  const [vendor] = await db.insert(s.vendors).values({ organizationId: org, name: 'Contract supplier' }).returning();
+  const [linkedMaterial] = await db.insert(s.materials).values({organizationId:org,name:'Catalog sheet',sku:randomUUID(),type:'sheet',
+    materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',costPerUnit:'4',stockQuantity:'0'}).returning();
+  const [unrelatedPageMaterial] = await db.insert(s.materials).values({organizationId:org,name:'Other catalog sheet',sku:randomUUID(),type:'sheet',
+    materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',costPerUnit:'6',stockQuantity:'0'}).returning();
+  const materialPageContext={...context,route:`/materials/${unrelatedPageMaterial.id}`,pageTitle:'Other catalog sheet'};
+  const sourceId = randomUUID(), fileId = randomUUID(), invoiceRef = randomUUID();
+  const bytes = Buffer.from(`Private supplier original ${randomUUID()}`), sha256 = createHash('sha256').update(bytes).digest('hex');
+  const root = await mkdtemp(path.join(tmpdir(), 'ph-composer-')), prior = process.env.FILE_STORAGE_ROOT;
+  const storageKey = `private-store-${randomUUID()}.txt`;
+  process.env.FILE_STORAGE_ROOT = root;
+  try {
+    await writeFile(path.join(root, storageKey), bytes);
+    const [provider] = await db.insert(s.storageProviderConfigs).values({ organizationId: org, providerType: 'local_filesystem', role: 'canonical', displayName: 'Fixture', status: 'validated', configJson: {} }).returning();
+    await db.insert(s.fileRecords).values({ id: fileId, organizationId: org, originalFilename: 'vendor.txt', mimeType: 'text/plain', sizeBytes: bytes.length, checksum: sha256, lifecycleState: 'stored_hot', createdByUserId: actor });
+    await db.insert(s.storagePlacements).values({ fileRecordId: fileId, providerConfigId: provider.id, localPathRef: storageKey, sizeBytes: bytes.length });
+    await db.insert(s.aiMessageAttachments).values({ id: sourceId, orgId: org, conversationId, uploadedByUserId: actor, fileRecordId: fileId, originalFilename: 'vendor.txt', mimeType: 'text/plain', sizeBytes: bytes.length });
+    decide = async ({ activeAttachmentIds, pageContext }) => {
+      expect(pageContext).toMatchObject({route:materialPageContext.route});
+      return dispatch('purchase_orders.apply_vendor_document', {
+      sourceId: activeAttachmentIds?.[0], vendorId: vendor.id, invoiceRef, separateDraftConfirmed: true, documentType: 'final',
+      target: { kind: 'draft', data: { vendorId: vendor.id, issueDate: '2026-12-05', lineItems: [
+        { description: 'Frames', quantityOrdered: '2', unitCost: '10' },
+        { materialId:linkedMaterial.id,description:'Catalog sheet',quantityOrdered:'1',unitCost:'4' },
+      ] } },
+    });
+    };
+    const review = await reviewed(url, `Track this original for supplier ${vendor.id} as a draft only.`, 'purchase_orders.apply_vendor_document', [sourceId], [bytes.toString(), bytes.toString('base64'), JSON.stringify([...bytes]), storageKey], materialPageContext);
+    expect(review.snapshot.input).toMatchObject({ sourceId, vendorId: vendor.id, invoiceRef });
+    expect(review.snapshot.input.target.data.lineItems[1].materialId).toBe(linkedMaterial.id);
+    expect(review.snapshot.effects).toEqual(['vendor_document.attach_original', 'purchase_order.create_only_if_draft_target']);
+    review.assertReload();
+    // The incident-format saved turn lost the review check, but not its bound snapshot.
+    const [savedAnswer] = await db.select().from(s.aiMessages).where(and(eq(s.aiMessages.conversationId,conversationId),eq(s.aiMessages.role,'assistant')));
+    if (savedAnswer.operatorEvidence?.version !== 3) throw Error('Missing native turn evidence');
+    await db.update(s.aiMessages).set({operatorEvidence:{...savedAnswer.operatorEvidence,version:2,nativeChecks:[{kind:'blocked'}]}}).where(eq(s.aiMessages.id,savedAnswer.id));
+    const recovered = await request(app).get(url).set(signed()).expect(200);
+    expect(recovered.body.data.messages.at(-1).structuredCards[0].proposal.snapshot).toEqual(review.snapshot);
+    // The same signed-in actor must not recover the saved review after either the source bytes or its ownership change.
+    const changed = Buffer.from(bytes); changed[0] ^= 1;
+    await writeFile(path.join(root, storageKey), changed);
+    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('cannot be verified');
+    await writeFile(path.join(root, storageKey), bytes);
+    const replacementOwner = randomUUID();
+    await db.insert(s.users).values({id:replacementOwner,email:`${replacementOwner}@example.invalid`});
+    await db.update(s.aiMessageAttachments).set({uploadedByUserId:replacementOwner}).where(eq(s.aiMessageAttachments.id,sourceId));
+    expect((await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1).content).toContain('cannot be verified');
+    await db.update(s.aiMessageAttachments).set({uploadedByUserId:actor}).where(eq(s.aiMessageAttachments.id,sourceId));
+    await request(app).get(url).set(signed()).expect(200);
+    const drafts = () => db.select().from(s.purchaseOrders).where(eq(s.purchaseOrders.organizationId, org));
+    const docs = () => db.select().from(s.purchaseOrderVendorDocuments).where(eq(s.purchaseOrderVendorDocuments.invoiceRef, invoiceRef));
+    const membership = and(eq(s.userOrganizations.userId, actor), eq(s.userOrganizations.organizationId, org));
+    await db.update(s.userOrganizations).set({ role: 'member' }).where(membership);
+    try { expect([403, 404, 409]).toContain((await review.confirm().set(signed())).status); }
+    finally { await db.update(s.userOrganizations).set({ role: 'admin' }).where(membership); }
+    expect(await drafts()).toHaveLength(0); expect(await docs()).toHaveLength(0);
+    await review.confirm().set(signed()).expect(200); await review.confirm().set(signed()).expect(200);
+    const saved = await drafts(); expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ vendorId: vendor.id, status: 'draft', revision: null });
+    const documents = await docs(); expect(documents).toHaveLength(1);
+    expect(documents[0]).toMatchObject({ attachmentId: sourceId, purchaseOrderId: saved[0].id, originalBytes: bytes, sha256 });
+    const po = `/api/purchase-orders/${saved[0].id}`;
+    const draftPo=(await request(app).get(po).set(signed()).expect(200)).body.data;
+    expect(draftPo.lineItems).toMatchObject([{materialId:null,purchaseUnit:null,quantityReceived:'0.00'},
+      {materialId:linkedMaterial.id,purchaseUnit:'sheet',quantityReceived:'0.00'}]);
+    expect(Number((await db.select().from(s.materials).where(eq(s.materials.id,linkedMaterial.id)))[0].stockQuantity)).toBe(0);
+    expect((await request(app).get(`${po}/payments`).set(signed()).expect(200)).body.data.entries).toEqual([]);
+    const original = `${po}/vendor-documents/${documents[0].id}/original`;
+    await request(app).get(original).set(signed(other)).expect(404);
+    expect((await request(app).get(original).set(signed()).expect(200)).body).toEqual(bytes);
+    const issued=(await request(app).post(`${po}/issue`).set(signed()).send({expectedVersion:draftPo.version}).expect(200)).body.data;
+    const receipt={expectedVersion:issued.version,items:[{lineItemId:draftPo.lineItems[0].id,quantityToReceive:'2',receivedDate:'2026-12-05T12:00:00.000Z'}]};
+    const received=(await request(app).post(`${po}/receipts`).set(signed()).send(receipt).expect(200)).body.data;
+    expect(received.lineItems[0]).toMatchObject({materialId:null,quantityReceived:'2.00'});
+    expect(received.lineItems[1]).toMatchObject({materialId:linkedMaterial.id,quantityReceived:'0.00'});
+    await request(app).post(`${po}/receipts`).set(signed()).send(receipt).expect(409);
+    expect((await db.select().from(s.inventoryAdjustments).where(eq(s.inventoryAdjustments.organizationId,org))).filter(row=>row.reason===`PO receipt ${draftPo.poNumber}`)).toHaveLength(0);
+    review.assertReload();
+  } finally {
+    if (prior === undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT = prior;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('existing chat prepares a newly attached confirmation after a rejected argument without guessing tax or recording payment', async () => {
+  const url = await conversation(), conversationId = url.split('/').at(-1)!;
+  decide = async () => ({kind:'complete',response:'We were discussing unrelated vinyl materials.'});
+  await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Tell me about vinyl materials.',clientRequestId:randomUUID()}).expect(201);
+  const [vendor] = await db.insert(s.vendors).values({organizationId:org,name:'Fixture Supply'}).returning();
+  const [material] = await db.insert(s.materials).values({organizationId:org,name:'Clear fixture sheet',sku:randomUUID(),vendorSku:'UB8412W',type:'sheet',
+    materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',costPerUnit:'86.89',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',stockQuantity:'0',preferredVendorId:vendor.id}).returning();
+  const [unrelatedPageMaterial] = await db.insert(s.materials).values({organizationId:org,name:'Different thickness sheet',sku:randomUUID(),vendorSku:'UB84316W',type:'sheet',
+    materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',costPerUnit:'53.42',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',stockQuantity:'0'}).returning();
+  const materialPageContext={...context,route:`/materials/${unrelatedPageMaterial.id}`,pageTitle:'Different thickness sheet'};
+  const pdf=await PDFDocument.create(),page=pdf.addPage(),font=await pdf.embedFont(StandardFonts.Helvetica);
+  page.drawText('Order Confirmation #36381989\nFixture Supply\nUB8412W Clear fixture sheet 3 @ $86.89 = $260.67\nShipping $0.00\nTax not supplied', {x:40,y:700,font,size:12});
+  const bytes=Buffer.from(await pdf.save()),sha256=createHash('sha256').update(bytes).digest('hex');
+  const sourceId=randomUUID(),fileId=randomUUID(),root=await mkdtemp(path.join(tmpdir(),'ph-po-prepare-')),storageKey=`confirmation-${randomUUID()}.pdf`;
+  const prior=process.env.FILE_STORAGE_ROOT;
+  process.env.FILE_STORAGE_ROOT=root;
+  try {
+    await writeFile(path.join(root,storageKey),bytes);
+    const [provider]=await db.insert(s.storageProviderConfigs).values({organizationId:org,providerType:'local_filesystem',role:'canonical',displayName:'PO fixture',status:'validated',configJson:{}}).returning();
+    await db.insert(s.fileRecords).values({id:fileId,organizationId:org,originalFilename:'vendor order 12-3-26.pdf',mimeType:'application/pdf',sizeBytes:bytes.length,checksum:sha256,lifecycleState:'stored_hot',createdByUserId:actor});
+    await db.insert(s.storagePlacements).values({fileRecordId:fileId,providerConfigId:provider.id,localPathRef:storageKey,sizeBytes:bytes.length});
+    await db.insert(s.aiMessageAttachments).values({id:sourceId,orgId:org,conversationId,uploadedByUserId:actor,fileRecordId:fileId,originalFilename:'vendor order 12-3-26.pdf',mimeType:'application/pdf',sizeBytes:bytes.length});
+    let step=0;
+    decide=async input=>{
+      expect(input.activeAttachmentIds).toEqual([sourceId]);
+      expect(input.pageContext).toMatchObject({route:materialPageContext.route});
+      if(step++===0) return dispatch('attachments.inspect',{attachmentId:sourceId});
+      if(step===2) {
+        expect(JSON.stringify(input.observations.at(-1)?.result?.data)).toContain('36381989');
+        return dispatch('purchase_orders.material_options',{search:'UB8412W'});
+      }
+      if(step===3) {
+        expect(input.observations.at(-1)?.result?.data).toMatchObject({materials:[expect.objectContaining({id:material.id,vendorSku:'UB8412W'})]});
+        return dispatch('purchase_orders.apply_vendor_document',{sourceId,vendorId:vendor.id,invoiceRef:'36381989',documentType:'order_confirmation',documentDate:null,
+          target:{kind:'draft',data:{vendorId:vendor.id,issueDate:'2026-12-03',paymentMethod:'card from source',taxTotal:null,shippingTotal:'0.00',
+            lineItems:[{description:'Clear fixture sheet',vendorSku:'UB8412W',quantityOrdered:'3',unitCost:'86.89'}]}}});
+      }
+      expect(input.observations.at(-1)).toMatchObject({status:'rejected',inputIssues:expect.arrayContaining([expect.objectContaining({path:'target.data.taxTotal'})])});
+      return dispatch('purchase_orders.apply_vendor_document',{sourceId,vendorId:vendor.id,invoiceRef:'36381989',documentType:'order_confirmation',documentDate:null,
+        target:{kind:'draft',data:{vendorId:vendor.id,issueDate:'2026-12-03',shippingTotal:'0.00',
+          lineItems:[{description:'Clear fixture sheet',vendorSku:'UB8412W',quantityOrdered:'3',unitCost:'86.89'}]}}});
+    };
+    const turn=await request(app).post(`${url}/turns`).set(signed()).send({context:materialPageContext,message:'I need this PO added with a December 3 PO date',attachmentIds:[sourceId],clientRequestId:randomUUID()}).expect(201);
+    const card=turn.body.data.message.structuredCards.find((item:{kind:string})=>item.kind==='action_proposal');
+    if(!card) throw new Error(JSON.stringify({step,content:turn.body.data.message.content,cards:turn.body.data.message.structuredCards}));
+    expect({step,content:turn.body.data.message.content,proposal:card?.proposal}).toMatchObject({step:4,proposal:{operation:'purchase_orders.apply_vendor_document'}});
+    const snapshot=card.proposal.snapshot;
+    expect(snapshot.input).toMatchObject({sourceId,vendorId:vendor.id,invoiceRef:'36381989',documentDate:null,
+      target:{data:{lineItems:[{quantityOrdered:'3',unitCost:'86.89'}]}}});
+    expect(snapshot.input.target.data.lineItems[0].materialId).toBeUndefined();
+    expect(snapshot.input.target.data.taxTotal).toBeUndefined();
+    expect(snapshot.input.target.data.paymentMethod).toBeUndefined();
+    expect(snapshot.preview.details.accounting).toMatchObject({subtotal:'260.67',shippingTotal:'0.00',taxTotal:null,savedTaxTotal:'0'});
+    expect(await db.select().from(s.purchaseOrders).where(eq(s.purchaseOrders.vendorId,vendor.id))).toHaveLength(0);
+    expect(await db.select().from(s.purchaseOrderPayments).where(eq(s.purchaseOrderPayments.organizationId,org))).toHaveLength(0);
+    const reopened=(await request(app).get(url).set(signed()).expect(200)).body.data.messages.at(-1);
+    expect(reopened.structuredCards).toContainEqual(card);
+    expect(reopened.content).toContain('Tax: Not supplied');
+    const originalPlan=(await request(app).post(`${url}/plans`).set(signed()).send({context,turnId:turn.body.data.turnId}).expect(201)).body.data;
+    const selection={context,turnId:turn.body.data.turnId,lineIndex:0,materialId:material.id};
+    await request(app).post(`${url}/purchase-review/material`).set(signed(other)).send(selection).expect(409);
+    await request(app).post(`${url}/purchase-review/material`).set({'x-test-session':secondActor,'x-organization-id':org}).send(selection).expect(409);
+    const [foreignMaterial]=await db.insert(s.materials).values({organizationId:other,name:'Foreign sheet',sku:randomUUID(),type:'sheet',materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',vendorCostUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',costPerUnit:'1'}).returning();
+    await request(app).post(`${url}/purchase-review/material`).set(signed()).send({...selection,materialId:foreignMaterial.id}).expect(409);
+    const [unitless]=await db.insert(s.materials).values({organizationId:org,name:'Unitless sheet',sku:randomUUID(),type:'sheet',materialForm:'sheet',inventoryUnit:'sheet',consumptionUnit:'sheet',inventoryUnitsPerPurchaseUnit:'1',costPerUnit:'1'}).returning();
+    const missingUnit=await request(app).post(`${url}/purchase-review/material`).set(signed()).send({...selection,materialId:unitless.id}).expect(409);
+    expect(missingUnit.body.error.message).toContain('no configured purchase unit');
+    const revised=(await request(app).post(`${url}/purchase-review/material`).set(signed()).send(selection).expect(201)).body.data;
+    expect(revised.plan.preview.nativeReview).toMatchObject({input:{sourceId,target:{data:{lineItems:[{materialId:material.id,quantityOrdered:'3',unitCost:'86.89'}]}}},
+      details:{accounting:{lines:[{materialId:material.id,purchaseUnit:'sheet'}]}}});
+    await request(app).post(`/api/assistant/plans/${originalPlan.plan.id}/confirmations`).set(signed()).send({context,expectedPlanVersion:originalPlan.plan.planVersion,confirmationToken:originalPlan.confirmationToken}).expect(409);
+    const refreshed=(await request(app).get(url).set(signed()).expect(200)).body.data.messages;
+    expect(refreshed.find((message:{structuredCards?:Array<{plan?:{proposalId?:string}}>})=>message.structuredCards?.some(saved=>saved.plan?.proposalId===card.proposal.proposalId)).structuredCards[0].plan.snapshot.input.target.data.lineItems[0].materialId).toBeUndefined();
+    expect(refreshed.at(-1).structuredCards[0].plan.supersedesProposalId).toBe(card.proposal.proposalId);
+    const confirmed=await request(app).post(`/api/assistant/plans/${revised.plan.id}/confirmations`).set(signed()).send({context,expectedPlanVersion:revised.plan.planVersion,confirmationToken:revised.confirmationToken}).expect(200);
+    expect(confirmed.body.data.plan.status).toBe('succeeded');
+    await request(app).post(`/api/assistant/plans/${revised.plan.id}/confirmations`).set(signed()).send({context,expectedPlanVersion:revised.plan.planVersion,confirmationToken:revised.confirmationToken}).expect(200);
+    const docs=await db.select().from(s.purchaseOrderVendorDocuments).where(eq(s.purchaseOrderVendorDocuments.attachmentId,sourceId));
+    expect(docs).toHaveLength(1);expect(docs[0]).toMatchObject({originalBytes:bytes,invoiceRef:'36381989'});
+    const po=(await request(app).get(`/api/purchase-orders/${docs[0].purchaseOrderId}`).set(signed()).expect(200)).body.data;
+    expect(po).toMatchObject({status:'draft',vendorId:vendor.id,issueDate:expect.stringContaining('2026-12-03'),taxTotal:'0.00',lineItems:[{materialId:material.id,purchaseUnit:'sheet',quantityOrdered:'3.00',quantityReceived:'0.00',unitCost:'86.8900'}]});
+    expect(Number((await db.select().from(s.materials).where(eq(s.materials.id,material.id)))[0].stockQuantity)).toBe(0);
+    const issued=(await request(app).post(`/api/purchase-orders/${po.id}/issue`).set(signed()).send({expectedVersion:po.version}).expect(200)).body.data;
+    const receipt={expectedVersion:issued.version,items:[{lineItemId:po.lineItems[0].id,quantityToReceive:'3',receivedDate:'2026-12-05T12:00:00.000Z'}]};
+    await request(app).post(`/api/purchase-orders/${po.id}/receipts`).set(signed()).send(receipt).expect(200);
+    await request(app).post(`/api/purchase-orders/${po.id}/receipts`).set(signed()).send(receipt).expect(409);
+    expect(Number((await db.select().from(s.materials).where(eq(s.materials.id,material.id)))[0].stockQuantity)).toBe(3);
+  } finally {
+    if(prior===undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT=prior;
+    await rm(root,{recursive:true,force:true});
+  }
+});
+
+test('composer contract: current product choices drive a real configured order', async () => {
+  const [customer] = await db.insert(s.customers).values({ organizationId: org, companyName: 'Order buyer', creditLimit: '100000', creditLimitConfiguredAt: new Date() }).returning();
+  const [product] = await db.insert(s.products).values({ organizationId: org, name: 'Contract sign', description: 'Fixture', measurementMode: 'quantity_only', pricingProfileKey: 'qty_only', pricingMode: 'quantity', isTaxable: false, requiresProductionJob: false }).returning();
+  const [version] = await db.insert(s.pbv2TreeVersions).values({ organizationId: org, productId: product.id, status: 'ACTIVE', schemaVersion: 2, treeJson: { schemaVersion: 2, rootNodeIds: ['sides'], nodes: { sides: { id: 'sides', label: 'Sides', kind: 'question', input: { type: 'select', required: true, selectionKey: 'sides' }, choices: [{ id: 'double', value: 'double', label: 'Double' }] } }, meta: { pricingV2: { base: { perPieceCents: 400 } } } } }).returning();
+  await db.update(s.products).set({ pbv2ActiveTreeVersionId: version.id }).where(eq(s.products.id, product.id));
+  const label = `Contract ${randomUUID()}`;
+  decide = async ({ observations }) => {
+    if (!observations.length) return dispatch('orders.entryChoices', { productId: product.id });
+    const choices = observations[0].result?.data as { productId: string; treeVersionId: string; groups: { selectionKey: string; choices: {label: string; value: string}[] }[] };
+    expect(choices.treeVersionId).toBe(version.id);
+    const group = choices.groups[0];
+    return dispatch('orders.createConfigured', { requestId: randomUUID(), header: { customerId: customer.id, label }, routeAfterSave: 'save_only', lines: [{ productId: choices.productId, quantity: 2, selections: [{ key: group.selectionKey, value: group.choices.find(c => c.label === 'Double')!.value }] }] });
+  };
+  const review = await reviewed(await conversation(), `Prepare two double-sided ${product.name} for ${customer.companyName}.`, 'orders.createConfigured');
+  const rows = () => db.select().from(s.orders).where(and(eq(s.orders.organizationId, org), eq(s.orders.label, label)));
+  expect(await rows()).toHaveLength(0);
+  await review.confirm().set(signed()).expect(200); await review.confirm().set(signed()).expect(200);
+  const orders = await rows(); expect(orders).toHaveLength(1); expect(orders[0].customerId).toBe(customer.id); expect(Number(orders[0].total)).toBe(8);
+  expect(await db.select().from(s.orderLineItems).where(eq(s.orderLineItems.orderId, orders[0].id))).toMatchObject([{ productId: product.id, pbv2TreeVersionId: version.id, quantity: 2, optionSelectionsJson: { selected: { sides: { value: 'double' } } } }]);
+  review.assertReload();
+});
+
+test('composer contract: a ready intake creates one inactive product with its reviewed option tree', async () => {
+  registerCatalogMigrationLabRoutes(app, { ...guards, assertInternalUser: req => req.user?.id === actor, productIntakeAiProvider: null });
+  const name = `Contract banner ${randomUUID()}`, secret = `private-source-${randomUUID()}`;
+  const fact = (value: string) => ({ value, confidence: 95, evidence: [] });
+  const [session] = await db.insert(s.productIntakeSessions).values({ organizationId: org, createdByUserId: actor, updatedByUserId: actor,
+    status: 'ready_for_draft', sourceType: 'text_description', sourceText: `Custom banner, $2 per square foot. Internal reference: ${secret}.`, aiBriefJson: {
+      workflowState: 'REVIEW_READY', source: 'live_ai', overallConfidence: 95, fallbackReason: null,
+      productIdentity: { likelyProductName: fact(name), category: fact('Banner'), productType: fact('Roll') },
+      materialAnalysis: { detectedMaterialReferences: [], likelyMaterialMatches: [], confidence: 90, evidence: [] },
+      sizeBehavior: { behavior: 'custom_dimensions', confidence: 90, evidence: [] }, quantityBehavior: { behavior: 'quantity_based', confidence: 90, evidence: [] },
+      pricingAnalysis: { behavior: 'area_based', confidence: 90, evidence: [] }, requiredOptions: [], optionalOptions: [
+        { label: 'Grommets', normalizedGroup: 'grommets', required: false, confidence: 90, sampleValues: ['None', 'Corners'], sourcePaths: [], templateMatches: [], evidence: [] },
+      ], templateMatches: [], redundantFields: [], sourceEvidence: [], draftWarnings: [], missingDecisions: [],
+    } }).returning();
+  decide = async () => dispatch('product_intake.create_draft', { sessionId: session.id });
+  const review = await reviewed(await conversation(), `Create an inactive draft from ready intake ${session.id}. Do not publish it.`, 'product_intake.create_draft', [], [secret]);
+  review.assertReload();
+  expect(review.snapshot.input).toEqual({ sessionId: session.id });
+  const nodes = review.snapshot.preview.details.configuration.nodes;
+  expect(JSON.stringify(nodes)).toContain('Corners');
+  const catalog = () => db.select().from(s.products).where(and(eq(s.products.organizationId, org), eq(s.products.name, name)));
+  const intake = () => db.select().from(s.productIntakeSessions).where(eq(s.productIntakeSessions.id, session.id));
+  expect(await catalog()).toEqual([]); expect(await intake()).toEqual([session]);
+  await review.confirm().set(signed()).expect(200); await review.confirm().set(signed()).expect(200);
+  const products = await catalog(); expect(products).toHaveLength(1);
+  expect(products[0]).toMatchObject({ isActive: false, pbv2ActiveTreeVersionId: null });
+  const versions = await db.select().from(s.pbv2TreeVersions).where(eq(s.pbv2TreeVersions.productId, products[0].id));
+  expect(versions).toHaveLength(1); expect(versions[0].status).toBe('DRAFT');
+  expect(versions[0].treeJson.nodes).toEqual(nodes);
+  expect(await intake()).toMatchObject([{ status: 'draft_created', createdProductId: products[0].id, createdPbv2TreeVersionId: versions[0].id }]);
+});
+
+test('composer history retains a delivered option label after the native value changes', async () => {
+  const [product] = await db.insert(s.products).values({ organizationId: org, name: 'Choice history sign', description: 'Fixture' }).returning();
+  const tree = (label: string) => ({ schemaVersion: 2, rootNodeIds: ['sides'], nodes: { sides: { id: 'sides', label: 'Sides', kind: 'question',
+    input: { type: 'select', selectionKey: 'sides' }, choices: [{ id: 'double', value: 'double', label }] } } });
+  const original = 'Double sided';
+  const [version] = await db.insert(s.pbv2TreeVersions).values({ organizationId: org, productId: product.id, schemaVersion: 2, status: 'ACTIVE', treeJson: tree(original) }).returning();
+  await db.update(s.products).set({ pbv2ActiveTreeVersionId: version.id }).where(eq(s.products.id, product.id));
+  decide = async ({ observations }) => {
+    if (!observations.length) return dispatch('orders.entryChoices', { productId: product.id });
+    const choices = observations[0].result?.data as { groups: { choices: { label: string }[] }[] };
+    return { kind: 'complete', response: choices.groups[0].choices[0].label };
+  };
+  const url = await conversation();
+  const turn = await request(app).post(`${url}/turns`).set(signed()).send({ context, message: `Show the choices for ${product.id}.`, clientRequestId: randomUUID() }).expect(201);
+  expect(turn.body.data.message.content).toBe(original);
+  const reload = () => request(app).get(url).set(signed());
+  expect((await reload().expect(200)).body.data.messages.at(-1).content).toBe(original);
+  const relabel = (label: string) => db.update(s.pbv2TreeVersions).set({ treeJson: tree(label) }).where(eq(s.pbv2TreeVersions.id, version.id));
+  await relabel('Changed label');
+  const denied = await reload().expect(200);
+  expect(denied.text).toContain(original);
+  await relabel(original);
+  expect((await reload().expect(200)).body.data.messages.at(-1).content).toBe(original);
+});
+
+test('ordinary report detail and rename review remain in owned history after demotion', async () => {
+  const url=await conversation(), title='Report follow-up';
+  const [report]=await db.insert(s.aiReports).values({organizationId:org,ownerUserId:actor,title,dataSnapshotAt:new Date(),definitionJson:{version:'v1',title,audience:'private',timezone:'UTC',dataSnapshotAt:new Date().toISOString(),filters:{},sources:[],sections:[{kind:'kpi_grid',title:'Orders',items:[{label:'Count',value:'3'}]}]}}).returning();
+  decide=async({observations})=>observations.length ? {kind:'complete',response:`Report: ${(observations[0].result?.data as {title:string}).title}`} : dispatch('reports.saved_get',{reportId:report.id});
+  const answer=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Open this report',clientRequestId:randomUUID()}).expect(201);
+  expect(answer.body.data.message.content).toContain(title);
+  await request(app).get(url).set(signed()).expect(200);
+  decide=async()=>dispatch('reports.saved_update',{reportId:report.id,title:'Renamed from follow-up'});
+  const review=await reviewed(url,'Rename that report.','reports.saved_update');review.assertReload();
+  const membership=and(eq(s.userOrganizations.organizationId,org),eq(s.userOrganizations.userId,actor));
+  try {
+    await db.update(s.userOrganizations).set({role:'member'}).where(membership);
+    const denied=await request(app).get(url).set(signed()).expect(200);expect(denied.text).toContain(title);
+  } finally {await db.update(s.userOrganizations).set({role:'admin'}).where(membership);}
+  await review.confirm().set(signed()).expect(200);
+  expect((await db.select().from(s.aiReports).where(eq(s.aiReports.id,report.id)))[0].title).toBe('Renamed from follow-up');
+});
+
+test('ordinary vendor search follow-up retains a delivered historical result', async()=>{
+  const url=await conversation(), name=`Vendor ${randomUUID()}`;
+  const [vendor]=await db.insert(s.vendors).values({organizationId:org,name}).returning();
+  const args={context,message:'Find this supplier',clientRequestId:randomUUID()};
+  decide=async({observations})=>observations.length?{kind:'complete',response:(observations[0].result!.data as unknown as {name:string}[])[0].name}:dispatch('vendors.list',{search:name});
+  expect((await request(app).post(`${url}/turns`).set(signed()).send(args).expect(201)).body.data.message.content).toBe(name);
+  await db.insert(s.vendors).values({organizationId:org,name:name+' other'});
+  decide=async()=>({kind:'complete',response:'Follow-up available.'});
+  await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Summarize',clientRequestId:randomUUID()}).expect(201);
+  await request(app).get(url).set(signed()).expect(200);
+  await db.update(s.vendors).set({name:'Changed vendor'}).where(eq(s.vendors.id,vendor.id));
+  let calls=0;decide=async()=>{calls++;return {kind:'complete',response:'Unexpected provider call'};};
+  const continued=await request(app).post(`${url}/turns`).set(signed()).send({context,message:'Repeat'}).expect(201);
+  expect(continued.body.data.message.content).toBe('Unexpected provider call');expect(calls).toBe(1);
+  expect((await request(app).get(url).set(signed()).expect(200)).text).toContain(name);
+});

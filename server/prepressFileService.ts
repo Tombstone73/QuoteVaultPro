@@ -1,3 +1,4 @@
+import {afterOperationalCommit} from './services/operationalDependencyEvents';
 /**
  * Prepress File Service
  * 
@@ -9,6 +10,9 @@
  */
 
 import { db } from "./db";
+import { prepressSessions } from '@shared/schema';
+import { StaffOperationError } from './operations';
+import type { StaffOperationTransaction } from './operations';
 import { auditLogs, lineItemArtwork, lineItemFiles, orders, orderLineItems, orderAttachments, organizations, productionJobs, localFileDestinations, localFileCopyJobs } from "../shared/schema";
 import { eq, and, desc } from "drizzle-orm";
 import { getStorageClient } from "./objectStorage";
@@ -399,8 +403,8 @@ export function resolveFileUploadNamingPolicyFromPreferences(
   };
 }
 
-export async function getFileUploadNamingPolicy(organizationId: string): Promise<FileUploadNamingPolicy> {
-  const [org] = await db
+export async function getFileUploadNamingPolicy(organizationId: string, store: Pick<typeof db, 'select'> = db): Promise<FileUploadNamingPolicy> {
+  const [org] = await store
     .select({ settings: organizations.settings })
     .from(organizations)
     .where(eq(organizations.id, organizationId))
@@ -456,7 +460,7 @@ export async function generateFinalProductionFilePreview(
 /**
  * Upload a file to storage and create line_item_files record
  */
-export async function uploadLineItemFile(params: {
+type PrepressUpload = {
   organizationId: string;
   orderId: string;
   lineItemId: string;
@@ -473,7 +477,19 @@ export async function uploadLineItemFile(params: {
   originalFilename: string;
   mimeType: string;
   createdByUserId: string;
-}): Promise<LineItemFile> {
+};
+export async function assertPrepressUploadScope(scope: Pick<PrepressUpload, 'organizationId'|'orderId'|'lineItemId'|'prepressSessionId'>, tx?: StaffOperationTransaction) {
+  const { organizationId, orderId, lineItemId, prepressSessionId } = scope;
+  const runner = tx ?? db;
+  const q = runner.select({ id: orderLineItems.id }).from(orderLineItems).innerJoin(orders, eq(orders.id, orderLineItems.orderId))
+    .where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId), eq(orderLineItems.id, lineItemId))).limit(1);
+  if (!(await (tx ? q.for('share') : q)).length) throw new StaffOperationError(404, 'Line item not found');
+  if (!prepressSessionId) return;
+  const s = runner.select({ id: prepressSessions.id }).from(prepressSessions).where(and(eq(prepressSessions.organizationId, organizationId),
+    eq(prepressSessions.id, prepressSessionId), eq(prepressSessions.orderId, orderId), eq(prepressSessions.lineItemId, lineItemId))).limit(1);
+  if (!(await (tx ? s.for('share') : s)).length) throw new StaffOperationError(404, 'Prepress session not found for this line');
+}
+export async function uploadLineItemFile(params: PrepressUpload, replacing?: LineItemFile): Promise<LineItemFile> {
   const {
     organizationId,
     orderId,
@@ -496,6 +512,7 @@ export async function uploadLineItemFile(params: {
     throw new Error(`File size exceeds maximum allowed size of ${MAX_FILE_SIZE_MB}MB`);
   }
 
+  await assertPrepressUploadScope(params);
   const stored = await storageApplicationService.finalizeUpload({
     organizationId,
     createdByUserId,
@@ -511,15 +528,25 @@ export async function uploadLineItemFile(params: {
       originalFilename,
       mimeType: mimeType || "application/octet-stream",
     },
-    persistLink: async (tx, result) => {
-      const storagePath = result.legacyRelativePath ?? result.legacyFileUrl;
+    persistLink: (tx, result) => linkPrepressOriginal(tx, params, { fileRecordId: result.fileRecord.id, storagePath: result.legacyRelativePath ?? result.legacyFileUrl,
+      storageKey: result.storedObject.objectKey ?? result.storedObject.localPathRef, bucket: result.storedObject.bucket, sizeBytes: result.storedObject.sizeBytes, mimeType: result.storedObject.mimeType }, replacing),
+  });
+
+  if (role === 'final') await queueLineItemFilePreviewRepair({ fileId: stored.linkedRecord.id, organizationId, actorUserId: createdByUserId }).completion;
+  return stored.linkedRecord;
+}
+export async function linkPrepressOriginal(tx: StaffOperationTransaction, params: Omit<PrepressUpload, 'buffer' | 'mimeType'>,
+  stored: { fileRecordId: string; storagePath: string; storageKey: string | null; bucket: string | null; sizeBytes: number; mimeType: string }, replacing?: LineItemFile) {
+      await assertPrepressUploadScope(params, tx);
+      const { organizationId, orderId, lineItemId, productionRunId, prepressSessionId, role, tag, productionQuantity, productionGroupId, sourceArtworkSide,
+        sourceArtworkOrigin, originalFilename, createdByUserId } = params;
       if (role === "original") {
         await canonicalArtworkWriteService.attachSourceArtwork({
           tx,
           organizationId,
           orderId,
           lineItemId,
-          fileRecordId: result.fileRecord.id,
+          fileRecordId: stored.fileRecordId,
           side: sourceArtworkSide ?? "na",
           actorUserId: createdByUserId,
           origin: sourceArtworkOrigin ?? "staff_upload",
@@ -534,35 +561,24 @@ export async function uploadLineItemFile(params: {
         lineItemId,
         productionRunId: productionRunId ?? null,
         prepressSessionId: prepressSessionId || null,
-        fileRecordId: result.fileRecord.id,
+        fileRecordId: stored.fileRecordId,
         role,
         status: "active",
         tag: tag || null,
         productionQuantity: resolvedProductionQuantity,
         productionGroupId: role === "final" ? productionGroupId ?? null : null,
         sourceArtworkSide: sourceArtworkSide ?? null,
-        storageBucket: result.storedObject.bucket,
-        storagePath,
-        storageKey: result.storedObject.objectKey ?? result.storedObject.localPathRef,
+        storageBucket: stored.bucket,
+        storagePath: stored.storagePath,
+        storageKey: stored.storageKey,
         originalFilename,
-        mimeType: result.storedObject.mimeType,
-        sizeBytes: result.storedObject.sizeBytes,
+        mimeType: stored.mimeType,
+        sizeBytes: stored.sizeBytes,
         supersedesFileId: null,
         createdByUserId,
       }).returning();
+      if (replacing) await supersedePrepressFile(tx, replacing, inserted, createdByUserId);
       return inserted;
-    },
-  });
-
-  if (role === "final") {
-    await queueLineItemFilePreviewRepair({
-      fileId: stored.linkedRecord.id,
-      organizationId,
-      actorUserId: createdByUserId,
-    }).completion;
-  }
-
-  return stored.linkedRecord;
 }
 
 /**
@@ -573,15 +589,15 @@ export async function uploadLineItemFile(params: {
 export async function enqueueFinalProductionFileCopy(params: {
   organizationId: string;
   file: LineItemFile;
-}): Promise<{ enqueued: boolean; copyJobId: string | null }> {
-  const [order] = await db
+}, store: Pick<typeof db, 'select'|'insert'> = db): Promise<{ enqueued: boolean; copyJobId: string | null }> {
+  const [order] = await store
     .select({ customerId: orders.customerId, orderNumber: orders.orderNumber })
     .from(orders)
     .where(and(eq(orders.id, params.file.orderId), eq(orders.organizationId, params.organizationId)))
     .limit(1);
   if (!order?.customerId) return { enqueued: false, copyJobId: null };
 
-  const [destination] = await db
+  const [destination] = await store
     .select({ id: localFileDestinations.id })
     .from(localFileDestinations)
     .where(and(
@@ -592,7 +608,7 @@ export async function enqueueFinalProductionFileCopy(params: {
     .limit(1);
   if (!destination) return { enqueued: false, copyJobId: null };
 
-  const [existing] = await db
+  const [existing] = await store
     .select({ id: localFileCopyJobs.id })
     .from(localFileCopyJobs)
     .where(and(
@@ -603,7 +619,7 @@ export async function enqueueFinalProductionFileCopy(params: {
     .limit(1);
   if (existing) return { enqueued: false, copyJobId: existing.id };
 
-  const namingPolicy = await getFileUploadNamingPolicy(params.organizationId);
+  const namingPolicy = await getFileUploadNamingPolicy(params.organizationId, store);
   const outputFilename = buildComputedDisplayFilename({
     role: params.file.role,
     originalFilename: params.file.originalFilename,
@@ -612,7 +628,7 @@ export async function enqueueFinalProductionFileCopy(params: {
     numericJobNumber: numericJobNumberFromFull(order.orderNumber || ""),
     namingPolicy,
   });
-  const [copyJob] = await db.insert(localFileCopyJobs).values({
+  const [copyJob] = await store.insert(localFileCopyJobs).values({
     organizationId: params.organizationId,
     destinationId: destination.id,
     sourceFileId: params.file.id,
@@ -754,6 +770,195 @@ export type PromoteCustomerArtworkSource =
   | { kind: "line_item_original"; fileId: string }
   | { kind: "order_attachment"; attachmentId: string };
 
+export type CustomerArtParams = {
+  organizationId: string;
+  orderId: string;
+  lineItemId: string;
+  prepressSessionId?: string | null;
+  createdByUserId: string;
+  tag: string;
+  artworkSide: "front" | "back" | "both" | "na";
+  source: PromoteCustomerArtworkSource;
+};
+export async function persistPromotedArtwork(tx:StaffOperationTransaction,params:CustomerArtParams,source:PromotableArtworkFile,stored:{fileRecordId:string;storagePath:string;bucket:string|null;mimeType:string;sizeBytes:number}) {
+  const tag=params.tag.trim();
+      const sourceArtwork = await canonicalArtworkWriteService.attachSourceArtwork({
+        tx,
+        organizationId: params.organizationId,
+        orderId: params.orderId,
+        lineItemId: params.lineItemId,
+        fileRecordId: stored.fileRecordId,
+        side: params.artworkSide,
+        allocationQuantity: source.productionQuantity ?? null,
+        allocationGroupId: source.productionGroupId ?? null,
+        actorUserId: params.createdByUserId,
+        origin: "legacy_backfill",
+      });
+      await canonicalArtworkWriteService.promoteArtworkForProduction({
+        tx,
+        organizationId: params.organizationId,
+        orderId: params.orderId,
+        lineItemId: params.lineItemId,
+        fileRecordId: stored.fileRecordId,
+        side: params.artworkSide,
+        allocationQuantity: source.productionQuantity ?? null,
+        allocationGroupId: source.productionGroupId ?? null,
+        actorUserId: params.createdByUserId,
+        parentArtworkId: sourceArtwork.id,
+      });
+      const storagePath = stored.storagePath;
+      const fallbackProductionQuantity = source.productionQuantity == null
+        ? await defaultFinalProductionQuantityForLine(tx, {
+            organizationId: params.organizationId,
+            lineItemId: params.lineItemId,
+          })
+        : null;
+      const [inserted] = await tx.insert(lineItemFiles).values(buildPromotedFinalFileLink({
+        organizationId: params.organizationId,
+        orderId: params.orderId,
+        lineItemId: params.lineItemId,
+        prepressSessionId: params.prepressSessionId ?? null,
+        createdByUserId: params.createdByUserId,
+        tag,
+        fallbackProductionQuantity,
+        source: {
+          ...source,
+          fileRecordId: stored.fileRecordId,
+          storageBucket: stored.bucket,
+          storagePath,
+          storageKey: stored.storagePath,
+          mimeType: stored.mimeType,
+          sizeBytes: stored.sizeBytes,
+        },
+      })).returning();
+      await tx.insert(auditLogs).values({
+        organizationId: params.organizationId,
+        userId: params.createdByUserId,
+        actionType: "promoted_customer_artwork_to_production_artwork",
+        entityType: "order_line_item",
+        entityId: params.lineItemId,
+        description: "Promoted customer artwork to production artwork.",
+        newValues: {
+          originalCustomerFileId: source.sourceFileId,
+          originalCustomerAttachmentId: source.sourceOrderAttachmentId,
+          productionFileId: inserted.id,
+          lineItemId: params.lineItemId,
+          tag,
+          artworkSide: params.artworkSide,
+          sourceType: source.sourceType,
+        },
+      });
+      return inserted;
+}
+export async function currentCustomerArt(params:CustomerArtParams,runner:typeof db|StaffOperationTransaction=db) {
+  const tag = params.tag.trim();
+  if (!tag || tag === "none") {
+    throw Object.assign(new Error("Production tag is required."), { statusCode: 400, code: "PRODUCTION_TAG_REQUIRED" });
+  }
+
+  let source: PromotableArtworkFile;
+  if (params.source.kind === "line_item_original") {
+    const [original] = await runner
+      .select()
+      .from(lineItemFiles)
+      .where(and(
+        eq(lineItemFiles.id, params.source.fileId),
+        eq(lineItemFiles.organizationId, params.organizationId),
+        eq(lineItemFiles.orderId, params.orderId),
+        eq(lineItemFiles.lineItemId, params.lineItemId),
+        eq(lineItemFiles.role, "original"),
+        eq(lineItemFiles.status, "active"),
+      ))
+      .limit(1);
+    if (!original) {
+      throw Object.assign(new Error("Customer artwork source file not found."), { statusCode: 404, code: "SOURCE_ARTWORK_NOT_FOUND" });
+    }
+    if (!original.fileRecordId) {
+      throw Object.assign(new Error("Customer artwork is missing a canonical file identity and cannot be assigned without copying."), { statusCode: 409, code: "SOURCE_STORAGE_PLACEMENT_MISSING" });
+    }
+    source = {
+      fileRecordId: original.fileRecordId,
+      sourceFileId: original.id,
+      sourceOrderAttachmentId: null,
+      sourceType: "line_item_original",
+      sourceArtworkSide: params.artworkSide,
+      storageBucket: original.storageBucket,
+      storagePath: original.storagePath,
+      storageKey: original.storageKey,
+      originalFilename: original.originalFilename,
+      mimeType: original.mimeType,
+      sizeBytes: original.sizeBytes,
+      productionQuantity: original.productionQuantity,
+      productionGroupId: original.productionGroupId,
+    };
+  } else {
+    const [attachment] = await runner
+      .select({
+        id: orderAttachments.id,
+        orderId: orderAttachments.orderId,
+        orderLineItemId: orderAttachments.orderLineItemId,
+        fileRecordId: orderAttachments.fileRecordId,
+        fileName: orderAttachments.fileName,
+        originalFilename: orderAttachments.originalFilename,
+        mimeType: orderAttachments.mimeType,
+        fileUrl: orderAttachments.fileUrl,
+        relativePath: orderAttachments.relativePath,
+        sizeBytes: orderAttachments.sizeBytes,
+        fileSize: orderAttachments.fileSize,
+        role: orderAttachments.role,
+        side: orderAttachments.side,
+        productionQuantity: orderAttachments.productionQuantity,
+        productionGroupId: orderAttachments.productionGroupId,
+      })
+      .from(orderAttachments)
+      .innerJoin(orders, eq(orderAttachments.orderId, orders.id))
+      .where(and(
+        eq(orderAttachments.id, params.source.attachmentId),
+        eq(orderAttachments.orderId, params.orderId),
+        eq(orderAttachments.orderLineItemId, params.lineItemId),
+        eq(orderAttachments.role, "artwork"),
+        eq(orders.organizationId, params.organizationId),
+      ))
+      .limit(1);
+    if (!attachment) {
+      throw Object.assign(new Error("Customer artwork attachment not found."), { statusCode: 404, code: "SOURCE_ARTWORK_NOT_FOUND" });
+    }
+    if (!attachment.fileRecordId) {
+      throw Object.assign(new Error("Customer artwork is missing a canonical file identity and cannot be assigned without copying."), { statusCode: 409, code: "SOURCE_STORAGE_PLACEMENT_MISSING" });
+    }
+    const resolvedOriginal = await resolveOriginalFileAccess({
+      id: attachment.id,
+      fileRecordId: attachment.fileRecordId,
+      fileName: attachment.fileName,
+      originalFilename: attachment.originalFilename,
+      mimeType: attachment.mimeType,
+      fileUrl: attachment.fileUrl,
+      fileKey: attachment.relativePath,
+    });
+    const resolvedStoragePath = resolvedOriginal.objectPath || attachment.relativePath || attachment.fileUrl || null;
+    if (resolvedOriginal.availabilityStatus !== "available" || !resolvedStoragePath) {
+      throw Object.assign(new Error("Customer artwork source is not available for assignment."), { statusCode: 409, code: "SOURCE_STORAGE_PLACEMENT_MISSING" });
+    }
+    source = {
+      fileRecordId: attachment.fileRecordId,
+      sourceFileId: null,
+      sourceOrderAttachmentId: attachment.id,
+      sourceType: "order_attachment",
+      sourceArtworkSide: params.artworkSide,
+      storageBucket: null,
+      storagePath: resolvedStoragePath,
+      storageKey: resolvedStoragePath,
+      originalFilename: attachment.originalFilename || attachment.fileName || `artwork-${attachment.id}`,
+      mimeType: attachment.mimeType || resolvedOriginal.mimeType || "application/octet-stream",
+      sizeBytes: Math.max(0, Number(attachment.sizeBytes ?? attachment.fileSize ?? 0)),
+      productionQuantity: attachment.productionQuantity ?? null,
+      productionGroupId: attachment.productionGroupId ?? null,
+    };
+  }
+
+  return source;
+}
+export async function finishProductionFile(params:CustomerArtParams,file:LineItemFile){await queueLineItemFilePreviewRepair({fileId:file.id,organizationId:params.organizationId,actorUserId:params.createdByUserId}).completion;await enqueueFinalProductionFileCopy({organizationId:params.organizationId,file}).catch(()=>null);}
 export async function promoteCustomerArtworkToProductionArtwork(params: {
   organizationId: string;
   orderId: string;
@@ -903,205 +1108,18 @@ export async function promoteCustomerArtworkToProductionArtwork(params: {
       mimeType: source.mimeType,
       fileSize: source.sizeBytes,
     },
-    persistLink: async (tx, result) => {
-      const sourceArtwork = await canonicalArtworkWriteService.attachSourceArtwork({
-        tx,
-        organizationId: params.organizationId,
-        orderId: params.orderId,
-        lineItemId: params.lineItemId,
-        fileRecordId: result.fileRecord.id,
-        side: params.artworkSide,
-        allocationQuantity: source.productionQuantity ?? null,
-        allocationGroupId: source.productionGroupId ?? null,
-        actorUserId: params.createdByUserId,
-        origin: "legacy_backfill",
-      });
-      await canonicalArtworkWriteService.promoteArtworkForProduction({
-        tx,
-        organizationId: params.organizationId,
-        orderId: params.orderId,
-        lineItemId: params.lineItemId,
-        fileRecordId: result.fileRecord.id,
-        side: params.artworkSide,
-        allocationQuantity: source.productionQuantity ?? null,
-        allocationGroupId: source.productionGroupId ?? null,
-        actorUserId: params.createdByUserId,
-        parentArtworkId: sourceArtwork.id,
-      });
-      const storagePath = result.legacyRelativePath ?? result.legacyFileUrl;
-      const fallbackProductionQuantity = source.productionQuantity == null
-        ? await defaultFinalProductionQuantityForLine(tx, {
-            organizationId: params.organizationId,
-            lineItemId: params.lineItemId,
-          })
-        : null;
-      const [inserted] = await tx.insert(lineItemFiles).values(buildPromotedFinalFileLink({
-        organizationId: params.organizationId,
-        orderId: params.orderId,
-        lineItemId: params.lineItemId,
-        prepressSessionId: params.prepressSessionId ?? null,
-        createdByUserId: params.createdByUserId,
-        tag,
-        fallbackProductionQuantity,
-        source: {
-          ...source,
-          fileRecordId: result.fileRecord.id,
-          storageBucket: result.storedObject.bucket,
-          storagePath,
-          storageKey: result.storedObject.objectKey ?? result.storedObject.localPathRef ?? storagePath,
-          mimeType: result.storedObject.mimeType,
-          sizeBytes: result.storedObject.sizeBytes,
-        },
-      })).returning();
-      await tx.insert(auditLogs).values({
-        organizationId: params.organizationId,
-        userId: params.createdByUserId,
-        actionType: "promoted_customer_artwork_to_production_artwork",
-        entityType: "order_line_item",
-        entityId: params.lineItemId,
-        description: "Promoted customer artwork to production artwork.",
-        newValues: {
-          originalCustomerFileId: source.sourceFileId,
-          originalCustomerAttachmentId: source.sourceOrderAttachmentId,
-          productionFileId: inserted.id,
-          lineItemId: params.lineItemId,
-          tag,
-          artworkSide: params.artworkSide,
-          sourceType: source.sourceType,
-        },
-      });
-      return inserted;
-    },
+    persistLink: (tx,result) => persistPromotedArtwork(tx,params,source,{fileRecordId:result.fileRecord.id,storagePath:result.legacyRelativePath??result.legacyFileUrl,bucket:result.storedObject.bucket,mimeType:result.storedObject.mimeType,sizeBytes:result.storedObject.sizeBytes}),
   });
 
-  await queueLineItemFilePreviewRepair({
-    fileId: stored.linkedRecord.id,
-    organizationId: params.organizationId,
-    actorUserId: params.createdByUserId,
-  }).completion;
-  await enqueueFinalProductionFileCopy({ organizationId: params.organizationId, file: stored.linkedRecord }).catch(() => ({ enqueued: false, copyJobId: null }));
-  return { file: stored.linkedRecord, created: true };
+  await finishProductionFile(params,stored.linkedRecord);
+  return {file:stored.linkedRecord,created:true};
 }
-
-export async function assignCustomerArtworkAsProductionArtwork(params: {
-  organizationId: string;
-  orderId: string;
-  lineItemId: string;
-  prepressSessionId?: string | null;
-  createdByUserId: string;
-  tag: string;
-  artworkSide: "front" | "back" | "both" | "na";
-  source: PromoteCustomerArtworkSource;
-}): Promise<{ file: LineItemFile; created: boolean }> {
-  const tag = params.tag.trim();
-  if (!tag || tag === "none") {
-    throw Object.assign(new Error("Production tag is required."), { statusCode: 400, code: "PRODUCTION_TAG_REQUIRED" });
-  }
-
-  let source: PromotableArtworkFile;
-  if (params.source.kind === "line_item_original") {
-    const [original] = await db
-      .select()
-      .from(lineItemFiles)
-      .where(and(
-        eq(lineItemFiles.id, params.source.fileId),
-        eq(lineItemFiles.organizationId, params.organizationId),
-        eq(lineItemFiles.orderId, params.orderId),
-        eq(lineItemFiles.lineItemId, params.lineItemId),
-        eq(lineItemFiles.role, "original"),
-        eq(lineItemFiles.status, "active"),
-      ))
-      .limit(1);
-    if (!original) {
-      throw Object.assign(new Error("Customer artwork source file not found."), { statusCode: 404, code: "SOURCE_ARTWORK_NOT_FOUND" });
-    }
-    if (!original.fileRecordId) {
-      throw Object.assign(new Error("Customer artwork is missing a canonical file identity and cannot be assigned without copying."), { statusCode: 409, code: "SOURCE_STORAGE_PLACEMENT_MISSING" });
-    }
-    source = {
-      fileRecordId: original.fileRecordId,
-      sourceFileId: original.id,
-      sourceOrderAttachmentId: null,
-      sourceType: "line_item_original",
-      sourceArtworkSide: params.artworkSide,
-      storageBucket: original.storageBucket,
-      storagePath: original.storagePath,
-      storageKey: original.storageKey,
-      originalFilename: original.originalFilename,
-      mimeType: original.mimeType,
-      sizeBytes: original.sizeBytes,
-      productionQuantity: original.productionQuantity,
-      productionGroupId: original.productionGroupId,
-    };
-  } else {
-    const [attachment] = await db
-      .select({
-        id: orderAttachments.id,
-        orderId: orderAttachments.orderId,
-        orderLineItemId: orderAttachments.orderLineItemId,
-        fileRecordId: orderAttachments.fileRecordId,
-        fileName: orderAttachments.fileName,
-        originalFilename: orderAttachments.originalFilename,
-        mimeType: orderAttachments.mimeType,
-        fileUrl: orderAttachments.fileUrl,
-        relativePath: orderAttachments.relativePath,
-        sizeBytes: orderAttachments.sizeBytes,
-        fileSize: orderAttachments.fileSize,
-        role: orderAttachments.role,
-        side: orderAttachments.side,
-        productionQuantity: orderAttachments.productionQuantity,
-        productionGroupId: orderAttachments.productionGroupId,
-      })
-      .from(orderAttachments)
-      .innerJoin(orders, eq(orderAttachments.orderId, orders.id))
-      .where(and(
-        eq(orderAttachments.id, params.source.attachmentId),
-        eq(orderAttachments.orderId, params.orderId),
-        eq(orderAttachments.orderLineItemId, params.lineItemId),
-        eq(orderAttachments.role, "artwork"),
-        eq(orders.organizationId, params.organizationId),
-      ))
-      .limit(1);
-    if (!attachment) {
-      throw Object.assign(new Error("Customer artwork attachment not found."), { statusCode: 404, code: "SOURCE_ARTWORK_NOT_FOUND" });
-    }
-    if (!attachment.fileRecordId) {
-      throw Object.assign(new Error("Customer artwork is missing a canonical file identity and cannot be assigned without copying."), { statusCode: 409, code: "SOURCE_STORAGE_PLACEMENT_MISSING" });
-    }
-    const resolvedOriginal = await resolveOriginalFileAccess({
-      id: attachment.id,
-      fileRecordId: attachment.fileRecordId,
-      fileName: attachment.fileName,
-      originalFilename: attachment.originalFilename,
-      mimeType: attachment.mimeType,
-      fileUrl: attachment.fileUrl,
-      fileKey: attachment.relativePath,
-    });
-    const resolvedStoragePath = resolvedOriginal.objectPath || attachment.relativePath || attachment.fileUrl || null;
-    if (resolvedOriginal.availabilityStatus !== "available" || !resolvedStoragePath) {
-      throw Object.assign(new Error("Customer artwork source is not available for assignment."), { statusCode: 409, code: "SOURCE_STORAGE_PLACEMENT_MISSING" });
-    }
-    source = {
-      fileRecordId: attachment.fileRecordId,
-      sourceFileId: null,
-      sourceOrderAttachmentId: attachment.id,
-      sourceType: "order_attachment",
-      sourceArtworkSide: params.artworkSide,
-      storageBucket: null,
-      storagePath: resolvedStoragePath,
-      storageKey: resolvedStoragePath,
-      originalFilename: attachment.originalFilename || attachment.fileName || `artwork-${attachment.id}`,
-      mimeType: attachment.mimeType || resolvedOriginal.mimeType || "application/octet-stream",
-      sizeBytes: Math.max(0, Number(attachment.sizeBytes ?? attachment.fileSize ?? 0)),
-      productionQuantity: attachment.productionQuantity ?? null,
-      productionGroupId: attachment.productionGroupId ?? null,
-    };
-  }
-
+export async function assignCustomerArtworkAsProductionArtwork(params: CustomerArtParams,transaction?:StaffOperationTransaction): Promise<{ file: LineItemFile; created: boolean }> {
+  const runner=transaction??db,tag=params.tag.trim(),source=await currentCustomerArt(params,runner);
   const sourceConditions = params.source.kind === "line_item_original"
     ? [eq(lineItemFiles.sourceFileId, params.source.fileId)]
     : [eq(lineItemFiles.sourceOrderAttachmentId, params.source.attachmentId)];
-  const [existing] = await db
+  const [existing] = await runner
     .select()
     .from(lineItemFiles)
     .where(and(
@@ -1117,7 +1135,7 @@ export async function assignCustomerArtworkAsProductionArtwork(params: {
     .limit(1);
   if (existing) return { file: existing, created: false };
 
-  const [inserted] = await db.transaction(async (tx) => {
+  const write=async(tx:StaffOperationTransaction)=>{
     const sourceArtwork = await canonicalArtworkWriteService.attachSourceArtwork({
       tx,
       organizationId: params.organizationId,
@@ -1179,16 +1197,12 @@ export async function assignCustomerArtworkAsProductionArtwork(params: {
         sourceType: source.sourceType,
       },
     });
-    return [created];
-  });
+    return created;
+  };
+  const inserted=transaction?await write(transaction):await db.transaction(write);
 
-  await queueLineItemFilePreviewRepair({
-    fileId: inserted.id,
-    organizationId: params.organizationId,
-    actorUserId: params.createdByUserId,
-  }).completion;
-  await enqueueFinalProductionFileCopy({ organizationId: params.organizationId, file: inserted }).catch(() => ({ enqueued: false, copyJobId: null }));
-  return { file: inserted, created: true };
+  if(transaction) afterOperationalCommit(()=>finishProductionFile(params,inserted)); else await finishProductionFile(params,inserted);
+  return {file:inserted,created:true};
 }
 
 const previewRepairsInFlight = new Map<string, PreviewRepairEntry>();
@@ -1364,16 +1378,19 @@ export async function replaceLineItemFile(params: {
     originalFilename,
     mimeType,
     createdByUserId,
-  });
-
-  // Mark old file as superseded
-  await db
+  }, existingFile);
+  return newFile;
+}
+export async function supersedePrepressFile(tx: StaffOperationTransaction, existingFile: LineItemFile, newFile: LineItemFile, createdByUserId: string) {
+  const { organizationId, id: fileId } = existingFile;
+  const [changed] = await tx
     .update(lineItemFiles)
     .set({ status: "superseded" })
-    .where(eq(lineItemFiles.id, fileId));
+    .where(and(eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.id, fileId), eq(lineItemFiles.status, 'active'))).returning({ id: lineItemFiles.id });
+  if (!changed) throw Object.assign(new Error('Cannot replace superseded file'), { statusCode: 409 });
 
   // Update new file to reference old
-  await db
+  await tx
     .update(lineItemFiles)
     .set({ supersedesFileId: fileId })
     .where(eq(lineItemFiles.id, newFile.id));
@@ -1385,7 +1402,6 @@ export async function replaceLineItemFile(params: {
   if (existingFile.role === "original" && existingFile.fileRecordId && newFile.fileRecordId) {
     const replacedFileRecordId = existingFile.fileRecordId;
     const replacementFileRecordId = newFile.fileRecordId;
-    await db.transaction(async (tx) => {
       const [replacementArtwork] = await tx
         .select({ id: lineItemArtwork.id })
         .from(lineItemArtwork)
@@ -1417,25 +1433,14 @@ export async function replaceLineItemFile(params: {
           actorUserId: createdByUserId,
         });
       }
-    });
   }
-
-  return newFile;
 }
 
 /**
  * Download a file with job number prefix
  * Filename format: "{JOB_NUMBER}  {original_filename}" (two spaces)
  */
-export async function downloadLineItemFile(
-  fileId: string,
-  organizationId: string,
-  res: Response,
-  options?: { inline?: boolean }
-): Promise<void> {
-  const requestId = createDownloadRequestId();
-
-  try {
+export async function downloadFileRow(fileId:string,organizationId:string){
     const [file] = await db
       .select({
         file: lineItemFiles,
@@ -1443,11 +1448,17 @@ export async function downloadLineItemFile(
         lineItem: orderLineItems,
       })
       .from(lineItemFiles)
-      .innerJoin(orders, eq(lineItemFiles.orderId, orders.id))
-      .innerJoin(orderLineItems, eq(lineItemFiles.lineItemId, orderLineItems.id))
+      .innerJoin(orders, and(eq(lineItemFiles.orderId, orders.id),eq(orders.organizationId,organizationId)))
+      .innerJoin(orderLineItems, and(eq(lineItemFiles.lineItemId, orderLineItems.id),eq(orderLineItems.orderId,orders.id)))
       .where(and(eq(lineItemFiles.id, fileId), eq(lineItemFiles.organizationId, organizationId)))
       .limit(1);
 
+    return file;
+}
+export async function downloadLineItemFile(fileId:string,organizationId:string,res:Response,options?:{inline?:boolean}):Promise<void>{
+  const requestId=createDownloadRequestId();
+  try {
+    const file=await downloadFileRow(fileId,organizationId);
     if (!file) {
       sendDownloadFailure(res, 404, "FILE_NOT_FOUND", "File not found", requestId);
       return;
@@ -1574,23 +1585,36 @@ export async function downloadLineItemFile(
   }
 }
 
+// Check the same storage branches as the binary endpoint without returning a
+// private URL, reading the file contents, or triggering derivative generation.
+export async function originalAvailability(file:LineItemFile):Promise<'available'|'missing'|'unavailable'> {
+  try {
+    if(file.storageBucket){const [exists]=await getStorageClient().bucket(file.storageBucket).file(file.storagePath).exists();return exists?'available':'missing';}
+    const key=(file.storageKey||file.storagePath||'').trim();if(!key)return 'missing';
+    if(isSupabaseConfigured()){
+      const signed=await new SupabaseStorageService().getSignedDownloadUrl(key,60);
+      const check=await fetch(signed,{method:'HEAD'});return check.ok?'available':[404,410].includes(check.status)?'missing':'unavailable';
+    }
+    const {getAbsolutePath}=await import('./utils/fileStorage');
+    const {access,constants}=await import('node:fs/promises');
+    await access(getAbsolutePath(key),constants.R_OK);return 'available';
+  } catch(e:any){return ['ENOENT','ENOTDIR'].includes(e?.code)?'missing':'unavailable';}
+}
+
 /**
  * Download all ORIGINAL files for a line item as a ZIP
  * Each file in the zip is prefixed with job number
  */
-export async function downloadOriginalsAsZip(
-  lineItemId: string,
-  organizationId: string,
-  res: Response
-): Promise<void> {
+export async function originalArchiveRows(lineItemId:string,organizationId:string){
   // Get all active ORIGINAL files for this line item
-  const files = await db
+  return db
     .select({
       file: lineItemFiles,
       order: orders,
     })
     .from(lineItemFiles)
-    .innerJoin(orders, eq(lineItemFiles.orderId, orders.id))
+    .innerJoin(orders, and(eq(lineItemFiles.orderId, orders.id),eq(orders.organizationId,organizationId)))
+    .innerJoin(orderLineItems,and(eq(orderLineItems.id,lineItemFiles.lineItemId),eq(orderLineItems.orderId,orders.id)))
     .where(
       and(
         eq(lineItemFiles.lineItemId, lineItemId),
@@ -1601,6 +1625,9 @@ export async function downloadOriginalsAsZip(
     )
     .orderBy(lineItemFiles.createdAt);
 
+}
+export async function downloadOriginalsAsZip(lineItemId:string,organizationId:string,res:Response):Promise<void>{
+  const files=await originalArchiveRows(lineItemId,organizationId);
   if (files.length === 0) {
     res.status(404).json({ error: "No original files found" });
     return;
@@ -1849,13 +1876,7 @@ export class ProductionFileAccessError extends Error {
  * Stream a final file only when it belongs to the requested production job and tenant.
  * This is the Production-screen transport boundary; Prepress keeps its existing file route.
  */
-export async function downloadProductionFileForJob(params: {
-  jobId: string;
-  fileId: string;
-  organizationId: string;
-  inline?: boolean;
-  res: Response;
-}): Promise<void> {
+export async function assertProductionDownload(params:{jobId:string;fileId:string;organizationId:string}) {
   const [ownedFile] = await db
     .select({ fileId: lineItemFiles.id })
     .from(productionJobs)
@@ -1880,6 +1901,9 @@ export async function downloadProductionFileForJob(params: {
     throw new ProductionFileAccessError(404, "Production file not found");
   }
 
+}
+export async function downloadProductionFileForJob(params:{jobId:string;fileId:string;organizationId:string;inline?:boolean;res:Response}):Promise<void>{
+  await assertProductionDownload(params);
   await downloadLineItemFile(params.fileId, params.organizationId, params.res, { inline: params.inline });
 }
 
@@ -1890,6 +1914,8 @@ export async function ensureFinalArtworkForLineItem(params: {
   prepressSessionId?: string | null;
   createdByUserId: string;
   forcePromoteArtwork?: boolean;
+  existingFinalsTransaction?: StaffOperationTransaction;
+  existingFinalsOnly?: boolean;
 }): Promise<EnsuredFinalArtworkResult | null> {
   const { organizationId, orderId, lineItemId, prepressSessionId, createdByUserId, forcePromoteArtwork = false } = params;
   const namingPolicy = await getFileUploadNamingPolicy(organizationId);
@@ -1898,7 +1924,8 @@ export async function ensureFinalArtworkForLineItem(params: {
   // prepress upload label preference is optional.
   const defaultFinalTag = "final_print";
 
-  const existingFinals = await db
+  const runner = params.existingFinalsTransaction ?? db;
+  const existingFinals = await runner
     .select()
     .from(lineItemFiles)
     .where(
@@ -1914,7 +1941,7 @@ export async function ensureFinalArtworkForLineItem(params: {
   if (existingFinals[0] && !forcePromoteArtwork) {
     const finalizedExistingFiles = await Promise.all(existingFinals.map(async (file) => {
       if (file.tag) return file;
-      const [updated] = await db
+      const [updated] = await runner
         .update(lineItemFiles)
         .set({ tag: defaultFinalTag })
         .where(and(eq(lineItemFiles.id, file.id), eq(lineItemFiles.organizationId, organizationId)))
@@ -1928,6 +1955,7 @@ export async function ensureFinalArtworkForLineItem(params: {
       created: false,
     };
   }
+  if (params.existingFinalsOnly) return null;
 
   const [lineItem] = await db
     .select({

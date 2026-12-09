@@ -36,7 +36,10 @@ describe("Storage reference guard contract", () => {
   });
 
   test("all attachment cleanup routes use the shared guard for physical deletes", () => {
-    for (const source of [orderLineFilesRoute, orderRoute, quoteLineFilesRoute, attachmentRoute]) {
+    const cleanup = fs.readFileSync(path.join(root, 'server/services/artwork/orderArtworkRemovalCleanup.ts'), 'utf8');
+    expect(orderLineFilesRoute).toContain('afterOperationalCommit(cleanup.afterCommit)');
+    expect(cleanup).toContain('await deleteStoredObjectKeysIfUnreferenced(args)');
+    for (const source of [orderRoute, quoteLineFilesRoute, attachmentRoute]) {
       expect(source).toContain("deleteStoredObjectKeysIfUnreferenced");
     }
     expect(orderLineFilesRoute).not.toContain("deleteStoredObjectKeys({");
@@ -60,7 +63,11 @@ describe("Storage reference guard contract", () => {
   });
 
   test("metadata rows are only removed after actual storage deletion", () => {
-    for (const source of [orderLineFilesRoute, orderRoute, quoteLineFilesRoute, attachmentRoute]) {
+    const cleanup = fs.readFileSync(path.join(root, 'server/services/artwork/orderArtworkRemovalCleanup.ts'), 'utf8');
+    const confirmed=cleanup.indexOf('if(result.skipped || result.failedKeys.length || !keys.every(k=>result.deletedKeys.includes(k)))return');
+    expect(confirmed).toBeGreaterThan(0);
+    expect(cleanup.indexOf('tx.delete(fileDerivatives)')).toBeGreaterThan(confirmed);
+    for (const source of [orderRoute, quoteLineFilesRoute, attachmentRoute]) {
       expect(source).toContain("!derivativeDeletion.skipped && derivativeDeletion.failedKeys.length === 0");
       expect(source).toContain("derivativeDeletion.skipped || derivativeDeletion.failedKeys.length > 0");
     }

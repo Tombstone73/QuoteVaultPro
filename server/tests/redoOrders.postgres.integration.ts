@@ -8,6 +8,11 @@ import { organizations, users, userOrganizations, customers, products, orders, o
 import { OrdersRepository } from '../storage/orders.repo';
 import { duplicateOrder } from '../services/orderDuplicationService';
 import type { CreateRedoOrderRequest } from '../../shared/orderRedo';
+import {readFileSync} from 'node:fs';
+import {invoiceEmailCampaigns,invoiceEmailDeliveryJobs,organizationAiSettings} from '../../shared/schema';
+import {staffOperationsFor} from '../operations';
+import {dispatchNativeGoFixture} from './helpers/nativeGoFixture';
+import {createCleanCapabilityGateway} from '../services/assistant/cleanCapabilityGateway';
 jest.unstable_mockModule('sharp', () => ({ default: () => { throw new Error('No image processing in synthetic Redo tests'); } }));
 let org = '', actor = '', customer = '', product = '', otherOrg = '', app: express.Express;
 const repo = new OrdersRepository();
@@ -26,6 +31,7 @@ beforeAll(async () => {
  const admin=(req:any,res:any,next:any)=>['admin','owner'].includes(req.orgRole)?next():res.status(403).json({message:'Admin or owner required'});
  const {registerOrderRoutes}=await import('../routes/orders.routes');
  await registerOrderRoutes(app,{isAuthenticated:auth,tenantContext:auth,isAdmin:admin,isAdminOrOwner:admin});
+ (await import('../routes/assistantExecution.routes')).registerAssistantExecutionRoutes(app,{isAuthenticated:auth,tenantContext:auth});
 },180000);
 afterAll(async()=>{
  // Entirely synthetic records in a verified disposable database. Remove provenance leaves before roots.
@@ -59,6 +65,49 @@ async function fixture(group=false,gated=false){
 }
 function command(source:any,group=false):CreateRedoOrderRequest {return {requestKey:randomUUID(),expectedUpdatedAt:new Date(source.updatedAt).toISOString(),lines:source.lineItems.slice(0,group?2:1).map((line:any,index:number)=>({sourceLineItemId:line.id,quantity:index?4:2,expectedUpdatedAt:new Date(line.updatedAt).toISOString()})),reason:'Print quality',explanation:'Synthetic partial reprint',promisedDate:'2026-11-04',disposition:'no_customer_charge',confirmed:true};}
 const create=(source:any,body:any)=>request(app).post('/api/orders/'+source.id+'/redo').send(body);
+test('native vs GO: duplicate and replacement create once, deletion binds exact dependent changes',async()=>{
+ await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+ const source=await fixture(), url='/api/orders/'+source.id,registry=staffOperationsFor(app);
+ const who={organizationId:org,userId:actor,organizationRole:'admin',permissions:['assistant.internal_staff']};
+ const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+ // The schema-only loopback runner does not install migration-defined functions.
+ const trigger=await db.execute(sql`select 1 from pg_trigger where tgrelid='orders'::regclass and tgname='invalidate_order_status_notification'`);
+ if(!trigger.rows.length){const migration=readFileSync('server/db/migrations_v2/0257_order_status_notifications.sql','utf8');await db.execute(sql.raw(migration.slice(migration.indexOf('CREATE FUNCTION invalidate_order_status_notification'),migration.indexOf('CREATE FUNCTION invalidate_status_pill_notification'))));}
+ const dispatch=(id:string,args:Record<string,unknown>)=>dispatchNativeGoFixture(app,gateway,who,id,args);
+ await request(app).delete(url).expect(409);
+ await expect(registry.preview('orders.delete',who,{orderId:source.id})).rejects.toMatchObject({statusCode:409});
+ await expect(registry.preview('orders.duplicate',{...who,organizationRole:'employee'},{orderId:source.id})).rejects.toMatchObject({status:404});
+ const nativeKey=randomUUID(),dup=await request(app).post(url+'/duplicate').set('Idempotency-Key',nativeKey).send({}).expect(201);
+ expect((await request(app).post(url+'/duplicate').set('Idempotency-Key',nativeKey).send({}).expect(200)).body.data.order.id).toBe(dup.body.data.order.id);
+ await request(app).post(url+'/duplicate').set('Idempotency-Key',nativeKey).send({different:true}).expect(409);
+ for(const mode of ['duplicate','no_charge','charge']){
+   const redo=mode!=='duplicate',paid=mode==='charge';
+   const body=paid?(await paidCommand(source,[3500])).body:command(source),native=redo?(await create(source,body).expect(201)).body.order:dup.body.data.order;
+   const args=redo?{orderId:source.id,redo:paid?(await paidCommand(source,[3500])).body:{...body,requestKey:randomUUID()}}:{orderId:source.id};
+   const list=()=>db.select().from(orders).where(eq(orders.organizationId,org));const before=(await list()).map(r=>r.id);
+   const go=await dispatch(redo?'orders.redo':'orders.duplicate',args);expect(await list()).toHaveLength(before.length);
+   await go.go().expect(200); await go.go().expect(200);
+   const created=(await list()).filter(r=>!before.includes(r.id));expect(created).toHaveLength(1);
+   const projected=async(id:string)=>({lines:(await db.select().from(orderLineItems).where(eq(orderLineItems.orderId,id)).orderBy(orderLineItems.sortOrder)).map(l=>[l.lineItemRole,l.quantity,l.totalPrice,l.workflowState]),invoices:(await db.select().from(invoices).where(eq(invoices.orderId,id))).map(i=>[i.status,i.total]),jobs:(await db.select().from(productionJobs).where(eq(productionJobs.orderId,id))).map(j=>[j.stationKey,j.status]).sort()});
+   expect(await projected(created[0].id)).toEqual(await projected(native.id));
+ }
+ for(const go of [false,true]){
+   const [o]=await db.insert(orders).values({organizationId:org,createdByUserId:actor,customerId:customer,orderNumber:randomUUID()}).returning();
+   const add=()=>db.insert(orderAttachments).values({orderId:o.id,fileName:'dependent.pdf',role:'artwork'}).returning();const [a]=await add();
+   const [campaign]=await db.insert(invoiceEmailCampaigns).values({organizationId:org,idempotencyKey:randomUUID(),requestedInvoiceIds:[],selectedInvoiceCount:0}).returning();
+   const delivery={organizationId:org,campaignId:campaign.id,statusOrderId:o.id,statusPillId:randomUUID(),statusEventId:randomUUID(),sendAfter:new Date(),invoiceVersion:1,deliveryType:'order_status',recipientEmail:'fixture@example.test',recipientKey:randomUUID()};
+   const [pending,submitting]=await db.insert(invoiceEmailDeliveryJobs).values([{...delivery,idempotencyKey:randomUUID(),status:'queued'},{...delivery,idempotencyKey:randomUUID(),status:'processing',metadata:{queueStage:'provider_submitting'}}]).returning();
+   const scope={orderId:o.id},review=await registry.preview('orders.delete',who,scope);
+   expect(review.preview.details.effects).toEqual([expect.objectContaining({table:'invoice_email_delivery_jobs',id:pending.id,action:'cancel'}),expect.objectContaining({table:'order_attachments',id:a.id,action:'delete'})]);
+   if(go){const stale=await dispatch('orders.delete',scope);await add();expect((await stale.go()).status).not.toBe(200);expect(await db.select().from(orderAttachments).where(eq(orderAttachments.orderId,o.id))).toHaveLength(2);
+     const fresh=await dispatch('orders.delete',scope);await fresh.go().expect(200);await fresh.go().expect(200);
+   }else{await request(app).delete('/api/orders/'+o.id).expect(200,{message:'Order deleted successfully'});}
+   expect(await db.select().from(orders).where(eq(orders.id,o.id))).toHaveLength(0);expect(await db.select().from(orderAttachments).where(eq(orderAttachments.orderId,o.id))).toHaveLength(0);
+   expect(await db.select().from(auditLogs).where(eq(auditLogs.entityId,o.id))).toHaveLength(1);
+   expect((await db.select().from(invoiceEmailDeliveryJobs).where(eq(invoiceEmailDeliveryJobs.id,pending.id)))[0].status).toBe('canceled');
+   expect((await db.select().from(invoiceEmailDeliveryJobs).where(eq(invoiceEmailDeliveryJobs.id,submitting.id)))[0].status).toBe('processing');
+ }
+},180000);
 test('closed, produced, fulfilled and paid source creates a visible partial zero-charge order; production reaches fulfillment without changing original history',async()=>{
  const source=await fixture(), body=command(source);
  const originalOrder=await db.select().from(orders).where(eq(orders.id,source.id));

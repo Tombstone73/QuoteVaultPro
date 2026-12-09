@@ -42,7 +42,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
-import { apiFetch } from "@/lib/queryClient";
+import { quickBooksRequest } from '@/lib/quickBooksReceipt';
 
 // ─── Local types (mirrors quickbooksService exported types) ──────────────────
 
@@ -409,7 +409,7 @@ export default function QBInvoiceInspectorPage() {
   const { data, isLoading, error, isError } = useQuery<InspectorResponse>({
     queryKey: ["/api/integrations/quickbooks/debug/invoice", pendingNumber],
     queryFn: async () => {
-      const res = await apiFetch(`/api/integrations/quickbooks/debug/invoice/${encodeURIComponent(pendingNumber!)}`);
+      const res = await quickBooksRequest(`/api/integrations/quickbooks/debug/invoice/${encodeURIComponent(pendingNumber!)}`);
       if (!res.ok) {
         let message = `HTTP ${res.status}`;
         try {

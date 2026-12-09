@@ -14,27 +14,27 @@
  *   - Every DB query filters by org_id = req.organizationId.
  */
 
+import { defineStaffRead, defineStaffProtected, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
 import { Router, type Request, type Response, type RequestHandler } from "express";
 import BusBoy from "busboy";
 import path from "path";
 import { promises as fs } from "fs";
-import { randomUUID } from "crypto";
+import { createHash } from "crypto";
+import {supportFileDelivery} from '../services/bugReports/supportFileDelivery';
+import {browserOriginalActor,browserReportActor,createReport,stageScreenshot,validateScreenshot,readReportOriginal} from '../operations/bugReportIntake';
 import archiver from "archiver";
 import { z } from "zod";
 import { db } from "../db";
-import { bugReports, bugReportNotes, auditLogs, organizations, productPlanningWorkItems, type BugReportScreenshotAttachment } from "@shared/schema";
+import { bugReports, bugReportNotes, auditLogs, productPlanningWorkItems, type BugReportScreenshotAttachment } from "@shared/schema";
 import { eq, and, desc, asc, or, sql } from "drizzle-orm";
 import { getRequestOrganizationId } from "../tenantContext";
 import { isSupabaseConfigured } from "../supabaseStorage";
-import { DrizzleAiReviewsRepository, toAiReviewDto } from "../storage/aiReviews.repo";
+import { mayReadBugReports, readSharedBugReport } from "../services/bugReports/readSharedBugReport";
 import {
-  formatBugReportForChatGPT,
   imageExtension,
   packageScreenshotName,
-  reportScreenshotAttachments,
   safeLocalScreenshotPath,
   safeScreenshotObjectPath,
-  type ShareableBugReport,
 } from "../lib/bugReportSharing";
 
 // ─── Bug report screenshot storage configuration ─────────────────────────────
@@ -56,7 +56,7 @@ function getUserEmail(user: any): string {
 /** Returns true if the current user has admin or owner role in the active org. */
 function isOrgAdminOrOwner(req: Request): boolean {
   const orgRole = (req as any).orgRole as string | undefined;
-  return orgRole === "owner" || orgRole === "admin";
+  return mayReadBugReports(orgRole);
 }
 
 const requireOrgAdmin: RequestHandler = (req, res, next) => {
@@ -161,111 +161,8 @@ function attachmentFromLegacyPath(pathOrUrl: string, displayOrder: number): BugR
   };
 }
 
-function normalizeScreenshotAttachments(input: {
-  screenshotUrl?: string | null;
-  screenshotUrls?: string[];
-  screenshotAttachments?: BugReportScreenshotAttachment[];
-}): { attachments: BugReportScreenshotAttachment[]; paths: string[]; legacyUrl: string | null; errors: string[] } {
-  const rawAttachments = input.screenshotAttachments?.length
-    ? input.screenshotAttachments
-    : input.screenshotUrls?.length
-      ? input.screenshotUrls.map(attachmentFromLegacyPath)
-      : input.screenshotUrl
-        ? [attachmentFromLegacyPath(input.screenshotUrl, 0)]
-        : [];
-
-  const errors: string[] = [];
-  if (rawAttachments.length > MAX_SCREENSHOTS) {
-    errors.push(`You can attach up to ${MAX_SCREENSHOTS} screenshots per bug report.`);
-  }
-
-  const sorted = rawAttachments
-    .slice(0, MAX_SCREENSHOTS)
-    .sort((a, b) => a.displayOrder - b.displayOrder)
-    .map((attachment, index) => ({
-      filename: sanitizeFilename(attachment.filename, `screenshot-${index + 1}${extensionForMime(attachment.mimeType)}`),
-      mimeType: attachment.mimeType,
-      size: attachment.size,
-      storagePath: attachment.storagePath,
-      displayOrder: index,
-    }));
-
-  for (const attachment of sorted) {
-    const hasKnownImageMime = ALLOWED_MIME_TYPES.has(attachment.mimeType);
-    const hasLegacyImagePath = attachment.mimeType === "image/*" && isLikelyImagePath(attachment.storagePath);
-    const hasImageType = hasKnownImageMime || hasLegacyImagePath;
-    if (!hasImageType) {
-      errors.push(`${attachment.filename}: Only image attachments are allowed.`);
-    }
-    if (attachment.size > MAX_SCREENSHOT_BYTES) {
-      errors.push(`${attachment.filename}: Each screenshot must be 10 MB or smaller.`);
-    }
-  }
-
-  const totalBytes = sorted.reduce((sum, attachment) => sum + attachment.size, 0);
-  if (totalBytes > MAX_TOTAL_SCREENSHOT_BYTES) {
-    errors.push(`Screenshot attachments total ${formatMb(totalBytes)}. The total limit is 25 MB.`);
-  }
-
-  const paths = sorted.map((attachment) => attachment.storagePath);
-  return {
-    attachments: sorted,
-    paths,
-    legacyUrl: input.screenshotUrl ?? paths[0] ?? null,
-    errors,
-  };
-}
-
-// ─── Screenshot storage ───────────────────────────────────────────────────────
-
-/**
- * Store screenshot and return STORAGE PATH (not URL).
- * Paths will be converted to signed URLs at view time.
- * 
- * @returns Storage path like "bug-reports/{bugReportId}/{timestamp}-{random}.png"
- */
-async function storeScreenshot(
-  bugReportId: string,
-  fileBuffer: Buffer,
-  mimeType: string,
-  originalExt: string,
-  req: Request
-): Promise<string> {
-  const orgId = getRequestOrganizationId(req);
-  const timestamp = Date.now();
-  const random = randomUUID().split('-')[0]; // First segment for brevity
-  const filename = `${timestamp}-${random}${originalExt}`;
-  const storagePath = `org_${orgId}/bug-screenshots/${bugReportId}/${filename}`;
-
-  if (isSupabaseConfigured()) {
-    const { SupabaseStorageService } = await import("../supabaseStorage");
-    const svc = new SupabaseStorageService(BUG_REPORT_SCREENSHOT_BUCKET);
-    
-    console.log('[BugReports] Uploading screenshot:', {
-      bucket: BUG_REPORT_SCREENSHOT_BUCKET,
-      path: storagePath,
-      size: fileBuffer.length,
-      mimeType
-    });
-    
-    try {
-      await svc.uploadFile(storagePath, fileBuffer, mimeType);
-      console.log('[BugReports] Upload successful:', storagePath);
-      return storagePath; // Return PATH, not URL
-    } catch (err) {
-      console.error('[BugReports] Supabase upload failed:', err);
-      throw err;
-    }
-  }
-
-  // Local-dev fallback: write to disk, return local path
-  const uploadDir = path.resolve(process.cwd(), "uploads", "bug-screenshots", bugReportId);
-  await fs.mkdir(uploadDir, { recursive: true });
-  await fs.writeFile(path.join(uploadDir, filename), fileBuffer);
-  
-  // Return path format (will be converted to URL at view time)
-  return `local:bug-screenshots/${bugReportId}/${filename}`;
-}
+function localScreenshotPrefix(orgId:string){return createHash('sha256').update(orgId).digest('hex')+'-';}
+function scopedLocalScreenshot(storagePath:string,orgId:string){return storagePath.startsWith(`local:bug-screenshots/${localScreenshotPrefix(orgId)}`)?safeLocalScreenshotPath(storagePath):null;}
 
 // ─── Route registration ───────────────────────────────────────────────────────
 
@@ -278,9 +175,216 @@ export function registerBugReportRoutes(
 ): void {
   const { isAuthenticated, tenantContext } = middleware;
   const router = Router();
+  const operations = staffOperationsFor(app);
+  operations.register(stageScreenshot);
+  operations.register(createReport);
+  const policy = { available: (a: StaffOperationActor) => mayReadBugReports(a.organizationRole ?? undefined), authorize: () => {} };
+  const byId = z.object({ id: z.string().min(1) }).strict();
+  const transport = (method: 'GET'|'POST'|'PATCH', suffix: string) => [{ method, path: '/api/bug-reports' + suffix }];
+  operations.register(defineStaffRead({ ...policy, id: 'bugReports.list', description: 'List organization bug reports and feature requests.', transports: transport('GET',''), input: listBugReportsQuerySchema.strict(),
+    choices: () => ({status: STATUS_VALUES, severity: SEVERITY_VALUES, type: ['all', ...BUG_REPORT_TYPE_VALUES]}),
+    async read({organizationId: orgId}, {status, severity, type, search, sort, limit, cursor}) {
+      const conditions = [eq(bugReports.orgId, orgId)];
+      if (status)   conditions.push(eq(bugReports.status, status));
+      if (severity) conditions.push(eq(bugReports.severity, severity));
+      if (type !== "all") conditions.push(eq(bugReports.type, type));
+      if (search) {
+        const pattern = `%${search.replace(/[%_]/g, "\\$&")}%`;
+        conditions.push(or(
+          sql`${bugReports.referenceNumber} ILIKE ${pattern} ESCAPE '\'`,
+          sql`${bugReports.title} ILIKE ${pattern} ESCAPE '\'`,
+        )!);
+      }
+      if (cursor) {
+        conditions.push(sql`${bugReports.createdAt} < ${cursor}::timestamptz`);
+      }
+
+      const orderByColumns = sort === "oldest"
+        ? [asc(bugReports.createdAt)]
+        : sort === "reference_asc"
+          ? [asc(bugReports.referenceNumber), asc(bugReports.createdAt)]
+          : sort === "reference_desc"
+            ? [desc(bugReports.referenceNumber), desc(bugReports.createdAt)]
+            : [desc(bugReports.createdAt)];
+
+      const rows = await db
+        .select({
+          id:               bugReports.id,
+          referenceNumber:  bugReports.referenceNumber,
+          type:             bugReports.type,
+          title:            bugReports.title,
+          severity:         bugReports.severity,
+          status:           bugReports.status,
+          createdAt:        bugReports.createdAt,
+          createdByEmail:   bugReports.createdByEmail,
+          url:              bugReports.url,
+          productPlanningWorkItemId: sql<string | null>`(
+            SELECT ppwi.id
+            FROM ${productPlanningWorkItems} ppwi
+            WHERE ppwi.organization_id = ${orgId}
+              AND ppwi.source_bug_report_id = ${bugReports.id}
+            ORDER BY ppwi.created_at DESC
+            LIMIT 1
+          )`,
+          productPlanningReference: sql<string | null>`(
+            SELECT ppwi.reference
+            FROM ${productPlanningWorkItems} ppwi
+            WHERE ppwi.organization_id = ${orgId}
+              AND ppwi.source_bug_report_id = ${bugReports.id}
+            ORDER BY ppwi.created_at DESC
+            LIMIT 1
+          )`,
+        })
+        .from(bugReports)
+        .where(and(...conditions))
+        .orderBy(...orderByColumns)
+        .limit(limit);
+
+      const nextCursor = rows.length === limit
+        ? rows[rows.length - 1].createdAt?.toISOString() ?? null
+        : null;
+      return {rows,nextCursor};
+    }
+  }));
+  operations.register(defineStaffRead({ ...policy, id:'bugReports.detail', description:'View an organization bug report.', transports:transport('GET','/:id'), input:byId,
+    async read(actor,{id}) { const orgId=actor.organizationId;
+      const [row] = await db
+        .select({
+          id: bugReports.id,
+          orgId: bugReports.orgId,
+          referenceNumber: bugReports.referenceNumber,
+          createdByUserId: bugReports.createdByUserId,
+          createdByEmail: bugReports.createdByEmail,
+          type: bugReports.type,
+          title: bugReports.title,
+          description: bugReports.description,
+          severity: bugReports.severity,
+          url: bugReports.url,
+          userAgent: bugReports.userAgent,
+          screenWidth: bugReports.screenWidth,
+          screenHeight: bugReports.screenHeight,
+          screenshotUrl: bugReports.screenshotUrl,
+          screenshotUrls: bugReports.screenshotUrls,
+          screenshotAttachments: bugReports.screenshotAttachments,
+          status: bugReports.status,
+          metadata: bugReports.metadata,
+          createdAt: bugReports.createdAt,
+          productPlanningWorkItemId: sql<string | null>`(
+            SELECT ppwi.id
+            FROM ${productPlanningWorkItems} ppwi
+            WHERE ppwi.organization_id = ${orgId}
+              AND ppwi.source_bug_report_id = ${bugReports.id}
+            ORDER BY ppwi.created_at DESC
+            LIMIT 1
+          )`,
+          productPlanningReference: sql<string | null>`(
+            SELECT ppwi.reference
+            FROM ${productPlanningWorkItems} ppwi
+            WHERE ppwi.organization_id = ${orgId}
+              AND ppwi.source_bug_report_id = ${bugReports.id}
+            ORDER BY ppwi.created_at DESC
+            LIMIT 1
+          )`,
+        })
+        .from(bugReports)
+        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
+        .limit(1);
+      if (!row) throw new StaffOperationError(404,'Bug report not found.');
+      try {
+        await db.insert(auditLogs).values({
+          organizationId: orgId,
+          userId: actor.userId,
+          userName: actor.email ?? "",
+          actionType: "READ",
+          entityType: "bug_report",
+          entityId: id,
+          entityName: row.title,
+          description: `Bug report viewed: ${row.referenceNumber} [${row.severity}] ${row.title}`,
+          ipAddress: actor.ipAddress ?? null,
+          userAgent: actor.userAgent ?? "",
+        });
+      } catch (auditErr) {
+        console.error("[BugReports] View audit log failed:", auditErr);
+      }
+      const screenshots=visibleScreenshots(row,orgId).map((attachment,index)=>screenshotDescriptor(id,attachment,index));
+      return {...row,screenshotAttachments:screenshots,screenshotUrls:screenshots.map(s=>s.url),screenshotUrl:screenshots[0]?.url??null};
+    }
+  }));
+  operations.register(defineStaffRead({ ...policy, id:'bugReports.shareText', description:'Read formatted share text for an organization bug report.', transports:transport('GET','/:id/share-text'), input:byId,
+    async read(actor,{id}) { const shared=await readSharedBugReport(actor.organizationId,{id}); if (!shared) throw new StaffOperationError(404,'Bug report not found.'); return shared.text; }
+  }));
+  async function report(actor:StaffOperationActor,id:string,tx?:StaffOperationTransaction) {
+    const query=(tx ?? db).select({id:bugReports.id,status:bugReports.status,title:bugReports.title,referenceNumber:bugReports.referenceNumber}).from(bugReports).where(and(eq(bugReports.orgId,actor.organizationId),eq(bugReports.id,id))).limit(1);
+    const [row]=await (tx ? query.for('update') : query); if (!row) throw new StaffOperationError(404,'Bug report not found.'); return row;
+  }
+  operations.register(defineStaffRead({ ...policy, id:'bugReports.notes', description:'List internal notes for an organization bug report.', transports:transport('GET','/:id/notes'), input:byId,
+    async read(actor,{id}) { await report(actor,id); const orgId=actor.organizationId;
+      const notes = await db
+        .select()
+        .from(bugReportNotes)
+        .where(and(eq(bugReportNotes.orgId, orgId), eq(bugReportNotes.bugReportId, id)))
+        .orderBy(asc(bugReportNotes.createdAt));
+      return notes;
+    }
+  }));
+  operations.register(defineStaffProtected({ ...policy, id:'bugReports.setStatus', description:'Update the status of an organization bug report.', transports:transport('PATCH','/:id'), input:byId.extend(updateBugReportStatusSchema.shape), version:'1', effects:['Update report status','Record audit event'],
+    choices:()=>({status:STATUS_VALUES}),
+    authorize: async (actor,{id},tx)=>{await report(actor,id,tx);},
+    async preview(actor,{id,status},tx) { const row=await report(actor,id,tx); return {summary:'Change status of '+row.referenceNumber,details:{report:row,status},revision:JSON.stringify(row)}; },
+    async execute(actor,{id,status},tx) { const orgId=actor.organizationId, userId=actor.userId, email=actor.email ?? ''; const existing=await report(actor,id,tx);
+      const [updated] = await tx
+        .update(bugReports)
+        .set({ status })
+        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
+        .returning({ id: bugReports.id, status: bugReports.status });
+        await tx.insert(auditLogs).values({
+          organizationId: orgId,
+          userId: userId ?? undefined,
+          userName: email,
+          actionType: "UPDATE",
+          entityType: "bug_report",
+          entityId: id,
+          entityName: existing.title,
+          description: `Bug report status updated to '${status}': ${existing.referenceNumber} ${existing.title}`,
+          ipAddress: actor.ipAddress ?? null,
+          userAgent: actor.userAgent ?? "",
+          newValues: { status, referenceNumber: existing.referenceNumber },
+        });
+      return updated;
+    }
+  }));
+  operations.register(defineStaffProtected({ ...policy, id:'bugReports.addNote', description:'Add an internal note to an organization bug report.', transports:transport('POST','/:id/notes'), input:byId.extend(createNoteSchema.shape), version:'1', effects:['Append internal note','Record audit event'],
+    authorize: async (actor,{id},tx)=>{await report(actor,id,tx);},
+    async preview(actor,{id,note},tx) { const row=await report(actor,id,tx); return {summary:'Add note to '+row.referenceNumber,details:{report:row,note},revision:JSON.stringify(row)}; },
+    async execute(actor,{id,note},tx) { const orgId=actor.organizationId, userId=actor.userId, email=actor.email ?? ''; const existing=await report(actor,id,tx);
+      const [created] = await tx
+        .insert(bugReportNotes)
+        .values({
+          bugReportId:     id,
+          orgId,
+          createdByUserId: userId,
+          createdByEmail:  email,
+          note,
+        })
+        .returning();
+        await tx.insert(auditLogs).values({
+          organizationId: orgId,
+          userId: userId ?? undefined,
+          userName: email,
+          actionType: "CREATE",
+          entityType: "bug_report_note",
+          entityId: created.id,
+          entityName: `Note on bug report ${existing.referenceNumber}`,
+          description: `Internal note added to bug report ${existing.referenceNumber}`,
+          ipAddress: actor.ipAddress ?? null,
+          userAgent: actor.userAgent ?? "",
+        });
+      return created;
+    }
+  }));
 
   // ── Serve locally stored screenshots (dev only) ─────────────────────────────
-  router.get("/screenshot/file/:bugReportId/:filename", isAuthenticated, tenantContext, async (req: Request, res: Response) => {
+  router.get("/screenshot/file/:bugReportId/:filename", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
     const { bugReportId, filename } = req.params;
 
     // Basic path sanitisation
@@ -288,10 +392,13 @@ export function registerBugReportRoutes(
       return res.status(400).json({ success: false, message: "Invalid path" });
     }
 
-    const filePath = path.resolve(process.cwd(), "uploads", "bug-screenshots", bugReportId, filename);
+    const filePath = scopedLocalScreenshot(`local:bug-screenshots/${bugReportId}/${filename}`,getRequestOrganizationId(req));
+    if(!filePath)return res.sendStatus(404);
     try {
-      await fs.access(filePath);
-      res.sendFile(filePath);
+      const bytes=await fs.readFile(filePath);
+      const ext=imageExtension(bytes);
+      if(!ext || bytes.length>MAX_SCREENSHOT_BYTES)return res.sendStatus(404);
+      res.set({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}).type(ext).send(bytes);
     } catch {
       res.status(404).json({ success: false, message: "Not found" });
     }
@@ -389,10 +496,16 @@ export function registerBugReportRoutes(
 
           try {
             const buffer = Buffer.concat(chunks);
-            const ext = path.extname(filename || "") || extensionForMime(mimeType);
-            // Use temp ID for pre-create uploads (will be organized by bug report ID later)
-            const tempId = `temp-${randomUUID()}`;
-            const storagePath = await storeScreenshot(tempId, buffer, mimeType, ext, req);
+            const digest=validateScreenshot(buffer,mimeType);
+            const actor=staffActorFromRequest(req);
+            const ext=extensionForMime(mimeType);
+            const originalFilename=sanitizeFilename(filename,`screenshot-${displayOrder+1}${ext}`);
+            const {storageApplicationService}=await import('../services/storage/StorageApplicationService');
+            const stored=await storageApplicationService.finalizeUpload({organizationId:actor.organizationId,createdByUserId:actor.userId,
+              resource:{organizationId:actor.organizationId,resourceType:'organization',resourceId:actor.organizationId},source:{kind:'buffer',buffer,originalFilename,mimeType},
+              persistLink:async(tx,{fileRecord})=>operations.execute('bugReports.stageScreenshot',browserOriginalActor(actor,{fileRecordId:fileRecord.id,filename:fileRecord.originalFilename,mimeType,size:buffer.length,sha256:digest,conversationId:null,attachmentId:null}),{sourceId:fileRecord.id},tx) as Promise<{sourceId:string}>});
+            // Browser keeps using its existing upload DTO, but this field is now an opaque receipt.
+            const storagePath=stored.linkedRecord.sourceId;
             uploadedAttachments.push({
               filename: sanitizeFilename(filename, `screenshot-${displayOrder + 1}${ext}`),
               mimeType,
@@ -472,92 +585,16 @@ export function registerBugReportRoutes(
 
     const { type, title, description, severity, url, screenWidth, screenHeight, screenshotUrl, screenshotUrls, screenshotAttachments, metadata } = parse.data;
 
-    const orgId = getRequestOrganizationId(req);
-    const userId = getUserId(req.user) ?? null;
-    const email = getUserEmail(req.user);
-    const userAgent = (req.get("user-agent") ?? "").slice(0, 1024);
-
-    const normalizedScreenshots = normalizeScreenshotAttachments({ screenshotUrl, screenshotUrls, screenshotAttachments });
-    if (normalizedScreenshots.errors.length > 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Screenshot attachment validation failed.",
-        errors: { screenshots: normalizedScreenshots.errors },
-      });
-    }
-
     try {
-      const [org] = await db
-        .select({ id: organizations.id, name: organizations.name, slug: organizations.slug })
-        .from(organizations)
-        .where(eq(organizations.id, orgId))
-        .limit(1);
-
-      const authUser = req.user as any;
-      const userName = [authUser?.firstName, authUser?.lastName].filter(Boolean).join(" ").trim();
-      const finalMetadata = {
-        ...((metadata as Record<string, unknown>) ?? {}),
-        autoContextServer: {
-          capturedAt: new Date().toISOString(),
-          currentPageUrl: url,
-          browserUserAgent: userAgent,
-          user: {
-            id: userId,
-            name: userName || email || null,
-            email: email || null,
-          },
-          organization: {
-            id: org?.id ?? orgId,
-            name: org?.name ?? null,
-            slug: org?.slug ?? null,
-          },
-        },
-      };
-
-      const [created] = await db
-        .insert(bugReports)
-        .values({
-          orgId,
-          createdByUserId: userId,
-          createdByEmail: email,
-          type,
-          title,
-          description,
-          severity,
-          url,
-          userAgent,
-          screenWidth: screenWidth ?? null,
-          screenHeight: screenHeight ?? null,
-          screenshotUrl: normalizedScreenshots.legacyUrl,
-          screenshotUrls: normalizedScreenshots.paths,
-          screenshotAttachments: normalizedScreenshots.attachments,
-          status: "open",
-          metadata: finalMetadata,
-        })
-        .returning({ id: bugReports.id, referenceNumber: bugReports.referenceNumber });
-
-      // Org-scoped audit log
-      try {
-        await db.insert(auditLogs).values({
-          organizationId: orgId,
-          userId: userId ?? undefined,
-          userName: email,
-          actionType: "CREATE",
-          entityType: "bug_report",
-          entityId: created.id,
-          entityName: title,
-          description: `Feedback submitted: ${created.referenceNumber} [${type}] [${severity}] ${title}`,
-          ipAddress: req.ip ?? null,
-          userAgent,
-          newValues: { type, referenceNumber: created.referenceNumber },
-        });
-      } catch (auditErr) {
-        console.error("[BugReports] Audit log failed:", auditErr);
-      }
+      const user=req.user as any;
+      const actor=browserReportActor({...staffActorFromRequest(req),email:getUserEmail(user)},{url,screenWidth,screenHeight,metadata,name:[user?.firstName,user?.lastName].filter(Boolean).join(' ')});
+      const sourceIds=screenshotAttachments?.length?screenshotAttachments.slice().sort((a,b)=>a.displayOrder-b.displayOrder).map(a=>a.storagePath):screenshotUrls?.length?screenshotUrls:screenshotUrl?[screenshotUrl]:[];
+      const created=await db.transaction(tx=>operations.execute('bugReports.create',actor,{type,title,description,severity,sourceIds},tx)) as {id:string;referenceNumber:string};
 
       return res.status(201).json({ success: true, data: { id: created.id, referenceNumber: created.referenceNumber }, message: "Bug report created." });
     } catch (err) {
       console.error("[BugReports] Create failed:", err);
+      if(err instanceof StaffOperationError)return res.status(err.status).json({success:false,message:err.message});
       return res.status(500).json({ success: false, message: "Failed to create bug report." });
     }
   });
@@ -569,118 +606,31 @@ export function registerBugReportRoutes(
       return res.status(400).json({ success: false, message: "Invalid query parameters." });
     }
 
-    const { status, severity, type, search, sort, limit, cursor } = parseQ.data;
-    const orgId = getRequestOrganizationId(req);
-
     try {
-      const conditions = [eq(bugReports.orgId, orgId)];
-      if (status)   conditions.push(eq(bugReports.status, status));
-      if (severity) conditions.push(eq(bugReports.severity, severity));
-      if (type !== "all") conditions.push(eq(bugReports.type, type));
-      if (search) {
-        const pattern = `%${search.replace(/[%_]/g, "\\$&")}%`;
-        conditions.push(or(
-          sql`${bugReports.referenceNumber} ILIKE ${pattern} ESCAPE '\'`,
-          sql`${bugReports.title} ILIKE ${pattern} ESCAPE '\'`,
-        )!);
-      }
-      if (cursor) {
-        conditions.push(sql`${bugReports.createdAt} < ${cursor}::timestamptz`);
-      }
-
-      const orderByColumns = sort === "oldest"
-        ? [asc(bugReports.createdAt)]
-        : sort === "reference_asc"
-          ? [asc(bugReports.referenceNumber), asc(bugReports.createdAt)]
-          : sort === "reference_desc"
-            ? [desc(bugReports.referenceNumber), desc(bugReports.createdAt)]
-            : [desc(bugReports.createdAt)];
-
-      const rows = await db
-        .select({
-          id:               bugReports.id,
-          referenceNumber:  bugReports.referenceNumber,
-          type:             bugReports.type,
-          title:            bugReports.title,
-          severity:         bugReports.severity,
-          status:           bugReports.status,
-          createdAt:        bugReports.createdAt,
-          createdByEmail:   bugReports.createdByEmail,
-          url:              bugReports.url,
-          productPlanningWorkItemId: sql<string | null>`(
-            SELECT ppwi.id
-            FROM ${productPlanningWorkItems} ppwi
-            WHERE ppwi.organization_id = ${orgId}
-              AND ppwi.source_bug_report_id = ${bugReports.id}
-            ORDER BY ppwi.created_at DESC
-            LIMIT 1
-          )`,
-          productPlanningReference: sql<string | null>`(
-            SELECT ppwi.reference
-            FROM ${productPlanningWorkItems} ppwi
-            WHERE ppwi.organization_id = ${orgId}
-              AND ppwi.source_bug_report_id = ${bugReports.id}
-            ORDER BY ppwi.created_at DESC
-            LIMIT 1
-          )`,
-        })
-        .from(bugReports)
-        .where(and(...conditions))
-        .orderBy(...orderByColumns)
-        .limit(limit);
-
-      const nextCursor = rows.length === limit
-        ? rows[rows.length - 1].createdAt?.toISOString() ?? null
-        : null;
+      const {rows,nextCursor} = await operations.read('bugReports.list',{...staffActorFromRequest(req),email:getUserEmail(req.user)},parseQ.data) as {rows:unknown[];nextCursor:string|null};
 
       return res.json({ success: true, data: rows, message: "Bug reports fetched.", nextCursor });
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] List failed:", err);
       return res.status(500).json({ success: false, message: "Failed to fetch bug reports." });
     }
   });
 
-  async function loadReportForSharing(req: Request) {
-    const orgId = getRequestOrganizationId(req);
-    const [report] = await db.select({
-      id: bugReports.id,
-      referenceNumber: bugReports.referenceNumber,
-      type: bugReports.type,
-      title: bugReports.title,
-      description: bugReports.description,
-      severity: bugReports.severity,
-      status: bugReports.status,
-      url: bugReports.url,
-      userAgent: bugReports.userAgent,
-      screenWidth: bugReports.screenWidth,
-      screenHeight: bugReports.screenHeight,
-      createdAt: bugReports.createdAt,
-      createdByEmail: bugReports.createdByEmail,
-      metadata: bugReports.metadata,
-      screenshotUrl: bugReports.screenshotUrl,
-      screenshotUrls: bugReports.screenshotUrls,
-      screenshotAttachments: bugReports.screenshotAttachments,
-    }).from(bugReports).where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, req.params.id))).limit(1);
-    if (!report) return null;
-    const notes = await db.select({
-      note: bugReportNotes.note,
-      createdAt: bugReportNotes.createdAt,
-      createdByEmail: bugReportNotes.createdByEmail,
-    }).from(bugReportNotes).where(and(eq(bugReportNotes.orgId, orgId), eq(bugReportNotes.bugReportId, report.id))).orderBy(asc(bugReportNotes.createdAt));
-    const currentReview = await new DrizzleAiReviewsRepository().getCurrentReviewForBugReport(orgId, report.id);
-    const attachments = reportScreenshotAttachments(report as ShareableBugReport);
-    const text = formatBugReportForChatGPT(report as ShareableBugReport, notes, attachments, currentReview ? toAiReviewDto(currentReview) : null);
-    return { report, attachments, text, orgId };
-  }
+  const packageDelivery=supportFileDelivery<NonNullable<Awaited<ReturnType<typeof readSharedBugReport>>>>();
+  const fileInput=z.object({id:z.string().regex(/^[A-Za-z0-9_-]+$/)}).strict();
+  const reportPackage=defineStaffRead({...policy,id:'bugReports.package',description:'Open the authenticated bug report ZIP, including available screenshot files.',input:fileInput,transports:transport('GET','/:id/report-package'),
+    async read(actor,{id}){const shared=await readSharedBugReport(actor.organizationId,{id});if(!shared)throw new StaffOperationError(404,'Bug report not found.');return packageDelivery.prepare(`/api/bug-reports/${id}/report-package`,shared);}});
+  operations.register(reportPackage);
 
   // The text and package share the same org-scoped, admin-only source data.
   router.get("/:id/share-text", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
     try {
-      const shared = await loadReportForSharing(req);
-      if (!shared) return res.status(404).json({ success: false, message: "Bug report not found." });
+      const text=await operations.read('bugReports.shareText',{...staffActorFromRequest(req),email:getUserEmail(req.user)},{id:req.params.id});
       res.set("Cache-Control", "private, no-store");
-      return res.type("text/plain; charset=utf-8").send(shared.text);
+      return res.type('text/plain; charset=utf-8').send(text);
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] Share text failed:", err);
       return res.status(500).json({ success: false, message: "Failed to prepare bug report." });
     }
@@ -688,8 +638,7 @@ export function registerBugReportRoutes(
 
   router.get("/:id/report-package", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
     try {
-      const shared = await loadReportForSharing(req);
-      if (!shared) return res.status(404).json({ success: false, message: "Bug report not found." });
+      const shared=packageDelivery.take(await operations.read(reportPackage.id,staffActorFromRequest(req),{id:req.params.id}));
 
       // Resolve and validate every image before streaming, so storage errors can be
       // reported in the package rather than producing a broken partial download.
@@ -700,8 +649,10 @@ export function registerBugReportRoutes(
         const attachment = shared.attachments[index];
         try {
           let bytes: Buffer;
-          if (attachment.storagePath.startsWith("local:")) {
-            const localPath = safeLocalScreenshotPath(attachment.storagePath);
+          if(attachment.storagePath.startsWith('report-original:')) {
+            bytes=await readReportOriginal(shared.orgId,req.params.id,attachment.storagePath);
+          } else if (attachment.storagePath.startsWith("local:")) {
+            const localPath = scopedLocalScreenshot(attachment.storagePath,shared.orgId);
             if (!localPath) throw new Error("Invalid local screenshot path");
             bytes = await fs.readFile(localPath);
           } else {
@@ -746,6 +697,7 @@ export function registerBugReportRoutes(
       }
       await archive.finalize();
     } catch (err) {
+      if(err instanceof StaffOperationError)return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] Report package failed:", err);
       if (!res.headersSent) return res.status(500).json({ success: false, message: "Failed to prepare report package." });
       res.destroy(err instanceof Error ? err : new Error("Report package failed"));
@@ -754,166 +706,48 @@ export function registerBugReportRoutes(
 
   // ── GET /:id (detail — admin only) ───────────────────────────────────────────
   router.get("/:id", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
-    const orgId = getRequestOrganizationId(req);
-    const { id } = req.params;
-
     try {
-      const [row] = await db
-        .select({
-          id: bugReports.id,
-          orgId: bugReports.orgId,
-          referenceNumber: bugReports.referenceNumber,
-          createdByUserId: bugReports.createdByUserId,
-          createdByEmail: bugReports.createdByEmail,
-          type: bugReports.type,
-          title: bugReports.title,
-          description: bugReports.description,
-          severity: bugReports.severity,
-          url: bugReports.url,
-          userAgent: bugReports.userAgent,
-          screenWidth: bugReports.screenWidth,
-          screenHeight: bugReports.screenHeight,
-          screenshotUrl: bugReports.screenshotUrl,
-          screenshotUrls: bugReports.screenshotUrls,
-          screenshotAttachments: bugReports.screenshotAttachments,
-          status: bugReports.status,
-          metadata: bugReports.metadata,
-          createdAt: bugReports.createdAt,
-          productPlanningWorkItemId: sql<string | null>`(
-            SELECT ppwi.id
-            FROM ${productPlanningWorkItems} ppwi
-            WHERE ppwi.organization_id = ${orgId}
-              AND ppwi.source_bug_report_id = ${bugReports.id}
-            ORDER BY ppwi.created_at DESC
-            LIMIT 1
-          )`,
-          productPlanningReference: sql<string | null>`(
-            SELECT ppwi.reference
-            FROM ${productPlanningWorkItems} ppwi
-            WHERE ppwi.organization_id = ${orgId}
-              AND ppwi.source_bug_report_id = ${bugReports.id}
-            ORDER BY ppwi.created_at DESC
-            LIMIT 1
-          )`,
-        })
-        .from(bugReports)
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .limit(1);
-
-      if (!row) {
-        return res.status(404).json({ success: false, message: "Bug report not found." });
-      }
-
-      // Audit log the view
-      const userId = getUserId(req.user) ?? null;
-      const email = getUserEmail(req.user);
-      try {
-        await db.insert(auditLogs).values({
-          organizationId: orgId,
-          userId: userId ?? undefined,
-          userName: email,
-          actionType: "READ",
-          entityType: "bug_report",
-          entityId: id,
-          entityName: row.title,
-          description: `Bug report viewed: ${row.referenceNumber} [${row.severity}] ${row.title}`,
-          ipAddress: req.ip ?? null,
-          userAgent: req.get("user-agent") ?? "",
-        });
-      } catch (auditErr) {
-        console.error("[BugReports] View audit log failed:", auditErr);
-      }
-
-      return res.json({ success: true, data: row });
+      const row=await operations.read('bugReports.detail',{...staffActorFromRequest(req),email:getUserEmail(req.user)},{id:req.params.id});
+      return res.json({success:true,data:row});
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] Get by ID failed:", err);
       return res.status(500).json({ success: false, message: "Failed to fetch bug report." });
     }
   });
 
-  // ── GET /:id/screenshot-urls (get signed URLs for screenshots) ───────────────
-  /**
-   * Generate signed URLs for bug report screenshots.
-   * Converts stored paths to temporary signed URLs (1 hour expiry).
-   */
-  router.get("/:id/screenshot-urls", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
-    const orgId = getRequestOrganizationId(req);
-    const { id } = req.params;
-
-    try {
-      const [row] = await db
-        .select({
-          screenshotUrls: bugReports.screenshotUrls,
-          screenshotUrl: bugReports.screenshotUrl,
-          screenshotAttachments: bugReports.screenshotAttachments,
-        })
-        .from(bugReports)
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .limit(1);
-
-      if (!row) {
-        return res.status(404).json({ success: false, message: "Bug report not found." });
-      }
-
-      const urls: Array<BugReportScreenshotAttachment & { path: string; url: string }> = [];
-
-      const attachments = row.screenshotAttachments && row.screenshotAttachments.length > 0
-        ? row.screenshotAttachments
-        : row.screenshotUrls && row.screenshotUrls.length > 0
-          ? row.screenshotUrls.map(attachmentFromLegacyPath)
-          : row.screenshotUrl
-            ? [attachmentFromLegacyPath(row.screenshotUrl, 0)]
-            : [];
-
-      // Process metadata attachments first, with path-only legacy fallback above.
-      if (attachments.length > 0) {
-        for (const attachment of attachments.sort((a, b) => a.displayOrder - b.displayOrder)) {
-          const path = attachment.storagePath;
-          // If path is already a full URL (legacy data), pass through
-          if (path.startsWith('http://') || path.startsWith('https://')) {
-            urls.push({ ...attachment, path, url: path });
-            continue;
-          }
-
-          // Handle local dev paths
-          if (path.startsWith('local:')) {
-            const localPath = path.replace('local:', '');
-            const baseUrl = (process.env.APP_URL ?? `${req.protocol}://${req.get("host")}`).replace(/\/$/, "");
-            const parts = localPath.split('/');
-            const bugReportId = parts[1];
-            const filename = parts[2];
-            urls.push({ 
-              ...attachment,
-              path, 
-              url: `${baseUrl}/api/bug-reports/screenshot/file/${bugReportId}/${filename}` 
-            });
-            continue;
-          }
-
-          // Generate signed URL for Supabase path
-          if (isSupabaseConfigured()) {
-            try {
-              const { SupabaseStorageService } = await import("../supabaseStorage");
-              const svc = new SupabaseStorageService(BUG_REPORT_SCREENSHOT_BUCKET);
-              const signedUrl = await svc.getSignedDownloadUrl(path, 3600); // 1 hour
-              urls.push({ ...attachment, path, url: signedUrl });
-            } catch (err) {
-              console.error(`[BugReports] Failed to generate signed URL:`, {
-                bucket: BUG_REPORT_SCREENSHOT_BUCKET,
-                path,
-                error: err
-              });
-              // Skip failed URLs rather than breaking entire request
-            }
-          }
-        }
-      }
-
-      return res.json({ success: true, data: urls });
-    } catch (err) {
-      console.error("[BugReports] Screenshot URL generation failed:", err);
-      return res.status(500).json({ success: false, message: "Failed to generate screenshot URLs." });
-    }
+  async function reportScreenshots(orgId:string,id:string){
+    const [row]=await db.select({screenshotAttachments:bugReports.screenshotAttachments,screenshotUrls:bugReports.screenshotUrls,screenshotUrl:bugReports.screenshotUrl}).from(bugReports).where(and(eq(bugReports.orgId,orgId),eq(bugReports.id,id))).limit(1);
+    if(!row)throw new StaffOperationError(404,'Bug report not found.');
+    return visibleScreenshots(row,orgId);
+  }
+  function visibleScreenshots(row:Pick<typeof bugReports.$inferSelect,'screenshotAttachments'|'screenshotUrls'|'screenshotUrl'>,orgId:string){
+    const list=row.screenshotAttachments?.length?row.screenshotAttachments:(row.screenshotUrls?.length?row.screenshotUrls:row.screenshotUrl?[row.screenshotUrl]:[]).map(attachmentFromLegacyPath);
+    return list.slice().sort((a,b)=>a.displayOrder-b.displayOrder).filter(a=>a.storagePath.startsWith('report-original:')||scopedLocalScreenshot(a.storagePath,orgId)||safeScreenshotObjectPath(a.storagePath,orgId,BUG_REPORT_SCREENSHOT_BUCKET,process.env.SUPABASE_URL));
+  }
+  function screenshotDescriptor(id:string,a:BugReportScreenshotAttachment,index:number){
+    const url='/api/bug-reports/'+encodeURIComponent(id)+'/screenshots/'+index;
+    return {url,path:url,storagePath:url,filename:sanitizeFilename(a.filename.split(/[?#]/)[0],`screenshot-${index+1}`),mimeType:ALLOWED_MIME_TYPES.has(a.mimeType)?a.mimeType:'image/*',displayOrder:a.displayOrder,size:a.size};
+  }
+  const screens=defineStaffRead({...policy,id:'bugReports.screenshots',description:'List authenticated screenshot files without exposing storage locations.',input:fileInput,transports:transport('GET','/:id/screenshot-urls'),
+    async read(actor,{id}){return (await reportScreenshots(actor.organizationId,id)).map((a,i)=>screenshotDescriptor(id,a,i));}});
+  const image=supportFileDelivery<{storagePath:string;orgId:string}>();
+  const screen=defineStaffRead({...policy,id:'bugReports.screenshotFile',description:'Open one authenticated report screenshot.',input:fileInput.extend({index:z.number().int().min(0).max(4)}),transports:transport('GET','/:id/screenshots/:index'),
+    async read(actor,{id,index}){const item=(await reportScreenshots(actor.organizationId,id))[index];if(!item)throw new StaffOperationError(404,'Screenshot unavailable.');return image.prepare('/api/bug-reports/'+id+'/screenshots/'+index,{storagePath:item.storagePath,orgId:actor.organizationId});}});
+  operations.register(screens);operations.register(screen);
+  router.get('/:id/screenshot-urls',isAuthenticated,tenantContext,requireOrgAdmin,async(req,res)=>{
+    try{return res.set('Cache-Control','private, no-store').json({success:true,data:await operations.read(screens.id,staffActorFromRequest(req),{id:req.params.id})});}
+    catch(err){return res.status(err instanceof StaffOperationError?err.status:500).json({success:false,message:'Screenshots unavailable.'});}
+  });
+  router.get('/:id/screenshots/:index',isAuthenticated,tenantContext,requireOrgAdmin,async(req,res)=>{
+    try{const {storagePath,orgId}=image.take(await operations.read(screen.id,staffActorFromRequest(req),{id:req.params.id,index:Number(req.params.index)}));
+      const local=scopedLocalScreenshot(storagePath,orgId),object=safeScreenshotObjectPath(storagePath,orgId,BUG_REPORT_SCREENSHOT_BUCKET,process.env.SUPABASE_URL);
+      const canonical=storagePath.startsWith('report-original:');
+      if(!canonical&&!local&&(!object||!isSupabaseConfigured()))return res.sendStatus(404);
+      const bytes=canonical?await readReportOriginal(orgId,req.params.id,storagePath):local?await fs.readFile(local):await new (await import('../supabaseStorage')).SupabaseStorageService(BUG_REPORT_SCREENSHOT_BUCKET).downloadFile(object!);
+      const ext=imageExtension(bytes);if(!ext||bytes.length>MAX_SCREENSHOT_BYTES)return res.sendStatus(404);
+      return res.set({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}).type(ext).send(bytes);
+    }catch(err){return res.status(err instanceof StaffOperationError?err.status:404).json({success:false,message:'Screenshot unavailable.'});}
   });
 
   // ── PATCH /:id (update status — admin only) ──────────────────────────────────
@@ -927,51 +761,11 @@ export function registerBugReportRoutes(
       });
     }
 
-    const { status } = parse.data;
-    const orgId = getRequestOrganizationId(req);
-    const { id } = req.params;
-    const userId = getUserId(req.user) ?? null;
-    const email = getUserEmail(req.user);
-
     try {
-      // Verify report belongs to this org
-      const [existing] = await db
-        .select({ id: bugReports.id, referenceNumber: bugReports.referenceNumber, title: bugReports.title })
-        .from(bugReports)
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .limit(1);
-
-      if (!existing) {
-        return res.status(404).json({ success: false, message: "Bug report not found." });
-      }
-
-      const [updated] = await db
-        .update(bugReports)
-        .set({ status })
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .returning({ id: bugReports.id, status: bugReports.status });
-
-      // Audit log
-      try {
-        await db.insert(auditLogs).values({
-          organizationId: orgId,
-          userId: userId ?? undefined,
-          userName: email,
-          actionType: "UPDATE",
-          entityType: "bug_report",
-          entityId: id,
-          entityName: existing.title,
-          description: `Bug report status updated to '${status}': ${existing.referenceNumber} ${existing.title}`,
-          ipAddress: req.ip ?? null,
-          userAgent: req.get("user-agent") ?? "",
-          newValues: { status, referenceNumber: existing.referenceNumber },
-        });
-      } catch (auditErr) {
-        console.error("[BugReports] Status update audit log failed:", auditErr);
-      }
-
-      return res.json({ success: true, data: { id: updated.id, status: updated.status }, message: "Bug report status updated." });
+      const updated=await db.transaction(tx=>operations.execute('bugReports.setStatus',{...staffActorFromRequest(req),email:getUserEmail(req.user)},{...parse.data,id:req.params.id},tx));
+      return res.json({success:true,data:updated,message:'Bug report status updated.'});
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] Status update failed:", err);
       return res.status(500).json({ success: false, message: "Failed to update status." });
     }
@@ -988,55 +782,11 @@ export function registerBugReportRoutes(
       });
     }
 
-    const { note } = parse.data;
-    const orgId = getRequestOrganizationId(req);
-    const { id } = req.params;
-    const userId = getUserId(req.user) ?? null;
-    const email = getUserEmail(req.user);
-
     try {
-      // Verify report belongs to this org
-      const [existing] = await db
-        .select({ id: bugReports.id, referenceNumber: bugReports.referenceNumber })
-        .from(bugReports)
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .limit(1);
-
-      if (!existing) {
-        return res.status(404).json({ success: false, message: "Bug report not found." });
-      }
-
-      const [created] = await db
-        .insert(bugReportNotes)
-        .values({
-          bugReportId:     id,
-          orgId,
-          createdByUserId: userId,
-          createdByEmail:  email,
-          note,
-        })
-        .returning();
-
-      // Audit log
-      try {
-        await db.insert(auditLogs).values({
-          organizationId: orgId,
-          userId: userId ?? undefined,
-          userName: email,
-          actionType: "CREATE",
-          entityType: "bug_report_note",
-          entityId: created.id,
-          entityName: `Note on bug report ${existing.referenceNumber}`,
-          description: `Internal note added to bug report ${existing.referenceNumber}`,
-          ipAddress: req.ip ?? null,
-          userAgent: req.get("user-agent") ?? "",
-        });
-      } catch (auditErr) {
-        console.error("[BugReports] Note audit log failed:", auditErr);
-      }
-
-      return res.status(201).json({ success: true, data: created });
+      const created=await db.transaction(tx=>operations.execute('bugReports.addNote',{...staffActorFromRequest(req),email:getUserEmail(req.user)},{...parse.data,id:req.params.id},tx));
+      return res.status(201).json({success:true,data:created});
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] Add note failed:", err);
       return res.status(500).json({ success: false, message: "Failed to add note." });
     }
@@ -1044,29 +794,11 @@ export function registerBugReportRoutes(
 
   // ── GET /:id/notes (list notes — admin only) ──────────────────────────────────
   router.get("/:id/notes", isAuthenticated, tenantContext, requireOrgAdmin, async (req: Request, res: Response) => {
-    const orgId = getRequestOrganizationId(req);
-    const { id } = req.params;
-
     try {
-      // Verify report belongs to this org before exposing notes
-      const [existing] = await db
-        .select({ id: bugReports.id })
-        .from(bugReports)
-        .where(and(eq(bugReports.orgId, orgId), eq(bugReports.id, id)))
-        .limit(1);
-
-      if (!existing) {
-        return res.status(404).json({ success: false, message: "Bug report not found." });
-      }
-
-      const notes = await db
-        .select()
-        .from(bugReportNotes)
-        .where(and(eq(bugReportNotes.orgId, orgId), eq(bugReportNotes.bugReportId, id)))
-        .orderBy(asc(bugReportNotes.createdAt));
-
+      const notes=await operations.read('bugReports.notes',{...staffActorFromRequest(req),email:getUserEmail(req.user)},{id:req.params.id});
       return res.json({ success: true, data: notes });
     } catch (err) {
+      if (err instanceof StaffOperationError) return res.status(err.status).json({success:false,message:err.message});
       console.error("[BugReports] List notes failed:", err);
       return res.status(500).json({ success: false, message: "Failed to fetch notes." });
     }

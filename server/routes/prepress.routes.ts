@@ -16,6 +16,9 @@
  */
 
 import crypto from "crypto";
+import { prepressNote, noteBody, updatePrepressNote } from '../operations/prepress';
+import { staffOperationsFor, staffActorFromRequest, defineStaffRead, defineStaffProtected, StaffOperationError, type StaffOperationTransaction } from '../operations';
+import { prepressDestination } from '../operations/prepressDestination';
 import type { Express } from "express";
 import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -43,6 +46,7 @@ import {
 } from "@shared/schema";
 import { resolveMaterialsOverrideModeFromOrgPreferences } from "@shared/materialsOverrideMode";
 import { db } from "../db";
+import { afterOperationalCommit, withOperationalEventScope } from "../services/operationalDependencyEvents";
 import { getRequestOrganizationId } from "../tenantContext";
 import { transitionLineItemWorkflowState } from "../services/lineItemWorkflowService";
 import { lockWorkflowLines } from "../services/workflowMutationLock";
@@ -83,7 +87,6 @@ import {
   getProductionStationLabel,
   normalizeProductionStationKey,
   readPrepressProductionDestinationOverride,
-  writePrepressProductionDestinationOverride,
 } from "@shared/productionStations";
 import {
   calculateSheetProductionLayout,
@@ -200,8 +203,8 @@ const PRODUCTION_TERMINAL_STATUSES = new Set(["produced", "done", "complete", "c
 // Module-private helpers
 // ---------------------------------------------------------------------------
 
-const getMaterialsOverrideMode = async (organizationId: string) => {
-  const [org] = await db
+const getMaterialsOverrideMode = async (organizationId: string, runner: typeof db | StaffOperationTransaction = db) => {
+  const [org] = await runner
     .select({ settings: organizations.settings })
     .from(organizations)
     .where(eq(organizations.id, organizationId))
@@ -237,8 +240,8 @@ const evaluateMaterialsOverrideAccess = (statusRaw: unknown, mode: "prepress_onl
   return { allowed: true as const };
 };
 
-const getPrepressMaterialContext = async (organizationId: string, lineItemId: string) => {
-  const [lineItem] = await db
+const getPrepressMaterialContext = async (organizationId: string, lineItemId: string, runner: typeof db | StaffOperationTransaction = db) => {
+  const [lineItem] = await runner
     .select({
       id: orderLineItems.id,
       orderId: orderLineItems.orderId,
@@ -266,7 +269,7 @@ const getPrepressMaterialContext = async (organizationId: string, lineItemId: st
     };
   }
 
-  const [treeVersion] = await db
+  const [treeVersion] = await runner
     .select({ id: pbv2TreeVersions.id, treeJson: pbv2TreeVersions.treeJson })
     .from(pbv2TreeVersions)
     .where(
@@ -933,26 +936,24 @@ export function registerPrepressQueueRoutes(
   },
 ): void {
   const { isAuthenticated, tenantContext, assertInternalUser } = middleware;
+  staffOperationsFor(app).register(prepressNote);
+  staffOperationsFor(app).register(prepressDestination);
 
   // GET /api/prepress/queue - List line items for prepress
-  app.get("/api/prepress/queue", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const statusFilter = req.query.status ? String(req.query.status).split(",") : [];
-      const destinationFilterRaw = req.query.destination ?? req.query.printType;
+  const queueInput = z.object({ status: z.string().optional(), destination: z.string().optional(), printType: z.string().optional(), search: z.string().optional(), sortBy: z.string().optional(), sortOrder: z.string().optional(), rush: z.string().optional(), lineItemId: z.string().trim().min(1).max(128).optional() }).strict();
+  async function readQueue(organizationId: string, query: z.infer<typeof queueInput>, repairAllocations = false) {
+      const statusFilter = query.status ? query.status.split(",") : [];
+      const destinationFilterRaw = query.destination ?? query.printType;
       const destinationFilter = String(destinationFilterRaw || "all").toLowerCase() === "all"
         ? "all"
         : normalizeProductionStationKey(destinationFilterRaw);
       if (destinationFilterRaw && String(destinationFilterRaw).toLowerCase() !== "all" && !destinationFilter) {
-        return res.status(400).json({ error: "Invalid production destination filter" });
+        throw new StaffOperationError(400, "Invalid production destination filter");
       }
-      const searchQuery = req.query.search as string | undefined;
-      const sortBy = typeof req.query.sortBy === "string" ? req.query.sortBy : "due_date";
-      const sortOrder = String(req.query.sortOrder || "asc").toLowerCase() === "desc" ? "desc" : "asc";
-      const rushOnly = String(req.query.rush || "").toLowerCase() === "true";
+      const searchQuery = query.search;
+      const sortBy = query.sortBy ?? 'due_date';
+      const sortOrder = String(query.sortOrder || "asc").toLowerCase() === "desc" ? "desc" : "asc";
+      const rushOnly = String(query.rush || "").toLowerCase() === "true";
 
       // Resolve canonical default queue membership shared with the navigation badge.
       // The status filter param is kept for UI compatibility and maps to derived prepress stage.
@@ -968,9 +969,8 @@ export function registerPrepressQueueRoutes(
           : sql`false`,
       ];
 
-      if (req.query.lineItemId !== undefined) {
-        if (typeof req.query.lineItemId !== "string" || !req.query.lineItemId.trim() || req.query.lineItemId.length > 128) return res.status(400).json({ error: "Invalid line item navigation target" });
-        conditions.push(eq(orderLineItems.id, req.query.lineItemId));
+      if (query.lineItemId !== undefined) {
+        conditions.push(eq(orderLineItems.id, query.lineItemId));
       }
 
       // Get line items with order/customer/material data (session is resolved separately)
@@ -1077,7 +1077,7 @@ export function registerPrepressQueueRoutes(
 
       // Get file counts for each line item
       const lineItemIdsForQueue = queueItems.map((i) => i.lineItemId);
-      await Promise.all(lineItemIdsForQueue.map((lineItemId) => normalizeFinalProductionArtworkAllocations({
+      if (repairAllocations) await Promise.all(lineItemIdsForQueue.map((lineItemId) => normalizeFinalProductionArtworkAllocations({
         organizationId,
         lineItemId,
       })));
@@ -1812,21 +1812,59 @@ export function registerPrepressQueueRoutes(
         console.log(`[Prepress Queue] org=${organizationId} ownerDrivenQueue=${sortedQueue.length}`);
       }
 
-      res.json({
+      return {
         success: true,
         data: sortedQueue,
         meta: {
           totalCount: queue.length,
           filteredCount: sortedQueue.length,
         },
-      });
+      };
+  }
+  const queueRead = defineStaffRead({ id: 'prepress.queue', description: 'Read the native prepress queue using its current filters and ordering.', input: queueInput,
+    transports: [{ method: 'GET', path: '/api/prepress/queue' }], available: () => true, authorize: () => {}, read: (actor, query) => readQueue(actor.organizationId, query),
+    projectForDispatch: (_actor, data) => (data as Awaited<ReturnType<typeof readQueue>>).data.map(row => ({ lineItemId: row.lineItemId, orderId: row.orderId, jobNumber: row.jobNumber, workflowState: row.workflowState, productName: row.productName, sessionId: row.sessionId, dueDate: row.dueDate })) });
+  staffOperationsFor(app).register(queueRead);
+  app.get('/api/prepress/queue', isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const organizationId = getRequestOrganizationId(req);
+      if (!organizationId) return res.status(500).json({error:'Missing organization context'});
+      const parsed = queueInput.strip().safeParse(req.query);
+      if (!parsed.success) return res.status(400).json({error:fromZodError(parsed.error).message});
+      return res.json(await readQueue(organizationId, parsed.data, true));
     } catch (error: any) {
       console.error("[Prepress] Error fetching queue:", error);
-      res.status(500).json({ error: error?.message || "Failed to fetch prepress queue" });
+      res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: error?.message || "Failed to fetch prepress queue" });
     }
   });
 
   // GET /api/prepress/line-items/:lineItemId/materials-planned - Planned materials from PBV2 selected choices
+  async function plannedMaterials(organizationId:string,lineItemId:string){
+      const context = await getPrepressMaterialContext(organizationId, lineItemId);
+
+      if (!context) {
+        throw new StaffOperationError(404,'Line item not found');
+      }
+
+      if (!context.lineItem.pbv2TreeVersionId || !context.treeJson || context.treeJson.schemaVersion !== 2) {
+        return { success: true, data: { materials: [] }, message: "No PBV2 tree linked to this line item" };
+      }
+
+      const payload = await buildPrepressMaterialsEffectivePayload({
+        organizationId,
+        lineItem: context.lineItem,
+        treeJson: context.treeJson,
+      });
+
+      return {
+        success: true,
+        data: { materials: payload.plannedMaterials },
+        ...(payload.message ? { message: payload.message } : {}),
+      };
+  }
+  const plannedMaterialsRead=defineStaffRead({id:'prepress.materialsPlanned',description:'Read the current native planned materials for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-planned'}],available:()=>true,authorize:()=>{},read:(a,i)=>plannedMaterials(a.organizationId,i.lineItemId)});
+  staffOperationsFor(app).register(plannedMaterialsRead);
   app.get("/api/prepress/line-items/:lineItemId/materials-planned", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!assertInternalUser(req, res)) return;
@@ -1835,31 +1873,10 @@ export function registerPrepressQueueRoutes(
         return res.status(500).json({ success: false, data: { materials: [] }, message: "Missing organization context" });
       }
 
-      const { lineItemId } = req.params;
-      const context = await getPrepressMaterialContext(organizationId, lineItemId);
-
-      if (!context) {
-        return res.status(404).json({ success: false, data: { materials: [] }, message: "Line item not found" });
-      }
-
-      if (!context.lineItem.pbv2TreeVersionId || !context.treeJson || context.treeJson.schemaVersion !== 2) {
-        return res.json({ success: true, data: { materials: [] }, message: "No PBV2 tree linked to this line item" });
-      }
-
-      const payload = await buildPrepressMaterialsEffectivePayload({
-        organizationId,
-        lineItem: context.lineItem,
-        treeJson: context.treeJson,
-      });
-
-      return res.json({
-        success: true,
-        data: { materials: payload.plannedMaterials },
-        ...(payload.message ? { message: payload.message } : {}),
-      });
+      return res.json(await plannedMaterials(organizationId,req.params.lineItemId));
     } catch (error: any) {
       console.error("[Prepress] Error computing planned materials:", error);
-      return res.status(500).json({
+      return res.status(error instanceof StaffOperationError?error.status:500).json({
         success: false,
         data: { materials: [] },
         message: error?.message || "Failed to compute planned materials",
@@ -1868,18 +1885,10 @@ export function registerPrepressQueueRoutes(
   });
 
   // GET /api/prepress/line-items/:lineItemId/materials-effective - Planned + effective materials with overrides
-  app.get("/api/prepress/line-items/:lineItemId/materials-effective", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) {
-        return res.status(500).json({ success: false, data: null, message: "Missing organization context" });
-      }
-
-      const { lineItemId } = req.params;
+  async function effectiveMaterials(organizationId:string,lineItemId:string){
       const context = await getPrepressMaterialContext(organizationId, lineItemId);
       if (!context) {
-        return res.status(404).json({ success: false, data: null, message: "Line item not found" });
+        throw new StaffOperationError(404,'Line item not found');
       }
 
       const payload = await buildPrepressMaterialsEffectivePayload({
@@ -1888,7 +1897,7 @@ export function registerPrepressQueueRoutes(
         treeJson: context.treeJson,
       });
 
-      return res.json({
+      return {
         success: true,
         data: {
           plannedMaterials: payload.plannedMaterials,
@@ -1901,15 +1910,11 @@ export function registerPrepressQueueRoutes(
           overrideBlockedReason: payload.overrideBlockedReason,
         },
         ...(payload.message ? { message: payload.message } : {}),
-      });
-    } catch (error: any) {
-      console.error("[Prepress] Error computing effective materials:", error);
-      return res.status(500).json({ success: false, data: null, message: error?.message || "Failed to compute effective materials" });
-    }
-  });
-
-  // GET /api/prepress/line-items/:lineItemId/materials-availability - Effective materials with live stock availability
-  app.get("/api/prepress/line-items/:lineItemId/materials-availability", isAuthenticated, tenantContext, async (req: any, res) => {
+      };
+  }
+  const effectiveMaterialsRead=defineStaffRead({id:'prepress.materialsEffective',description:'Read the current native effective materials for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-effective'}],available:()=>true,authorize:()=>{},read:(a,i)=>effectiveMaterials(a.organizationId,i.lineItemId)});
+  staffOperationsFor(app).register(effectiveMaterialsRead);
+  app.get("/api/prepress/line-items/:lineItemId/materials-effective", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!assertInternalUser(req, res)) return;
       const organizationId = getRequestOrganizationId(req);
@@ -1917,10 +1922,18 @@ export function registerPrepressQueueRoutes(
         return res.status(500).json({ success: false, data: null, message: "Missing organization context" });
       }
 
-      const { lineItemId } = req.params;
+      return res.json(await effectiveMaterials(organizationId,req.params.lineItemId));
+    } catch (error: any) {
+      console.error("[Prepress] Error computing effective materials:", error);
+      return res.status(error instanceof StaffOperationError?error.status:500).json({ success: false, data: null, message: error?.message || "Failed to compute effective materials" });
+    }
+  });
+
+  // GET /api/prepress/line-items/:lineItemId/materials-availability - Effective materials with live stock availability
+  async function materialAvailability(organizationId:string,lineItemId:string){
       const context = await getPrepressMaterialContext(organizationId, lineItemId);
       if (!context) {
-        return res.status(404).json({ success: false, data: null, message: "Line item not found" });
+        throw new StaffOperationError(404,'Line item not found');
       }
 
       const payload = await buildPrepressMaterialsEffectivePayload({
@@ -1956,22 +1969,18 @@ export function registerPrepressQueueRoutes(
         };
       });
 
-      return res.json({
+      return {
         success: true,
         data: {
           effectiveFingerprint: payload.effectiveFingerprint,
           allAvailable: items.every((i) => i.isAvailable),
           items,
         },
-      });
-    } catch (error: any) {
-      console.error("[Prepress] Error computing materials availability:", error);
-      return res.status(500).json({ success: false, data: null, message: error?.message || "Failed to compute materials availability" });
-    }
-  });
-
-  // POST /api/prepress/line-items/:lineItemId/material-overrides - Append a sparse material override op
-  app.post("/api/prepress/line-items/:lineItemId/material-overrides", isAuthenticated, tenantContext, async (req: any, res) => {
+      };
+  }
+  const materialAvailabilityRead=defineStaffRead({id:'prepress.materialsAvailability',description:'Read the current native material availability for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-availability'}],available:()=>true,authorize:()=>{},read:(a,i)=>materialAvailability(a.organizationId,i.lineItemId)});
+  staffOperationsFor(app).register(materialAvailabilityRead);
+  app.get("/api/prepress/line-items/:lineItemId/materials-availability", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!assertInternalUser(req, res)) return;
       const organizationId = getRequestOrganizationId(req);
@@ -1979,43 +1988,21 @@ export function registerPrepressQueueRoutes(
         return res.status(500).json({ success: false, data: null, message: "Missing organization context" });
       }
 
-      const userId = getUserId(req.user) || undefined;
-      const { lineItemId } = req.params;
+      return res.json(await materialAvailability(organizationId,req.params.lineItemId));
+    } catch (error: any) {
+      console.error("[Prepress] Error computing materials availability:", error);
+      return res.status(error instanceof StaffOperationError?error.status:500).json({ success: false, data: null, message: error?.message || "Failed to compute materials availability" });
+    }
+  });
 
-      const context = await getPrepressMaterialContext(organizationId, lineItemId);
-      if (!context) {
-        return res.status(404).json({ success: false, data: null, message: "Line item not found" });
-      }
-
-      const overrideMode = await getMaterialsOverrideMode(organizationId);
-      const access = evaluateMaterialsOverrideAccess(context.lineItem.status, overrideMode);
-      if (!access.allowed) {
-        return res.status(400).json({
-          success: false,
-          data: null,
-          message: access.message || "Material overrides are not allowed for the current line item status",
-        });
-      }
-
-      const parsed = materialOverrideOpInputSchema.safeParse((req.body as any)?.op);
-      if (!parsed.success) {
-        return res.status(400).json({
-          success: false,
-          data: null,
-          message: parsed.error.issues[0]?.message || "Invalid override payload",
-        });
-      }
-
-      const persistedOp = withServerDefaultsForOverride(parsed.data, userId);
-      let updatedSpecsJson: Record<string, any> | null = null;
-
-      await db.transaction(async (tx) => {
+  async function applyMaterialOverride(tx: StaffOperationTransaction, organizationId: string, userId: string | undefined, lineItemId: string, context: NonNullable<Awaited<ReturnType<typeof getPrepressMaterialContext>>>, op: z.infer<typeof materialOverrideOpInputSchema>) {
+      const persistedOp = withServerDefaultsForOverride(op, userId);
         await lockWorkflowLines(tx, organizationId, [lineItemId]);
         const [current] = await tx.select().from(orderLineItems).where(eq(orderLineItems.id, lineItemId));
         if (!current || new Date(current.updatedAt).getTime() !== new Date(context.lineItem.updatedAt).getTime()) {
           throw Object.assign(new Error("Prepress work changed. Refresh before changing materials."), { statusCode: 409 });
         }
-        updatedSpecsJson = appendMaterialOverrideToSpecsJson(current.specsJson, persistedOp);
+        const updatedSpecsJson = appendMaterialOverrideToSpecsJson(current.specsJson, persistedOp);
 
         await tx
           .update(orderLineItems)
@@ -2096,7 +2083,68 @@ export function registerPrepressQueueRoutes(
             diffSummary: effectiveForAudit.diffSummary,
           },
         });
-      });
+      return updatedSpecsJson;
+
+  }
+
+  // POST /api/prepress/line-items/:lineItemId/material-overrides - Append a sparse material override op
+  const overrideInput = z.object({ lineItemId:z.string().min(1), op:materialOverrideOpInputSchema }).strict();
+  async function overrideTarget(organizationId:string, input:z.infer<typeof overrideInput>, tx?:StaffOperationTransaction) {
+    if (tx) await lockWorkflowLines(tx,organizationId,[input.lineItemId]);
+    const context = await getPrepressMaterialContext(organizationId,input.lineItemId,tx);
+    if (!context) throw new StaffOperationError(404,'Line item not found');
+    const mode = await getMaterialsOverrideMode(organizationId,tx);
+    const access = evaluateMaterialsOverrideAccess(context.lineItem.status,mode);
+    if (!access.allowed) throw new StaffOperationError(400,access.message);
+    const ids = input.op.op === 'replace' ? [input.op.fromMaterialId,input.op.toMaterialId] : [input.op.materialId];
+    const selected = await (tx ?? db).select({ id:materials.id,name:materials.name }).from(materials).where(and(eq(materials.organizationId,organizationId),inArray(materials.id,ids))).orderBy(materials.id);
+    if (selected.length !== new Set(ids).size) throw new StaffOperationError(404,'Selected material not found');
+    return {context,mode,selected};
+  }
+  staffOperationsFor(app).register(defineStaffProtected({ id:'prepress.materialOverride',version:'1',description:'Change the selected materials for a line using the native material override policy.',input:overrideInput,
+    transports:[{method:'POST',path:'/api/prepress/line-items/:lineItemId/material-overrides'}],available:()=>true,authorize:async(a,i,tx)=>{ await overrideTarget(a.organizationId,i,tx); },
+    effects:['Append the reviewed override, rebalance existing reservations and record the production history.'],
+    async preview(a,i,tx) { const {context,mode,selected}=await overrideTarget(a.organizationId,i,tx);
+      const current=await buildPrepressMaterialsEffectivePayload({organizationId:a.organizationId,lineItem:context.lineItem,treeJson:context.treeJson});
+      const details={...i,orderId:context.lineItem.orderId,updatedAt:context.lineItem.updatedAt,mode,selected,currentMaterials:current.effectiveMaterials,fingerprint:current.effectiveFingerprint};
+      return {summary:'Apply a material override to this line',details,revision:JSON.stringify(details)}; },
+    async execute(a,i,tx) { const {context}=await overrideTarget(a.organizationId,i,tx); await applyMaterialOverride(tx,a.organizationId,a.userId,i.lineItemId,context,i.op); return {lineItemId:i.lineItemId,op:i.op}; } }));
+  app.post("/api/prepress/line-items/:lineItemId/material-overrides", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const organizationId = getRequestOrganizationId(req);
+      if (!organizationId) {
+        return res.status(500).json({ success: false, data: null, message: "Missing organization context" });
+      }
+
+      const userId = getUserId(req.user) || undefined;
+      const { lineItemId } = req.params;
+
+      const context = await getPrepressMaterialContext(organizationId, lineItemId);
+      if (!context) {
+        return res.status(404).json({ success: false, data: null, message: "Line item not found" });
+      }
+
+      const overrideMode = await getMaterialsOverrideMode(organizationId);
+      const access = evaluateMaterialsOverrideAccess(context.lineItem.status, overrideMode);
+      if (!access.allowed) {
+        return res.status(400).json({
+          success: false,
+          data: null,
+          message: access.message || "Material overrides are not allowed for the current line item status",
+        });
+      }
+
+      const parsed = materialOverrideOpInputSchema.safeParse((req.body as any)?.op);
+      if (!parsed.success) {
+        return res.status(400).json({
+          success: false,
+          data: null,
+          message: parsed.error.issues[0]?.message || "Invalid override payload",
+        });
+      }
+
+      const updatedSpecsJson = await withOperationalEventScope(() => db.transaction(tx => applyMaterialOverride(tx, organizationId, userId, lineItemId, context, parsed.data)));
 
       const payload = await buildPrepressMaterialsEffectivePayload({
         organizationId,
@@ -2128,14 +2176,9 @@ export function registerPrepressQueueRoutes(
   });
 
   // GET /api/prepress/line-item/:lineItemId/history - Timeline for prepress/production activity
-  app.get("/api/prepress/line-item/:lineItemId/history", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const { lineItemId } = req.params;
-
+  const historyRead = defineStaffRead({ id: 'prepress.history', description: 'Read the production and prepress timeline for a line item.',
+    transports: [{ method: 'GET', path: '/api/prepress/line-item/:lineItemId/history' }], input: z.object({ lineItemId: z.string().min(1) }).strict(),
+    available: () => true, authorize: () => {}, async read({ organizationId }, { lineItemId }) {
       const [lineItem] = await db
         .select({ id: orderLineItems.id })
         .from(orderLineItems)
@@ -2144,7 +2187,7 @@ export function registerPrepressQueueRoutes(
         .limit(1);
 
       if (!lineItem) {
-        return res.status(404).json({ error: "Line item not found" });
+        throw new StaffOperationError(404, 'Line item not found');
       }
 
       const sessions = await db
@@ -2280,21 +2323,21 @@ export function registerPrepressQueueRoutes(
         .filter((entry) => !!entry.at)
         .sort((a, b) => new Date(b.at as any).getTime() - new Date(a.at as any).getTime());
 
-      res.json({ success: true, data: timeline });
+      return timeline;
+  } });
+  staffOperationsFor(app).register(historyRead);
+  app.get('/api/prepress/line-item/:lineItemId/history', isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      return res.json({ success: true, data: await staffOperationsFor(app).read(historyRead.id, staffActorFromRequest(req), req.params) });
     } catch (error: any) {
       console.error("[Prepress] Error fetching history:", error);
-      res.status(500).json({ error: error?.message || "Failed to fetch prepress history" });
+      res.status(error instanceof StaffOperationError ? error.status : 500).json({ error: error?.message || "Failed to fetch prepress history" });
     }
   });
 
   // GET /api/prepress/line-item/:lineItemId/spec-sheet - Printable prepress spec payload
-  app.get("/api/prepress/line-item/:lineItemId/spec-sheet", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-
-      const { lineItemId } = req.params;
+  async function specSheet(organizationId:string,lineItemId:string){
 
       const rows = await db
         .select({
@@ -2316,7 +2359,7 @@ export function registerPrepressQueueRoutes(
         .limit(1);
 
       if (!rows[0]) {
-        return res.status(404).json({ error: "Line item not found" });
+        throw new StaffOperationError(404,'Line item not found');
       }
 
       const row = rows[0];
@@ -2383,7 +2426,7 @@ export function registerPrepressQueueRoutes(
       const width = li.width != null ? Number(li.width) : parsedDimensions.widthIn;
       const height = li.height != null ? Number(li.height) : parsedDimensions.heightIn;
 
-      res.json({
+      return {
         success: true,
         data: {
           lineItemId: li.id,
@@ -2411,10 +2454,20 @@ export function registerPrepressQueueRoutes(
           references: allFiles.filter((f) => f.role === "reference"),
           proofs: filesGrouped.proofs,
         },
-      });
+      };
+  }
+  const specSheetRead=defineStaffRead({id:'prepress.specSheet',description:'Read the current native spec sheet for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-item/:lineItemId/spec-sheet'}],available:()=>true,authorize:()=>{},read:(a,i)=>specSheet(a.organizationId,i.lineItemId),projectForDispatch:(_actor,data)=>{const {originals,finals,references,proofs,...spec}=(data as Awaited<ReturnType<typeof specSheet>>).data;const file=(f:typeof originals[number])=>({fileId:f.id,name:f.computedDisplayFilename,role:f.role,authenticatedUrl:'/api/prepress/files/'+encodeURIComponent(f.id)+'/download'});return {...spec,originals:originals.map(file),finals:finals.map(file),references:references.map(file),proofs:proofs.map(f=>({attachmentId:f.id,name:f.originalFilename,available:!!f.downloadUrl}))}}});
+  staffOperationsFor(app).register(specSheetRead);
+  app.get("/api/prepress/line-item/:lineItemId/spec-sheet", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const organizationId = getRequestOrganizationId(req);
+      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
+
+      return res.json(await specSheet(organizationId,req.params.lineItemId));
     } catch (error: any) {
       console.error("[Prepress] Error building spec sheet:", error);
-      res.status(500).json({ error: error?.message || "Failed to build spec sheet" });
+      res.status(error instanceof StaffOperationError?error.status:500).json({ error: error?.message || "Failed to build spec sheet" });
     }
   });
 
@@ -2446,57 +2499,12 @@ export function registerPrepressQueueRoutes(
         return res.status(400).json({ error: "Production destination must be Auto, Roll, or Flatbed" });
       }
 
-      const rows = await db
-        .select({
-          id: orderLineItems.id,
-          specsJson: orderLineItems.specsJson,
-        })
-        .from(orderLineItems)
-        .innerJoin(orders, eq(orderLineItems.orderId, orders.id))
-        .where(and(eq(orderLineItems.id, lineItemId), eq(orders.organizationId, organizationId)))
-        .limit(1);
-
-      if (!rows[0]) {
-        return res.status(404).json({ error: "Line item not found" });
-      }
-
-      const previous = readPrepressProductionDestinationOverride(rows[0].specsJson);
-      const nextSpecsJson = writePrepressProductionDestinationOverride({
-        specsJson: rows[0].specsJson,
-        selectedStationKey: selectedDestination,
-        actorUserId: userId,
-        reason: parsed.data.reason ?? null,
-      });
-
-      await db
-        .update(orderLineItems)
-        .set({ specsJson: nextSpecsJson as any, updatedAt: new Date() })
-        .where(eq(orderLineItems.id, lineItemId));
-
-      await db.insert(auditLogs).values({
-        organizationId,
-        userId,
-        userName: req.user?.email || req.user?.name || null,
-        actionType: "UPDATE",
-        entityType: "order_line_item",
-        entityId: lineItemId,
-        entityName: `Line item ${lineItemId}`,
-        description: "Updated prepress production destination",
-        oldValues: { productionDestination: previous?.selectedStationKey ?? "auto" },
-        newValues: { productionDestination: selectedDestination ?? "auto", reason: parsed.data.reason ?? null },
-        ipAddress: req.ip || null,
-        userAgent: req.headers["user-agent"] || null,
-      } as any);
-
-      res.json({
-        success: true,
-        data: {
-          lineItemId,
-          selectedProductionDestination: selectedDestination,
-          destinationOverrideActive: Boolean(selectedDestination),
-        },
-      });
+      const actor = staffActorFromRequest(req);
+      const result = await db.transaction(tx => staffOperationsFor(app).execute(prepressDestination.id, actor,
+        { lineItemId, destination: selectedDestination ?? 'auto', reason: parsed.data.reason ?? null }, tx));
+      res.json(result);
     } catch (error: any) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error("[Prepress] Error updating production destination:", error);
       res.status(500).json({ error: error?.message || "Failed to update production destination" });
     }
@@ -2506,30 +2514,10 @@ export function registerPrepressQueueRoutes(
   app.patch("/api/prepress/line-item/:lineItemId/print-type", isAuthenticated, tenantContext, updatePrepressProductionDestination);
 
   // POST /api/prepress/session/start - Start prepress session
-  app.post("/api/prepress/session/start", isAuthenticated, tenantContext, async (req: any, res) => {
-    let organizationId: string | null = null;
-    let lineItemId = "";
-    let startFailureStage = "request_validation";
-
-    try {
-      if (!assertInternalUser(req, res)) return;
-      organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const orgId = organizationId;
-      const userId = getUserId(req.user);
-      if (!userId) return res.status(401).json({ error: "User ID not found" });
-
-      const schema = z.object({ lineItemId: z.string() });
-      const parsed = schema.safeParse(req.body);
-      if (!parsed.success) {
-        return res.status(400).json({ error: fromZodError(parsed.error).message });
-      }
-
-      lineItemId = parsed.data.lineItemId;
-
-      const result = await db.transaction(async (tx) => {
+  type WorkflowActor = { organizationId: string; userId: string; email?: string | null; ipAddress?: string | null; userAgent?: string | null };
+  async function startSession(tx: StaffOperationTransaction, actor: WorkflowActor, lineItemId: string) {
+        const { organizationId: orgId, organizationId, userId } = actor;
         await lockWorkflowLines(tx, orgId, [lineItemId]);
-        startFailureStage = "load_line_item";
         // Get line item
         const lineItems = await tx
           .select({
@@ -2560,7 +2548,6 @@ export function registerPrepressQueueRoutes(
           action: "start prepress",
         });
 
-        startFailureStage = "resolve_active_owner";
         const activeOwner = await findActiveJobForLineItem(tx, {
           organizationId: orgId,
           lineItemId,
@@ -2577,7 +2564,6 @@ export function registerPrepressQueueRoutes(
           throw Object.assign(new Error("Line item is not actively owned by prepress"), { statusCode: 409 });
         }
 
-        startFailureStage = "load_active_sessions";
         const activeSessions = await tx
           .select({
             id: prepressSessions.id,
@@ -2601,23 +2587,10 @@ export function registerPrepressQueueRoutes(
           .orderBy(desc(prepressSessions.startedAt))
           .limit(1);
 
-        startFailureStage = "load_completed_sessions";
-        const completedSessions = await tx
-          .select({ id: prepressSessions.id })
-          .from(prepressSessions)
-          .where(
-            and(
-              eq(prepressSessions.organizationId, orgId),
-              eq(prepressSessions.lineItemId, lineItemId),
-              eq(prepressSessions.status, "complete"),
-            ),
-          )
-          .limit(1);
 
         const existingActiveSession = activeSessions[0] ?? null;
 
         if (existingActiveSession) {
-          startFailureStage = "resume_existing_session";
           await transitionLineItemWorkflowState(tx, {
             organizationId: orgId,
             lineItemId,
@@ -2639,7 +2612,6 @@ export function registerPrepressQueueRoutes(
           throw Object.assign(new Error("Line item must be ready_for_prepress before starting prepress"), { statusCode: 400 });
         }
 
-        startFailureStage = "create_session";
         // Create new session
         const [session] = await tx
           .insert(prepressSessions)
@@ -2662,20 +2634,19 @@ export function registerPrepressQueueRoutes(
           metadata: { source: "prepress_session_start" },
         });
 
-        startFailureStage = "write_audit_log";
         // Audit log
         await tx.insert(auditLogs).values({
           organizationId: orgId,
           userId,
-          userName: req.user?.email || req.user?.name || null,
+          userName: actor.email || null,
           actionType: "CREATE",
           entityType: "prepress_session",
           entityId: session.id,
           entityName: `Session for line item ${lineItemId}`,
           description: "Started prepress session",
           newValues: { status: "active", lineItemId },
-          ipAddress: req.ip || null,
-          userAgent: req.headers["user-agent"] || null,
+          ipAddress: actor.ipAddress || null,
+          userAgent: actor.userAgent || null,
         } as any);
 
         await insertPrepressTimelineLog(tx, {
@@ -2697,7 +2668,43 @@ export function registerPrepressQueueRoutes(
           lineItemWorkflowState: "in_prepress",
           resumed: false,
         };
-      });
+  }
+  const lineTarget = z.object({ lineItemId: z.string().regex(/^[\w-]{1,200}$/) }).strict();
+  async function workflowSnapshot(organizationId: string, lineItemId: string, tx?: StaffOperationTransaction) {
+    const r = tx ?? db;
+    if (tx) await lockWorkflowLines(tx, organizationId, [lineItemId]);
+    const [line] = await r.select({ lineItemId: orderLineItems.id, orderId: orders.id, workflowState: orderLineItems.workflowState, quantity: orderLineItems.quantity,
+      updatedAt: orderLineItems.updatedAt, orderUpdatedAt: orders.updatedAt, requiresPrepress: orderLineItems.requiresPrepress }).from(orderLineItems)
+      .innerJoin(orders, and(eq(orders.id, orderLineItems.orderId), eq(orders.organizationId, organizationId))).where(eq(orderLineItems.id, lineItemId)).limit(1);
+    if (!line) throw new StaffOperationError(404, 'Line item not found');
+    const owner = await findActiveJobForLineItem(r, { organizationId, lineItemId });
+    const sessions = await r.select({ id: prepressSessions.id, status: prepressSessions.status, updatedAt: prepressSessions.updatedAt }).from(prepressSessions)
+      .where(and(eq(prepressSessions.organizationId, organizationId), eq(prepressSessions.lineItemId, lineItemId))).orderBy(prepressSessions.id);
+    return { ...line, owner: owner ? { id: owner.id, stationKey: owner.stationKey, stepKey: owner.stepKey, prepress: isPrepressOwnershipJob(owner) } : null, sessions };
+  }
+  staffOperationsFor(app).register(defineStaffProtected({ id: 'prepress.startSession', description: 'Start or resume preparation under the current prepress owner.', version: '1',
+    transports: [{ method: 'POST', path: '/api/prepress/session/start' }], input: lineTarget, available: () => true, authorize: () => {},
+    effects: ['Start or resume the active prepress session', 'Transition the line to in-prepress and record its timeline'],
+    async authorizeReceipt(actor, input, tx) { await workflowSnapshot(actor.organizationId, input.lineItemId, tx); },
+    async preview(actor, input, tx) { const row = await workflowSnapshot(actor.organizationId, input.lineItemId, tx);
+      await assertParentOrderInProduction(tx ?? db, { organizationId: actor.organizationId, orderId: row.orderId, lineItemId: input.lineItemId, action: 'start prepress' });
+      if (!row.owner?.prepress || (!row.sessions.some(s => s.status === 'active') && row.workflowState !== 'ready_for_prepress' && !(row.workflowState === 'awaiting_proof_approval' && row.requiresPrepress))) throw new StaffOperationError(409, 'Line is not ready for prepress');
+      return { summary: `Start or resume prepress for line ${input.lineItemId}`, details: row, revision: JSON.stringify(row) }; },
+    async execute(actor, input, tx) { const result = await startSession(tx, actor, input.lineItemId); return { sessionId: result.id, resumed: result.resumed }; } }));
+  app.post("/api/prepress/session/start", isAuthenticated, tenantContext, async (req: any, res) => {
+    let organizationId: string | null = null;
+    let lineItemId = '';
+    try {
+      if (!assertInternalUser(req, res)) return;
+      organizationId = getRequestOrganizationId(req);
+      if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
+      const userId = getUserId(req.user);
+      if (!userId) return res.status(401).json({ error: 'User ID not found' });
+      const parsed = z.object({ lineItemId: z.string() }).safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: fromZodError(parsed.error).message });
+      lineItemId = parsed.data.lineItemId;
+      const actor = { organizationId, userId, email: req.user?.email || req.user?.name, ipAddress: req.ip, userAgent: req.get('user-agent') };
+      const result = await withOperationalEventScope(() => db.transaction(tx => startSession(tx, actor, lineItemId)));
 
       res.json({ success: true, data: result });
     } catch (error: any) {
@@ -2734,7 +2741,7 @@ export function registerPrepressQueueRoutes(
 
           if (existingActiveSession[0]) {
             const recoveryOrganizationId = organizationId;
-            await db.transaction(async (tx) => {
+            await withOperationalEventScope(() => db.transaction(async (tx) => {
               await transitionLineItemWorkflowState(tx, {
                 organizationId: recoveryOrganizationId,
                 lineItemId,
@@ -2742,7 +2749,7 @@ export function registerPrepressQueueRoutes(
                 actorUserId: getUserId(req.user) ?? null,
                 metadata: { source: "prepress_session_collision_recovery" },
               });
-            });
+            }));
 
             return res.json({ success: true, data: existingActiveSession[0] });
           }
@@ -2753,7 +2760,6 @@ export function registerPrepressQueueRoutes(
 
       const status = error?.statusCode || 500;
       console.error("[Prepress] Error starting session:", {
-        stage: startFailureStage,
         organizationId,
         lineItemId,
         message: error?.message || "Unknown error",
@@ -2770,45 +2776,12 @@ export function registerPrepressQueueRoutes(
       if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
 
       const sessionId = req.params.id;
-      const schema = z.object({
-        note: z.string().optional(),
-        notesText: z.string().optional(),
-        flaggedForQc: z.boolean().optional(),
-        issueFlag: z.boolean().optional(),
-        issueType: z.string().optional().nullable(),
-        ifMatchUpdatedAt: z.string().optional(),
-      });
-      const parsed = schema.safeParse(req.body);
+      const parsed = noteBody.safeParse(req.body);
       if (!parsed.success) {
         return res.status(400).json({ error: fromZodError(parsed.error).message });
       }
 
-      const [sessionRef] = await db.select({ lineItemId: prepressSessions.lineItemId })
-        .from(prepressSessions).where(and(eq(prepressSessions.id, sessionId), eq(prepressSessions.organizationId, organizationId))).limit(1);
-      if (!sessionRef) return res.status(404).json({ error: "Session not found" });
-      await db.transaction(async (tx) => {
-        await lockWorkflowLines(tx, organizationId, [sessionRef.lineItemId]);
-        const [existingSession] = await tx.select().from(prepressSessions).where(and(
-          eq(prepressSessions.id, sessionId), eq(prepressSessions.organizationId, organizationId),
-        )).limit(1).for("update");
-        if (!existingSession) throw Object.assign(new Error("Session not found"), { statusCode: 404 });
-        if (existingSession.status !== "active") throw Object.assign(new Error("Prepress session is no longer active. Refresh before editing notes."), { statusCode: 409 });
-        if (parsed.data.ifMatchUpdatedAt) {
-          const expected = new Date(parsed.data.ifMatchUpdatedAt).getTime();
-          const actual = new Date(existingSession.updatedAt).getTime();
-          if (!Number.isFinite(expected) || expected !== actual) throw Object.assign(new Error("Notes changed by another user; reload before saving."), { statusCode: 409 });
-        }
-        const updates: any = {};
-        if (parsed.data.note !== undefined) updates.notesText = parsed.data.note;
-        if (parsed.data.notesText !== undefined) updates.notesText = parsed.data.notesText;
-        if (parsed.data.flaggedForQc !== undefined) updates.issueFlag = parsed.data.flaggedForQc;
-        if (parsed.data.issueFlag !== undefined) updates.issueFlag = parsed.data.issueFlag;
-        if (parsed.data.issueType !== undefined) updates.issueType = parsed.data.issueType;
-        updates.updatedAt = new Date();
-        await tx.update(prepressSessions).set(updates).where(and(
-          eq(prepressSessions.id, sessionId), eq(prepressSessions.organizationId, organizationId), eq(prepressSessions.status, "active"),
-        ));
-      });
+      await withOperationalEventScope(() => db.transaction(tx => updatePrepressNote(organizationId, { ...parsed.data, sessionId }, tx)));
 
       res.json({ success: true });
     } catch (error: any) {
@@ -2818,22 +2791,8 @@ export function registerPrepressQueueRoutes(
   });
 
   // POST /api/prepress/session/:id/complete - Mark prepress complete
-  app.post("/api/prepress/session/:id/complete", isAuthenticated, tenantContext, async (req: any, res) => {
-    let completeFailureStage = "request_validation";
-    let sessionLineItemId: string | null = null;
-
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const orgId = organizationId;
-      const userId = getUserId(req.user);
-      if (!userId) return res.status(401).json({ error: "User ID not found" });
-
-      const sessionId = req.params.id;
-
-      const result = await db.transaction(async (tx) => {
-        completeFailureStage = "load_session";
+  async function completeSession(tx: StaffOperationTransaction, actor: WorkflowActor, sessionId: string, options: { forcePromotion?: boolean; existingOnly?: boolean }) {
+        const { organizationId: orgId, organizationId, userId } = actor;
         // Get session
         const sessions = await tx
           .select()
@@ -2854,7 +2813,6 @@ export function registerPrepressQueueRoutes(
         const [session] = await tx.select().from(prepressSessions).where(and(eq(prepressSessions.id, sessionId), eq(prepressSessions.organizationId, orgId))).limit(1).for("update");
         if (!session) throw Object.assign(new Error("Session not found"), { statusCode: 404 });
         if (session.status !== "active" && session.status !== "complete") throw Object.assign(new Error("Prepress session was withdrawn. Refresh before continuing."), { statusCode: 409 });
-        sessionLineItemId = session.lineItemId;
 
         await assertParentOrderInProduction(tx, {
           organizationId: orgId,
@@ -2884,7 +2842,6 @@ export function registerPrepressQueueRoutes(
           };
         }
 
-        completeFailureStage = "resolve_active_owner";
         const activeOwner = await findActiveJobForLineItem(tx, {
           organizationId: orgId,
           lineItemId: session.lineItemId,
@@ -2902,14 +2859,12 @@ export function registerPrepressQueueRoutes(
           throw Object.assign(new Error("Line item is not actively owned by prepress"), { statusCode: 409 });
         }
 
-        completeFailureStage = "validate_proof_gate";
         const proofGate = await resolveLineItemProofReleaseGate(tx, {
           organizationId: orgId,
           lineItemId: session.lineItemId,
         });
         // Preparation may finish while customer approval remains pending.
 
-        completeFailureStage = "validate_artwork_sides";
         const artworkReadiness = await loadPrepressArtworkSideReadiness(tx, {
           organizationId: orgId,
           lineItemId: session.lineItemId,
@@ -2924,7 +2879,6 @@ export function registerPrepressQueueRoutes(
         // Drafts may be incomplete, but a multi-artwork line cannot become
         // production-ready until its explicit output quantities match the
         // billable line quantity. Reference attachments do not participate.
-        completeFailureStage = "validate_artwork_allocation";
         const [allocationLine] = await tx.select({ quantity: orderLineItems.quantity })
           .from(orderLineItems).where(eq(orderLineItems.id, session.lineItemId)).limit(1);
         const attachmentAllocationMembers = await tx.select({
@@ -2957,14 +2911,13 @@ export function registerPrepressQueueRoutes(
           });
         }
 
-        completeFailureStage = "ensure_final_artwork";
         const finalArtwork = await prepressFileService.ensureFinalArtworkForLineItem({
           organizationId: orgId,
           orderId: session.orderId,
           lineItemId: session.lineItemId,
           prepressSessionId: session.id,
           createdByUserId: userId,
-          forcePromoteArtwork: req.body?.useExistingArtworkAsPrintFile === true,
+          forcePromoteArtwork: options.forcePromotion, existingFinalsOnly: options.existingOnly, existingFinalsTransaction: tx,
         });
 
         if (!finalArtwork) {
@@ -2974,7 +2927,6 @@ export function registerPrepressQueueRoutes(
           );
         }
 
-        completeFailureStage = "mark_session_complete";
         // Mark session complete
         await tx
           .update(prepressSessions)
@@ -2985,7 +2937,6 @@ export function registerPrepressQueueRoutes(
           })
           .where(eq(prepressSessions.id, sessionId));
 
-        completeFailureStage = "route_downstream_production";
         const workflowTransition = await transitionLineItemWorkflowState(tx, {
           organizationId: orgId,
           lineItemId: session.lineItemId,
@@ -3000,12 +2951,11 @@ export function registerPrepressQueueRoutes(
           throw new Error("Prepress completion did not establish downstream production ownership");
         }
 
-        completeFailureStage = "write_audit_log";
         // Audit log
         await tx.insert(auditLogs).values({
           organizationId: orgId,
           userId,
-          userName: req.user?.email || req.user?.name || null,
+          userName: actor.email || null,
           actionType: "UPDATE",
           entityType: "prepress_session",
           entityId: sessionId,
@@ -3018,8 +2968,8 @@ export function registerPrepressQueueRoutes(
             productionJobId: workflowTransition.activeOwnerJobId,
             stationKey: workflowTransition.activeOwnerStationKey,
           },
-          ipAddress: req.ip || null,
-          userAgent: req.headers["user-agent"] || null,
+          ipAddress: actor.ipAddress || null,
+          userAgent: actor.userAgent || null,
         } as any);
 
         await insertPrepressTimelineLog(tx, {
@@ -3077,9 +3027,9 @@ export function registerPrepressQueueRoutes(
           stationKey: workflowTransition.activeOwnerStationKey,
           stepKey: workflowTransition.activeOwnerStepKey,
         };
-      });
-
-      const bridgeResults = await Promise.all(result.finalArtworkFiles.map(async (file) => {
+  }
+  async function enqueueCompletedFiles(orgId: string, result: Awaited<ReturnType<typeof completeSession>>) {
+      return Promise.all(result.finalArtworkFiles.map(async (file) => {
         try {
           return await prepressFileService.enqueueFinalProductionFileCopy({ organizationId: orgId, file });
         } catch (error) {
@@ -3092,6 +3042,44 @@ export function registerPrepressQueueRoutes(
           return { enqueued: false, copyJobId: null, failed: true };
         }
       }));
+  }
+  async function completionTarget(org: string, sessionId: string, tx?: StaffOperationTransaction) {
+    const r = tx ?? db;
+    const [session] = await r.select({ lineItemId: prepressSessions.lineItemId, status: prepressSessions.status }).from(prepressSessions)
+      .where(and(eq(prepressSessions.organizationId, org), eq(prepressSessions.id, sessionId))).limit(1);
+    if (!session) throw new StaffOperationError(404, 'Session not found');
+    const line = await workflowSnapshot(org, session.lineItemId, tx);
+    const files = await r.select({ fileId: lineItemFiles.id, fileRecordId: lineItemFiles.fileRecordId, fileName: lineItemFiles.originalFilename, tag: lineItemFiles.tag,
+      quantity: lineItemFiles.productionQuantity, group: lineItemFiles.productionGroupId, side: lineItemFiles.sourceArtworkSide }).from(lineItemFiles)
+      .where(and(eq(lineItemFiles.organizationId, org), eq(lineItemFiles.orderId, line.orderId), eq(lineItemFiles.lineItemId, line.lineItemId), eq(lineItemFiles.status, 'active'), eq(lineItemFiles.role, 'final'))).orderBy(lineItemFiles.id);
+    const gate = await resolveLineItemProofReleaseGate(r, { organizationId: org, lineItemId: line.lineItemId });
+    const [product] = await r.select({ typeId: products.productTypeId, name: orderLineItems.productType }).from(orderLineItems)
+      .leftJoin(products, eq(products.id, orderLineItems.productId)).where(and(eq(orderLineItems.orderId, line.orderId), eq(orderLineItems.id, line.lineItemId))).limit(1);
+    const route = gate.allowed ? await resolvePostPrepressProductionRoute({ executor: r, organizationId: org, productTypeId: product?.typeId, productTypeNameSnapshot: product?.name }) : null;
+    const readiness = await loadPrepressArtworkSideReadiness(r, { organizationId: org, lineItemId: line.lineItemId });
+    const allocation = buildArtworkAllocationStatus({ lineQuantity: line.quantity, members: files.map(f => ({ id: f.fileId, role: 'final', productionQuantity: f.quantity, productionGroupId: f.group, fileName: f.fileName })) });
+    return { sessionId, status: session.status, line, files, route, artworkSidesReady: readiness?.complete ?? true, allocationReady: allocation.valid, nextState: gate.allowed ? 'ready_for_production' : 'awaiting_proof_approval' };
+  }
+  staffOperationsFor(app).register(defineStaffProtected({ id: 'prepress.completeSession', version: '1', description: 'Complete preparation with the current final files and route according to the proof gate.',
+    transports: [{ method: 'POST', path: '/api/prepress/session/:id/complete' }], input: z.object({ sessionId: z.string().regex(/^[\w-]{1,200}$/) }).strict(),
+    effects: ['Complete the session, finalize the reviewed file labels and transition line ownership', 'Record audit and timeline; enqueue final production copies only after commit'],
+    available: () => true, authorize: () => {}, async authorizeReceipt(actor, input, tx) { await completionTarget(actor.organizationId, input.sessionId, tx); },
+    async preview(actor, input, tx) { const target = await completionTarget(actor.organizationId, input.sessionId, tx);
+      if (!target.files.length || !target.line.owner?.prepress || target.status !== 'active') throw new StaffOperationError(409, 'An active prepress session with prepared final files is required');
+      if (!target.artworkSidesReady || !target.allocationReady) throw new StaffOperationError(409, 'Artwork sides and file quantities must be ready before completion');
+      return { summary: `Complete session and route line to ${target.nextState}`, details: target, revision: JSON.stringify(target) }; },
+    async execute(actor, input, tx) { const result = await completeSession(tx, actor, input.sessionId, { existingOnly: true });
+      afterOperationalCommit(async () => { await enqueueCompletedFiles(actor.organizationId, result); });
+      return { sessionId: input.sessionId, status: result.status }; } }));
+  app.post("/api/prepress/session/:id/complete", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const orgId = getRequestOrganizationId(req), userId = getUserId(req.user);
+      if (!orgId) return res.status(500).json({ error: 'Missing organization context' });
+      if (!userId) return res.status(401).json({ error: 'User ID not found' });
+      const actor = { organizationId: orgId, userId, email: req.user?.email || req.user?.name, ipAddress: req.ip, userAgent: req.get('user-agent') };
+      const result = await withOperationalEventScope(() => db.transaction(tx => completeSession(tx, actor, req.params.id, { forcePromotion: req.body?.useExistingArtworkAsPrintFile === true })));
+      const bridgeResults = await enqueueCompletedFiles(orgId, result);
 
       res.json({ success: true, data: {
         ...result,
@@ -3101,9 +3089,7 @@ export function registerPrepressQueueRoutes(
     } catch (error: any) {
       const status = error?.statusCode || 500;
       console.error("[Prepress] Error completing session:", {
-        stage: completeFailureStage,
         sessionId: req.params.id,
-        lineItemId: sessionLineItemId,
         message: error?.message || "Unknown error",
       });
       res.status(status).json({ error: error?.message || "Failed to complete session" });
@@ -3150,18 +3136,13 @@ export function registerPrepressQueueRoutes(
 
   // POST /api/prepress/line-item/:lineItemId/send-to-print
   // Hands off from prepress to downstream production (board ownership via production_jobs)
-  app.post("/api/prepress/line-item/:lineItemId/send-to-print", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const userId = getUserId(req.user);
-      if (!userId) return res.status(401).json({ error: "User ID not found" });
-
-      const { lineItemId } = req.params;
+  async function preparePrintHandoff(organizationId: string, lineItemId: string, tx?: StaffOperationTransaction) {
+      const runner = tx ?? db;
+      if (tx) await lockWorkflowLines(tx, organizationId, [lineItemId]);
+      function deny(statusCode: number, payload: {error: string; [key: string]: unknown}): never { throw Object.assign(new Error(payload.error), { statusCode, payload }); }
 
       // 1. Verify line item exists and belongs to org
-      const [lineItem] = await db.select({
+      const [lineItem] = await runner.select({
           id: orderLineItems.id,
           orderId: orderLineItems.orderId,
           status: orderLineItems.status,
@@ -3186,11 +3167,11 @@ export function registerPrepressQueueRoutes(
         .limit(1);
 
       if (!lineItem) {
-        return res.status(404).json({ error: "Line item not found" });
+        deny(404, { error: 'Line item not found' });
       }
 
       const item = lineItem;
-      await assertParentOrderInProduction(db, {
+      await assertParentOrderInProduction(runner, {
         organizationId,
         orderId: item.orderId,
         lineItemId,
@@ -3198,17 +3179,17 @@ export function registerPrepressQueueRoutes(
       });
 
       // 2. Canonical prepress gate: active owner must currently be prepress.
-      const activeJob = await findActiveJobForLineItem(db, {
+      const activeJob = await findActiveJobForLineItem(runner, {
         organizationId,
         lineItemId,
       });
 
       if (!activeJob) {
-        return res.status(409).json({ error: "No active production owner found for this line item" });
+        deny(409, { error: 'No active production owner found for this line item' });
       }
 
       if (!isPrepressOwnershipJob(activeJob)) {
-        return res.status(409).json({
+        deny(409, {
           error: "Active owner is not prepress",
           activeJobId: activeJob.id,
           stationKey: activeJob.stationKey,
@@ -3217,42 +3198,43 @@ export function registerPrepressQueueRoutes(
       }
 
       if (String(item.workflowState || '').toLowerCase() !== 'in_prepress') {
-        return res.status(400).json({ error: "Line item must be in_prepress before send to production" });
+        deny(400, { error: 'Line item must be in_prepress before send to production' });
       }
 
 
-      const artworkReadiness = await loadPrepressArtworkSideReadiness(db, {
+      const artworkReadiness = await loadPrepressArtworkSideReadiness(runner, {
         organizationId,
         lineItemId,
       });
       if (artworkReadiness && !artworkReadiness.complete) {
-        return res.status(409).json({
+        deny(409, {
           error: artworkReadiness.warning || "Complete the Front/Back artwork assignment before sending to production",
           code: "ARTWORK_SIDE_ASSIGNMENT_INCOMPLETE",
         });
       }
 
       // 3. Verify at least one FINAL file exists
-      const finalFiles = await db.select()
-        .from(lineItemFiles)
+      const finalFiles = await runner.select({ fileId: lineItemFiles.id, fileRecordId: lineItemFiles.fileRecordId, quantity: lineItemFiles.productionQuantity }).from(lineItemFiles)
         .where(and(
+          eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.orderId, item.orderId),
           eq(lineItemFiles.lineItemId, lineItemId),
           eq(lineItemFiles.role, 'final'),
           eq(lineItemFiles.status, 'active')
         ))
-        .limit(1);
+        .orderBy(lineItemFiles.id);
 
       if (finalFiles.length === 0) {
-        return res.status(400).json({ error: "At least one final file is required before sending to print" });
+        deny(400, { error: 'At least one final file is required before sending to print' });
       }
 
       const downstreamRoute = await resolvePostPrepressProductionRoute({
+        executor: runner,
         organizationId,
         productTypeId: item.productTypeId ?? null,
         productTypeNameSnapshot: item.productType,
       });
 
-      const completedSessions = await db
+      const completedSessions = await runner
         .select({ id: prepressSessions.id })
         .from(prepressSessions)
         .where(
@@ -3265,23 +3247,23 @@ export function registerPrepressQueueRoutes(
         .limit(1);
 
       if (item.requiresPrepress && completedSessions.length === 0) {
-        return res.status(400).json({ error: "Line item must complete prepress first" });
+        deny(400, { error: 'Line item must complete prepress first' });
       }
 
-      const proofGate = await resolveLineItemProofReleaseGate(db, {
+      const proofGate = await resolveLineItemProofReleaseGate(runner, {
         organizationId,
         lineItemId,
       });
 
       if (!proofGate.allowed) {
-        return res.status(409).json({
+        deny(409, {
           error: proofGate.blockedReason || "Cannot release to production until proof approved",
           code: "PROOF_APPROVAL_REQUIRED",
           proofGate,
         });
       }
 
-      const materialContext = await getPrepressMaterialContext(organizationId, lineItemId);
+      const materialContext = await getPrepressMaterialContext(organizationId, lineItemId, runner);
       const effectivePayload = materialContext
         ? await buildPrepressMaterialsEffectivePayload({
             organizationId,
@@ -3293,8 +3275,13 @@ export function registerPrepressQueueRoutes(
       const effectiveMaterials = effectivePayload?.effectiveMaterials || [];
       const effectiveFingerprint = effectivePayload?.effectiveFingerprint || buildEffectiveMaterialsFingerprint([]);
 
-      // 5. Close prepress owner and create the downstream owner in one transaction.
-      const handoffResult = await db.transaction(async (tx) => {
+      const details = { orderId: item.orderId, lineItemId, activeOwnerJobId: activeJob.id, downstreamRoute, finalFiles, effectiveFingerprint,
+        approvedProofVersionId: item.approvedProofVersionId, lineUpdatedAt: materialContext?.lineItem.updatedAt, quantity: materialContext?.lineItem.quantity };
+      return { item, activeJob, downstreamRoute, materialContext, effectiveMaterials, effectiveFingerprint, details };
+  }
+  async function sendToPrint(tx: StaffOperationTransaction, actor: WorkflowActor, lineItemId: string) {
+      const { organizationId, userId } = actor;
+      const { item, activeJob, downstreamRoute, materialContext, effectiveMaterials, effectiveFingerprint } = await preparePrintHandoff(organizationId, lineItemId, tx);
         const workflowTransition = await transitionLineItemWorkflowState(tx, {
           organizationId,
           lineItemId,
@@ -3357,7 +3344,7 @@ export function registerPrepressQueueRoutes(
         await tx.insert(auditLogs).values({
           organizationId,
           userId,
-          userName: req.user?.email || req.user?.name || null,
+          userName: actor.email || null,
           actionType: "UPDATE",
           entityType: "order_line_item",
           entityId: lineItemId,
@@ -3372,8 +3359,8 @@ export function registerPrepressQueueRoutes(
             stationKey: workflowTransition.activeOwnerStationKey,
             stepKey: workflowTransition.activeOwnerStepKey,
           },
-          ipAddress: req.ip || null,
-          userAgent: req.headers["user-agent"] || null,
+          ipAddress: actor.ipAddress || null,
+          userAgent: actor.userAgent || null,
         } as any);
 
         await insertPrepressTimelineLog(tx, {
@@ -3393,13 +3380,13 @@ export function registerPrepressQueueRoutes(
           },
         });
 
-        return workflowTransition;
-      });
+      const handoffResult = workflowTransition;
 
       if (process.env.NODE_ENV !== "production") {
         console.log(`[DEV][Send to Print] lineItemId=${lineItemId} productionJobId=${handoffResult.activeOwnerJobId} station=${handoffResult.activeOwnerStationKey} step=${handoffResult.activeOwnerStepKey}`);
       }
 
+      afterOperationalCommit(async () => {
       const { applyWorkflowStatusPillFailSoft } = await import("../services/workflowStatusPillService");
       await applyWorkflowStatusPillFailSoft({
         organizationId,
@@ -3417,60 +3404,51 @@ export function registerPrepressQueueRoutes(
         },
       });
 
-      res.json({
+      });
+      return {
         success: true,
         message: "Sent to print queue successfully",
         workflowState: 'ready_for_production',
         productionJobId: handoffResult.activeOwnerJobId,
         materialFingerprint: effectiveFingerprint,
-      });
-
+      };
+  }
+  staffOperationsFor(app).register(defineStaffProtected({ id: 'prepress.sendToPrint', version: '1', description: 'Release prepared artwork to the current downstream production route and reserve planned materials.',
+    transports: [{ method: 'POST', path: '/api/prepress/line-item/:lineItemId/send-to-print' }], input: lineTarget, available: () => true, authorize: () => {},
+    effects: ['Transfer production ownership and synchronize material reservations', 'Write timeline, audit and production events; apply order status pill after commit'],
+    async authorizeReceipt(actor, input, tx) { await workflowSnapshot(actor.organizationId, input.lineItemId, tx); },
+    async preview(actor, input, tx) { const { details } = await preparePrintHandoff(actor.organizationId, input.lineItemId, tx); return { details, revision: JSON.stringify(details), summary: `Release line ${input.lineItemId} to ${details.downstreamRoute.stationKey}` }; },
+    execute: (actor, input, tx) => sendToPrint(tx, actor, input.lineItemId) }));
+  app.post('/api/prepress/line-item/:lineItemId/send-to-print', isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const organizationId = getRequestOrganizationId(req), userId = getUserId(req.user);
+      if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
+      if (!userId) return res.status(401).json({ error: 'User ID not found' });
+      const actor = { organizationId, userId, email: req.user?.email || req.user?.name, ipAddress: req.ip, userAgent: req.get('user-agent') };
+      return res.json(await withOperationalEventScope(() => db.transaction(tx => sendToPrint(tx, actor, req.params.lineItemId))));
     } catch (error: any) {
       const status = error?.statusCode || 500;
       console.error("[Send to Print] Error:", error);
-      res.status(status).json({ error: error?.message || "Failed to send to print queue" });
+      res.status(status).json(error?.payload ?? { error: error?.message || "Failed to send to print queue" });
     }
   });
 
   // POST /api/production/line-item/:lineItemId/send-to-prepress
   // Kickback from production board to prepress with a required edit-request note.
   // Canonical: completes active downstream job, creates new prepress job, all in one transaction.
-  app.post("/api/production/line-item/:lineItemId/send-to-prepress", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const userId = getUserId(req.user);
-      if (!userId) return res.status(401).json({ error: "User ID not found" });
-
-      const { lineItemId } = req.params;
-      const { note, noPrintsCompletedYet } = req.body;
-
-      // Validate note (required)
-      if (!note || typeof note !== 'string' || !note.trim()) {
-        return res.status(400).json({ error: "Note is required" });
-      }
-
-      // Verify line item belongs to org
-      const [lineItem] = await db.select({
+  const correctionInput=z.object({lineItemId:z.string().min(1),note:z.string().trim().min(1),noPrintsCompletedYet:z.boolean().default(false)}).strict();
+  async function correctionLine(organizationId:string,lineItemId:string,tx?:StaffOperationTransaction){
+      if(tx)await lockWorkflowLines(tx,organizationId,[lineItemId]);
+      const [lineItem] = await (tx??db).select({
           id: orderLineItems.id,
-          status: orderLineItems.status,
-          workflowState: orderLineItems.workflowState,
-          orderId: orderLineItems.orderId,
-        })
-        .from(orderLineItems)
-        .innerJoin(orders, eq(orderLineItems.orderId, orders.id))
-        .where(and(
-          eq(orderLineItems.id, lineItemId),
-          eq(orders.organizationId, organizationId)
-        ))
-        .limit(1);
-
-      if (!lineItem) {
-        return res.status(404).json({ error: "Line item not found" });
-      }
-
-      const result = await db.transaction(async (tx) => {
+          status: orderLineItems.status, workflowState: orderLineItems.workflowState, orderId: orderLineItems.orderId, updatedAt:orderLineItems.updatedAt,
+        }).from(orderLineItems).innerJoin(orders,eq(orderLineItems.orderId,orders.id)).where(and(eq(orderLineItems.id,lineItemId),eq(orders.organizationId,organizationId))).limit(1);
+      if(!lineItem)throw new StaffOperationError(404,'Line item not found');return lineItem;
+  }
+  const sendBack=defineStaffProtected({id:'prepress.requestProductionCorrection',version:'1',description:'Send a production line back to prepress with an edit request.',input:correctionInput,transports:[{method:'POST',path:'/api/production/line-item/:lineItemId/send-to-prepress'}],effects:['Transfer workflow ownership to prepress, flag and lock the correction session, and append the edit request to production history.'],available:()=>true,authorize:async(a,i,tx)=>{await correctionLine(a.organizationId,i.lineItemId,tx);},
+    async preview(a,i,tx){const line=await correctionLine(a.organizationId,i.lineItemId,tx),owner=await findActiveJobForLineItem(tx??db,{organizationId:a.organizationId,lineItemId:i.lineItemId});const [session]=await (tx??db).select({id:prepressSessions.id,updatedAt:prepressSessions.updatedAt}).from(prepressSessions).where(and(eq(prepressSessions.organizationId,a.organizationId),eq(prepressSessions.lineItemId,i.lineItemId),eq(prepressSessions.status,'active'))).limit(1);const details={...i,line,ownerJobId:owner?.id??null,station:owner?.stationKey??null,session:session??null};return {details,summary:`Send line to prepress for correction; ${session?'reuse':'create'} its active session`,revision:JSON.stringify(details)};},
+    async execute(a,{lineItemId,note,noPrintsCompletedYet},tx){const {organizationId,userId}=a,lineItem=await correctionLine(organizationId,lineItemId,tx);
         // 1. Check for active downstream job and complete it, creating prepress job
         const activeJob = await findActiveJobForLineItem(tx, {
           organizationId,
@@ -3557,7 +3535,7 @@ export function registerPrepressQueueRoutes(
         await tx.insert(auditLogs).values({
           organizationId,
           userId,
-          userName: req.user?.email || req.user?.name || null,
+          userName: a.email ?? null,
           actionType: "UPDATE",
           entityType: "order_line_item",
           entityId: lineItemId,
@@ -3571,8 +3549,8 @@ export function registerPrepressQueueRoutes(
             workflowState: "in_prepress",
             status: workflowTransition.lifecycleStatus,
           },
-          ipAddress: req.ip || null,
-          userAgent: req.headers["user-agent"] || null,
+          ipAddress: a.ipAddress ?? null,
+          userAgent: a.userAgent ?? null,
         } as any);
 
         await insertPrepressTimelineLog(tx, {
@@ -3593,7 +3571,12 @@ export function registerPrepressQueueRoutes(
         });
 
         return { sessionId, prepressJobId };
-      });
+    }});
+  staffOperationsFor(app).register(sendBack);
+  app.post('/api/production/line-item/:lineItemId/send-to-prepress',isAuthenticated,tenantContext,async(req:any,res)=>{
+    try{if(!assertInternalUser(req,res))return;const a=staffActorFromRequest(req),lineItemId=req.params.lineItemId,userId=a.userId;
+      const parsed=correctionInput.safeParse({...req.body,lineItemId});if(!parsed.success)return res.status(400).json({error:'A note and valid correction details are required'});
+      const result=await withOperationalEventScope(()=>db.transaction(async tx=>await sendBack.execute(a,parsed.data,tx))) as {sessionId:string;prepressJobId:string};
 
       if (process.env.NODE_ENV !== "production") {
         console.log(`[DEV][Send to Prepress] lineItemId=${lineItemId} prepressJobId=${result.prepressJobId} userId=${userId}`);
@@ -3602,7 +3585,7 @@ export function registerPrepressQueueRoutes(
       res.json({ success: true, message: "Sent to prepress for editing", sessionId: result.sessionId, prepressJobId: result.prepressJobId });
 
     } catch (error: any) {
-      const status = error?.statusCode || 500;
+      const status = error?.statusCode || error?.status || 500;
       console.error("[Send to Prepress] Error:", error);
       res.status(status).json({ error: error?.message || "Failed to send to prepress" });
     }

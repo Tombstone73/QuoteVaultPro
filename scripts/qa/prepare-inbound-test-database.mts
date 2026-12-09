@@ -4,8 +4,10 @@ import path from 'node:path';
 
 const port = Number(process.argv[2]);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid isolated PostgreSQL port');
-const directory = realpathSync('node_modules/.cache/inbound-pg-validation/data').replaceAll('\\', '/');
-const marker = JSON.parse(readFileSync('node_modules/.cache/inbound-pg-validation/owner.json', 'utf8'));
+const fixture=process.argv[3]??'inbound-pg-validation';
+if(!['inbound-pg-validation','order-pg-validation','support-pg-validation','ink-pg-validation','material-pg-validation'].includes(fixture)) throw new Error('Invalid fixture directory');
+const directory = realpathSync(`node_modules/.cache/${fixture}/data`).replaceAll('\\', '/');
+const marker = JSON.parse(readFileSync(`node_modules/.cache/${fixture}/owner.json`, 'utf8'));
 if (marker.port !== port || marker.directory !== directory || marker.database !== 'printershero_inbound_test') throw new Error('Cluster ownership marker mismatch');
 const options = { host: '127.0.0.1', port, user: 'inbound_test_admin', application_name: 'inbound-isolated-bootstrap' };
 const admin = new Pool({ ...options, database: 'postgres' });
@@ -20,7 +22,7 @@ try {
   const tables = await pool.query("select 1 from information_schema.tables where table_schema='public'");
   if (tables.rowCount) throw new Error('Refusing to bootstrap a nonempty database');
   await pool.query('begin');
-  await pool.query(readFileSync(path.resolve('node_modules/.cache/inbound-pg-validation/bootstrap.sql'), 'utf8'));
+  await pool.query(readFileSync(path.resolve(`node_modules/.cache/${fixture}/bootstrap.sql`), 'utf8'));
   await pool.query('commit');
 } catch (error) { await pool.query('rollback'); throw error; }
 finally { await pool.end(); }

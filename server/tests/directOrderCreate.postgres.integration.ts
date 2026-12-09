@@ -78,11 +78,14 @@ beforeAll(async () => {
   const middleware: express.RequestHandler = (req, _res, next) => {
     req.organizationId = req.header("x-fixture-org") ?? org;
     req.orgRole = "admin";
-    req.user = { id: req.header("x-fixture-actor") ?? actor, firstName: "Test", lastName: "Actor" } as Express.User;
+    Object.assign(req,{user:{ id: req.header("x-fixture-actor") ?? actor, firstName: "Test", lastName: "Actor" }});
     next();
   };
   const { registerOrderRoutes } = await import("../routes/orders.routes");
   await registerOrderRoutes(app, { isAuthenticated: middleware, tenantContext: middleware, isAdmin: middleware, isAdminOrOwner: middleware });
+  const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
+  registerAssistantExecutionRoutes(app,{isAuthenticated:middleware,tenantContext:middleware});
+  await db.insert(schema.organizationAiSettings).values({orgId:org,isEnabled:true,assistantEnabled:true});
 }, 120_000);
 
 afterAll(async () => {
@@ -122,6 +125,147 @@ const post = (body: ReturnType<typeof fixture>) => request(app).post("/api/order
 const keyed = (body: ReturnType<typeof fixture>, key: string) => post(body).set("Idempotency-Key", key);
 const byLabel = (label: string) => db.select().from(schema.orders)
   .where(and(eq(schema.orders.organizationId, org), eq(schema.orders.label, label)));
+
+test('configured order saved review -> GO -> replay and native staff entry use the same priced lines and durable post-save effects', async () => {
+  const {staffOperationsFor}=await import('../operations');
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const {orderCreateEffects}=await import('../services/orders/orderCreateEffects');
+  const {resolveOrganizationRoleAuthority}=await import('@shared/organizationRoleAuthority');
+  const middleware:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:org,orgRole:'admin',actorOrgRole:'admin',user:{id:actor}});next();};
+  (await import('../routes/jobs.routes')).registerJobsRoutes(app,{isAuthenticated:middleware,tenantContext:middleware,requireOrgOwnerAdmin:middleware,assertInternalUser:()=>true});
+  const [p]=await db.insert(schema.products).values({organizationId:org,name:'Configured order sign',description:'Test',isActive:true,isTaxable:false,measurementMode:'quantity_only',pricingProfileKey:'qty_only',pricingMode:'quantity',requiresProductionJob:false}).returning();
+  const [version]=await db.insert(schema.pbv2TreeVersions).values({organizationId:org,productId:p.id,status:'ACTIVE',schemaVersion:2,treeJson:{schemaVersion:2,rootNodeIds:['sides'],nodes:{sides:{id:'sides',kind:'question',label:'Sides',input:{type:'select',required:true,selectionKey:'sides'},choices:[{id:'single',value:'single',label:'Single'},{id:'double',value:'double',label:'Double'}]}},meta:{pricingV2:{base:{perPieceCents:400}}}}}).returning();
+  await db.update(schema.products).set({pbv2ActiveTreeVersionId:version.id}).where(eq(schema.products.id,p.id));
+  const registry=staffOperationsFor(app),gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const who={organizationId:org,userId:actor,organizationRole:'admin',permissions:[...resolveOrganizationRoleAuthority('admin').grants]};
+  const choices=await request(app).get(`/api/orders/entry-choices/${p.id}`).expect(200);
+  expect(choices.body.groups[0].choices.map((c:any)=>c.value)).toEqual(['single','double']);
+  const make=async(label:string)=>({requestId:randomUUID(),header:{label,customerId:buyer},routeAfterSave:'route_eligible',lines:[{productId:p.id,quantity:2,selections:[{key:'sides',value:'double'}],uploads:[{uploadId:await stagedPng('configured.png'),role:'artwork',productionQuantity:2,productionGroupId:null}]}]});
+  const input=await make('configured reviewed'),staffInput=await make('configured staff');
+  const {registerAssistantRoutes}=await import('../routes/assistant.routes');
+  const {DrizzleAssistantRepository}=await import('../storage/assistant.repo');
+  const decide=jest.fn<import('../services/assistant/operatorRuntime').AssistantOperatorDecisionProvider['decide']>(async({observations})=>{
+    if(observations.length===0)return {kind:'call_tools',calls:[{toolName:'application.dispatch',arguments:{operation:'orders.pendingEntry',arguments:{}}}]};
+    if(observations.length===1)return {kind:'call_tools',calls:[{toolName:'application.dispatch',arguments:{operation:'orders.checkEntryFields',arguments:{header:input.header,lines:[{productId:p.id}]}}}]};
+    if(observations.length===2)return {kind:'call_tools',calls:[{toolName:'application.dispatch',arguments:{operation:'orders.createConfigured',arguments:input}}]};
+    return {kind:'complete',response:'Review the configured order.'};});
+  const repository=new DrizzleAssistantRepository();
+  registerAssistantRoutes(app,{isAuthenticated:middleware,tenantContext:middleware},{repository,capabilities:{getCapabilities:async()=>({enabled:true,toolsEnabled:true,providerConfigured:true})},decisionProvider:()=>({decide}),providerResolver:{resolveProvider:async()=>({enabled:true,provider:'openai',model:'synthetic'})} as never});
+  const context={contextVersion:'v1',route:'/orders',pageTitle:'Orders',capturedAt:new Date().toISOString(),unsavedChanges:false};
+  const conversation=await request(app).post('/api/assistant/conversations').send({}).expect(201);
+  const conversationId=conversation.body.data.id;
+  await db.insert(schema.assistantOrderIntakeSessions).values({id:input.requestId,organizationId:org,userId:actor,conversationId,status:'collecting',intakeJson:{kind:'direct',header:input.header,customerId:buyer,contactId:null,lines:[],preparationLines:[{productId:p.id}]}});
+  const continuation=await request(app).get(`/api/assistant/conversations/${conversationId}/order-entry`).expect(200);expect(continuation.body).toMatchObject({status:'collecting',draft:{requestId:input.requestId,header:input.header,lines:[{productId:p.id}]}});
+  expect((await request(app).get(`/api/assistant/conversations/${randomUUID()}/order-entry`).expect(200)).body).toEqual({status:'none'});
+  const historicConversation=randomUUID(),historicFingerprint='b'.repeat(64);
+  const [ready]=await db.insert(schema.assistantOrderIntakeSessions).values({organizationId:org,userId:actor,conversationId:historicConversation,status:'preview_ready',proposalFingerprint:historicFingerprint,intakeJson:{kind:'direct',purchaseOrder:{warnings:['not for redisplay']}}}).returning();
+  const readyView=(await request(app).get(`/api/assistant/conversations/${historicConversation}/order-entry`).expect(200)).body;
+  expect(readyView.status).toBe('existing_review');expect(readyView).not.toHaveProperty('draft');expect(JSON.stringify(readyView)).not.toContain(historicFingerprint);
+  expect((await db.select().from(schema.assistantOrderIntakeSessions).where(eq(schema.assistantOrderIntakeSessions.id,ready.id)))[0]).toMatchObject({status:'preview_ready',proposalFingerprint:historicFingerprint});
+  const fields=await request(app).post('/api/orders/check-entry-fields').send({header:input.header,lines:[{productId:p.id}]}).expect(200);expect(fields.body.issues.map((i:any)=>i.path)).toEqual(['lines.0.quantity','lines.0.selections']);expect(fields.body.choices[0].groups[0].choices.map((c:any)=>c.value)).toEqual(['single','double']);
+  const turn=await request(app).post(`/api/assistant/conversations/${conversationId}/turns`).send({context,message:'Prepare two double-sided signs with my staged artwork and route the saved order.',clientRequestId:randomUUID()}).expect(201);
+  expect(JSON.stringify(decide.mock.calls)).toContain('lines.0.quantity');expect(JSON.stringify(decide.mock.calls)).toContain(input.requestId);
+  const plan=await request(app).post(`/api/assistant/conversations/${conversationId}/plans`).send({turnId:turn.body.data.turnId,context}).expect(201);
+  const review={go:()=>request(app).post(`/api/assistant/plans/${plan.body.data.plan.id}/confirmations`).send({context,expectedPlanVersion:plan.body.data.plan.planVersion,confirmationToken:plan.body.data.confirmationToken})};
+  expect(await byLabel(input.header.label)).toHaveLength(0);
+  expect(await db.select().from(orderCreateEffects).where(eq(orderCreateEffects.organizationId,org))).toHaveLength(0);
+  const confirmed=await review.go();expect({status:confirmed.status,error:confirmed.body.error}).toEqual({status:200,error:undefined});
+  await review.go().expect(200);
+  await request(app).post('/api/orders').send(staffInput).expect(200);
+  await request(app).post('/api/orders').send(staffInput).expect(200);
+  for (const body of [input,staffInput]) {
+    const rows=await byLabel(body.header.label);expect(rows).toHaveLength(1);const [order]=rows;
+    const lines=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId,order.id));
+    expect(lines).toHaveLength(1);expect(lines[0]).toMatchObject({quantity:2,productId:p.id,pbv2TreeVersionId:version.id,optionSelectionsJson:{selected:{sides:{value:'double'}}}});
+    expect(Number(order.total)).toBe(8);
+    const effects=await db.select().from(orderCreateEffects).where(eq(orderCreateEffects.orderId,order.id)).orderBy(orderCreateEffects.ordinal);
+    expect(effects.map(r=>[r.effect.kind,r.state])).toEqual([['order_saved','done'],['upload','done'],['route','done']]);
+    expect(await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.orderId,order.id))).toHaveLength(1);
+    expect(await db.select().from(schema.lineItemFiles).where(eq(schema.lineItemFiles.orderId,order.id))).toHaveLength(1);
+    expect(await db.select().from(schema.invoices).where(eq(schema.invoices.orderId,order.id))).toHaveLength(1);
+  }
+  const editable=[(await byLabel(input.header.label))[0],(await byLabel(staffInput.header.label))[0]];
+  const proposal={sourceNodeId:'finishing',kind:'inlineSku',title:'Grommet',qty:2,unitPriceCents:50,amountCents:100,invoiceVisibility:'rollup',effectIndex:0};
+  for(const [index,order] of Array.from(editable.entries())){
+    const [line]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId,order.id));
+    const handoff=await registry.read('orders.openPayerEditor',who,{orderId:order.id});expect(handoff).toEqual((await request(app).get(`/api/orders/${order.id}/payer-editor`).expect(200)).body);
+    await expect(registry.read('orders.openPayerEditor',who,{orderId:order.id,accountNumber:'synthetic'})).rejects.toMatchObject({status:400});
+    const header={poNumber:'QA123',priority:'rush',shippingInstructions:'Use side entrance'};
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.editMetadata',{orderId:order.id,changes:header});await review.go().expect(200);await review.go().expect(200);}else await request(app).patch(`/api/orders/${order.id}`).send(header).expect(200);
+    expect((await db.select().from(schema.orders).where(eq(schema.orders.id,order.id)))[0]).toMatchObject(header);
+    const edit={description:'Updated fixture description',quantity:4};
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.editSavedLine',{lineItemId:line.id,changes:edit});await review.go().expect(200);await review.go().expect(200);}else await request(app).patch(`/api/order-line-items/${line.id}`).send(edit).expect(200);
+    expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id)))[0]).toMatchObject(edit);
+    const move={toState:'on_hold',note:'Pause fixture production'};
+    await registry.preview('orders.transitionLineWorkflow',who,{lineItemId:line.id,...move});
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.transitionLineWorkflow',{lineItemId:line.id,...move});await review.go().expect(200);await review.go().expect(200);}else await request(app).post(`/api/line-items/${line.id}/workflow-transition`).send(move).expect(200);
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.recomputeLinePricing',{lineItemId:line.id});await review.go().expect(200);await review.go().expect(200);}
+    else await request(app).post(`/api/order-line-items/${line.id}/pbv2/recompute`).send({}).expect(200);
+    const [recomputed]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id));
+    const w=recomputed.width===null?undefined:Number(recomputed.width),h=recomputed.height===null?undefined:Number(recomputed.height);
+    const env={quantity:recomputed.quantity,...(w!==undefined?{widthIn:w}:{}),...(h!==undefined?{heightIn:h}:{}),...(w!==undefined&&h!==undefined?{sqft:w*h/144,perimeterIn:2*(w+h)}:{})};
+    const freshSnapshot={...(recomputed.pbv2SnapshotJson as object),explicitSelections:(recomputed.optionSelectionsJson as any)?.selected??{},env,pbv2InputSignature:null,childItems:[proposal]};
+    await db.update(schema.orderLineItems).set({pbv2SnapshotJson:freshSnapshot}).where(eq(schema.orderLineItems.id,line.id));
+    const price={priceOverrideMode:'override_total_after_margin',priceOverrideValueCents:1100};
+    if(index===0){
+      for(const [op,args] of [['orders.acceptLineComponents',{}],['orders.keepLineSnapshot',{}],['orders.correctLinePricing',price]] as const){
+        const review=await dispatchNativeGoFixture(app,gateway,who,op,{lineItemId:line.id,...args});
+        await review.go().expect(200);await review.go().expect(200);
+      }
+    }else{
+      await request(app).post(`/api/order-line-items/${line.id}/pbv2/components/accept`).send({}).expect(200);
+      await request(app).post(`/api/order-line-items/${line.id}/pbv2/keep-existing`).send({}).expect(200);
+      await request(app).patch(`/api/order-line-items/${line.id}/commercial-pricing`).send(price).expect(200);
+    }
+    const components=await db.select().from(schema.orderLineItemComponents).where(eq(schema.orderLineItemComponents.orderLineItemId,line.id));
+    expect(components).toHaveLength(1);expect(components[0]).toMatchObject({title:'Grommet',amountCents:100,status:'ACCEPTED'});
+    const adjust=async(cents:number)=>db.update(schema.orderLineItems).set({pbv2SnapshotJson:{...freshSnapshot,childItems:[{...proposal,amountCents:cents}]}}).where(eq(schema.orderLineItems.id,line.id));
+    await adjust(200);
+    await registry.preview('orders.applyLineComponents',who,{lineItemId:line.id});
+    if(index===0){const stale=await dispatchNativeGoFixture(app,gateway,who,'orders.applyLineComponents',{lineItemId:line.id});await adjust(210);await stale.go().expect(409);
+      const args={lineItemId:line.id};await expect(db.transaction(async tx=>{await registry.execute('orders.applyLineComponents',who,args,tx);throw new Error('rollback component replacement');})).rejects.toThrow('rollback component replacement');
+      expect((await db.select().from(schema.orderLineItemComponents).where(eq(schema.orderLineItemComponents.orderLineItemId,line.id)))).toHaveLength(1);
+      const go=await dispatchNativeGoFixture(app,gateway,who,'orders.applyLineComponents',args);await go.go().expect(200);await go.go().expect(200);
+    }else{await adjust(210);await request(app).post(`/api/order-line-items/${line.id}/pbv2/apply`).send({}).expect(200);}
+    const replacement=await db.select().from(schema.orderLineItemComponents).where(eq(schema.orderLineItemComponents.orderLineItemId,line.id));expect(replacement).toHaveLength(2);expect(replacement.find(c=>c.status==='ACCEPTED')?.amountCents).toBe(210);
+    const [revised]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id));
+    expect(revised.totalPrice).toBe('11.00');
+    const correction={reason:'Count verified against completed work',matchesActualCompletedWork:true,data:{quantity:3}};
+    await db.update(schema.orderLineItems).set({workflowState:'in_production'}).where(eq(schema.orderLineItems.id,line.id));
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.setTerminalLineStatus',{orderId:order.id,lineItemId:line.id,status:'complete'});
+      expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id)))[0].workflowState).toBe('in_production');await review.go().expect(200);await review.go().expect(200);
+    }else{await request(app).patch(`/api/orders/${order.id}/line-items/${line.id}/status`).send({status:'complete'}).expect(200);}
+    if(index===0){const review=await dispatchNativeGoFixture(app,gateway,who,'orders.correctCompletedLineMeasurements',{...correction,lineItemId:line.id});
+      expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id)))[0].quantity).toBe(4);
+      await review.go().expect(200);await review.go().expect(200);
+    }else{await request(app).post(`/api/order-line-items/${line.id}/record-correction`).send(correction).expect(200);}
+    const [corrected]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,line.id));expect(corrected).toMatchObject({quantity:3,workflowState:'completed'});
+    for(const action of ['line_item.commercial_pricing_corrected','line_item.pbv2.keep_existing'])expect(await db.select().from(schema.orderAuditLog).where(and(eq(schema.orderAuditLog.orderId,order.id),eq(schema.orderAuditLog.actionType,action)))).toHaveLength(1);
+  }
+  const [cancelTarget]=await byLabel(staffInput.header.label);
+  const cancel=await dispatchNativeGoFixture(app,gateway,who,'orders.cancel',{orderId:cancelTarget.id,reason:'test_order'});
+  const cancelResponse=await cancel.go();expect({code:cancelResponse.body.error?.code,status:cancelResponse.status}).toEqual({code:undefined,status:200});
+  await cancel.go().expect(200);
+  expect((await byLabel(staffInput.header.label))[0].state).toBe('canceled');
+  expect((await db.select().from(schema.invoices).where(eq(schema.invoices.orderId,cancelTarget.id)))[0].status).toBe('void');
+  expect(await db.select().from(schema.orderAuditLog).where(and(eq(schema.orderAuditLog.orderId,cancelTarget.id),eq(schema.orderAuditLog.actionType,'order_cancelled')))).toHaveLength(1);
+  const [closeTarget]=await byLabel(input.header.label);
+  await (await import('../services/orderStatusPillService')).seedDefaultPillsForOrg(org);
+  await db.update(schema.products).set({workflowIntent:'service_fee'}).where(eq(schema.products.id,p.id));
+  await db.update(schema.orders).set({state:'production_complete'}).where(eq(schema.orders.id,closeTarget.id));
+  await db.update(schema.productionJobs).set({status:'done'}).where(eq(schema.productionJobs.orderId,closeTarget.id));
+  await expect(registry.preview('orders.close',who,{orderId:closeTarget.id})).rejects.toMatchObject({status:409});
+  await db.update(schema.invoices).set({total:'0',totalCents:0,balanceDue:'0'}).where(eq(schema.invoices.orderId,closeTarget.id));
+  await registry.preview('orders.close',who,{orderId:closeTarget.id});
+  const close=await dispatchNativeGoFixture(app,gateway,who,'orders.close',{orderId:closeTarget.id,notes:'Service fee completed'});
+  expect((await byLabel(input.header.label))[0].state).toBe('production_complete');
+  await close.go().expect(200);await close.go().expect(200);
+  expect((await byLabel(input.header.label))[0].state).toBe('closed');
+  const reopen=await dispatchNativeGoFixture(app,gateway,who,'orders.reopen',{orderId:closeTarget.id,reason:'Correct the service line',targetState:'open'});
+  await reopen.go().expect(200);await reopen.go().expect(200);
+  expect((await byLabel(input.header.label))[0].state).toBe('open');
+},120000);
 
 test("line headings survive direct creation, rename and reload without changing the issued invoice", async () => {
   const input = fixture("Named Stickers");
@@ -246,7 +390,7 @@ test("rejecting the commercial transaction after its writes rolls back Order, li
   const begin = db.transaction.bind(db);
   let insertedIds: string[] = [];
   const spy = jest.spyOn(db, "transaction").mockImplementationOnce(async run => begin(async tx => {
-    const order = await run(tx) as { id: string; lineItems: { id: string }[] };
+    const {order} = await run(tx) as {order:{ id: string; lineItems: { id: string }[] }};
     const [invoice] = await tx.select().from(schema.invoices).where(eq(schema.invoices.orderId, order.id));
     insertedIds = [order.id, ...order.lineItems.map(line => line.id), invoice.id];
     throw new Error("fixture rejection before commercial commit");
@@ -264,24 +408,31 @@ test("rejecting the commercial transaction after its writes rolls back Order, li
   expect(await db.select().from(schema.invoices).where(eq(schema.invoices.id, insertedIds[3]))).toHaveLength(0);
 });
 
-// Characterization of the existing split commit, pending a separate recovery repair.
-test("an awaited route audit failure is observable after the commercial commit", async () => {
-  const spy = jest.spyOn(storage, "createAuditLog").mockRejectedValueOnce(new Error("fixture route audit rejection"));
+function rejectAuditInsert(step:string) {
+  const begin=db.transaction.bind(db);
+  return jest.spyOn(db,'transaction').mockImplementationOnce(run=>begin(async tx=>{
+    const insert=tx.insert.bind(tx);
+    jest.spyOn(tx,'insert').mockImplementation(((table:typeof schema.auditLogs)=>{
+      const statement=insert(table);
+      if(table===schema.auditLogs){const values=statement.values.bind(statement);statement.values=((v:typeof schema.auditLogs.$inferInsert)=>{
+        if(step==='proof override audit'?v.actionType==='PROOF_APPROVAL_MANUAL_OVERRIDE':v.actionType==='CREATE'&&(step==='route audit'?!!v.newValues:!v.newValues)) throw new Error('fixture transactional audit rejection');
+        return values(v);
+      }) as typeof statement.values;}
+      return statement;
+    }) as typeof tx.insert);
+    return run(tx);
+  }));
+}
+test("route audit failure rolls the unkeyed commercial submission back", async () => {
+  const spy = rejectAuditInsert('route audit');
   const input = fixture("M4 post-commit failure");
   try {
     const response = await post(input).expect(500);
-    expect(response.body).toMatchObject({ code: "ORDER_CREATE_FAILED", error: "fixture route audit rejection" });
+    expect(response.body).toMatchObject({ code: "ORDER_CREATE_FAILED", error: "fixture transactional audit rejection" });
   } finally {
     spy.mockRestore();
   }
-  const [order] = await byLabel(input.label);
-  expect(order.total).toBe("28.00");
-  const lines = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId, order.id));
-  expect(lines).toHaveLength(2);
-  const [invoice] = await db.select().from(schema.invoices).where(eq(schema.invoices.orderId, order.id));
-  expect(invoice).toMatchObject({ status: "billed", issuedAt: expect.anything(), totalCents: 2800 });
-  const audits = await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, order.id));
-  expect(audits.filter(audit => audit.actionType === "CREATE")).toHaveLength(1);
+  expect(await byLabel(input.label)).toHaveLength(0);
 });
 
 async function expectOneCommercialResult(label: string, expectedId: string, expectedActor = actor) {
@@ -314,39 +465,23 @@ test.each(["canonical audit", "route audit", "proof override audit"])("keyed cre
     await db.update(schema.products).set({ requiresProofApproval: true }).where(eq(schema.products.id, product));
     input.lineItems = input.lineItems.map(line => ({ ...line, requiresProofApproval: false }));
   }
-  let rejections = 0;
-  const realInsert = db.insert.bind(db);
-  const failure = new Error("synthetic post-commit audit rejection");
-  const routeAudit = jest.spyOn(storage, "createAuditLog");
-  if (step === "route audit") routeAudit.mockImplementationOnce(async () => { rejections++; throw failure; });
-  const databaseAudit = jest.spyOn(db, "insert").mockImplementation(((table: typeof schema.auditLogs) => {
-    const statement = realInsert(table);
-    if (table !== schema.auditLogs || step === "route audit") return statement;
-    const values = statement.values.bind(statement);
-    const target = step === "canonical audit" ? "CREATE" : "PROOF_APPROVAL_MANUAL_OVERRIDE";
-    statement.values = ((value: typeof schema.auditLogs.$inferInsert) => {
-      if (value.actionType === target) { rejections++; throw failure; }
-      return values(value);
-    }) as typeof statement.values;
-    return statement;
-  }) as typeof db.insert);
+  const injection=rejectAuditInsert(step);
   try {
+    const rejected=await keyed(input,key).expect(500);
+    expect(rejected.body.error).toBe('fixture transactional audit rejection');
+    expect(await byLabel(input.label)).toHaveLength(0);
     const first = await keyed(input, key).expect(200);
     const id = first.body.data.order.id;
-    expect(first.body).toMatchObject({ success: true, id, data: { followUpWarning: expect.any(String) } });
+    expect(first.body).toMatchObject({ success: true, id });
     const before = await expectOneCommercialResult(input.label, id);
-    expect(before.receipt.followUpVerified).toBe(false);
-    const auditCount = databaseAudit.mock.calls.length;
-    const routeAuditCount = routeAudit.mock.calls.length;
+    expect(before.receipt.followUpVerified).toBe(true);
+    const auditRows=await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId,id));
     const second = await keyed(input, key).expect(200);
-    expect(second.body).toMatchObject({ id, data: { recovered: true, followUpWarning: expect.any(String) } });
+    expect(second.body).toMatchObject({ id, data: { recovered: true } });
     expect(await expectOneCommercialResult(input.label, id)).toEqual(before);
-    expect(rejections).toBe(1);
-    expect(databaseAudit).toHaveBeenCalledTimes(auditCount);
-    expect(routeAudit).toHaveBeenCalledTimes(routeAuditCount);
+    expect(await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId,id))).toEqual(auditRows);
   } finally {
-    databaseAudit.mockRestore();
-    routeAudit.mockRestore();
+    injection.mockRestore();
     if (step === "proof override audit") {
       await db.update(schema.organizations).set({ settings: { preferences: { proofing: { policy: "manual_requested_only" } } } } as Partial<typeof schema.organizations.$inferInsert>).where(eq(schema.organizations.id, org));
       await db.update(schema.products).set({ requiresProofApproval: false }).where(eq(schema.products.id, product));
@@ -396,10 +531,10 @@ test("a lost commit acknowledgment is recovered from the receipt before any foll
     expect(response.body.data).toMatchObject({ recovered: true, followUpWarning: expect.any(String) });
     const id = response.body.id;
     expect((await expectOneCommercialResult(input.label, id)).receipt.followUpVerified).toBe(false);
-    expect(await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, id))).toHaveLength(0);
+    const audits=await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId,id));expect(audits).toHaveLength(2);
     expect((await keyed(input, key).expect(200)).body.id).toBe(id);
     await expectOneCommercialResult(input.label, id);
-    expect(await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, id))).toHaveLength(0);
+    expect(await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, id))).toEqual(audits);
   } finally {
     transaction.mockRestore();
   }
@@ -438,6 +573,7 @@ test("receipt keys are actor- and tenant-scoped, and separate keys allow identic
 });
 
 test("pre-commit rollback removes the keyed receipt with the Order and Invoice", async () => {
+  const {orderCreateEffects}=await import('../services/orders/orderCreateEffects');
   const input = fixture("R1 atomic rollback");
   const key = randomUUID();
   const begin = db.transaction.bind(db);
@@ -445,6 +581,7 @@ test("pre-commit rollback removes the keyed receipt with the Order and Invoice",
   const transaction = jest.spyOn(db, "transaction").mockImplementationOnce(async run => begin(async tx => {
     const result = await run(tx) as { order: { id: string } };
     rolledBackOrderId = result.order.id;
+    expect(await tx.select().from(orderCreateEffects).where(eq(orderCreateEffects.orderId,rolledBackOrderId))).toHaveLength(2);
     expect(await tx.select().from(schema.staffOrderCreateRequests).where(eq(schema.staffOrderCreateRequests.orderId, rolledBackOrderId))).toHaveLength(1);
     expect(await tx.select().from(schema.invoices).where(eq(schema.invoices.orderId, rolledBackOrderId))).toHaveLength(1);
     throw new Error("R1 injected commercial rollback");
@@ -455,11 +592,112 @@ test("pre-commit rollback removes the keyed receipt with the Order and Invoice",
     transaction.mockRestore();
   }
   expect(rolledBackOrderId).toBeTruthy();
+  expect(await db.select().from(orderCreateEffects).where(eq(orderCreateEffects.orderId,rolledBackOrderId))).toHaveLength(0);
   expect(await db.select().from(schema.staffOrderCreateRequests).where(eq(schema.staffOrderCreateRequests.orderId, rolledBackOrderId))).toHaveLength(0);
   expect(await db.select().from(schema.invoices).where(eq(schema.invoices.orderId, rolledBackOrderId))).toHaveLength(0);
   expect(await byLabel(input.label)).toHaveLength(0);
   const retry = await keyed(input, key).expect(200);
   await expectOneCommercialResult(input.label, retry.body.id);
+});
+
+test('same-order bundle relink uses identical native and reviewed prices and rejects cross-order parents',async()=>{
+  const {staffOperationsFor}=await import('../operations');const registry=staffOperationsFor(app);
+  const {resolveOrganizationRoleAuthority}=await import('@shared/organizationRoleAuthority');const who={organizationId:org,userId:actor,organizationRole:'admin',permissions:[...resolveOrganizationRoleAuthority('admin').grants]};
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
+  const prices=[];let foreign='';
+  for(const mode of ['go','native']){const order=(await request(app).post('/api/orders').send(fixture(`bundle ${mode}`)).expect(200)).body;
+    const [parent,child]=order.lineItems;await db.update(schema.orderLineItems).set({lineItemRole:'parent'}).where(eq(schema.orderLineItems.id,parent.id));
+    const args={lineItemId:child.id,parentLineItemId:parent.id};
+    if(mode==='go'){foreign=parent.id;const review=await dispatchNativeGoFixture(app,gateway,who,'orders.relinkLine',args);await review.go().expect(200);await review.go().expect(200);}else{
+      await expect(registry.preview('orders.relinkLine',who,{...args,parentLineItemId:foreign})).rejects.toThrow('same quote or order');
+      await request(app).patch(`/api/order-line-items/${child.id}/parent`).send({parentLineItemId:parent.id}).expect(200);}
+    const [saved]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,child.id));expect(saved.parentLineItemId).toBe(parent.id);
+    const [bundle]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,parent.id));prices.push(bundle.totalPrice);
+  }expect(prices[1]).toBe(prices[0]);
+});
+
+test('staff line detail, list, artwork projections and bulk status share scoped native contracts',async()=>{
+  const {staffOperationsFor}=await import('../operations');const registry=staffOperationsFor(app);
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');const {resolveOrganizationRoleAuthority}=await import('@shared/organizationRoleAuthority');
+  const who={organizationId:org,userId:actor,organizationRole:'admin',permissions:[...resolveOrganizationRoleAuthority('admin').grants]};
+  for(const mode of ['native','go']){
+    const input=fixture('line projections '+mode);const uploadId=await stagedPng('fixture-preview.png');
+    Object.assign(input.lineItems[0],{pendingOrderAttachmentUploadIds:[uploadId],pendingOrderArtworkAllocations:[{uploadId,role:'artwork',productionQuantity:1,productionGroupId:null}]});
+    const order=(await post(input).expect(200)).body;const first=order.lineItems[0].id;
+    for(const [id,args,path] of [['orders.lineItems',{orderId:order.id},`/api/orders/${order.id}/line-items`],['orders.lineItem',{lineItemId:first},`/api/order-line-items/${first}`],['orders.lineItemPreviews',{orderId:order.id},`/api/orders/${order.id}/line-item-previews`]] as const){const body=(await request(app).get(path).expect(200)).body;expect(JSON.parse(JSON.stringify(await registry.read(id,who,args)))).toEqual(body);await expect(registry.read(id,{...who,organizationId:randomUUID()},args)).rejects.toMatchObject({status:404});
+      if(id==='orders.lineItemPreviews'){expect(body.data[first].thumbCount).toBe(1);const [thumb]=body.data[first].previews;expect(Object.keys(thumb).sort()).toEqual(['artworkId','fileRecordId','thumbnailUrl']);expect(thumb.thumbnailUrl).toBe(`/api/artwork/file-records/${thumb.fileRecordId}/content?variant=thumbnail`);}}
+    const path=`/api/orders/${order.id}/line-items/status`;const fields={status:'canceled',lineItemIds:[first]};await request(app).patch(path).send({...fields,lineItemIds:[first,randomUUID()]}).expect(404);await request(app).patch(path).send({...fields,lineItemIds:'invalid'}).expect(400);
+    const {withOperationalEventScope}=await import('../services/operationalDependencyEvents');await expect(withOperationalEventScope(()=>db.transaction(async tx=>{await registry.execute('orders.bulkLineStatus',who,{orderId:order.id,status:'canceled'},tx);throw new Error('rollback bulk statuses');}))).rejects.toThrow('rollback bulk statuses');expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId,order.id))).every(l=>l.status!=='canceled')).toBe(true);
+    if(mode==='go'){const args={...fields,orderId:order.id};const stale=await dispatchNativeGoFixture(app,gateway,who,'orders.bulkLineStatus',args);await db.update(schema.orderLineItems).set({description:'Revised label'}).where(eq(schema.orderLineItems.id,first));await stale.go().expect(409);const go=await dispatchNativeGoFixture(app,gateway,who,'orders.bulkLineStatus',args);await go.go().expect(200);await go.go().expect(200);}else expect((await request(app).patch(path).send(fields).expect(200)).body.updatedCount).toBe(1);
+    const lines=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId,order.id));expect(lines.filter(l=>l.status==='canceled').map(l=>l.id)).toEqual([first]);expect(await db.select().from(schema.orderAuditLog).where(and(eq(schema.orderAuditLog.orderId,order.id),eq(schema.orderAuditLog.actionType,'bulk_line_item_status_update')))).toHaveLength(1);
+    expect((await request(app).patch(path).send({status:'canceled'}).expect(200)).body.updatedCount).toBe(1);expect((await request(app).patch(path).send({status:'canceled',lineItemIds:[]}).expect(200)).body.updatedCount).toBe(0);
+    await db.update(schema.orders).set({state:'closed'}).where(eq(schema.orders.id,order.id));await request(app).patch(path).send(fields).expect(409);
+  }
+});
+
+test('dimension-priced replacement, routing and subsequent size revision agree through native PATCH and GO',async()=>{
+  const {staffOperationsFor}=await import('../operations');const registry=staffOperationsFor(app);
+  const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');const {resolveOrganizationRoleAuthority}=await import('@shared/organizationRoleAuthority');
+  const who={organizationId:org,userId:actor,organizationRole:'admin',permissions:[...resolveOrganizationRoleAuthority('admin').grants]};
+  const [product]=await db.insert(schema.products).values({organizationId:org,name:'Area replacement',description:'Local fixture',isActive:true,isTaxable:false,measurementMode:'dimensions_required',pricingProfileKey:'default',pricingMode:'area',requiresProductionJob:false}).returning();
+  const [version]=await db.insert(schema.pbv2TreeVersions).values({organizationId:org,productId:product.id,status:'ACTIVE',schemaVersion:2,treeJson:{schemaVersion:2,rootNodeIds:['finish'],nodes:{finish:{id:'finish',kind:'question',label:'Finish',input:{type:'select',selectionKey:'finish',defaultValue:'matte'},choices:[{id:'matte',value:'matte',label:'Matte'}]}},meta:{pricingV2:{base:{perSqftCents:400}}}}}).returning();
+  await db.update(schema.products).set({pbv2ActiveTreeVersionId:version.id}).where(eq(schema.products.id,product.id));
+  const [newOwner]=await db.insert(schema.customers).values({organizationId:org,companyName:'Commercial owner fixture',status:'active'}).returning();
+  const [primary]=await db.insert(schema.customerContacts).values({organizationId:org,customerId:newOwner.id,firstName:'Primary',lastName:'Fixture',isPrimary:true}).returning();
+  for(const mode of ['go','native']){
+    const order=(await post(fixture(`dimension ${mode}`)).expect(200)).body;const id=order.lineItems[0].id;
+    const replace={productId:product.id,quantity:2,width:12,height:12,requiresDesign:true};
+    const op='orders.editSavedLine',args={lineItemId:id,changes:replace};
+    await expect(registry.preview(op,{...who,organizationRole:'employee'},args)).rejects.toMatchObject({status:404});
+    const {withOperationalEventScope}=await import('../services/operationalDependencyEvents');
+    await expect(withOperationalEventScope(()=>db.transaction(async tx=>{await registry.execute(op,who,args,tx);throw new Error('fixture rollback');}))).rejects.toThrow('fixture rollback');
+    expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,id)))[0].productId).not.toBe(product.id);
+    for(const changes of [replace,{width:24,height:36}]){
+      if(mode==='go'){const review=await dispatchNativeGoFixture(app,gateway,who,op,{lineItemId:id,changes});await review.go().expect(200);await review.go().expect(200);}
+      else await request(app).patch(`/api/order-line-items/${id}`).send(changes).expect(200);
+    }
+    const [saved]=await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,id));expect(saved).toMatchObject({productId:product.id,quantity:2,requiresDesign:true,workflowState:'needs_design',pbv2TreeVersionId:version.id});
+    expect([Number(saved.width),Number(saved.height),Number(saved.totalPrice)]).toEqual([24,36,48]);
+    const mixed={customerId:newOwner.id,discount:3,taxOverrideMode:'exempt',poNumber:'QA-owner'};
+    const [driftedBill]=await db.select().from(schema.invoices).where(eq(schema.invoices.orderId,order.id));
+    await db.update(schema.invoiceLineItems).set({description:'Deliberately different billing snapshot'}).where(eq(schema.invoiceLineItems.invoiceId,driftedBill.id));
+    await expect(withOperationalEventScope(()=>db.transaction(tx=>registry.execute('orders.editCommercialHeader',who,{orderId:order.id,changes:mixed},tx)))).rejects.toMatchObject({code:'ORDER_DISCOUNT_INVOICE_BLOCKED'});
+    expect((await db.select().from(schema.invoices).where(eq(schema.invoices.orderId,order.id)))[0].customerId).toBe(buyer);
+    const headerOrder=(await post(fixture(`financial ${mode}`)).expect(200)).body;
+    const head={orderId:headerOrder.id,changes:mixed};
+    await expect(registry.preview('orders.editCommercialHeader',{...who,organizationRole:'employee'},head)).rejects.toMatchObject({status:403});
+    await expect(registry.preview('orders.editCommercialHeader',who,{...head,changes:{...mixed,upsPayer:{}}})).rejects.toMatchObject({status:400});
+    await expect(withOperationalEventScope(()=>db.transaction(async tx=>{await registry.execute('orders.editCommercialHeader',who,head,tx);throw new Error('rollback header');}))).rejects.toThrow('rollback header');
+    expect((await db.select().from(schema.invoices).where(eq(schema.invoices.orderId,order.id)))[0].customerId).toBe(buyer);
+    if(mode==='go'){
+      const stale=await dispatchNativeGoFixture(app,gateway,who,'orders.editCommercialHeader',head);
+      // Same header, invoice and projected aggregate; a line tax value the writer replaces changed.
+      const lineId=headerOrder.lineItems[0].id;
+      await db.update(schema.orderLineItems).set({taxAmount:'7.89'}).where(eq(schema.orderLineItems.id,lineId));
+      await stale.go().expect(409);
+      expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id,lineId)))[0].taxAmount).toBe('7.89');
+      expect((await db.select().from(schema.orders).where(eq(schema.orders.id,headerOrder.id)))[0].customerId).toBe(buyer);
+      await db.update(schema.orderLineItems).set({taxAmount:headerOrder.lineItems[0].taxAmount}).where(eq(schema.orderLineItems.id,lineId));
+      const review=await dispatchNativeGoFixture(app,gateway,who,'orders.editCommercialHeader',head);await review.go().expect(200);await review.go().expect(200);
+    }
+    else await request(app).patch(`/api/orders/${headerOrder.id}`).send(mixed).expect(200);
+    const [changed]=await db.select().from(schema.orders).where(eq(schema.orders.id,headerOrder.id));const [bill]=await db.select().from(schema.invoices).where(eq(schema.invoices.orderId,headerOrder.id));
+    expect(changed).toMatchObject({customerId:newOwner.id,contactId:primary.id,discount:'3.00',taxOverrideMode:'exempt',poNumber:'QA-owner'});expect(bill.customerId).toBe(newOwner.id);expect(Number(bill.total)).toBe(Number(changed.total));
+    await db.update(schema.invoices).set({lastQbSyncedVersion:bill.invoiceVersion,syncedAt:new Date()}).where(eq(schema.invoices.id,bill.id));
+    const override={customerId:buyer,contactId:null,invoiceId:bill.id,invoiceVersion:bill.invoiceVersion,orderUpdatedAt:new Date(changed.updatedAt).toISOString(),confirmed:true,reason:'Correct synthetic billing identity; accounting follow-up required'};
+    const overrideArgs={orderId:changed.id,...override};
+    await expect(registry.preview('orders.overrideBillingOwnership',{...who,organizationRole:'employee'},overrideArgs)).rejects.toMatchObject({status:404});
+    if(mode==='go'){const stale=await dispatchNativeGoFixture(app,gateway,who,'orders.overrideBillingOwnership',overrideArgs);await db.update(schema.invoices).set({invoiceVersion:bill.invoiceVersion+1}).where(eq(schema.invoices.id,bill.id));await stale.go().expect(409);overrideArgs.invoiceVersion++;
+      const review=await dispatchNativeGoFixture(app,gateway,who,'orders.overrideBillingOwnership',overrideArgs);expect((await db.select().from(schema.invoices).where(eq(schema.invoices.id,bill.id)))[0].customerId).toBe(newOwner.id);await review.go().expect(200);await review.go().expect(200);}
+    else await request(app).post(`/api/orders/${changed.id}/billing-ownership-override`).send(override).expect(200);
+    const [overridden]=await db.select().from(schema.invoices).where(eq(schema.invoices.id,bill.id));expect(overridden).toMatchObject({customerId:buyer,total:bill.total,qbSyncStatus:'needs_resync'});
+    expect(await db.select().from(schema.auditLogs).where(and(eq(schema.auditLogs.entityId,bill.id),eq(schema.auditLogs.actionType,'invoice_billing_ownership_override')))).toHaveLength(1);
+    await db.update(schema.orders).set({state:'canceled'}).where(eq(schema.orders.id,order.id));await expect(registry.preview(op,who,args)).rejects.toMatchObject({status:409});
+    await expect(registry.preview('orders.editCommercialHeader',who,{...head,orderId:order.id})).rejects.toMatchObject({status:403});
+  }
 });
 
 test("a retained receipt whose result is missing returns a controlled conflict", async () => {

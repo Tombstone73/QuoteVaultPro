@@ -25,7 +25,7 @@ import {
 import { eq, and, desc, inArray } from "drizzle-orm";
 
 export class JobsRepository {
-    constructor(private readonly dbInstance = db) { }
+    constructor(private readonly dbInstance: typeof db | import('../operations').StaffOperationTransaction = db) { }
 
     // Job Operations
     async getJobs(organizationId: string, filters?: { statusKey?: string; assignedToUserId?: string; orderId?: string }): Promise<(Job & { order?: Order | null; orderLineItem?: OrderLineItem | null; customerName?: string; orderNumber?: string | null; dueDate?: Date | null; quantity?: number; mediaType?: string })[]> {
@@ -35,7 +35,7 @@ export class JobsRepository {
 
         if (orderIds.length === 0) return [];
 
-        const conditions: any[] = [inArray(jobs.orderId as any, orderIds)];
+        const conditions: any[] = [eq(jobs.organizationId, organizationId), inArray(jobs.orderId as any, orderIds)];
         if (filters?.statusKey) conditions.push(eq(jobs.statusKey as any, filters.statusKey));
         if (filters?.assignedToUserId) conditions.push(eq(jobs.assignedToUserId as any, filters.assignedToUserId));
         if (filters?.orderId) conditions.push(eq(jobs.orderId as any, filters.orderId));
@@ -49,7 +49,7 @@ export class JobsRepository {
                 with: { customer: true },
             }) : undefined;
             const lineItemRecord = j.orderLineItemId ? await this.dbInstance.query.orderLineItems.findFirst({
-                where: eq(orderLineItems.id, j.orderLineItemId),
+                where: and(eq(orderLineItems.id, j.orderLineItemId), eq(orderLineItems.orderId, j.orderId!)),
                 with: {
                     product: true,
                     productVariant: true,
@@ -59,11 +59,11 @@ export class JobsRepository {
                 ...j,
                 order: orderRecord || null,
                 orderLineItem: lineItemRecord || null,
-                customerName: orderRecord?.customer?.companyName || 'Unknown',
+                customerName: (orderRecord?.customer?.organizationId === organizationId && orderRecord.customer.companyName) || 'Unknown',
                 orderNumber: orderRecord?.orderNumber || null,
                 dueDate: orderRecord?.dueDate || null,
                 quantity: lineItemRecord?.quantity || 0,
-                mediaType: lineItemRecord?.productVariant?.name || lineItemRecord?.product?.name || 'Unknown',
+                mediaType: (lineItemRecord?.product?.organizationId === organizationId && ((lineItemRecord.productVariant?.productId === lineItemRecord.product.id && lineItemRecord.productVariant.name) || lineItemRecord.product.name)) || 'Unknown',
             } as any;
         }));
         return enriched as any;
@@ -71,22 +71,22 @@ export class JobsRepository {
 
     async getJob(organizationId: string, id: string): Promise<(Job & { order?: Order | null; orderLineItem?: OrderLineItem | null; notesLog?: JobNote[]; statusLog?: JobStatusLog[] }) | undefined> {
         // Find job and verify it belongs to an order in this organization
-        const [job] = await this.dbInstance.select().from(jobs).where(eq(jobs.id, id));
+        const [job] = await this.dbInstance.select().from(jobs).where(and(eq(jobs.id, id), eq(jobs.organizationId, organizationId)));
         if (!job || !job.orderId) return undefined;
 
         // Verify the order belongs to this organization
         const [order] = await this.dbInstance.select().from(orders).where(and(eq(orders.id, job.orderId), eq(orders.organizationId, organizationId)));
         if (!order) return undefined;
 
-        const [li] = job.orderLineItemId ? await this.dbInstance.select().from(orderLineItems).where(eq(orderLineItems.id, job.orderLineItemId)) : [undefined];
-        const notes = await this.dbInstance.select().from(jobNotes).where(eq(jobNotes.jobId as any, job.id)).orderBy(desc(jobNotes.createdAt as any));
-        const status = await this.dbInstance.select().from(jobStatusLog).where(eq(jobStatusLog.jobId as any, job.id)).orderBy(desc(jobStatusLog.createdAt as any));
+        const [li] = job.orderLineItemId ? await this.dbInstance.select().from(orderLineItems).where(and(eq(orderLineItems.id, job.orderLineItemId),eq(orderLineItems.orderId, order.id))) : [undefined];
+        const notes = await this.dbInstance.select().from(jobNotes).where(and(eq(jobNotes.organizationId, organizationId),eq(jobNotes.jobId, job.id))).orderBy(desc(jobNotes.createdAt));
+        const status = await this.dbInstance.select().from(jobStatusLog).where(and(eq(jobStatusLog.organizationId, organizationId),eq(jobStatusLog.jobId, job.id))).orderBy(desc(jobStatusLog.createdAt));
         return { ...job, order: order || null, orderLineItem: li || null, notesLog: notes as any, statusLog: status as any } as any;
     }
 
     async updateJob(organizationId: string, id: string, data: Partial<InsertJob>, userId?: string): Promise<Job> {
         // Find job and verify it belongs to an order in this organization
-        const [existing] = await this.dbInstance.select().from(jobs).where(eq(jobs.id, id));
+        const [existing] = await this.dbInstance.select().from(jobs).where(and(eq(jobs.id, id),eq(jobs.organizationId,organizationId)));
         if (!existing || !existing.orderId) throw new Error('Job not found');
 
         // Verify the order belongs to this organization
@@ -109,7 +109,7 @@ export class JobsRepository {
         if ((data as any).materialId !== undefined) {
             updateData.materialId = (data as any).materialId;
         }
-        const [updated] = await this.dbInstance.update(jobs).set(updateData).where(eq(jobs.id, id)).returning();
+        const [updated] = await this.dbInstance.update(jobs).set(updateData).where(and(eq(jobs.id, id),eq(jobs.organizationId,organizationId))).returning();
         if (!updated) throw new Error('Job not found after update');
         if (data.statusKey && data.statusKey !== existing.statusKey) {
             // Fail-soft: job status audit logging should not block the update.
@@ -142,8 +142,8 @@ export class JobsRepository {
         return updated;
     }
 
-    async addJobNote(jobId: string, noteText: string, userId: string): Promise<JobNote> {
-        const [note] = await this.dbInstance.insert(jobNotes).values({ jobId, userId, noteText } as InsertJobNote).returning();
+    async addJobNote(jobId: string, noteText: string, userId: string, organizationId: string): Promise<JobNote> {
+        const [note] = await this.dbInstance.insert(jobNotes).values({ organizationId, jobId, userId, noteText }).returning();
         return note;
     }
 

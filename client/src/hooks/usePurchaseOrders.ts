@@ -34,6 +34,7 @@ export interface PurchaseOrderListRow {
   notes?: string | null;
   subtotal: string;
   taxTotal: string;
+  expectedTaxProvisional?: boolean;
   shippingTotal: string;
   otherCharges?: PurchaseOtherCharge[];
   grandTotal: string;
@@ -59,10 +60,10 @@ export interface PurchaseOrder extends PurchaseOrderListRow {
   landedCostAllocation?: PurchaseAllocation | null;
   expectedLandedCosts?: ReturnType<typeof expectedPurchaseLandedCosts>;
   actualLandedCosts?: ReturnType<typeof actualPurchaseLandedCosts>;
-  originalCharges?: { shippingTotal: string; taxTotal: string; otherCharges: PurchaseOtherCharge[] } | null;
+  originalCharges?: { shippingTotal: string; taxTotal: string; expectedTaxProvisional?: boolean; otherCharges: PurchaseOtherCharge[] } | null;
   originalLines?: Pick<PurchaseOrderLineItem, "id" | "quantityOrdered" | "unitCost" | "lineTotal">[] | null;
   revisions?: { revision: number; source: string; reason: string | null; actorId: string | null; createdAt: string; total: string }[];
-  timeline?: { id: string; actionType: string; description: string; createdAt: string; userId?: string | null; userName?: string | null; oldValues?: unknown; newValues?: unknown }[];
+  timeline?: { id: string; actionType: string; description: string; createdAt: string; userId?: string | null; userName?: string | null; effectiveReceivedDate?: string | null; oldValues?: unknown; newValues?: unknown }[];
 }
 
 export interface PurchaseOrderRelatedOrder {
@@ -139,6 +140,33 @@ export function usePurchaseOrderPayments(id: string | undefined) {
       const history = await parseResponse<PurchaseOrderPaymentHistory>(res);
       if (!Array.isArray(history?.entries)) throw new Error("Could not load Payment History.");
       return history;
+    },
+  });
+}
+
+export interface PurchaseOrderEvidence {
+  documentId: string;
+  fileName: string;
+  mimeType: string;
+  createdAt: string;
+  invoiceRef: string | null;
+  documentType?: string | null;
+}
+
+export function purchaseOrderEvidencePath(id: string) {
+  return `/api/purchase-orders/${encodeURIComponent(id)}/vendor-documents`;
+}
+
+export function usePurchaseOrderEvidence(id: string) {
+  return useQuery<PurchaseOrderEvidence[]>({
+    queryKey: ["/api/purchase-orders", id, "vendor-documents"],
+    staleTime: 0,
+    queryFn: async ({ signal }) => {
+      const res = await fetch(purchaseOrderEvidencePath(id), { credentials: "include", signal });
+      if (!res.ok) throw new Error("Could not load vendor originals.");
+      const json = await res.json();
+      if (!json?.success || !Array.isArray(json.data)) throw new Error("Could not load vendor originals.");
+      return json.data;
     },
   });
 }

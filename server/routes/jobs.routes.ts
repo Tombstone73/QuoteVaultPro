@@ -23,18 +23,16 @@
 
 import type { Express } from "express";
 import { z } from "zod";
-import { fromZodError } from "zod-validation-error";
 import { eq, and } from "drizzle-orm";
-import { storage } from "../storage";
+import { jobOperations } from '../operations/jobs';
 import { db } from "../db";
-import { getRequestOrganizationId } from "../tenantContext";
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { transitionLineItemWorkflowState } from "../services/lineItemWorkflowService";
-import { orderLineItems, orders, auditLogs } from "@shared/schema";
-import { returnUpstream, returnUpstreamRequestSchema } from "../services/returnUpstreamService";
-
-function getUserId(user: any): string | undefined {
-  return user?.claims?.sub || user?.id;
-}
+import {defineStaffProtected,staffOperationsFor,staffActorFromRequest,StaffOperationError,type StaffOperationTransaction} from '../operations';
+import {createHash} from 'node:crypto';
+import { orderLineItems, orders, auditLogs, prepressSessions } from "@shared/schema";
+import { inspectReturnUpstreamOrigin, returnUpstreamInTransaction, returnUpstreamRequestSchema } from "../services/returnUpstreamService";
+import { loadLatestArtworkProofSource, retireProofAuthorityForUpstream } from '../services/proofingService';
 
 export function registerJobsRoutes(
   app: Express,
@@ -47,16 +45,26 @@ export function registerJobsRoutes(
 ): void {
   const { isAuthenticated, tenantContext, requireOrgOwnerAdmin, assertInternalUser } = middleware;
 
+  const upstream=defineStaffProtected({id:'jobs.returnUpstream',version:'1',description:'Return active prepress or proofing work to proofing or design.',
+    input:returnUpstreamRequestSchema.extend({lineItemId:z.string().min(1).max(255)}),transports:[{method:'POST',path:'/api/line-items/:lineItemId/return-upstream'}],
+    available:a=>['owner','admin'].includes(a.organizationRole??''),authorize:()=>{},authorizeReceipt:async(a,i,tx)=>{await target(a.organizationId,i.lineItemId,tx);},
+    effects:['Change the active workflow owner and close active prepress sessions','Retire prior proof authority, resume or synchronize proof as needed, and record the reason and prior work'],
+    async preview(a,i,tx){const inspect=async(r:StaffOperationTransaction)=>{
+      const args={...i,actorUserId:a.userId,organizationId:a.organizationId};const {line,order,owner,jobs}=await inspectReturnUpstreamOrigin(r,args);
+      const proof=await retireProofAuthorityForUpstream(r,{...args,orderId:order.id,previewOnly:true});
+      const sessions=await r.select({id:prepressSessions.id,updatedAt:prepressSessions.updatedAt}).from(prepressSessions).where(and(eq(prepressSessions.organizationId,a.organizationId),eq(prepressSessions.lineItemId,line.id),eq(prepressSessions.status,'active'))).orderBy(prepressSessions.id);
+      const source=i.destination==='proofing'&&!proof.resumedProofVersionId?await loadLatestArtworkProofSource(r,args):null;
+      const details={orderNumber:order.orderNumber,lineItemId:line.id,description:line.description,ownerJobId:owner.id,destination:i.destination,reason:i.reason,proof,artwork:source?.fileName??null,retiringSessions:sessions.map(s=>s.id)};
+      return {summary:`Return ${line.description} to ${i.destination}`,details,revision:createHash('sha256').update(JSON.stringify([details,line.updatedAt,order.proofApprovalPolicyOverride,jobs.map((j:any)=>[j.id,j.status,j.updatedAt]).sort(),sessions,source?.sourceId,source?.checksum,source?.updatedAt])).digest('hex')};
+    };return tx?inspect(tx):db.transaction(inspect);},execute:(a,i,tx)=>returnUpstreamInTransaction(tx,{...i,organizationId:a.organizationId,actorUserId:a.userId})});
+  staffOperationsFor(app).register(upstream);
   app.post("/api/line-items/:lineItemId/return-upstream", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
     if (!assertInternalUser(req, res)) return;
-    const parsed = returnUpstreamRequestSchema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ message: fromZodError(parsed.error).message });
-    const actorUserId = getUserId(req.user);
-    if (!actorUserId) return res.status(401).json({ message: "Authentication required" });
     try {
-      const data = await returnUpstream({ ...parsed.data, organizationId: getRequestOrganizationId(req), lineItemId: req.params.lineItemId, actorUserId });
+      const actor=staffActorFromRequest(req);const data=await withOperationalEventScope(()=>db.transaction(tx=>staffOps.execute(upstream.id,actor,{...req.body,lineItemId:req.params.lineItemId},tx)));
       return res.json({ success: true, data });
     } catch (error: any) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
       if (error.statusCode && error.statusCode < 500) return res.status(error.statusCode).json({ message: error.message, code: error.code });
       if (["40001", "40P01"].includes(error.code)) return res.status(409).json({ message: "Work changed concurrently. Refresh and try again.", code: "UPSTREAM_CONCURRENT_CHANGE" });
       console.error("Return upstream failed", error);
@@ -65,71 +73,10 @@ export function registerJobsRoutes(
   });
 
   // ============================================================
-  // JOB STATUS CONFIGURATION (Admin Only)
-  // ============================================================
-
-  app.get("/api/settings/job-statuses", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const statuses = await storage.getJobStatuses(organizationId);
-      res.json({ success: true, data: statuses });
-    } catch (error) {
-      console.error("Error fetching job statuses:", error);
-      res.status(500).json({ error: "Failed to fetch job statuses" });
-    }
-  });
-
-  app.post("/api/settings/job-statuses", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const status = await storage.createJobStatus(organizationId, req.body);
-      res.json({ success: true, data: status });
-    } catch (error) {
-      console.error("Error creating job status:", error);
-      res.status(500).json({ error: "Failed to create job status" });
-    }
-  });
-
-  app.patch("/api/settings/job-statuses/:id", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const status = await storage.updateJobStatus(organizationId, req.params.id, req.body);
-      res.json({ success: true, data: status });
-    } catch (error) {
-      console.error("Error updating job status:", error);
-      res.status(500).json({ error: "Failed to update job status" });
-    }
-  });
-
-  app.delete("/api/settings/job-statuses/:id", isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      await storage.deleteJobStatus(organizationId, req.params.id);
-      res.json({ success: true });
-    } catch (error) {
-      console.error("Error deleting job status:", error);
-      res.status(500).json({ error: "Failed to delete job status" });
-    }
-  });
-
-  // ============================================================
   // LINE ITEM WORKFLOW TRANSITION
   // ============================================================
 
-  app.post("/api/line-items/:lineItemId/workflow-transition", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      if (!assertInternalUser(req, res)) return;
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const userId = getUserId(req.user);
-      if (!userId) return res.status(401).json({ error: "User ID not found" });
-
-      const lineItemId = String(req.params.lineItemId);
-      const parsed = z.object({
+  const workflowInput = z.object({lineItemId:z.string().min(1),
         toState: z.enum([
           "new",
           "needs_design",
@@ -143,44 +90,38 @@ export function registerJobsRoutes(
           "on_hold",
           "canceled",
         ]),
-        note: z.string().optional().nullable(),
-      }).safeParse(req.body);
-
-      if (!parsed.success) {
-        return res.status(400).json({ error: fromZodError(parsed.error).message });
-      }
-
-      const [currentLineItem] = await db
+         note: z.string().max(2000).optional().nullable(),
+      }).strict();
+  async function target(organizationId:string,lineItemId:string,tx?:StaffOperationTransaction){
+      const [currentLineItem] = await (tx??db)
         .select({
           id: orderLineItems.id,
           status: orderLineItems.status,
           workflowState: orderLineItems.workflowState,
           designStatus: orderLineItems.designStatus,
+          number:orders.orderNumber,orderId:orders.id,description:orderLineItems.description,updatedAt:orderLineItems.updatedAt,
         })
         .from(orderLineItems)
         .innerJoin(orders, eq(orderLineItems.orderId, orders.id))
         .where(and(eq(orderLineItems.id, lineItemId), eq(orders.organizationId, organizationId)))
         .limit(1);
 
-      if (!currentLineItem) {
-        return res.status(404).json({ error: "Line item not found" });
-      }
-
-      const result = await db.transaction(async (tx) => {
-        return transitionLineItemWorkflowState(tx, {
+      if(!currentLineItem)throw new StaffOperationError(404,'Line item not found');return currentLineItem;
+  }
+  const workflow=defineStaffProtected({id:'orders.transitionLineWorkflow',version:'1',description:'Move an internal order line through the native workflow, subject to owner and stage guards.',input:workflowInput,available:actor=>!!actor.organizationRole&&!['customer','portal'].includes(actor.organizationRole),authorize:()=>{},authorizeReceipt:async(actor,input,tx)=>{await target(actor.organizationId,input.lineItemId,tx);},transports:[{method:'POST',path:'/api/line-items/:lineItemId/workflow-transition'}],effects:['Apply the reviewed state and owner station change; close the prior job when required','Reconcile parent production status, emit workflow dependencies, and record the transition audit'],
+    async preview(actor,input,tx){const inspect=async(executor:StaffOperationTransaction)=>{const row=await target(actor.organizationId,input.lineItemId,executor);const projection=await transitionLineItemWorkflowState(executor,{...input,organizationId:actor.organizationId,previewWorkflow:true});const details={order:row.number,orderId:row.orderId,description:row.description,note:input.note??null,...projection};return {summary:`Move ${row.description} to ${input.toState}`,details,revision:createHash('sha256').update(JSON.stringify([row,details])).digest('hex')};};return tx?inspect(tx):db.transaction(inspect);},
+    async execute(actor,input,tx){const {organizationId,userId}=actor,{lineItemId}=input;const currentLineItem=await target(organizationId,lineItemId,tx);const result=await transitionLineItemWorkflowState(tx, {
           organizationId,
           lineItemId,
-          toState: parsed.data.toState,
+          toState: input.toState,
           actorUserId: userId,
-          note: parsed.data.note ?? null,
+          note: input.note ?? null,
           metadata: { source: "api_line_item_workflow_transition" },
         });
-      });
-
-      await db.insert(auditLogs).values({
+      await tx.insert(auditLogs).values({
         organizationId,
         userId,
-        userName: req.user?.email || req.user?.name || null,
+        userName: actor.email??null,
         actionType: "UPDATE",
         entityType: "order_line_item",
         entityId: lineItemId,
@@ -190,20 +131,24 @@ export function registerJobsRoutes(
         newValues: {
           workflowState: result.toState,
           designStatus:
-            parsed.data.toState === "needs_design" || parsed.data.toState === "in_design"
-              ? parsed.data.toState
+            input.toState === "needs_design" || input.toState === "in_design"
+              ? input.toState
               : currentLineItem.designStatus,
           status: result.lifecycleStatus,
           ownerJobId: result.activeOwnerJobId,
           ownerStationKey: result.activeOwnerStationKey,
           ownerStepKey: result.activeOwnerStepKey,
         },
-        ipAddress: req.ip || null,
-        userAgent: req.headers["user-agent"] || null,
+        ipAddress: actor.ipAddress??null,
+        userAgent: actor.userAgent??null,
       } as any);
 
-      return res.json({ success: true, data: result });
+      return {success:true,data:result};}});
+  const staffOps=staffOperationsFor(app);staffOps.register(workflow);
+  app.post("/api/line-items/:lineItemId/workflow-transition", isAuthenticated, tenantContext, async (req:any,res)=>{
+    try{if(!assertInternalUser(req,res))return;const actor=staffActorFromRequest(req);res.json(await withOperationalEventScope(()=>db.transaction(tx=>staffOps.execute(workflow.id,actor,{...req.body,lineItemId:req.params.lineItemId},tx))));
     } catch (error: any) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({error:error.message});
       const status = error?.statusCode || 500;
       console.error("[Workflow] Error transitioning line item workflow:", error);
       return res.status(status).json({ error: error?.message || "Failed to transition workflow" });
@@ -214,80 +159,17 @@ export function registerJobsRoutes(
   // JOBS & PRODUCTION WORKFLOW
   // ============================================================
 
-  // List jobs (filterable)
-  app.get("/api/jobs", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const statusKey = req.query.statusKey as string | undefined;
-      const assignedToUserId = req.query.assignedToUserId as string | undefined;
-      const orderId = req.query.orderId as string | undefined;
-      const jobs = await storage.getJobs(organizationId, { statusKey, assignedToUserId, orderId });
-      res.json({ success: true, data: jobs });
-    } catch (error) {
-      console.error("Error fetching jobs:", error);
-      res.status(500).json({ error: "Failed to fetch jobs" });
-    }
-  });
-
-  // Get single job detail
-  app.get("/api/jobs/:id", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const job = await storage.getJob(organizationId, req.params.id);
-      if (!job) return res.status(404).json({ error: "Job not found" });
-      res.json({ success: true, data: job });
-    } catch (error) {
-      console.error("Error fetching job:", error);
-      res.status(500).json({ error: "Failed to fetch job" });
-    }
-  });
-
-  // Update job (status, assignedTo, notes, rollWidthUsedInches, materialId)
-  app.patch("/api/jobs/:id", isAuthenticated, tenantContext, async (req: any, res) => {
-    try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ error: "Missing organization context" });
-      const role = req.user?.role || "";
-      if (role === 'customer') {
-        return res.status(403).json({ message: "Access denied" });
-      }
-      const updates: any = {};
-      if (typeof req.body?.statusKey === 'string') updates.statusKey = req.body.statusKey;
-      if (typeof req.body?.assignedTo === 'string') updates.assignedTo = req.body.assignedTo;
-      if (typeof req.body?.notes === 'string') updates.notes = req.body.notes;
-      // Production tracking fields - rollWidthUsedInches and materialId
-      if (req.body?.rollWidthUsedInches !== undefined) {
-        updates.rollWidthUsedInches = req.body.rollWidthUsedInches === null ? null : parseFloat(req.body.rollWidthUsedInches);
-      }
-      if (req.body?.materialId !== undefined) {
-        updates.materialId = req.body.materialId === null ? null : req.body.materialId;
-      }
-      const userId = req.user?.claims?.sub || req.user?.id || undefined;
-      const updated = await storage.updateJob(organizationId, req.params.id, updates, userId);
-      res.json({ success: true, data: updated });
-    } catch (error) {
-      console.error("Error updating job:", error);
-      res.status(500).json({ error: "Failed to update job" });
-    }
-  });
-
-  // Append a job note
-  app.post("/api/jobs/:id/notes", isAuthenticated, async (req: any, res) => {
-    try {
-      const role = req.user?.role || "";
-      if (role === 'customer') {
-        return res.status(403).json({ message: "Access denied" });
-      }
-      const noteText = (req.body?.noteText || '').toString();
-      if (!noteText) return res.status(400).json({ message: "noteText required" });
-      const userId = req.user?.claims?.sub || req.user?.id;
-      const note = await storage.addJobNote(req.params.id, noteText, userId);
-      res.json({ success: true, data: note });
-    } catch (error) {
-      console.error("Error adding job note:", error);
-      res.status(500).json({ error: "Failed to add job note" });
-    }
-  });
+  for(const op of jobOperations){
+    staffOps.register(op);
+    const {method,path}=op.transports[0];
+    const handler=async(req:any,res:any)=>{try{
+      if(!assertInternalUser(req,res))return;
+      const actor=staffActorFromRequest(req), input={...(method==='GET'?req.query:req.body),...req.params};
+      const data=op.kind==='read'?await staffOps.read(op.id,actor,input):await db.transaction(tx=>staffOps.execute(op.id,actor,input,tx));
+      return res.json(method==='DELETE'?{success:true}:{success:true,data});
+    }catch(error:any){const status=error.status??error.statusCode??500;
+      return res.status(status).json({error:status>=500?'Job operation failed':error.message});}};
+    const policy=path.startsWith('/api/settings/')?[requireOrgOwnerAdmin]:[];
+    app[method.toLowerCase() as 'get'|'patch'|'post'|'delete'](path,isAuthenticated,tenantContext,...policy,handler);
+  }
 }

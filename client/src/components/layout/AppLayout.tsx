@@ -3,6 +3,8 @@ import { WorkspaceEditor } from "@/features/workspaces/WorkspaceEditor";
 import { useQueryClient } from '@tanstack/react-query';
 import { useAuth } from "@/hooks/useAuth";
 import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
+import { useOrgPreferences } from "@/hooks/useOrgPreferences";
+import { connectOperationalBadgeEvents, operationalBadgeEventMode } from "@/lib/operationalBadgeEvents";
 import * as React from "react";
 import { useState, useEffect, Component, ErrorInfo } from "react";
 import { useLocation } from "react-router-dom";
@@ -64,6 +66,15 @@ export function AppLayout() {
 }
 
 function InternalAppLayout() {
+  const badgeClient = useQueryClient();
+  const { activeOrgId: badgeOrgId } = useActiveOrganizationRole();
+  const { preferences: badgePreferences, isLoading: badgePrefsLoading } = useOrgPreferences();
+  useEffect(() => {
+    if (!operationalBadgeEventMode || !badgeOrgId || badgePrefsLoading ||
+        badgePreferences?.sidebar?.showOperationalBadges === false) return;
+    return connectOperationalBadgeEvents(badgeClient, badgeOrgId);
+  }, [badgeClient, badgeOrgId, badgePrefsLoading, badgePreferences?.sidebar?.showOperationalBadges,
+    badgePreferences?.quotes?.requireApproval]);
   const location = useLocation();
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -174,7 +185,7 @@ function AssistantAppContent({ orderRightCol }: { orderRightCol: string }) {
   );
   // Keep the content in the same React position when the Assistant is docked
   // or undocked. Reparenting <main> would unmount every retained editor.
-  return <div className={cn("flex min-h-0 min-w-0 flex-1 overflow-hidden", docked && presentation === "dock_bottom" ? "flex-col" : "flex-row")}>
+  return <div className={cn("flex min-h-0 min-w-0 flex-1 overflow-clip", docked && presentation === "dock_bottom" ? "flex-col" : "flex-row")}>
     {docked && presentation === "dock_left" ? <AssistantDock key="left" side="left" /> : null}
     {main}
     {docked && presentation === "dock_right" ? <AssistantDock key="right" side="right" /> : null}

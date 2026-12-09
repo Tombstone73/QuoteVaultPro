@@ -60,15 +60,19 @@ export class InboundEmailImportRepository {
     });
   }
   async beginDiscovery(mailbox: InboundEmailMailbox, actorUserId: string, options: NonNullable<InboundImportJob['discoveryJson']>) {
-    await this.database.transaction(async tx => {
+    return this.database.transaction(async tx => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`inbound-evidence:${mailbox.organizationId}`}))`);
     const [eligible] = await tx.select({ id: mailboxes.id }).from(mailboxes).where(and(eq(mailboxes.id,mailbox.id),
       eq(mailboxes.organizationId,mailbox.organizationId),eq(mailboxes.provider,mailbox.provider),eq(mailboxes.enabled,true),
       sql`lower(${mailboxes.emailAddress}) = ${mailbox.emailAddress.trim().toLowerCase()}`)).limit(1);
     if (!eligible) throw new InboundEvidenceConflictError('Discovery mailbox account is not eligible for this organization.');
-    await tx.insert(jobs).values({ organizationId: mailbox.organizationId, mailboxId: mailbox.id, provider: mailbox.provider,
+    if(options.staffPull){const [pending]=await tx.select().from(jobs).where(and(eq(jobs.organizationId,mailbox.organizationId),eq(jobs.mailboxId,mailbox.id),eq(jobs.workKind,'discovery'),sql`${jobs.discoveryJson}->'staffPull' is not null and ${jobs.discoveryJson}->'staffPull'->'result' is null`)).limit(1);
+      if(pending){if(pending.actorUserId!==actorUserId||pending.providerAccount!==mailbox.emailAddress.trim().toLowerCase()||pending.discoveryJson?.limit!==options.limit)throw new InboundEvidenceConflictError('Mailbox already has a different staff pull in progress.');return pending.id;}}
+    const [inserted]=await tx.insert(jobs).values({ organizationId: mailbox.organizationId, mailboxId: mailbox.id, provider: mailbox.provider,
       providerAccount: mailbox.emailAddress.trim().toLowerCase(), workKind: 'discovery', providerMessageId: `discovery:${randomUUID()}`,
-      actorUserId, discoveryJson: options }).onConflictDoNothing();
+       actorUserId, discoveryJson: options }).onConflictDoNothing().returning({id:jobs.id});
+    if(!inserted&&options.staffPull)throw new InboundEvidenceConflictError('Mailbox already has an unfinished discovery. Review Email import progress.');
+    return inserted?.id;
     });
   }
   async discoveryPage(job: InboundImportJob, mailbox: InboundEmailMailbox, identities: Array<{messageId: string; threadId: string | null}>,
@@ -82,6 +86,8 @@ export class InboundEmailImportRepository {
       // Same transaction commits provider identities and the next cursor. A
       // crash before commit repeats this page using the saved absolute query.
       await new InboundEmailImportRepository(tx as any).discover(mailbox, job.actorUserId!, identities);
+      const pull=current.discoveryJson.staffPull;
+      if(pull && identities.length){const members=await tx.select({id:jobs.id}).from(jobs).where(and(eq(jobs.organizationId,job.organizationId),eq(jobs.mailboxId,job.mailboxId),eq(jobs.providerAccount,job.providerAccount),eq(jobs.workKind,'message'),inArray(jobs.providerMessageId,identities.map(i=>i.messageId)),sql`${jobs.status} in ('waiting','retrying','importing')`));pull.messageJobs=[...new Set([...pull.messageJobs,...members.map(m=>m.id)])];}
       const processed = current.discoveryJson.processed + identities.length;
       const continueWindow = Boolean(nextPageToken && current.discoveryJson.drainWindow && processed >= current.discoveryJson.limit);
       const complete = !nextPageToken || (!current.discoveryJson.drainWindow && processed >= current.discoveryJson.limit);
@@ -109,7 +115,7 @@ export class InboundEmailImportRepository {
   }
   /** One active import per mailbox. Row locking serializes different seeds in
    * the same thread without holding locks across Gmail or storage calls. */
-  async claim(scope: { organizationId?: string; mailboxId?: string; messageId?: string; workKind?: 'message' | 'discovery'; automatic?: boolean } = {}): Promise<InboundImportJob | null> {
+  async claim(scope: { organizationId?: string; mailboxId?: string; jobId?:string; messageId?: string; workKind?: 'message' | 'discovery'; automatic?: boolean } = {}): Promise<InboundImportJob | null> {
     const permitted = scope.automatic ? importOrganizations() : scope.organizationId ? [scope.organizationId] : [];
     if (!permitted.length || (scope.automatic && !isInboundImportRecoveryEnabled())) return null;
     // Reconcile before mailbox/job locks: evidence writers take the tenant
@@ -134,6 +140,7 @@ export class InboundEmailImportRepository {
           eq(jobs.organizationId, mailbox.organizationId), eq(jobs.mailboxId, mailbox.id), eq(jobs.status, 'importing'),
           sql`${jobs.claimExpiresAt} <= now()`, sql`${jobs.attempts} >= ${INBOUND_IMPORT_MAX_ATTEMPTS}`));
         const [job] = await tx.select().from(jobs).where(and(eq(jobs.organizationId, mailbox.organizationId), eq(jobs.mailboxId, mailbox.id),
+          ...(scope.jobId?[eq(jobs.id,scope.jobId)]:[]),
           ...(scope.messageId ? [eq(jobs.providerMessageId, scope.messageId)] : []),
           ...(scope.workKind ? [eq(jobs.workKind, scope.workKind)] : []),
           sql`${jobs.attempts} < ${INBOUND_IMPORT_MAX_ATTEMPTS}`,
@@ -164,6 +171,9 @@ export class InboundEmailImportRepository {
   }
   async list(organizationId: string, includeHistory = false): Promise<InboundEmailImportView[]> {
     await this.reconcileDismissed(organizationId);
+    return this.listRecorded(organizationId, includeHistory);
+  }
+  async listRecorded(organizationId: string, includeHistory = false): Promise<InboundEmailImportView[]> {
     const rows = await this.database.select().from(jobs).where(and(eq(jobs.organizationId, organizationId),
       sql`${jobs.status} not in ('complete','skipped')`)).orderBy(asc(jobs.createdAt)).limit(100);
     if (includeHistory) rows.push(...await this.database.select().from(jobs).where(and(eq(jobs.organizationId, organizationId),
@@ -173,7 +183,11 @@ export class InboundEmailImportRepository {
       canRetry: ['failed','needs_attention'].includes(job.status) }));
   }
   async retry(organizationId: string, id: string, actorUserId: string) {
-    const retried = await this.database.transaction(async tx => {
+    const retried = await this.database.transaction(tx => this.retryInTransaction(tx, organizationId, id, actorUserId));
+    // Commit safe reconciliation even when a stale browser asks to retry a dismissed job.
+    if (!retried) throw new InboundEvidenceConflictError('Only actionable failed or attention-required imports can be retried. Dismissed evidence requires deliberate reopening.');
+  }
+  async retryInTransaction(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], organizationId: string, id: string, actorUserId: string) {
     await reconcileDismissedImportJobs(tx, organizationId, undefined, id);
     const changed = await tx.update(jobs).set({ status: 'waiting', attempts: 0, actorUserId, nextAttemptAt: new Date(), errorCode: null, message: null, updatedAt: new Date() })
       .where(and(eq(jobs.organizationId, organizationId), eq(jobs.id, id), inArray(jobs.status, ['failed','needs_attention']))).returning({ id: jobs.id });
@@ -182,9 +196,5 @@ export class InboundEmailImportRepository {
     if (job.inboundRecordId) await tx.insert(inboundOrderEvents).values({organizationId,inboundRecordId:job.inboundRecordId,
       actorType:'user',actorUserId,eventType:'email.import_retry',message:'Staff queued a bounded import retry. Business disposition and staff edits are unchanged.',metadataJson:{importJobId:id}});
     return true;
-    });
-    // Commit safe reconciliation even when a stale browser asks to retry a
-    // dismissed job. A rejected retry must not roll the resolution back.
-    if (!retried) throw new InboundEvidenceConflictError('Only actionable failed or attention-required imports can be retried. Dismissed evidence requires deliberate reopening.');
   }
 }

@@ -12,6 +12,8 @@ import { resolvePostPrepressProductionRoute } from "./productionRoutingResolver"
 import { syncParentOrderForOperationalChildren } from "./orderWorkflowSyncService";
 import { resolveLineItemProofReleaseGate } from "./proofGateService";
 import { readPrepressProductionDestinationOverride } from "@shared/productionStations";
+import { hasOperationalEventScope } from './operationalDependencyEvents';
+import { stageLineWorkflowOperationalDependencies } from './lineWorkflowOperationalDependencies';
 
 export const NON_TERMINAL_WORKFLOW_STATES: LineItemWorkflowState[] = [
   "new",
@@ -481,13 +483,21 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
   allowTerminalRecovery?: boolean;
   /** Only for requirement removal; validates saved activity under the shared line lock. */
   retireUnstartedPrepress?: boolean;
+  /** Read-only projection for the two direct editor transitions, after native guards. */
+  previewTerminal?: boolean;
+  previewWorkflow?: boolean;
+  /** Simulate the design completion flag set immediately before the canonical transition. */
+  previewCompletedDesign?: boolean;
 }): Promise<WorkflowTransitionResult> {
+  if((args.previewWorkflow && args.retireUnstartedPrepress)||(args.previewTerminal && (args.retireUnstartedPrepress || !['completed','canceled'].includes(args.toState)))) throw new Error('Unsupported transition review');
   if (args.toState === 'canceled') await tx.execute(sql`select set_config('lock_timeout', '3s', true), set_config('statement_timeout', '15s', true)`);
   await lockWorkflowLines(tx, args.organizationId, [args.lineItemId]);
   const lineItem = await loadLineItemForWorkflow(tx, {
     organizationId: args.organizationId,
     lineItemId: args.lineItemId,
   });
+  const previousWorkflowInput = { workflowState: lineItem.workflowState, lifecycleStatus: lineItem.status,
+    requiresProofApproval: lineItem.requiresProofApproval, requiresPrepress: lineItem.requiresPrepress };
 
   if (args.toState === 'canceled') {
     const [member] = await tx.select({ id: productionRunMembers.id }).from(productionRunMembers)
@@ -560,7 +570,7 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
   }
 
   const effectiveDesignStatus = deriveEffectiveDesignStatus({
-    designStatus: lineItem.designStatus,
+    designStatus: args.previewWorkflow && args.previewCompletedDesign ? 'design_complete' : lineItem.designStatus,
     workflowState: lineItem.workflowState,
   });
 
@@ -592,6 +602,15 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
     organizationId: args.organizationId,
     lineItemId: args.lineItemId,
   });
+  const stageTransition = (nextOwnerStationKey: string | null, nextStatus: string) => {
+    if (!hasOperationalEventScope()) return;
+    stageLineWorkflowOperationalDependencies({ organizationId: args.organizationId, lineItemId: lineItem.id,
+      previous: { ...previousWorkflowInput, ownerStationKey: activeJob?.stationKey ?? null },
+      next: { workflowState: args.toState, lifecycleStatus: nextStatus,
+        requiresProofApproval: args.toState === 'awaiting_proof_approval' ? true : lineItem.requiresProofApproval,
+        requiresPrepress: ['ready_for_prepress', 'in_prepress'].includes(args.toState) ? true : lineItem.requiresPrepress,
+        ownerStationKey: nextOwnerStationKey }, origin: 'staff' });
+  };
 
   const fromState = deriveLegacyWorkflowState({
     workflowState: lineItem.workflowState,
@@ -610,6 +629,15 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
   });
 
   const normalizedStoredWorkflowState = normalizeWorkflowState(lineItem.workflowState);
+  const projectedTerminal = (): WorkflowTransitionResult => ({lineItemId:lineItem.id,fromState,toState:args.toState,lifecycleStatus,
+    activeOwnerJobId:null,activeOwnerStationKey:null,activeOwnerStepKey:null,ownershipAction:activeJob?'completed':'none'});
+  const projectedOwnership=async():Promise<WorkflowTransitionResult>=>{
+    if(!workflowStateRequiresActiveOwner(args.toState))return projectedTerminal();
+    const route=await resolveOwnershipRouteForState(tx,lineItem,args.toState);
+    if(!route)return projectedTerminal();
+    const reuse=!!activeJob&&activeJob.stationKey===route.stationKey&&activeJob.stepKey===route.stepKey;
+    return {lineItemId:lineItem.id,fromState,toState:args.toState,lifecycleStatus,activeOwnerJobId:reuse?activeJob!.id:null,activeOwnerStationKey:route.stationKey,activeOwnerStepKey:route.stepKey,ownershipAction:reuse?'reused':activeJob?'transitioned':'created'};
+  };
   const normalizedStoredLifecycleStatus = String(lineItem.status || "").trim().toLowerCase();
 
   if (fromState === args.toState) {
@@ -638,6 +666,8 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
       };
     }
 
+    if(args.previewTerminal)return projectedTerminal();
+    if(args.previewWorkflow)return projectedOwnership();
     const ownership = await applyOwnershipForState(tx, {
       lineItem,
       toState: args.toState,
@@ -707,6 +737,7 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
       });
     }
 
+    stageTransition(invariant.activeOwnerStationKey, lifecycleStatus);
     return {
       lineItemId: lineItem.id,
       fromState,
@@ -736,6 +767,8 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
     throw Object.assign(new Error(`Invalid workflow transition ${fromState} -> ${args.toState}`), { statusCode: 409 });
   }
 
+  if(args.previewTerminal)return projectedTerminal();
+  if(args.previewWorkflow)return projectedOwnership();
   const ownership = await applyOwnershipForState(tx, {
     lineItem,
     toState: args.toState,
@@ -803,6 +836,7 @@ export async function transitionLineItemWorkflowState(tx: any, args: {
     });
   }
 
+  stageTransition(invariant.activeOwnerStationKey, lifecycleStatus);
   return {
     lineItemId: lineItem.id,
     fromState,
@@ -850,6 +884,7 @@ export async function completeLineItemDesign(tx: any, args: {
   actorUserId?: string | null;
   note?: string | null;
   metadata?: Record<string, unknown>;
+  preview?: boolean;
 }): Promise<WorkflowTransitionResult> {
   await lockWorkflowLines(tx, args.organizationId, [args.lineItemId]);
   const lineItem = await loadLineItemForWorkflow(tx, {
@@ -877,6 +912,8 @@ export async function completeLineItemDesign(tx: any, args: {
       : "ready_for_production";
 
   if (targetState === "ready_for_production" && (await getOrderCreditHold(tx, { organizationId: args.organizationId, orderId: lineItem.orderId })).creditHold.held) targetState = "ready_for_prepress";
+
+  if (args.preview) return transitionLineItemWorkflowState(tx, {organizationId:args.organizationId,lineItemId:args.lineItemId,toState:targetState,previewWorkflow:true,previewCompletedDesign:true});
 
   await tx
     .update(orderLineItems)

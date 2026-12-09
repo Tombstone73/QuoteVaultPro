@@ -1,4 +1,5 @@
 import { productKnowledgeSizeFits } from "../../storage/inboundProductKnowledgeMatcher";
+import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { applyInboundReviewProjection, resolveInboundReviewIssue, isReviewableInboundInterpretation } from '@shared/inboundReviewIssues';
 import { InboundEmailIntakeSettingsService } from '../inboundEmailIntakeSettingsService';
 import { dateOnlyDeadline } from "@shared/orderDeadline";
@@ -1171,7 +1172,7 @@ function getInboundRecordSubject(record: InboundOrderRecord): string | null {
   ]) ?? record.externalReference ?? null;
 }
 
-function getIgnoreRuleRequestsForAction(
+export function getIgnoreRuleRequestsForAction(
   record: InboundOrderRecord,
   action: InboundOrderIgnoreAction,
 ): Array<{ ruleType: InboundEmailIgnoreRuleType; ruleValue: string }> {
@@ -1193,7 +1194,7 @@ function getIgnoreRuleRequestsForAction(
   return rules;
 }
 
-function normalizeInboundEmailIgnoreRuleValue(ruleType: InboundEmailIgnoreRuleType, value: string): string {
+export function normalizeInboundEmailIgnoreRuleValue(ruleType: InboundEmailIgnoreRuleType, value: string): string {
   const trimmed = value.trim();
   if (ruleType === "sender_email_exact" || ruleType === "sender_domain") {
     return trimmed.toLowerCase();
@@ -1201,7 +1202,7 @@ function normalizeInboundEmailIgnoreRuleValue(ruleType: InboundEmailIgnoreRuleTy
   return trimmed;
 }
 
-function normalizeInboundEmailTrustRuleValue(ruleType: InboundEmailTrustRuleType, value: string): string {
+export function normalizeInboundEmailTrustRuleValue(ruleType: InboundEmailTrustRuleType, value: string): string {
   const trimmed = value.trim();
   if (ruleType === "sender_email_exact" || ruleType === "sender_domain" || ruleType === "customer_contact_email" || ruleType === "customer_domain") {
     return trimmed.toLowerCase();
@@ -1217,7 +1218,7 @@ function isDomainRuleType(ruleType: InboundEmailIgnoreRuleType | InboundEmailTru
   return ruleType === "sender_domain" || ruleType === "customer_domain";
 }
 
-function inboundEmailRuleKindsConflict(
+export function inboundEmailRuleKindsConflict(
   leftType: InboundEmailIgnoreRuleType | InboundEmailTrustRuleType,
   leftValue: string,
   rightType: InboundEmailIgnoreRuleType | InboundEmailTrustRuleType,
@@ -1254,7 +1255,7 @@ function inboundIgnoreRuleMatchesSender(rule: InboundEmailIgnoreRule, args: {
   return false;
 }
 
-function assertSenderDomainTrustAllowed(domain: string): void {
+export function assertSenderDomainTrustAllowed(domain: string): void {
   if (isPublicFreeEmailDomain(domain)) {
     throw new InboundOrderTransitionError(
       `Sender domain ${domain} is a public/free email domain. Trust the exact sender email instead.`,
@@ -1276,7 +1277,7 @@ function getFileAttachmentState(file: InboundOrderFile): string | null {
   return stringFromUnknown(metadata?.attachmentState) ?? null;
 }
 
-function isUnsafeForArtworkClassification(file: InboundOrderFile): boolean {
+export function isUnsafeForArtworkClassification(file: InboundOrderFile): boolean {
   const attachmentState = getFileAttachmentState(file);
   return file.status === "quarantined"
     || file.status === "rejected"
@@ -1321,7 +1322,11 @@ export class InboundOrderService {
       : new CustomerIntelligenceService(repository as any),
   ) {}
 
-  async updateAttachmentClassification(args: InboundAttachmentClassificationUpdateInput): Promise<{
+  async updateAttachmentClassification(args: InboundAttachmentClassificationUpdateInput) {
+    return this.repository.classificationTransaction(repo=>new InboundOrderService(repo).classifyFile(args));
+  }
+
+  private async classifyFile(args: InboundAttachmentClassificationUpdateInput): Promise<{
     file: InboundOrderFile;
     rule: Awaited<ReturnType<typeof inboundOrdersRepository.createAttachmentClassificationRule>> | null;
     warning: string | null;
@@ -1330,6 +1335,8 @@ export class InboundOrderService {
     if (!record) throw new InboundOrderTransitionError("Inbound order record not found.", 404);
     const file = await this.repository.getFile(args.organizationId, args.inboundRecordId, args.fileId);
     if (!file) throw new InboundOrderTransitionError("Inbound attachment not found.", 404);
+
+    if(args.classification==='ARTWORK'&&isUnsafeForArtworkClassification(file))throw new InboundOrderTransitionError('Unsafe or quarantined attachments cannot be classified as usable artwork. Resolve the attachment safety state first.',409);
 
     const reason = `Staff manually classified as ${args.classification}.`;
     const previousMetadata = (file.metadataJson ?? {}) as Record<string, unknown>;
@@ -1359,18 +1366,21 @@ export class InboundOrderService {
       } else if (!args.rule?.matchType || !matchValue) {
         warning = "Classification updated, but the rule matcher was incomplete.";
       } else {
+        const {senderDomain,matchType}=args.rule;
         try {
-          rule = await this.repository.createAttachmentClassificationRule({
+          rule = await this.repository.classificationTransaction(async repo=>{
+          if(!await repo.getCustomer(args.organizationId,customerId))throw new InboundOrderTransitionError('Customer not available for this organization.',404);
+          const learned = await repo.createAttachmentClassificationRule({
             organizationId: args.organizationId,
             customerId,
-            senderDomain: args.rule.senderDomain ?? null,
-            matchType: args.rule.matchType,
+            senderDomain: senderDomain ?? null,
+            matchType,
             matchValue,
             classification: inboundAttachmentClassificationToRuleClassification(args.classification),
             createdByUserId: args.actorUserId,
             enabled: true,
           });
-          await this.repository.createEvent({
+          await repo.createEvent({
             organizationId: args.organizationId,
             inboundRecordId: record.id,
             actorUserId: args.actorUserId,
@@ -1381,18 +1391,18 @@ export class InboundOrderService {
             message: `Created customer attachment classification rule for ${file.sourceFilename || "attachment"}.`,
             metadataJson: {
               fileId: file.id,
-              ruleId: rule.id,
+              ruleId: learned.id,
               customerId,
-              senderDomain: args.rule.senderDomain ?? null,
-              matchType: args.rule.matchType,
+              senderDomain: senderDomain ?? null,
+              matchType,
               matchValue,
               classification: args.classification,
             },
           });
-        } catch (error) {
-          warning = error instanceof Error
-            ? `Classification updated, but the learning rule was not saved: ${error.message}`
-            : "Classification updated, but the learning rule was not saved.";
+          return learned;
+          });
+        } catch {
+          warning = "Classification updated, but the learning rule was not saved.";
         }
       }
     }
@@ -1535,7 +1545,7 @@ export class InboundOrderService {
           continue;
         }
         const result = args.classification === "reset_to_ai"
-          ? await this.resetAttachmentClassification({ ...args, fileId })
+          ? await this.repository.classificationTransaction(repo=>new InboundOrderService(repo).resetAttachmentClassification({ ...args, fileId }))
           : await this.updateAttachmentClassification({
             ...args,
             fileId,
@@ -1549,7 +1559,7 @@ export class InboundOrderService {
           : null);
         if (warning) warnings.push({ fileId, message: warning });
       } catch (error) {
-        errors.push({ fileId, message: error instanceof Error ? error.message : "Attachment classification failed." });
+        errors.push({ fileId, message: error instanceof InboundOrderTransitionError ? error.message : "Attachment classification failed." });
       }
     }
 
@@ -1746,13 +1756,13 @@ export class InboundOrderService {
     organizationId: string;
     filters: InboundOrderListFilters;
   }): Promise<InboundOrderListResult> {
-    return this.listRecords(args);
+    return this.listRecords(args, false);
   }
 
   async listRecords(args: {
     organizationId: string;
     filters: InboundOrderListFilters;
-  }): Promise<InboundOrderListResult> {
+  }, synchronizeEvidence = true): Promise<InboundOrderListResult> {
     const [records, summary] = await Promise.all([
       this.repository.listRecords(args.organizationId, args.filters),
       this.repository.getQueueSummary(args.organizationId),
@@ -1762,7 +1772,7 @@ export class InboundOrderService {
       // Older email imports can predate fingerprint initialization. The same
       // tenant-scoped evidence protocol used by detail review gives the queue a
       // current token without requiring an AI parse.
-      const current = record.sourceType === "email"
+      const current = synchronizeEvidence && record.sourceType === "email"
         && !stringFromUnknown(getPathValue(record.normalizedPayloadJson, "evidenceFingerprint"))
         && typeof this.repository.getEvidenceState === "function"
         ? (await this.repository.getEvidenceState(args.organizationId, record.id)).record
@@ -2218,15 +2228,15 @@ export class InboundOrderService {
     organizationId: string;
     inboundRecordId: string;
   }): Promise<InboundOrderDetail | null> {
-    return this.getDetail(args);
+    return this.getDetail(args, false);
   }
 
   async getDetail(args: {
     organizationId: string;
     inboundRecordId: string;
-  }): Promise<InboundOrderDetail | null> {
+  }, synchronize = true): Promise<InboundOrderDetail | null> {
     let record = await this.repository.getRecord(args.organizationId, args.inboundRecordId);
-    if (record?.sourceType === "email" && typeof this.repository.getEvidenceState === "function") {
+    if (synchronize && record?.sourceType === "email" && typeof this.repository.getEvidenceState === "function") {
       await this.repository.getEvidenceState(args.organizationId, args.inboundRecordId);
       record = await this.repository.getRecord(args.organizationId, args.inboundRecordId);
     }
@@ -2316,7 +2326,7 @@ export class InboundOrderService {
       detail.linkedOrder = order?.orderNumber ? { id: order.id, orderNumber: order.orderNumber,
         prepressLineItemId: order.lineItems?.find(line => ["ready_for_prepress", "in_prepress"].includes(line.workflowState ?? ""))?.id ?? null } : null;
     }
-    return this.attachQuoteLinkage(args.organizationId, detail);
+    return this.attachQuoteLinkage(args.organizationId, detail, synchronize);
   }
 
   async createManualInboundOrder(args: ManualInboundOrderCreateInput & ManualInboundOrderCreateRequest): Promise<{
@@ -3155,6 +3165,14 @@ export class InboundOrderService {
     return detail;
   }
 
+  /** Read the saved staff revision without initializing a draft, backfilling a contact, or scheduling work. */
+  async getRecordedReviewDraft(organizationId: string, inboundRecordId: string) {
+    const record = await this.repository.getRecord(organizationId, inboundRecordId);
+    if (!record) throw new InboundOrderTransitionError('Inbound order record not found', 404);
+    const snapshot = await this.getLatestEditableReviewDraftSnapshot(organizationId, inboundRecordId);
+    return snapshot ? this.reviewDraftDtoFromSnapshot(record, snapshot, await this.repository.getLatestParseAttempt(organizationId, inboundRecordId), false) : null;
+  }
+
   async getReviewDraft(args: InboundOrderReviewDraftInput): Promise<InboundOrderReviewDraftDto> {
     let record = await this.repository.getRecord(args.organizationId, args.inboundRecordId);
     if (!record) {
@@ -3580,11 +3598,11 @@ export class InboundOrderService {
   async getQuoteDraftPreview(args: {
     organizationId: string;
     inboundRecordId: string;
-  }): Promise<InboundQuoteDraftPreview> {
+  }, synchronize = true): Promise<InboundQuoteDraftPreview> {
     const detail = await this.getDetail({
       organizationId: args.organizationId,
       inboundRecordId: args.inboundRecordId,
-    });
+    }, synchronize);
 
     if (!detail) {
       throw new InboundOrderTransitionError("Inbound order record not found", 404);
@@ -4057,10 +4075,8 @@ export class InboundOrderService {
           payload,
           actorUserId: args.actorUserId,
         });
-        const order = await orderRepository.createOrder(args.organizationId, {
-          ...orderInput,
-          invoiceAuditSource: "inbound_order",
-        });
+        const commercialPayload={...orderInput,invoiceAuditSource:'inbound_order' as const};
+        const order = await (await import('../orders/canonicalOrderOperations')).canonicalOrderOperations.createCommercialOrder({organizationId:args.organizationId,actorUserId:args.actorUserId,payload:commercialPayload},tx);
         if (!order?.id || !order.orderNumber || order.organizationId !== args.organizationId) {
           throw new InboundOrderTransitionError("Draft order creation did not return a valid tenant-scoped order.", 500);
         }
@@ -4145,19 +4161,19 @@ export class InboundOrderService {
         return order;
       };
 
-      const order = typeof (this.repository as any).transaction === "function"
+      const order = await withOperationalEventScope(async () => typeof (this.repository as any).transaction === "function"
         ? await (this.repository as any).transaction(async (tx: any, conversionRepository: typeof this.repository) => {
           const orderRepository = typeof (this.orderRepository as any).withExecutor === "function"
-            ? (this.orderRepository as any).withExecutor(tx)
+            ? (this.orderRepository as any).withExecutor(tx, true)
             : this.orderRepository;
           return convertWithRepositories(conversionRepository, orderRepository, tx);
         })
         : await this.repository.transaction(async (tx: any, conversionRepository: typeof this.repository) => {
           const orderRepository = typeof (this.orderRepository as any).withExecutor === "function"
-            ? (this.orderRepository as any).withExecutor(tx)
+            ? (this.orderRepository as any).withExecutor(tx, true)
             : this.orderRepository;
           return convertWithRepositories(conversionRepository, orderRepository, tx);
-        });
+        }));
 
       if (!order) {
         const latest = await this.getDetail({
@@ -6674,6 +6690,7 @@ export class InboundOrderService {
   private async attachQuoteLinkage(
     organizationId: string,
     detail: InboundOrderDetail,
+    logChanges = true,
   ): Promise<InboundOrderDetail> {
     const quoteId = detail.record.createdQuoteId;
 
@@ -6697,7 +6714,7 @@ export class InboundOrderService {
         && stringFromUnknown(getPathValue(event.metadataJson, "quoteId")) === quoteId
       ));
 
-      if (!alreadyLoggedMissing) {
+      if (logChanges && !alreadyLoggedMissing) {
         await this.createQuoteLinkageEvent({
           organizationId,
           detail,
@@ -6722,7 +6739,7 @@ export class InboundOrderService {
           originalQuoteStatus,
           divergedFromReviewSnapshot: true,
           divergenceReasons: ["Linked quote is missing or inaccessible."],
-          lastSyncEventAt: alreadyLoggedMissing ? lastSyncEventAt : events[0]?.createdAt ?? lastSyncEventAt,
+          lastSyncEventAt: alreadyLoggedMissing || !logChanges ? lastSyncEventAt : events[0]?.createdAt ?? lastSyncEventAt,
         },
       };
     }
@@ -6737,7 +6754,7 @@ export class InboundOrderService {
         && stringFromUnknown(getPathValue(event.metadataJson, "currentQuoteStatus")) === quote.status
       ));
 
-      if (!alreadyLoggedStatus) {
+      if (logChanges && !alreadyLoggedStatus) {
         await this.createQuoteLinkageEvent({
           organizationId,
           detail,
@@ -6814,7 +6831,7 @@ export class InboundOrderService {
     return event?.createdAt ?? null;
   }
 
-  private getReviewActionPatch(
+  getReviewActionPatch(
     record: InboundOrderRecord,
     action: InboundOrderReviewAction,
     note: string | null,

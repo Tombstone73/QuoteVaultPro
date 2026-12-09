@@ -3,6 +3,7 @@ import { requirePortalAction } from '../services/portalAuthorization';
 import { recoverPortalGroupedStripePayment } from "../services/portal.service";
 import { validatePortalStripePayment, validatePortalGroupedStripePayment } from '../services/portal.service';
 import type { Express, Request, Response } from "express";
+import {diagnosticCartActor} from '../operations/diagnosticCart';
 import { stripeDiagnosticHandler, stripeDiagnosticLimiter } from "../services/stripePaymentDiagnostics";
 import { getPortalStripeDiagnosticScope } from "../services/portal.service";
 import { Readable } from "node:stream";
@@ -16,30 +17,15 @@ import {
   createPortalStripePaymentIntent,
   createPortalGroupedStripePaymentIntent,
   declinePortalQuote,
-  getPortalDashboard,
   getPortalCustomerQuoteDebug,
-  getPortalCustomerStatement,
+  portalQuoteDebugStatus,
   getPortalCustomerStatementPdf,
   getPortalInvoiceFileDownload,
   getPortalInvoicePdf,
-  getPortalInvoice,
   getPortalStripeRuntimeConfig,
-  getPortalOrder,
   getPortalOrderFileDownload,
-  getPortalProof,
   getPortalProofFileDownload,
-  getPortalProfile,
-  getPortalQuote,
   getPortalQuoteFileDownload,
-  getPortalSession,
-  listPortalInvoicePayments,
-  listPortalInvoiceFiles,
-  listPortalInvoices,
-  listPortalOrderFiles,
-  listPortalOrders,
-  listPortalProofs,
-  listPortalQuoteFiles,
-  listPortalQuotes,
   type PortalFileDownloadResult,
   rejectPortalProof,
   requestPortalProofRevision,
@@ -53,7 +39,10 @@ import { isSupabaseConfigured, SupabaseStorageService } from "../supabaseStorage
 import { resolveLocalStoragePath } from "../services/localStoragePath";
 import { isStaffPortalPreviewReadMethod } from "../services/staffPortalPreviewService";
 import { authorizeStaffPreviewPayment } from "../middleware/authorizeStaffPreviewPayment";
-import { getPortalStorefrontProduct, listPortalStorefrontProducts, PortalProductPriceError, previewPortalStorefrontPrice } from "../services/portalStorefront.service";
+import { registerPortalPreviewReconciliation } from '../operations/portalPreviewReconciliation';
+import { PortalProductPriceError, previewPortalStorefrontPrice } from "../services/portalStorefront.service";
+import { mountPortalPreviewReads } from '../operations/portalPreviewReads';
+import { staffOperationsFor, StaffOperationError } from '../operations';
 import {
   addPortalStorefrontCartLine, getPortalStorefrontCart, removePortalStorefrontCartFile,
   removePortalStorefrontCartLine, reviewPortalStorefrontCart, submitPortalStorefrontCart,
@@ -63,6 +52,7 @@ import {
 type PortalHandler<T> = (req: Request) => Promise<T>;
 
 function sendPortalError(res: Response, error: unknown) {
+  if(error instanceof StaffOperationError && [403,404].includes(error.status))return res.status(error.status).json({success:false,message:'Portal operation unavailable.'});
   const { statusCode, message } = toPortalErrorResponse(error);
   if (error instanceof PortalProductPriceError) {
     return res.status(statusCode).json({ success: false, code: error.code, message: error.message, ...(error.referenceId ? { referenceId: error.referenceId } : {}) });
@@ -359,6 +349,11 @@ export function registerPortalRoutes(
   },
 ): void {
   const { isAuthenticated, portalContext, tenantContext } = middleware;
+  registerPortalPreviewReconciliation(staffOperationsFor(app));
+  const ops=staffOperationsFor(app);
+  const { getPortalSession, getPortalDashboard, getPortalProfile, getPortalCustomerStatement, listPortalInvoices, getPortalInvoice,
+    listPortalInvoiceFiles, listPortalInvoicePayments, listPortalOrders, getPortalOrder, listPortalOrderFiles, listPortalQuotes, getPortalQuote,
+    listPortalQuoteFiles, listPortalProofs, getPortalProof, getPortalStorefrontProduct, listPortalStorefrontProducts } = mountPortalPreviewReads(staffOperationsFor(app));
   const portalMiddlewares = [isAuthenticated, portalContext, denyStaffPreviewMutations,
     (req: Request, res: Response, next: () => void) => isStaffPortalPreviewReadMethod(req.method) ? next() : portalMutationLimiter(req, res, next)];
   // Pricing preview reads the canonical price without creating portal state.
@@ -371,16 +366,12 @@ export function registerPortalRoutes(
     }];
 
   function requireNonProductionStaff(req: Request, res: Response, next: () => void) {
-    if (process.env.NODE_ENV === "production") {
+    const status = portalQuoteDebugStatus(req);
+    if (status === 404) {
       return res.status(404).json({ success: false, message: "Not found" });
     }
 
-    const user = (req as any).user;
-    const role = String(user?.role || "").toLowerCase();
-    if (user?.accountType === "PORTAL_CUSTOMER" || role === "customer") {
-      return res.status(403).json({ success: false, message: "Forbidden" });
-    }
-    if (!["owner", "admin", "manager", "employee"].includes(role)) {
+    if (status === 403) {
       return res.status(403).json({ success: false, message: "Forbidden" });
     }
     return next();
@@ -395,7 +386,8 @@ export function registerPortalRoutes(
   app.get("/api/portal/products", ...portalMiddlewares, portalGet(listPortalStorefrontProducts));
   app.get("/api/portal/products/:id", ...portalMiddlewares, portalGetById("id", getPortalStorefrontProduct));
   app.post("/api/portal/products/:id/price", ...portalPricingPreviewMiddlewares, portalPostById("id", previewPortalStorefrontPrice));
-  app.get("/api/portal/cart", ...portalMiddlewares, portalGet(getPortalStorefrontCart));
+  app.get("/api/portal/cart", ...portalMiddlewares, portalGet(async req => req.developerPortalImpersonation
+    ? ops.read('portal.diagnostics.cart', await diagnosticCartActor(req), {}) : getPortalStorefrontCart(req)));
   app.post("/api/portal/cart/items", ...portalMiddlewares, portalPost(addPortalStorefrontCartLine));
   app.put("/api/portal/cart/items/:lineId", ...portalMiddlewares,
     portalPostById("lineId", updatePortalStorefrontCartLine));

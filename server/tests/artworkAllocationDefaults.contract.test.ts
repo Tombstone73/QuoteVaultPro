@@ -4,7 +4,7 @@ import path from "node:path";
 
 describe("production artwork allocation defaults", () => {
   const root = process.cwd();
-  const quoteLineFilesRoute = fs.readFileSync(path.join(root, "server/routes/quoteLineItemFiles.routes.ts"), "utf8");
+  const quoteWriters = ['quoteArtwork', 'quoteReferenceLink'].map(name => fs.readFileSync(path.join(root, `server/operations/${name}.ts`), 'utf8'));
   const orderLineFilesRoute = fs.readFileSync(path.join(root, "server/routes/orderLineItemFiles.routes.ts"), "utf8");
   const ordersRoute = fs.readFileSync(path.join(root, "server/routes/orders.routes.ts"), "utf8");
   const inboundRepo = fs.readFileSync(path.join(root, "server/storage/inboundOrders.repo.ts"), "utf8");
@@ -21,12 +21,15 @@ describe("production artwork allocation defaults", () => {
   const migrationJournal = fs.readFileSync(path.join(root, "server/db/migrations_v2/meta/_journal.json"), "utf8");
 
   test("new quote and order production artwork relationships default to one when no explicit allocation is supplied", () => {
-    expect(quoteLineFilesRoute).toContain('productionQuantity: defaultNewProductionArtworkAllocation("artwork")');
-    expect(quoteLineFilesRoute).toContain('productionRole: "artwork"');
-    expect(orderLineFilesRoute).toContain('productionQuantity: materializedRole === "artwork" ? defaultNewProductionArtworkAllocation("artwork") : null');
+    for (const writer of quoteWriters) {
+      expect(writer).toContain("productionQuantity: defaultNewProductionArtworkAllocation('artwork')");
+      expect(writer).toContain("productionRole: 'artwork'");
+    }
+    expect(orderLineFilesRoute).toContain('defaultNewProductionArtworkAllocation(i.role)');
     expect(orderLineFilesRoute).toContain('productionQuantity: defaultNewProductionArtworkAllocation("artwork")');
     expect(ordersRoute).toContain('args.orderLineItemId && (args.role === "artwork" || args.role === "output")');
-    expect(ordersRoute).toContain('resolvedLineItemId && (role === "artwork" || role === "output")');
+    const writer=fs.readFileSync(path.join(root,'server/operations/orderAttachmentOriginal.ts'),'utf8');
+    expect(writer).toContain("i.orderLineItemId&&(i.role==='artwork'||i.role==='output')?i.productionQuantity??defaultNewProductionArtworkAllocation(i.role):null");
     expect(ordersRoute).toContain('args.productionQuantity ?? defaultNewProductionArtworkAllocation(args.role)');
     expect(ordersRoute).toContain('pendingOrderArtworkAllocations');
     expect(ordersRoute).toContain('ARTWORK_ALLOCATION_UNRESOLVED');

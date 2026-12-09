@@ -6,7 +6,7 @@ import { extractAssistantAttachment } from "../services/assistantAttachmentExtra
 import { extractMachineReadablePdfText } from "../services/pdfDocumentText";
 import { renderAssistantPdfPages } from "../services/assistantPdfVision";
 import { InboundOrderEvidenceService } from "../services/inboundOrders/InboundOrderEvidenceService";
-import { createAssistantAttachmentAnalysisTools } from "../services/assistant/attachmentAnalysisTools";
+import { attachmentFixture } from './helpers/attachmentEvidence';
 import { documentImages, observationDocumentImages } from "../services/ai/documentImages";
 
 const attachmentId = "00000000-0000-4000-8000-000000000042";
@@ -71,15 +71,36 @@ describe("shared document understanding", () => {
   test("existing attachment inspector reads explicit additional pages in owning scope; bytes never serialize", async () => {
     const bytes = await scannedPdf(5);
     const readPages = jest.fn(async (_scope: unknown, _id: string, pages: readonly number[]) => renderAssistantPdfPages(bytes, pages));
-    const [inspect] = createAssistantAttachmentAnalysisTools({ readFile: async () => ({ attachment: { id: attachmentId, fileName: "po.pdf", mimeType: "application/pdf", sizeBytes: bytes.length }, extracted: await extractAssistantAttachment(bytes, "po.pdf") }), readPdfPages: readPages });
+    const read = attachmentFixture({ readFile: async () => ({ attachment: { id: attachmentId, fileName: "po.pdf", mimeType: "application/pdf", sizeBytes: bytes.length }, extracted: await extractAssistantAttachment(bytes, "po.pdf") }), readPdfPages: readPages }, true);
     const context = { scope: { organizationId: "org_test", userId: "staff_test" }, conversationId: "conversation_test", permissions: ["assistant.internal_staff"] } as any;
-    const result = await inspect.execute({ arguments: { attachmentId, pages: [5] }, context });
+    const result = await read('attachments.inspect', {attachmentId,pages:[5]}, context);
     expect(readPages).toHaveBeenCalledWith({ organizationId: "org_test", userId: "staff_test", conversationId: "conversation_test" }, attachmentId, [5]);
     expect(observationDocumentImages([result])).toHaveLength(1);
     expect(JSON.stringify(result)).not.toContain("data:image");
     expect((result as { [documentImages]?: unknown })[documentImages]).toBeDefined();
-    expect((await inspect.execute({ arguments: { attachmentId, pages: [1, 2, 3, 4, 5] }, context })).status).toBe("rejected");
-    expect((await inspect.execute({ arguments: { attachmentId, pages: [5] }, context: { ...context, permissions: [] } })).status).toBe("permission_denied");
+    await expect(read('attachments.inspect', {attachmentId,pages:[1,2,3,4,5]},context)).rejects.toThrow();
+    await expect(read('attachments.inspect', {attachmentId,pages:[5]},{...context,permissions:[]})).rejects.toThrow();
+  });
+  test("text-only inspection scopes stale page requests and does not treat scan labels as evidence", async () => {
+    const pdf = await PDFDocument.load(await scannedPdf());
+    pdf.addPage().drawText("Qty 10"); // native extractor flags <20 characters even when real text exists
+    pdf.addPage().drawText("Other page with unrelated content");
+    const bytes = Buffer.from(await pdf.save());
+    const extracted = await extractAssistantAttachment(bytes, "po.pdf");
+    const readFile = jest.fn(async () => ({ attachment: { id: attachmentId, fileName: "po.pdf", mimeType: "application/pdf" as const, sizeBytes: bytes.length }, extracted }));
+    const readPdfPages = jest.fn(async () => []);
+    const read = attachmentFixture({ readFile, readPdfPages });
+    const scope = { organizationId: "org_test", userId: "staff_test" };
+    const context = { scope, conversationId: "conversation_test", permissions: ["assistant.internal_staff"] } as any;
+    const run = (pages: number[], slice = {}) => read('attachments.inspect', { attachmentId, pages, ...slice }, context);
+    expect(await run([1])).toMatchObject({ text: "", complete: false, coverage: "unavailable", visualInspectionPerformed: false, notice: expect.stringContaining("OCR") });
+    const text = "[PDF page 2] Qty 10\n\n";
+    expect(await run([2])).toMatchObject({ text, coverage: "partial", complete: false, totalCharacters: text.length, omittedAfter: 0 });
+    expect(await run([2], { startCharacter: 13, charLimit: 3 })).toMatchObject({ text: "Qty", startCharacter: 13, endCharacter: 16, omittedBefore: 13, omittedAfter: text.length - 16 });
+    expect(await run([2], { charLimit: 4 })).toMatchObject({ text: "", coverage: "unavailable", complete: false });
+    await expect(run([4])).rejects.toThrow();
+    expect(readFile).toHaveBeenCalledWith({ ...scope, conversationId: context.conversationId }, attachmentId);
+    expect(readPdfPages).not.toHaveBeenCalled();
   });
 });
 

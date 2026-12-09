@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "crypto";
 import { z, type ZodTypeAny } from "zod";
+import { purchasingCommandNames } from "@shared/purchasingAssistantCommands";
 
 /**
  * This is intentionally separate from the Stage 2 read-only tool registry.
@@ -31,6 +32,7 @@ export type AssistantCommandRuntime = (typeof assistantCommandRuntimeValues)[num
  * confirmation-bound canonical command; there is no dynamic registration.
  */
 export const assistantProductionCommandAllowlist = [
+  ...purchasingCommandNames,
   "quotes.add_internal_note",
   "products.create_inactive_draft",
   "products.create_inactive_draft_batch",
@@ -57,6 +59,7 @@ export const assistantProductionCommandAllowlist = [
   "production.intake_line_items",
   "production.send_to_prepress",
   "production.update_job_status",
+  "production.complete_job",
   "production.add_job_note",
   "fulfillment.create_shipment",
   "fulfillment.update_shipment_details",
@@ -64,6 +67,7 @@ export const assistantProductionCommandAllowlist = [
   "fulfillment.create_pickup_ticket",
   "fulfillment.record_pickup",
   "fulfillment.add_note",
+  "fulfillment.adjust_physical_readiness",
   "billing.create_invoice",
   "billing.update_invoice_draft",
   "billing.send_invoice",

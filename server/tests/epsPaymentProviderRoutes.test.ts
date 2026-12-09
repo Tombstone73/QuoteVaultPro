@@ -6,6 +6,9 @@ const createHostedSession = jest.fn<(...args: any[]) => Promise<any>>();
 const getPaymentSettings = jest.fn<(...args: any[]) => Promise<any>>();
 const recordHostedResult = jest.fn<(...args: any[]) => Promise<any>>();
 const updatePaymentSettings = jest.fn<(...args: any[]) => Promise<any>>();
+jest.unstable_mockModule('../services/payments/devHostedCheckout', () => ({ createHostedSession, recordHostedResult }));
+jest.unstable_mockModule('../operations/currentStaffMembership',()=>({hasCurrentStaffMembership:async()=>true}));
+jest.unstable_mockModule('../db',()=>({pool:{},hasQuoteAttachmentPagesTable:()=>true,hasPageCountStatusColumn:()=>true,probeDatabaseSchema:jest.fn(),db:{select:()=>({from:()=>({where:()=>({limit:async()=>[{role:'admin'}]})})}),transaction:async(run:(tx:object)=>unknown)=>run({})}}));
 
 class MockPaymentProviderError extends Error {
   statusCode: number;
@@ -21,6 +24,9 @@ class MockPaymentProviderError extends Error {
 jest.unstable_mockModule("../services/payments/paymentProvider.service", () => ({
   createHostedSession,
   getPaymentSettings,
+  getLocalPaymentConfiguration: jest.fn(),
+  prepareEpsCheckout: jest.fn(),
+  preparePaymentSettings: async (org:string)=>({target:null,local:{},needsProbe:false,finish:()=>getPaymentSettings(org)}),
   recordHostedResult,
   updatePaymentSettings,
   PaymentProviderError: MockPaymentProviderError,
@@ -42,6 +48,7 @@ function buildApp(user: Record<string, any> = { id: "user_1", email: "admin@exam
   };
   const tenantContext = (req: any, _res: any, next: any) => {
     req.organizationId = "org_1";
+    req.orgRole = 'admin';
     next();
   };
   const isAdminOrOwner = (_req: any, _res: any, next: any) => next();

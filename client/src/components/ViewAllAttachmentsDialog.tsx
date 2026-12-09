@@ -1,4 +1,5 @@
 import { useState, useMemo } from "react";
+import { quoteFileAccess } from '@shared/quoteFileAccess';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -238,9 +239,11 @@ export function ViewAllAttachmentsDialog({
     }
   };
 
+  const archiveRows = parentType === 'quote' ? allAttachments.filter(a => quoteFileAccess(a).kind === 'canonical') : allAttachments;
+  const selectedArchiveIds = archiveRows.filter(a => selectedIds.has(a.id)).map(a => a.id);
   // Download selected as zip
   const handleDownloadSelected = async () => {
-    if (selectedIds.size === 0) {
+    if (!selectedArchiveIds.length) {
       toast({
         title: "No Selection",
         description: "Please select at least one attachment to download.",
@@ -252,14 +255,14 @@ export function ViewAllAttachmentsDialog({
     setIsDownloadingSelected(true);
 
     try {
-      const selectedArray = Array.from(selectedIds);
+      const selectedArray = selectedArchiveIds;
       // TEMP DEBUG
       console.info("[AttachmentsZip] sending attachmentIds", selectedArray);
       const response = await fetch('/api/attachments/zip', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ attachmentIds: selectedArray, intent: 'original' }),
+        body: JSON.stringify({ parentType, parentId: orderId, attachmentIds: selectedArray, intent: 'original' }),
       });
 
       if (!response.ok) {
@@ -280,7 +283,7 @@ export function ViewAllAttachmentsDialog({
 
       toast({
         title: "Download Complete",
-        description: `Downloaded ${selectedIds.size} attachment${selectedIds.size === 1 ? '' : 's'}.`,
+        description: `Downloaded ${selectedArray.length} attachment${selectedArray.length === 1 ? '' : 's'}.`,
       });
     } catch (error: any) {
       console.error('[ViewAllAttachmentsDialog] Download selected error:', error);
@@ -549,7 +552,7 @@ export function ViewAllAttachmentsDialog({
             onClick={handleDownloadSelected}
             variant="default"
             size="sm"
-            disabled={selectedIds.size === 0 || isDownloadingSelected || isDownloadingAll}
+            disabled={!selectedArchiveIds.length || isDownloadingSelected || isDownloadingAll}
           >
             {isDownloadingSelected ? (
               <>
@@ -559,13 +562,13 @@ export function ViewAllAttachmentsDialog({
             ) : (
               <>
                 <Download className="w-4 h-4 mr-2" />
-                Download selected ({selectedIds.size})
+                Download selected ({selectedArchiveIds.length})
               </>
             )}
           </Button>
-          {allAttachments.length > 0 && (
+          {archiveRows.length > 0 && (
             <Button
-              onClick={orderId ? handleDownloadAllZip : onDownloadAll}
+              onClick={parentType === 'quote' && onDownloadAll ? onDownloadAll : orderId ? handleDownloadAllZip : onDownloadAll}
               variant="outline"
               size="sm"
               disabled={isDownloadingSelected || isDownloadingAll}

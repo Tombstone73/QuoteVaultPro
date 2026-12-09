@@ -5,10 +5,17 @@ import {
   getStaffArtworkThumbnailUrl,
   getStaffProofPreviewUrl,
   normalizeStaffProofFileUrl,
+  preferredProofAccess,
   shouldFetchStaffPreviewAsBlob,
 } from "../lib/proofingPreviewUrls";
 
 describe("proofing preview urls", () => {
+  test('uses a current canonical record instead of a persisted key URL without rewriting the key', () => {
+    const canonical = '/api/artwork/file-records/current/content?variant=original';
+    const version = '/api/proofing/versions/current/file/content';
+    expect(preferredProofAccess('https://old.example/api/objects/download?key=stale', canonical)).toBe(canonical);
+    expect(preferredProofAccess(version, canonical)).toBe(version);
+  });
   test("rewrites absolute object proxy urls to same-origin paths for staff auth", () => {
     expect(normalizeStaffProofFileUrl("https://api.dev.example.com/objects/uploads/proof.png?filename=proof.png"))
       .toBe("/objects/uploads/proof.png?filename=proof.png");

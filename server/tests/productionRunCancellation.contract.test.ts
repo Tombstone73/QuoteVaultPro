@@ -33,7 +33,7 @@ describe("combined production run cancellation contract", () => {
     expect(service).toContain('source: "combined_run_cancellation_recovery"');
     expect(service).toContain("[COMBINED RUN CANCELED]");
     expect(service).toContain("restoredMemberCount");
-    expect(service).toContain("return db.transaction(async (tx)");
+    expect(service).toContain("return withOperationalEventScope(() => db.transaction(async (tx)");
   });
 
   test("blocks started or partially completed runs from being reset by cancellation", () => {

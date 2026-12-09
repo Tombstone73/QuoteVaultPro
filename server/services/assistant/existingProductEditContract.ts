@@ -83,11 +83,15 @@ export const existingProductEditProviderInputSchema: Record<string, unknown> = {
         { type: "object", additionalProperties: false, required: ["op", "isActive"], properties: { op: { const: "update_product_lifecycle" }, isActive: { type: "boolean" } } },
         { type: "object", additionalProperties: false, required: ["op"], properties: { op: { const: "publish_product_configuration" } } },
         { type: "object", additionalProperties: false, required: ["op", "changes"], properties: { op: { const: "update_product_pricing_engine_configuration" }, changes: { type: "object", additionalProperties: false, required: ["allowRotation"], properties: { allowRotation: { type: "boolean" } } } } },
-        { type: "object", additionalProperties: false, required: ["op", "mutations"], properties: { op: { const: "update_pbv2_option_configuration" }, mutations: { type: "array", minItems: 1, maxItems: 24, items: { type: "object", required: ["kind"], properties: {
-          kind: { enum: ["add_group", "update_group", "add_input", "update_input", "add_choice", "add_priced_choice", "update_choice", "reorder_groups", "reorder_choices"] },
-          group: { anyOf: [{ type: "string" }, { type: "object" }] }, input: { anyOf: [{ type: "string" }, { type: "object" }] }, choice: { anyOf: [{ type: "string" }, { type: "object" }] }, changes: { type: "object" }, orderedGroups: { type: "array", items: { type: "string" } }, orderedValues: { type: "array", items: { type: "string" } },
-          label: { type: "string" }, priceCents: { type: "integer", minimum: 1 }, basis: { const: "per_square_foot" },
-        } } } } },
+        { type: "object", additionalProperties: false, required: ["op", "mutations"], properties: { op: { const: "update_pbv2_option_configuration" }, mutations: { type: "array", minItems: 1, maxItems: 24, items: { oneOf: [
+          { type: "object", additionalProperties: false, required: ["kind", "input", "choice", "priceCents", "basis"], properties: { kind: { const: "update_choice_selling_rate" }, input: { type: "string" }, choice: { type: "string" }, priceCents: { type: "integer", minimum: 1 }, basis: { const: "per_square_foot" } } },
+          { type: "object", additionalProperties: false, required: ["kind", "input", "label", "priceCents", "basis"], properties: { kind: { const: "add_priced_choice" }, input: { type: "string" }, label: { type: "string" }, priceCents: { type: "integer", minimum: 1 }, basis: { const: "per_square_foot" } } },
+          { type: "object", additionalProperties: false, required: ["kind", "input", "choice"], properties: { kind: { const: "set_default" }, input: { type: "string" }, choice: { type: ["string", "null"] } } },
+          { type: "object", required: ["kind"], properties: {
+            kind: { enum: ["add_group", "update_group", "add_input", "update_input", "add_choice", "update_choice", "reorder_groups", "reorder_choices"] },
+            group: { anyOf: [{ type: "string" }, { type: "object" }] }, input: { anyOf: [{ type: "string" }, { type: "object" }] }, choice: { anyOf: [{ type: "string" }, { type: "object" }] }, changes: { type: "object" }, orderedGroups: { type: "array", items: { type: "string" } }, orderedValues: { type: "array", items: { type: "string" } },
+          } },
+        ] } } } },
       ] },
     },
   },

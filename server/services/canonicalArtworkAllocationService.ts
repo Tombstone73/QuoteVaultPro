@@ -2,6 +2,8 @@ import { and, eq } from "drizzle-orm";
 import { buildArtworkAllocationStatus, getSafeArtworkAllocationDefaults } from "@shared/artworkAllocation";
 import { lineItemFiles, orderAuditLog, orderLineItems, orders } from "@shared/schema";
 import { db } from "../db";
+import type { StaffOperationTransaction } from '../operations';
+import { lockWorkflowLines } from './workflowMutationLock';
 
 type FinalArtworkRow = {
   id: string;
@@ -10,7 +12,7 @@ type FinalArtworkRow = {
   productionGroupId: string | null;
 };
 
-async function readFinalArtworkAllocation(tx: any, args: { organizationId: string; lineItemId: string }) {
+async function readFinalArtworkAllocation(tx: any, args: { organizationId: string; lineItemId: string }, lock = false) {
   const [lineItem] = await tx
     .select({ orderId: orderLineItems.orderId, quantity: orderLineItems.quantity })
     .from(orderLineItems)
@@ -19,7 +21,7 @@ async function readFinalArtworkAllocation(tx: any, args: { organizationId: strin
     .limit(1);
   if (!lineItem) return null;
 
-  const files: FinalArtworkRow[] = await tx
+  const query = tx
     .select({
       id: lineItemFiles.id,
       side: lineItemFiles.sourceArtworkSide,
@@ -29,10 +31,12 @@ async function readFinalArtworkAllocation(tx: any, args: { organizationId: strin
     .from(lineItemFiles)
     .where(and(
       eq(lineItemFiles.organizationId, args.organizationId),
+      eq(lineItemFiles.orderId, lineItem.orderId),
       eq(lineItemFiles.lineItemId, args.lineItemId),
       eq(lineItemFiles.role, "final"),
       eq(lineItemFiles.status, "active"),
-    ));
+    )).orderBy(lineItemFiles.id);
+  const files: FinalArtworkRow[] = await (lock ? query.for('update') : query);
 
   return { lineItem, files };
 }
@@ -50,20 +54,23 @@ function allocationStatus(lineQuantity: unknown, files: FinalArtworkRow[]) {
   });
 }
 
+export async function allocationDefaultPlan(args: {organizationId: string; lineItemId: string}, tx?: StaffOperationTransaction) {
+  if (tx) await lockWorkflowLines(tx, args.organizationId, [args.lineItemId]);
+  const current = await readFinalArtworkAllocation(tx ?? db, args, !!tx);
+  if (!current) return null;
+  const defaults = getSafeArtworkAllocationDefaults({lineQuantity: current.lineItem.quantity, members: current.files.map(file => ({...file, role: 'final'}))});
+  return {current, defaults};
+}
 export async function normalizeFinalProductionArtworkAllocations(args: {
   organizationId: string;
   lineItemId: string;
   actorUserId?: string | null;
   actorName?: string | null;
-}) {
-  return db.transaction(async (tx) => {
-    const current = await readFinalArtworkAllocation(tx, args);
-    if (!current) return null;
-
-    const defaults = getSafeArtworkAllocationDefaults({
-      lineQuantity: current.lineItem.quantity,
-      members: current.files.map((file) => ({ ...file, role: "final" })),
-    });
+}, transaction?: StaffOperationTransaction) {
+  const run = async (tx: StaffOperationTransaction) => {
+    const plan = await allocationDefaultPlan(args, tx);
+    if (!plan) return null;
+    const {current, defaults} = plan;
     if (defaults.length > 0) {
       for (const update of defaults) {
         await tx.update(lineItemFiles)
@@ -93,7 +100,8 @@ export async function normalizeFinalProductionArtworkAllocations(args: {
       updatedFileIds: defaults.map((update) => update.id),
       allocation: allocationStatus(current.lineItem.quantity, current.files),
     };
-  });
+  };
+  return transaction ? run(transaction) : db.transaction(run);
 }
 
 export async function synchronizeFinalArtworkForLineQuantityChange(args: {

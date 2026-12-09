@@ -1,29 +1,17 @@
 import type { Express } from "express";
 import { and, eq, inArray } from "drizzle-orm";
-import { z } from "zod";
 import { db } from "../db";
-import { getRequestOrganizationId } from "../tenantContext";
+import { staffActorFromRequest, staffOperationsFor } from '../operations';
+import { registerStatementOperations } from '../operations/customerStatements';
 import { customerStatementPdfFilename, generateCustomerStatementPdfBytes } from "../lib/customerStatementPdf";
 import { createInvoicePdfEmailAttachment } from "../services/invoiceEmailAttachment";
 import { emailService } from "../emailService";
 import { customerStatementEmailLogs, customerStatementSnapshots, invoices, orders } from "../../shared/schema";
-import { enqueueCustomerStatementEmailDelivery, markInvoiceEmailDeliveryProviderSubmissionStarted, registerCanonicalCustomerStatementEmailSender } from "../services/invoiceBulkEmailQueue.service";
-import { getCustomerStatement, getCustomerStatementRecipients, type CustomerStatement } from "../services/customerStatement.service";
-import { normalizeExplicitInvoiceRecipientEmails } from "../../shared/invoiceEmailRecipients";
+import { markInvoiceEmailDeliveryProviderSubmissionStarted, registerCanonicalCustomerStatementEmailSender } from "../services/invoiceBulkEmailQueue.service";
+import type { CustomerStatement } from "../services/customerStatement.service";
 import { canonicalInvoiceCustomerId } from "../services/invoiceCustomerProjection";
 import { withInvoicePaymentContext } from "../services/invoicePaymentSession.service";
 
-const statementEmailRequestSchema = z.object({
-  recipientEmails: z.array(z.string()).min(1).max(20),
-  selectedContactIds: z.array(z.string().min(1)).max(100).default([]),
-  manualRecipientEmails: z.array(z.string()).max(20).default([]),
-  subject: z.string().trim().min(1).max(250),
-  message: z.string().trim().min(1).max(10000),
-  idempotencyKey: z.string().trim().min(8).max(200),
-});
-
-function userId(req: any): string | null { return req.user?.claims?.sub || req.user?.id || null; }
-function userName(req: any): string | null { return req.user?.claims?.name || req.user?.name || null; }
 function escapeHtml(value: string): string { return value.replace(/[&<>\"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[character] || character)); }
 
 async function sendFrozenCustomerStatement(input: { organizationId: string; statementSnapshotId: string; userId?: string | null; userName?: string | null; toEmail: string; deliveryJobId: string; subject?: string | null; message?: string | null }): Promise<{ messageId: string | null }> {
@@ -77,86 +65,39 @@ export function registerCustomerStatementRoutes(app: Express, middleware: { isAu
   // The worker owns actual delivery. This sender only renders the immutable
   // snapshot that was created before the queue job was enqueued.
   registerCanonicalCustomerStatementEmailSender(sendFrozenCustomerStatement);
-  const load = async (req: any) => {
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) throw Object.assign(new Error("Missing organization context"), { statusCode: 500 });
-    return getCustomerStatement({ organizationId, customerId: req.params.id });
-  };
+  const registry=staffOperationsFor(app), pdfBytes=registerStatementOperations(registry);
+  const load=(id:string,req:any,extra={})=>registry.read(id,staffActorFromRequest(req),{customerId:req.params.id,...extra});
   app.get("/api/customers/:id/current-statement", middleware.isAuthenticated, middleware.tenantContext, async (req: any, res) => {
-    try { return res.json({ success: true, data: await load(req) }); }
-    catch (error: any) { return res.status(error?.statusCode || 500).json({ success: false, error: error?.message || "Unable to build customer statement" }); }
+    try { return res.json({ success: true, data: await load('statements.current',req) }); }
+    catch (error: any) { return res.status(error?.status || error?.statusCode || 500).json({ success: false, error: error?.message || "Unable to build customer statement" }); }
   });
   app.get("/api/customers/:id/current-statement/pdf", middleware.isAuthenticated, middleware.tenantContext, async (req: any, res) => {
     try {
-      const statement = await load(req);
-      const pdf = await generateCustomerStatementPdfBytes(statement);
+      const result = await load('statements.pdf',req,{sha256:req.query.sha256}) as {filename:string};
       res.setHeader("Content-Type", "application/pdf");
-      res.setHeader("Content-Disposition", `${req.query.download === "1" ? "attachment" : "inline"}; filename="${customerStatementPdfFilename(statement)}"`);
-      return res.send(Buffer.from(pdf));
-    } catch (error: any) { return res.status(error?.statusCode || 500).json({ success: false, error: error?.message || "Unable to render customer statement" }); }
+      res.setHeader("Cache-Control", "private, no-store");
+      res.setHeader("Content-Disposition", `${req.query.download === "1" ? "attachment" : "inline"}; filename="${result.filename}"`);
+      return res.send(pdfBytes(result));
+    } catch (error: any) { return res.status(error?.status || error?.statusCode || 500).json({ success: false, error: error?.message || "Unable to render customer statement" }); }
   });
   app.get("/api/customers/:id/current-statement/recipients", middleware.isAuthenticated, middleware.tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-      return res.json({ success: true, data: await getCustomerStatementRecipients({ organizationId, customerId: req.params.id }) });
-    } catch (error: any) { return res.status(error?.statusCode || 500).json({ success: false, error: error?.message || "Unable to resolve statement recipients" }); }
+      return res.json({ success: true, data: await load('statements.recipients',req) });
+    } catch (error: any) { return res.status(error?.status || error?.statusCode || 500).json({ success: false, error: error?.message || "Unable to resolve statement recipients" }); }
   });
   app.get("/api/customers/:id/current-statement/email-draft", middleware.isAuthenticated, middleware.tenantContext, async (req: any, res) => {
     try {
-      const statement = await load(req);
-      const amountDue = `$${(statement.summary.amountDueCents / 100).toFixed(2)}`;
-      return res.json({ success: true, data: {
-        subject: `Statement from ${statement.organization.companyName}`,
-        message: `Hello,\n\nAttached is your current account statement as of ${statement.statementDate}.\n\nBalance Due: ${amountDue}\n\nThank you,\n${statement.organization.companyName}`,
-      } });
-    } catch (error: any) { return res.status(error?.statusCode || 500).json({ success: false, error: error?.message || "Unable to prepare statement email" }); }
+      return res.json({success:true,data:await load('statements.emailDraft',req)});
+    } catch (error: any) { return res.status(error?.status || error?.statusCode || 500).json({ success: false, error: error?.message || "Unable to prepare statement email" }); }
   });
   app.post("/api/customers/:id/current-statement/email", middleware.isAuthenticated, middleware.tenantContext, async (req: any, res) => {
     try {
-      const organizationId = getRequestOrganizationId(req);
-      if (!organizationId) return res.status(500).json({ success: false, error: "Missing organization context" });
-      const parsed = statementEmailRequestSchema.parse(req.body);
-      const recipientEmails = normalizeExplicitInvoiceRecipientEmails(parsed.recipientEmails);
-      const idempotencyKey = `statement:${req.params.id}:${parsed.idempotencyKey}`;
-      const statement = await getCustomerStatement({ organizationId, customerId: req.params.id });
-      let [snapshot] = await db.select().from(customerStatementSnapshots).where(and(
-        eq(customerStatementSnapshots.organizationId, organizationId),
-        eq(customerStatementSnapshots.idempotencyKey, idempotencyKey),
-      )).limit(1);
-      if (!snapshot) {
-        const pdfBytes = await generateCustomerStatementPdfBytes(statement);
-        const inserted = await db.insert(customerStatementSnapshots).values({
-          organizationId,
-          customerId: req.params.id,
-          idempotencyKey,
-          statementDate: statement.statementDate,
-          payload: statement as any,
-          pdfBytes: Buffer.from(pdfBytes),
-          createdByUserId: userId(req),
-        }).onConflictDoNothing().returning();
-        snapshot = inserted[0] || (await db.select().from(customerStatementSnapshots).where(and(
-          eq(customerStatementSnapshots.organizationId, organizationId),
-          eq(customerStatementSnapshots.idempotencyKey, idempotencyKey),
-        )).limit(1))[0];
-      }
-      if (!snapshot) throw new Error("Unable to create the customer statement delivery snapshot.");
-      const queue = await enqueueCustomerStatementEmailDelivery({
-        organizationId,
-        statementSnapshotId: snapshot.id,
-        createdByUserId: userId(req),
-        createdByUserName: userName(req),
-        recipientEmails,
-        selectedContactIds: parsed.selectedContactIds,
-        manualRecipientEmails: parsed.manualRecipientEmails.length ? normalizeExplicitInvoiceRecipientEmails(parsed.manualRecipientEmails) : [],
-        subject: parsed.subject,
-        message: parsed.message,
-        idempotencyKey,
-      });
-      return res.status(202).json({ success: true, data: { ...queue, statementSnapshotId: snapshot.id, status: queue.queued ? "queued" : "already_queued" } });
+      const actor=staffActorFromRequest(req);
+      const data=await db.transaction(tx=>registry.execute('statements.queueEmail',actor,{...req.body,customerId:req.params.id},tx));
+      if ((data as { queued?: number }).queued) (await import('../services/invoiceBulkEmailQueue.service')).wakeBulkInvoiceEmailQueueWorker();
+      return res.status(202).json({success:true,data});
     } catch (error: any) {
-      if (error instanceof z.ZodError || error?.message?.includes("recipient email")) return res.status(400).json({ success: false, error: "Select at least one valid customer email recipient." });
-      return res.status(error?.statusCode || 500).json({ success: false, error: error?.message || "Unable to queue customer statement email" });
+      return res.status(error?.status || error?.statusCode || 500).json({ success: false, error: error?.message || "Unable to queue customer statement email" });
     }
   });
 }

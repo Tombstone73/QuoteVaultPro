@@ -5,7 +5,19 @@ export function formatAssistantWorkingElapsed(elapsedMs: number): string {
   const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1_000));
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
-  return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function formatTurnDuration(ms: number) {
+  const seconds = Math.max(0, ms / 1000);
+  if (seconds < 10) return `${Number(seconds.toFixed(1))}s`;
+  const rounded = Math.round(seconds);
+  return rounded < 60 ? `${rounded}s` : `${Math.floor(rounded / 60)}m ${rounded % 60}s`;
+}
+
+export function TurnElapsed({ timing }: { timing?: { elapsedMs: number; status: "success" | "failed" | "canceled" } }) {
+  if (!timing) return null;
+  return <small className="block text-[11px] text-muted-foreground tabular-nums" title="Browser elapsed time, including the reply history check; not model generation time">{timing.status === "success" ? "Worked for" : timing.status === "failed" ? "Failed after" : "Canceled after"} {formatTurnDuration(timing.elapsedMs)}</small>;
 }
 
 export function resolveAssistantWorkingState(input: { turnPending: boolean; planPreparationPending: boolean; planExecutionPending: boolean }) {
@@ -16,7 +28,7 @@ export function resolveAssistantWorkingState(input: { turnPending: boolean; plan
 
 /** A client-only lifecycle indicator. It deliberately exposes no model
  * reasoning or guessed tool stages: callers supply only verified request state. */
-export function AssistantWorkingIndicator({ active, label = "Thinking…" }: { active: boolean; label?: string }) {
+export function AssistantWorkingIndicator({ active, label = "Thinking…", startedAt }: { active: boolean; label?: string; startedAt?: number }) {
   const [elapsedMs, setElapsedMs] = React.useState(0);
 
   React.useEffect(() => {
@@ -24,12 +36,12 @@ export function AssistantWorkingIndicator({ active, label = "Thinking…" }: { a
       setElapsedMs(0);
       return;
     }
-    const startedAt = Date.now();
-    const update = () => setElapsedMs(Date.now() - startedAt);
+    const start = startedAt ?? performance.now();
+    const update = () => setElapsedMs(performance.now() - start);
     update();
     const interval = window.setInterval(update, 1_000);
     return () => window.clearInterval(interval);
-  }, [active]);
+  }, [active, startedAt]);
 
   if (!active) return null;
 

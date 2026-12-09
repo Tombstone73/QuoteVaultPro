@@ -1,3 +1,4 @@
+import { quoteFileAccess } from '@shared/quoteFileAccess';
 import { type ChangeEvent, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { usePageVisible } from "@/hooks/usePageVisible";
@@ -28,6 +29,7 @@ import { Download, Loader2, Trash2, Upload, FileText, Image as ImageIcon, Eye, X
 type QuoteAttachment = {
   id: string;
   fileName: string;
+  fileRecordId?: string | null;
   fileUrl: string;
   fileSize?: number | null;
   mimeType?: string | null;
@@ -81,9 +83,6 @@ export function QuoteAttachmentsPanel({ quoteId, locked = false }: { quoteId: st
 
   const isLocked = locked;
   const lockedHint = 'Approved quotes are locked. Revise to change.';
-
-  const downloadProxyUrl = (attachmentId: string) =>
-    `/api/quotes/${quoteId}/attachments/${attachmentId}/download/proxy`;
 
   const { data: attachments = [], isLoading } = useQuery<QuoteAttachment[]>({
     queryKey: [attachmentsApiPath],
@@ -412,6 +411,11 @@ export function QuoteAttachmentsPanel({ quoteId, locked = false }: { quoteId: st
           <div className="grid grid-cols-3 gap-2">
             {displayedAttachments.map((a) => {
               const displayName = a.originalFilename || a.fileName;
+              const access = quoteFileAccess(a);
+              if (access.kind !== 'canonical') return <div key={a.id} className="rounded-md border p-2 text-xs">
+                {access.referenceUrl ? <a href={access.referenceUrl} target="_blank" rel="noopener noreferrer" className="underline">Open reference: {displayName}</a> : <span>{displayName} (unavailable)</span>}
+                {!isLocked && <button className="ml-2" aria-label={`Remove ${displayName}`} onClick={() => setAttachmentToDelete(a)}><Trash2 className="h-4 w-4" /></button>}
+              </div>;
               const thumbSrc = getThumbSrc(a as any);
               const isPdf = a.mimeType?.toLowerCase().includes("pdf") || displayName.toLowerCase().endsWith(".pdf");
               const isPending = !isAttachmentSettled(a as any);

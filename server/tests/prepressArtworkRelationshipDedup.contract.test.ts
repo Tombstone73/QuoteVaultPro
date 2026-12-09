@@ -21,9 +21,9 @@ describe("Prepress artwork relationship deduplication", () => {
   it("records provenance and retires the exact source mirror before deletion", () => {
     expect(lineFileService).toContain("sourceOrderAttachmentId?: string | null");
     expect(lineFileService).toContain("sourceOrderAttachmentId: sourceOrderAttachmentId ?? null");
-    expect(deletion).toContain("Do this before deleting the attachment");
-    expect(deletion).toContain('eq(lineItemFiles.sourceOrderAttachmentId, fileId)');
-    expect(deletion).toContain('set({ status: "retired" })');
+    const mirror=deletion.indexOf('eq(lineItemFiles.sourceOrderAttachmentId,d.attachmentId)');
+    expect(mirror).toBeGreaterThan(0);
+    expect(deletion.indexOf('await tx.delete(orderAttachments)',mirror)).toBeGreaterThan(mirror);
   });
 
   it("provides an authenticated repair path without deleting storage", () => {

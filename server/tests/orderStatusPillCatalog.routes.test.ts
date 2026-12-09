@@ -4,6 +4,8 @@ import express from "express";
 import request from "supertest";
 
 const calls: string[] = [];
+const tx={};
+jest.unstable_mockModule('../db',()=>({db:{transaction:(run:(t:unknown)=>unknown)=>run(tx)}}));
 const pill = { id: "pill-1", name: "New", notificationRules: { enabled: true } };
 const service = {
   seedDefaultPillsForOrg: jest.fn(async () => ({ created: 0, skipped: true })),
@@ -37,11 +39,13 @@ function appWithCatalog(includeEarlierOrderDetail = false) {
   const isAuthenticated = (req: any, res: any, next: any) => {
     calls.push("auth");
     if (req.header("x-auth") !== "yes") return res.status(401).json({ blocked: "auth" });
+    req.user={id:'staff'};
     next();
   };
   const tenantContext = (req: any, _res: any, next: any) => {
     calls.push("tenant");
     req.organizationId = req.header("x-org") || undefined;
+    req.orgRole=req.header('x-role') || 'employee';
     next();
   };
   const isAdminOrOwner = (req: any, res: any, next: any) => {
@@ -96,25 +100,25 @@ describe("order status-pill catalog HTTP contract", () => {
   test("all four catalog mutations keep method, path, tenant, body, and response", async () => {
     const app = appWithCatalog();
     const headers = { "x-auth": "yes", "x-org": "org-c", "x-role": "admin" };
-    const created = await request(app).post("/api/orders/status-pills").set(headers).send({ name: "New" });
+    const created = await request(app).post("/api/orders/status-pills").set(headers).send({ name: "New",stateScope:'open' });
     expect(created.status).toBe(200);
     expect(created.body).toEqual({ success: true, data: pill });
-    expect(service.createStatusPill).toHaveBeenCalledWith("org-c", { name: "New" });
+    expect(service.createStatusPill).toHaveBeenCalledWith("org-c", { name: "New",stateScope:'open' },tx);
 
     const updated = await request(app).patch("/api/orders/status-pills/pill-1").set(headers).send({ color: "blue" });
     expect(updated.status).toBe(200);
     expect(updated.body).toEqual({ success: true, data: pill });
-    expect(service.updateStatusPill).toHaveBeenCalledWith("org-c", "pill-1", { color: "blue" });
+    expect(service.updateStatusPill).toHaveBeenCalledWith("org-c", "pill-1", { color: "blue" },tx);
 
     const deleted = await request(app).delete("/api/orders/status-pills/pill-1").set(headers);
     expect(deleted.status).toBe(200);
     expect(deleted.body).toEqual({ success: true });
-    expect(service.deleteStatusPill).toHaveBeenCalledWith("org-c", "pill-1");
+    expect(service.deleteStatusPill).toHaveBeenCalledWith("org-c", "pill-1",tx);
 
     const defaulted = await request(app).post("/api/orders/status-pills/pill-1/make-default").set(headers);
     expect(defaulted.status).toBe(200);
     expect(defaulted.body).toEqual({ success: true });
-    expect(service.setDefaultPill).toHaveBeenCalledWith("org-c", "pill-1");
+    expect(service.setDefaultPill).toHaveBeenCalledWith("org-c", "pill-1",tx);
     expect(calls).toEqual(Array(4).fill(["auth", "tenant", "admin"]).flat());
   });
 
@@ -126,7 +130,7 @@ describe("order status-pill catalog HTTP contract", () => {
     expect(service.createStatusPill).not.toHaveBeenCalled();
 
     service.createStatusPill.mockRejectedValueOnce(new Error("Invalid status pill"));
-    const invalid = await request(app).post("/api/orders/status-pills").set("x-auth", "yes").set("x-org", "org-d").set("x-role", "admin").send({});
+    const invalid = await request(app).post("/api/orders/status-pills").set("x-auth", "yes").set("x-org", "org-d").set("x-role", "admin").send({name:'New',stateScope:'open'});
     expect(invalid.status).toBe(400);
     expect(invalid.body).toEqual({ success: false, message: "Invalid status pill" });
   });

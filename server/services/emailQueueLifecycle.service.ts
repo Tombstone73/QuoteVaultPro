@@ -5,27 +5,28 @@ import { CANCELABLE_EMAIL_QUEUE_STATUSES, invoiceEmailSupersessionEvidence } fro
 
 type QueueDb = Pick<typeof db, "select" | "update">;
 
-export async function updateCampaignCompletion(campaignId: string): Promise<void> {
-  const result: any = await db.execute(sql`
+export function updateCampaignCompletion(campaignId: string) { return completeCampaign(campaignId, db); }
+async function completeCampaign(campaignId: string, runner: Pick<typeof db,'execute'|'update'>): Promise<void> {
+  const result: any = await runner.execute(sql`
     SELECT count(*) FILTER (WHERE status IN ('queued', 'retrying', 'processing'))::int AS active,
            count(*) FILTER (WHERE status IN ('failed', 'needs_review'))::int AS failed
     FROM invoice_email_delivery_jobs WHERE campaign_id = ${campaignId}
   `);
   const row = (result.rows || result)[0] || {};
   if (Number(row.active || 0) > 0) return;
-  await db.update(invoiceEmailCampaigns).set({ status: Number(row.failed || 0) > 0 ? "completed_with_errors" : "completed",
+  await runner.update(invoiceEmailCampaigns).set({ status: Number(row.failed || 0) > 0 ? "completed_with_errors" : "completed",
     completedAt: new Date(), updatedAt: new Date() }).where(eq(invoiceEmailCampaigns.id, campaignId));
 }
 
 export async function cancelEmailQueueJobs(input: {
   organizationId: string; jobIds: string[]; userId: string; userName?: string | null; reason?: string;
-}) {
+}, runner: Pick<typeof db,'transaction'> = db) {
   const ids = Array.from(new Set(input.jobIds.filter(Boolean)));
   if (ids.length > 100) throw Object.assign(new Error("Select no more than 100 email jobs"), { statusCode: 400 });
   if (!ids.length) return { canceled: [], alreadyCanceled: [], skipped: [] };
   const audit = { canceledAt: new Date().toISOString(), canceledByUserId: input.userId,
     canceledByUserName: input.userName || null, reason: input.reason?.trim().slice(0, 500) || null };
-  const result = await db.transaction(async tx => {
+  const result = await runner.transaction(async tx => {
     // Conditional UPDATE serializes against the worker's FOR UPDATE claim.
     const canceled = await tx.update(invoiceEmailDeliveryJobs).set({
       status: "canceled", claimExpiresAt: null, updatedAt: new Date(),
@@ -37,13 +38,13 @@ export async function cancelEmailQueueJobs(input: {
     const remaining = ids.filter(id => !changed.has(id));
     const rows = remaining.length ? await tx.select({ id: invoiceEmailDeliveryJobs.id, status: invoiceEmailDeliveryJobs.status })
       .from(invoiceEmailDeliveryJobs).where(and(eq(invoiceEmailDeliveryJobs.organizationId, input.organizationId), inArray(invoiceEmailDeliveryJobs.id, remaining))) : [];
+    for (const campaignId of Array.from(new Set(canceled.map(row => row.campaignId)))) await completeCampaign(campaignId, tx);
     return { canceled, alreadyCanceled: rows.filter(row => row.status === "canceled").map(row => row.id),
       skipped: remaining.filter(id => !rows.some(row => row.id === id && row.status === "canceled")).map(id => ({ id,
         status: rows.find(row => row.id === id)?.status || "not_found",
         reason: rows.find(row => row.id === id)?.status === "processing" ? "Processing — cannot safely cancel" : "Job is no longer cancelable or was not found",
       })) };
   });
-  await Promise.all(Array.from(new Set(result.canceled.map(row => row.campaignId))).map(updateCampaignCompletion));
   return { ...result, canceled: result.canceled.map(row => row.id) };
 }
 
