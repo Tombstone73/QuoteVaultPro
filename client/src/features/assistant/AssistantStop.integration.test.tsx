@@ -16,7 +16,8 @@ const mockRefetchHistory = jest.fn(async () => undefined);
 const mockConfirmPlan = jest.fn(async () => undefined);
 const mockCreateChat = jest.fn(async () => ({ id: "conversation_1" }));
 jest.mock("@/lib/apiConfig", () => ({ apiUrl: (path: string) => path, resolveCanonicalApiRequestUrl: (path: string) => path }));
-jest.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: "/products" }) }));
+let mockPathname = "/products";
+jest.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: mockPathname }) }));
 jest.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ isAuthenticated: true, isPortalCustomer: false }) }));
 jest.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
 jest.mock("@/hooks/useAssistantApi", () => ({
@@ -200,5 +201,35 @@ test.each([
     client.clear();
     mockHistoryFailure = null;
     globalThis.fetch = previousFetch;
+  }
+});
+
+test("floating chat header and target follow the active quote when switching tabs", async () => {
+  const client = new QueryClient(), host = document.createElement("div"), root = createRoot(host);
+  let workspace!: ReturnType<typeof useAssistantWorkspace>;
+  function Harness() { workspace = useAssistantWorkspace(); return <AssistantOverlay/>; }
+  const select = async (id:string) => {
+    mockPathname = "/quotes/"+id;
+    await act(async () => root.render(<QueryClientProvider client={client}><AssistantWorkspaceProvider><Harness/></AssistantWorkspaceProvider></QueryClientProvider>));
+    expect(workspace.context.entityId).toBe(id);
+  };
+  try {
+    client.setQueryData(["/api/quotes","a"],{id:"a",displayNumber:"21253",customerName:"iSF Signs"});
+    await select("a");
+    await act(async () => workspace.setPresentation("floating"));
+    expect(host.textContent).toContain("Context: Quote #21253 · iSF Signs");
+    await select("b");
+    expect(host.textContent).toContain("Context: Quote details");
+    expect(host.textContent).not.toContain("iSF Signs");
+    await act(async () => {
+      client.setQueryData(["/api/quotes","a"],{id:"a",quoteNumber:21253,customerName:"First customer"});
+      client.setQueryData(["/api/quotes","b"],{id:"b",quoteNumber:117,customerName:"Second customer"});
+      await new Promise(resolve=>setTimeout(resolve,10));
+    });
+    expect(host.textContent).toContain("Context: Quote #117 · Second customer");
+    await select("a");
+    expect(host.textContent).toContain("Context: Quote #21253 · First customer");
+  } finally {
+    act(()=>root.unmount());client.clear();mockPathname="/products";
   }
 });

@@ -5,6 +5,7 @@ import { db } from '../db';
 import { storage } from '../storage';
 import { inspectProductPricing } from '../services/pricing/PricingService';
 import { defineStaffRead, StaffOperationError } from './index';
+import { customLineTitle } from '@shared/lineItemTitle';
 import { fingerprint } from './readEvidence';
 
 const staff = (actor: { organizationRole: string | null }) => ['owner', 'admin', 'manager', 'employee'].includes(actor.organizationRole ?? '');
@@ -38,13 +39,13 @@ async function editorView(organizationId:string, quoteId:string) {
       requestedDueDate: quote.requestedDueDate, validUntil: quote.validUntil, customerNotes: quote.customerNotes,
       shippingMethod: quote.shippingMethod, shippingCents: quote.shippingCents, shippingInstructions: quote.shippingInstructions,
       discountAmount: quote.discountAmount, taxRate: quote.taxRate, subtotal: quote.subtotal, taxAmount: quote.taxAmount, totalPrice: quote.totalPrice,
-      lines: quote.lineItems.map(line => ({ id: line.id, productId: line.productId, productName: line.productName, variantId: line.variantId,
+      lines: quote.lineItems.map(line => ({ id: line.id, productId: line.productId, productName: line.productName, heading: customLineTitle(line.specsJson) || line.productName, variantId: line.variantId,
         width: line.width, height: line.height, quantity: line.quantity, optionSelectionsJson: line.optionSelectionsJson, description: line.description,
         productionNotes: line.productionNotes, linePrice: line.linePrice, overridePriceCents: line.overridePriceCents, overrideReason: line.overrideReason,
         status: line.status, displayOrder: line.displayOrder, requiresDesign: line.requiresDesign, requiresPrepress: line.requiresPrepress,
         requiresProofApproval: line.requiresProofApproval, isTaxableSnapshot: line.isTaxableSnapshot })), sourceLink: `/quotes/${quote.id}` };
 }
-export const quoteEditorState = defineStaffRead({ id: 'quotes.inspect_editor', description: 'Read quote revision, editable header, line IDs, prices and product selections.',
+export const quoteEditorState = defineStaffRead({ id: 'quotes.inspect_editor', description: 'Read quote revision, editable header, line IDs, current headings, descriptions, prices and product selections for editing.',
   recordLink: raw => {const data=raw as Awaited<ReturnType<typeof editorView>>;return {label:`Open Quote ${data.displayNumber}`,href:data.sourceLink,entityId:data.id,entityType:'quote' as const};},
   input: z.object({ quoteId: id }).strict(), transports: [{ method: 'GET', path: '/api/quotes/:id/editor' }], available: staff, authorize: () => {},
   evidence: { version:1, capture(data) {return {view:0, rows:[{ref:id.parse((data as {id:unknown}).id),fingerprint:fingerprint(data)}]};},

@@ -105,7 +105,7 @@ import {
   haveLineItemPricingDriversChanged,
   LineItemPriceOverrideValidationError,
 } from "../lib/lineItemPricingPersistence";
-import { withLineTitle } from "@shared/lineItemTitle";
+import { customLineTitle, withLineTitle } from "@shared/lineItemTitle";
 import { generateQuotePdfBytes, QuotePdfEligibilityError } from "../lib/quotePdf";
 import { getQuotePdfArtworkThumbnails } from "../services/quotePdfArtwork";
 import { skipsRequiredPrintOptionValidation } from "@shared/productPricingValidation";
@@ -492,6 +492,11 @@ export const quoteEditorSaveBodySchema = z.object({
   }).strict(),
 }).strict();
 
+function isHeadingOnlySave({ header, lines }: z.infer<typeof quoteEditorSaveBodySchema>) {
+  return Object.keys(header).length === 0 && !lines.create.length && !lines.delete.length &&
+    lines.update.length > 0 && lines.update.every(line => "customTitle" in line.data);
+}
+
 /** Native customer/destination snapshot semantics, shared with proposal review. */
 export async function projectQuoteEditorHeader(organizationId: string, existing: typeof quotes.$inferSelect, header: z.infer<typeof quoteEditorHeaderSchema>, executor: Pick<typeof db, "select"> = db) {
   const ownerChanged = (header.customerId !== undefined && header.customerId !== existing.customerId) ||
@@ -549,7 +554,8 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
       }
       let changed = Object.keys(changes).length > 0;
       if (changed) await repo.updateQuote(organizationId, quoteId, changes as Parameters<typeof repo.updateQuote>[2]);
-      const affectedBundleParents = new Set(touchedIds.map((id) => byId.get(id)?.parentLineItemId).filter((id): id is string => Boolean(id)));
+      const headingOnly = isHeadingOnlySave(input.body);
+      const affectedBundleParents = new Set((headingOnly ? [] : touchedIds).map((id) => byId.get(id)?.parentLineItemId).filter((id): id is string => Boolean(id)));
       for (const id of lines.delete) {
         await repo.deleteLineItem(id);
         changed = true;
@@ -648,7 +654,7 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
           changed = true;
         }
       }
-      if (changed) await refreshQuoteAggregateTotals(organizationId, quoteId, tx);
+      if (changed && !headingOnly) await refreshQuoteAggregateTotals(organizationId, quoteId, tx);
       const persisted = await repo.getQuoteById(organizationId, quoteId);
       if (!persisted) throw new Error("Quote disappeared during save.");
       const value = { quote: persisted, created, changed };
@@ -1419,7 +1425,7 @@ export function registerQuoteRoutes(
   }).strict() });
   const formEdit=defineStaffProtected({id:'quotes.editor_form',version:'1',input:z.object({quoteId:z.string().min(1),form:editorForm}).strict(),
     transports:[{method:'PATCH',path:'/api/quotes/:id/editor-save'}],available:a=>['owner','admin','manager','employee'].includes(a.organizationRole??''),
-    description:'Save the original native editor form at its exact revision, including quantities, prices, overrides, workflow choices, addresses and tags.',effects:['Update quote header, configured lines, totals, tags and edit audit'],
+    description:'Save quote editor fields and lines. Rename editable line headings together using form.expectedRevision, header:{}, lines.update:[{id,data:{customTitle}}]. Read quotes.inspect_editor for IDs, descriptions and headings.',effects:['Update quote header, configured lines, totals, tags and edit audit'],
     async authorize(a,i,tx){const query=(tx??db).select().from(quotes).where(and(eq(quotes.id,i.quoteId),eq(quotes.organizationId,a.organizationId))).limit(1);
       const [q]=await(tx?query.for('update'):query);if(!q)throw new CanonicalQuoteOperationError('QUOTE_NOT_FOUND','Quote not found.');
       if(isQuoteLocked(getQuoteWorkflowState(q)))throw new CanonicalQuoteOperationError('QUOTE_NOT_EDITABLE','This Quote is locked and cannot be edited.');
@@ -1427,9 +1433,21 @@ export function registerQuoteRoutes(
     async authorizeReceipt(a,i,tx){const [q]=await(tx??db).select({id:quotes.id}).from(quotes).where(and(eq(quotes.organizationId,a.organizationId),eq(quotes.id,i.quoteId)));if(!q)throw new StaffOperationError(404,'Quote not found');},
     async preview(a,i,tx){ const ex=tx??db;
       const [q]=await ex.select().from(quotes).where(and(eq(quotes.id,i.quoteId),eq(quotes.organizationId,a.organizationId)));
-      const current=await ex.select().from(quoteLineItems).where(eq(quoteLineItems.quoteId,q.id)).orderBy(quoteLineItems.id);
+      const current=await ex.select().from(quoteLineItems).where(eq(quoteLineItems.quoteId,q.id)).orderBy(quoteLineItems.displayOrder,quoteLineItems.id);
       const before=new Map(current.map(l=>[l.id,l])); const touched=[...i.form.lines.update.map(l=>l.id),...i.form.lines.delete];
       if(new Set(touched).size!==touched.length || touched.some(id=>!before.has(id)))throw new StaffOperationError(409,'A selected quote line is unavailable.');
+      if (isHeadingOnlySave(i.form)) {
+        const titles = new Map(i.form.lines.update.flatMap(({ id, data }) =>
+          "customTitle" in data ? [[id, data.customTitle] as const] : []));
+        const headings = current.flatMap((line, index) => {
+          const title = titles.get(line.id);
+          return title === undefined ? [] : [{ lineId: line.id, position: index + 1,
+            current: customLineTitle(line.specsJson) || line.productName, proposed: title || line.productName }];
+        });
+        return { revision: String(q.revision), summary: `Rename ${headings.length} quote line heading(s).`,
+          details: { quoteId: q.id, quoteNumber: q.displayNumber || String(q.quoteNumber), lineCount: current.length,
+            currentTotal: q.totalPrice, headings } };
+      }
       const changedLines=[...i.form.lines.create.map(l=>l.data),...i.form.lines.update.flatMap(l=>"customTitle" in l.data || !haveLineItemPricingDriversChanged({existingLineItem:before.get(l.id)!,incomingUpdate:l.data,pbv2ExplicitSelections:(l.data.optionSelectionsJson as any)?.selected}) ? [] : [l.data])];
       const priced=await Promise.all(changedLines.map(async l=>{const product=await storage.getProductById(a.organizationId,l.productId);if(!product)throw new StaffOperationError(404,'Product unavailable.');const dimensions=dimensionsForProductPricing(product,l.width,l.height);
         const result=await (await import('../services/pricing/PricingService')).priceLineItem({organizationId:a.organizationId,productId:l.productId,quantity:l.quantity,...dimensions,pbv2ExplicitSelections:(l.optionSelectionsJson as any)?.selected??{}});
@@ -2563,7 +2581,7 @@ export function registerQuoteRoutes(
       return projectQuoteRow(updatedLineItem);
       }};
   }
-  const patchLine=defineStaffProtected({id:'quotes.line_update',input:targetLine.extend({changes:patchFields}),version:'1',description:'Update a quote line using native PBV2 pricing, proof rules and override handling.',effects:['Update the selected line, recalculate bundle and quote totals, and audit proof overrides'],transports:[{method:'PATCH',path:'/api/quotes/:id/line-items/:lineItemId'}],available:()=>true,authorize:()=>{},
+  const patchLine=defineStaffProtected({id:'quotes.line_update',input:targetLine.extend({changes:patchFields}),version:'1',description:'Update one quote line’s product, pricing or proof fields. For the editable pencil heading use quotes.editor_form with customTitle.',effects:['Update the selected line, recalculate bundle and quote totals, and audit proof overrides'],transports:[{method:'PATCH',path:'/api/quotes/:id/line-items/:lineItemId'}],available:()=>true,authorize:()=>{},
     async preview(a,i,tx){const p=await prepareLinePatch(a,i.quoteId,i.lineItemId,i.changes,tx);const {pricedAt,overrideAt,pbv2SnapshotJson,...changes}=p.updateData;return {revision:String(p.quote.revision),summary:`Update ${p.currentLineItem.productName}`,details:projectQuoteRow({quoteId:i.quoteId,lineId:i.lineItemId,before:p.currentLineItem,changes})};},
     async execute(a,i,tx){return (await prepareLinePatch(a,i.quoteId,i.lineItemId,i.changes,tx)).apply(tx);},
   });operations.register(patchLine);

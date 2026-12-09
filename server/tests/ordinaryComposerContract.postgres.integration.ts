@@ -1358,3 +1358,55 @@ test('ordinary material review retains the confirmation after cancellation and r
     await rm(root,{recursive:true,force:true});
   }
 });
+
+test('quote pencil headings use one scoped composer review for eight stable lines', async () => {
+  const { registerQuoteRoutes } = await import('../routes/quotes.routes');
+  registerQuoteRoutes(app, guards);
+  const [quote] = await db.insert(s.quotes).values({organizationId:org,userId:actor,customerName:'Panel shop',
+    quoteNumber:21253,status:'draft',subtotal:'5604',totalPrice:'5604'}).returning();
+  const [product] = await db.insert(s.products).values({organizationId:org,name:'Panel vinyl',description:'Film'}).returning();
+  const prices = [690,834,834,666,852,1050,90,588];
+  await db.insert(s.quoteLineItems).values(prices.map((price,index)=>({
+    quoteId:quote.id,productId:product.id,productName:product.name,width:'24',height:'48',quantity:1,displayOrder:index,
+    description:'Panel '+(index+1),linePrice:String(price),specsJson:{finish:'Matte laminate'},optionSelectionsJson:{selected:{}},
+    pbv2SnapshotJson:{},priceBreakdown:{basePrice:price,optionsPrice:0,total:price,formula:'fixture'},
+  })));
+  const rows = ()=>db.select().from(s.quoteLineItems).where(eq(s.quoteLineItems.quoteId,quote.id)).orderBy(s.quoteLineItems.displayOrder);
+  const before = await rows();
+  let count = 1;
+  decide = async ({observations,operationCatalog}) => {
+    if (!observations.length) {
+      expect(operationCatalog?.find(op=>op.id==='quotes.editor_form')?.description).toMatch(/heading/i);
+      return dispatch('quotes.inspect_editor',{quoteId:quote.id});
+    }
+    const editor = observations[0].result?.data as {revision:number;lines:{id:string;description:string;heading:string}[]};
+    expect(editor.lines.every(line=>line.heading===product.name)).toBe(true);
+    return dispatch('quotes.editor_form',{quoteId:quote.id,form:{expectedRevision:editor.revision,header:{},
+      lines:{update:editor.lines.slice(0,count).reverse().map(line=>({id:line.id,data:{customTitle:line.description}}))}}});
+  };
+  const url=await conversation();
+  const quoteContext = {...context,route:'/quotes/'+quote.id,pageTitle:'Quote details',entityId:quote.id,entityType:'quote'};
+  const single=await reviewed(url,'Rename just the first line from its description.','quotes.editor_form',[],[],quoteContext);
+  expect(presentNativeReview('quotes.editor_form',single.snapshot)?.fields).toContainEqual({label:'Affected lines',value:'1 of 8'});
+  await db.update(s.quotes).set({label:'Updated staff label'}).where(eq(s.quotes.id,quote.id));
+  expect((await single.confirm().set(signed()).expect(409)).body.error.code).toBe('plan_stale');
+  count=8;
+  const all=await reviewed(url,'Use each description as its own heading on all eight lines. Show me the changes and total.','quotes.editor_form',[],[],quoteContext);
+  all.assertReload();
+  expect(all.snapshot.preview.details.headings).toEqual(before.map((line,i)=>({lineId:line.id,position:i+1,current:line.productName,proposed:line.description})));
+  expect(all.snapshot.preview.details.currentTotal).toBe('5604.00');
+  expect(await rows()).toEqual(before);
+  expect([400,409]).toContain((await single.confirm().set(signed())).status);
+  await all.confirm().set(signed()).expect(200);
+  const saved=await rows();
+  for(let i=0;i<saved.length;i++){
+    const line=saved[i];
+    expect(line).toMatchObject({...before[i],specsJson:{...before[i].specsJson,customTitle:before[i].description}});
+  }
+  const reopen=()=>request(app).get('/api/quotes/'+quote.id+'/editor').set(signed()).expect(200);
+  const after=(await reopen()).body;
+  expect(after.totalPrice).toBe('5604.00');
+  expect(after.lines.map((line:{heading:string})=>line.heading)).toEqual(before.map(line=>line.description));
+  await all.confirm().set(signed()).expect(200);
+  expect((await reopen()).body.revision).toBe(after.revision);
+});

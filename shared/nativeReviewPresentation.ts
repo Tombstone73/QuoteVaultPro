@@ -33,6 +33,31 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
   }) : [];
   let title = readable(preview?.summary) || humanize(operation);
   let summary = title.replace(/[.!?]$/, '');
+  if (operation === 'quotes.editor_form' && Array.isArray(details.headings) && details.headings.length) {
+    for (const item of details.headings) {
+      const line = record(item);
+      if (!line) return null;
+      lines.push({name: 'Quote line ' + text(line.position), fields: [
+        row('Current heading', text(line.current)), row('Proposed heading', text(line.proposed)),
+      ]});
+    }
+    const count = lines.length;
+    title = 'Rename ' + count + (count === 1 ? ' line' : ' lines');
+    const total = typeof details.currentTotal === 'string' && /^\d+(?:\.\d+)?$/.test(details.currentTotal)
+      ? Number(details.currentTotal).toLocaleString('en-US', {style:'currency', currency:'USD'}) : amount(details.currentTotal);
+    fields.push(row('Quote', '#' + text(details.quoteNumber)), row('Affected lines', count + ' of ' + text(details.lineCount)),
+      row('Quote total', total));
+    return {title, fields, lines, linesLabel: 'Proposed headings', technical, unlinkedLines,
+      effects: ['Save the displayed headings together and record the quote edit.'],
+      summary: title + ' on quote #' + text(details.quoteNumber) + '. Quote total ' + total + '.'};
+  }
+  const singleLineChanges = record(input.changes);
+  if (operation === 'quotes.line_update' && singleLineChanges && Object.keys(singleLineChanges).length === 1 && typeof singleLineChanges.productName === 'string') {
+    title = 'Update product name on 1 quote line';
+    fields.push(row('Current product name', text(record(details.before)?.productName)), row('Proposed product name', singleLineChanges.productName));
+    return {title, fields, lines, technical, unlinkedLines, effects,
+      summary: title + '. The editable pencil heading is a separate field.'};
+  }
   if (operation === 'orders.createConfigured') {
     const header=record(details.header), customer=text(record(details.customer)?.name) || 'Selected customer or contact';
     const po=text(header?.poNumber);

@@ -111,7 +111,13 @@ describe("Assistant workspace presentation", () => {
     act(()=>root.unmount());
   });
   const hash = 'f'.repeat(64);
+  const headings=Array.from({length:8},(_,i)=>({lineId:'internal-line-'+i,position:i+1,current:'Panel vinyl',proposed:'Panel '+(i+1)}));
   const fixtures = [
+    {operation:'quotes.editor_form',input:{quoteId:'internal-quote',form:{header:{},expectedRevision:2,lines:{update:headings.map(h=>({id:h.lineId,data:{customTitle:h.proposed}}))}}},
+      summary:'Review heading changes.',details:{quoteNumber:'21253',lineCount:8,currentTotal:'5604.00',headings},effects:['Save quote editor'],
+      expected:['Rename 8 lines','8 of 8','#21253','$5,604.00','Current heading','Proposed heading','Panel vinyl',...headings.map(h=>h.proposed)],summaryExpected:'Rename 8 lines'},
+    {operation:'quotes.line_update',input:{changes:{productName:'Panel 1'}},summary:'Update Panel vinyl',details:{before:{productName:'Panel vinyl'}},effects:['Update the selected line'],
+      expected:['Update product name on 1 quote line','Current product name','Panel vinyl','Proposed product name','Panel 1'],summaryExpected:'1 quote line'},
     {operation:'purchase_orders.create',input:{body:{vendorId:'internal-vendor',issueDate:'2026-12-08',notes:'Grimco Order Confirmation #36381989',
       lineItems:[{materialId:'internal-board',vendorSku:'UB8412W',description:'UltraBoard Classic 48 x 96 White 1/2',quantityOrdered:3,unitCost:'86.89'}],shippingTotal:'0.00'}},
       summary:'Create a draft purchase order for tracking.',details:{vendor:{name:'Grimco'},materials:[{id:'internal-board',name:'UltraBoard 1/2',unit:'sheet'}]},
@@ -160,6 +166,7 @@ describe("Assistant workspace presentation", () => {
     const plans = {turn:prepared};
     act(()=>proposal.root.render(<ResultCards cards={[card] as any} context={context as any} onCancelPlan={async()=>{}} onConfirmPlan={onConfirmPlan} onCreatePlan={onCreatePlan} executionPlans={plans}/>));
     check(proposal.container);
+    if (f.operation === 'quotes.editor_form') expect(proposal.container.textContent).toContain('GO · Rename 8 lines');
     if (f.operation === 'purchase_orders.create') expect(proposal.container.textContent).toContain('GO · Create draft PO');
     if (f.operation === 'purchase_orders.review_vendor_document') {
       expect(proposal.container.textContent).toContain('Handling service is a free-text purchase line');
@@ -181,7 +188,7 @@ describe("Assistant workspace presentation", () => {
   });
 
   test('free-text GO review searches native materials and submits only the chosen line and material',async()=>{
-    const f=fixtures[1];
+    const f=fixtures.find(f=>f.operation==='purchase_orders.review_vendor_document')!;
     const plan={action:'native.reviewed_operation',operation:f.operation,proposalFingerprint:hash,snapshot:{version:'2',revision:hash,input:f.input,preview:{summary:f.summary,details:f.details},effects:f.effects}};
     const card={kind:'action_proposal',turnId:'turn',plan};
     const prepared={turnId:'turn',confirmationToken:'saved-token',plan:{id:'plan',turnId:'turn',action:plan.action,status:'awaiting_confirmation',planVersion:2,riskLevel:'high',confirmationAvailable:true,preview:{summary:f.summary,nativeReview:{operation:f.operation,input:f.input,details:f.details,revision:hash},sideEffects:f.effects}}};

@@ -8,6 +8,9 @@ import { useArchiveAssistantConversations, useAssistantConversation, useAssistan
 import { useAssistantWorkspace } from "./AssistantWorkspaceProvider";
 import { useConversationSelection } from "./useConversationSelection";
 import type { AssistantPresentation } from "./types";
+import { useQuery } from '@tanstack/react-query';
+import { resolveDocumentDisplayNumber } from '@shared/documentNumbering';
+import type { Quote } from '@shared/schema';
 import type { AssistantContextEnvelope } from "./types";
 import type { AssistantStructuredCard } from "@shared/assistantContracts";
 import { formatAssistantDisplayValue } from "@shared/assistantDisplay";
@@ -28,6 +31,15 @@ import { assistantImageUrl, type AssistantDraftImage } from "./useAssistantDraft
 import { apiFetchBlob, apiRequest, ApiRequestError } from "@/lib/queryClient";
 import type { AssistantResponseState } from "@shared/assistantContracts";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE } from "@shared/assistantContracts";
+
+function QuoteContextLabel({quoteId}: {quoteId: string}) {
+  // Observe the editor's authorized detail query for this tab without fetching a quote for chat.
+  const {data} = useQuery<Quote & {customer?: {companyName?: string | null} | null}>({queryKey: ['/api/quotes', quoteId], enabled: false});
+  if (!data || data.id !== quoteId) return <>Quote details</>;
+  const number = resolveDocumentDisplayNumber({displayNumber: data.displayNumber, numberCore: data.numberCore, legacyNumber: data.quoteNumber});
+  const customer = data.customer?.companyName || data.customerName;
+  return <>{number ? 'Quote #' + number : 'Quote details'}{customer ? ' · ' + customer : ''}</>;
+}
 
 type AssistantResponsePresentation = "conversational" | "collection" | "record_summary" | "analytical" | "proposed_action" | "execution_result" | "diagnostic";
 
@@ -1013,7 +1025,7 @@ function ConversationContent() {
         {createError ? <p role="alert" className="px-3 py-1 text-sm text-destructive">{createError}</p> : null}
         <div className="flex shrink-0 items-center justify-between border-b px-3 py-2 text-xs text-muted-foreground">
           <Button type="button" variant="outline" size="sm" className="h-7 shrink-0" disabled={Boolean(activeTurn) || createConversation.isPending} onClick={() => void createNew()} aria-label="New chat">New chat</Button>
-          <span className="truncate">Context: {context.pageTitle}{context.entityType ? ` · ${context.entityType}${context.entityId ? ` ${context.entityId}` : ""}` : ""}</span>
+          <span className="truncate">Context: {context.entityType === "quote" && context.entityId ? <QuoteContextLabel quoteId={context.entityId}/> : <>{context.pageTitle}{context.entityType ? ` · ${context.entityType}${context.entityId ? ` ${context.entityId}` : ""}` : ""}</>}</span>
           <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 px-2" onClick={refreshContext} title="Refresh page context">
             <RefreshCw className="h-3.5 w-3.5" /> Refresh
           </Button>

@@ -8,6 +8,7 @@ import { createPurchasingCommandDefinition, createPurchasingExecutionCommand } f
 import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import { aiExecutionPlans, aiIdempotencyRecords, aiMessageAttachments, aiMessages, materials } from "@shared/schema";
 import { db } from "../db";
+import { CanonicalQuoteOperationError } from '../services/quotes/canonicalQuoteOperations';
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
 import { bindPreviewReads } from '../services/staffPreviewReadAuthority';
 import { takeStaffLinkDelivery } from '../operations/staffLinkDelivery';
@@ -192,6 +193,9 @@ async function readReadinessResults(actor: ExecutionActorScope, planIds: string[
 }
 
 function safeError(res: Response, error: unknown) {
+  if (error instanceof CanonicalQuoteOperationError && error.code === 'QUOTE_STALE') {
+    return res.status(409).json({error: {code: 'plan_stale', message: 'The quote changed. Request a fresh review.', retryable: false}});
+  }
   if (error instanceof StaffOperationError) return res.status(error.status).json({error: {code: 'native_operation_unavailable', message: 'The native operation is unavailable. Request a fresh review.', retryable: false}});
   if (error instanceof ExecutionPlanError) {
     if (error.code === 'NATIVE_REVIEW_CONFLICT') return res.status(409).json({error: {code: 'plan_conflict', message: error.message, retryable: true}});
