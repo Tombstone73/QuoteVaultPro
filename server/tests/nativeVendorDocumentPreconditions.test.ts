@@ -17,7 +17,7 @@ const tx = {
 };
 const create = jest.fn(async () => ({id:'new-po', poNumber:'PO-1'}));
 jest.unstable_mockModule('../db', () => ({db: {transaction: (run:(t: typeof tx)=>unknown) => run(tx)}}));
-jest.unstable_mockModule('../storage/accounting.repo', () => ({AccountingRepository: class { createPurchaseOrderInTransaction = create; }}));
+jest.unstable_mockModule('../storage/accounting.repo', () => ({AccountingRepository: class { createPurchaseOrderInTransaction = create; recordPurchaseOrderActivity = jest.fn(); }}));
 jest.unstable_mockModule('../services/customerPortalAccessService', () => ({isPortalCustomerIdentity: (user: typeof users.$inferSelect) => user.accountType === 'PORTAL_CUSTOMER'}));
 let applyVendorDocument: typeof import('../services/purchasing/vendorDocumentService').applyVendorDocument;
 beforeAll(async () => { ({applyVendorDocument} = await import('../services/purchasing/vendorDocumentService')); });

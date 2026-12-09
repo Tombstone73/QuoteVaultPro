@@ -7,10 +7,10 @@ import type {StaffOperationActor} from '../../operations';
 import {DrizzleAssistantRepository} from '../../storage/assistant.repo';
 
 /** Use with a real mounted native registry, its gateway, and the real execution routes in an isolated PG fixture. */
-export async function saveNativeGoFixture(app: Express, gateway: AssistantOperatorToolExecutor, actor: StaffOperationActor, operation: string, args: Record<string, unknown>) {
+export async function saveNativeGoFixture(app: Express, gateway: AssistantOperatorToolExecutor, actor: StaffOperationActor, operation: string, args: Record<string, unknown>, conversationId?: string) {
   const repo = new DrizzleAssistantRepository();
   const scope = {organizationId: actor.organizationId, userId: actor.userId};
-  const conversation = await repo.createConversation(scope);
+  const conversation = conversationId ? {id: conversationId} : await repo.createConversation(scope);
   const context = assistantContextEnvelopeSchema.parse({contextVersion: 'v1', route: '/', pageTitle: 'Staff', capturedAt: new Date().toISOString(), unsavedChanges: false});
   const correlationId = randomUUID(), goal = `Review ${operation}`;
   const staff = {...actor, permissions: [...actor.permissions], email: actor.email ?? null, ipAddress: null, userAgent: null};

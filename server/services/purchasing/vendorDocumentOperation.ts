@@ -9,7 +9,7 @@ import { AccountingRepository } from '../../storage/accounting.repo';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { db } from '../../db';
 import { defineStaffProtected, StaffOperationError, type StaffOperationActor, type StaffOperationRegistry, type StaffOperationTransaction } from '../../operations';
-import { readVendorDocumentIdentity, applyVendorDocument, type VendorDocumentInput } from './vendorDocumentService';
+import { findVendorDocumentCandidates, readVendorDocumentIdentity, applyVendorDocument, type VendorDocumentInput } from './vendorDocumentService';
 import { purchaseDraftWire } from './purchaseOrderOperations';
 
 const id = z.string().min(1).max(200);
@@ -41,17 +41,18 @@ export function registerVendorDocumentOperation(registry:StaffOperationRegistry,
     if (!vendor?.isActive) throw unavailable('Select an active vendor in this organization.');
     if (!i.invoiceRef && i.documentType!=='estimate') throw unavailable('A final vendor document requires a vendor reference.');
     const prior=await readVendorDocumentIdentity({organizationId:org,vendorId:i.vendorId,attachmentId:i.sourceId,sha256:original.sha256,invoiceRef:i.invoiceRef},q);
-    if (prior.status==='conflict') throw unavailable('Vendor invoice and original document identities conflict.');
+    if (prior.status==='conflict') throw unavailable(prior.reason);
     const target=i.target.kind==='draft'?{kind:'draft' as const,data:vendorDocumentDraftSchema.parse(i.target.data)}:i.target;
     if (target.kind==='draft' && (target.data.vendorId!==vendor.id || target.data.expectedTaxProvisional && i.documentType!=='order_confirmation')) throw unavailable('Draft terms and source document do not match.');
     const existing=target.kind==='existing' ? (await q.select({id:purchaseOrders.id,number:purchaseOrders.poNumber,version:purchaseOrders.version}).from(purchaseOrders).where(and(eq(purchaseOrders.organizationId,org),eq(purchaseOrders.vendorId,vendor.id),eq(purchaseOrders.id,target.purchaseOrderId))))[0] : null;
     if (target.kind==='existing' && (!existing || (prior.status==='duplicate' ? prior.purchaseOrderId!==existing.id : existing.version!==target.expectedVersion))) throw unavailable('The target purchase order is unavailable or has changed.');
-    // A same-vendor PO is a possible target, not a document identity match.
-    // Resolve exact duplicates above; never give them a create override.
-    const candidateQuery=q.select({id:purchaseOrders.id,number:purchaseOrders.poNumber}).from(purchaseOrders).where(and(eq(purchaseOrders.organizationId,org),eq(purchaseOrders.vendorId,vendor.id))).orderBy(purchaseOrders.id);
-    const candidates=target.kind==='draft' && prior.status==='new' ? await (separate?candidateQuery:candidateQuery.limit(1)) : [];
-    if (candidates.length && !separate && !(legacy && i.separateDraftConfirmed && !tx)) throw unavailable('This vendor already has purchase orders. Use purchase_orders.search to select one, or review purchase_orders.separate_vendor_draft with human confirmation.');
-    if (separate && (!candidates.length || target.kind!=='draft')) throw unavailable('A separate draft requires an existing vendor purchase order and a new document.');
+    const candidates = target.kind === 'draft' && prior.status === 'new'
+      ? await findVendorDocumentCandidates(q, org, target.data, i.invoiceRef, i.documentType) : [];
+    if (candidates.length && !separate && !(legacy && i.separateDraftConfirmed && !tx)) {
+      const [match] = candidates;
+      throw unavailable(`${match.number}: ${match.reason}. Use purchase_orders.search to select the PO or review purchase_orders.separate_vendor_draft with human confirmation.`);
+    }
+    if (separate && !candidates.length) throw unavailable('No matching purchase requires a separate draft. Use purchase_orders.apply_vendor_document.');
     const materialIds=Array.from(new Set([...(target.kind==='draft'?target.data.lineItems.flatMap(l=>l.materialId?[l.materialId]:[]):[]),...(i.reviewedMaterials??[]).map(m=>m.id)]));
     const terms=materialIds.length?await q.select({id:materials.id,name:materials.name,sku:materials.sku,vendorSku:materials.vendorSku,conversion:materials.inventoryUnitsPerPurchaseUnit,minimum:materials.minimumPurchaseQuantity,purchaseUnit:materials.vendorCostUnit,inventoryUnit:materials.inventoryUnit,preferredVendorId:materials.preferredVendorId}).from(materials).where(and(eq(materials.organizationId,org),eq(materials.isActive,true),inArray(materials.id,materialIds))).orderBy(materials.id):[];
     if (terms.length!==materialIds.length || i.reviewedMaterials?.some(m=>{const current=terms.find(t=>t.id===m.id);return !current||Object.entries(m).some(([k,v])=>current[k as keyof typeof current]!==v);})) throw unavailable('Material purchasing terms have changed.');
@@ -75,7 +76,7 @@ export function registerVendorDocumentOperation(registry:StaffOperationRegistry,
   for (const separate of [false,true]) {
     const mode=separate?'separate':'review';
     const preview=async(a:Actor,i:z.output<typeof input>,tx?:Tx,legacy=false)=>{const {details,save}=await prepare(a,i,separate,tx,legacy);if(tx&&!legacy)checked.set(tx,{key:mode+cacheKey(a,i),save});return {summary:(details.identity.status==='duplicate'?'Return the existing document link':i.target.kind==='draft'?'Create a tracking draft with this original':'Attach this original to the selected purchase order')+'. No issue, receipt or payment.',details,revision:details.source.sha256};};
-    registry.register(defineStaffProtected({id:separate?'purchase_orders.separate_vendor_draft':'purchase_orders.apply_vendor_document',version:separate?'1':'2',description:separate?'Create a separate tracking draft despite existing POs for the vendor. Requires human confirmation.':'Prepare GO review of a vendor original for draft or existing PO. Unknown tax: omit taxTotal. Payment/job link optional. Include materialId when an authorized catalog lookup verifies the selected material; omitting it creates a free-text line whose receipt does not update material stock.',
+    registry.register(defineStaffProtected({id:separate?'purchase_orders.separate_vendor_draft':'purchase_orders.apply_vendor_document',version:separate?'1':'2',description:separate?'Create a separate tracking draft when a possible duplicate was identified by matching purchase terms. Requires human confirmation.':'Prepare GO review of a vendor original for draft or existing PO. Unknown tax: omit taxTotal. Payment/job link optional. Include materialId when an authorized catalog lookup verifies the selected material; omitting it creates a free-text line whose receipt does not update material stock.',
      inputGuidance:{
        'target.data.lineItems[].quantityOrdered':'Positive decimal quantity with up to two fractional digits.',
        'target.data.lineItems[].materialId':'Use the ID from a verified purchase_orders.material_options result when linking a catalog material. A vendor SKU or description alone is not a catalog link. Omit only for an intentional free-text line.',

@@ -105,7 +105,13 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
     fields.push(row('Vendor', vendor || 'Not supplied'), row('Target', duplicate ? 'Previously linked purchase order' : separate ? 'New draft, separate from existing orders' : target?.kind === 'draft' ? 'New tracking draft' : readable(record(details.existing)?.number) || 'Existing purchase order'));
     if (target?.kind === 'draft' && draft?.issueDate) fields.push(row('Effective PO date',text(draft.issueDate)));
     const candidates = record(details.separateDraft)?.candidates;
-    if (separate && Array.isArray(candidates)) fields.push(row('Existing purchase orders', candidates.map(p => readable(record(p)?.number)).filter(Boolean).join(', ') || 'Numbers unavailable'));
+    if (separate && Array.isArray(candidates)) {
+      const matches = candidates.map(candidate => {
+        const po = record(candidate);
+        return [readable(po?.number), text(po?.reason)].filter(Boolean).join(' - ');
+      });
+      fields.push(row('Existing purchase orders', matches.filter(Boolean).join('; ') || 'Numbers unavailable'));
+    }
     const filename = text(record(details.source)?.fileName);
     const document = filename && !opaque.test(filename) && !/[\\/]/.test(filename) ? filename : '';
     if (document) fields.push(row('Original document', document));

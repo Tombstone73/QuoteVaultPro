@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { Client } from "@neondatabase/serverless";
 import { isPooledNeonDatabaseUrl } from "../lib/migrationRuntimeConfig";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -68,6 +69,49 @@ function conversationPredicate(scope: AssistantScope, conversationId: string) {
     eq(aiConversations.orgId, scope.organizationId),
     eq(aiConversations.userId, scope.userId),
   );
+}
+
+const documentDraftPlan = z.object({
+  action: z.literal('native.reviewed_operation'),
+  operation: z.enum(['purchase_orders.apply_vendor_document', 'purchase_orders.separate_vendor_draft']),
+  proposalId: z.string().uuid(),
+  supersedesProposalId: z.string().uuid().optional(),
+  snapshot: z.object({
+    revision: z.string().regex(/^[a-f0-9]{64}$/),
+    input: z.object({vendorId: z.string(), target: z.object({kind: z.literal('draft')})}),
+    preview: z.object({details: z.object({identity: z.object({status: z.literal('new')})})}),
+  }),
+});
+
+// Called under the same conversation lock as GO, before fingerprinting the new review.
+async function linkRevisedDocumentDrafts(tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  cards: AssistantStructuredCard[], scope: AssistantScope & {conversationId: string}) {
+  for (const card of cards) {
+    if (card.kind !== 'action_proposal' || !card.plan) continue;
+    const parsed = documentDraftPlan.safeParse(card.plan);
+    if (!parsed.success || parsed.data.supersedesProposalId) continue;
+    const {snapshot} = parsed.data;
+    const selector = {revision: snapshot.revision, input: snapshot.input, preview: snapshot.preview};
+    const [prior] = await tx.select({cards: aiMessages.structuredCards}).from(aiMessages).where(and(
+      eq(aiMessages.orgId, scope.organizationId), eq(aiMessages.conversationId, scope.conversationId),
+      eq(aiMessages.actorUserId, scope.userId), eq(aiMessages.role, 'assistant'),
+      sql`${aiMessages.structuredCards} @> ${JSON.stringify([{kind:'action_proposal', plan:{action:parsed.data.action, snapshot:selector}}])}::jsonb`,
+    )).orderBy(desc(aiMessages.sequence)).limit(1);
+    for (const previous of prior?.cards ?? []) {
+      if (previous.kind !== 'action_proposal') continue;
+      const parent = documentDraftPlan.safeParse(previous.plan);
+      if (!parent.success || parent.data.snapshot.revision !== snapshot.revision ||
+        parent.data.snapshot.input.vendorId !== snapshot.input.vendorId) continue;
+      const [existing] = await tx.select({status: aiExecutionPlans.status}).from(aiExecutionPlans).where(and(
+        eq(aiExecutionPlans.id, parent.data.proposalId), eq(aiExecutionPlans.orgId, scope.organizationId),
+        eq(aiExecutionPlans.userId, scope.userId), eq(aiExecutionPlans.conversationId, scope.conversationId),
+      ));
+      if (!existing || ['preview_ready','awaiting_confirmation'].includes(existing.status)) {
+        card.plan = {...card.plan, supersedesProposalId: parent.data.proposalId};
+      }
+      break;
+    }
+  }
 }
 
 // Dedicated sessions never borrow from the application pool. Cap even the
@@ -338,7 +382,9 @@ export class DrizzleAssistantRepository implements AssistantRepository {
         })
         .returning();
       persistenceStage = "insert_assistant_message";
-      const cards = bindNativeReviewCards(input.structuredCards ?? [], { ...input, turnId: turn.id });
+      const proposals = (input.structuredCards ?? []).map(card => ({...card}));
+      await linkRevisedDocumentDrafts(tx, proposals, input);
+      const cards = bindNativeReviewCards(proposals, { ...input, turnId: turn.id });
       const review = cards.find(card => card.kind === 'action_proposal' && card.plan?.action === 'native.reviewed_operation');
       const [assistantMessage] = await tx
         .insert(aiMessages)

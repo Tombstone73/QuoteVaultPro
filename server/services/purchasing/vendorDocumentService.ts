@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, ne, notExists, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { vendorDocumentDraftSchema, materials, purchaseOrders, purchaseOrderVendorDocuments as docs, userOrganizations, users, vendors, type VendorDocumentDraft } from '@shared/schema';
+import { vendorDocumentDraftSchema, materials, purchaseOrders, purchaseOrderLineItems as lines, purchaseOrderVendorDocuments as docs, userOrganizations, users, vendors, type VendorDocumentDraft } from '@shared/schema';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { reviewedPurchaseMaterialSchema } from '@shared/vendorDocumentReview';
 import { normalizeMaterialUnit } from '@shared/materialUnits';
@@ -18,7 +18,7 @@ type Identity = z.infer<typeof identitySchema>;
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export type VendorDocumentTransaction = Tx;
 type Link = { purchaseOrderId: string; poNumber: string; documentId: string };
-type IdentityResult = {status: 'new' | 'conflict'} | ({status: 'duplicate'} & Link);
+type IdentityResult = {status: 'new'} | {status: 'conflict'; reason: string} | ({status: 'duplicate'} & Link);
 export type VendorDocumentTarget = {kind: 'existing'; purchaseOrderId: string; expectedVersion: number} | {kind: 'draft'; data: VendorDocumentDraft};
 export type VendorDocumentInput = Pick<Identity, 'organizationId'|'vendorId'|'invoiceRef'> & {
   documentType?: 'estimate'|'order_confirmation'|'final'; documentDate?: string|null;
@@ -45,13 +45,46 @@ async function lookup(executor: Tx | typeof db, i: Identity, invoiceKey: string|
       invoiceKey === null ? undefined : and(eq(docs.vendorId, i.vendorId), eq(docs.invoiceKey, invoiceKey)))));
   if (!rows.length) return {status: 'new'};
   const [row] = rows;
-  if (rows.length !== 1 || row.vendorId !== i.vendorId || row.invoiceKey !== invoiceKey || row.sha256 !== i.sha256) return {status: 'conflict'};
+  if (rows.length !== 1 || row.vendorId !== i.vendorId || row.invoiceKey !== invoiceKey || row.sha256 !== i.sha256) {
+    const sameRef = rows.find(r => invoiceKey !== null && r.vendorId === i.vendorId && r.invoiceKey === invoiceKey);
+    return {status: 'conflict', reason: sameRef
+      ? `Vendor reference ${i.invoiceRef} already belongs to ${sameRef.poNumber} with a conflicting original.`
+      : 'This original document is already linked with different vendor or reference details.'};
+  }
   return {status: 'duplicate', documentId: row.documentId, purchaseOrderId: row.purchaseOrderId, poNumber: row.poNumber};
 }
 
 export function readVendorDocumentIdentity(input: Identity, executor: Tx | typeof db = db) {
   const i = identitySchema.parse(input);
   return lookup(executor, i, normalizedInvoiceKey(i.invoiceRef));
+}
+
+// A reference from another document type (e.g. invoice versus confirmation)
+// cannot rule out the same purchase. With incomplete identity, compare actual line terms.
+export async function findVendorDocumentCandidates(q: Tx | typeof db, organizationId: string, draft: VendorDocumentDraft,
+  invoiceRef: string | null, documentType: VendorDocumentInput['documentType']) {
+  const key = normalizedInvoiceKey(invoiceRef);
+  const noContraryReference = key && documentType ? notExists(q.select({id: docs.id}).from(docs).where(and(
+    eq(docs.organizationId, organizationId), eq(docs.purchaseOrderId, purchaseOrders.id),
+    eq(docs.vendorId, draft.vendorId), eq(docs.documentType, documentType), ne(docs.invoiceKey, key),
+  ))) : undefined;
+  const matches = draft.lineItems.map(line => and(
+    eq(lines.quantityOrdered, line.quantityOrdered), eq(lines.unitCost, line.unitCost),
+    or(line.materialId ? eq(lines.materialId, line.materialId) : undefined,
+      line.vendorSku ? sql`lower(trim(${lines.vendorSku})) = lower(trim(${line.vendorSku}::text))` : undefined,
+      sql`lower(trim(${lines.description})) = lower(trim(${line.description}::text))`),
+  ));
+  const rows = await q.select({id: purchaseOrders.id, number: purchaseOrders.poNumber, description: lines.description,
+    quantity: lines.quantityOrdered, cost: lines.unitCost}).from(purchaseOrders)
+    .innerJoin(lines, eq(lines.purchaseOrderId, purchaseOrders.id))
+    .where(and(eq(purchaseOrders.organizationId, organizationId), eq(purchaseOrders.vendorId, draft.vendorId), noContraryReference, or(...matches)))
+    .orderBy(purchaseOrders.id, lines.position, lines.id);
+  const candidates = new Map<string, {id: string; number: string; reason: string}>();
+  for (const row of rows) {
+    if (!candidates.has(row.id)) candidates.set(row.id, {id: row.id, number: row.number,
+      reason: `Matching line: ${row.description}, ${row.quantity} at $${row.cost} each`});
+  }
+  return Array.from(candidates.values());
 }
 
 export function listVendorDocuments(organizationId: string, purchaseOrderId: string) {
@@ -122,7 +155,7 @@ export async function applyVendorDocument(input: VendorDocumentInput, preconditi
     })) throw conflict('Material purchasing terms no longer match the review.');
     if (precondition) await precondition(tx);
     const prior = await lookup(tx, i, invoiceKey);
-    if (prior.status === 'conflict') throw conflict('Vendor invoice and original document identities conflict.');
+    if (prior.status === 'conflict') throw conflict(prior.reason);
     if (prior.status === 'duplicate') {
       if (existing && prior.purchaseOrderId !== existing.purchaseOrderId) throw conflict('Document already belongs to another purchase order.');
       return {outcome: 'duplicate', purchaseOrderId: prior.purchaseOrderId, poNumber: prior.poNumber, documentId: prior.documentId};
@@ -135,9 +168,8 @@ export async function applyVendorDocument(input: VendorDocumentInput, preconditi
       po = row;
     } else {
       if (!separateDraft) {
-        const [candidate] = await tx.select({id: purchaseOrders.id}).from(purchaseOrders)
-          .where(and(eq(purchaseOrders.organizationId, i.organizationId), eq(purchaseOrders.vendorId, i.vendorId))).limit(1);
-        if (candidate) throw conflict('An existing vendor PO may represent this purchase. Choose the PO or confirm a separate new draft.');
+        const [candidate] = await findVendorDocumentCandidates(tx, i.organizationId, draft!, i.invoiceRef, documentType);
+        if (candidate) throw conflict(`An existing vendor PO may represent this purchase. ${candidate.number}: ${candidate.reason}. Choose the PO or confirm a separate new draft.`);
       }
       po = await new AccountingRepository().createPurchaseOrderInTransaction(tx, i.organizationId, {...draft!, createdByUserId: userId}, {userId});
     }

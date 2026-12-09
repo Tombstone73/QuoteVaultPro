@@ -6,6 +6,7 @@ import { mkdtemp,writeFile,rm } from 'node:fs/promises';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import { DrizzleAssistantRepository } from '../storage/assistant.repo';
+import { presentNativeReview } from '@shared/nativeReviewPresentation';
 import { assistantContextEnvelopeSchema } from '@shared/assistantContracts';
 import { storageProviderConfigs,fileRecords,storagePlacements,aiMessageAttachments } from '@shared/schema';
 import express from "express";
@@ -128,14 +129,68 @@ test('document-backed preview derives a same-unit conversion and keeps the origi
   const receive = await dispatchNativeGoFixture(api,gateway,staff,'purchase_orders.receive',{purchaseOrderId:po.id,
     body:{expectedVersion:issued.version,items:[{lineItemId:savedLine.id,quantityToReceive:'3'}]}});
   await checkCompletion(receive.plan,(await receive.go().expect(200)).body.data.result,'Received 3 sheets against');
+  // The received confirmation remains in vendor history while a different purchase
+  // goes through ordinary GO. A correction replaces the first unexecuted review.
+  const vinyl = await db.insert(materials).values(['Vinyl A','Vinyl B'].map((name, index) => ({
+    organizationId:org, name, sku:randomUUID(), vendorSku:index===0?'BL-PP541507030':'IM2201-54', type:'roll' as const,
+    inventoryUnit:'linear_foot', inventoryUnitsPerPurchaseUnit:'150', vendorCostUnit:index===0?'each':'roll', costPerUnit:'1', stockQuantity:'0',
+  }))).returning();
+  const vinylPdf = await PDFDocument.create();
+  vinylPdf.addPage().drawText('Confirmation 36374766 - Vinyl A and Vinyl B');
+  const vinylBytes = Buffer.from(await vinylPdf.save());
+  const staged = (await request(api).post(endpoint+'/vendor-documents/stage').attach('file',vinylBytes,{filename:'vinyl.pdf',contentType:'application/pdf'}).expect(200)).body.data;
+  const operation = 'purchase_orders.apply_vendor_document';
+  const draftInput = {...input, sourceId:staged.sourceId, invoiceRef:'36374766',
+    target:{kind:'draft',data:{...input.target.data,lineItems:vinyl.map((m,index)=>({
+      materialId:m.id,description:m.name,vendorSku:m.vendorSku,quantityOrdered:index===0?'2':'3',unitCost:index===0?'238.00':'163.98',
+    }))}}};
+  const originalReview = await dispatchNativeGoFixture(api,gateway,staff,operation,draftInput);
+  const corrected = {...draftInput,target:{...draftInput.target,data:{...draftInput.target.data,issueDate:'2026-12-01'}}};
+  const current = await dispatchNativeGoFixture(api,gateway,staff,operation,corrected,originalReview.plan.conversationId);
+  expect(current.turn.assistantMessage.structuredCards).toContainEqual(expect.objectContaining({plan:expect.objectContaining({
+    supersedesProposalId:originalReview.plan.id, snapshot:expect.objectContaining({preview:expect.objectContaining({
+      details:expect.objectContaining({separateDraft:{required:false,candidates:[],candidateCount:0},
+        accounting:expect.objectContaining({subtotal:'967.94'}),source:expect.objectContaining({attachmentId:staged.sourceId})}),
+    })}),
+  })}));
+  await originalReview.prepare().expect(409);
+  await originalReview.go().expect(409);
+  expect(await db.select().from(purchaseOrders).where(eq(purchaseOrders.vendorId,vendor.id))).toHaveLength(1);
+  await current.go().expect(200);
+  await current.go().expect(200);
+  const [attached] = await db.select().from(purchaseOrderVendorDocuments).where(eq(purchaseOrderVendorDocuments.attachmentId,staged.sourceId));
+  expect(attached.originalBytes).toEqual(vinylBytes);
+  const [saved] = await db.select().from(purchaseOrders).where(eq(purchaseOrders.id,attached.purchaseOrderId));
+  expect(saved.issueDate.toISOString().slice(0,10)).toBe('2026-12-01');
+  const items = await db.select().from(purchaseOrderLineItems).where(eq(purchaseOrderLineItems.purchaseOrderId,saved.id)).orderBy(purchaseOrderLineItems.position);
+  expect(items).toMatchObject([
+    {materialId:vinyl[0].id,vendorSku:'BL-PP541507030',quantityOrdered:'2.00',unitCost:'238.0000',purchaseUnit:'each'},
+    {materialId:vinyl[1].id,vendorSku:'IM2201-54',quantityOrdered:'3.00',unitCost:'163.9800',purchaseUnit:'roll'},
+  ]);
+  expect((await registry.preview(operation,staff,corrected)).preview.details).toMatchObject({identity:{status:'duplicate',purchaseOrderId:saved.id}});
+
+  const duplicate = await request(api).post(endpoint+'/vendor-documents').send(corrected).expect(200);
+  expect(duplicate.body.data).toMatchObject({outcome:'duplicate',purchaseOrderId:saved.id});
+  // Without comparable references, matching line identity, quantity and price warrant review.
+  const extra = (await request(api).post(endpoint+'/vendor-documents/stage').attach('file',Buffer.from('Estimate'),{filename:'estimate.txt',contentType:'text/plain'}).expect(200)).body.data;
+  await expect(registry.preview(operation,staff,{...corrected,sourceId:extra.sourceId})).rejects.toThrow(/36374766.*conflicting original/);
+  const distinct = await registry.preview(operation,staff,{...corrected,sourceId:extra.sourceId,invoiceRef:'ANOTHER-CONFIRMATION'});
+  expect(distinct.preview.details).toMatchObject({separateDraft:{required:false,candidates:[]}});
+  const estimate = {...corrected,invoiceRef:null,documentType:'estimate',sourceId:extra.sourceId};
+  await expect(registry.preview(operation,staff,estimate)).rejects.toThrow(/Matching line: Vinyl/);
+  const possible = await registry.preview('purchase_orders.separate_vendor_draft',staff,estimate);
+  expect(presentNativeReview('purchase_orders.separate_vendor_draft',possible)?.fields).toContainEqual({label:'Existing purchase orders',value:expect.stringContaining(saved.poNumber+' - Matching line: Vinyl')});
+  expect(possible.preview.details).toMatchObject({separateDraft:{candidateCount:1,candidates:[{number:saved.poNumber,reason:expect.stringContaining('Vinyl')}] }});
+  expect(await db.select().from(purchaseOrders).where(eq(purchaseOrders.vendorId,vendor.id))).toHaveLength(2);
+
 });
 test('mounted draft preview is inert and canonical GO saves exactly one tracking PO', async () => {
   const api = express(); api.use(express.json());
   const identity:express.RequestHandler = (req,_res,next) => {Object.assign(req,{user:{id:actor,accountType:'INTERNAL_USER',role:'admin'},organizationId:org,orgRole:'owner'}); next();};
   const middleware = {isAuthenticated:identity,tenantContext:identity,isAdminOrOwner:identity};
   registerProcurementRoutes(api,middleware); registerAssistantExecutionRoutes(api,middleware);
-  await db.insert(userOrganizations).values({organizationId:org,userId:actor,role:'owner'});
-  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
+  await db.insert(userOrganizations).values({organizationId:org,userId:actor,role:'owner'}).onConflictDoNothing();
+  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true}).onConflictDoNothing();
   const staff = {organizationId:org,userId:actor,organizationRole:'owner',permissions:['assistant.internal_staff']};
   const registry = staffOperationsFor(api);
   const gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
@@ -177,6 +232,7 @@ test('mounted draft preview is inert and canonical GO saves exactly one tracking
   const choiceRead=await registry.readWithReceipt('purchase_orders.material_options',staff,{search:material.sku});
   expect(choiceRead.data).toMatchObject({materials:choices});await registry.verifyReadReceipt('purchase_orders.material_options',staff,choiceRead.receipt);
   const review = {sourceId:old.sourceId,vendorId,invoiceRef:randomUUID(),documentType:'final',target:{kind:'draft',data:{...draft([{...line('Ten pack','2.50','20.0123'),materialId:choices[0].id},line('Handling','1','3.70')]),shippingTotal:'0.00'}}};
+  await create(draft([line('Handling','1','3.70')]));
   const operation='purchase_orders.separate_vendor_draft',human={humanChallenge:'CREATE SEPARATE DRAFT'};
   const obsolete=await dispatchNativeGoFixture(api,gateway,staff,operation,review);
   const current=(await upload(bytes)).body.data;
