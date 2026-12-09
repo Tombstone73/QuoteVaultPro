@@ -17,7 +17,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { db } from "../db";
 import { directPrintJobs, listSettings, localBridgeAgents, orders, printerProfiles } from "@shared/schema";
 import { TRAVELER_PRINTER_PREFERENCE_LIST_KEY, travelerPrinterPreferenceSchema } from "@shared/travelerPrinterPreferences";
-import { publishPrintAgentWake } from "../services/printAgentWake";
+import { scheduleDirectPrintWake } from "../services/scheduleDirectPrintWake";
+import { withOperationalEventScope } from "../services/operationalDependencyEvents";
 import { canonicalFulfillmentOperations } from "../services/fulfillment/canonicalFulfillmentOperations";
 import type { PickupTravelerPrintContext } from "@shared/productionTicket";
 import { supportsProfileTestAgent, supportsQuickNoteAgent, supportsShippingDocumentAgent, supportsUpsLabelAgent } from "../lib/directPrintAgentCapabilities";
@@ -208,8 +209,7 @@ export function registerPrinterProfileRoutes(
       const job = created ?? (await tx.select().from(directPrintJobs).where(and(eq(directPrintJobs.organizationId, actor.organizationId), eq(directPrintJobs.requestKey, input.requestKey))).limit(1))[0];
       const context = job?.printContext as typeof printContext | null;
       if (!job || job.documentType !== 'quick_note' || job.createdByUserId !== actor.userId || job.destinationId !== destination.id || job.agentId !== agentId || job.copies !== input.copies || context?.headline !== printContext.headline || context.body !== printContext.body) throw Object.assign(new StaffOperationError(409, 'This key belongs to another print request.'), { code: 'QUICK_NOTE_IDEMPOTENCY_CONFLICT' });
-      // The agent polls its durable queue. Never wake a workstation before the review transaction commits.
-      return { id: job.id, status: job.status, destination: destination.displayName, duplicate: !created, durablyQueued: true, wake: { status: 'not_published', attempts: 0 } };
+      return { id: job.id, status: job.status, destination: destination.displayName, duplicate: !created, durablyQueued: true, wake: scheduleDirectPrintWake(job) };
     },
   }));
 
@@ -235,7 +235,7 @@ export function registerPrinterProfileRoutes(
     try {
       if (!assertDirectPrintStaff(req,res)) return;
       const requestKey = printRequestKey(req);
-      const job = await db.transaction(tx => operations.execute('printing.ticket.queue', staffActorFromRequest(req), { ...req.body, jobId:req.params.jobId, requestKey }, tx), { isolationLevel:'repeatable read' }) as {duplicate:boolean};
+      const job = await withOperationalEventScope(() => db.transaction(tx => operations.execute('printing.ticket.queue', staffActorFromRequest(req), { ...req.body, jobId:req.params.jobId, requestKey }, tx), { isolationLevel:'repeatable read' })) as {duplicate:boolean};
       return res.status(job.duplicate ? 200 : 202).json({success:true,data:job});
     } catch(error) { return sendError(res,error,'Could not submit print job'); }
   });
@@ -255,7 +255,7 @@ export function registerPrinterProfileRoutes(
     try {
       if (!assertDirectPrintStaff(req,res)) return;
       const requestKey = printRequestKey(req);
-      const job = await db.transaction(tx => operations.execute('printing.item_tag.queue', staffActorFromRequest(req), { ...req.body, orderId:req.params.orderId, requestKey }, tx), { isolationLevel:'repeatable read' }) as {duplicate:boolean};
+      const job = await withOperationalEventScope(() => db.transaction(tx => operations.execute('printing.item_tag.queue', staffActorFromRequest(req), { ...req.body, orderId:req.params.orderId, requestKey }, tx), { isolationLevel:'repeatable read' })) as {duplicate:boolean};
       return res.status(job.duplicate ? 200 : 202).json({success:true,data:job});
     } catch(error) { return sendError(res,error,'Could not submit print job'); }
   });
@@ -303,7 +303,7 @@ export function registerPrinterProfileRoutes(
     try {
       if (!assertDirectPrintStaff(req,res)) return;
       const requestKey = printRequestKey(req);
-      const job = await db.transaction(tx => operations.execute('printing.shipping.document', staffActorFromRequest(req), { shipmentId:req.params.shipmentId, request:{...req.body, requestKey}, requestKey }, tx), { isolationLevel:'repeatable read' }) as {duplicate:boolean};
+      const job = await withOperationalEventScope(() => db.transaction(tx => operations.execute('printing.shipping.document', staffActorFromRequest(req), { shipmentId:req.params.shipmentId, request:{...req.body, requestKey}, requestKey }, tx), { isolationLevel:'repeatable read' })) as {duplicate:boolean};
       return res.status(job.duplicate ? 200 : 202).json({success:true,data:job});
     } catch(error) { return sendError(res,error,'Could not submit print job'); }
   });
@@ -312,7 +312,7 @@ export function registerPrinterProfileRoutes(
     try {
       if (!assertDirectPrintStaff(req,res)) return;
       const requestKey = printRequestKey(req);
-      const job = await db.transaction(tx => operations.execute('printing.shipping.ups_label', staffActorFromRequest(req), { ...req.body,...req.params, requestKey }, tx), { isolationLevel:'repeatable read' }) as {duplicate:boolean};
+      const job = await withOperationalEventScope(() => db.transaction(tx => operations.execute('printing.shipping.ups_label', staffActorFromRequest(req), { ...req.body,...req.params, requestKey }, tx), { isolationLevel:'repeatable read' })) as {duplicate:boolean};
       return res.status(job.duplicate ? 200 : 202).json({success:true,data:job});
     } catch(error) { return sendError(res,error,'Could not submit print job'); }
   });
@@ -398,7 +398,7 @@ export function registerPrinterProfileRoutes(
     try {
       if (!assertDirectPrintStaff(req,res)) return;
       const requestKey = printRequestKey(req);
-      const job = await db.transaction(tx => operations.execute('printing.traveler.direct_job', staffActorFromRequest(req), { ...req.body, orderId:req.params.orderId, requestKey }, tx), { isolationLevel:'repeatable read' }) as {duplicate:boolean};
+      const job = await withOperationalEventScope(() => db.transaction(tx => operations.execute('printing.traveler.direct_job', staffActorFromRequest(req), { ...req.body, orderId:req.params.orderId, requestKey }, tx), { isolationLevel:'repeatable read' })) as {duplicate:boolean};
       return res.status(job.duplicate ? 200 : 202).json({success:true,data:job});
     } catch(error) { return sendError(res,error,'Could not submit print job'); }
   });
@@ -435,7 +435,7 @@ export function registerPrinterProfileRoutes(
       const header = req.header('Idempotency-Key');
       if (header && req.body?.requestKey && header !== req.body.requestKey) throw new StaffOperationError(400, 'Print request keys must match');
       const actor = staffActorFromRequest(req);
-      const job = await db.transaction(tx => operations.execute(noteId, actor, { ...req.body, requestKey: header ?? req.body?.requestKey }, tx)) as { duplicate: boolean };
+      const job = await withOperationalEventScope(() => db.transaction(tx => operations.execute(noteId, actor, { ...req.body, requestKey: header ?? req.body?.requestKey }, tx))) as { duplicate: boolean };
       return res.status(job.duplicate ? 200 : 202).json({ success: true, data: job });
     } catch (error) { return sendError(res, error, "Failed to queue Quick Note print"); }
   });
@@ -447,7 +447,7 @@ export function registerPrinterProfileRoutes(
     try {
       if (!assertDirectPrintStaff(req,res)) return;
       const requestKey = printRequestKey(req);
-      const job = await db.transaction(tx => operations.execute('printing.traveler.pickup_job', staffActorFromRequest(req), { request:{ ...req.body, orderId:req.params.orderId, requestKey },requestKey }, tx), { isolationLevel:'repeatable read' }) as {duplicate:boolean};
+      const job = await withOperationalEventScope(() => db.transaction(tx => operations.execute('printing.traveler.pickup_job', staffActorFromRequest(req), { request:{ ...req.body, orderId:req.params.orderId, requestKey },requestKey }, tx), { isolationLevel:'repeatable read' })) as {duplicate:boolean};
       return res.status(job.duplicate ? 200 : 202).json({success:true,data:job});
     } catch(error) { return sendError(res,error,'Could not submit print job'); }
   });
@@ -464,7 +464,7 @@ export function registerPrinterProfileRoutes(
     try {
       if (!assertDirectPrintStaff(req,res)) return;
       const requestKey = printRequestKey(req);
-      const job = await db.transaction(tx => operations.execute('printing.profiles.test_job', staffActorFromRequest(req), { profileId:req.params.id, requestKey }, tx), { isolationLevel:'repeatable read' }) as {duplicate:boolean};
+      const job = await withOperationalEventScope(() => db.transaction(tx => operations.execute('printing.profiles.test_job', staffActorFromRequest(req), { profileId:req.params.id, requestKey }, tx), { isolationLevel:'repeatable read' })) as {duplicate:boolean};
       return res.status(job.duplicate ? 200 : 202).json({success:true,data:job});
     } catch(error) { return sendError(res,error,'Could not submit print job'); }
   });

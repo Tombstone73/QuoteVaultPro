@@ -124,7 +124,8 @@ test("admin can reassign a Traveler profile to the newly paired agent on the sam
     .send({ destinationId: "printer", copies: 1 });
   expect(queued.status).toBe(202);
   expect(writes[0]).toMatchObject({ table: "direct_print_jobs", value: { agentId: "new-agent", destinationId: "printer", orderId: "order" } });
-  expect(wake).not.toHaveBeenCalled();
+  expect(wake).toHaveBeenCalledTimes(1);
+  expect(wake).toHaveBeenCalledWith(newTokenHash);
 });
 
 test.each([
@@ -208,7 +209,8 @@ test('profile test queues only a saved, tenant-bound job and requires the matchi
   expect(writes).toHaveLength(1);
   expect(writes[0].value).toMatchObject({ orderId: null, documentType: 'profile_test', copies: 1,
     printContext: { mediaKind: 'label' }, destinationId: 'printer', agentId: 'agent' });
-  expect(wake).not.toHaveBeenCalled();
+  expect(wake).toHaveBeenCalledTimes(1);
+  expect(wake).toHaveBeenCalledWith(agent.tokenHash);
   expect((await supertest(app).get('/api/printer-profiles/printer/test-print/job').set('x-staff', 'yes').set('x-org', 'foreign')).status).toBe(404);
   expect((await supertest(app).get('/api/local-bridge/direct-print/jobs/job/document').set('Authorization', 'Bearer bearer')).status).toBe(404);
   const claim = await supertest(app).post('/api/local-bridge/direct-print/jobs/job/claim').set('Authorization', 'Bearer bearer').send({});
@@ -221,7 +223,8 @@ test('profile test queues only a saved, tenant-bound job and requires the matchi
 test("one full package ticket set creates one frozen print job and no business writes", async () => {
   const response = await enqueue(); expect(response.status).toBe(202);
   expect(writes).toHaveLength(1); expect(writes[0]).toMatchObject({ table: "direct_print_jobs", value: { documentType: "package_ticket", copies: 2, printContext: { shipmentId: "shipment", packageId: null, source: frozenSource } } });
-  expect(wake).not.toHaveBeenCalled();
+  expect(wake).toHaveBeenCalledTimes(1);
+  expect(wake).toHaveBeenCalledWith(rows.local_bridge_agents[0].tokenHash);
 });
 test('UPS label reprint queues only the existing purchased image and blocks canceled labels', async () => {
   rows.printer_profiles[0].printerType = 'shipping_label';
@@ -255,12 +258,14 @@ test.each(['test', 'unknown'])('UPS %s label cannot be queued for direct print',
   expect(result.status).toBe(409);
   expect(writes).toHaveLength(0);
 });
-test("stable replay ignores edited live drafts and never wakes or spools another job", async () => {
+test("stable replay keeps the frozen job and wakes its original agent", async () => {
   await enqueue(); source.mockImplementation(async () => { throw new Error("Live source changed"); });
   rows.direct_print_jobs[0].agentId = "original-agent";
   rows.local_bridge_agents.push({ id: "original-agent", organizationId: "org", status: "active", tokenHash: "original-hash" });
   const replay = await enqueue(); expect(replay.status).toBe(200); expect(replay.body.data.duplicate).toBe(true);
-  expect(source).toHaveBeenCalledTimes(1); expect(writes).toHaveLength(1); expect(wake).not.toHaveBeenCalled();
+  expect(source).toHaveBeenCalledTimes(1); expect(writes).toHaveLength(1);
+  expect(wake).toHaveBeenCalledTimes(2);
+  expect(wake).toHaveBeenLastCalledWith("original-hash");
 });
 test.each([{ copies: 3 }, { documentType: "packing_slip" }, { printerProfileId: "other" }, { packageId: "package-a" }])("reused key rejects changed semantics %j", async (change) => {
   await enqueue(); expect((await enqueue({ ...payload, ...change } as any)).status).toBe(409); expect(writes).toHaveLength(1);
