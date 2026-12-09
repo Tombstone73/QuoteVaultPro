@@ -9,7 +9,7 @@ import {
   type AssistantTurnRequest,
 } from "@shared/assistantContracts";
 import type { AssistantOperatorEvidence } from "@shared/assistantOperatorEvidence";
-import { summarizeSavedNativeProposal } from '@shared/nativeReviewPresentation';
+import { presentNativeReview, summarizeSavedNativeProposal } from '@shared/nativeReviewPresentation';
 import { createHash } from "node:crypto";
 import { createCleanCapabilityGateway } from "./cleanCapabilityGateway";
 import { verifyNativeHistory, type ReviewExecutionLookup } from './nativeHistoryAuthority';
@@ -462,6 +462,26 @@ export class AssistantService {
       ? {...m,historyWithheld:true as const,structuredCards:[],attachments:[],cleanEvidence:undefined} : m))} : conversation;
   }
 
+  private async latestMaterialReview(conversation: AssistantConversationDetailRecord, scope: AssistantScope, visible: Set<string>) {
+    for (const message of [...conversation.messages].reverse()) {
+      if (!visible.has(message.id) || message.cleanEvidence?.version !== 3 || !message.turnId) continue;
+      const raw = message.structuredCards?.map(card => assistantStructuredCardSchema.safeParse(card))
+        .find(card => card.success && card.data.kind === 'action_proposal');
+      if (!raw?.success || raw.data.kind !== 'action_proposal') continue;
+      if (raw.data.plan?.operation !== 'materials.create') return null;
+      const key = {...scope, conversationId:conversation.id, turnId:message.turnId};
+      const plan = readNativeReview(raw.data.plan, key);
+      const review = presentNativeReview(plan.operation, plan.snapshot);
+      if (!review) return null;
+      const execution = await this.repo.getNativeReviewExecution?.({...key, proposalId:plan.proposalId});
+      const status = execution?.status === 'awaiting_confirmation' && execution.expiresAt && new Date(execution.expiresAt).getTime() <= Date.now()
+        ? 'expired' : execution?.status ?? 'prepared';
+      return {toolName:'materials.create.saved_review', capturedAt:new Date().toISOString(),
+        data:{status, title:review.title, fields:review.fields, effects:review.effects}};
+    }
+    return null;
+  }
+
   private async createModelDrivenTurn(input: { scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal }, conversation: AssistantConversationDetailRecord, toolsEnabled: boolean) {
     const { scope, actor, request, conversationId, correlationId, signal } = input;
     const authority = createHash('sha256').update(JSON.stringify([scope.organizationId, actor.userId, actor.organizationRole ?? null, Array.from(new Set(actor.permissions)).sort()])).digest('hex');
@@ -492,13 +512,22 @@ export class AssistantService {
     const sourceChanged = lastEvidence && JSON.stringify([...attachmentIds].sort()) !== JSON.stringify([...lastEvidence.attachmentIds].sort());
     const retainedHistory = salesOrderInProgress ? history : sourceChanged ? [] : documents.history;
     evidence.historyDependencies = retainedHistory.length ? Array.from(dependencies) : [];
+    const staffSuppliedUrls = new Set<string>();
+    for (const staffText of [...retainedHistory.filter(m => m.role === 'user').map(m => m.content), request.message]) {
+      for (const match of staffText.match(/https?:\/\/[^\s<>"']+/gi) ?? []) {
+        const url = match.replace(/[.,;!?]+$/, '').replace(/\)$/, value => match.includes('(') ? value : '');
+        if (url.length <= 2000) staffSuppliedUrls.add(url);
+      }
+    }
+    const savedReview = !selectedAttachmentId && !sourceChanged
+      ? await this.latestMaterialReview(conversation, scope, dependencies) : null;
     const run = await runtime.run({ goal: request.message, taskId: correlationId, signal,
       ...(selectedAttachmentId && {initialCalls:[{toolName:'application.dispatch',arguments:{operation:'attachments.inspect',arguments:{attachmentId:selectedAttachmentId}}}]}),
       conversationMessages: retainedHistory, initialWorkingSummary: null,
        trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context, readOnly: Boolean(selectedAttachmentId),
         priorReplyUnavailable: conversation.messages.some(message=>message.role==='assistant' && message.historyWithheld),
-        correlationId, goal: request.message, activeAttachmentIds: attachmentIds,
-        task: { id: conversationId, domain: null, canonicalProductIntentProposalId: null, entityReferences: [] } } });
+        correlationId, goal: request.message, activeAttachmentIds: attachmentIds, staffSuppliedUrls: Array.from(staffSuppliedUrls),
+        task: { id: conversationId, domain: null, canonicalProductIntentProposalId: null, entityReferences: [], trustedObservations: savedReview ? [savedReview] : [] } } });
     signal?.throwIfAborted();
     const cards = run.observations.flatMap(observation => observation.presentation?.cards ?? []);
     for (const observation of run.observations) {

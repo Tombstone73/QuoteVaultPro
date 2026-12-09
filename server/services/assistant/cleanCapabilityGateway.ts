@@ -7,6 +7,10 @@ import { makeNativeOperationCard } from './execution/nativeOperationReview';
 import { releasedObservation } from './operatorAnalysisWorkspace';
 import { documentImages, type WithDocumentImages } from '../ai/documentImages';
 
+import { createPublicWebResearchTools } from './publicWebResearch';
+
+const openPage = createPublicWebResearchTools().find(tool => tool.name === 'web.open')!;
+const openDescriptor = {name:openPage.name, description:'Read a public URL supplied by staff. Returns bounded unauthenticated page content or the specific access limitation.', inputSchema:openPage.inputSchema};
 const name = z.string().min(1).max(120);
 const discover = z.object({ query: z.string().max(120).optional(), offset: z.number().int().min(0).max(10000).optional(), limit: z.number().int().min(1).max(30).optional() }).strict();
 const inspect = z.object({ operation: name }).strict();
@@ -52,11 +56,18 @@ export function createCleanCapabilityGateway(options: {
     listAuthorized,
     initialCatalog: async context => context.scope.userId === context.actor.userId && context.permissions.includes('assistant.internal_staff') && options.staffOperations
       ? options.staffOperations.modelCatalog(staffActor(context)) : [],
-    catalog: () => doors,
+    catalog: context => context?.staffSuppliedUrls?.length && !context.readOnly && context.actor.userId === context.scope.userId && context.permissions.includes('assistant.internal_staff')
+      ? [...doors, openDescriptor] : doors,
     async execute({ toolName, arguments: args, context }) {
       const rejected = { toolName, status: 'rejected' as const, warning: 'The operation is unavailable or the gateway arguments are invalid.' };
       const success = (data: Record<string, unknown>) => ({ toolName, status: 'succeeded' as const, result: { status: 'succeeded' as const, data } });
       if (!context.scope.userId || context.actor.userId !== context.scope.userId || !context.permissions.includes('assistant.internal_staff')) return { toolName, status: 'permission_denied' };
+      if (toolName === openPage.name) {
+        if (context.readOnly || typeof args.url !== 'string' || !context.staffSuppliedUrls?.includes(args.url)) {
+          return {toolName,status:'rejected',warning:'Only a public URL supplied by staff in this conversation can be opened.'};
+        }
+        return {toolName, ...await openPage.execute({arguments:args, context})};
+      }
       const staff = options.staffOperations;
       const actor = { ...staffActor(context), documentVision: options.vision };
       // A migrated operation is exclusively governed by its native policy, even

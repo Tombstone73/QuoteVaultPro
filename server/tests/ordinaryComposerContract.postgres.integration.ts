@@ -31,6 +31,8 @@ import { registerCustomerStatementRoutes } from '../routes/customerStatements.ro
 import { registerJobsRoutes } from '../routes/jobs.routes';
 import { registerCatalogSettingsRoutes } from '../routes/catalogSettings.routes';
 import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
+import { presentNativeReview } from '@shared/nativeReviewPresentation';
+import { PublicWebResearchClient } from '../services/assistant/publicWebResearch';
 import { AssistantService } from '../services/assistant/assistantService';
 import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
 import { DrizzleAssistantRepository } from '../storage/assistant.repo';
@@ -388,7 +390,7 @@ async function conversation() {
 async function reviewed(url: string, message: string, operation: string, attachmentIds: string[] = [], secrets: string[] = [], turnContext = context) {
   const turn = await request(app).post(`${url}/turns`).set(signed()).send({ context: turnContext, message, attachmentIds, clientRequestId: randomUUID() }).expect(201);
   const card = turn.body.data.message.structuredCards.find((c: {kind: string}) => c.kind === 'action_proposal');
-  expect(card?.proposal).toMatchObject({ operation, turnId: turn.body.data.turnId });
+  expect({proposal:card?.proposal, content:turn.body.data.message.content}).toMatchObject({proposal:{ operation, turnId: turn.body.data.turnId }});
   // Capture refresh before GO; check it separately from the immediate-confirm path.
   const reload = await request(app).get(url).set(signed());
   const assertReload = () => {
@@ -405,7 +407,7 @@ async function reviewed(url: string, message: string, operation: string, attachm
     .expect(response => { for (const secret of secrets) expect(response.text).not.toContain(secret); });
   await confirm().expect(401);
   await confirm().set(signed(other)).expect(409);
-  return { confirm, planId:plan.id, snapshot: card.proposal.snapshot, assertReload };
+  return { confirm, planId:plan.id, version:plan.planVersion, preparedReview:plan.preview.nativeReview, snapshot: card.proposal.snapshot, assertReload };
 }
 
 test('ordinary chat discovers ranked order schemas and reopens a scoped answer for both value metrics', async () => {
@@ -1187,4 +1189,105 @@ test('conversation artwork geometry measures image-only pages and enforces the a
     expect(await inspectConversationPdf({organizationId:org,userId:secondActor,conversationId},sourceId)).toMatchObject({status:'unavailable',pages:[]});
     expect(await inspectConversationPdf({organizationId:other,userId:actor,conversationId},sourceId)).toMatchObject({status:'unavailable',pages:[]});
   }finally{if(prior===undefined)delete process.env.FILE_STORAGE_ROOT;else process.env.FILE_STORAGE_ROOT=prior;await rm(root,{recursive:true,force:true});}
+});
+
+test('ordinary material review retains the confirmation after cancellation and reports exactly what GO saves', async () => {
+  const url = await conversation();
+  const [vendor] = await db.insert(s.vendors).values({organizationId:org, name:'Fixture Film Supply'}).returning();
+  const root = await mkdtemp(path.join(tmpdir(),'ph-material-review-'));
+  const originalRoot = process.env.FILE_STORAGE_ROOT;
+  process.env.FILE_STORAGE_ROOT = root;
+  const productUrl = 'https://catalog.example.com/products/window-film';
+  const readPage = jest.spyOn(PublicWebResearchClient.prototype,'open').mockRejectedValue(new Error('Public page requires authentication (HTTP 401).'));
+  try {
+    const [local] = await db.insert(s.storageProviderConfigs).values({organizationId:org,providerType:'local_filesystem',role:'canonical',displayName:'Material fixture',status:'validated',configJson:{}}).returning();
+    await db.insert(s.organizationStorageProfiles).values({organizationId:org, mode:'titan_managed', status:'active', primaryProviderConfigId:local.id,intakeProviderConfigId:local.id})
+      .onConflictDoUpdate({target:s.organizationStorageProfiles.organizationId,set:{primaryProviderConfigId:local.id,intakeProviderConfigId:local.id}});
+    const pdf = await PDFDocument.create();
+    pdf.addPage().drawText('Vendor order confirmation\nBL-PP541507030 Window film\n54 in x 150 ft\n2 rolls @ $238 each', {x:40,y:700,size:12});
+    const upload = await request(app).post(url+'/attachments').set(signed()).attach('file',Buffer.from(await pdf.save()),{filename:'Vendor confirmation.pdf',contentType:'application/pdf'}).expect(201);
+    const attachmentId = upload.body.data.id;
+    decide = async ({observations}) => observations.length ? dispatch('purchase_orders.create',{body:{vendorId:vendor.id,issueDate:'2026-12-09',lineItems:[{description:'Window film',vendorSku:'BL-PP541507030',quantityOrdered:'2',unitCost:'238'}]}}) : dispatch('attachments.inspect',{attachmentId});
+    const po = await reviewed(url,'Prepare this purchase order dated December 9','purchase_orders.create',[attachmentId]);
+    await request(app).post('/api/assistant/plans/'+po.planId+'/cancel').set(signed()).send({expectedPlanVersion:po.version}).expect(200);
+    const material = {name:'Precision perforated window film',sku:'SHOP-FILM-54',vendorSku:'BL-PP541507030',preferredVendorId:vendor.id,preferredVendorName:vendor.name,
+      type:'roll',materialForm:'roll',width:54,rollLengthFt:150,inventoryUnit:'square_foot',consumptionUnit:'square_foot',vendorCostUnit:'roll',
+      inventoryUnitsPerPurchaseUnit:675,costPerRoll:238,vendorCostPerUnit:238,costPerUnit:238/675,stockQuantity:0,vendorProductUrl:productUrl};
+    const product = await db.insert(s.products).values({organizationId:org,name:'Eligible but unselected',description:'test'}).returning();
+    let inspectedText = '';
+    decide = async ({toolCatalog,observations,activeAttachmentIds}) => {
+      expect(activeAttachmentIds).toEqual([attachmentId]);
+      expect(toolCatalog.map(t=>t.name)).toContain('web.open');
+      switch (observations.length) {
+        case 0: return {kind:'call_tools',calls:[{toolName:'web.open',arguments:{url:productUrl}}]};
+        case 1:
+          expect(observations[0]).toMatchObject({status:'rejected',warning:expect.stringContaining('401')});
+          return dispatch('attachments.inspect',{attachmentId});
+        case 2:
+          inspectedText = JSON.stringify(observations[1].result?.data);
+          return dispatch('materials.list',{search:material.vendorSku,includeInactive:true});
+        case 3: return dispatch('materials.list',{search:material.name,includeInactive:true});
+        default:
+          expect(observations.slice(2).map(o=>o.result?.data)).toEqual([{materials:[]},{materials:[]}]);
+          return dispatch('materials.create',{material});
+      }
+    };
+    const pending=await reviewed(url,'Add the film as SHOP-FILM-54. Product link: '+productUrl,'materials.create');
+    expect(inspectedText).toContain('BL-PP541507030');
+    expect(inspectedText).toContain('2 rolls @ $238');
+    expect(readPage).toHaveBeenCalledTimes(1);
+    pending.assertReload();
+    expect(pending.preparedReview).toMatchObject({operation:'materials.create',input:pending.snapshot.input,details:pending.snapshot.preview.details});
+    const review=presentNativeReview('materials.create',pending.snapshot)!;
+    expect(Object.fromEntries(review.fields.map(f=>[f.label,f.value]))).toMatchObject({
+      'Internal SKU':material.sku,'Vendor SKU':material.vendorSku,'Preferred vendor ID':vendor.id,'Width':'54 in','Roll length':'150 ft',
+      'Purchase cost':'$238.00 per roll','Inventory cost':'$0.3526 per sq ft','Opening stock':'0 sq ft',
+      'Conversion':'675 sq ft per roll','Product links':'None','Source URL':productUrl});
+    const rows=()=>db.select().from(s.materials).where(and(eq(s.materials.organizationId,org),eq(s.materials.sku,material.sku)));
+    const describe = async (status:string, expectedReview=review) => {
+      decide=async ({trustedObservations})=>{
+        expect(trustedObservations).toContainEqual(expect.objectContaining({toolName:'materials.create.saved_review',data:{status,title:expectedReview.title,fields:expectedReview.fields,effects:expectedReview.effects}}));
+        return {kind:'complete',response:'The saved review is '+status+' with $238.00 per roll and zero opening stock.'};
+      };
+      const result=await request(app).post(url+'/turns').set(signed()).send({context,message:'Show me what you want to enter.',clientRequestId:randomUUID()}).expect(201);
+      expect(result.body.data.message.content).toContain('saved review is '+status);
+      expect(result.body.data.message.structuredCards).toHaveLength(0);
+    };
+    await describe('awaiting_confirmation');
+    expect(await rows()).toHaveLength(0);
+    const plans = () => db.select().from(s.aiExecutionPlans).where(eq(s.aiExecutionPlans.conversationId,url.split('/').pop()!));
+    expect(await plans()).toHaveLength(2);
+    const now = new Date();
+    const expiration = (await plans()).find(plan => plan.id === pending.planId)!.expiresAt;
+    await db.update(s.aiExecutionPlans).set({expiresAt:new Date(now.getTime()-60_000)}).where(eq(s.aiExecutionPlans.id,pending.planId));
+    await describe('expired');
+    await db.update(s.aiExecutionPlans).set({expiresAt:expiration}).where(eq(s.aiExecutionPlans.id,pending.planId));
+    expect(await plans()).toHaveLength(2);
+    expect(await rows()).toHaveLength(0);
+    await pending.confirm().set(signed()).expect(200);
+    await describe('succeeded');
+    const [saved]=await rows();
+    expect(saved).toMatchObject({sku:material.sku,vendorSku:material.vendorSku,preferredVendorId:vendor.id,stockQuantity:'0.000000',costPerUnit:'0.3526',
+      vendorCostPerUnit:'238.0000',inventoryUnitsPerPurchaseUnit:'675.000000',vendorProductUrl:productUrl});
+    expect(await db.select().from(s.materialProductLinks).where(eq(s.materialProductLinks.materialId,saved.id))).toHaveLength(0);
+    decide=async ({observations})=>{
+      if(!observations.length) return dispatch('materials.list',{search:material.vendorSku});
+      expect(observations[0].result?.data).toMatchObject({materials:[{id:saved.id,sku:material.sku,vendorSku:material.vendorSku}]});
+      return dispatch('materials.create',{material:{...material,name:'Explicit link variant',sku:'SHOP-FILM-OTHER',linkedProductIds:[product[0].id]}});
+    };
+    const explicit=await reviewed(url,'Prepare a separate material with the selected product','materials.create');
+    expect(explicit.snapshot.preview.details.links.linkedProductIds).toEqual([product[0].id]);
+    await explicit.confirm().set(signed()).expect(200);
+    const [linked]=await db.select().from(s.materials).where(and(eq(s.materials.organizationId,org),eq(s.materials.sku,'SHOP-FILM-OTHER')));
+    expect(await db.select().from(s.materialProductLinks).where(eq(s.materialProductLinks.materialId,linked.id))).toMatchObject([{productId:product[0].id}]);
+    decide=async () => dispatch('materials.create',{material:{...material,name:'Cancelled film',sku:'CANCELLED-FILM'}});
+    const cancelled=await reviewed(url,'Prepare a different material','materials.create');
+    await request(app).post('/api/assistant/plans/'+cancelled.planId+'/cancel').set(signed()).send({expectedPlanVersion:cancelled.version}).expect(200);
+    await describe('cancelled',presentNativeReview('materials.create',cancelled.snapshot)!);
+    expect(await db.select().from(s.materials).where(and(eq(s.materials.organizationId,org),eq(s.materials.sku,'CANCELLED-FILM')))).toHaveLength(0);
+  } finally {
+    readPage.mockRestore();
+    if(originalRoot===undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT=originalRoot;
+    await rm(root,{recursive:true,force:true});
+  }
 });

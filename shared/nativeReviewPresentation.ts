@@ -33,7 +33,42 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
   }) : [];
   let title = readable(preview?.summary) || humanize(operation);
   let summary = title.replace(/[.!?]$/, '');
-  if (operation === 'purchase_orders.create') {
+  if (operation === 'materials.create' && details.action === 'return_existing') {
+    effects.splice(0, effects.length, 'Return the existing material. Its stock, costs and product links stay as saved.');
+    fields.push(row('Existing material', text(details.name)), row('Material ID', text(details.materialId)));
+  } else if (operation === 'materials.create' && details.action === 'create' && record(details.fields)) {
+    const material = record(details.fields)!;
+    const unit = (value: unknown) => value === 'square_foot' ? 'sq ft' : text(value).replaceAll('_', ' ') || 'unit not supplied';
+    const purchase = unit(material.vendorCostUnit), inventory = unit(material.inventoryUnit);
+    const quantity = (value: unknown, suffix: string) => text(value) ? text(value) + ' ' + suffix : 'Not supplied';
+    const links = record(details.links);
+    const ids = (value: unknown) => Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
+    fields.push(row('Material name', text(material.name)), row('Internal SKU', text(material.sku)),
+      row('Preferred vendor name', text(material.preferredVendorName) || 'Not supplied'),
+      row('Preferred vendor ID', text(material.preferredVendorId) || 'No preferred vendor selected'),
+      row('Vendor SKU', text(material.vendorSku) || 'Not supplied'), row('Form', unit(material.materialForm)));
+    if (material.category) fields.push(row('Category', text(material.category)));
+    if (typeof material.isActive === 'boolean') fields.push(row('Status', material.isActive ? 'Active' : 'Inactive'));
+    if (material.consumptionUnit) fields.push(row('Consumption unit', unit(material.consumptionUnit)));
+    if (material.minStockAlert != null) fields.push(row('Reorder point', quantity(material.minStockAlert, inventory)));
+    if (material.vendorId) fields.push(row('Legacy vendor ID', text(material.vendorId)));
+    for (const [key,label,suffix] of [['width','Width','in'],['height','Height','in'],['rollLengthFt','Roll length','ft'],['thickness','Thickness',unit(material.thicknessUnit)]]) {
+      if (material[key] != null) fields.push(row(label, quantity(material[key], suffix)));
+    }
+    fields.push(row('Purchase unit', purchase), row('Inventory unit', inventory),
+      row('Conversion', quantity(material.inventoryUnitsPerPurchaseUnit, inventory + ' per ' + purchase)),
+      row('Purchase cost', amount(material.vendorCostPerUnit) + ' per ' + purchase),
+      row('Inventory cost', amount(material.costPerUnit) + ' per ' + inventory),
+      row('Opening stock', quantity(material.stockQuantity ?? 0, inventory)),
+      row('Source URL', text(material.vendorProductUrl) || 'Not supplied'));
+    if (material.costPerRoll != null) fields.push(row('Roll cost', amount(material.costPerRoll) + ' per roll'));
+    if (material.vendorNotes) fields.push(row('Vendor notes', text(material.vendorNotes)));
+    const linked = ids(links?.linkedProductIds), ignored = ids(links?.ignoredProductIds);
+    fields.push(row('Product links', !links ? 'Unavailable in this review' : linked.length ? linked.join(', ') : 'None'));
+    if (ignored.length) fields.push(row('Ineligible product selections', ignored.join(', ')));
+    effects.splice(0, effects.length, 'Create the material with the displayed opening stock. Receiving a purchase is separate.',
+      !links ? 'Product link details are unavailable in this review.' : linked.length ? 'Link the explicitly selected eligible products listed above.' : 'No product links will be added.');
+  } else if (operation === 'purchase_orders.create') {
     const body = record(input.body), vendor = readable(record(details.vendor)?.name);
     const materials = Array.isArray(details.materials) ? details.materials.map(record) : [];
     title = 'Create draft purchase order';

@@ -23,7 +23,7 @@ export function captureCatalogCheck(catalog: {id:string}[], includesSchemas?: tr
 }
 
 export type ReviewExecutionLookup = (key: {organizationId:string; userId:string; conversationId:string; turnId:string; proposalId:string}) => Promise<{
-  action:string; commandVersion:string; status:string; sanitizedArguments:unknown;
+  action:string; commandVersion:string; status:string; expiresAt?:Date | string | null; sanitizedArguments:unknown;
 } | null>;
 
 export async function verifyNativeHistory(checks: NativeHistoryCheck[], message: AssistantMessageRecord, actor: StaffOperationActor, conversationId: string, staff?: StaffOperationRegistry, lookup?: ReviewExecutionLookup) {

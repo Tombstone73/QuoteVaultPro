@@ -146,6 +146,7 @@ export interface AssistantOperatorToolExecutor {
 }
 
 export interface AssistantOperatorTrustedContext {
+  staffSuppliedUrls?: readonly string[];
   readOnly?: boolean;
   priorReplyUnavailable?: boolean;
   activeAttachmentIds?: readonly string[];

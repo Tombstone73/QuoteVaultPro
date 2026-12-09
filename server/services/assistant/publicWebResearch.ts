@@ -145,11 +145,19 @@ export class PublicWebResearchClient {
         candidate = new URL(location, url).toString();
         continue;
       }
+      if (response.statusCode === 401) throw new Error("Public page requires authentication (HTTP 401).");
+      if (response.statusCode === 403) throw new Error("Public page denied unauthenticated access (HTTP 403).");
       if (response.statusCode < 200 || response.statusCode >= 300) throw new Error(`Public page returned HTTP ${response.statusCode}.`);
       const contentType = String(response.headers["content-type"] ?? "").toLowerCase();
       if (!/^(text\/html|text\/plain|application\/json)(?:;|$)/.test(contentType)) throw new Error("Public page content type is not supported.");
       const raw = response.body.toString("utf8");
       const extracted = contentType.startsWith("text/html") ? textFromHtml(raw) : { title: null, text: raw.slice(0, MAX_EXTRACTED_TEXT), truncated: raw.length > MAX_EXTRACTED_TEXT };
+      // A product page may include a sign-in widget. Only classify the page itself
+      // as a sign-in screen when both its title and password form identify it.
+      if (/^(?:sign[ -]?in|log[ -]?in)(?:$|\s*[-|–:])/i.test(extracted.title ?? '') &&
+          /<input\b[^>]*\btype\s*=\s*["']?password\b/i.test(raw)) {
+        throw new Error("The public URL returned a sign-in page. Authenticated content is unavailable.");
+      }
       return { url: url.toString(), domain: url.hostname, contentType, ...extracted, truncated: extracted.truncated || response.bodyTruncated === true, redirects };
     }
     throw new Error("Public page could not be opened safely.");

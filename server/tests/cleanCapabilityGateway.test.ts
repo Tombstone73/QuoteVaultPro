@@ -138,3 +138,14 @@ test('exclusions are not dispatch addresses; old attachments are not active evid
   expect((await call('application.dispatch', { operation, arguments: {} })).status).toBe('rejected');
   expect(await call('application.dispatch', { operation: 'attachments.inspect', arguments: { attachmentId: 'replaced-document' } })).toMatchObject({ status: 'rejected' });
 });
+
+test('public reader is offered only for staff-supplied links and refuses unrelated destinations', async () => {
+  const gate = createCleanCapabilityGateway({vision:false});
+  const staff = {...context,staffSuppliedUrls:['https://catalog.example/item']};
+  expect(gate.catalog(staff).map(tool=>tool.name)).toContain('web.open');
+  for (const denied of [{...staff,readOnly:true},{...staff,permissions:[]},{...staff,actor:{...staff.actor,userId:'other'}}]) {
+    expect(gate.catalog(denied).map(tool=>tool.name)).not.toContain('web.open');
+    expect((await gate.execute({toolName:'web.open',arguments:{url:staff.staffSuppliedUrls[0]},context:denied})).status).not.toBe('succeeded');
+  }
+  expect(await gate.execute({toolName:'web.open',arguments:{url:'https://unrelated.example'},context:staff})).toMatchObject({status:'rejected'});
+});

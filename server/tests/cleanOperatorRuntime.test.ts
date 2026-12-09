@@ -157,3 +157,29 @@ test("ordinary file-only turn receives document guidance, attachment ID, and nat
     expect(JSON.stringify(JSON.parse(String(wire.mock.calls[1][1]?.body)))).toContain("One readable item");
   } finally {wire.mockRestore();}
 });
+
+test('configured DeepSeek transport offers the supplied-link reader and returns the bounded public result to the model', async () => {
+  const { CleanAssistantOperatorRuntime } = await import('../services/assistant/cleanOperatorRuntime');
+  const { CleanAssistantOperatorDecisionProvider } = await import('../services/assistant/operatorDecisionProvider');
+  const { createCleanCapabilityGateway } = await import('../services/assistant/cleanCapabilityGateway');
+  const { PublicWebResearchClient } = await import('../services/assistant/publicWebResearch');
+  const url='https://catalog.example/film';
+  const open=jest.spyOn(PublicWebResearchClient.prototype,'open').mockResolvedValue({
+    url,domain:'catalog.example',contentType:'text/html',title:'Window film',text:'54 inch public specification',truncated:false,redirects:0});
+  const wire=jest.spyOn(globalThis,'fetch').mockImplementationOnce(async (_url,init)=>{
+    const body=JSON.parse(String(init?.body));
+    const reader=body.tools.find((tool:{name:string})=>tool.name?.endsWith('web_open'));
+    expect(reader.parameters.required).toContain('url');
+    return Response.json({status:'completed',output:[{type:'function_call',call_id:'read1',name:reader.name,arguments:JSON.stringify({url})}]});
+  }).mockResolvedValueOnce(Response.json({status:'completed',output:[{type:'output_text',text:'The public specification is 54 inches.'}]}));
+  try {
+    const resolver={resolveProvider:async()=>({enabled:true,apiKey:'fixture',provider:'openai_compatible',endpoint:'https://api.deepseek.com',model:'deepseek-flash'})};
+    const provider=new CleanAssistantOperatorDecisionProvider('fixture',undefined,resolver as never);
+    const goal='Read the product specifications at '+url;
+    const run=await new CleanAssistantOperatorRuntime(provider,createCleanCapabilityGateway({vision:false})).run({...input,goal,
+      trustedContext:{...input.trustedContext,goal,actor:{userId:'private-user',email:null},permissions:['assistant.internal_staff'],staffSuppliedUrls:[url]}});
+    expect(open).toHaveBeenCalledWith(url);
+    expect(run.response).toContain('54 inches');
+    expect(JSON.stringify(wire.mock.calls[1]?.[1]?.body)).toContain('54 inch public specification');
+  } finally {wire.mockRestore();open.mockRestore();}
+});

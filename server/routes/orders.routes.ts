@@ -5784,7 +5784,7 @@ export async function registerOrderRoutes(
     const materialRevision = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v)).digest('hex');
     registerInventoryOperations(inventoryOps);
     inventoryOps.register(materialLookup);
-    inventoryOps.register(defineStaffRead({ id: 'materials.list', description: 'List or search organization materials', transports: [{ method: 'GET', path: '/api/materials' }],
+    inventoryOps.register(defineStaffRead({ id: 'materials.list', description: 'Search this organization’s material catalog by product name, internal SKU or vendor SKU. Include inactive records when checking for an existing material.', transports: [{ method: 'GET', path: '/api/materials' }],
         input: z.object({ search: z.string().trim().optional(), includeInactive: z.boolean().optional(), limit: z.number().int().min(1).max(200).optional() }).strict(),
         available: () => true, authorize: () => {}, read: async ({ organizationId }, { search, includeInactive, limit }) => {
 
@@ -5845,7 +5845,7 @@ export async function registerOrderRoutes(
                 list = list.filter((m: any) => {
                     const name = String(m?.name || '').toLowerCase();
                     const sku = String(m?.sku || '').toLowerCase();
-                    return name.includes(s) || sku.includes(s);
+                    return name.includes(s) || sku.includes(s) || String(m.vendorSku ?? '').toLowerCase().includes(s);
                 });
             }
 
@@ -5857,6 +5857,7 @@ export async function registerOrderRoutes(
                         id: m.id,
                         name: m.name,
                         displayLabel: m.displayLabel || m.name,
+                        sku: m.sku, vendorSku: m.vendorSku,
                         materialForm: m.materialForm,
                         inventoryUnit: m.inventoryUnit,
                         consumptionUnit: m.consumptionUnit,

@@ -117,6 +117,13 @@ describe("Assistant workspace presentation", () => {
       expected:['Create a draft purchase order','Paper Supply','Supplier confirmation.pdf','Order confirmation','SC-240','2026-11-28','New tracking draft','Matched: Printable vinyl','2 roll','150 ft per roll','Free text','Shipping: Not supplied','Expected tax (provisional): $0.00','PO total: $51.50','No purchase order will be issued'],summaryExpected:'$51.50'},
     {operation:'orders.reopen',input:{orderId:'internal-order',reason:'Finish packing'},summary:'Reopen order SO-240', details:{orderId:'internal-order',number:'SO-240',from:'closed',to:'production_complete',reason:'Finish packing'},
       effects:['Change the order lifecycle state and its corresponding legacy status','Record the reopening reason on the order timeline'],expected:['Reopen order SO-240','Finish packing','Record the reopening reason on the order timeline'],summaryExpected:'SO-240'},
+    {operation:'materials.create', input:{material:{name:'Window film',vendorSku:'BL-PP541507030',costPerUnit:238/675}},
+      summary:'Create material Window film', details:{action:'create',fields:{name:'Window film',sku:'SHOP-FILM',preferredVendorName:'Film Supply',
+        vendorSku:'BL-PP541507030',materialForm:'roll',width:54,rollLengthFt:150,vendorCostUnit:'roll',vendorCostPerUnit:238,
+        inventoryUnit:'square_foot',inventoryUnitsPerPurchaseUnit:675,costPerUnit:'0.3526',stockQuantity:0,vendorProductUrl:'https://film.example/product'},
+        links:{linkedProductIds:[],ignoredProductIds:[]}},effects:['Create material'],
+      expected:['SHOP-FILM','Film Supply','BL-PP541507030','54 in','150 ft','675 sq ft per roll','$238.00 per roll','$0.3526 per sq ft','0 sq ft','https://film.example/product','No product links will be added.'],
+      summaryExpected:'Window film'},
   ];
   test.each(fixtures)('renders the saved $operation review on preparation and refresh without confirming', async f => {
     const plan = {action:'native.reviewed_operation',operation:f.operation,proposalFingerprint:hash,snapshot:{version:'1',revision:hash,input:f.input,preview:{summary:f.summary,details:f.details},effects:f.effects}};
