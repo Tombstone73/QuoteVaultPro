@@ -3,6 +3,7 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-do
 import { useQuery } from "@tanstack/react-query";
 import { TitanCard } from "@/components/titan";
 import { PageHeader } from "@/components/titan";
+import { Page } from "@/components/titan/Page";
 import { useAuth } from "@/hooks/useAuth";
 import { useTheme } from "@/hooks/useTheme";
 import { useOrgPreferences, type OrgPreferences } from "@/hooks/useOrgPreferences";
@@ -321,9 +322,10 @@ export function SettingsLayout() {
   return (
     <Guard>
       {(activeOrgRole) => (
-        <div
+        <Page
+          maxWidth="full"
           data-testid="settings-page-scroll-content"
-          className="min-h-full bg-titan-bg-app p-6 pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
+          className="min-h-full bg-titan-bg-app pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
         >
           <PageHeader
             title="Settings"
@@ -345,7 +347,7 @@ export function SettingsLayout() {
               <Outlet />
             </div>
           </div>
-        </div>
+        </Page>
       )}
     </Guard>
   );

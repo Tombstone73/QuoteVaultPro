@@ -137,7 +137,7 @@ export default function Home() {
     : user.email?.[0]?.toUpperCase() || "U";
 
   return (
-    <Page>
+    <Page maxWidth="full">
       <PageHeader
         title="Dashboard"
         subtitle="Pricing calculator and quick access to your workspace"

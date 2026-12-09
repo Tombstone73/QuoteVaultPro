@@ -186,7 +186,7 @@ function MaterialFamilyDetail({ familyId }: { familyId?: string }) {
   const back = <Button variant="ghost" size="sm" asChild><Link to="/materials"><ArrowLeft className="mr-1.5 h-4 w-4" /> Materials</Link></Button>;
 
   if (!family) return (
-    <Page>
+    <Page maxWidth="full">
       <div className="mb-3">{back}</div>
       <PageHeader title="Material Family" />
       <DataCard>
@@ -202,7 +202,7 @@ function MaterialFamilyDetail({ familyId }: { familyId?: string }) {
   const closeAction = () => setAction(undefined);
 
   return (
-    <Page>
+    <Page maxWidth="full">
       <div className="mb-3">{back}</div>
       <PageHeader title={family.name} subtitle="Material Family" className="flex-wrap gap-3 break-words" actions={isAdminOrOwner ? (
         <div className="flex flex-wrap items-center gap-2">

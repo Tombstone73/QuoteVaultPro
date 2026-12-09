@@ -60,7 +60,7 @@ export default function FinancePage() {
   const toggleSort = (key: SortKey) => updateParams({ sortBy: key, sortDir: sortBy === key && sortDir === "desc" ? "asc" : "desc" });
   const sortLabel = (label: string, key: SortKey) => <button type="button" className="inline-flex items-center gap-1" onClick={() => toggleSort(key)}>{label}{sortBy === key && (sortDir === "asc" ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}</button>;
 
-  return <Page>
+  return <Page maxWidth="full">
     <PageHeader title="Payments" />
     <ContentLayout className="space-y-4">
       {receiptId && <DataCard title="Selected payment receipt" headerActions={

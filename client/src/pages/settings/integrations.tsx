@@ -953,7 +953,7 @@ export default function SettingsIntegrations() {
   const epsIsDefault = paymentProvider === "eps";
 
   return (
-    <div className="container mx-auto p-6 max-w-6xl">
+    <div>
       {confirmedImport.notice && <div role="status" className="mb-4 rounded border p-3">
         {confirmedImport.notice.text}
         {confirmedImport.notice.check && <Button variant="outline" size="sm" onClick={confirmedImport.check}>Check import receipt</Button>}

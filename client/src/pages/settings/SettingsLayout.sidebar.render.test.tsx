@@ -97,6 +97,9 @@ afterEach(() => {
 test("Settings navigation starts expanded, collapses at desktop width, and preserves the preference across navigation and remount", () => {
   renderSettings();
 
+  const workspacePage = container.querySelector('[data-testid="settings-page-scroll-content"]');
+  expect(workspacePage?.getAttribute("data-workspace-page")).toBe("full");
+  expect(workspacePage?.querySelector('[data-testid="settings-content"]')).not.toBeNull();
   expect(container.querySelector('[data-testid="settings-content-grid"]')?.className).toContain("lg:grid-cols-[260px_minmax(0,1fr)]");
   expect(container.textContent).toContain("Company");
   clickByLabel("Collapse settings navigation");
