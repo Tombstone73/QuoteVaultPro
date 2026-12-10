@@ -22,7 +22,7 @@ function ticketPrinters(organizationId: string, id?: string) {
     agentStatus: localBridgeAgents.status, lastSeenAt: localBridgeAgents.lastSeenAt,
     configuredTravelerPrinterName: localBridgeAgents.configuredTravelerPrinterName,
     knownWindowsQueues: localBridgeAgents.knownWindowsQueues, agentVersion: localBridgeAgents.agentVersion,
-    tokenHash: localBridgeAgents.tokenHash,
+    tokenHash: localBridgeAgents.tokenHash, connectionHealth: localBridgeAgents.connectionHealth,
   }).from(printerProfiles).leftJoin(localBridgeAgents, and(eq(localBridgeAgents.id, printerProfiles.printAgentId),
     eq(localBridgeAgents.organizationId, organizationId))).where(and(
     eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.isActive, true),
@@ -43,7 +43,7 @@ function mappingError(printer: TicketPrinter) {
 }
 
 function availabilityError(printer: TicketPrinter) {
-  return mappingError(printer) ?? (!printAgentRecentlyAvailable(printer.tokenHash, printer.lastSeenAt)
+  return mappingError(printer) ?? (!printAgentRecentlyAvailable(printer)
     ? "The paired Print Agent appears offline. Open it on the workstation and refresh printers." : null);
 }
 

@@ -1,4 +1,4 @@
-import { readPrintAgentPresence, revokePrintAgentPresence } from '../services/printAgentPresence';
+import { readPrintAgentPresence, resolvePrintAgentHealth, revokePrintAgentPresence, usesVolatilePrintPresence } from '../services/printAgentPresence';
 import { afterOperationalCommit } from '../services/operationalDependencyEvents';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
@@ -33,8 +33,8 @@ export const listAgents = defineStaffRead({ ...policy,id:'bridge.agents', descri
       db.select({agentId:copies.claimedByAgentId,count:sql<number>`count(*)::int`}).from(copies).where(and(eq(copies.organizationId,org),eq(copies.status,'claimed'))).groupBy(copies.claimedByAgentId),
     ]);
     return rows.map(({tokenHash,...r}) => {
-      const presence = r.status === 'active' ? readPrintAgentPresence(tokenHash) : null;
-      return { ...r, connectionHealth: presence ?? r.connectionHealth,
+      const presence = r.status === 'active' && usesVolatilePrintPresence(r.connectionHealth) ? readPrintAgentPresence(tokenHash) : null;
+      return { ...r, connectionHealth: r.status === 'active' ? resolvePrintAgentHealth({tokenHash, connectionHealth:r.connectionHealth}) : r.connectionHealth,
         lastSeenAt: presence ? new Date(Math.max(Date.parse(presence.reportedAt), r.lastSeenAt?.getTime() ?? 0)) : r.lastSeenAt,
         servesMultipleQueues:supportsMultiQueueAgent(r.agentVersion), profiles:assignments.filter(p=>p.printAgentId===r.id),
         outstandingPrintJobs:printing.find(p=>p.agentId===r.id)?.count??0,outstandingCopyJobs:copying.find(p=>p.agentId===r.id)?.count??0 };

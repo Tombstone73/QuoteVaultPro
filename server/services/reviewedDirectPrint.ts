@@ -28,7 +28,7 @@ const conflict = (msg: string): never => { throw new StaffOperationError(409, ms
 export const printDigest = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0)) : v)).digest('hex');
 
 async function destination(store: Store, org: string, id: string, type: string, submitting: boolean) {
-  const [row] = await store.select({ profile: printerProfiles, agentId: localBridgeAgents.id, tokenHash: localBridgeAgents.tokenHash, name: localBridgeAgents.name, machine: localBridgeAgents.machineLabel, agentVersion: localBridgeAgents.agentVersion, lastSeen: localBridgeAgents.lastSeenAt, knownWindowsQueues: localBridgeAgents.knownWindowsQueues, configuredTravelerPrinterName: localBridgeAgents.configuredTravelerPrinterName }).from(printerProfiles).innerJoin(localBridgeAgents, and(eq(printerProfiles.printAgentId, localBridgeAgents.id), eq(localBridgeAgents.organizationId, org), eq(localBridgeAgents.status, 'active'))).where(and(eq(printerProfiles.organizationId, org), eq(printerProfiles.id, id), eq(printerProfiles.isActive, true)));
+  const [row] = await store.select({ profile: printerProfiles, agentId: localBridgeAgents.id, tokenHash: localBridgeAgents.tokenHash, name: localBridgeAgents.name, machine: localBridgeAgents.machineLabel, agentVersion: localBridgeAgents.agentVersion, lastSeenAt: localBridgeAgents.lastSeenAt, connectionHealth: localBridgeAgents.connectionHealth, knownWindowsQueues: localBridgeAgents.knownWindowsQueues, configuredTravelerPrinterName: localBridgeAgents.configuredTravelerPrinterName }).from(printerProfiles).innerJoin(localBridgeAgents, and(eq(printerProfiles.printAgentId, localBridgeAgents.id), eq(localBridgeAgents.organizationId, org), eq(localBridgeAgents.status, 'active'))).where(and(eq(printerProfiles.organizationId, org), eq(printerProfiles.id, id), eq(printerProfiles.isActive, true)));
   if (!row || !row.profile.windowsQueueName || !canAgentServeQueue(row, row.profile.windowsQueueName)) throw new StaffOperationError(409, 'Saved printer or its paired Windows queue is unavailable.');
   const p = row.profile, capability = ['production_ticket','item_tag','pickup_traveler'].includes(type) ? 'traveler' : type;
   if (!supportedAgentDocumentTypes(row.agentVersion).includes(type === 'item_tag' ? 'traveler' : type) ||
@@ -36,7 +36,7 @@ async function destination(store: Store, org: string, id: string, type: string, 
     (type === 'profile_test' && (p.printerType === 'other' || (p.printerType === 'shipping_label' && !p.supportedDocuments.includes('ups_label')))) ||
     (type === 'production_ticket' && (p.intendedUse !== 'production_ticket' || p.printerType !== 'production_ticket')) ||
     (type === 'item_tag' && (p.printerType !== 'production_ticket' || Number(p.receiptWidthMm) !== 80))) conflict('Printer media or agent version is incompatible.');
-  if (submitting && ['production_ticket','item_tag'].includes(type) && !printAgentRecentlyAvailable(row.tokenHash, row.lastSeen)) conflict('The paired printer agent appears offline.');
+  if (submitting && ['production_ticket','item_tag'].includes(type) && !printAgentRecentlyAvailable(row)) conflict('The paired printer agent appears offline.');
   return { id, agentId: row.agentId, workstation: row.machine ?? row.name, queueName: row.profile.windowsQueueName, name: p.displayName, location: p.location, media: p.printerType, width: p.receiptWidthMm, feed: p.trailingFeedMm };
 }
 

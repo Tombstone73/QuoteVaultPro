@@ -24,7 +24,7 @@ function destinationRows(organizationId: string, destinationId?: string) {
     agentName: localBridgeAgents.name, agentStatus: localBridgeAgents.status, lastSeenAt: localBridgeAgents.lastSeenAt,
     configuredTravelerPrinterName: localBridgeAgents.configuredTravelerPrinterName,
     knownWindowsQueues: localBridgeAgents.knownWindowsQueues, agentVersion: localBridgeAgents.agentVersion,
-    tokenHash: localBridgeAgents.tokenHash,
+    tokenHash: localBridgeAgents.tokenHash, connectionHealth: localBridgeAgents.connectionHealth,
   }).from(printerProfiles).leftJoin(localBridgeAgents, and(eq(localBridgeAgents.id, printerProfiles.printAgentId),
     eq(localBridgeAgents.organizationId, organizationId))).where(and(
     eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.isActive, true),
@@ -42,7 +42,7 @@ function describeDestination(row: DestinationRow, now = Date.now()): ItemTagDest
     ? "Pair this printer with an active Print Agent in Settings → Printers."
     : !canAgentServeQueue(row, row.queueName)
       ? "The paired Print Agent does not report this Windows printer queue."
-      : !printAgentRecentlyAvailable(row.tokenHash, row.lastSeenAt, now)
+      : !printAgentRecentlyAvailable(row, now)
         ? "The paired Print Agent appears offline. Open the agent on its workstation and refresh printers."
         : null;
   return { id: row.id, displayName: row.displayName, location: row.location, agentName: row.agentName,

@@ -1,5 +1,5 @@
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
-import { printAgentPresenceEnabled, registerPrintAgentPresence, reportPrintAgentPresence } from '../services/printAgentPresence';
+import { getPrintAgentRecoveryIntervalSeconds, printAgentPresenceEnabled, registerPrintAgentPresence, reportPrintAgentPresence, usesVolatilePrintPresence } from '../services/printAgentPresence';
 import { readProductionTicketPrintContext } from "../services/productionTicketDirectPrint";
 import { verifiedPrintQueue, savedUpsLabel, printPayload } from '../services/reviewedDirectPrint';
 import crypto from "crypto";
@@ -144,10 +144,12 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
       const machineLabel = String(req.body?.name || agent.name);
       const inventoryChanged = inventory && (inventory.length !== agent.knownWindowsQueues.length ||
         inventory.some(queue => !agent.knownWindowsQueues.includes(queue)));
-      if (machineLabel !== agent.machineLabel || agentVersion !== agent.agentVersion || inventoryChanged || (inventory && !agent.inventoryReportedAt)) {
+      const negotiatingPresence = agent.connectionHealth?.presenceProtocol !== 1;
+      if (negotiatingPresence || machineLabel !== agent.machineLabel || agentVersion !== agent.agentVersion || inventoryChanged || (inventory && !agent.inventoryReportedAt)) {
         const [updated] = await db.update(localBridgeAgents).set({
           machineLabel, agentVersion, ...(inventoryChanged || (inventory && !agent.inventoryReportedAt)
             ? { knownWindowsQueues: inventory!, inventoryReportedAt: new Date() } : {}),
+          ...(negotiatingPresence ? { connectionHealth: { ...health.data, reportedAt: new Date().toISOString(), presenceProtocol: 1 } } : {}),
           updatedAt: new Date(),
         }).where(and(eq(localBridgeAgents.id, agent.id), eq(localBridgeAgents.tokenHash, agent.tokenHash),
           eq(localBridgeAgents.status, 'active'))).returning({ id: localBridgeAgents.id });
@@ -161,7 +163,7 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
     const [pending] = await db.select({ id: directPrintJobs.id }).from(directPrintJobs).where(and(
       eq(directPrintJobs.organizationId, agent.organizationId), eq(directPrintJobs.agentId, agent.id),
       eq(directPrintJobs.status, 'queued'), inArray(directPrintJobs.documentType, supportedBridgeJobTypes(agentVersion)))).limit(1);
-    res.json({ success: true, data: { status: "active", agentVersion, hasPendingDirectPrintJobs: !!pending, ...(presenceProtocol ? { presenceProtocol: 1 } : {}) } });
+    res.json({ success: true, data: { status: "active", agentVersion, hasPendingDirectPrintJobs: !!pending, ...(presenceProtocol ? { presenceProtocol: 1, recoveryIntervalSeconds: getPrintAgentRecoveryIntervalSeconds() } : {}) } });
   });
   // Setup selects the original/default queue only. The running executable
   // separately reports its authenticated Windows queue inventory.
@@ -228,7 +230,8 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
   // A print host only sees jobs assigned to its paired identity. Claiming is a
   // single conditional update so two agents cannot submit the same Traveler.
   app.get('/api/local-bridge/direct-print/jobs', bridgeAuth, async (req:any,res)=>{
-    const agent=req.bridgeAgent; await recordBridgeActivity(agent.id);
+    const agent=req.bridgeAgent;
+    if (!usesVolatilePrintPresence(agent.connectionHealth)) await recordBridgeActivity(agent.id);
     const confirmEmpty = observePrintAgentWake(agent.tokenHash);
     const rows=await db.select({id:directPrintJobs.id,orderId:directPrintJobs.orderId,documentType:directPrintJobs.documentType,copies:directPrintJobs.copies,queueName:sql`null`,printContext:sql`null`}).from(directPrintJobs).where(and(eq(directPrintJobs.organizationId,agent.organizationId),eq(directPrintJobs.agentId,agent.id),eq(directPrintJobs.status,'queued'),inArray(directPrintJobs.documentType,supportedBridgeJobTypes(agent.agentVersion)))).limit(10);
     if (!rows.length) confirmEmpty();
