@@ -102,7 +102,7 @@ export function registerInboundStaffOperations(app:Express, deps:{service:typeof
     preview:async(a,i,tx)=>{const mailboxes=(await pullMailboxes(a.organizationId,tx)).map(m=>({id:m.id,address:m.emailAddress,options:inboundGmailDiscoveryOptions(m,Math.max(1,Math.min(100,Number(m.settingsJson?.maxMessages??i.limit))))}));const details={mailboxes};return {summary:'Pull latest inbound mail',details,revision:revision(details)};},
     execute:async(a,i,tx)=>{const repo=new InboundEmailImportRepository(tx as unknown as typeof db),mailboxes=await pullMailboxes(a.organizationId,tx),submissionIds:string[]=[];
       for(const m of mailboxes){const id=await stageStaffMailboxDiscovery(repo,m,a.userId,i.limit);if(!id)throw new StaffOperationError(409,'Discovery could not be submitted');submissionIds.push(id);}
-      afterOperationalCommit(async()=>{for(const id of submissionIds)await deps.ingestion.completeStaffPull(a.organizationId,id);});return {submissionIds};}}));
+      afterOperationalCommit(async()=>{for(const id of submissionIds)await deps.ingestion.processStaffPull(a.organizationId,id);});return {submissionIds};}}));
   registerInboundRuleOperations(app,tx=>tx?onTransaction(tx):deps.service);
   // The inbox routes require internal tenant membership, not mailbox-administration or AI grants.
   const policy={available:()=>true, authorize:()=>{},authorizeReceipt:async(a:StaffOperationActor,i:Record<string,unknown>,tx?:StaffOperationTransaction)=>{
