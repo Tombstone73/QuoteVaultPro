@@ -556,6 +556,7 @@ export const inboundOrderArtworkQuantityModeSchema = z.enum([
 
 export const inboundOrderReviewedLineItemSchema = z.object({
   sourceLineItemId: z.string().trim().min(1).nullable().default(null),
+  sourceLineItemIndex: z.number().int().nonnegative().optional(),
   sourceText: z.string().trim().max(5000).nullable().default(null),
   productName: z.string().trim().max(255).nullable().default(null),
   selectedProductId: z.string().trim().min(1).nullable().default(null),

@@ -69,7 +69,7 @@ export function useInboundReviewDraftState(recordId: string | null, server: Inbo
       return { ...current, [recordId]: { ...entry, inputDrafts } };
     });
   }, [recordId, change]);
-  const acceptSaved = useCallback((id: string, draft: InboundOrderReviewDraftDto, submitted?: InboundReviewForm) => {
+  const acceptSaved = useCallback((id: string, draft: InboundOrderReviewDraftDto, submitted?: InboundReviewForm, discardedInputs?: Record<string, string>) => {
     if (draft.inboundOrderRecordId !== id) return;
     change(current => {
       const previous = current[id];
@@ -78,12 +78,15 @@ export function useInboundReviewDraftState(recordId: string | null, server: Inbo
       // Typing after clicking Save/Refresh still belongs to staff, even when
       // the earlier request succeeds. It remains dirty against the saved base.
       if (previous && submitted && !equal(previous.form, submitted)) next.form = previous.form;
-      if (previous && submitted) next.inputDrafts = previous.inputDrafts;
+      if (previous && submitted) next.inputDrafts = discardedInputs
+        ? Object.fromEntries(Object.entries(previous.inputDrafts).filter(([key, value]) => discardedInputs[key] !== value))
+        : previous.inputDrafts;
       return { ...current, [id]: next };
     });
   }, [change]);
   const entry = recordId ? entries[recordId] : undefined;
+  const hasOtherDirtyDrafts = Object.entries(entries).some(([id, draft]) => id !== recordId && (!equal(draft.form, draft.base) || Object.keys(draft.inputDrafts).length > 0));
   return { form: entry?.form ?? null, base: entry?.base ?? null, dirty: Boolean(entry && (!equal(entry.form, entry.base) || Object.keys(entry.inputDrafts).length > 0)),
-    inputDrafts: entry?.inputDrafts ?? {}, setInputDraft,
+    inputDrafts: entry?.inputDrafts ?? {}, setInputDraft, hasOtherDirtyDrafts,
     serverChanged: entry?.serverChanged ?? false, setForm, setFormForRecord, updateForm, expectedSnapshotId, acceptSaved };
 }

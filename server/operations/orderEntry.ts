@@ -16,6 +16,7 @@ import { defineStaffRead, StaffOperationError,type StaffOperationActor } from '.
 import { readNativeReview, nativeReviewAction } from '../services/assistant/execution/nativeOperationReview';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { summarizeCatalogCalculation } from '../services/pricing/catalogCalculation';
+import { normalizeOrderJobLabel, ORDER_JOB_LABEL_REQUIRED_MESSAGE } from '@shared/orderJobLabel';
 
 const money = z.number().int().min(0).max(100_000_000);
 const poLine = z.object({
@@ -50,6 +51,7 @@ const draftInput=z.object({header:entryHeader.optional(),lines:z.array(draftLine
 export const investigateOrderEntry=defineStaffRead({id:'orders.checkEntryFields',description:'Check incomplete order-entry fields. Returns missing or invalid field paths and visible configured choices; does not persist or price an order. Use orders.createConfigured for the final review.',input:draftInput,available:()=>true,authorize:()=>{},transports:[{method:'POST',path:'/api/orders/check-entry-fields'}],
   async read(actor,{header,lines}){
     const issues:{path:string;message:string}[]=[],choices:{index:number;groups:Awaited<ReturnType<typeof entryChoices>>['groups']}[]=[];
+    if(!normalizeOrderJobLabel(header?.label))issues.push({path:'header.label',message:ORDER_JOB_LABEL_REQUIRED_MESSAGE});
     if(!header?.customerId&&!header?.contactId)issues.push({path:'header.customerId',message:'Select a customer or contact.'});
     if(header?.customerId){const [row]=await db.select({id:customers.id}).from(customers).where(and(eq(customers.organizationId,actor.organizationId),eq(customers.id,header.customerId))).limit(1);if(!row)issues.push({path:'header.customerId',message:'Customer is unavailable.'});}
     if(header?.contactId){const [row]=await db.select({customerId:customerContacts.customerId}).from(customerContacts).where(and(eq(customerContacts.organizationId,actor.organizationId),eq(customerContacts.id,header.contactId))).limit(1);if(!row||(header.customerId&&row.customerId!==header.customerId))issues.push({path:'header.contactId',message:'Contact is unavailable for this customer.'});}

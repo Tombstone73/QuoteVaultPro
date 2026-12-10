@@ -19,6 +19,7 @@ import { db } from "../../db";
 import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { storage } from "../../storage";
 import { canonicalOrderOperations } from "../orders/canonicalOrderOperations";
+import { normalizeOrderJobLabel, ORDER_JOB_LABEL_REQUIRED, ORDER_JOB_LABEL_REQUIRED_MESSAGE } from '@shared/orderJobLabel';
 import { calculateQuoteOrderTotals, getOrganizationTaxSettings } from "../../quoteOrderPricing";
 import { resolveProductMeasurement } from "@shared/productMeasurementMode";
 import { priceLineItem } from "../pricing/PricingService";
@@ -145,6 +146,7 @@ export class OrderIntakeService {
       customerPoTotalCents: request.customerPoTotalCents === undefined ? previous?.customerPoTotalCents : request.customerPoTotalCents };
     const missing: string[] = [];
     const optionQuestions: Array<{ line: DirectLine; groups: AssistantOrderOptionGroup[] }> = [];
+    if (!normalizeOrderJobLabel(header.label)) missing.push(ORDER_JOB_LABEL_REQUIRED_MESSAGE);
     if (!intake.customerId && !intake.contactId) missing.push("Select the customer or contact.");
     if (!wanted.length) missing.push("Add at least one Order line.");
     for (let index = 0; index < wanted.length; index++) {
@@ -197,6 +199,7 @@ export class OrderIntakeService {
     source: PurchaseOrderSource; customerName: string;
     lines: PurchaseOrderRequestedLine[];
     dueDate: string | null;
+    label?: string | null;
   }): Promise<{ handled: true; response: string; cards: AssistantOrderCard[] }> {
     const missing = (summary: string, details: Record<string, unknown> = {}) => ({ handled: true as const, response: summary, cards: [{ kind: "missing_information" as const, title: "Purchase order information needed", summary, sourceLinks: [], details }] });
     if (!input.source.poNumber.trim() || input.source.poNumber.length > 64) return missing("Confirm a PO number of at most 64 characters.");
@@ -204,7 +207,7 @@ export class OrderIntakeService {
     if (input.dueDate && Number.isNaN(Date.parse(input.dueDate))) return missing("Confirm the requested due date in YYYY-MM-DD format.");
     // Store the verified source and requested items BEFORE asking questions. A
     // correction must have an authoritative task to resume, even without a product.
-    const intake: DirectIntake = { kind: "direct", customerId: null, customerName: input.customerName, contactId: null, dueDate: input.dueDate, lines: [], purchaseOrder: { ...input.source, requestedLines: input.lines, optionConflict: null } };
+    const intake: DirectIntake = { kind: "direct", header: { label: normalizeOrderJobLabel(input.label) }, customerId: null, customerName: input.customerName, contactId: null, dueDate: input.dueDate, lines: [], purchaseOrder: { ...input.source, requestedLines: input.lines, optionConflict: null } };
     const session = await this.createPurchaseOrderSession(input, intake);
     const save = async () => {
       const changed = await db.update(assistantOrderIntakeSessions).set({ intakeJson: intake, updatedAt: new Date() }).where(and(eq(assistantOrderIntakeSessions.id, session.id), eq(assistantOrderIntakeSessions.organizationId, input.organizationId), eq(assistantOrderIntakeSessions.status, "collecting"))).returning({ id: assistantOrderIntakeSessions.id });
@@ -251,7 +254,7 @@ export class OrderIntakeService {
     }
     const validation = await this.revalidateCreateProposal({ organizationId: input.organizationId, orderIntakeSessionId: session.id, expectedProposalFingerprint: "" });
     if (!validation.valid) {
-      return missing(validation.summary, { code: validation.code });
+      return missing(validation.summary, { code: validation.code, sessionId: session.id });
     }
     return this.directPreview(session.id, validation.proposal);
   }
@@ -440,6 +443,7 @@ export class OrderIntakeService {
       if (input.expectedProposalFingerprint && input.expectedProposalFingerprint !== proposalFingerprint) return { valid: false, code: "ORDER_PROPOSAL_STALE", summary: "The order changed. Review a fresh update preview." };
       return { valid: true, proposal: { orderIntakeSessionId: session.id, proposalFingerprint, kind: intake.kind, orderId: intake.orderId, customerName: null, totalCents: Math.round(Number((order as any).total) * 100), lines: [], warnings: [], downstreamActionsExcluded: ["production_job_creation", "production_scheduling", "inventory_reservation", "fulfillment_creation", "payment_processing"], summary: `Update due date on order ${intake.orderNumber} to ${intake.dueDate.slice(0, 10)}.` } };
     }
+    if (!normalizeOrderJobLabel(intake.header?.label)) return { valid: false, code: ORDER_JOB_LABEL_REQUIRED, summary: ORDER_JOB_LABEL_REQUIRED_MESSAGE };
     if (intake.purchaseOrder) {
       if (!intake.preparationLines && intake.lines.length !== intake.purchaseOrder.requestedLines?.length && intake.purchaseOrder.requestedLines) return { valid: false, code: "ORDER_INTAKE_INCOMPLETE", summary: "Resolve all requested PO lines before GO." };
       if (intake.purchaseOrder.optionConflict) return { valid: false, code: "ORDER_OPTION_CONTRADICTORY", summary: intake.purchaseOrder.optionConflict };
@@ -548,7 +552,7 @@ export class OrderIntakeService {
       if (duplicate.length) throw new AssistantOrderIntakeError("CUSTOMER_PO_DUPLICATE", `An Order with customer PO ${poNumber} already exists. Review it before creating another.`);
       if (intake.purchaseOrder?.pricingChoice === "po") await this.assertPurchaseOrderPricingPermission(input.organizationId, input.actorUserId, tx);
       if ((intake.header?.discount ?? 0) > 0 || intake.lines.some(line => line.entry?.overridePriceCents != null)) await this.assertPurchaseOrderPricingPermission(input.organizationId, input.actorUserId, tx);
-      const order = await canonicalOrderOperations.createInTransaction(tx, { organizationId: input.organizationId, actorUserId: input.actorUserId, payload, auditDescription: `Assistant created Order from confirmed intake ${session.id}; production deferred.` });
+      const order = await canonicalOrderOperations.createInTransaction(tx, { organizationId: input.organizationId, actorUserId: input.actorUserId, source: 'assistant', payload, auditDescription: `Assistant created Order from confirmed intake ${session.id}; production deferred.` });
       await tx.update(assistantOrderIntakeSessions).set({ status: "created", orderId: order.id, updatedAt: new Date() }).where(eq(assistantOrderIntakeSessions.id, session.id));
       await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, entityType: "order", entityId: order.id, actionType: "assistant_order_created", description: "Assistant confirmed Order with deferred production intake.", newValues: { productionIntakePolicy: "deferred", assistantOrderIntakeSessionId: session.id, sourceAttachmentId: intake.purchaseOrder?.attachmentId, poNumber, customerPoTotalCents: intake.customerPoTotalCents } });
       return order;

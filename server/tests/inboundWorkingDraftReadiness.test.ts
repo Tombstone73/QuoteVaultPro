@@ -7,13 +7,22 @@ const configuration: InboundProductConfiguration = { productId: 'active-product'
   requiresEnteredDimensions: true, fixedDimensions: null, activeTreeVersionId: 'active-tree', treeJson: null,
   requiredOptions: [], suggestedSelections: { schemaVersion: 2, selected: {} }, suggestions: [] };
 function draft() {
-  return inboundOrderReviewDraftPayloadSchema.parse({ reviewedCustomerJson: { selectedCustomerId: 'customer' }, reviewedOrderJson: {},
+  return inboundOrderReviewDraftPayloadSchema.parse({ reviewedCustomerJson: { selectedCustomerId: 'customer' }, reviewedOrderJson: { jobLabel: 'Campaign stickers' },
     reviewedArtworkJson: { status: 'to_follow' }, reviewedLineItemsJson: [{ selectedProductId: 'active-product', quantity: 125,
       width: 2, height: 2, dimensionsUnit: 'in', pbv2TreeVersionId: 'active-tree',
       pricingReviewJson: { priceOverrideMode: 'override_total_after_margin', priceOverrideValueCents: 16500, priceOverrideSource: 'staff' } }],
     missingDecisionsJson: ['product', 'quantity', 'dimensions'].map(field => ({ field: `lineItems.0.${field}`, label: `${field} missing`, reason: 'Historical AI observation', severity: 'blocking' })) });
 }
 describe('canonical working-draft readiness', () => {
+  test('an Order needs a Job Label but not a PO; incomplete drafts and Quote readiness remain valid', () => {
+    const current = draft();
+    expect(inboundReviewDraftProblems(current)).toEqual([]);
+    current.reviewedOrderJson.jobLabel = ' \t\n ';
+    const incomplete = inboundOrderReviewDraftPayloadSchema.parse(current);
+    expect(incomplete.reviewedOrderJson.jobLabel).toBe('');
+    expect(inboundReviewDraftProblems(incomplete)).toEqual([{ label: 'Job Label is required.', target: 'jobLabel', lineIndex: null, fieldPath: 'reviewedOrderJson.jobLabel' }]);
+    expect(inboundReviewDraftProblems(incomplete, undefined, 'quote')).toEqual([]);
+  });
   test('three-sticker corrections resolve parsed-field aliases, due date and shipping without acknowledging history', () => {
     const current = draft();
     current.reviewedLineItemsJson[0].quantity = 3;

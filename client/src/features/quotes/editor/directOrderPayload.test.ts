@@ -76,7 +76,7 @@ describe("buildDirectOrderPayloadFromEditorState", () => {
       effectiveTaxRate: 0.07,
       taxAmount: 2.94,
       effectiveDiscount: 1,
-      jobLabel: "Lobby Banner",
+      jobLabel: "  Lobby Banner  ",
       orderPoNumber: " PO-123 ",
       requestedDueDate: "2026-06-18",
       orderPromisedDate: "2026-06-20",

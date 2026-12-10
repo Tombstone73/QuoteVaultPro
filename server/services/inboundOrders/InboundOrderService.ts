@@ -29,6 +29,8 @@ import {
   isInboundEvidenceDecision,
   isInboundOptionsDecision,
 } from "@shared/inboundOrderReadiness";
+import { normalizeOrderJobLabel, ORDER_JOB_LABEL_REQUIRED_MESSAGE } from '@shared/orderJobLabel';
+import { suggestInboundJobLabel } from './inboundJobLabelSuggestion';
 import { inboundIsPending, inboundLinkedOrderId } from "@shared/inboundAccountability";
 import { inboundEmailMessageManifest } from '@shared/inboundEmailMessageManifest';
 import { evidenceFingerprintFromSnapshot, INBOUND_EVIDENCE_REVIEW_REQUIRED, InboundEvidenceConflictError } from "./inboundEmailEvidenceFingerprint";
@@ -695,11 +697,10 @@ function firstPoPricingForLine(
   if (!draft) return null;
   const poItems = draft.evidence.items.filter((item) => item.documentType === "purchase_order" && item.poSummary);
   const exactQuantity = draft.lineItems[lineItemIndex]?.quantity ?? null;
-  const matched = poItems.find((item) => {
-    const summary = item.poSummary;
-    if (!summary?.pricing) return false;
-    return exactQuantity == null || summary.quantity == null || summary.quantity === exactQuantity;
-  }) ?? poItems.find((item) => item.poSummary?.pricing);
+  const pricedItems = poItems.filter((item) => item.poSummary?.pricing);
+  const matchingItems = draft.lineItems.length === 1 ? pricedItems : pricedItems.filter(item =>
+    exactQuantity != null && item.poSummary?.quantity === exactQuantity && draft.lineItems.filter(line => line.quantity === exactQuantity).length === 1);
+  const matched = matchingItems.length === 1 ? matchingItems[0] : null;
   const pricing = matched?.poSummary?.pricing ?? null;
   if (pricing) return { pricing, sourceEvidence: pricingSourceEvidenceForPoSummary(matched!) };
   // A document total is a line comparison only for an unambiguous single-line
@@ -3290,9 +3291,7 @@ export class InboundOrderService {
 
     const sourceAttempt = await this.resolveReviewDraftSourceAttempt(args.organizationId, args.inboundRecordId, existingSnapshot, latestAttempt);
     const previousPayload = existingSnapshot ? this.reviewDraftPayloadFromSnapshot(existingSnapshot) : null;
-    const sourceParsed = sourceAttempt?.id
-      ? this.parsedDraftFromAttempt(sourceAttempt.id === latestAttempt?.id ? latestAttempt : (await this.repository.listParseAttempts(args.organizationId, args.inboundRecordId)).find(attempt => attempt.id === sourceAttempt.id) ?? null)
-      : null;
+    const sourceParsed = await this.reviewPricingSource(args.organizationId, args.inboundRecordId, sourceAttempt.id, latestAttempt);
     let reviewInput = inboundOrderReviewDraftPayloadSchema.parse({
       ...args.draft,
       // Client state cannot manufacture actor/version-bound confirmations.
@@ -3321,7 +3320,7 @@ export class InboundOrderService {
     const normalizedPayload = this.normalizeReviewDraftPayload(record, applyInboundReviewProjection(reviewInput, sourceParsed));
     const enrichedPayload = await this.enrichReviewDraftPricingReview({
       organizationId: args.organizationId,
-      parsedDraft: this.parsedDraftFromAttempt(latestAttempt),
+      parsedDraft: sourceParsed,
       payload: normalizedPayload,
     });
     const payload = this.normalizeReviewDraftPayload(record, enrichedPayload);
@@ -3416,9 +3415,10 @@ export class InboundOrderService {
     const baseDto = existingSnapshot
       ? await this.reviewDraftDtoFromSnapshot(record, existingSnapshot, latestAttempt, false)
       : await this.getReviewDraft(args);
+    const sourceAttempt = await this.resolveReviewDraftSourceAttempt(args.organizationId, args.inboundRecordId, existingSnapshot, latestAttempt);
     const pricedBaseDto = await this.enrichReviewDraftPricingReview({
       organizationId: args.organizationId,
-      parsedDraft: this.parsedDraftFromAttempt(latestAttempt),
+      parsedDraft: await this.reviewPricingSource(args.organizationId, args.inboundRecordId, sourceAttempt.id, latestAttempt),
       payload: baseDto,
     });
     const normalizedPricedBaseDto = this.normalizeReviewDraftPayload(record, pricedBaseDto);
@@ -3427,7 +3427,6 @@ export class InboundOrderService {
       throw new InboundOrderReviewDraftValidationError("Review draft is not ready to convert.", errors);
     }
 
-    const sourceAttempt = await this.resolveReviewDraftSourceAttempt(args.organizationId, args.inboundRecordId, existingSnapshot, latestAttempt);
     const payload = this.normalizeReviewDraftPayload(record, inboundOrderReviewDraftPayloadSchema.parse({
       status: "ready_to_convert",
       reviewedCustomerJson: normalizedPricedBaseDto.reviewedCustomerJson,
@@ -3736,12 +3735,13 @@ export class InboundOrderService {
       });
       const systemPriceCents = Number.isFinite(pricing.lineTotalCents) ? Math.round(pricing.lineTotalCents) : null;
       const systemUnitPriceCents = systemPriceCents != null && quantity > 0 ? Math.round(systemPriceCents / quantity) : null;
+      const hasExplicitPoPrice = previous?.poUnitPriceCents != null || previous?.poExtendedPriceCents != null || previous?.poTotalPriceCents != null;
       const comparisons = [
         { type: "total" as const, po: previous?.poTotalPriceCents, system: systemPriceCents },
         { type: "extended" as const, po: previous?.poExtendedPriceCents, system: systemPriceCents },
         {
           type: previous?.comparisonType === "unit" ? "unit" as const : "total" as const,
-          po: previous?.poPriceCents,
+           po: !hasExplicitPoPrice || previous?.comparisonType === "approved" ? previous?.poPriceCents : null,
           system: previous?.comparisonType === "unit" ? systemUnitPriceCents : systemPriceCents,
         },
         { type: "unit" as const, po: previous?.poUnitPriceCents, system: systemUnitPriceCents },
@@ -4036,11 +4036,12 @@ export class InboundOrderService {
       throw new InboundEvidenceConflictError("Saved draft changed. Your edits are retained; load the current saved draft before retrying Order creation.");
     }
     const latestParseAttempt = await this.repository.getLatestParseAttempt(args.organizationId, args.inboundRecordId);
+    const pricingSource = this.reviewDraftSourceMetadata(latestSnapshot, latestParseAttempt);
     const rawPayload = latestSnapshot ? this.reviewDraftPayloadFromSnapshot(latestSnapshot) : null;
     const enrichedPayload = rawPayload
       ? await this.enrichReviewDraftPricingReview({
         organizationId: args.organizationId,
-        parsedDraft: this.parsedDraftFromAttempt(latestParseAttempt),
+        parsedDraft: await this.reviewPricingSource(args.organizationId, args.inboundRecordId, pricingSource.id, latestParseAttempt),
         payload: rawPayload,
       })
       : null;
@@ -4547,7 +4548,8 @@ export class InboundOrderService {
     const customerIntelligenceJson = customerIntelligence.summary;
     const reviewedLineItemsJson: InboundOrderReviewDraftPayload["reviewedLineItemsJson"] = [];
     const unsupportedRequestsJson: InboundUnsupportedRequestFinding[] = [];
-    for (const lineItem of draft.lineItems) {
+    for (let sourceLineItemIndex = 0; sourceLineItemIndex < draft.lineItems.length; sourceLineItemIndex++) {
+      const lineItem = draft.lineItems[sourceLineItemIndex];
       const productInterpretation = await this.interpretLineItemProduct(args.organizationId, lineItem);
       const selectedProductId = productInterpretation?.productId ?? null;
       let optionSelectionsJson: LineItemOptionSelectionsV2 | null = null;
@@ -4561,6 +4563,7 @@ export class InboundOrderService {
         requiresEnteredDimensions = productRequiresEnteredDimensions(productOptions?.product, treeJson);
         const optionEvidenceText = this.lineItemOptionEvidenceText({
           sourceLineItemId: null,
+          sourceLineItemIndex,
           sourceText: lineItem.sourceText,
           productName: lineItem.productName,
           selectedProductId,
@@ -4606,6 +4609,7 @@ export class InboundOrderService {
 
       reviewedLineItemsJson.push({
         sourceLineItemId: null,
+        sourceLineItemIndex,
         sourceText: lineItem.sourceText,
         productName: productInterpretation?.label ?? lineItem.productName,
         selectedProductId,
@@ -4664,7 +4668,7 @@ export class InboundOrderService {
         notes: null,
       },
       reviewedOrderJson: {
-        jobLabel: draft.order.jobLabel?.trim() || getManualInboundEvidence(args.record).subject?.trim().slice(0,255) || null,
+        jobLabel: suggestInboundJobLabel(draft.order.jobLabel, getManualInboundEvidence(args.record).subject, draft.order.poNumber),
         poNumber: draft.order.poNumber,
         dueDate: draft.order.requestedDeadline?.date ?? normalizeInboundReviewedDueDate(draft.order.requestedDueDate, args.record.receivedAt),
         deadlineJson: {requested: draft.order.requestedDeadline ?? (normalizeInboundReviewedDueDate(draft.order.requestedDueDate,args.record.receivedAt) ? dateOnlyDeadline(normalizeInboundReviewedDueDate(draft.order.requestedDueDate,args.record.receivedAt)!.slice(0,10),draft.order.requestedDueDate) : null),accepted:null},
@@ -4989,6 +4993,12 @@ export class InboundOrderService {
     });
   }
 
+  private async reviewPricingSource(organizationId: string, inboundRecordId: string, sourceId: string | null, latest: InboundOrderParseAttempt | null) {
+    if (!sourceId) return null;
+    const attempt = sourceId === latest?.id ? latest : (await this.repository.listParseAttempts(organizationId, inboundRecordId)).find(item => item.id === sourceId) ?? null;
+    return this.parsedDraftFromAttempt(attempt);
+  }
+
   private async enrichReviewDraftPricingReview(args: {
     organizationId: string;
     parsedDraft: InboundOrderParsedDraft | null;
@@ -4997,7 +5007,12 @@ export class InboundOrderService {
     const reviewedLineItemsJson: InboundOrderReviewDraftPayload["reviewedLineItemsJson"] = [];
     for (let index = 0; index < args.payload.reviewedLineItemsJson.length; index += 1) {
       const lineItem = args.payload.reviewedLineItemsJson[index];
-      const poPricing = firstPoPricingForLine(args.parsedDraft, index);
+      const sourceLines = args.parsedDraft?.lineItems ?? [];
+      const legacyMatches = lineItem.sourceText ? sourceLines.flatMap((line, sourceIndex) => line.sourceText === lineItem.sourceText ? [sourceIndex] : []) : [];
+      const indexedSource = lineItem.sourceLineItemIndex;
+      const sourceIndex = indexedSource != null && sourceLines[indexedSource]?.sourceText === lineItem.sourceText
+        ? indexedSource : legacyMatches.length === 1 ? legacyMatches[0] : null;
+      const poPricing = sourceIndex == null ? null : firstPoPricingForLine(args.parsedDraft, sourceIndex);
       const quantity = lineItem.quantity ?? 1;
       let nextReview: InboundOrderLinePricingReview = {
         status: "not_available",
@@ -5788,6 +5803,7 @@ export class InboundOrderService {
       errors.push("Reviewed draft must be marked ready to convert.");
     }
     if (normalizedPayload.reviewedOrderJson.intent === 'quote') errors.push('This is a Quote request. Create a Draft Quote, or deliberately change Prepare as to Order before Order conversion.');
+    if (!normalizeOrderJobLabel(normalizedPayload.reviewedOrderJson.jobLabel)) errors.push(ORDER_JOB_LABEL_REQUIRED_MESSAGE);
 
     const selectedCustomerId = normalizedPayload.reviewedCustomerJson.selectedCustomerId;
     const selectedContactId = normalizedPayload.reviewedCustomerJson.selectedContactId;
@@ -6012,7 +6028,6 @@ export class InboundOrderService {
     const customer = payload.reviewedCustomerJson;
     const artwork = payload.reviewedArtworkJson;
     const artworkBypassed = hasArtworkBypassForOrder(payload);
-    const reference = order.poNumber || detail.record.externalReference || detail.record.id.slice(0, 8);
     const lineItems: CreateOrderLineItemInput[] = [];
     for (let index = 0; index < payload.reviewedLineItemsJson.length; index += 1) {
       const lineItem = payload.reviewedLineItemsJson[index];
@@ -6145,8 +6160,8 @@ export class InboundOrderService {
     return {
       customerId: customer.selectedCustomerId ?? null,
       contactId: customer.selectedContactId ?? null,
-      label: order.jobLabel?.trim() || `Inbound ${reference}`,
-      poNumber: order.poNumber ?? detail.record.externalReference ?? null,
+      label: normalizeOrderJobLabel(order.jobLabel),
+      poNumber: order.poNumber?.trim() || null,
       status: "new",
       priority: order.priority,
       deadlineJson: order.deadlineJson,

@@ -148,6 +148,7 @@ function parsedDraft(overrides: Record<string, any> = {}) {
       warnings: [],
     },
     order: {
+      jobLabel: 'Fall Campus Signs',
       requestedDueDate: "2026-06-11",
       requestedShipMethod: null,
       requestedPickup: null,
@@ -2761,12 +2762,12 @@ describe("InboundOrderService editable review draft", () => {
     const initial = await service.getReviewDraft({ organizationId: 'org_1', inboundRecordId: 'inbound_1', actorUserId: 'user_1' });
     const selected = { schemaVersion: 2 as const, selected: { sides: { value: 'single', origin: 'USER_SELECTED' as const } } };
     const saved = await service.saveReviewDraft({ organizationId: 'org_1', inboundRecordId: 'inbound_1', actorUserId: 'user_1', draft: { ...initial,
-      reviewedOrderJson: { ...initial.reviewedOrderJson, dueDate: null, shipMethod: 'Staff pickup' },
+      reviewedOrderJson: { ...initial.reviewedOrderJson, jobLabel: null, dueDate: null, shipMethod: 'Staff pickup' },
       reviewedLineItemsJson: [{ ...initial.reviewedLineItemsJson[0], selectedProductSource: 'staff_selected', dimensionsSource: 'staff_selected',
         width: 2, height: 2, optionSelectionsJson: selected }] } });
-    repo.setLatestParseAttempt(parseAttempt({ id: 'attempt_2', parsedDraft: parsedDraft({ order: { ...parsedDraft().order, requestedDueDate: '2026-11-10', requestedShipMethod: 'AI carrier' } }) }));
+    repo.setLatestParseAttempt(parseAttempt({ id: 'attempt_2', parsedDraft: parsedDraft({ order: { ...parsedDraft().order, jobLabel: 'Reparsed name', requestedDueDate: '2026-11-10', requestedShipMethod: 'AI carrier' } }) }));
     const refreshed = await service.refreshReviewDraftFromLatestParse({ organizationId: 'org_1', inboundRecordId: 'inbound_1', actorUserId: 'user_1', expectedSnapshotId: saved.snapshotId });
-    expect(refreshed.reviewedOrderJson).toMatchObject({ dueDate: null, shipMethod: 'Staff pickup' });
+    expect(refreshed.reviewedOrderJson).toMatchObject({ jobLabel: null, dueDate: null, shipMethod: 'Staff pickup' });
     expect(refreshed.reviewedLineItemsJson[0]).toMatchObject({ selectedProductId: saved.reviewedLineItemsJson[0].selectedProductId, width: 2, height: 2, optionSelectionsJson: selected });
   });
 
@@ -3408,13 +3409,29 @@ describe("InboundOrderService editable review draft", () => {
       draft: {
         ...current,
         status: "draft",
-        reviewedOrderJson: { ...current.reviewedOrderJson, poNumber: "PO-CURRENT" },
+        reviewedOrderJson: { ...current.reviewedOrderJson, jobLabel: '  Renamed by Staff  ', poNumber: null },
       },
     });
 
     expect(result.orderId).toBe("order_1");
-    expect(orderRepo.createOrder).toHaveBeenCalledWith("org_1", expect.objectContaining({ poNumber: "PO-CURRENT" }));
+    expect(orderRepo.createOrder).toHaveBeenCalledWith("org_1", expect.objectContaining({ label: 'Renamed by Staff', poNumber: null }));
     expect(getRecord()).toMatchObject({ status: "submitted", createdOrderId: "order_1" });
+  });
+
+  test('keeps an incomplete inbound Job Label draft without creating an Order', async () => {
+    const { repo, getRecord } = makeRepository();
+    const orderRepo = makeOrderRepository();
+    const service = new InboundOrderService(repo as any, orderRepo as any, mockPriceLineItem);
+    await prepareReadyDraft(service, { lineItem: { optionSelectionsJson: completePbv2Selections(), pbv2TreeVersionId: 'tree_pvc' } });
+    const identity = { organizationId: 'org_1', inboundRecordId: 'inbound_1', actorUserId: 'user_1' };
+    const current = await service.getReviewDraft(identity);
+    await expect(service.createOrderFromReviewDraft({ ...identity, draft: {
+      ...current, status: 'draft', expectedSnapshotId: current.snapshotId,
+      reviewedOrderJson: { ...current.reviewedOrderJson, jobLabel: ' \t ' },
+    } })).rejects.toMatchObject({ errors: ['Job Label is required.'], reviewDraft: { status: 'draft' } });
+    expect(orderRepo.createOrder).not.toHaveBeenCalled();
+    expect(getRecord().createdOrderId).toBeNull();
+    expect((await service.getReviewDraft(identity)).reviewedOrderJson.jobLabel).toBe('');
   });
 
   test("materializes one explicitly both-sided artwork file as Front and Back", async () => {

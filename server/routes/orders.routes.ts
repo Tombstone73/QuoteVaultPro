@@ -244,6 +244,7 @@ import { afterOperationalCommit } from '../services/operationalDependencyEvents'
 import { normalizeOrderSaveRoutingMode } from '@shared/orderSaveRouting';
 import { enqueueOrderCreateEffects, planOrderCreateEffects, drainOrderCreateEffects, recoverPendingOrderEffects, type CreateScope } from '../services/orders/orderCreateEffects';
 import { canonicalOrderOperations } from "../services/orders/canonicalOrderOperations";
+import { OrderJobLabelRequiredError, requireOrderJobLabel } from '../services/orders/requireOrderJobLabel';
 import { runDirectOrderCreateFollowUp, type OrderWithFollowUp } from "../services/orders/directOrderCreateFollowUp";
 import {
     markStaffOrderCreateFollowUpVerified,
@@ -2658,6 +2659,7 @@ export async function registerOrderRoutes(
                 }
             }
 
+            orderFields.label = requireOrderJobLabel(orderFields.label);
             const resolvedIdentity = await resolveOrderCustomerContactIds({
                 organizationId,
                 customerId: orderFields.customerId,
@@ -2845,12 +2847,13 @@ export async function registerOrderRoutes(
     }
     app.locals.recoverPendingOrderCreateEffects=()=>recoverPendingOrderEffects(async scope=>{await dispatchOrderEffects(scope);});
     const prepareConfiguredEntry = async (actor:StaffOperationActor,input:z.infer<typeof orderEntryInput>) => {
+        const label = requireOrderJobLabel(input.header.label);
         const priced = await pricedOrderEntry(actor.organizationId,actor.userId,input);
         await reconcileCustomerPrices(actor,input,priced);
         const prepared = await prepareDirectOrderEntry(actor.organizationId,actor.userId,actor.organizationRole??'',{...input.header,lineItems:priced.lines.map(l=>l.native)});
         if(prepared.invalid) throw new StaffOperationError(400,prepared.invalid.message);
         const route = (input.routeAfterSave ?? normalizeOrderSaveRoutingMode((prepared.org.settings as any)?.preferences?.orders?.saveRoutingMode)) === 'route_eligible';
-        const details = { customer:priced.customer??null,contact:priced.contact??null,header:input.header,...(input.printedTotalCents!=null && {printedTotalCents:input.printedTotalCents,acceptedHeaderDifference:input.acceptHeaderDifference===true}),route,lines:priced.lines.map((l,i)=>({...l.detail,requiresProofApproval:prepared.lineItemsWithTax[i].requiresProofApproval})),tax:prepared.totalsResult.taxAmount,total:prepared.totalsResult.total };
+        const details = { customer:priced.customer??null,contact:priced.contact??null,header:{...input.header,label},...(input.printedTotalCents!=null && {printedTotalCents:input.printedTotalCents,acceptedHeaderDifference:input.acceptHeaderDifference===true}),route,lines:priced.lines.map((l,i)=>({...l.detail,requiresProofApproval:prepared.lineItemsWithTax[i].requiresProofApproval})),tax:prepared.totalsResult.taxAmount,total:prepared.totalsResult.total };
         return {prepared,details,route};
     };
     const pricedEntries = new WeakMap<StaffOperationTransaction,{key:string;value:Awaited<ReturnType<typeof prepareConfiguredEntry>>}>();
@@ -2866,7 +2869,7 @@ export async function registerOrderRoutes(
         return order;
     }
     const entryKey=(actor:StaffOperationActor,input:z.infer<typeof orderEntryInput>)=>JSON.stringify([actor.organizationId,actor.userId,input]);
-    const configuredCreate = defineStaffProtected({id:'orders.createConfigured',description:'Direct sales order from a chat-uploaded customer PO or staff instructions. No inbound record required. Supply poLine for each customer PO line. Compare discrepancies with orders.compareCustomerPrices before GO.',version:'1',input:orderEntryInput,
+    const configuredCreate = defineStaffProtected({id:'orders.createConfigured',description:'Direct sales order from a chat-uploaded customer PO or staff instructions. No inbound record required. Supply a nonblank Job Label (header.label); a PO is optional. Supply poLine for each customer PO line. Compare discrepancies with orders.compareCustomerPrices before GO.',version:'1',input:orderEntryInput,
         choices:actor=>({choiceReads:[compareCustomerPrices.id,investigateOrderEntry.id,orderEntryChoices.id,...(actor.permissions.includes('assistant.orders.create')?[previousOrderEntry.id]:[])]}),
         transports:[{method:'POST',path:'/api/orders'}],available:()=>true,authorize:()=>{},effects:['Create one numbered commercial order with its priced lines and audits','Queue initial proof reconciliation, staged artwork promotion, and the reviewed routing choice'],
         authorizeReceipt:async(actor,input,tx)=>{
@@ -2958,6 +2961,7 @@ export async function registerOrderRoutes(
                 return sendDirectOrderCreateResult(res, order, unverifiedOrderFollowUp);
             }
         } catch (error) {
+            if (error instanceof OrderJobLabelRequiredError) return res.status(error.status).json({success:false,code:error.code,message:error.message});
             if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
             if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
             if (error instanceof CustomerCreditPolicyError) {

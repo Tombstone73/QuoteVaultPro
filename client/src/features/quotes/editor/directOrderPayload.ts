@@ -121,7 +121,7 @@ export function buildDirectOrderPayloadFromEditorState(input: BuildDirectOrderPa
         taxAmount: input.taxAmount,
         taxableSubtotal: input.subtotal,
         discount: input.effectiveDiscount,
-        label: input.jobLabel || null,
+        label: input.jobLabel.trim() || null,
         poNumber: input.orderPoNumber.trim() || undefined,
         dueDate,
         deadlineJson: input.deadlineJson,

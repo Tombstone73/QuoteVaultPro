@@ -75,7 +75,7 @@ const price = jest.fn(async (input: any) => {
   return { lineTotalCents: 12100, pbv2TreeVersionId: input.pbv2TreeVersionIdOverride,
     pbv2SnapshotJson: { treeJson: tree, pricing: { totalCents: 12100 }, selectedOptions: Object.entries(input.pbv2ExplicitSelections).map(([optionId, value]) => ({ optionId, value })) } };
 });
-jest.unstable_mockModule("../db", () => ({ db: database }));
+jest.unstable_mockModule("../db", () => ({ db: database, hasQuoteAttachmentPagesTable: () => true, hasPageCountStatusColumn: () => true }));
 jest.unstable_mockModule("../storage", () => ({ storage: { getOrderById: async (org: string, id: string) => org === "org" && id === saved?.id ? saved : null } }));
 jest.unstable_mockModule("../services/orders/canonicalOrderOperations", () => ({ canonicalOrderOperations: { createInTransaction: create, create: jest.fn() } }));
 jest.unstable_mockModule("../services/pricing/PricingService", () => ({ priceLineItem: price }));
@@ -87,7 +87,7 @@ const service = new OrderIntakeService({searchProductCandidates:async args => {
 }});
 const scope = { organizationId: "org", userId: "staff", conversationId: "conversation" };
 const tree = (id: string) => ({ schemaVersion: 2, rootNodeIds: [id], nodes: { [id]: { id, kind: "question", label: "Sides", input: { type: "select", selectionKey: id, defaultValue: "single" }, choices: [{ value: "single", label: "Single Sided" }, { value: "double", label: "Double Sided" }] } } });
-const request = () => ({ ...scope, customerName: "Brainstorm Print", dueDate: "2026-11-05", lines: [{ productName: "Coroplast", quantity: 28, width: 24, height: 18, options: "", versionCount: 28 }],
+const request = () => ({ ...scope, customerName: "Brainstorm Print", label: '  Autumn Yard Sign Campaign  ', dueDate: "2026-11-05", lines: [{ productName: "Coroplast", quantity: 28, width: 24, height: 18, options: "", versionCount: 28 }],
   source: { attachmentId: "attachment", fileName: "po152918.pdf", poNumber: "152918", requestedDate: "2026-11-05", address: null, instructions: "28 versions, one each. MUST EOD 11/5", extractedFieldsVerified: true, warnings: [], linePricesCents: [null], linePrices: [{ basis: "line_total" as const, amountCents: 16500 }] } });
 const pending = () => rows(schema.assistantOrderIntakeSessions).filter(row => row.status !== "abandoned").at(-1)!;
 const plan = (result: any) => result.cards.find((card: any) => card.kind === "action_proposal")?.plan;
@@ -109,6 +109,17 @@ beforeEach(() => {
 });
 
 describe("persisted PO corrections (mock repositories, no actual orders)", () => {
+  it('keeps an incomplete draft without producing a confirmable Order when Job Label is blank', async () => {
+    const input = request();
+    input.lines[0].options = 'Prints 4/4';
+    const result = await service.prepareFromPurchaseOrder({ ...input, label: ' \t ' });
+    expect(result.response).toBe('Job Label is required.');
+    expect(plan(result)).toBeUndefined();
+    expect(pending().status).toBe('collecting');
+    expect(await service.revalidateCreateProposal({ organizationId: 'org', orderIntakeSessionId: pending().id, expectedProposalFingerprint: '' })).toMatchObject({ valid: false, code: 'ORDER_JOB_LABEL_REQUIRED' });
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("distinguishes monetary bases", () => {
     expect(purchaseOrderLineTotal({ basis: "line_total", amountCents: 16500 }, 28)).toBe(16500);
     expect(purchaseOrderLineTotal({ basis: "unit", amountCents: 16500 }, 28)).toBe(462000);
@@ -128,6 +139,7 @@ describe("persisted PO corrections (mock repositories, no actual orders)", () =>
     expect(preview.preview.sideEffects.join(" ")).not.toContain("$165.00 per unit");
     await service.createConfirmedOrder({ organizationId: "org", actorUserId: "staff", ...latest });
     expect(create).toHaveBeenCalledTimes(1);
+    expect(saved.payload.label).toBe('Autumn Yard Sign Campaign');
     expect(saved.payload).toMatchObject({ poNumber: "152918", dueDate: "2026-11-05", productionIntakePolicy: "deferred", lineItems: [{ productId: "yard", quantity: 28, totalPrice: 165, overridePriceCents: 16500, specsJson: { priceOverride: { mode: "override_total_after_margin", valueCents: 16500, baseCalculatedTotalCents: 12100 } } }] });
     expect(saved.payload.lineItems[0].productionNotes).toContain("28 versions across 28 pieces");
     expect(saved.pricing.effectiveTotalCents).toBe(16500);

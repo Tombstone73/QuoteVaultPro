@@ -21,6 +21,7 @@ import { previewOrderCustomerTransfer, transferOrderCustomer } from "./orderCust
 
 import { writeOrderUpsPayer } from "../ups/upsPayers";
 import type { UpsTransportationPayerInput } from "@shared/upsTransportationPayer";
+import { requireOrderJobLabel } from './requireOrderJobLabel';
 
 type CreateOrderPayload = Parameters<typeof storage.createOrder>[1];
 type UpdateOrderPayload = Parameters<typeof storage.updateOrder>[2];
@@ -100,14 +101,16 @@ class CanonicalOrderOperations {
 
   async normalizeOwnerIdentity(input: { organizationId: string; customerId?: string | null; contactId?: string | null; preserveExplicitCustomerClear?: boolean }) { return resolveOrderCustomerContactIds(input); }
 
-  /** Checkout composes canonical Order/Invoice creation with artwork and cart state in one transaction. */
-  async createInTransaction(tx: OrderTransaction, input: { organizationId: string; actorUserId: string; payload: CreateOrderPayload; auditDescription?: string }) {
+  /** Checkout and Assistant compose creation with their own state changes in one transaction. */
+  async createInTransaction(tx: OrderTransaction, input: { organizationId: string; actorUserId: string; source: 'assistant' | 'storefront'; payload: CreateOrderPayload; auditDescription?: string }) {
+    // Storefront checkout has no staff Job Label field.
+    const payload = input.source === 'storefront' ? input.payload : { ...input.payload, label: requireOrderJobLabel(input.payload.label) };
     const identity = await this.normalizeOwnerIdentity({ organizationId: input.organizationId, customerId: input.payload.customerId, contactId: input.payload.contactId });
     if (identity.customerId !== input.payload.customerId || identity.contactId !== input.payload.contactId) {
       throw new CanonicalOrderOperationError('ORDER_IDENTITY_REQUIRED', 'Customer or Contact access changed. Refresh checkout and try again.', undefined, 409);
     }
     const order = await new OrdersRepository(tx, true).createOrder(input.organizationId, {
-      ...input.payload, createdByUserId: input.actorUserId, customerId: identity.customerId, contactId: identity.contactId,
+      ...payload, createdByUserId: input.actorUserId, customerId: identity.customerId, contactId: identity.contactId,
     });
     await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "CREATE", entityType: "order", entityId: order.id, entityName: order.displayNumber || order.orderNumber, description: input.auditDescription ?? `Created order ${order.displayNumber || order.orderNumber}.` });
     return order;
@@ -120,11 +123,12 @@ class CanonicalOrderOperations {
   }
 
   async createCommercialOrder(input: OrderCreationActor & { payload: CreateOrderPayload; upsPayer?: UpsTransportationPayerInput }, tx?: OrderTransaction) {
+    const label = requireOrderJobLabel(input.payload.label);
     const identity = await resolveOrderCustomerContactIds({
       organizationId: input.organizationId, customerId: input.payload.customerId, contactId: input.payload.contactId,
       preserveExplicitCustomerClear: input.payload.customerId === null,
     }, tx);
-    const payload = { ...input.payload, createdByUserId: input.actorUserId, ...identity };
+    const payload = { ...input.payload, label, createdByUserId: input.actorUserId, ...identity };
     const persist = async (runner: OrderTransaction) => {
       const order = await new OrdersRepository(runner, true).createOrder(input.organizationId, payload);
       if (input.upsPayer && input.upsPayer.mode !== "company") {

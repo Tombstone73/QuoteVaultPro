@@ -350,6 +350,7 @@ export async function submitPortalStorefrontCart(req: Request) {
     }
     const order = await canonicalOrderOperations.createInTransaction(tx, {
       organizationId: scope.organizationId, actorUserId: scope.userId!,
+      source: 'storefront',
       auditDescription: `Customer placed portal pickup Order from cart ${cart.id}.`,
       payload: {
         customerId: scope.customerId, contactId: scope.contactId, createdByUserId: scope.userId!, status: 'new',

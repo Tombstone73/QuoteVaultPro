@@ -151,6 +151,7 @@ beforeEach(() => {
 function input(routeAfterSave?: string) {
   return {
     routeAfterSave,
+    label: "  Lobby Graphics  ",
     lineItems: [
       { productId: "product", description: "First", quantity: 1, totalPrice: 10, requiresProofApproval: false },
       { productId: "product", description: "Second", quantity: 1, totalPrice: 20 },
@@ -190,12 +191,20 @@ test("empty lines, Quote lineage and invalid staged allocations keep their exist
   expect(trace).toEqual([]);
 });
 
+test.each([undefined, null, '', ' \t\n ', 42])('rejects invalid submitted Job Label %p before creating an Order', async (label) => {
+  const result = await post().send({ ...input(), label }).expect(400);
+  expect(result.body).toEqual({ success: false, code: 'ORDER_JOB_LABEL_REQUIRED', message: 'Job Label is required.' });
+  expect(createOrder).not.toHaveBeenCalled();
+  expect(trace).toEqual([]);
+});
+
 test("a rejected commercial create never enters the audits or follow-up", async () => {
   failure = "commercial";
   await post().send(input()).expect(500, {
     success: false, code: "ORDER_CREATE_FAILED", message: "Failed to create order", error: "fixture commercial rejection",
   });
   expect(trace).toEqual(["commercial"]);
+  expect(createOrder).toHaveBeenCalledWith(org, expect.objectContaining({ label: 'Lobby Graphics' }));
 });
 
 test.each<[string, string | undefined, boolean]>([

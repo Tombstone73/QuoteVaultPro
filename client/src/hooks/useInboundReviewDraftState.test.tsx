@@ -59,6 +59,18 @@ test('successful save accepts canonical readback while obsolete query responses 
   render(fixture()); expect(state.form?.reviewNotes).toBe('Saved'); expect(state.dirty).toBe(false);
   expect(state.expectedSnapshotId('a')).toBe('a-2');
 });
+test('a legacy draft reopens with the saved staff Job Label, not a stale parser suggestion', () => {
+  const legacy = fixture();
+  render(legacy);
+  act(() => state.updateForm(current => ({ reviewedOrderJson: { ...current.reviewedOrderJson, jobLabel: '  West Lobby Signs  ', poNumber: null } })));
+  const submitted = state.form!;
+  const saved = { ...fixture('a', 2), reviewedOrderJson: { ...submitted.reviewedOrderJson, jobLabel: 'West Lobby Signs' } };
+  act(() => state.acceptSaved('a', saved, submitted));
+  render(fixture('b'));
+  render({ ...legacy, reviewedOrderJson: { ...legacy.reviewedOrderJson, jobLabel: 'Parser suggestion' } });
+  expect(state.form?.reviewedOrderJson).toMatchObject({ jobLabel: 'West Lobby Signs', poNumber: null });
+  expect(state.dirty).toBe(false);
+});
 test('typing while save or explicit reconciliation is pending remains unsaved after the earlier result returns', () => {
   render(); const submitted = state.form!;
   act(() => state.updateForm({ reviewNotes: 'Typed while pending' }));
@@ -71,6 +83,15 @@ test('deliberate reconciliation accepts its confirmed result and background upda
   act(() => state.acceptSaved('a', { ...fixture('a', 2), reviewNotes: 'Reconciled' }, submitted));
   expect(state.form).toEqual(cloneInboundReviewDraft({ ...fixture('a', 2), reviewNotes: 'Reconciled' }));
   expect(state.dirty).toBe(false);
+});
+test('explicit discard clears old partial inputs but keeps text entered during reload', () => {
+  render();
+  act(() => state.setInputDraft('line:0:width', '2.'));
+  const submitted = state.form!;
+  const discarded = state.inputDrafts;
+  act(() => state.setInputDraft('line:0:height', '3.'));
+  act(() => state.acceptSaved('a', fixture('a', 2), submitted, discarded));
+  expect(state.inputDrafts).toEqual({ 'line:0:height': '3.' });
 });
 test('late functional field patches apply to current form rather than replaying a captured sibling field', () => {
   render(); const latePricing = () => state.updateForm(current => ({ reviewedLineItemsJson: current.reviewedLineItemsJson.map(line => ({ ...line, pricingReviewJson: { ...line.pricingReviewJson, systemPriceCents: 16000 } })) }));

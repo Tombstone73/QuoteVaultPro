@@ -1,4 +1,5 @@
 import { generateInboundJson } from "./inboundJsonRecovery";
+import { suggestInboundJobLabel } from './inboundJobLabelSuggestion';
 import { aiProviderResolver } from "../ai/aiProviderResolver";
 import { resolveAiProviderCapabilities } from "../ai/providers/providerCapabilities";
 import { deadlineCalendarDate, orderDeadlineSchema } from "@shared/orderDeadline";
@@ -792,6 +793,7 @@ export class InboundOrderParsingService {
         "Interpret dates using receivedAt/email context. If a month/day has no year, use the context year unless it has already passed, then choose the next reasonable future date and add a warning.",
         PRINTING_SPECIFICATION_GUIDANCE,
         "Propose order.jobLabel from an explicit job name or the meaningful email subject. Keep it separate from the catalog product name. Read description-table rows and Stock/Material specifications, even when heuristic summary fields are null. Retain the literal material thickness/unit; never convert mil to mm by assumption. Preserve different front/back artwork instructions and finishing. For an approved price equation, retain its stated final total and rush component as source evidence, never a selling-price override.",
+        "For order.jobLabel, prefer the literal project, campaign, or job name in the message or its documents. Leave it null when the only evidence is a bare PO number, generic subject, or product category; do not invent a job name.",
         "Think like a print CSR: flag missing size, quantity, artwork, material, and other decisions that block accurate order entry.",
         "Treat purchase order attachments as highest-priority evidence, then other PDF/text attachment content, then email body, then subject.",
         "Read supplied PDF page images together with text and form values. Form field names can be arbitrary or misleading: use page labels and geometry. Existing poSummary values are heuristic hints, not superior to the original document. Never interpret unit-price lot quantities as money or digits in a price as order quantity.",
@@ -896,7 +898,8 @@ export class InboundOrderParsingService {
     const segmentedDraft = hasInterpretedLines ? quantityRefined : this.applyLineItemSegmentation(record, quantityRefined, evidenceBundle);
     const structuredRefined = this.applyStructuredLineItemInference(record, segmentedDraft, evidenceBundle);
     const detectedDraft = this.applyMissingDecisionDetection(structuredRefined);
-    const decisionsRefined = { ...detectedDraft, order: { ...detectedDraft.order, confidence: draft.order.confidence }, globalWarnings: [...detectedDraft.globalWarnings] };
+    const jobLabel = suggestInboundJobLabel(detectedDraft.order.jobLabel, getManualInboundEvidence(record).subject, detectedDraft.order.poNumber);
+    const decisionsRefined = { ...detectedDraft, order: { ...detectedDraft.order, jobLabel, confidence: draft.order.confidence }, globalWarnings: [...detectedDraft.globalWarnings] };
     if (decisionsRefined.lineItems.length === draft.lineItems.length) {
       decisionsRefined.lineItems = decisionsRefined.lineItems.map((line, index) => {
         const original = draft.lineItems[index];

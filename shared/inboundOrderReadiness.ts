@@ -3,6 +3,7 @@ import { inboundAttachmentRoleToClassification } from "./inboundAttachmentClassi
 import { resolveProductionSides } from "./productionHydration";
 import { hasUsableInboundLinePrice } from "./inboundOrderPricing";
 import { getMissingInboundPbv2RequiredOptions } from "./inboundOrderPbv2Options";
+import { normalizeOrderJobLabel, ORDER_JOB_LABEL_REQUIRED_MESSAGE } from "./orderJobLabel";
 type Draft = InboundOrderReviewDraftPayload | InboundOrderReviewDraftDto;
 type Decision = Draft["missingDecisionsJson"][number];
 export type InboundProductConfiguration = InboundOrderProductOptionsResponse["data"];
@@ -31,7 +32,7 @@ export function isInboundOptionsDecision(decision: Pick<Decision, "field" | "lab
   return inboundDecisionTarget(decision) === "product-options"
     && /required|missing|not selected|unselected|incomplete/i.test(`${decision.field} ${decision.label} ${decision.reason}`);
 }
-export type InboundReadinessTarget = "customer" | "product" | "quantity" | "dimensions" | "artwork" | "dueDate" | "fulfillment" | "pricing" | "product-options" | "review";
+export type InboundReadinessTarget = "jobLabel" | "customer" | "product" | "quantity" | "dimensions" | "artwork" | "dueDate" | "fulfillment" | "pricing" | "product-options" | "review";
 export type InboundReadinessProblem = { label: string; target: InboundReadinessTarget; lineIndex: number | null; fieldPath?: string };
 function inboundDecisionReadinessTarget(decision: Pick<Decision, "field" | "label" | "reason">): InboundReadinessTarget {
   if (isInboundEvidenceDecision(decision)) return "review";
@@ -187,6 +188,9 @@ export function inboundReviewDraftProblems(draft: Draft, configurations?: readon
   const errors: InboundReadinessProblem[] = [];
   const add = (label: string, target: InboundReadinessTarget, lineIndex: number | null = null, fieldPath?: string) => errors.push({ label, target, lineIndex, ...(fieldPath ? { fieldPath } : {}) });
   if (purpose === 'order' && draft.reviewedOrderJson.intent === 'quote') add('This is a Quote request. Create a Draft Quote, or deliberately change Prepare as to Order after confirming the customer is ordering.', 'review');
+  if (purpose === 'order' && draft.reviewedOrderJson.intent !== 'quote' && !normalizeOrderJobLabel(draft.reviewedOrderJson.jobLabel)) {
+    add(ORDER_JOB_LABEL_REQUIRED_MESSAGE, 'jobLabel', null, 'reviewedOrderJson.jobLabel');
+  }
   const customer = draft.reviewedCustomerJson;
   if (customer.senderMatch?.status === "ambiguous" && customer.selectedCustomerSource !== "staff_selected" && customer.selectedContactSource !== "staff_selected") {
     add("Sender email matches multiple customer/contact relationships. Confirm the correct customer and contact.", "customer");
@@ -263,6 +267,7 @@ export function inboundDecisionResolvedByCurrentDraft(draft: Draft, decision: Pi
   // invalid dimensions. Page geometry alone is a Prepress observation.
   if (isInboundArtworkSizeObservation(decision)) return true;
   if (isInboundEvidenceDecision(decision)) return false;
+  if (decisionField(decision.field) === 'order.joblabel') return Boolean(normalizeOrderJobLabel(draft.reviewedOrderJson.jobLabel));
   if (decisionReferencesRemovedLine(draft, decision)) return true;
   if (isArtworkDecision(decision) && hasArtworkBypassForOrder(draft)) return true;
   if (isArtworkDecision(decision) && artworkDecisionIsResolvedByAssignment(draft, decision)) return true;
