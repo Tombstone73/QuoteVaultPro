@@ -1474,6 +1474,54 @@ test('ordinary no-URL research finds and reads a public source without sending p
   }
 });
 
+const liveRendererTest = process.env.PH_REAL_RENDERER_QA === '1' ? test : test.skip;
+
+liveRendererTest('fresh composer uses real sandboxed Chromium and the public sheets for Grimco roll sizes', async () => {
+  const conversationUrl = await conversation();
+  const target = 'https://www.grimco.com/catalog/products/briteline7030precisionperf';
+  const call = (toolName: string, url: string) => ({kind:'call_tools',calls:[{toolName,arguments:{url}}]});
+  let technicalSheet: string | undefined;
+  let specSheet: string | undefined;
+  decide = async ({toolCatalog, observations}) => {
+    switch (observations.length) {
+      case 0:
+        expect(toolCatalog.map(tool=>tool.name)).toEqual(expect.arrayContaining(['web.open','web.render']));
+        return call('web.open',target);
+      case 1:
+        expect(observations[0].result?.data).toMatchObject({reader:'http',url:target});
+        return call('web.render',target);
+      case 2: {
+        expect(observations[1].status).toBe('succeeded');
+        const data = observations[1].result?.data as {reader:string; documentLinks:{label:string;url:string}[]};
+        expect(data.reader).toBe('chromium');
+        technicalSheet = data.documentLinks.find(link=>/technical data sheet/i.test(link.label))?.url;
+        specSheet = data.documentLinks.find(link=>/\bspec sheet\b/i.test(link.label))?.url;
+        expect(technicalSheet).toMatch(/^https:\/\/cdn\.grimco\.com\/.*\/PrecisionPerf7030SpecSheet\.pdf$/);
+        expect(specSheet).toMatch(/^https:\/\/cdn\.grimco\.com\/.*\/BritelinePrecisionPerf7030SpecSheet625\.pdf$/);
+        return {kind:'call_tools',calls:[technicalSheet!,specSheet!].map(url=>({toolName:'web.open',arguments:{url}}))};
+      }
+      default: {
+        expect(observations[2].result?.data).toMatchObject({contentType:'application/pdf',url:technicalSheet});
+        const pdf = observations[3].result?.data as {text:string};
+        expect(pdf.text).toMatch(/BL-PP541507030.*54[”"]\s*x\s*150[’']/);
+        expect(pdf.text).toMatch(/BL-PP601507030.*60[”"]\s*x\s*150[’']/);
+        return {kind:'complete',response:'The vendor spec sheet lists 54 in × 150 ft and 60 in × 150 ft. Chromium found the technical data sheet link: '+technicalSheet};
+      }
+    }
+  };
+  const reply = await request(app).post(conversationUrl+'/turns').set(signed()).send({
+    context, message:'What roll sizes are available, and what is the technical data sheet link? '+target,
+    clientRequestId:randomUUID(),
+  }).expect(201);
+  expect(reply.body.data.message.content).toContain('54 in × 150 ft and 60 in × 150 ft');
+  expect(reply.body.data.message.structuredCards).toContainEqual({kind:'public_web_sources',sources:[
+    {label:'Briteline 70/30 Precision Perf | Grimco',href:target},
+    {label:'PrecisionPerf7030SpecSheet.pdf',href:technicalSheet},
+    {label:'BritelinePrecisionPerf7030SpecSheet625.pdf',href:specSheet},
+  ]});
+  expect(await db.select({id:s.aiExecutionPlans.id}).from(s.aiExecutionPlans).where(eq(s.aiExecutionPlans.conversationId,conversationUrl.split('/').pop()!))).toHaveLength(0);
+}, 60000);
+
 test('ordinary keyless vendor research compares the tenant material with a public product table and linked PDF', async () => {
   const url = await conversation();
   const productUrl = 'https://vendor.test/films/selene-17';

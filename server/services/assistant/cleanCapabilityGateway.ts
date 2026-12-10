@@ -8,6 +8,7 @@ import { releasedObservation } from './operatorAnalysisWorkspace';
 import { documentImages, type WithDocumentImages } from '../ai/documentImages';
 
 import { canOpenPublicUrl, createPublicWebResearchTools, isPublicWebResearchConfigured } from './publicWebResearch';
+import { isPublicWebRendererConfigured } from './publicWebRenderTrial';
 
 const publicWebTools = createPublicWebResearchTools();
 function canResearch(context?: AssistantOperatorTrustedContext): context is AssistantOperatorTrustedContext {
@@ -61,8 +62,10 @@ export function createCleanCapabilityGateway(options: {
       ? options.staffOperations.modelCatalog(staffActor(context)) : [],
     catalog(context) {
       if (!canResearch(context)) return doors;
-      const web = isPublicWebResearchConfigured() ? publicWebTools
-        : context.staffSuppliedUrls?.length ? publicWebTools.filter(tool => tool.name === 'web.open') : [];
+      const search = isPublicWebResearchConfigured();
+      const read = search || Boolean(context.staffSuppliedUrls?.length);
+      const render = read && isPublicWebRendererConfigured();
+      const web = publicWebTools.filter(tool => tool.name === 'web.open' ? read : tool.name === 'web.search' ? search : render);
       return [...doors, ...web.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))];
     },
     async execute({ toolName, arguments: args, context }) {
@@ -71,7 +74,7 @@ export function createCleanCapabilityGateway(options: {
       if (!context.scope.userId || context.actor.userId !== context.scope.userId || !context.permissions.includes('assistant.internal_staff')) return { toolName, status: 'permission_denied' };
       const publicTool = publicWebTools.find(tool => tool.name === toolName);
       if (publicTool) {
-        if (!canResearch(context)) return rejected;
+        if (!canResearch(context) || (toolName === 'web.render' && !isPublicWebRendererConfigured())) return rejected;
         if (toolName === 'web.open' && !canOpenPublicUrl(args.url, context)) {
           return { toolName, status: 'rejected', warning: 'Use a public link supplied by staff or returned by a successful search or document discovery in this turn.' };
         }
