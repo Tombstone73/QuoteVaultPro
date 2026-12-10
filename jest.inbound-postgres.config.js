@@ -60,6 +60,8 @@ export default {
     '**/tests/quoteListSearch.postgres.integration.ts',
     '**/tests/inboundEmail.postgres.integration.ts',
     '**/tests/inboundEmailImport.postgres.integration.ts',
+    '**/tests/staffAccountAdministration.postgres.integration.ts',
+    '**/tests/customerPortalStaffOperations.postgres.integration.ts',
     '**/tests/inboundGmailAcknowledgement.postgres.integration.ts',
     '**/tests/artworkWorkflow.postgres.integration.ts',
     '**/tests/orderArtworkNative.postgres.integration.ts',

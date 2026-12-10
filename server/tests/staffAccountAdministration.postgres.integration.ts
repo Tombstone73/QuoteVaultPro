@@ -1,9 +1,11 @@
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import express from 'express';
 import request from 'supertest';
 import { eq,sql } from 'drizzle-orm';
-import { expect,test } from '@jest/globals';
+import { expect,jest,test } from '@jest/globals';
+import { staffAccountNoticeScheduler } from '../services/accountMailScheduling';
 import { organizations,users,userOrganizations,organizationAiSettings,authIdentities,outboundNotifications } from '@shared/schema';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
@@ -39,14 +41,17 @@ test('staff HTTP and reviewed GO use current tenant authority, atomic notices, a
   }
   await request(app).post('/api/users/invite').send(args).expect(404);
   identity={userId:admin,role:'admin'};
+  const wake = jest.spyOn(staffAccountNoticeScheduler, 'wake');
   const notices=()=>db.select().from(outboundNotifications).where(eq(outboundNotifications.organizationId,org));
-  await expect(db.transaction(async tx=>{ await ops.execute('memberships.invite',actor,args,tx); throw Error('force rollback'); })).rejects.toThrow('force rollback');
+  await expect(withOperationalEventScope(() => db.transaction(async tx=>{ await ops.execute('memberships.invite',actor,args,tx); throw Error('force rollback'); }))).rejects.toThrow('force rollback');
   expect(await db.select().from(users).where(eq(users.email,email))).toHaveLength(0);
   expect(await notices()).toHaveLength(0);
+  expect(wake).not.toHaveBeenCalled();
   const plan=await dispatchNativeGoFixture(app,gateway,actor,'memberships.invite',args);
   expect(await notices()).toHaveLength(0);
   const receipt=await plan.go().expect(200); await plan.go();
   expect(await notices()).toHaveLength(1);
+  expect(wake).toHaveBeenCalledTimes(1);
   const [target]=await db.select().from(users).where(eq(users.email,email));
   expect(target).toMatchObject({isAdmin:false,role:'employee',mustSetPassword:true,passwordHash:null});
   expect(await db.select().from(authIdentities).where(eq(authIdentities.userId,target.id))).toHaveLength(0);
@@ -77,7 +82,9 @@ test('staff HTTP and reviewed GO use current tenant authority, atomic notices, a
   expect((await reset.go()).status).not.toBe(200);
   await db.delete(userOrganizations).where(eq(userOrganizations.organizationId,other));
   const fresh=await dispatchNativeGoFixture(app,gateway,actor,'memberships.reset_password',{memberId:target.id});
+  wake.mockClear();
   await fresh.go().expect(200);await fresh.go();
+  expect(wake).toHaveBeenCalledTimes(1);
   expect((await notices()).filter(n=>n.relatedType==='staff_password_reset')).toHaveLength(1);
   const [disabled]=await db.select().from(authIdentities).where(eq(authIdentities.userId,target.id));
   expect(disabled.passwordHash).toBeNull();
@@ -86,4 +93,5 @@ test('staff HTTP and reviewed GO use current tenant authority, atomic notices, a
   while(await deliverStaffAccountNotice(async (_org,mail)=>{ await mail.beforeProviderSubmission();revokedSubmissions++; },org)) {}
   expect(revokedSubmissions).toBe(0);
   expect((await notices()).filter(n=>n.status==='STALE')).toHaveLength(3);
+  wake.mockRestore();
 });

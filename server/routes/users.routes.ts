@@ -1,3 +1,4 @@
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import type { Express, RequestHandler } from 'express';
 import { db } from '../db';
 import { staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
@@ -19,7 +20,7 @@ export function registerUsersRoutes(app: Express, middleware: {
         const rows = await registry.read(id,actor,{});
         res.json(id === directory.id ? rows : {success:true,data:rows});
       } else {
-        const result = await db.transaction(tx => registry.execute(id, actor, input(req), tx));
+        const result = await withOperationalEventScope(() => db.transaction(tx => registry.execute(id, actor, input(req), tx)));
         res.json(result);
       }
     } catch (error) {
