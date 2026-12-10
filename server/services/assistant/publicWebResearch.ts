@@ -5,6 +5,7 @@ import * as net from "node:net";
 import { z } from "zod";
 import { extractMachineReadablePdfText, PdfDocumentLimitError } from "../pdfDocumentText";
 import { extractPublicHtml, type PublicHtmlEvidence } from "./publicWebPageExtraction";
+import { PublicWebRendererError, publicWebRendererAvailability, readRenderedPublicPage } from "./publicWebRenderTrial";
 import type { AssistantOperatorTrustedContext } from "./operatorRuntime";
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 
@@ -16,6 +17,7 @@ const MAX_EXTRACTED_TEXT = 30_000;
 const REQUEST_TIMEOUT_MS = 8_000;
 const searchInput = z.object({ query: z.string().trim().min(2).max(300), limit: z.number().int().min(1).max(8).default(5) }).strict();
 const openInput = z.object({ url: z.string().trim().url().max(2_000) }).strict();
+const publicUrlJsonSchema = { type: "object", additionalProperties: false, required: ["url"], properties: { url: { type: "string", format: "uri", maxLength: 2000 } } };
 
 function normalizedPublicUrl(value: unknown): string | null {
   const parsed = openInput.safeParse({ url: value });
@@ -35,7 +37,7 @@ export function canOpenPublicUrl(value: unknown, context: AssistantOperatorTrust
     if (observation.gatewayToolName !== observation.toolName || observation.status !== 'succeeded') return false;
     const data = observation.result?.data as { results?: { url: string }[]; documentLinks?: { url: string }[] } | undefined;
     const links = observation.toolName === 'web.search' ? data?.results
-      : observation.toolName === 'web.open' ? data?.documentLinks : undefined;
+      : ['web.open', 'web.render'].includes(observation.toolName) ? data?.documentLinks : undefined;
     return links?.some(candidate => normalizedPublicUrl(candidate.url) === url);
   }));
 }
@@ -65,7 +67,7 @@ function isPublicAddress(address: string): boolean {
   return false;
 }
 
-async function resolvePublicUrl(rawUrl: string, lookup: Lookup): Promise<{ url: URL; address: string }> {
+export async function resolvePublicUrl(rawUrl: string, lookup: Lookup = publicLookup): Promise<{ url: URL; address: string }> {
   const url = new URL(rawUrl);
   if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || (url.port && url.port !== "80" && url.port !== "443")) throw new Error("Unsafe public web destination.");
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -240,7 +242,8 @@ export function isPublicWebResearchConfigured(): boolean {
  * search subscription. Never advertise a search provider that is not configured.
  */
 export function availablePublicWebResearchTools(client = new PublicWebResearchClient()): AssistantOperatorSemanticTool[] {
-  return createPublicWebResearchTools(client).filter(tool => tool.name === "web.open" || isPublicWebResearchConfigured());
+  return createPublicWebResearchTools(client).filter(tool => tool.name === "web.open" ||
+    (tool.name === "web.search" && isPublicWebResearchConfigured()));
 }
 
 function searchConfigured(): { endpoint: string; key: string } | null {
@@ -292,7 +295,7 @@ export function createPublicWebResearchTools(client = new PublicWebResearchClien
     },
   }, {
     name: "web.open",
-    inputSchema: { type: "object", additionalProperties: false, required: ["url"], properties: { url: { type: "string", format: "uri", maxLength: 2000 } } },
+    inputSchema: publicUrlJsonSchema,
     description: "Read a public page or PDF supplied by staff, returned by web.search, or linked as a document in a page already read this turn. Returns bounded text, product evidence and any accessible document links. HTML extraction does not run JavaScript.",
     async execute({ arguments: args, context }) {
       if (!context.scope.organizationId || !context.permissions.includes("assistant.internal_staff")) return { status: "permission_denied" };
@@ -303,9 +306,39 @@ export function createPublicWebResearchTools(client = new PublicWebResearchClien
       try {
         const maySendUrl = (url: string) => !containsHighRiskEgress(url, context);
         const page = await client.open(input.url, maySendUrl);
-        return { status: "succeeded", result: { status: "succeeded", data: { ...page, sourceType: "public_web", access: "public_unauthenticated", retrievedAt: new Date().toISOString() }, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString(), label: "public web page" } } } as any };
+        const rendererAvailability = page.url.startsWith("https://") && page.contentType.startsWith("text/html")
+          ? await publicWebRendererAvailability() : undefined;
+        if (rendererAvailability) {
+          console.info("[AI_OPERATOR_TRACE]", { stage: "public_renderer_readiness", correlationId: context.correlationId, availability: rendererAvailability });
+        }
+        return { status: "succeeded", result: { status: "succeeded", data: { ...page, rendererAvailability, reader: "http", sourceType: "public_web", access: "public_unauthenticated", retrievedAt: new Date().toISOString() }, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString(), label: "public web page" } } } as any };
       }
       catch (error) { return { status: "rejected", warning: error instanceof Error ? error.message : "Public page could not be opened safely." }; }
+    },
+  }, {
+    name: "web.render",
+    inputSchema: publicUrlJsonSchema,
+    description: "DEV fallback for a public HTML page already read by web.open this turn. Use it once when the static response lacks the facts or document links requested. It returns evidence from isolated Chromium without sign-in.",
+    async execute({ arguments: args, context }) {
+      if (!context.scope.organizationId || !context.permissions.includes("assistant.internal_staff")) return { status: "permission_denied" };
+      const url = normalizedPublicUrl(args.url);
+      const observations = context.analysisObservations ?? [];
+      const alreadyTried = observations.some(item => item.gatewayToolName === "web.render");
+      const staticRead = observations.some(item => {
+        if (item.gatewayToolName !== "web.open" || item.toolName !== "web.open" || item.status !== "succeeded") return false;
+        const data = item.result?.data as { url?: string; contentType?: string } | undefined;
+        return normalizedPublicUrl(data?.url) === url && data?.contentType?.startsWith("text/html");
+      });
+      if (!url?.startsWith("https://") || !staticRead || alreadyTried || containsHighRiskEgress(url, context)) {
+        return { status: "rejected", warning: "Render an HTTPS page only after its ordinary HTML read and only once in this turn." };
+      }
+      try {
+        const page = await readRenderedPublicPage(url);
+        return { status: "succeeded", result: { status: "succeeded", data: { ...page, sourceType: "public_web", access: "public_unauthenticated" } } };
+      } catch (error) {
+        const failure = error instanceof PublicWebRendererError ? error : new PublicWebRendererError("renderer_service_unavailable");
+        return { status: "failed", failureCode: failure.code, warning: failure.message };
+      }
     },
   }];
 }

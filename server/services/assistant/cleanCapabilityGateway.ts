@@ -61,8 +61,13 @@ export function createCleanCapabilityGateway(options: {
       ? options.staffOperations.modelCatalog(staffActor(context)) : [],
     catalog(context) {
       if (!canResearch(context)) return doors;
-      const web = isPublicWebResearchConfigured() ? publicWebTools
-        : context.staffSuppliedUrls?.length ? publicWebTools.filter(tool => tool.name === 'web.open') : [];
+      const search = isPublicWebResearchConfigured();
+      const read = search || Boolean(context.staffSuppliedUrls?.length);
+      const observations = context.analysisObservations ?? [];
+      const render = read && !observations.some(o => o.gatewayToolName === 'web.render') && observations.some(o =>
+        o.toolName === 'web.open' && o.gatewayToolName === 'web.open' && o.status === 'succeeded' &&
+        (o.result?.data as {rendererAvailability?: string} | undefined)?.rendererAvailability === 'ready');
+      const web = publicWebTools.filter(tool => tool.name === 'web.open' ? read : tool.name === 'web.search' ? search : render);
       return [...doors, ...web.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))];
     },
     async execute({ toolName, arguments: args, context }) {
