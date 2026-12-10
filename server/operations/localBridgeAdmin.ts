@@ -1,3 +1,5 @@
+import { readPrintAgentPresence, revokePrintAgentPresence } from '../services/printAgentPresence';
+import { afterOperationalCommit } from '../services/operationalDependencyEvents';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -24,13 +26,19 @@ const settings = '/settings/local-bridge';
 export const listAgents = defineStaffRead({ ...policy,id:'bridge.agents', description:'Inspect paired workstations, profile assignments and unfinished job counts.',input:empty,transports:endpoint('GET','agents'),
   async read({organizationId:org}) {
     const [rows, assignments, printing, copying] = await Promise.all([
-      db.select({id:agents.id,name:agents.name,status:agents.status,connectionHealth:agents.connectionHealth,machineLabel:agents.machineLabel,agentVersion:agents.agentVersion,
+      db.select({id:agents.id,name:agents.name,status:agents.status,tokenHash:agents.tokenHash,connectionHealth:agents.connectionHealth,machineLabel:agents.machineLabel,agentVersion:agents.agentVersion,
         configuredTravelerPrinterName:agents.configuredTravelerPrinterName,knownWindowsQueues:agents.knownWindowsQueues,inventoryReportedAt:agents.inventoryReportedAt,lastSeenAt:agents.lastSeenAt,createdAt:agents.createdAt,revokedAt:agents.revokedAt}).from(agents).where(eq(agents.organizationId,org)).orderBy(desc(agents.updatedAt)),
       db.select({id:profiles.id,printAgentId:profiles.printAgentId,displayName:profiles.displayName,windowsQueueName:profiles.windowsQueueName,isActive:profiles.isActive}).from(profiles).where(eq(profiles.organizationId,org)),
       db.select({agentId:jobs.agentId,count:sql<number>`count(*)::int`}).from(jobs).where(unfinished(org)).groupBy(jobs.agentId),
       db.select({agentId:copies.claimedByAgentId,count:sql<number>`count(*)::int`}).from(copies).where(and(eq(copies.organizationId,org),eq(copies.status,'claimed'))).groupBy(copies.claimedByAgentId),
     ]);
-    return rows.map(r=>({...r, servesMultipleQueues:supportsMultiQueueAgent(r.agentVersion), profiles:assignments.filter(p=>p.printAgentId===r.id), outstandingPrintJobs:printing.find(p=>p.agentId===r.id)?.count??0,outstandingCopyJobs:copying.find(p=>p.agentId===r.id)?.count??0}));
+    return rows.map(({tokenHash,...r}) => {
+      const presence = r.status === 'active' ? readPrintAgentPresence(tokenHash) : null;
+      return { ...r, connectionHealth: presence ?? r.connectionHealth,
+        lastSeenAt: presence ? new Date(Math.max(Date.parse(presence.reportedAt), r.lastSeenAt?.getTime() ?? 0)) : r.lastSeenAt,
+        servesMultipleQueues:supportsMultiQueueAgent(r.agentVersion), profiles:assignments.filter(p=>p.printAgentId===r.id),
+        outstandingPrintJobs:printing.find(p=>p.agentId===r.id)?.count??0,outstandingCopyJobs:copying.find(p=>p.agentId===r.id)?.count??0 };
+    });
   }, projectForDispatch:(_,rows)=> (rows as any[]).map(({id,status,profiles,outstandingPrintJobs,outstandingCopyJobs})=>({id,status,profileIds:profiles.map((p:{id:string})=>p.id),outstandingPrintJobs,outstandingCopyJobs})),
 });
 
@@ -78,7 +86,7 @@ async function retirable(org:string,agentId:string,tx?:Tx){const conn=tx??db;
 }
 export const revoke=defineStaffProtected({...policy,id:'bridge.revoke',version:'1',description:'Retire one active paired identity after checking unfinished assignments.',transports:endpoint('POST','agents/:id/revoke'),input:z.object({agentId:id}).strict(),effects:['Revoke the selected agent credential; keep the identity and job history.'],
   async preview(a,i,tx){return {summary:'Revoke one paired agent',details:i,revision:privateRevision(await retirable(a.organizationId,i.agentId,tx))};},
-  async execute(a,i,tx){await retirable(a.organizationId,i.agentId,tx);await tx.update(agents).set({status:'revoked',revokedAt:new Date(),updatedAt:new Date()}).where(and(eq(agents.organizationId,a.organizationId),eq(agents.id,i.agentId),eq(agents.status,'active')));return {};}});
+  async execute(a,i,tx){await retirable(a.organizationId,i.agentId,tx);const [revoked]=await tx.update(agents).set({status:'revoked',revokedAt:new Date(),updatedAt:new Date()}).where(and(eq(agents.organizationId,a.organizationId),eq(agents.id,i.agentId),eq(agents.status,'active'))).returning({tokenHash:agents.tokenHash});if(revoked)afterOperationalCommit(async()=>revokePrintAgentPresence(revoked.tokenHash));return {};}});
 
 const folderFilter=(org:string,c:string)=>and(eq(folders.organizationId,org),eq(folders.customerId,c),eq(folders.destinationType,'customer_art_folder'));
 async function destinations(org:string,c:string,tx?:Tx){const conn=tx??db;

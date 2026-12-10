@@ -1,3 +1,4 @@
+import { notifyPrintAgentOfQueuedWork, observePrintAgentWake } from '../services/printAgentWakeDelivery';
 import { getPrintAgentRealtimeConfiguration, getPrintAgentWakeTopic, publishPrintAgentWake } from "../services/printAgentWake";
 import { jest, describe, test, expect } from "@jest/globals";
 
@@ -21,21 +22,47 @@ describe("Print Agent Supabase wake publisher", () => {
   });
 
   test("publishes a data-free queue_changed wake with a bounded retry", async () => {
-    const fetchImpl = jest.fn()
-      .mockResolvedValueOnce({ ok: false, status: 503 })
-      .mockResolvedValueOnce({ ok: true, status: 200 });
-    const wake = await publishPrintAgentWake(tokenHash, { env, fetchImpl: fetchImpl as any, sleep: async () => undefined });
+    const fetchImpl = jest.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null,{status:503}))
+      .mockResolvedValueOnce(new Response(null,{status:200}));
+    const wake = await publishPrintAgentWake(tokenHash, { env, fetchImpl, sleep: async () => undefined });
     expect(wake).toEqual({ published: true, attempts: 2 });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     const [url, options] = fetchImpl.mock.calls[0];
     expect(String(url)).toContain("/realtime/v1/api/broadcast/");
     expect(String(url)).not.toContain("service-role-only-on-server");
-    expect(options.body).toBe(JSON.stringify({ type: "queue_changed" }));
+    expect(options?.body).toBe(JSON.stringify({ type: "queue_changed" }));
     expect((options as RequestInit).signal).toBeInstanceOf(AbortSignal);
-    expect(options.body).not.toContain(tokenHash);
+    expect(options?.body).not.toContain(tokenHash);
   });
 
   test("does not turn a durable job into a failure when realtime is not configured", async () => {
     await expect(publishPrintAgentWake(tokenHash, { env: {} })).resolves.toEqual({ published: false, attempts: 0, reason: "realtime_not_configured" });
   });
+});
+
+test('retries failed or unacknowledged broadcasts only for committed work until an empty queue is confirmed', async () => {
+  jest.useFakeTimers();
+  const publish = jest.fn<typeof publishPrintAgentWake>()
+    .mockResolvedValueOnce({ published: false, attempts: 2, reason: 'publish_failed' })
+    .mockResolvedValue({ published: true, attempts: 1 });
+  try {
+    await jest.advanceTimersByTimeAsync(300_000);
+    expect(publish).not.toHaveBeenCalled();
+    await notifyPrintAgentOfQueuedWork(tokenHash, publish);
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(publish).toHaveBeenCalledTimes(2);
+
+    const staleConfirmation = observePrintAgentWake(tokenHash);
+    await notifyPrintAgentOfQueuedWork(tokenHash, publish);
+    staleConfirmation();
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(publish).toHaveBeenCalledTimes(4);
+    observePrintAgentWake(tokenHash)();
+    await jest.advanceTimersByTimeAsync(300_000);
+    expect(publish).toHaveBeenCalledTimes(4);
+  } finally {
+    observePrintAgentWake(tokenHash)();
+    jest.useRealTimers();
+  }
 });

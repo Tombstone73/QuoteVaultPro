@@ -171,3 +171,94 @@ test('profile tests and Quick Notes wake only the paired agent after the durable
     names.forEach((name,i)=>{if(previous[i]===undefined)delete process.env[name];else process.env[name]=previous[i];});
   }
 });
+
+test('opted-in agent reports idle status without querying PostgreSQL and keeps authoritative recovery and revocation', async () => {
+  const id = randomUUID(), raw = 'presence-fixture-' + randomUUID();
+  await db.insert(localBridgeAgents).values({ id, organizationId: org, name: 'Presence fixture', status: 'active', tokenHash: hash(raw) });
+  const settings = { PRINT_AGENT_VOLATILE_PRESENCE_ENABLED:'true', SUPABASE_URL:'https://wake.invalid',
+    SUPABASE_PUBLISHABLE_KEY:'fixture', SUPABASE_SERVICE_ROLE_KEY:'fixture' };
+  const previous = Object.fromEntries(Object.keys(settings).map(key => [key,process.env[key]]));
+  Object.assign(process.env,settings);
+  const connection = { state:'connected', error:null };
+  const heartbeat = (windowsQueues = ['Synthetic PDF']) => request(app).post('/api/local-bridge/heartbeat').auth(raw,{type:'bearer'})
+    .send({ agentVersion:'1.0.34', name:'Synthetic PC', windowsQueues, connection, presenceProtocol:1 });
+  const presence = (key = raw, state = 'connected') => request(app).post('/api/local-bridge/presence').auth(key,{type:'bearer'}).send({state,error:null});
+  try {
+    await presence().expect(409); // Empty lease table, as after a backend restart.
+    await heartbeat().expect(200).expect(r => expect(r.body.data).toMatchObject({presenceProtocol:1,hasPendingDirectPrintJobs:false}));
+    const select = jest.spyOn(db,'select'), update = jest.spyOn(db,'update');
+    try {
+      await presence().expect(200);
+      await presence(raw,'reconnecting').expect(200);
+      await presence(raw,'connected').expect(200);
+      await presence(otherToken).expect(409);
+      expect(select).not.toHaveBeenCalled();
+      expect(update).not.toHaveBeenCalled();
+      await heartbeat().expect(200);
+      expect(select).toHaveBeenCalledTimes(2); // current pairing + compatible queue probe
+      expect(update).not.toHaveBeenCalled();
+      await heartbeat(['Synthetic PDF','Second queue']).expect(200);
+      expect(update).toHaveBeenCalledTimes(1);
+    } finally {
+      select.mockRestore(); update.mockRestore();
+    }
+
+    const admin = await request(app).get('/api/local-bridge/admin/agents').set('x-staff','admin').expect(200);
+    expect(admin.body.data.find((a: {id:string})=>a.id===id)).toMatchObject({connectionHealth:{state:'connected'},knownWindowsQueues:['Synthetic PDF','Second queue']});
+    expect(JSON.stringify(admin.body)).not.toContain(hash(raw));
+    const foreign = await request(app).get('/api/local-bridge/admin/agents').set('x-staff','admin').set('x-other-tenant','yes').expect(200);
+    expect(foreign.body.data.map((a:{id:string})=>a.id)).not.toContain(id);
+
+    await request(app).post('/api/local-bridge/admin/agents/'+id+'/revoke').set('x-staff','admin').send({}).expect(200);
+    await presence().expect(401);
+    await heartbeat().expect(401);
+    await request(app).get('/api/local-bridge/direct-print/jobs').auth(raw,{type:'bearer'}).expect(401);
+  } finally {
+    for (const [key,value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});
+
+test('an offline agent catches up a queued batch after missed wakes and no completed print can be claimed twice', async () => {
+  const id = randomUUID(), raw = 'offline-fixture-' + randomUUID(), queue = 'Synthetic QA queue';
+  await db.insert(users).values({id:'test-staff',email:'print-test@example.invalid'}).onConflictDoNothing();
+  await db.insert(localBridgeAgents).values({id,organizationId:org,name:'Offline fixture',status:'active',
+    tokenHash:hash(raw),agentVersion:'1.0.34',knownWindowsQueues:[queue],configuredTravelerPrinterName:queue});
+  const [profile] = await db.insert(printerProfiles).values({organizationId:org,displayName:queue,windowsQueueName:queue,
+    printerType:'production_ticket',supportedDocuments:['quick_note'],printAgentId:id,isActive:true}).returning();
+
+  const settingNames = ['SUPABASE_URL','SUPABASE_PUBLISHABLE_KEY','SUPABASE_SERVICE_ROLE_KEY','PRINT_AGENT_VOLATILE_PRESENCE_ENABLED'];
+  const previous = new Map(settingNames.map(name => [name,process.env[name]]));
+  Object.assign(process.env,{SUPABASE_URL:'https://wake.invalid',SUPABASE_PUBLISHABLE_KEY:'fixture',
+    SUPABASE_SERVICE_ROLE_KEY:'fixture',PRINT_AGENT_VOLATILE_PRESENCE_ENABLED:'true'});
+  const publish = jest.spyOn(globalThis,'fetch').mockImplementation(async () => new Response(null,{status:202}));
+  try {
+    const jobs = await Promise.all(['First queued job','Second queued job'].map(note =>
+      request(app).post('/api/direct-print/quick-note').set('x-staff','admin')
+        .send({destinationId:profile.id,note,copies:2,requestKey:randomUUID()}).expect(202)));
+    expect(publish).toHaveBeenCalledTimes(2);
+    const keys = jobs.map(job => job.body.data.id as string);
+    // No subscriber was listening. A renewed authorization after startup or
+    // a lost lease still discovers the durable batch.
+    const hello = await request(app).post('/api/local-bridge/heartbeat').auth(raw,{type:'bearer'})
+      .send({agentVersion:'1.0.34',windowsQueues:[queue],connection:{state:'connected',error:null},presenceProtocol:1}).expect(200);
+    expect(hello.body.data.hasPendingDirectPrintJobs).toBe(true);
+    const list = () => request(app).get('/api/local-bridge/direct-print/jobs').auth(raw,{type:'bearer'});
+    expect((await list().expect(200)).body.data.map((job:{id:string})=>job.id).sort()).toEqual(keys.sort());
+    for (const key of keys) {
+      const send = (action:string) => request(app).post('/api/local-bridge/direct-print/jobs/'+key+'/'+action).auth(raw,{type:'bearer'}).send({});
+      await send('claim').expect(200).expect(result => expect(result.body.data).toMatchObject({queueName:queue,copies:2}));
+      await send('submitted').expect(200);
+      await send('claim').expect(409);
+    }
+    expect((await list().expect(200)).body.data).toEqual([]);
+    for (const key of keys) {
+      const [saved] = await db.select().from(directPrintJobs).where(eq(directPrintJobs.id,key));
+      expect(saved).toMatchObject({status:'submitted',attempts:1});
+    }
+  } finally {
+    publish.mockRestore();
+    previous.forEach((value,key) => { if (value === undefined) delete process.env[key]; else process.env[key] = value; });
+  }
+});

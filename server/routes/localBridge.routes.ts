@@ -1,3 +1,5 @@
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
+import { printAgentPresenceEnabled, registerPrintAgentPresence, reportPrintAgentPresence } from '../services/printAgentPresence';
 import { readProductionTicketPrintContext } from "../services/productionTicketDirectPrint";
 import { verifiedPrintQueue, savedUpsLabel, printPayload } from '../services/reviewedDirectPrint';
 import crypto from "crypto";
@@ -20,6 +22,7 @@ import { getOrderTravelerSource } from "../services/orderTravelerSourceService";
 import { buildClaimedTravelerWebUrl, getCanonicalTravelerWebOrigin } from "../lib/directTravelerPrintUrl";
 import { getPublicWebOrigin } from "../lib/appRuntimeConfig";
 import { getPrintAgentRealtimeConfiguration } from "../services/printAgentWake";
+import { observePrintAgentWake } from "../services/printAgentWakeDelivery";
 import { isNumericAgentVersion, supportedAgentDocumentTypes, supportsMultiQueueAgent, supportsProfileTestAgent, supportsQuickNoteAgent, supportsShippingDocumentAgent, supportsUpsLabelAgent } from "../lib/directPrintAgentCapabilities";
 import { canAgentServeQueue } from "../services/printAgentQueueMapping";
 import { productionLabelPrintContextSchema } from "@shared/productionItemLabels";
@@ -81,7 +84,7 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
   app.get('/api/local-bridge/admin/agents', ...admin,json(req=>read(req,bridge.listAgents)));
   app.get('/api/local-bridge/admin/agents/:id/replacement-preview', ...admin,json(req=>read(req,bridge.previewReplacement,{sourceId:req.params.id,targetAgentId:req.query.targetAgentId})));
   app.post('/api/local-bridge/admin/agents/:id/reassign-profiles', ...admin,json(req=>execute(req,bridge.reassign,{...req.body,sourceId:req.params.id})));
-  app.post('/api/local-bridge/admin/agents/:id/revoke', ...admin,json(req=>execute(req,bridge.revoke,{agentId:req.params.id})));
+  app.post('/api/local-bridge/admin/agents/:id/revoke', ...admin,json(req=>withOperationalEventScope(()=>execute(req,bridge.revoke,{agentId:req.params.id}))));
   app.get('/api/local-bridge/admin/jobs', ...admin,json(req=>read(req,bridge.copyJobs)));
   app.get('/api/local-bridge/admin/destinations', ...admin,json(req=>read(req,bridge.readDestination,req.query)));
   const capture = (req:Request)=>bridge.folderCapture.capture(staffActorFromRequest(req),bridge.folderInput.parse(req.body));
@@ -106,6 +109,19 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
   };
   app.get("/api/local-bridge/admin/agent-package", ...admin, download(bridge.legacyPackage));
   app.get("/api/local-bridge/admin/traveler-print-agent-package", ...admin, download(bridge.travelerPackage));
+  // This route has no access to business data or to print/claim authority.
+  app.post('/api/local-bridge/presence', (req, res) => {
+    if (!printAgentPresenceEnabled()) return res.sendStatus(404);
+    res.set('Cache-Control', 'no-store');
+    const token = req.get('Authorization')?.match(/^Bearer ([^\s]+)$/i)?.[1];
+    if (!token) return res.sendStatus(401);
+    const health = bridgeConnectionSchema.safeParse(req.body);
+    if (!health.success) return res.status(400).json({ error: 'Invalid bridge connection status.' });
+    const result = reportPrintAgentPresence(tokenHash(token), health.data);
+    if (result === 'revoked') return res.sendStatus(401);
+    if (result === 'renew') return res.sendStatus(409);
+    res.json({ success: true });
+  });
   app.post("/api/local-bridge/heartbeat", bridgeAuth, async (req: any, res) => {
     const agent = req.bridgeAgent;
     const reportedVersion = typeof req.body?.agentVersion === "string" ? req.body.agentVersion.trim() : undefined;
@@ -122,14 +138,30 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
     }
     const inventory = supportsMultiQueueAgent(agentVersion) && Array.isArray(reportedQueues)
       ? Array.from(new Set(reportedQueues.map((queue: string) => queue.trim()))) : null;
-    await db.update(localBridgeAgents).set({ lastSeenAt: new Date(), machineLabel: String(req.body?.name || agent.name),
+    const presenceProtocol = req.body?.presenceProtocol === 1 && health?.success &&
+      printAgentPresenceEnabled() && getPrintAgentRealtimeConfiguration() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    if (presenceProtocol && health?.success) {
+      const machineLabel = String(req.body?.name || agent.name);
+      const inventoryChanged = inventory && (inventory.length !== agent.knownWindowsQueues.length ||
+        inventory.some(queue => !agent.knownWindowsQueues.includes(queue)));
+      if (machineLabel !== agent.machineLabel || agentVersion !== agent.agentVersion || inventoryChanged || (inventory && !agent.inventoryReportedAt)) {
+        const [updated] = await db.update(localBridgeAgents).set({
+          machineLabel, agentVersion, ...(inventoryChanged || (inventory && !agent.inventoryReportedAt)
+            ? { knownWindowsQueues: inventory!, inventoryReportedAt: new Date() } : {}),
+          updatedAt: new Date(),
+        }).where(and(eq(localBridgeAgents.id, agent.id), eq(localBridgeAgents.tokenHash, agent.tokenHash),
+          eq(localBridgeAgents.status, 'active'))).returning({ id: localBridgeAgents.id });
+        if (!updated) return res.sendStatus(401);
+      }
+      if (!registerPrintAgentPresence(agent.tokenHash, health.data)) return res.sendStatus(401);
+    } else await db.update(localBridgeAgents).set({ lastSeenAt: new Date(), machineLabel: String(req.body?.name || agent.name),
       agentVersion, ...(inventory ? { knownWindowsQueues: inventory, inventoryReportedAt: new Date() } : {}),
       ...(health?.success ? { connectionHealth: { ...health.data, reportedAt: new Date().toISOString() } } : {}),
       updatedAt: new Date() }).where(eq(localBridgeAgents.id, agent.id));
     const [pending] = await db.select({ id: directPrintJobs.id }).from(directPrintJobs).where(and(
       eq(directPrintJobs.organizationId, agent.organizationId), eq(directPrintJobs.agentId, agent.id),
       eq(directPrintJobs.status, 'queued'), inArray(directPrintJobs.documentType, supportedBridgeJobTypes(agentVersion)))).limit(1);
-    res.json({ success: true, data: { status: "active", agentVersion, hasPendingDirectPrintJobs: !!pending } });
+    res.json({ success: true, data: { status: "active", agentVersion, hasPendingDirectPrintJobs: !!pending, ...(presenceProtocol ? { presenceProtocol: 1 } : {}) } });
   });
   // Setup selects the original/default queue only. The running executable
   // separately reports its authenticated Windows queue inventory.
@@ -197,7 +229,9 @@ export function registerLocalBridgeRoutes(app: Express, deps: { isAuthenticated:
   // single conditional update so two agents cannot submit the same Traveler.
   app.get('/api/local-bridge/direct-print/jobs', bridgeAuth, async (req:any,res)=>{
     const agent=req.bridgeAgent; await recordBridgeActivity(agent.id);
+    const confirmEmpty = observePrintAgentWake(agent.tokenHash);
     const rows=await db.select({id:directPrintJobs.id,orderId:directPrintJobs.orderId,documentType:directPrintJobs.documentType,copies:directPrintJobs.copies,queueName:sql`null`,printContext:sql`null`}).from(directPrintJobs).where(and(eq(directPrintJobs.organizationId,agent.organizationId),eq(directPrintJobs.agentId,agent.id),eq(directPrintJobs.status,'queued'),inArray(directPrintJobs.documentType,supportedBridgeJobTypes(agent.agentVersion)))).limit(10);
+    if (!rows.length) confirmEmpty();
     res.json({success:true,data:rows});
   });
   app.post("/api/local-bridge/direct-print/jobs/:id/claim", bridgeAuth, async (req: any, res) => {

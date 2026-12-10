@@ -22,3 +22,5 @@ PrintersHero owns business rules, permissions, validation, workflow transitions,
 - Add recurring frontend polling only for a demonstrated operational requirement. Reuse shared application idle detection for nonessential polling.
 - Keep idle heartbeats off PostgreSQL unless a read or write serves a demonstrated operational requirement.
 - Document the business or technical reason for any exception. Preserve financial integrity, authentication, security, reliable job delivery, and required workflow responsiveness.
+- Prefer push-driven processing when a reliable notification path already exists. Keep transport keepalive and liveness separate from durable business state. Idle agents must avoid primary database activity except where operationally justified.
+- Treat durable job records as authoritative. Publish job notifications after commit and provide bounded recovery for lost signals. Preserve delivery reliability and authorization ahead of infrastructure savings.

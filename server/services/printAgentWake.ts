@@ -9,7 +9,7 @@ export type PrintAgentRealtimeConfiguration = {
   publishableKey: string;
 };
 
-type WakeResult = {
+export type WakeResult = {
   published: boolean;
   attempts: number;
   reason?: "realtime_not_configured" | "publish_failed";
