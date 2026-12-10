@@ -1,13 +1,14 @@
-import { chromium, expect } from '@playwright/test';
+import { expect } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
+import { fixtureOrigin, openLoopbackBrowser } from './loopback-browser.mjs';
 
 await mkdir('node_modules/.cache/inbound-workflow', { recursive: true });
 
-const browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
-const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+const { browser, page } = await openLoopbackBrowser();
+try {
 const errors = [];
 page.on('pageerror', error => errors.push(error.message));
-await page.goto('http://127.0.0.1:4187/inbound-orders', { waitUntil: 'networkidle' });
+await page.goto(`${fixtureOrigin}/inbound-orders`, { waitUntil: 'domcontentloaded' });
 await expect(page.getByTestId('inbound-archive-resolution')).toBeVisible();
 await page.getByRole('button', { name: 'Inspect ZIP in app' }).click();
 await expect(page.getByTestId('inbound-zip-manifest')).toContainText('2 eligible file(s)');
@@ -19,7 +20,17 @@ await page.getByRole('button', { name: 'Confirm reviewed archive evidence' }).cl
 await expect(page.getByTestId('inbound-archive-resolution')).toContainText('Archive evidence reviewed');
 await page.getByRole('button', { name: 'Parse', exact: true }).click();
 await expect(page.getByTestId('clean-order-workstation')).toBeVisible();
+await expect(page.getByTestId('clean-source-documents')).toBeVisible();
 await expect(page.getByTestId('order-entry-workspace')).toBeVisible();
+const jobLabel = page.getByTestId('clean-order-workstation').getByRole('textbox', { name: /Job Label/i });
+await expect(jobLabel).toHaveValue('20 double-sided yard signs');
+await jobLabel.fill('');
+await expect(jobLabel).toHaveAttribute('aria-invalid', 'true');
+await expect(page.getByRole('button', { name: 'Create Order', exact: true })).toBeDisabled();
+expect((await page.evaluate(() => window.__fixtureState())).creationAttempts).toBe(0);
+await page.getByRole('button', { name: /Use suggested job label/i }).click();
+await expect(jobLabel).toHaveValue('20 double-sided yard signs');
+await jobLabel.fill('Synthetic customer-approved yard signs');
 const readiness = page.getByTestId('clean-readiness-status-bar');
 await expect(readiness).toBeVisible();
 const workspace = page.getByTestId('clean-inbound-workspace');
@@ -43,31 +54,40 @@ await expect(page.getByRole('button', { name: 'Change contact' })).toBeVisible()
 await page.getByRole('combobox', { name: 'Change product' }).click();
 await page.getByText('Coroplast Custom', { exact: true }).last().click();
 await expect(page.getByRole('heading', { name: 'Dimensions & Pricing' })).toBeVisible();
-await expect(readiness.getByRole('button', { name: /enter the selected product's width and height/i })).toBeVisible();
+const dimensionsIssue = readiness.getByRole('button', { name: /width and height/i });
+await expect(dimensionsIssue).toBeVisible();
 const issuesBeforeDimensions = Number(await readiness.getAttribute('data-unresolved-count'));
 await page.getByRole('button', { name: 'Collapse line item' }).click();
-await readiness.getByRole('button', { name: /enter the selected product's width and height/i }).click();
+await dimensionsIssue.click();
 await expect(page.getByRole('button', { name: 'Collapse line item' })).toBeVisible();
 await expect(page.getByTestId('clean-line-item-card').getByLabel('Width')).toBeFocused();
 await readiness.getByRole('button', { name: 'Next Issue' }).click();
 await expect(readiness.getByRole('button', { name: 'Next Issue' })).toBeEnabled();
-await page.getByTestId('clean-line-item-card').getByLabel('Width').fill('24');
-await page.getByTestId('clean-line-item-card').getByLabel('Height').fill('18');
-await expect(readiness.getByRole('button', { name: /enter the selected product's width and height/i })).toHaveCount(0);
+for (const [label, value] of [['Width', '24'], ['Height', '18']]) {
+  const field = page.getByTestId('clean-line-item-card').getByLabel(label);
+  await field.fill(value);
+  await field.blur();
+}
+await expect(dimensionsIssue).toHaveCount(0);
 if (Number(await readiness.getAttribute('data-unresolved-count')) >= issuesBeforeDimensions) throw new Error('Readiness count did not update after correcting dimensions');
 await page.getByRole('combobox', { name: 'Change product' }).click();
 await page.getByText('Yard Signs 24x18', { exact: true }).last().click();
 await expect(page.getByRole('heading', { name: 'Quantity & Pricing' })).toBeVisible();
 await expect(page.getByTestId('clean-line-item-card').getByLabel('Width')).toHaveCount(0);
 await page.getByTestId('clean-inline-quantity-input').fill('28');
+await page.getByTestId('clean-inline-quantity-input').blur();
 await expect(page.getByTestId('clean-line-item-header-summary')).toContainText('Qty 28');
-await page.getByTestId('order-line-pricing-row').getByRole('button', { name: '$165.00' }).click();
+await expect(page.getByTestId('clean-line-item-source-excerpt')).toContainText('Original request: 20 double-sided yard signs');
+await page.getByTestId('clean-line-item-card').getByRole('combobox').filter({ hasText: /^Select/ }).last().click();
+await page.getByRole('option', { name: 'Double sided', exact: true }).click();
+await page.getByTestId('order-line-pricing-row').getByRole('button', { name: '$165.00' }).press('Enter');
 await page.getByTestId('order-line-pricing-row').getByRole('textbox').last().fill('165.00');
 await page.getByTestId('order-line-pricing-row').getByRole('textbox').last().blur();
 await expect(page.getByTestId('clean-line-item-card')).toContainText('Staff override');
 await page.getByRole('button', { name: 'Save Draft' }).click();
 await expect.poll(async () => (await page.evaluate(() => (window).__fixtureState())).draftSaveAttempts).toBe(1);
 await expect(page.getByTestId('clean-inline-quantity-input')).toHaveValue('28');
+await expect(jobLabel).toHaveValue('Synthetic customer-approved yard signs');
 await expect(page.getByTestId('clean-line-item-card')).toContainText('Staff override');
 await page.getByRole('button', { name: 'Save Draft' }).click();
 await expect.poll(async () => (await page.evaluate(() => (window).__fixtureState())).savedReviewDraft?.reviewedLineItemsJson?.[0]?.quantity).toBe(28);
@@ -80,8 +100,9 @@ for (const view of ['Operational View', 'Debug View', 'Clean View']) {
   await expect(page.getByTestId('clean-order-workstation')).toBeVisible();
   await expect(page.getByTestId('clean-order-workstation')).toContainText('Yard Signs 24x18');
 }
-await page.getByText('Send to Prepress', { exact: true }).click();
-await expect(page.getByRole('radio', { name: 'Send to Prepress' })).toBeChecked();
+const decision = page.getByTestId('inbound-artwork-prepress-decision');
+await decision.getByRole('textbox', { name: 'Reason / Prepress instructions' }).fill('Synthetic artwork will follow.');
+await decision.getByRole('button', { name: 'Send to Prepress without Artwork', exact: true }).click();
 await page.getByRole('button', { name: 'Dark', exact: true }).click();
 await page.screenshot({ path: 'node_modules/.cache/inbound-workflow/dark.png', fullPage: true });
 await expect(page.locator('html')).toHaveClass(/dark/);
@@ -89,10 +110,17 @@ await page.getByRole('button', { name: 'Light', exact: true }).click();
 await page.screenshot({ path: 'node_modules/.cache/inbound-workflow/light.png', fullPage: true });
 await expect(page.locator('html')).not.toHaveClass(/dark/);
 await page.getByRole('button', { name: 'Create Order' }).click();
-await expect(page.locator('body')).toContainText('Draft order created');
+await expect(page.getByText('View Order QA-1', { exact: true })).toBeVisible();
+await expect(page.getByTestId('clean-source-documents')).toBeVisible();
 const state = await page.evaluate(() => (window).__fixtureState());
+expect(state.savedReviewDraft?.reviewedOrderJson?.jobLabel).toBe('Synthetic customer-approved yard signs');
+expect(state.inboundConversionPayload?.reviewedOrderJson?.jobLabel).toBe('Synthetic customer-approved yard signs');
+expect(state.inboundConversionPayload?.expectedSnapshotId).toBe(state.savedReviewDraft?.snapshotId);
+expect(state.directOrderAttempts).toBe(0);
 if (state.inboundConversionPayload?.reviewedLineItemsJson?.[0]?.quantity !== 28 || state.inboundConversionPayload?.reviewedLineItemsJson?.[0]?.pricingReviewJson?.priceOverrideValueCents !== 16500 || state.inboundConversionPayload?.reviewedArtworkJson?.status !== 'to_follow' || state.files !== 3) throw new Error('Inbound conversion fixture lost quantity, exact override, prepress intent, or linked source files');
 console.log('BROWSER JOURNEY', { imported: state.imported, converted: state.converted, files: state.files, savedQuantity: state.savedReviewDraft?.reviewedLineItemsJson?.[0]?.quantity, savedOverrideCents: state.savedReviewDraft?.reviewedLineItemsJson?.[0]?.pricingReviewJson?.priceOverrideValueCents });
 console.log('ERRORS', errors);
 if (errors.length) process.exitCode = 1;
-await browser.close();
+} finally {
+  await browser.close();
+}

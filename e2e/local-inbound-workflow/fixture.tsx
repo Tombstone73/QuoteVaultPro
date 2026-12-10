@@ -19,7 +19,8 @@ const recordId = '00000000-0000-4000-8000-000000000001';
 const archiveId = '00000000-0000-4000-8000-000000000002';
 const productId = '00000000-0000-4000-8000-000000000003';
 const dimensionProductId = '00000000-0000-4000-8000-000000000007';
-const fixedProductTree = () => ({ schemaVersion: 2, rootNodeIds: (window as any).__workspaceTabsFixture ? ['sides'] : [], nodes: (window as any).__workspaceTabsFixture ? {
+const withFixedProductOptions = () => (window as any).__workspaceTabsFixture || new URLSearchParams(location.search).has('product-options');
+const fixedProductTree = () => ({ schemaVersion: 2, rootNodeIds: withFixedProductOptions() ? ['sides'] : [], nodes: withFixedProductOptions() ? {
   sides: { id:'sides',kind:'question',label:'Print Sides',input:{type:'select',required:true,selectionKey:'sides',defaultValue:'single'},choices:[{value:'single',label:'Single Sided 4/0'},{value:'double',label:'Double Sided 4/4'}] },
 } : {}, meta: { fixedDimensions: { widthIn:24,heightIn:18 } } });
 const customerId = '00000000-0000-4000-8000-000000000004';
@@ -64,6 +65,7 @@ let directOrderPayload: any = null;
 let inboundConversionPayload: any = null;
 let draftSaveAttempts = 0;
 let directOrderAttempts = 0;
+const directOrderRequestKeys: string[] = [];
 let lastInboundPricingInput: any = null;
 let files: any[] = [{ id: archiveId, organizationId: 'fixture', inboundRecordId: recordId,
   fileRecordId: 'fixture-zip-record', sourceFilename: 'Archive.zip', role: 'email_attachment', mimeType: 'application/zip',
@@ -110,7 +112,7 @@ const record = () => ({ id: recordId, organizationId: 'fixture', sourceType: 'em
 const parsedDraft: any = { customer: { sourceName: 'Synthetic buyer', sourceEmail: 'qa-buyer@example.invalid', companyName: 'Synthetic buyer',
     candidateCustomerIds: [customerId], candidateContactIds: [], customerCandidates: [{ id: customerId, label: 'Synthetic buyer', confidence: 99, reason: 'Exact customer match', metadata: {} }],
     contactCandidates: [], confidence: 99, warnings: [] },
-  order: { requestedDueDate: '2026-11-02', requestedPickup: true, poNumber: 'PO-123', confidence: 99, warnings: [] },
+  order: { jobLabel: '20 double-sided yard signs', requestedDueDate: '2026-11-02', requestedPickup: true, poNumber: 'PO-123', confidence: 99, warnings: [] },
   lineItems: [{ sourceText: readinessFixture ? 'three stickers' : '20 double-sided yard signs', productName: 'Yard Signs', candidateProductIds: [productId],
     productCandidates: [{ id: productId, label: 'Yard Signs 24x18', confidence: 98, reason: 'Unique active catalog match', metadata: {} }],
     quantity: 20, width: null, height: null, dimensionsUnit: null, materialText: null, optionTexts: ['double-sided'], finishingTexts: [],
@@ -124,7 +126,7 @@ const reviewDraft = (): any => savedReviewDraft ?? ({ inboundOrderRecordId: reco
     senderMatch: !senderMatchFixture ? null : { email: 'qa-buyer@example.invalid', status: senderMatchFixture === 'exact' ? 'matched' : senderMatchFixture === 'ambiguous' ? 'ambiguous' : 'none',
       candidates: senderMatchFixture === 'unknown' ? [] : [{ customerId, customerName: 'Synthetic buyer', contactId, contactName: 'Synthetic Buyer' },
         ...(senderMatchFixture === 'ambiguous' ? [{ customerId: alternativeCustomerId, customerName: 'Alternative buyer', contactId: alternativeContactId, contactName: 'Alternative Contact' }] : [])] } },
-  reviewedOrderJson: { intent: 'order', poNumber: 'PO-123', dueDate: '2026-11-02', priority: 'normal', shipMethod: null,
+  reviewedOrderJson: { intent: 'order', jobLabel: '20 double-sided yard signs', poNumber: 'PO-123', dueDate: '2026-11-02', priority: 'normal', shipMethod: null,
     fulfillmentType: 'pickup', internalNotes: null, customerNotes: null },
   reviewedLineItemsJson: [{ sourceLineItemId: null, sourceText: '20 double-sided yard signs', productName: 'Yard Signs 24x18',
     selectedProductId: productId, selectedProductSource: 'catalog_match', interpretedProductId: productId, interpretedProductConfidence: 98,
@@ -220,8 +222,8 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
     { id: dimensionProductId, name: 'Coroplast Custom', isActive: true, measurementMode: 'area', pricingMode: 'area', price: 4, pbv2ActiveTreeVersionId: 'fixture-tree-2' },
   ]), { status: 200, headers: { 'Content-Type': 'application/json' } });
   if (path === '/api/organization/current') return new Response(JSON.stringify({ id: 'fixture' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-  if (path === '/api/quotes/calculate' && method === 'POST') return new Response(JSON.stringify({ linePrice: payload.productId === productId ? 164.92 : 120, priceBreakdown: { basePrice: 164.92, total: 164.92 }, pbv2TreeVersionId: payload.productId === productId ? 'fixture-tree-1' : 'fixture-tree-2', pbv2SnapshotJson: { treeJson: (window as any).__workspaceTabsFixture && payload.productId === productId ? fixedProductTree() : { schemaVersion: 2, rootNodeIds: [], nodes: {}, meta: payload.productId === productId ? { fixedDimensions: { widthIn: 24, heightIn: 18 } } : { requiresDimensions: true } } } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-  if (path === '/api/orders' && method === 'POST') { directOrderAttempts += 1; if (directOrderAttempts === 1) return failure('Synthetic first save failure'); directOrderPayload = payload; return success({ order: { id: 'qa-direct-order', orderNumber: 'QA-DIRECT-1' } }); }
+  if (path === '/api/quotes/calculate' && method === 'POST') return new Response(JSON.stringify({ linePrice: payload.productId === productId ? 164.92 : 120, priceBreakdown: { basePrice: 164.92, total: 164.92 }, pbv2TreeVersionId: payload.productId === productId ? 'fixture-tree-1' : 'fixture-tree-2', pbv2SnapshotJson: { treeJson: payload.productId === productId ? fixedProductTree() : { schemaVersion: 2, rootNodeIds: [], nodes: {}, meta: { requiresDimensions: true } } } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  if (path === '/api/orders' && method === 'POST') { directOrderAttempts += 1; directOrderRequestKeys.push(payload.idempotencyKey); if (directOrderAttempts === 1) return failure('Synthetic first save failure'); directOrderPayload = payload; return success({ order: { id: 'qa-direct-order', orderNumber: 'QA-DIRECT-1' } }); }
   if (path === `/api/products/${productId}/pbv2/tree`) return success({ active: { id: 'fixture-tree-1', treeJson: fixedProductTree() } });
   if (path === `/api/products/${dimensionProductId}/pbv2/tree`) return success({ active: { id: 'fixture-tree-2', treeJson: { schemaVersion: 2, rootNodeIds: [], nodes: {}, meta: { requiresDimensions: true } } } });
   if (path === '/api/inbound-orders/gmail-acknowledgements/synthetic-ack/retry') { gmailRetryAttempts++; return success({ queued: true }); }
@@ -333,7 +335,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
 };
 (window as any).__fixtureTrustState = () => ({ trusted: fixtureSenderTrusted, files, parseCalls: trustParseCalls });
 (window as any).__fixtureTrustRefresh = () => queryClient.invalidateQueries({ queryKey: ['/api/inbound-orders'] });
-(window as any).__fixtureState = () => ({ imported, converted, files: files.length, savedReviewDraft, directOrderPayload, inboundConversionPayload, draftSaveAttempts, directOrderAttempts, lastInboundPricingInput, creationAttempts, reconciliationAttempts, gmailRetryAttempts });
+(window as any).__fixtureState = () => ({ imported, converted, files: files.length, savedReviewDraft, directOrderPayload, inboundConversionPayload, draftSaveAttempts, directOrderAttempts, directOrderRequestKeys, lastInboundPricingInput, creationAttempts, reconciliationAttempts, gmailRetryAttempts });
 (window as any).__fixtureEditorRepair = async (currentReadiness: boolean | "aliases" = false) => {
   const artwork = files.find(file => file.sourceFilename === 'front.pdf');
   artwork.metadataJson.pdfSizeAnalysis = { status: 'succeeded', fileIdentity: `${artwork.fileRecordId}:${artwork.checksum}:${artwork.sizeBytes}`,
