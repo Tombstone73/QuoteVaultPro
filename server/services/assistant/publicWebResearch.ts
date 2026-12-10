@@ -5,7 +5,7 @@ import * as net from "node:net";
 import { z } from "zod";
 import { extractMachineReadablePdfText, PdfDocumentLimitError } from "../pdfDocumentText";
 import { extractPublicHtml, type PublicHtmlEvidence } from "./publicWebPageExtraction";
-import { isPublicWebRendererConfigured, readRenderedPublicPage } from "./publicWebRenderTrial";
+import { PublicWebRendererError, publicWebRendererAvailability, readRenderedPublicPage } from "./publicWebRenderTrial";
 import type { AssistantOperatorTrustedContext } from "./operatorRuntime";
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 
@@ -243,8 +243,7 @@ export function isPublicWebResearchConfigured(): boolean {
  */
 export function availablePublicWebResearchTools(client = new PublicWebResearchClient()): AssistantOperatorSemanticTool[] {
   return createPublicWebResearchTools(client).filter(tool => tool.name === "web.open" ||
-    (tool.name === "web.search" && isPublicWebResearchConfigured()) ||
-    (tool.name === "web.render" && isPublicWebRendererConfigured()));
+    (tool.name === "web.search" && isPublicWebResearchConfigured()));
 }
 
 function searchConfigured(): { endpoint: string; key: string } | null {
@@ -307,7 +306,12 @@ export function createPublicWebResearchTools(client = new PublicWebResearchClien
       try {
         const maySendUrl = (url: string) => !containsHighRiskEgress(url, context);
         const page = await client.open(input.url, maySendUrl);
-        return { status: "succeeded", result: { status: "succeeded", data: { ...page, reader: "http", sourceType: "public_web", access: "public_unauthenticated", retrievedAt: new Date().toISOString() }, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString(), label: "public web page" } } } as any };
+        const rendererAvailability = page.url.startsWith("https://") && page.contentType.startsWith("text/html")
+          ? await publicWebRendererAvailability() : undefined;
+        if (rendererAvailability) {
+          console.info("[AI_OPERATOR_TRACE]", { stage: "public_renderer_readiness", correlationId: context.correlationId, availability: rendererAvailability });
+        }
+        return { status: "succeeded", result: { status: "succeeded", data: { ...page, rendererAvailability, reader: "http", sourceType: "public_web", access: "public_unauthenticated", retrievedAt: new Date().toISOString() }, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString(), label: "public web page" } } } as any };
       }
       catch (error) { return { status: "rejected", warning: error instanceof Error ? error.message : "Public page could not be opened safely." }; }
     },
@@ -331,7 +335,10 @@ export function createPublicWebResearchTools(client = new PublicWebResearchClien
       try {
         const page = await readRenderedPublicPage(url);
         return { status: "succeeded", result: { status: "succeeded", data: { ...page, sourceType: "public_web", access: "public_unauthenticated" } } };
-      } catch (error) { return { status: "failed", warning: error instanceof Error ? error.message : "The public renderer could not recover the page." }; }
+      } catch (error) {
+        const failure = error instanceof PublicWebRendererError ? error : new PublicWebRendererError("renderer_service_unavailable");
+        return { status: "failed", failureCode: failure.code, warning: failure.message };
+      }
     },
   }];
 }

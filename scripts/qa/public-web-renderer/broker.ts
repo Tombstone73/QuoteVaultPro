@@ -15,7 +15,8 @@ const fileLimit = 3_000_000;
 const maxRequests = 48;
 const allowedTypes = new Set(["document", "script", "stylesheet", "xhr", "fetch"]);
 const publicAssetType = /^(?:text\/(?:html|css|plain|javascript)|application\/(?:json|javascript|x-javascript|ecmascript))(?:;|$)/i;
-const input = z.object({ url: z.string().url().max(2000) }).strict();
+const input = z.union([z.object({ url: z.string().url().max(2000) }).strict(), z.object({ ready: z.literal(true) }).strict()]);
+const unavailablePage = z.object({kind:z.literal("failed")}).strict();
 const browserRequest = z.object({
   kind: z.literal("request"), id: z.number().int().positive().max(2000),
   url: z.string().max(2000), method: z.string(), resource: z.string(),
@@ -118,6 +119,7 @@ export async function renderSandboxedPage(rawUrl: string, config: BrokerConfig) 
           resolve(done.data);
           return;
         }
+        if (unavailablePage.safeParse(value).success) { reject(Error("renderer_page_unavailable")); return; }
         const parsed = browserRequest.safeParse(value);
         if (!parsed.success) { reject(Error("renderer_unavailable")); return; }
         const message = parsed.data;
@@ -176,6 +178,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     res.setHeader("content-type", "application/json");
     res.setHeader("cache-control", "no-store");
     if (req.method !== "POST" || req.url !== "/render") { res.writeHead(404).end(); return; }
+    res.setHeader("x-ph-render-service", "1");
     const time = req.headers["x-ph-render-time"];
     const nonce = req.headers["x-ph-render-nonce"];
     const proof = req.headers["x-ph-render-proof"];
@@ -191,14 +194,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (usedNonces.has(nonce)) { res.writeHead(401).end(); return; }
     if (active || usedNonces.size >= 32) { res.writeHead(429).end(); return; }
     usedNonces.set(nonce, now + 60_000);
-    active = true;
     try {
-      const { url } = input.parse(JSON.parse(body));
-      const page = await renderSandboxedPage(url, config);
+      const payload = input.parse(JSON.parse(body));
+      if ("ready" in payload) { res.writeHead(204).end(); return; }
+      active = true;
+      const page = await renderSandboxedPage(payload.url, config);
       console.info(JSON.stringify({ event:"public_render_completed", ...page.metrics }));
       res.end(JSON.stringify(page));
-    } catch {
-      res.writeHead(422).end(JSON.stringify({ error:"Sandboxed rendering could not retrieve the page." }));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "";
+      const status = reason === "destination_unavailable" ? 403 : reason === "renderer_page_unavailable" ? 422 : 503;
+      res.writeHead(status).end();
     } finally { active = false; }
   });
   server.headersTimeout = 5000;

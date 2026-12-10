@@ -1485,10 +1485,12 @@ liveRendererTest('fresh composer uses real sandboxed Chromium and the public she
   decide = async ({toolCatalog, observations}) => {
     switch (observations.length) {
       case 0:
-        expect(toolCatalog.map(tool=>tool.name)).toEqual(expect.arrayContaining(['web.open','web.render']));
+        expect(toolCatalog.map(tool=>tool.name)).toContain('web.open');
+        expect(toolCatalog.map(tool=>tool.name)).not.toContain('web.render');
         return call('web.open',target);
       case 1:
-        expect(observations[0].result?.data).toMatchObject({reader:'http',url:target});
+        expect(observations[0].result?.data).toMatchObject({reader:'http',url:target,rendererAvailability:'ready'});
+        expect(toolCatalog.map(tool=>tool.name)).toContain('web.render');
         return call('web.render',target);
       case 2: {
         expect(observations[1].status).toBe('succeeded');

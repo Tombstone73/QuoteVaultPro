@@ -43,7 +43,7 @@ export class CleanAssistantOperatorRuntime {
     for (let step = 1; ; step++) {
       signal?.throwIfAborted();
       const finalSynthesis = step > configuredMaxSteps;
-      const toolCatalog = finalSynthesis ? [] : this.gateway.catalog(trustedContext);
+      const toolCatalog = finalSynthesis ? [] : this.gateway.catalog({ ...trustedContext, analysisObservations: observations });
       diagnostics.stepsConsumed = Math.min(step, configuredMaxSteps);
       diagnostics.finalSynthesisUsed = finalSynthesis;
       diagnostics.providerDecisionCount++;
