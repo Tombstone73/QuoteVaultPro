@@ -1,3 +1,4 @@
+import { shipmentRateBlockerText, type ShipmentRateBlocker } from "@shared/shipmentRatePageContext";
 import type { UpsPurchaseRejection } from '@shared/upsPurchaseRejection';
 import { ShippingCarrierField } from '@/components/orders/ShippingCarrierField';
 import { allowsUpsShipping, normalizeShippingCarrier } from '@shared/shippingCarrier';
@@ -299,7 +300,8 @@ function ShipmentEditor({
   const [repackReason, setRepackReason] = useState("");
   const [repackConfirmed, setRepackConfirmed] = useState(false);
   const [repackError, setRepackError] = useState<string | null>(null);
-  const [trackingDirty, setTrackingDirty] = useState(false);
+  const [trackingEdits, setTrackingEdits] = useState<Record<string, TrackingEdit>>({});
+  const trackingDirty = Object.keys(trackingEdits).length > 0;
   const [trackingBusy, setTrackingBusy] = useState(false);
   const trackingSaveRequest = useRef<{ key: string; body: { expectedUpdatedAt: string; clientRequestId: string; packages: ManualPackageTracking[] } } | null>(null);
   const [predecessor, setPredecessor] = useState<{ shipment?: ShipmentDetail; purchases: UpsLabelHistory[]; loading: boolean; error: boolean }>(
@@ -882,9 +884,46 @@ function ShipmentEditor({
     setUpsRateSelectionNotice(null);
   }, [upsRateKey, upsPayerKey]);
 
+  const upsPackages = readUpsPackages(shipment?.packages ?? [], form, packageFieldsById, upsPackageTypes);
+  const manualEdits = Object.values(trackingEdits);
+  const trackingNumberMissing = manualEdits.some(edit => edit.carrier && !edit.trackingNumber?.trim());
+  const trackingCarrierMissing = manualEdits.some(edit => !edit.carrier && edit.trackingNumber?.trim());
+  function rateBlockers(savedPayer?: UpsPayerView): ShipmentRateBlocker[] {
+    if (shipment?.status !== 'DRAFT') return ['not_draft'];
+    if (!upsCarrierPermitted) return [carrierSelectionRequired ? 'choose_carrier' : 'other_carrier'];
+    const reasons: ShipmentRateBlocker[] = [];
+    if (payerBlocksUps && (!savedPayer || savedPayer.mode === 'conflict')) {
+      reasons.push(payerSaving ? 'payer_saving' : upsPayerQuery.isError ? 'payer_unavailable' :
+        payerDraft !== null ? 'payer_edit' : upsPayer?.mode === 'conflict' ? 'payer_conflict' : 'payer_loading');
+    }
+    if (upsDraftLocked) reasons.push('shipment_locked');
+    if (upsPackages.length === 0) reasons.push(shipment.packages.length ? 'all_boxes_tracked' : 'no_boxes');
+    if (upsRatesLoading || upsRequestInFlight.current) reasons.push('getting_rates');
+    if (trackingBusy) reasons.push('manual_tracking_saving');
+    else if (trackingDirty) {
+      if (trackingNumberMissing) reasons.push('manual_tracking_number_missing');
+      if (trackingCarrierMissing) reasons.push('manual_tracking_carrier_missing');
+      if (!trackingNumberMissing && !trackingCarrierMissing) reasons.push('manual_tracking_pending');
+    }
+    if (addingPackage || initializingAllocations) reasons.push('packing_saving');
+    return reasons;
+  }
+
+  const rateBlockerCodes = rateBlockers();
+  const ratedPackageIds = new Set(upsPackages.map(pkg => pkg.body.id));
+  const displayedRateAction = !embedded && shipment && shipment.id === shipmentId && hydratedShipmentId.current === shipment.id ? {
+    shipmentId: shipment.id,
+    blockers: rateBlockerCodes,
+    savedUnitsInRatedBoxes: shipment.items.reduce((sum, item) => item.packageId && ratedPackageIds.has(item.packageId) ? sum + item.quantity : sum, 0),
+    ratedBoxCount: ratedPackageIds.size,
+    // Allocation comparison needs the order lines. An unloaded list is not a browser edit.
+    unsavedShipmentEdits: Boolean(hasNonAllocationChanges ||
+      (shipment.orders.every(order => Object.hasOwn(fulfillmentByOrderId, order.orderId)) && hasUnsavedChanges) ||
+      trackingDirty || trackingBusy || payerDraft || payerSaving),
+  } : null;
+
   const requestUpsRates = async (savedPayer?: UpsPayerView): Promise<UpsQuoteResponse | null> => {
-    if (!upsCarrierPermitted || !shipment || shipment.status !== 'DRAFT' || (payerBlocksUps && (!savedPayer || savedPayer.mode === 'conflict')) ||
-      upsRequestInFlight.current || trackingDirty || trackingBusy) return null;
+    if (!shipment || rateBlockers(savedPayer).length > 0) return null;
     const ratedShipmentId = shipment.id;
     upsRequestInFlight.current = true;
     setUpsRatesLoading(true);
@@ -955,7 +994,6 @@ function ShipmentEditor({
     finally { billingInFlight.current = false; setUpsChargePending(false); }
   };
 
-  const upsPackages = readUpsPackages(shipment?.packages ?? [], form, packageFieldsById, upsPackageTypes);
   const purchaseBlockers: UpsPurchaseBlocker[] = [];
   if (upsActionPending) purchaseBlockers.push({ key: 'purchase-running', text: 'A carrier action is in progress. Wait for it to finish.' });
   if (dispatchPending || markShipped.isPending) purchaseBlockers.push({ key: 'dispatch-running', text: 'Shipment dispatch is in progress.' });
@@ -1729,6 +1767,7 @@ function ShipmentEditor({
 
   return (
     <div className={embedded ? "bg-background font-display text-foreground" : "min-h-full bg-background font-display text-foreground"}
+      data-assistant-shipment-rates={displayedRateAction ? JSON.stringify(displayedRateAction) : undefined}
       onBlurCapture={event => { if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement) void flushDraft(); }}>
       <header className={`${embedded ? "hidden" : "sticky top-0 z-50"} border-b border-border bg-background px-6 py-3`}>
         <div className="flex items-center justify-between">
@@ -2126,6 +2165,7 @@ function ShipmentEditor({
               <ShippingCarrierField label="Shipment Carrier" value={form.carrier}
                 disabled={upsDraftLocked || !upsStateLoaded || upsPurchaseInFlight.current || payerSaving || payerDraft !== null}
                 onChange={carrier => setForm(previous => ({ ...previous, carrier }))} />
+              <p className="text-xs text-muted-foreground">This carrier controls rating and shipping for the shipment. Use Manual package tracking below for labels you already have.</p>
               {carrierSelectionRequired && <p role="alert" className="text-sm text-destructive">The linked Orders specify different carriers. Choose a carrier for this shipment.</p>}
               {carrierNameRequired && <p role="alert" className="text-sm text-destructive">Enter the carrier name.</p>}
               {!upsCarrierPermitted && !carrierSelectionRequired && <p className="text-xs text-muted-foreground">Enter tracking for labels obtained outside PrintersHero.</p>}
@@ -2162,8 +2202,14 @@ function ShipmentEditor({
                 {payerError && <p role="alert" className="text-destructive">{payerError}</p>}
               </div>
               <Button type="button" size="sm" variant={selectedUpsRate && upsQuoteId && !upsRatesStale ? 'secondary' : 'default'}
-                aria-busy={upsRatesLoading} disabled={payerBlocksUps || upsDraftLocked || !upsPackages.length || upsRatesLoading || trackingDirty || trackingBusy || addingPackage || initializingAllocations}
+                aria-busy={upsRatesLoading} disabled={rateBlockerCodes.length > 0}
+                aria-describedby={rateBlockerCodes.length ? upsBlockerId + "-rates" : undefined}
                 onClick={() => void requestUpsRates()}>{upsRatesLoading ? 'Getting UPS rates…' : 'Get UPS Rates'}</Button>
+              {rateBlockerCodes.length > 0 && <div id={upsBlockerId + "-rates"} className="space-y-2 text-sm" aria-live="polite">
+                <ul className="list-disc space-y-1 pl-5">{rateBlockerCodes.map(reason => <li key={reason}>{shipmentRateBlockerText[reason]}</li>)}</ul>
+                {trackingDirty && !trackingBusy && <Button type="button" size="sm" variant="outline"
+                  onClick={() => setTrackingEdits({})}>Discard manual tracking edits</Button>}
+              </div>}
               {externalPayer && upsQuoteId && !upsRatesStale && upsRates?.some(rate => !rate.negotiated) && <p className="text-xs text-muted-foreground">
                 For options marked published, UPS did not return the customer's negotiated rates. The final UPS charge may differ.
               </p>}
@@ -2362,7 +2408,7 @@ function ShipmentEditor({
                 {carrierAdjustmentPurchaseId === purchase.id && <div className="space-y-2 rounded border p-2"><p className="text-xs">Use carrier billing evidence. A void request alone does not prove a credit.</p><select aria-label="Carrier adjustment type" className="w-full rounded border p-2" value={carrierAdjustmentKind} onChange={event => setCarrierAdjustmentKind(event.target.value as 'CONFIRMED_CREDIT' | 'CARRIER_ADJUSTMENT')}><option value="CONFIRMED_CREDIT">Confirmed carrier credit</option><option value="CARRIER_ADJUSTMENT">Later carrier cost adjustment (+ or −)</option></select><input aria-label="Carrier adjustment amount" type="number" step="0.01" className="w-full rounded border p-2" value={carrierAdjustmentAmount} onChange={event => setCarrierAdjustmentAmount(event.target.value)} placeholder="Amount in carrier currency" /><input aria-label="Carrier adjustment reference" className="w-full rounded border p-2" value={carrierAdjustmentReference} onChange={event => setCarrierAdjustmentReference(event.target.value)} placeholder="UPS statement or credit reference" /><button type="button" className="rounded border px-2 py-1 text-xs" disabled={upsActionPending || !carrierAdjustmentAmount || !carrierAdjustmentReference.trim()} onClick={() => void recordCarrierAdjustment(purchase)}>Record evidence</button><button type="button" className="ml-2 rounded border px-2 py-1 text-xs" onClick={() => setCarrierAdjustmentPurchaseId(null)}>Cancel</button></div>}
               </div>)}
             </section>}
-            {!isReversed && <PackageTrackingPanel shipment={shipment} busy={trackingBusy} onDirty={setTrackingDirty}
+            {!isReversed && <PackageTrackingPanel shipment={shipment} busy={trackingBusy} edits={trackingEdits} setEdits={setTrackingEdits}
               editable={isDraft && !upsActionPending && upsStateLoaded && (!upsActivePurchase || upsActivePurchase.status === 'PURCHASED')}
               onSave={savePackageTracking} />}
             {shipment.reversal && (isReversed

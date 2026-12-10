@@ -9,7 +9,7 @@ import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, ASSISTANT_MESSAGE_TOO_LONG_MESSAGE
 import type { AssistantTurnRequest } from "@shared/assistantContracts";
 import { useAssistantDraftImages, type AssistantDraftImage } from "./useAssistantDraftImages";
 import type { AssistantCapabilities, AssistantContextEnvelope, AssistantLayoutPreferences, AssistantPresentation } from "./types";
-import { buildSafeAssistantContext, getAssistantPreferenceKey, isAssistantShortcut, resolveAssistantPresentation, shouldEnableAssistantForRoute } from "./assistantWorkspaceCore";
+import { buildSafeAssistantContext, captureShipmentRateContext, getAssistantPreferenceKey, isAssistantShortcut, resolveAssistantPresentation, shouldEnableAssistantForRoute } from "./assistantWorkspaceCore";
 import { clampFloatingBounds, floatingViewport } from "./assistantFloatingBounds";
 
 const DEFAULT_LAYOUT: AssistantLayoutPreferences = {
@@ -118,7 +118,7 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
   const [optimisticConversationId, setOptimisticConversationId] = React.useState<string | null>(null);
   const activeTurnRef = React.useRef<ActiveAssistantTurn | null>(null);
   const startingTurnRef = React.useRef(false);
-  const retryTurnRef = React.useRef<{ conversationId: string; message: string; imageIds: string; actionId: string; clientRequestId: string } | null>(null);
+  const retryTurnRef = React.useRef<{ conversationId: string; message: string; imageIds: string; actionId: string; shipmentScope: string; clientRequestId: string } | null>(null);
   const [activeTurn, setActiveTurn] = React.useState<ActiveAssistantTurn | null>(null);
   const [turnNotice, setTurnNotice] = React.useState<TurnNotice | null>(null);
   const [turnTimings, setTurnTimings] = React.useState<Record<string, TurnTiming>>({});
@@ -136,6 +136,10 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
       setTurnNotice({ conversationId: activeConversationId, message: `${ASSISTANT_MESSAGE_TOO_LONG_MESSAGE} Your full draft and attachments are retained.` });
       return;
     }
+    const currentPage = context.route === location.pathname ? context : buildAssistantContext(location.pathname);
+    const submittedPage = currentPage.entityType === "shipment"
+      ? captureShipmentRateContext({ ...currentPage, capturedAt: new Date().toISOString() }, document) : currentPage;
+    const shipmentScope = submittedPage.entityType === "shipment" ? JSON.stringify([submittedPage.entityId, submittedPage.shipmentRateAction]) : "";
     startingTurnRef.current = true;
     const startedAt = performance.now();
     let conversationId = activeConversationId;
@@ -148,9 +152,9 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
       const prior = retryTurnRef.current;
       const imageIds = [...attachmentIds].sort().join(",");
       const actionId = attachmentAction?.attachmentId ?? '';
-      const id = prior?.conversationId === conversationId && prior.message === message && prior.imageIds === imageIds && prior.actionId === actionId
+      const id = prior?.conversationId === conversationId && prior.message === message && prior.imageIds === imageIds && prior.actionId === actionId && prior.shipmentScope === shipmentScope
         ? prior.clientRequestId : crypto.randomUUID();
-      retryTurnRef.current = { conversationId, message, imageIds, actionId, clientRequestId: id };
+      retryTurnRef.current = { conversationId, message, imageIds, actionId, shipmentScope, clientRequestId: id };
       const controller = new AbortController();
       const turn = { id, controller, conversationId, startedAt };
       attempt = turn;
@@ -160,9 +164,9 @@ export function AssistantWorkspaceProvider({ children }: { children: React.React
       setOptimisticConversationId(conversationId);
       setOptimisticUserMessage({ id: `pending-${id}`, role: "user", content: message, structuredCards: [], attachments: draftImages.filter(image => image.attachment && attachmentIds.includes(image.attachment.id)).map(image => image.attachment!), provider: null, model: null, correlationId: null, createdAt: new Date().toISOString() });
       // Capture the operator's displayed row order. A fresh SQL read need not return rows in the same order.
-      const detail = context.entityId && context.route === `/fulfillment/orders/${context.entityId}`
-        ? queryClient.getQueryData<{ orderId: string; lineItems: Array<{ id: string }> }>(["fulfillment", "order", context.entityId]) : undefined;
-      const turnContext = detail && detail.orderId === context.entityId ? { ...context, displayedFulfillmentLineIds: detail.lineItems.slice(0, 25).map(line => line.id) } : context.route === `/orders/${context.entityId}` ? { ...context, displayedOrderLineIds: Array.from(document.querySelectorAll<HTMLElement>("[data-order-line-id]")).filter(row => row.dataset.parentOrderId === context.entityId && row.getClientRects().length > 0).slice(0, 100).map(row => row.dataset.orderLineId!) } : context;
+      const detail = submittedPage.entityId && submittedPage.route === `/fulfillment/orders/${submittedPage.entityId}`
+        ? queryClient.getQueryData<{ orderId: string; lineItems: Array<{ id: string }> }>(["fulfillment", "order", submittedPage.entityId]) : undefined;
+      const turnContext = detail && detail.orderId === submittedPage.entityId ? { ...submittedPage, displayedFulfillmentLineIds: detail.lineItems.slice(0, 25).map(line => line.id) } : submittedPage.route === `/orders/${submittedPage.entityId}` ? { ...submittedPage, displayedOrderLineIds: Array.from(document.querySelectorAll<HTMLElement>("[data-order-line-id]")).filter(row => row.dataset.parentOrderId === submittedPage.entityId && row.getClientRects().length > 0).slice(0, 100).map(row => row.dataset.orderLineId!) } : submittedPage;
       const response = await sendTurn.mutateAsync({ conversationId, message, context: turnContext, signal: controller.signal, clientRequestId: id, attachmentIds, attachmentAction,
         onSaved: () => {
           if (activeTurnRef.current !== attempt || controller.signal.aborted) return;

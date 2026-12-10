@@ -1,4 +1,4 @@
-import { assistantComposerHelper, assistantConversationLabel, buildSafeAssistantContext, getAssistantPreferenceKey, isAssistantShortcut, preserveConversationState, resolveAssistantPresentation, shouldEnableAssistantForRoute, visibleAssistantConversations } from "./assistantWorkspaceCore";
+import { assistantComposerHelper, assistantConversationLabel, buildSafeAssistantContext, captureShipmentRateContext, getAssistantPreferenceKey, isAssistantShortcut, preserveConversationState, resolveAssistantPresentation, shouldEnableAssistantForRoute, visibleAssistantConversations } from "./assistantWorkspaceCore";
 
 describe("assistant workspace core", () => {
   const capability = {
@@ -64,11 +64,27 @@ describe("assistant workspace core", () => {
     expect(isAssistantShortcut({ ctrlKey: false, metaKey: true, key: "J", target: document.body })).toBe(true);
   });
 
+  it("captures only visible diagnostics belonging to the active shipment", () => {
+    const scope = { shipmentId: "first", blockers: ["manual_tracking_number_missing"], savedUnitsInRatedBoxes: 3000, ratedBoxCount: 1, unsavedShipmentEdits: true };
+    const node = document.createElement("div");
+    node.dataset.assistantShipmentRates = JSON.stringify(scope);
+    jest.spyOn(node, "getClientRects").mockReturnValue([{ width: 1, height: 1 }] as unknown as DOMRectList);
+    document.body.append(node);
+    try {
+      const first = buildSafeAssistantContext("/fulfillment/shipments/first", "Shipment");
+      const second = buildSafeAssistantContext("/fulfillment/shipments/second", "Shipment");
+      expect(captureShipmentRateContext(first, document)).toMatchObject({ shipmentRateAction: scope, unsavedChanges: true });
+      expect(captureShipmentRateContext(second, document).shipmentRateAction).toBeUndefined();
+      node.hidden = true;
+      expect(captureShipmentRateContext(first, document).shipmentRateAction).toBeUndefined();
+    } finally { node.remove(); }
+  });
+
   it("collects only validated route context and never infers unsupported entities", () => {
     expect(buildSafeAssistantContext("/orders/order_1", "Order")).toMatchObject({ contextVersion: "v1", entityType: "order", entityId: "order_1", selectedRecordIds: [], activeFilters: [], unsavedChanges: false });
     expect(buildSafeAssistantContext("/materials/unsafe value", "Materials")).toMatchObject({ entityType: "unknown" });
     expect(buildSafeAssistantContext("/portal/orders/1", "Portal").entityId).toBeUndefined();
     expect(buildSafeAssistantContext("/fulfillment/orders/ord_15", "Fulfillment")).toMatchObject({ entityId: "ord_15", entityType: "order" });
-    expect(buildSafeAssistantContext("/fulfillment/shipments/ord_15", "Shipment").entityId).toBeUndefined();
+    expect(buildSafeAssistantContext("/fulfillment/shipments/sh_15", "Shipment")).toMatchObject({ entityType: "shipment", entityId: "sh_15" });
   });
 });

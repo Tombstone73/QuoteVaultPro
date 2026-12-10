@@ -121,13 +121,18 @@ export const savedRates = defineStaffRead({ ...staff, id:'ups.savedRates', descr
     return row ?? null;
   } });
 
-export const rate = defineStaffProtected({ ...staff, id:'ups.requestRates', version:'1',description:'Request UPS service prices for saved shipment boxes. Only GO submits the saved addresses and packages. Does not buy or bill.',
+export const rate = defineStaffProtected({ ...staff, id:'ups.requestRates', version:'1',description:'Get UPS rate estimates for the boxes and quantities on the saved draft shipment. Use fulfillment.shipment_detail to inspect the saved packing. Only GO submits the saved addresses and packages. Does not buy or bill.',
   input:shipment.extend({packages:z.array(z.object({id:z.string().min(1),packagingType:z.enum(['02','21']),weightLbs:z.number().positive(),lengthIn:z.number().positive(),widthIn:z.number().positive(),heightIn:z.number().positive()}).strict()).min(1).max(20).optional()}).strict(),
   transports:[{method:'POST',path:`${base}/ups-rates`}],effects:['Verify saved shipping addresses with UPS','Request and save a rate quote'],
   async preview(a,i){const d=await resolveUpsShippingContext(a.organizationId,i.shipmentId);
     if (!d.packages.length || d.packages.length>20 || (i.packages && fingerprint(i.packages)!==fingerprint(d.packages))) throw new StaffOperationError(409,'Save current package measurements before requesting rates.');
-    return {summary:`Request UPS rates for ${d.packages.length} saved boxes; no purchase`,revision:fingerprint([d.shipment.updatedAt,d.origin,d.sender,d.destination,d.packages,d.payer,upsEnvironmentMode(),d.customerShippingHandlingFeeCents]),
-      details:{shipmentId:i.shipmentId,packages:d.packages,environment:upsEnvironmentMode(),payer:d.payer.mode,handlingFeeCents:d.customerShippingHandlingFeeCents}};
+    const ratedPackageIds = new Set(d.packages.map(pkg => pkg.id));
+    const ratedItems = d.shipment.items.filter(item => item.packageId && ratedPackageIds.has(item.packageId));
+    const allocations = ratedItems.map(({ orderLineItemId, packageId, quantity }) => [orderLineItemId, packageId, quantity]).sort();
+    const ratedUnits = ratedItems.reduce((sum, item) => sum + item.quantity, 0);
+    return {summary:`Request UPS rates for ${ratedUnits.toLocaleString('en-US')} allocated units in ${d.packages.length} saved ${d.packages.length === 1 ? 'box' : 'boxes'}. Estimate only.`,
+      revision:fingerprint([d.shipment.updatedAt,d.origin,d.sender,d.destination,d.packages,allocations,d.payer,upsEnvironmentMode(),d.customerShippingHandlingFeeCents]),
+      details:{shipmentId:i.shipmentId,ratedUnits,packages:d.packages,environment:upsEnvironmentMode(),payer:d.payer.mode,handlingFeeCents:d.customerShippingHandlingFeeCents}};
   }, async execute(a,i){const packages=i.packages ?? (await resolveUpsShippingContext(a.organizationId,i.shipmentId)).packages;
     return upsRatesReceipt(await getUpsRates(a.organizationId,i.shipmentId,packages));} });
 

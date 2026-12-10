@@ -197,3 +197,37 @@ test('an identical rejected preparation returns the original correction without 
   expect(run.response).toContain('Identical preparation already rejected');
   expect(run.response).toContain('Correct line 1.');
 });
+
+test("ordinary provider receives the active shipment's shared rate blockers without tracking values", async () => {
+  const { CleanAssistantOperatorRuntime } = await import("../services/assistant/cleanOperatorRuntime");
+  const { CleanAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+  const { assistantContextEnvelopeSchema } = await import("@shared/assistantContracts");
+  const wire = jest.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({
+    status: "completed", output: [{ type: "output_text", text: "Discard manual tracking edits to get an estimate." }],
+  })));
+  const page = { contextVersion: "v1", route: "/fulfillment/shipments/current", entityType: "shipment",
+    entityId: "current", pageTitle: "Shipment", capturedAt: new Date().toISOString(), unsavedChanges: true,
+    shipmentRateAction: { shipmentId: "current", blockers: ["manual_tracking_number_missing"], savedUnitsInRatedBoxes: 3000, ratedBoxCount: 1, unsavedShipmentEdits: true },
+  };
+  try {
+    expect(assistantContextEnvelopeSchema.safeParse({ ...page, entityId: "other" }).success).toBe(false);
+    expect(assistantContextEnvelopeSchema.safeParse({ ...page, shipmentRateAction: {
+      ...page.shipmentRateAction, trackingNumber: "private",
+    } }).success).toBe(false);
+    const context = assistantContextEnvelopeSchema.parse(page);
+    const provider = new CleanAssistantOperatorDecisionProvider("fixture", undefined, { resolveProvider: async () => ({
+      enabled: true, apiKey: "fixture", provider: "openai_compatible", endpoint: "https://api.deepseek.com", model: "deepseek-flash",
+    }) } as never);
+    const execute = jest.fn<AssistantOperatorToolExecutor["execute"]>();
+    const result = await new CleanAssistantOperatorRuntime(provider, { catalog, execute }).run({
+      ...input, goal: "Why can’t I get rates for this half shipment?", trustedContext: { ...input.trustedContext, context },
+      shopInstructions: [{ id: "fixture", title: "Packing guidance", instruction: "Keep carton weights documented." }],
+    });
+    expect(result.status).toBe("completed");
+    expect(execute).not.toHaveBeenCalled();
+    const body = String(wire.mock.calls[0]?.[1]?.body);
+    for (const fact of ["active_shipment_editor_at_send", "Get UPS Rates", "without a tracking number", "Discard manual tracking edits", "3000", "confer no authority", "Packing guidance", "Only the Shop Instructions supplied for this turn"]) {
+      expect(body).toContain(fact);
+    }
+  } finally { wire.mockRestore(); }
+});

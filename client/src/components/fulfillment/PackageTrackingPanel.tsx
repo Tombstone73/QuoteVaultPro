@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import type { ShipmentDetail } from '@/hooks/useFulfillment';
 import { carrierTrackingLabels, normalizeTrackingNumber, trackingCarriers, validManualTrackingNumber, type ManualPackageTracking } from '@shared/shipmentTracking';
 
@@ -44,16 +44,15 @@ export function ReversedShipmentHistory({ reversal, shipment, purchases, onOpen,
   </section>;
 }
 
-export function PackageTrackingPanel({ shipment, editable, busy, onDirty, onSave }: {
-  shipment: ShipmentDetail; editable: boolean; busy: boolean; onDirty: (dirty: boolean) => void;
+export function PackageTrackingPanel({ shipment, editable, busy, edits, setEdits, onSave }: {
+  shipment: ShipmentDetail; editable: boolean; busy: boolean;
+  edits: Record<string, TrackingEdit>; setEdits: React.Dispatch<React.SetStateAction<Record<string, TrackingEdit>>>;
   onSave: (edits: TrackingEdit[]) => Promise<void>;
 }) {
-  const [edits, setEdits] = useState<Record<string, TrackingEdit>>({});
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const saving = useRef(false);
   const changes = Object.values(edits);
-  useEffect(() => onDirty(changes.length > 0), [onDirty, changes.length]);
 
   const save = async () => {
     if (saving.current || !changes.length) return;
@@ -67,8 +66,9 @@ export function PackageTrackingPanel({ shipment, editable, busy, onDirty, onSave
     finally { saving.current = false; }
   };
 
-  return <section className="rounded-xl border border-border bg-card p-4 space-y-3" aria-label="Current shipment tracking">
-    <h3 className="font-semibold">{shipment.status === 'VOIDED' ? 'Voided shipment' : 'Current shipment'} {shipment.shipmentReference || shipment.id}</h3>
+  return <section className="rounded-xl border border-border bg-card p-4 space-y-3" aria-label="Manual package tracking">
+    <h3 className="font-semibold">Manual package tracking</h3>
+    {editable && <p className="text-sm text-muted-foreground">Use these fields for labels you already obtained outside PrintersHero. Choose Shipment Carrier above to get UPS rates.</p>}
     <p className="text-sm text-muted-foreground">{shipment.status === 'DRAFT' ? 'Packing draft' : shipment.status === 'SHIPPED' ? 'Shipped' : 'Voided'} · {shipment.packages.length} box(es)</p>
     {shipment.status !== 'VOIDED' && shipment.packages.map(box => {
       const track = shipment.trackingPackages?.find(item => item.packageId === box.id);
@@ -108,6 +108,6 @@ export function PackageTrackingPanel({ shipment, editable, busy, onDirty, onSave
     {editable && changes.length > 0 && <button type="button" className="rounded bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-50"
       disabled={busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Save package tracking'}</button>}
     {status && <p role="status" className="text-sm">{status}</p>}
-    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    {changes.length > 0 && error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </section>;
 }

@@ -1,3 +1,5 @@
+import { fulfillmentShipmentDetailHref } from "./fulfillmentNavigation";
+import { shipmentRatePageContextSchema } from "./shipmentRatePageContext";
 import { purchaseOrderCompletionSchema } from './purchaseOrderCompletion';
 import { z } from "zod";
 import { nativeHumanChallengeMaxLength, nativeHumanChallengeSchema } from './nativeHumanChallenge';
@@ -252,6 +254,7 @@ export const assistantContextEnvelopeSchema = z.object({
   selectedRecordIds: z.array(assistantSafeIdentifierSchema).max(100).default([]),
   displayedFulfillmentLineIds: z.array(assistantSafeIdentifierSchema).max(25).optional(),
   displayedOrderLineIds: z.array(assistantSafeIdentifierSchema).max(100).optional(),
+  shipmentRateAction: shipmentRatePageContextSchema.optional(),
   activeFilters: z.array(assistantActiveFilterSchema).max(40).default([]),
   capturedAt: assistantIsoDateTimeSchema,
   unsavedChanges: z.boolean(),
@@ -264,6 +267,11 @@ export const assistantContextEnvelopeSchema = z.object({
       path: ["entityId"],
       message: "entityId requires entityType",
     });
+  }
+
+  if (context.shipmentRateAction && (context.entityType !== "shipment" || context.entityId !== context.shipmentRateAction.shipmentId ||
+    context.route !== fulfillmentShipmentDetailHref(context.shipmentRateAction.shipmentId))) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["shipmentRateAction"], message: "Rate readiness must describe the active shipment." });
   }
 
   // A final serialized-size guard prevents context expansion through many small

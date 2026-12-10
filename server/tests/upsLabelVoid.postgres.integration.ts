@@ -425,3 +425,141 @@ test('late carrier completion cannot overwrite a newer explicit UPS reconciliati
   expect((await first).body.code).toBe('UPS_VOID_UNCERTAIN');
   expect((await purchase()).status).toBe('EXTERNAL_CANCEL_REPORTED'); expect((await purchase()).voidAcceptedAt).toBeNull();
 });
+
+test("ordinary staff chat diagnoses the active draft and rates only the saved half shipment", async () => {
+  const { spawn } = await import("node:child_process");
+  const { registerAssistantRoutes } = await import("../routes/assistant.routes");
+  const { registerAssistantExecutionRoutes } = await import("../routes/assistantExecution.routes");
+  const { AssistantService } = await import("../services/assistant/assistantService");
+  const { DrizzleAssistantRepository } = await import("../storage/assistant.repo");
+  const { shipmentRateBlockerText } = await import("@shared/shipmentRatePageContext");
+  const repo = new DrizzleAssistantRepository();
+  const otherId = randomUUID();
+  const address = { name: "QA recipient", company: "QA", address1: "123 Fixture Street", address2: null,
+    city: "Los Angeles", state: "CA", postalCode: "90001", country: "US", phone: null, email: null };
+  const shippingContext = { version: 1 as const, source: "staff" as const, sourceOrderId: orderId, destination: address, blindShipping: false, blindSender: null };
+  await db.delete(upsPackageLabels).where(eq(upsPackageLabels.purchaseId, purchaseId));
+  await db.delete(upsLabelPurchases).where(eq(upsLabelPurchases.id, purchaseId));
+  await db.delete(upsShipmentRateQuotes).where(eq(upsShipmentRateQuotes.shipmentId, shipmentId));
+  await db.delete(shipmentPackages).where(eq(shipmentPackages.shipmentId, shipmentId));
+  await db.insert(companySettings).values({ organizationId: org, companyName: "Synthetic shop",
+    physicalAddress: { line1: "456 Fixture Street", city: "Los Angeles", state: "CA", postalCode: "90002", country: "US" } });
+  await db.update(orders).set({ orderNumber: "20950", state: "production_complete", status: "ready_for_shipment" }).where(eq(orders.id, orderId));
+  // Seed the displayed planned date so the normal first-open date default does not create an unrelated pending draft edit.
+  const shipDate = new Date("2026-12-10T00:00:00Z");
+  await db.update(shipments).set({ status: "DRAFT", trackingNumber: null, carrierShipmentId: null, shipmentReference: "SH-20950-01", shippingContext, shipDate }).where(eq(shipments.id, shipmentId));
+  await db.insert(shipments).values({ id: otherId, organizationId: org, orderId, primaryOrderId: orderId, status: "DRAFT",
+    scope: "SINGLE_ORDER", carrier: "UPS", shipmentReference: "SH-20950-02", createdByUserId: actor, shippingContext, shipDate });
+  await db.insert(shipmentOrders).values({ organizationId: org, shipmentId: otherId, orderId });
+  const [product] = await db.insert(products).values({organizationId: org, name: "Synthetic print", description: "QA", requiresProductionJob: true }).returning();
+  const [line] = await db.insert(orderLineItems).values({ orderId, productId: product.id, quantity: 6000, description: "Synthetic print",
+    unitPrice: "1", totalPrice: "6000", standaloneProductionCompletedQuantity: 3500, workflowState: "completed", status: "complete" }).returning();
+  await db.insert(fulfillmentReadyQuantities).values({organizationId:org,orderId,orderLineItemId:line.id,readyWaitingQuantity:3500});
+  const boxes = await db.insert(shipmentPackages).values([shipmentId, otherId].map((id, index) => ({ organizationId: org, shipmentId: id,
+    ordinal: 1, packageReference: "QA-BOX-" + (index + 1), upsPackagingType: "02", weightLbs: "39", dimLengthIn: "13", dimWidthIn: "10", dimHeightIn: "11",
+  }))).returning();
+  await db.insert(shipmentItems).values(boxes.map((box, index) => ({ organizationId: org, orderId, orderLineItemId: line.id,
+    packageId: box.id, shipmentId: box.shipmentId, quantity: index === 0 ? 3000 : 500 })));
+  await db.insert(organizationAiSettings).values({ orgId: org, isEnabled: true, assistantEnabled: true });
+  const calls: Array<Record<string, unknown>> = [];
+  credentials.mockResolvedValue({ row: { mode: "test", verifiedAt: new Date() }, accountNumber: "TEST", token: "synthetic", baseUrl: "https://ups.invalid" });
+  fetchMock.mockImplementation(async (url, init) => {
+    const endpoint = new URL(String(url));
+    expect(endpoint.hostname).toBe("ups.invalid");
+    if (endpoint.pathname.includes("addressvalidation")) return carrier({ XAVResponse: { NoCandidatesIndicator: "" } });
+    if (endpoint.pathname.includes("rating")) {
+      calls.push(JSON.parse(String(init?.body)));
+      return carrier({ RateResponse: { RatedShipment: { Service: { Code: "03" }, TotalCharges: { CurrencyCode: "USD", MonetaryValue: "18.75" } } } });
+    }
+    throw new Error("Unexpected UPS call");
+  });
+  const identity: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, { user: { id: actor, accountType: "INTERNAL_USER" }, organizationId: org, actorOrgRole: "admin", orgRole: "admin" }); next();
+  };
+  const guards = { isAuthenticated: identity, tenantContext: identity };
+  registerAssistantExecutionRoutes(app, guards);
+  app.get("/api/auth/session", (_req, res) => res.json({ authenticated: true, user: { id: actor, role: "admin" } }));
+  app.get("/api/orders/" + orderId, (_req, res) => res.json({ id: orderId, orderNumber: "20950", customer: { companyName: "QA" } }));
+  app.get("/api/organization/preferences", (_req, res) => res.json({}));
+  const dispatch = (operation: string, shipmentId: string) => ({ kind: "call_tools" as const,
+    calls: [{ toolName: "application.dispatch", arguments: { operation, arguments: { shipmentId } } }] });
+  registerAssistantRoutes(app, guards, { repository: repo, service: new AssistantService(repo,
+    { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) }, () => ({
+      decide: async input => {
+        const diagnostics = input.pageContext?.shipmentRateAction;
+        const selected = input.pageContext?.entityId;
+        if (input.step === 1) expect(input.operationCatalog?.some(row => row.id === "ups.requestRates")).toBe(true);
+        if (!diagnostics) {
+          if (!input.observations.length) return dispatch("fulfillment.shipment_detail", shipmentId);
+          expect(input.observations.at(-1)?.result?.data).toMatchObject({
+            dataSource: expect.stringContaining("cannot see pending browser edits"), items: [expect.objectContaining({ quantity: 3000 })],
+          });
+          return { kind: "complete", response: "I can see the saved shipment, including 3,000 allocated units. I can’t see pending browser edits." };
+        }
+        expect(diagnostics.shipmentId).toBe(selected);
+        if (diagnostics.blockers.length) {
+          expect(diagnostics).toMatchObject({ shipmentId, blockers: ["manual_tracking_number_missing"], savedUnitsInRatedBoxes: 3000, unsavedShipmentEdits: true });
+          expect(shipmentRateBlockerText[diagnostics.blockers[0]]).toContain("Discard manual tracking edits");
+          return { kind: "complete", response: "Discard manual tracking edits to get rates for the saved 3,000-unit box." };
+        }
+        if (selected === otherId) {
+          expect(diagnostics).toMatchObject({ blockers: [], savedUnitsInRatedBoxes: 500, unsavedShipmentEdits: false });
+          return { kind: "complete", response: "The active shipment has 500 allocated units and no rate blockers." };
+        }
+        expect(diagnostics).toMatchObject({ shipmentId, blockers: [], savedUnitsInRatedBoxes: 3000, unsavedShipmentEdits: false });
+        if (calls.length === 1) {
+          if (!input.observations.length) return dispatch("ups.savedRates", shipmentId);
+          const quote = input.observations.at(-1)?.result?.data as { rates: Array<{ serviceName: string; currency: string; total: string }> };
+          expect(quote.rates[0]).toMatchObject({ serviceName: "UPS Ground", currency: "USD", total: "18.75" });
+          const { serviceName, currency, total } = quote.rates[0];
+          return { kind: "complete", response: serviceName + " estimated " + currency + " " + total + " for the saved box." };
+        }
+        expect(calls).toHaveLength(0);
+        return dispatch("ups.requestRates", shipmentId);
+      },
+    }), { resolveProvider: async () => ({ enabled: true, model: "scripted", provider: "openai" }) } as never, staffOperationsFor(app)) });
+
+  const pageContext = { contextVersion: "v1", route: "/fulfillment/shipments/" + shipmentId, entityType: "shipment",
+    entityId: shipmentId, pageTitle: "Shipment", capturedAt: new Date().toISOString(), unsavedChanges: false };
+  const conversation = (await request(app).post("/api/assistant/conversations").send({}).expect(201)).body.data;
+  const chat = "/api/assistant/conversations/" + conversation.id;
+  const savedOnly = await request(app).post(chat + "/turns").send({
+    context: pageContext, clientRequestId: randomUUID(), message: "Can you see what is blocking rates on this shipment?",
+  }).expect(201);
+  expect(savedOnly.body.data.message.content).toContain("can’t see pending browser edits.");
+  expect(calls).toHaveLength(0);
+
+  if (process.env.UPS_RATES_BROWSER === "true") {
+    const server = app.listen(0, "127.0.0.1");
+    try {
+      await new Promise<void>((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
+      const endpoint = server.address();
+      if (!endpoint || typeof endpoint === "string") throw new Error("Expected a loopback TCP address.");
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(process.execPath, ["e2e/local-ups-rates/verify.mjs", String(endpoint.port), shipmentId, otherId],
+          { stdio: "inherit", windowsHide: true, timeout: 125000 });
+        child.once("error", reject);
+        child.once("exit", code => code === 0 ? resolve() : reject(new Error("UPS Chrome verification exited " + code)));
+      });
+    } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+  } else {
+    const context = { ...pageContext, shipmentRateAction: { shipmentId, blockers: [], savedUnitsInRatedBoxes: 3000, ratedBoxCount: 1, unsavedShipmentEdits: false } };
+    const turn = await request(app).post(chat + "/turns").send({ context, message: "Get a UPS estimate for the 3,000 units in this box.", clientRequestId: randomUUID() }).expect(201);
+    const { plan, confirmationToken } = (await request(app).post(chat + "/plans").send({ context, turnId: turn.body.data.turnId }).expect(201)).body.data;
+    expect(JSON.stringify(plan.preview)).toContain("3,000 allocated units");
+    expect(calls).toHaveLength(0);
+    await request(app).post("/api/assistant/plans/" + plan.id + "/confirmations")
+      .send({ context, confirmationToken, expectedPlanVersion: plan.planVersion }).expect(200);
+  }
+  expect(JSON.stringify(calls)).toContain('"Weight":"39"');
+  expect(JSON.stringify(calls)).toContain('"Length":"13"');
+  expect(JSON.stringify(calls)).toContain('"Width":"10"');
+  expect(JSON.stringify(calls)).toContain('"Height":"11"');
+  expect(calls).toHaveLength(1);
+  const rates = (await request(app).get("/api/fulfillment/shipments/" + shipmentId + "/ups-rates").expect(200)).body.data;
+  expect(rates.rates[0]).toMatchObject({ serviceName: "UPS Ground", total: "18.75" });
+  expect(await db.select().from(upsLabelPurchases).where(eq(upsLabelPurchases.shipmentId, shipmentId))).toHaveLength(0);
+  expect(await shipment()).toMatchObject({ status: "DRAFT", trackingNumber: null });
+  expect((await db.select().from(orders).where(eq(orders.id, orderId)))[0].shippingCents).toBe(1700);
+  expect((await db.select().from(shipmentItems).where(eq(shipmentItems.shipmentId, shipmentId)))[0].quantity).toBe(3000);
+}, 145000);

@@ -40,7 +40,9 @@ export const detail = defineStaffRead({ ...scoped, id: 'fulfillment.order_detail
     return { ...data, shipmentTracking: tracking.get(orderId) ?? null };
   } });
 
-export const shipmentDetail = defineStaffRead({ ...scoped, id: 'fulfillment.shipment_detail', description: 'Inspect a shipment, packages, allocations, and tracking.', input: shipment,
+export const shipmentDetail = defineStaffRead({ ...scoped, id: 'fulfillment.shipment_detail', description: 'Inspect saved shipment packages, allocations, and tracking. This cannot see pending browser edits.', input: shipment,
+  projectForDispatch: (_actor, result) => ({ ...(result as NonNullable<Awaited<ReturnType<typeof fulfillment.getShipment>>>),
+    dataSource: 'Saved shipment. This read cannot see pending browser edits.' }),
   transports: [{ method: 'GET', path: '/api/fulfillment/shipments/:shipmentId' }], async read(actor, { shipmentId }) {
     const result = await fulfillment.getShipment(actor.organizationId, shipmentId);
     if (!result) throw new FulfillmentHttpError(404, 'Shipment not found', 'NOT_FOUND');

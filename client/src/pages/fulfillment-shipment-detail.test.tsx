@@ -1744,3 +1744,40 @@ test('accepting a UPS address suggestion saves only the draft destination and su
     act(() => reopened.unmount());
   } finally { jest.useRealTimers(); container.remove(); }
 });
+
+test('a carrier-only manual edit blocks rates for the saved 3,000-unit box', async () => {
+  shipment.carrier = 'UPS';
+  shipment.orders[0].orderNumber = '20950';
+  shipment.items[0].quantity = 3000;
+  Object.assign(shipment.lineAvailability[0], { orderedQuantity: 6000, remainingQuantity: 6000, readyQuantity: 3500, reservedHere: 3000 });
+  Object.assign(shipment.packages[0], { weightLbs: '39', dimLengthIn: '13', dimWidthIn: '10', dimHeightIn: '11' });
+  const container = document.createElement('div'); document.body.appendChild(container); const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    expect(button(container, 'Get UPS Rates').disabled).toBe(false);
+    const manual = container.querySelector('section[aria-label="Manual package tracking"] select') as HTMLSelectElement;
+    expect(manual.value).toBe('');
+    manual.value = 'UPS';
+    await act(async () => Simulate.change(manual));
+    expect(packageInput(container, 'Tracking number for Box 1').value).toBe('');
+    const rates = button(container, "Get UPS Rates");
+    expect(rates.disabled).toBe(true);
+    expect(document.getElementById(rates.getAttribute("aria-describedby")!)?.textContent).toContain("without a tracking number");
+    expect(upsRateCall).not.toHaveBeenCalled();
+    const scope = () => JSON.parse(container.querySelector<HTMLElement>("[data-assistant-shipment-rates]")!.dataset.assistantShipmentRates!);
+    expect(scope()).toMatchObject({ blockers: ["manual_tracking_number_missing"], savedUnitsInRatedBoxes: 3000, ratedBoxCount: 1, unsavedShipmentEdits: true });
+    await act(async () => Simulate.click(button(container, "Discard manual tracking edits")));
+    expect(manual.value).toBe("");
+    expect(rates.disabled).toBe(false);
+    expect(scope()).toMatchObject({ blockers: [], savedUnitsInRatedBoxes: 3000, unsavedShipmentEdits: false });
+    await act(async () => Simulate.click(rates));
+    expect(JSON.parse(String(upsRateCall.mock.calls.find(([, init]) => init?.method === "POST")?.[1]?.body))).toEqual({ packages: [
+      { id: "package-1", packagingType: "02", weightLbs: 39, lengthIn: 13, widthIn: 10, heightIn: 11 },
+    ] });
+    expect(container.textContent).toContain("USD 18.75");
+    expect(shipment.items[0].quantity).toBe(3000);
+    expect(save).not.toHaveBeenCalled();
+    expect(mark).not.toHaveBeenCalled();
+    expect(upsPurchaseCall).not.toHaveBeenCalled();
+  } finally { act(() => root.unmount()); container.remove(); }
+});

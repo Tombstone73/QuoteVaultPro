@@ -1,3 +1,5 @@
+import { fulfillmentShipmentDetailHref } from "@shared/fulfillmentNavigation";
+import { shipmentRatePageContextSchema } from "@shared/shipmentRatePageContext";
 import type { AssistantCapability, AssistantContextEnvelope } from "@shared/assistantContracts";
 import type { AssistantPresentation } from "./types";
 
@@ -37,8 +39,9 @@ export function isAssistantShortcut(event: Pick<KeyboardEvent, "ctrlKey" | "meta
 export function buildSafeAssistantContext(pathname: string, pageTitle: string): AssistantContextEnvelope {
   const segments = pathname.split("/").filter(Boolean);
   const fulfillmentOrder = segments[0] === "fulfillment" && segments[1] === "orders" && segments.length === 3;
-  const entityType = fulfillmentOrder ? "order" : segments[0] ? ROUTE_ENTITIES[segments[0]] : undefined;
-  const segment = segments[fulfillmentOrder ? 2 : 1];
+  const fulfillmentShipment = segments[0] === "fulfillment" && segments[1] === "shipments" && segments.length === 3;
+  const entityType = fulfillmentShipment ? "shipment" : fulfillmentOrder ? "order" : segments[0] ? ROUTE_ENTITIES[segments[0]] : undefined;
+  const segment = segments[fulfillmentOrder || fulfillmentShipment ? 2 : 1];
   const candidateId = entityType && entityType !== "unknown" && segment && !["new", "edit"].includes(segment) && SAFE_IDENTIFIER.test(segment) ? segment : undefined;
   return {
     contextVersion: "v1",
@@ -51,6 +54,20 @@ export function buildSafeAssistantContext(pathname: string, pageTitle: string): 
     capturedAt: new Date().toISOString(),
     unsavedChanges: false,
   };
+}
+
+export function captureShipmentRateContext(context: AssistantContextEnvelope, page: Document): AssistantContextEnvelope {
+  if (context.entityType !== "shipment" || !context.entityId || context.route !== fulfillmentShipmentDetailHref(context.entityId)) return context;
+  for (const editor of page.querySelectorAll<HTMLElement>("[data-assistant-shipment-rates]")) {
+    if (!editor.getClientRects().length || editor.closest("[hidden], [inert], [aria-hidden='true']")) continue;
+    try {
+      const parsed = shipmentRatePageContextSchema.safeParse(JSON.parse(editor.dataset.assistantShipmentRates ?? ""));
+      if (parsed.success && parsed.data.shipmentId === context.entityId) {
+        return { ...context, shipmentRateAction: parsed.data, unsavedChanges: parsed.data.unsavedShipmentEdits };
+      }
+    } catch { /* Ignore a missing or malformed snapshot. */ }
+  }
+  return context;
 }
 
 export type AssistantWorkspaceDraftState = { activeConversationId: string | null; draft: string };

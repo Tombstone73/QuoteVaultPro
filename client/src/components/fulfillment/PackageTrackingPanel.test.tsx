@@ -2,7 +2,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Simulate } from 'react-dom/test-utils';
 import type { ShipmentDetail } from '@/hooks/useFulfillment';
-import { PackageTrackingPanel, ReversedShipmentHistory, upsVoidStatus } from './PackageTrackingPanel';
+import { PackageTrackingPanel, ReversedShipmentHistory, upsVoidStatus, type TrackingEdit } from './PackageTrackingPanel';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const shipment = {
@@ -37,10 +37,14 @@ test('only persisted carrier confirmation displays Voided', () => {
 test('manual editing supports three boxes, preserves their identity, and waits for saved readback', async () => {
   const host = document.createElement('div'); const root = createRoot(host);
   let finish!: () => void;
-  const onSave = jest.fn(() => new Promise<void>(resolve => { finish = resolve; })); const onDirty = jest.fn();
+  const onSave = jest.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+  function Fixture() {
+    const [edits, setEdits] = React.useState<Record<string, TrackingEdit>>({});
+    return <PackageTrackingPanel shipment={shipment} editable busy={false} edits={edits} setEdits={setEdits} onSave={onSave} />;
+  }
   try {
-    act(() => root.render(<PackageTrackingPanel shipment={shipment} editable busy={false} onDirty={onDirty} onSave={onSave} />));
-    expect(host.textContent).toContain('Current shipment SHIP-NEW');
+    act(() => root.render(<Fixture />));
+    expect(host.textContent).toContain('Manual package tracking');
     expect(host.textContent).toContain('Box 1 · NEW-1 · 4 allocated units');
     const selectors = [...host.querySelectorAll('select')]; const inputs = [...host.querySelectorAll('input')];
     expect(inputs).toHaveLength(3);
@@ -54,6 +58,6 @@ test('manual editing supports three boxes, preserves their identity, and waits f
     expect(host.textContent).not.toContain('Package tracking saved.');
     await act(async () => finish());
     expect(host.textContent).toContain('Package tracking saved.');
-    expect(onDirty).toHaveBeenLastCalledWith(false);
+    expect(host.querySelector("button")).toBeNull();
   } finally { act(() => root.unmount()); }
 });
