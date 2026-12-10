@@ -1135,7 +1135,7 @@ test('fractional inbound pricing matches canonical Order pricing and preserves P
     expect(inbound.systemPriceCents).toBe(direct.lineTotalCents);
     const edits={lineItem:JSON.parse(JSON.stringify({...base,width,height,quantity}))};
     const http=await request(pricingApp).post('/api/inbound-orders/review-line-pricing').send(edits).expect(200);
-    const ai=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'inbound.line_pricing',arguments:edits},context:{scope:{organizationId:org,userId:user},actor:{organizationRole:'owner'},permissions:['assistant.internal_staff'],conversationId:'pricing'} as any});
+    const ai=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'inbound.line_pricing',arguments:edits},context:{scope:{organizationId:org,userId:user},actor:{userId:user,organizationRole:'owner'},permissions:['assistant.internal_staff'],conversationId:'pricing'} as any});
     expect(ai.status).toBe('succeeded');const {evaluatedAt,...httpPrice}=http.body.data.pricingReviewJson;
     expect(evaluatedAt).toEqual(expect.any(String));expect(ai.result?.data).toEqual({...httpPrice,evaluatedAt:expect.any(String)});expect(httpPrice.systemPriceCents).toBe(direct.lineTotalCents);
     expect(direct.lineTotalCents).toBeGreaterThan(0);
