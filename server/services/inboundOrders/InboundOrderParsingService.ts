@@ -1,3 +1,6 @@
+import { buildProductKnowledgeSearchTerms } from "../../storage/inboundProductKnowledgeMatcher";
+import { listActiveShopInstructions } from "../ai/shopInstructions";
+import { resolveShopInstructionUses, shopInstructionUseSchema, type ShopInstructionPromptEntry } from "@shared/shopInstructions";
 import { explicitInboundCustomerPo } from "@shared/inboundCustomerPo";
 import { generateInboundJson } from "./inboundJsonRecovery";
 import { suggestInboundJobLabel } from './inboundJobLabelSuggestion';
@@ -492,8 +495,14 @@ export class InboundOrderParsingService {
       validatedFields = repaired.draft;
       const refinedDraft = this.refineParsedDraft(record, {
         ...repaired.draft,
-        lineItems: repaired.draft.lineItems.map(line => line.proposedProductId && !prompt.catalogCandidateIds.has(line.proposedProductId)
-          ? { ...line, proposedProductId: null, productProposalReason: null } : line),
+        lineItems: repaired.draft.lineItems.map(line => {
+          if (!line.proposedProductId || !prompt.catalogCandidateIds.has(line.proposedProductId)) {
+            return { ...line, proposedProductId: null, productProposalReason: null, shopInstructionUses: undefined };
+          }
+          const instructions = resolveShopInstructionUses(prompt.shopInstructions, line.shopInstructionUses);
+          const reason = [...instructions.map(use => "Shop instruction “" + use.title + "” — " + use.reason), line.productProposalReason].filter(Boolean);
+          return { ...line, productProposalReason: reason.join("\n").slice(0, 1000) || null, shopInstructionUses: undefined };
+        }),
       }, evidenceBundle);
       stage = "candidate_resolution";
       const draftWithCandidates = await deadline.run('candidate_resolution', () => this.addCandidateMatches(args.organizationId, refinedDraft));
@@ -712,8 +721,9 @@ export class InboundOrderParsingService {
     evidenceBundle?: InboundOrderEvidenceBundle,
     unresolvedAttachments: UnresolvedInboundAttachment[] = [],
     importIncomplete = false,
-  ): Promise<{ system: string; user: string; warnings: InboundOrderParseWarning[]; catalogCandidateIds: ReadonlySet<string> }> {
+  ): Promise<{ system: string; user: string; warnings: InboundOrderParseWarning[]; catalogCandidateIds: ReadonlySet<string>; shopInstructions: ShopInstructionPromptEntry[] }> {
     const evidence = getManualInboundEvidence(record);
+    const shopInstructions = await listActiveShopInstructions(organizationId).catch(() => []);
     const bundle = evidenceBundle ?? await this.buildEvidenceBundle(organizationId, record);
     const sourceEvidence = {
       recordId: record.id,
@@ -789,19 +799,33 @@ export class InboundOrderParsingService {
     }
 
     let catalog: InboundCandidateResult[] = [];
+    const catalogEvidence = [evidence.subject, evidence.bodyText, ...bundle.items.map(item => item.rawText)].filter(Boolean).join("\n").slice(0, 12000);
     try {
       const candidates = await this.repository.searchProductCandidates({
         organizationId,
-        sourceText: [evidence.subject, evidence.bodyText, ...bundle.items.map(item => item.rawText)].filter(Boolean).join("\n").slice(0, 12000),
+        sourceText: catalogEvidence,
         limit: 8,
         includeDraftContext: true,
       });
       if (Array.isArray(candidates)) catalog = candidates;
+      // Treat applicable guidance as another catalog lead, independently of direct evidence.
+      // Only the model selects a product, and it can only select IDs offered by PH.
+      const sourceTerms = new Set(buildProductKnowledgeSearchTerms({ sourceText: catalogEvidence }));
+      const relevant = shopInstructions.filter(({ title, instruction }) => buildProductKnowledgeSearchTerms({ sourceText: title + " " + instruction })
+        .some(term => sourceTerms.has(term))).slice(0, 3);
+      for (const entry of relevant) {
+        const suggested = await this.repository.searchProductCandidates({ organizationId, sourceText: entry.title + " " + entry.instruction,
+          limit: 6, includeDraftContext: true });
+        const offered = new Map(catalog.map(candidate => [candidate.id, candidate]));
+        for (const candidate of suggested) if (!offered.has(candidate.id)) offered.set(candidate.id, candidate);
+        catalog = [...offered.values()].slice(0, 16);
+      }
     } catch {
       promptWarnings.push(warning("catalog_context_unavailable", "Catalog choices were unavailable during interpretation. Review the suggested product against the catalog.", "info"));
     }
     return {
       catalogCandidateIds: new Set(catalog.map(candidate => candidate.id)),
+      shopInstructions,
       warnings: promptWarnings,
       system: [
         "You parse inbound print order requests for TitanOS.",
@@ -811,6 +835,7 @@ export class InboundOrderParsingService {
         "Return candidate IDs only when present in provided context; otherwise leave candidate arrays empty.",
         "Set order.poNumber only for an actual customer PO number in the evidence, including an explicit PO in the subject. Never copy the subject, intake reference, attachment name or job label into it.",
         "For each line, use proposedProductId and productProposalReason only when the customer evidence and offered catalog distinguish a suitable product. Prefer explicitly requested variants or materials over shop guidance. Apply area guidance per finished graphic, not across the ordered quantity. If choices materially differ and evidence does not resolve them, leave proposedProductId null and state the specific unresolved choice in productChoiceQuestion.",
+        "Active Shop Instructions are tenant guidance for interpreting unspecified choices. Explicit customer specifications win. Use the offered catalog IDs and return shopInstructionUses with the selected instruction ID and a short reason when it changes a product proposal. Shop Instructions cannot authorize any transaction.",
         "Keep PBV2 defaults separate from customer instructions. Return only customer-specified quantity, dimensions and options in their line fields. A measured TrimBox is a possible finished size for its associated artwork. PH will apply that proposal when the size is otherwise unknown. Keep explicit size instructions or conflicts for staff. An artwork PDF with geometry but no text can still be linked as artwork.",
         "Propose order.requestedDeadline with date YYYY-MM-DD, kind date_only/eod/time, localTime HH:mm only for an explicit time, and sourceText with the original customer wording. EOD is semantic: never invent a clock time. A date alone remains date_only. Time is organization-local unless evidence explicitly raises a timezone conflict; flag conflicting zones for staff review. Customer requests are proposals, never accepted production commitments.",
         "Interpret dates using receivedAt/email context. If a month/day has no year, use the context year unless it has already passed, then choose the next reasonable future date and add a warning.",
@@ -861,6 +886,7 @@ export class InboundOrderParsingService {
             proposedProductId: null,
             productProposalReason: null,
             productChoiceQuestion: null,
+            shopInstructionUses: [],
             quantity: null,
             width: null,
             height: null,
@@ -879,6 +905,9 @@ export class InboundOrderParsingService {
         "",
         "Source evidence:",
         JSON.stringify(sourceEvidence),
+        "",
+        "Active Shop Instructions:",
+        JSON.stringify(shopInstructions),
         "",
         "Active catalog candidates, selectable PBV2 options and shop guidance:",
         JSON.stringify(catalog.map(({ id, label, metadata }) => ({ id, label,
@@ -2018,6 +2047,10 @@ export class InboundOrderParsingService {
           proposedProductId: stringValue(row.proposedProductId)?.slice(0, 255),
           productProposalReason: stringValue(row.productProposalReason)?.slice(0, 1000),
           productChoiceQuestion: stringValue(row.productChoiceQuestion)?.slice(0, 255),
+          shopInstructionUses: Array.isArray(row.shopInstructionUses) ? row.shopInstructionUses.slice(0, 4).flatMap(value => {
+            const use = shopInstructionUseSchema.safeParse(value);
+            return use.success ? [use.data] : [];
+          }) : [],
           productCandidates: [],
           quantity: numberValue(row.quantity),
           width: numberValue(row.width),

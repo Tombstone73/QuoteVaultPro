@@ -1627,3 +1627,33 @@ test('quote pencil headings use one scoped composer review for eight stable line
   await all.confirm().set(signed()).expect(200);
   expect((await reopen()).body.revision).toBe(after.revision);
 });
+
+test('Shop Instructions reach fresh ordinary turns after creation, edit and disable', async () => {
+  const path = '/api/ai/shop-instructions';
+  const title = 'PSV stock selection';
+  const instruction = 'PSV means adhesive vinyl. When stock is unspecified prefer Sticker at or below one square foot per finished graphic and Substance 2755 above. Honor explicit stock.';
+  const created = await request(app).post(path).set(signed()).send({ title, instruction, enabled: true }).expect(200);
+  const [{ id, revision, updatedAt }] = created.body.data;
+  expect(updatedAt).toBeTruthy();
+  expect(created.body.data[0].updatedBy).toContain('@example.invalid');
+  await request(app).get(path).set({ 'x-test-session': secondActor, 'x-organization-id': org }).expect(403);
+  expect((await request(app).get(path).set(signed(other)).expect(200)).body.data).toEqual([]);
+  await request(app).post(path).set(signed(other)).send({ id, revision, title, instruction, enabled: false }).expect(409);
+  async function fresh(expected: string | null) {
+    decide = async input => {
+      expect(input.shopInstructions).toEqual(expected ? [{ id, title, instruction: expected }] : []);
+      return { kind: 'complete', response: 'Catalog suggestion for this fixture.' };
+    };
+    const url = await conversation();
+    await request(app).post(url + '/turns').set(signed()).send({
+      context, message: 'Choose a stock for 3 PSV decals.', clientRequestId: randomUUID(),
+    }).expect(201);
+  }
+  await fresh(instruction);
+  const revised = instruction.replace('one square foot', 'two square feet');
+  const updated = await request(app).post(path).set(signed()).send({ id, revision, title, instruction: revised, enabled: true }).expect(200);
+  await fresh(revised);
+  await request(app).post(path).set(signed()).send({ id, revision, title, instruction, enabled: false }).expect(409);
+  await request(app).post(path).set(signed()).send({ id, revision: updated.body.data[0].revision, title, instruction: revised, enabled: false }).expect(200);
+  await fresh(null);
+});

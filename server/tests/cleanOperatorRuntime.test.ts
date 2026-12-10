@@ -31,7 +31,8 @@ test.each(["responses", "chat"])("%s clean configured transport exposes only the
       result: { status: "succeeded", data: { value: "released evidence" } } as any,
       presentation: { cards: [{ kind: "partial_result", title: "Private card", summary: "never send card contents", sourceLinks: [] }] } });
     const provider = new CleanAssistantOperatorDecisionProvider("fixture", undefined, resolver as any);
-    const result = await new CleanAssistantOperatorRuntime(provider, { catalog, execute }).run(input);
+    const shopInstructions = [{ id: "fixture-instruction", title: "Stock preference", instruction: "Use the current catalog to select stock." }];
+    const result = await new CleanAssistantOperatorRuntime(provider, { catalog, execute }).run({ ...input, shopInstructions });
     expect(result.status).toBe("completed");
     expect(result.observations[0].durationMs).toBeGreaterThanOrEqual(0);
     expect(execute).toHaveBeenCalledTimes(1);
@@ -41,6 +42,8 @@ test.each(["responses", "chat"])("%s clean configured transport exposes only the
     expect(JSON.stringify(first)).not.toMatch(/legacy-sentinel|products\.pbv2|private-tenant|private-user|private-grant/);
     expect(JSON.stringify(first)).toContain("current-file");
     expect(JSON.stringify(first)).toContain("scoped-continuity");
+    expect(JSON.stringify(first)).toContain("Stock preference");
+    expect(JSON.stringify(first)).toContain("Use the current catalog to select stock.");
     expect(JSON.stringify(second)).not.toContain("never send card contents");
     const output = (second.input ?? second.messages).find((item: any) => item.type === "function_call_output" || item.role === "tool");
     expect(output.call_id ?? output.tool_call_id).toBe("pair-1");

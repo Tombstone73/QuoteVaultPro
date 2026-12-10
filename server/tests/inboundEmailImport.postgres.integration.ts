@@ -902,9 +902,12 @@ test('sender trust downloads eligible files, preserves quarantine and staff snap
 test.each([
   { label: "Stark Banner", subject: "Banner needed with hems and grometts", body: null, size: [48, 28], choice: "Banner", quantity: null, po: null, repair: true },
   { label: "Stage Banner", subject: "PO #EVENT-7 — need a mesh banner", body: "Mesh banner, 36 × 24 in, qty 2.", size: [48, 28], choice: "Mesh Banner", quantity: 2, po: "EVENT-7", repair: false },
-  { label: "Small Print Artwork", subject: "Artwork", body: "need 3 on PSV", size: [8, 12], choice: "PSV Stickers", quantity: 3, po: null, repair: false },
-  { label: "Large Print Artwork", subject: "Artwork", body: "need 3 on PSV", size: [24, 24], choice: "PSV Substance 2755", quantity: 3, po: null, repair: false },
-  { label: "Explicit Stock Artwork", subject: "Artwork", body: "need 3 on PSV, use Substance 2755", size: [8, 12], choice: "PSV Substance 2755", quantity: 3, po: null, repair: false },
+  { label: "Small Print Artwork", subject: "Artwork", body: "need 3 on PSV", size: [8, 12], choice: "Sticker", quantity: 3, po: null, repair: false },
+  { label: "Large Print Artwork", subject: "Artwork", body: "need 3 on PSV", size: [24, 24], choice: "Substance 2755", quantity: 3, po: null, repair: false },
+  { label: "One Square Foot Artwork", subject: "Artwork", body: "need 3 on PSV", size: [12, 12], choice: "Sticker", quantity: 3, po: null, repair: false },
+  { label: "Updated Preference Artwork", subject: "Artwork", body: "need 3 on PSV", size: [12, 18], choice: "Sticker", quantity: 3, po: null, repair: false },
+  { label: "Disabled Preference Artwork", subject: "Artwork", body: "need 3 on PSV", size: [12, 18], choice: null, quantity: 3, po: null, repair: false },
+  { label: "Explicit Stock Artwork", subject: "Artwork", body: "need 3 on PSV, use Substance 2755", size: [8, 12], choice: "Substance 2755", quantity: 3, po: null, repair: false },
   { label: "Outdoor Banner", subject: "Please print a banner", body: "Qty 2. Still deciding between standard and mesh.", size: [36, 24], choice: null, quantity: 2, po: null, repair: false },
 ])("fresh inbound first parse: $label", async sample => {
   const pdf = await PDFDocument.create();
@@ -925,8 +928,8 @@ test.each([
   for (const [name, guidance] of [
     ["Banner", "Use for a general banner request. A specified specialty construction takes precedence."],
     ["Mesh Banner", "Use when mesh is explicitly requested."],
-    ["PSV Stickers", "For general PSV below 1 sq ft per finished graphic prefer stickers. Explicit stock wins."],
-    ["PSV Substance 2755", "For general PSV at least 1 sq ft per finished graphic prefer Substance 2755. Explicit stock wins."],
+    ["Sticker", "Small adhesive graphics"],
+    ["Substance 2755", "Adhesive print film"],
   ]) {
     const [product] = await db.insert(schema.products).values({ organizationId: org, name, description: name, aiParsingDescription: guidance,
       isActive: true, measurementMode: "dimensions_required", pricingMode: "area", pricingProfileKey: "default" }).returning();
@@ -957,6 +960,10 @@ test.each([
   const [file] = await records.listFiles(org, intake.id);
   expect(file).toMatchObject({ sourceFilename: sample.label + ".pdf", status: "available", role: "artwork" });
   expect(await records.listReviewSnapshots(org, intake.id)).toHaveLength(0);
+  const guidance = sample.body?.includes("PSV") ? (await db.insert(schema.organizationShopInstructions).values({
+    organizationId: org, title: "Adhesive stock selection", updatedByUserId: user, enabled: sample.label !== "Disabled Preference Artwork",
+    instruction: "PSV means adhesive vinyl. When stock is unspecified, prefer Sticker at or below " + (sample.label === "Updated Preference Artwork" ? "two square feet" : "one square foot") + " per finished graphic and Substance 2755 above. Honor explicit stock requests.",
+  }).returning())[0] : undefined;
   const generateJson = jest.fn(async (prompt: AiProviderRequest) => {
     expect(prompt.user).toContain(sample.subject);
     expect(prompt.user).toContain(sample.label + ".pdf");
@@ -964,20 +971,23 @@ test.each([
     const catalogJson = prompt.user.split("Active catalog candidates, selectable PBV2 options and shop guidance:\n")[1].split("\n")[0];
     const catalog = JSON.parse(catalogJson) as { id: string; label: string; options: unknown; shopProductGuidance: string }[];
     if (sample.choice) expect(catalog.some(item => item.label === sample.choice)).toBe(true);
-    else expect(catalog.map(item => item.label)).toEqual(expect.arrayContaining(["Banner", "Mesh Banner"]));
-    if (sample.choice?.startsWith("PSV")) {
-      expect(catalog.filter(item => item.label.startsWith("PSV"))).toHaveLength(2);
-      expect(catalogJson).toContain("per finished graphic");
+    else if (!guidance) expect(catalog.map(item => item.label)).toEqual(expect.arrayContaining(["Banner", "Mesh Banner"]));
+    if (guidance && !guidance.enabled) expect(prompt.user).not.toContain(guidance.title);
+    if (guidance?.enabled) {
+      expect(catalog.map(item => item.label)).toEqual(expect.arrayContaining(["Sticker", "Substance 2755"]));
+      expect(prompt.user).toContain(guidance.title);
+      expect(prompt.user).toContain(guidance.instruction);
     }
     if (sample.choice === "Banner") {
       expect(catalog.find(item => item.label === "Banner")?.options).toEqual(choices.map(([, label, first, second]) =>
         ({ label, choices: [first, second], default: first })));
     }
     const output = { customer: {}, order: { jobLabel: sample.subject, poNumber: sample.repair ? sample.subject : null },
-      lineItems: [{ sourceText: sample.body ?? sample.subject, productName: sample.choice ?? "Banner",
+      lineItems: [{ sourceText: sample.body ?? sample.subject, productName: sample.choice ?? (guidance ? "PSV" : "Banner"),
         proposedProductId: catalog.find(item => item.label === sample.choice)?.id ?? null,
         productProposalReason: sample.choice ? "Scripted selection from supplied evidence and shop guidance" : null,
-        productChoiceQuestion: sample.choice ? null : "Should this be a standard or mesh banner?",
+        ...(guidance?.enabled && !sample.body?.includes("use Substance") ? { shopInstructionUses: [{ id: guidance.id, reason: "Area per finished graphic determines the suggested stock." }] } : {}),
+        productChoiceQuestion: sample.choice ? null : guidance ? "Which adhesive stock should we use?" : "Should this be a standard or mesh banner?",
         quantity: sample.quantity, width: sample.choice === "Mesh Banner" ? 36 : sample.repair ? width : null,
         height: sample.choice === "Mesh Banner" ? 24 : sample.repair ? height : null,
         dimensionsUnit: sample.choice === "Mesh Banner" || sample.repair ? "in" : null, finishingTexts: sample.label === "Stark Banner" ? ["hems", "grommets"] : [], confidence: 90 }],
@@ -1020,6 +1030,9 @@ test.each([
   const review = reopened.body.data;
   expect(review.reviewedOrderJson).toMatchObject({ jobLabel: sample.label, poNumber: sample.po });
   expect(review.reviewedArtworkJson.status).toBe("supplied");
+  if (guidance?.enabled && !sample.body?.includes("use Substance")) {
+    expect(review.reviewedLineItemsJson[0].interpretedProductReason).toContain("Adhesive stock selection");
+  }
   expect(review.reviewedLineItemsJson[0]).toMatchObject({ selectedProductId: sample.choice ? productIds.get(sample.choice) : null,
     quantity: sample.quantity ?? 1, quantitySource: sample.quantity == null ? "entry_default" : expect.not.stringMatching(/^entry_default$/),
     width: sample.choice === "Mesh Banner" ? 36 : width, height: sample.choice === "Mesh Banner" ? 24 : height,
@@ -1028,7 +1041,7 @@ test.each([
   });
   if (sample.choice) expect(review.reviewedLineItemsJson[0].pricingReviewJson.systemPriceCents).toBeGreaterThan(0);
   else expect(review.missingDecisionsJson).toEqual(expect.arrayContaining([
-    expect.objectContaining({ field: "lineItems.0.product", reason: "Should this be a standard or mesh banner?", status: "still_blocking" }),
+    expect.objectContaining({ field: "lineItems.0.product", reason: guidance ? "Which adhesive stock should we use?" : "Should this be a standard or mesh banner?", status: "still_blocking" }),
   ]));
   if (sample.choice === "Banner") {
     expect(review.reviewedLineItemsJson[0].optionSelectionsJson.selected).toMatchObject(Object.fromEntries(choices.map(([key, , value]) => [key, { value }])));

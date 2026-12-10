@@ -6728,6 +6728,7 @@ function CleanLineItemCard({
             <Button type="button" size="sm" variant="outline" className="h-6 px-2" onClick={() => onChange({ quantitySource: "staff_selected" })}>Confirm quantity</Button>
           </div>}
           {originalProductText && <div data-testid="clean-line-item-source-excerpt"><span className="font-medium text-foreground">Original request:</span> {originalProductText}</div>}
+          {lineItem.selectedProductSource === "ai_inferred" && lineItem.interpretedProductReason && <details><summary>Why this product?</summary><p className="whitespace-pre-line">{lineItem.interpretedProductReason}</p></details>}
           {segmentationReason && <div>Parser split: {segmentationReason}</div>}
           {lineItem.pricingReviewJson && <InboundPriceComparison review={lineItem.pricingReviewJson} />}
           <CleanFieldIssues issues={issues.filter(issue => ["quantity", "dimensions", "artwork", "pricing"].includes(issue.target))} />

@@ -1896,6 +1896,9 @@
     },
     {
       "idx":286,"version":"7","when":1798156800000,"tag":"0292_artifact_stage_submissions","breakpoints":true
+    },
+    {
+      "idx":287,"version":"7","when":1798243200000,"tag":"0293_organization_shop_instructions","breakpoints":true
     }
   ]
 }

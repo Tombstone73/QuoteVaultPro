@@ -56,6 +56,7 @@ export class CleanAssistantOperatorRuntime {
           pageContext: trustedContext.context, activeAttachmentIds: trustedContext.activeAttachmentIds,
           priorReplyUnavailable: trustedContext.priorReplyUnavailable,
           readOnly: trustedContext.readOnly,
+          shopInstructions: input.shopInstructions,
           trustedObservations: trustedContext.task?.trustedObservations?.slice(-12),
           operationCatalog: step === 1 ? operationCatalog : undefined,
           toolCatalog, observations: released.slice(), safeWorkingSummary,

@@ -8798,6 +8798,17 @@ export type InsertFeedbackAiTriageBrief = typeof feedbackAiTriageBriefs.$inferIn
 // ============================================================
 // AI FOUNDATION - org-scoped provider settings and usage
 // ============================================================
+export const organizationShopInstructions = pgTable("organization_ai_shop_instructions", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()::text`),
+  organizationId: varchar("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  title: text("title").notNull(),
+  instruction: text("instruction").notNull(),
+  enabled: boolean("enabled").notNull().default(true),
+  revision: integer("revision").notNull().default(1),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedByUserId: varchar("updated_by_user_id").references(() => users.id, { onDelete: "set null" }),
+}, table => ({ organizationIndex: index("organization_ai_shop_instructions_org_idx").on(table.organizationId) }));
+
 export const organizationAiSettings = pgTable("organization_ai_settings", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   orgId: varchar("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),

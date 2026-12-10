@@ -1,3 +1,4 @@
+import type { ShopInstructionPromptEntry } from "@shared/shopInstructions";
 import { z } from "zod";
 import type { AiConversationMessage, AiProviderFailureKind } from "../ai/providers/AiProviderAdapter";
 import { ASSISTANT_MESSAGE_MAX_CONTENT_CHARS, type AssistantContextEnvelope, type AssistantStructuredCard, type AssistantToolResultEnvelope } from "@shared/assistantContracts";
@@ -188,6 +189,7 @@ export type OperatorDecisionFailure = {
 export interface AssistantOperatorDecisionProvider {
   decide(input: {
     readOnly?: boolean;
+    shopInstructions?: readonly ShopInstructionPromptEntry[];
     operationCatalog?: readonly { id:string; kind:'read'|'preparation'; description:string; input:string }[];
     priorReplyUnavailable?: boolean;
     activeAttachmentIds?: readonly string[];
@@ -234,4 +236,4 @@ export type AssistantOperatorRunResult = {
   };
 };
 
-export type AssistantOperatorRunInput = { goal: string; taskId: string; trustedContext: AssistantOperatorTrustedContext; initialCalls?: readonly {toolName:string;arguments:Record<string,unknown>}[]; initialWorkingSummary?: string | null; conversationMessages?: readonly AiConversationMessage[]; currentImages?: readonly { mimeType: string; dataUrl: string }[]; signal?: AbortSignal };
+export type AssistantOperatorRunInput = { shopInstructions?: readonly ShopInstructionPromptEntry[]; goal: string; taskId: string; trustedContext: AssistantOperatorTrustedContext; initialCalls?: readonly {toolName:string;arguments:Record<string,unknown>}[]; initialWorkingSummary?: string | null; conversationMessages?: readonly AiConversationMessage[]; currentImages?: readonly { mimeType: string; dataUrl: string }[]; signal?: AbortSignal };

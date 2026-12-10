@@ -1,3 +1,4 @@
+import { ShopInstructionsCard } from "@/components/settings/ShopInstructionsCard";
 import * as React from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -136,6 +137,7 @@ export default function AiSettingsPage() {
 
   return (
     <div className="space-y-6">
+      <ShopInstructionsCard />
       <ChatGptExternalConnectionCard />
       <Card>
         <CardHeader>

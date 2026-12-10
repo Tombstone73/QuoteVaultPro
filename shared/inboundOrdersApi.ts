@@ -1,3 +1,4 @@
+import { shopInstructionUseSchema } from "./shopInstructions";
 import { orderDeadlineSchema, orderDeadlineStateSchema } from "./orderDeadline";
 import { z } from "zod";
 import { inboundPriceOverrideModes } from "./inboundOrderPricing";
@@ -354,6 +355,7 @@ export const inboundOrderParsedDraftSchema = z.object({
     proposedProductId: z.string().trim().max(255).nullable().optional(),
     productProposalReason: z.string().trim().max(1000).nullable().optional(),
     productChoiceQuestion: z.string().trim().min(1).max(255).nullable().optional(),
+    shopInstructionUses: z.array(shopInstructionUseSchema).max(4).optional(),
     productCandidates: z.array(inboundOrderCandidateSchema).default([]),
     quantity: z.number().positive().nullable().default(null),
     width: z.number().positive().nullable().default(null),

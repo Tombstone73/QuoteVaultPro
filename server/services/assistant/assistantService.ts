@@ -1,3 +1,4 @@
+import { listActiveShopInstructions } from "../ai/shopInstructions";
 import {
   type AssistantContextEnvelope,
   type AssistantCreateConversationRequest,
@@ -521,7 +522,8 @@ export class AssistantService {
     }
     const savedReview = !selectedAttachmentId && !sourceChanged
       ? await this.latestMaterialReview(conversation, scope, dependencies) : null;
-    const run = await runtime.run({ goal: request.message, taskId: correlationId, signal,
+    const shopInstructions = await listActiveShopInstructions(scope.organizationId).catch(() => []);
+    const run = await runtime.run({ goal: request.message, taskId: correlationId, signal, shopInstructions,
       ...(selectedAttachmentId && {initialCalls:[{toolName:'application.dispatch',arguments:{operation:'attachments.inspect',arguments:{attachmentId:selectedAttachmentId}}}]}),
       conversationMessages: retainedHistory, initialWorkingSummary: null,
        trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context, readOnly: Boolean(selectedAttachmentId),

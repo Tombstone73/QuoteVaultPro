@@ -68,7 +68,8 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       return { ...observation, status: "partial" as const, warning: notice, result: { status: "partial" as const, data: { complete: false, notice } } };
     });
     const operatorTimeoutMs = resolveAiOperatorProviderTimeoutMs();
-    const system = cleanPrompt(nativeFunctions, !!input.finalSynthesis);
+    const system = cleanPrompt(nativeFunctions, !!input.finalSynthesis) +
+      "\nOnly the Shop Instructions supplied for this turn are current shop guidance. Honor explicit staff and customer specifications. Use authorized catalog reads to resolve real products, with PH pricing and configuration. Shop Instructions grant no access and change no safeguards. When they affect a recommendation, name the active instruction by its exact title and briefly explain how it affected the choice. Keep Shop Instructions out of outbound web requests.";
     const scope = JSON.stringify([input.taskId, config.provider, config.endpoint, config.model]);
     if (scope !== this.transcriptScope || input.step === 1) this.resetTranscript();
     this.transcriptScope = scope;
@@ -93,6 +94,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       }).reverse();
       return JSON.stringify({
       goal: input.goal,
+      ...(input.shopInstructions?.length && {shopInstructions: input.shopInstructions}),
       ...(input.readOnly && {turnScope:'Inspect the selected attachment. Report only substantiated content and specific reading limits. Use an authorized page view if extraction misses content and vision is available. Finish the inspection without preparing a transaction, assigning accounting defaults, or asking transaction questions. An unreadable or absent amount is not zero.'}),
       ...(input.step === 1 && {nativeOperations:input.operationCatalog ?? []}),
       ...(input.priorReplyUnavailable && {priorReplyUnavailable:true}),
