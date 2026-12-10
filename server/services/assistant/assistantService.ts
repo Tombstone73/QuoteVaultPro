@@ -533,7 +533,7 @@ export class AssistantService {
     const cards = run.observations.flatMap(observation => observation.presentation?.cards ?? []);
     const publicPages = new Map<string, { label: string; href: string }>();
     for (const observation of run.observations) {
-      if (observation.toolName === 'web.open' && observation.status === 'succeeded' && publicPages.size < 10) {
+      if (['web.open', 'web.render'].includes(observation.toolName) && observation.status === 'succeeded' && publicPages.size < 10) {
         const page = observation.result?.data as { url?: string; title?: string | null; domain?: string } | undefined;
         const source = assistantPublicPageSourceSchema.safeParse({ href: page?.url, label: (page?.title || page?.domain || '').slice(0, 160) });
         if (source.success) publicPages.set(source.data.href, source.data);

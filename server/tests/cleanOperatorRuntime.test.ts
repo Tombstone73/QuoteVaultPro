@@ -178,7 +178,7 @@ test('configured DeepSeek transport offers the supplied-link reader and returns 
     const goal='Read the product specifications at '+url;
     const run=await new CleanAssistantOperatorRuntime(provider,createCleanCapabilityGateway({vision:false})).run({...input,goal,
       trustedContext:{...input.trustedContext,goal,actor:{userId:'private-user',email:null},permissions:['assistant.internal_staff'],staffSuppliedUrls:[url]}});
-    expect(open).toHaveBeenCalledWith(url);
+    expect(open).toHaveBeenCalledWith(url, expect.any(Function));
     expect(run.response).toContain('54 inches');
     expect(JSON.stringify(wire.mock.calls[1]?.[1]?.body)).toContain('54 inch public specification');
   } finally {wire.mockRestore();open.mockRestore();}
