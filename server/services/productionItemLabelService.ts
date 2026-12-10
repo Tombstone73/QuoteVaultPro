@@ -1,4 +1,4 @@
-import { readPrintAgentPresence } from './printAgentPresence';
+import { resolvePrintAgentHealth } from './printAgentPresence';
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { directPrintJobs, localBridgeAgents, orders, printerProfiles } from "@shared/schema";
@@ -31,7 +31,7 @@ function availableProfile(profile: typeof printerProfiles.$inferSelect, agent: t
     : !isAgentVersionAtLeast(agent.agentVersion, MINIMUM_PRODUCTION_LABEL_AGENT_VERSION)
       ? "Install Print Agent " + MINIMUM_PRODUCTION_LABEL_AGENT_VERSION + " or newer."
     : !canAgentServeQueue(agent, profile.windowsQueueName) ? "Select a Windows queue reported by the paired agent."
-    : requireOnline && bridgeConnectionLabel(agent.status, readPrintAgentPresence(agent.tokenHash) ?? agent.connectionHealth) !== "Connected" ? "Reconnect the paired Print Agent or use Browser Print." : null;
+    : requireOnline && bridgeConnectionLabel(agent.status, resolvePrintAgentHealth(agent)) !== "Connected" ? "Reconnect the paired Print Agent or use Browser Print." : null;
   const destination: ProductionLabelDestination = {
     id: profile.id, name: profile.displayName, queueName: profile.windowsQueueName,
     media: media.success ? media.data : null, isDefault: profile.isDefault, unavailableReason,

@@ -191,6 +191,41 @@ test('confirmed pause and restart update the actual run and its jobs with canoni
   await expect(registry.preview('production.runs.release', actor, { runId: run.id })).rejects.toMatchObject({ status: 409 });
   await db.update(productionRuns).set({ productionFileStrategy: 'rip_managed' }).where(eq(productionRuns.id, run.id));
   await (await review('production.runs.release', { runId: run.id })).go().expect(200);
+  expect((await db.select().from(directPrintJobs).where(eq(directPrintJobs.orderId, order.id)))).toEqual([]);
+  const printerToken = randomUUID(), queue = 'Synthetic released Traveler';
+  const hash = createHash('sha256').update(printerToken).digest('hex');
+  const [agent] = await db.insert(localBridgeAgents).values({organizationId,name:queue,status:'active',tokenHash:hash,
+    agentVersion:'1.0.34',knownWindowsQueues:[queue]}).returning();
+  const [profile] = await db.insert(printerProfiles).values({organizationId,displayName:queue,windowsQueueName:queue,
+    printAgentId:agent.id,printerType:'production_ticket',supportedDocuments:['traveler']}).returning();
+  const requestKey = randomUUID();
+  const env = { SUPABASE_URL:'https://wake.invalid', SUPABASE_PUBLISHABLE_KEY:'fixture',
+    SUPABASE_SERVICE_ROLE_KEY:'fixture', APP_PUBLIC_WEB_ORIGIN:'https://dev.printershero.com' };
+  const previous = Object.fromEntries(Object.keys(env).map(key=>[key,process.env[key]]));
+  const observed: Array<{destination:string; queuedId?:string}> = [];
+  const wake = jest.spyOn(globalThis,'fetch').mockImplementation(async target => {
+    const [queued] = await db.select().from(directPrintJobs).where(eq(directPrintJobs.requestKey,requestKey));
+    observed.push({ destination:String(target), queuedId:queued?.status === 'queued' ? queued.id : undefined });
+    return new Response(null,{status:202});
+  });
+  try {
+    Object.assign(process.env,env);
+    const reply = await request(app).post(`/api/orders/${order.id}/direct-print/traveler`).set('Idempotency-Key',requestKey)
+      .send({destinationId:profile.id,copies:1}).expect(202);
+    const id = reply.body.data.id;
+    expect(observed).toEqual([{destination:expect.stringContaining(encodeURIComponent('printershero:traveler-wake:'+hash)),queuedId:id}]);
+    const agentRequest = (action:string) => request(app).post(`/api/local-bridge/direct-print/jobs/${id}/${action}`)
+      .auth(printerToken,{type:'bearer'}).send({});
+    await agentRequest('claim').expect(200);
+    await agentRequest('submitted').expect(200);
+    await agentRequest('claim').expect(409);
+    await request(app).get('/api/local-bridge/direct-print/jobs').auth(printerToken,{type:'bearer'}).expect(200);
+  } finally {
+    wake.mockRestore();
+    for (const [key,value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
   await db.update(productionJobs).set({ assignedPrinterName: 'Synthetic machine' }).where(eq(productionJobs.id, job.id));
   await request(app).post(`/api/production/runs/${run.id}/transition`).send({ action: 'start' }).expect(200);
   const go = await review('production.runs.pause', { runId: run.id, reason: 'Inspect stock' });

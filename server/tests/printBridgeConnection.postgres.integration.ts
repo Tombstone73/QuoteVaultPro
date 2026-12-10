@@ -174,8 +174,18 @@ test('profile tests and Quick Notes wake only the paired agent after the durable
 
 test('opted-in agent reports idle status without querying PostgreSQL and keeps authoritative recovery and revocation', async () => {
   const id = randomUUID(), raw = 'presence-fixture-' + randomUUID();
-  await db.insert(localBridgeAgents).values({ id, organizationId: org, name: 'Presence fixture', status: 'active', tokenHash: hash(raw) });
-  const settings = { PRINT_AGENT_VOLATILE_PRESENCE_ENABLED:'true', SUPABASE_URL:'https://wake.invalid',
+  const lastSeenAt = new Date();
+  await db.insert(localBridgeAgents).values({ id, organizationId: org, name: 'Presence fixture', status: 'active', tokenHash: hash(raw),
+    agentVersion:'1.0.34', knownWindowsQueues:['Synthetic PDF'], lastSeenAt,
+    connectionHealth:{presenceProtocol:1,state:'connected',error:null,reportedAt:lastSeenAt.toISOString()} });
+  const [profile] = await db.insert(printerProfiles).values({organizationId:org,displayName:'Recovery fixture',
+    windowsQueueName:'Synthetic PDF',printAgentId:id,printerType:'production_ticket',intendedUse:'production_ticket',
+    supportedDocuments:['traveler'],isActive:true}).returning();
+  const availability = async () => {
+    const res = await request(app).get('/api/direct-print/production-ticket-destinations').set('x-staff','employee').expect(200);
+    return res.body.data.find((p:{id:string})=>p.id===profile.id)?.available;
+  };
+  const settings = { PRINT_AGENT_VOLATILE_PRESENCE_ENABLED:'true', PRINT_AGENT_RECOVERY_INTERVAL_SECONDS:'420', SUPABASE_URL:'https://wake.invalid',
     SUPABASE_PUBLISHABLE_KEY:'fixture', SUPABASE_SERVICE_ROLE_KEY:'fixture' };
   const previous = Object.fromEntries(Object.keys(settings).map(key => [key,process.env[key]]));
   Object.assign(process.env,settings);
@@ -184,8 +194,9 @@ test('opted-in agent reports idle status without querying PostgreSQL and keeps a
     .send({ agentVersion:'1.0.34', name:'Synthetic PC', windowsQueues, connection, presenceProtocol:1 });
   const presence = (key = raw, state = 'connected') => request(app).post('/api/local-bridge/presence').auth(key,{type:'bearer'}).send({state,error:null});
   try {
-    await presence().expect(409); // Empty lease table, as after a backend restart.
-    await heartbeat().expect(200).expect(r => expect(r.body.data).toMatchObject({presenceProtocol:1,hasPendingDirectPrintJobs:false}));
+    await presence().expect(409); // Empty lease table with a durable pairing, as after backend restart.
+    expect(await availability()).toBe(false);
+    await heartbeat().expect(200).expect(r => expect(r.body.data).toMatchObject({presenceProtocol:1,recoveryIntervalSeconds:420,hasPendingDirectPrintJobs:false}));
     const select = jest.spyOn(db,'select'), update = jest.spyOn(db,'update');
     try {
       await presence().expect(200);
@@ -197,6 +208,8 @@ test('opted-in agent reports idle status without querying PostgreSQL and keeps a
       await heartbeat().expect(200);
       expect(select).toHaveBeenCalledTimes(2); // current pairing + compatible queue probe
       expect(update).not.toHaveBeenCalled();
+      await request(app).get('/api/local-bridge/direct-print/jobs').auth(raw,{type:'bearer'}).expect(200);
+      expect(update).not.toHaveBeenCalled(); // An empty catch-up cannot write presence.
       await heartbeat(['Synthetic PDF','Second queue']).expect(200);
       expect(update).toHaveBeenCalledTimes(1);
     } finally {
@@ -206,6 +219,14 @@ test('opted-in agent reports idle status without querying PostgreSQL and keeps a
     const admin = await request(app).get('/api/local-bridge/admin/agents').set('x-staff','admin').expect(200);
     expect(admin.body.data.find((a: {id:string})=>a.id===id)).toMatchObject({connectionHealth:{state:'connected'},knownWindowsQueues:['Synthetic PDF','Second queue']});
     expect(JSON.stringify(admin.body)).not.toContain(hash(raw));
+    await db.update(localBridgeAgents).set({lastSeenAt:new Date(0)}).where(eq(localBridgeAgents.id,id));
+    expect(await availability()).toBe(true);
+    await presence(raw,'reconnecting').expect(200);
+    await db.update(localBridgeAgents).set({lastSeenAt:new Date()}).where(eq(localBridgeAgents.id,id));
+    expect(await availability()).toBe(false);
+    await presence(raw,'connected').expect(200);
+    expect(await availability()).toBe(true);
+    await db.delete(printerProfiles).where(eq(printerProfiles.id,profile.id));
     const foreign = await request(app).get('/api/local-bridge/admin/agents').set('x-staff','admin').set('x-other-tenant','yes').expect(200);
     expect(foreign.body.data.map((a:{id:string})=>a.id)).not.toContain(id);
 
