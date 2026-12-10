@@ -6,7 +6,13 @@ Implement the requested change, run focused static checks and relevant tests, an
 
 If DEV has advanced, preserve its changes, reconcile actual conflicts, and rerun checks for the affected functionality. Do not repeat unrelated tests, infrastructure audits, or verification of established DEV/MAIN separation by default.
 
-MAIN promotion always requires explicit approval. Never automatically push experimental work to MAIN or use MAIN business records for experimental tests.
+## Branch Synchronization Standard
+
+- DEV is the primary development branch. MAIN is the production release branch.
+- Reconcile direct MAIN fixes and selective promotions back into DEV promptly. Preserve production fixes during branch integration.
+- Keep DEV and MAIN synchronized following approved production releases.
+- Use normal Git pushes. Never force-push or rewrite shared branch history.
+- MAIN promotion requires explicit owner authorization. Never automatically push experimental work to MAIN or use MAIN business records for experimental tests.
 
 ## Worktree and Application Boundaries
 

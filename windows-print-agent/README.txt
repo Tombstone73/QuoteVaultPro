@@ -1,4 +1,4 @@
-PrintersHero Print Agent 1.0.33
+PrintersHero Print Agent
 
 1. Extract this complete folder to a stable local location.
 2. Create a Local Bridge / Print Agent pairing token in PrintersHero Settings.
@@ -16,7 +16,10 @@ PrintersHero Print Agent 1.0.33
 
 The installed task loads the current saved pairing configuration at every
 startup, so a successful setup uses the selected token immediately. It uses a
-direct Supabase Realtime wake subscription and bounded status heartbeats.
+direct Supabase Realtime wake subscription and negotiated presence. With a
+compatible, opted-in backend, idle presence does not access PostgreSQL. An
+authoritative recovery check catches missed signals every ten minutes by
+default. The backend can configure this interval.
 A heartbeat discovers queued work after a missed wake; claimed, failed and
 submitted jobs are never automatically replayed. Keep the extracted package
 folder in its chosen location after setup.

@@ -15,12 +15,12 @@ describe("Traveler print agent installer contract", () => {
   const localBridgeSettings = read("client/src/pages/settings/LocalBridgeSettings.tsx");
   const packageCopy = read("scripts/copy-print-agent-package.mjs");
 
-  test("installer reports bounded stages and executable uses the existing tray branding", () => {
+  test("installer reports bounded stages and executable uses the Print Agent branding", () => {
     for (const stage of ["[1/5]", "[2/5]", "[3/5]", "[4/5]", "[5/5]"]) expect(setup).toContain(stage);
     expect(setup).toContain("$request.Timeout = 30000");
     expect(setup).toContain("$request.ReadWriteTimeout = 30000");
-    expect(project).toContain("<ApplicationIcon>..\\client\\public\\branding\\favicon.ico</ApplicationIcon>");
-    expect(project).toContain('LogicalName="PrintersHero.PrintAgent.Branding.ico"');
+    expect(project).toContain("<ApplicationIcon>Branding\\Agent.ico</ApplicationIcon>");
+    expect(project).toContain('LogicalName="PrintersHero.PrintAgent.%(Filename).ico"');
   });
 
   test("uses Microsoft's documented WebView2 runtime registration, not a browser executable", () => {
@@ -50,9 +50,6 @@ describe("Traveler print agent installer contract", () => {
     expect(setup).toContain('Test-SuccessStatus');
     expect(setup).toContain('System.Net.HttpWebRequest');
     expect(setup).toContain('$request.GetRequestStream()');
-    const version = project.match(/<Version>([^<]+)<\/Version>/)?.[1];
-    expect(version).toBeTruthy();
-    expect(setup).toContain(`$script:SetupVersion = '${version}'`);
     expect(setup).toContain('PrintersHero returned HTTP {0} ({1})');
     expect(setup).toContain("[regex]::Replace($AgentToken, '[^A-Za-z0-9_-]', '')");
     expect(setup).toContain("'^[A-Za-z0-9_-]{43}$'");
@@ -71,7 +68,6 @@ describe("Traveler print agent installer contract", () => {
     expect(agent).toContain("__printersHeroTravelerSource");
     expect(agent).toContain("source request:");
     expect(agent).toContain("JsonSerializer.Deserialize<string>(pageStateJson)");
-    expect(agent).toContain(`const string AgentVersion = "${version}"`);
     expect(setup).toContain("PRINTERSHERO_SUPABASE_PUBLISHABLE_KEY");
     expect(setup).not.toContain("installer-check");
     expect(setup).toContain("Get-ServerAgentVersion");
@@ -85,6 +81,14 @@ describe("Traveler print agent installer contract", () => {
     expect(agent).toContain("Quick Note navigation succeeded.");
     expect(agent).toContain("Quick Note render ready.");
     expect(agent).toContain("Quick Note WebView2 print status:");
+  });
+
+  test("compares the running version with the executable packaged alongside setup", () => {
+    expect(setup).toContain('[Diagnostics.FileVersionInfo]::GetVersionInfo($Path).ProductVersion');
+    expect(setup).toContain('$script:SetupVersion = Get-PackagedAgentVersion');
+    expect(setup).toContain('$serverAgentVersion -eq $script:SetupVersion');
+    expect(setup).not.toMatch(/\$script:SetupVersion\s*=\s*['"]/);
+    expect(agent).toContain('agentVersion = AgentVersion');
   });
 
   test("uses the existing task manager for install, diagnostics, and uninstall", () => {

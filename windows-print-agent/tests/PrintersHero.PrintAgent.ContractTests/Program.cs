@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Reflection;
 using PrintersHero.PrintAgent;
 using Supabase.Realtime;
 
@@ -6,11 +8,36 @@ static void Require(bool condition, string message)
   if (!condition) throw new InvalidOperationException(message);
 }
 
-using (var branding = typeof(BridgeConnectionMonitor).Assembly.GetManifestResourceStream("PrintersHero.PrintAgent.Branding.ico"))
+var agentAssembly = typeof(BridgeTrayController).Assembly;
+var programType = agentAssembly.GetType("PrintersHero.PrintAgent.Program")!;
+var reportedVersion = (string)programType.GetField("AgentVersion", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+var packagedExe = Path.ChangeExtension(agentAssembly.Location, ".exe");
+var packagedVersion = FileVersionInfo.GetVersionInfo(packagedExe).ProductVersion;
+Require(Version.TryParse(reportedVersion, out var parsedVersion) && parsedVersion.Build >= 0 && parsedVersion.Revision < 0,
+  "The reported release version must be numeric major.minor.patch with no revision or build metadata.");
+Require(reportedVersion == packagedVersion, "Windows executable metadata must match the version reported in the heartbeat.");
+Console.WriteLine("Agent heartbeat and Windows executable version metadata match.");
+
+foreach (var name in new[] { "Connected", "Reconnecting", "Disconnected" })
 {
-  Require(branding is not null, "The tray must include the canonical PrintersHero icon.");
-  using var icon = new System.Drawing.Icon(branding!);
-  Require(icon.Width >= 16 && icon.Height >= 16, "The embedded tray branding must be a valid Windows icon.");
+  using var resource = typeof(BridgeTrayController).Assembly.GetManifestResourceStream($"PrintersHero.PrintAgent.{name}.ico");
+  Require(resource != null, $"Missing {name} tray icon.");
+  using var reader = new BinaryReader(resource!);
+  Require(reader.ReadUInt16() == 0 && reader.ReadUInt16() == 1 && reader.ReadUInt16() == 6, "Expected a six-frame Windows ICO.");
+  var sizes = new[] { 16, 20, 24, 32, 48, 256 };
+  for (var i = 0; i < sizes.Length; i++)
+  {
+    var size = sizes[i];
+    resource!.Position = 6 + i * 16;
+    // ICO directory dimensions encode 256 as zero.
+    Require(reader.ReadByte() == size % 256 && reader.ReadByte() == size % 256, $"Missing {size}px {name} entry.");
+    resource.Position += 6;
+    var length = reader.ReadInt32();
+    resource.Position = reader.ReadUInt32();
+    using var png = new MemoryStream(reader.ReadBytes(length));
+    using var frame = new Bitmap(png);
+    Require(frame.Width == size && frame.Height == size && frame.GetPixel(0, 0).A == 0, $"Invalid {size}px {name} frame.");
+  }
 }
 Console.WriteLine("PrintersHero embedded tray icon contract passed.");
 
@@ -152,3 +179,28 @@ Require(scheduler.TryReserveRestart(), "Idle scheduler must reserve a local rest
 await AssertFails(scheduler.Request("wake during restart"));
 scheduler.CancelRestart();
 Require(!scheduler.IsBusy, "Failed local restart can restore normal wake handling.");
+
+var schedule = new PrintPresenceSchedule();
+var window = DateTimeOffset.Parse("2026-12-10T12:00:00Z");
+if (!schedule.HeartbeatDue(window, false)) throw new InvalidOperationException("Start with an authoritative recovery.");
+schedule.BeginHeartbeat(window);
+schedule.ConfirmHeartbeat(1, null, window);
+for (var seconds = 30; seconds < 600; seconds += 30)
+  if (schedule.HeartbeatDue(window.AddSeconds(seconds), false))
+    throw new InvalidOperationException("An idle presence tick tried to use a DB heartbeat.");
+if (!schedule.HeartbeatDue(window.AddSeconds(600), false) || !schedule.HeartbeatDue(window.AddSeconds(90), true))
+  throw new InvalidOperationException("The authoritative window or an inventory update was missed.");
+if (!schedule.CanRepairLease(window.AddSeconds(60)) || schedule.CanRepairLease(window.AddSeconds(90)))
+  throw new InvalidOperationException("A lost backend lease must trigger bounded renewal.");
+schedule.ConfirmHeartbeat(0, null, window);
+if (!schedule.HeartbeatDue(window.AddSeconds(30), false))
+  throw new InvalidOperationException("Older backends require their original heartbeat contract.");
+var customWindow = DateTimeOffset.FromUnixTimeSeconds(window.ToUnixTimeSeconds() / 420 * 420);
+schedule.BeginHeartbeat(customWindow);
+schedule.ConfirmHeartbeat(1, 420, customWindow);
+Require(!schedule.HeartbeatDue(customWindow.AddSeconds(419), false) && schedule.HeartbeatDue(customWindow.AddSeconds(420), false),
+  "The accepted backend interval must set the next authoritative recovery window.");
+Console.WriteLine("Negotiated idle presence, configured UTC recovery, bounded backend lease renewal, and legacy fallback passed.");
+
+TrayBrandingTests.Run();
+Console.WriteLine("Native tray status icons, tooltips and menu actions passed.");

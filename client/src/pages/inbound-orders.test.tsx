@@ -30,12 +30,13 @@ jest.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   getDocument: mockPdfGetDocument,
 }));
 
-import InboundOrdersPage, { operatorSafeParseErrorMessage } from "./inbound-orders";
+import InboundOrdersPage, { operatorSafeParseErrorMessage, sanitizeEmailHtml } from "./inbound-orders";
 jest.mock("@/components/inbound/InboundEmailProcessingStatus", () => ({ InboundEmailProcessingStatus: () => null }));
-import { apiFetch } from "@/lib/queryClient";
+import { apiFetch, apiRequest } from "@/lib/queryClient";
 
 jest.mock("@/lib/queryClient", () => ({
   apiFetch: jest.fn(),
+  apiRequest: jest.fn(),
 }));
 
 describe("operatorSafeParseErrorMessage", () => {
@@ -43,6 +44,19 @@ describe("operatorSafeParseErrorMessage", () => {
     expect(operatorSafeParseErrorMessage(new Error("Parse completed, but review draft persistence failed: recentProducts[1].label: String must contain at most 255 characters")))
       .toBe("Parse could not save the review draft. Please retry.");
   });
+});
+
+test("email HTML keeps a synthetic four-row table while removing active and remote content", () => {
+  const html = `<table style="border-collapse:collapse;background-color:#eeeeee"><tbody>${[600, 300, 550, 250].map(quantity =>
+    `<tr><td style="border:1px solid #888;padding:5px;color:red">${quantity}</td><td style="border:1px solid #888;padding:5px">Vinyl</td><td style="border:1px solid #888;padding:5px">Description ${quantity}</td></tr>`).join("")}</tbody></table><p style="color:#2468a0">Signature</p><img src="https://example.invalid/tracker.png"><script>alert(1)</script><a href="javascript:alert(2)">unsafe</a>`;
+  const document = new DOMParser().parseFromString(sanitizeEmailHtml(html), "text/html");
+  expect(Array.from(document.querySelectorAll('tr')).map(row => row.cells[0].textContent)).toEqual(['600', '300', '550', '250']);
+  expect(document.querySelectorAll('td')[0].getAttribute('style')).toContain('border: 1px solid #888');
+  expect(document.querySelectorAll('td')[0].getAttribute('style')).toContain('color: red');
+  expect(document.querySelector('p')?.getAttribute('style')).toContain('color: rgb(36, 104, 160)');
+  expect(document.querySelector('img')?.hasAttribute('src')).toBe(false);
+  expect(document.querySelector('script')).toBeNull();
+  expect(document.querySelector('a')?.hasAttribute('href')).toBe(false);
 });
 
 jest.mock("@/components/ui/alert", () => ({
@@ -110,6 +124,7 @@ jest.mock("@/hooks/use-toast", () => ({
 }));
 
 const apiFetchMock = jest.mocked(apiFetch);
+const apiRequestMock = jest.mocked(apiRequest);
 
 let container: HTMLDivElement;
 let root: Root;
@@ -768,6 +783,7 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
   apiFetchMock.mockReset();
+  apiRequestMock.mockReset();
   mockToast.mockReset();
   URL.createObjectURL = jest.fn((blob: Blob) => `blob:${blob.type || "attachment"}`) as any;
   URL.revokeObjectURL = jest.fn() as any;
@@ -810,6 +826,29 @@ describe("InboundOrdersPage", () => {
 
     expect(container.textContent).toContain("No inbound records");
     expect(container.textContent).toContain("Order Workstation");
+  });
+
+  test("shows one inbox status row and exposes the existing import and Gmail controls", async () => {
+    apiFetchMock.mockResolvedValue(jsonResponse(listResponse([])));
+    apiRequestMock.mockImplementation(async (_method: any, url: any) => jsonResponse(
+      String(url).includes("email-imports")
+        ? { success: true, data: { enabled: true, jobs: [] } }
+        : { enabled: true, counts: { pending: 0, failed: 0 }, jobs: [] },
+    ));
+
+    renderPage();
+    await waitForText("No inbound records");
+    const status = container.querySelector("[data-testid='inbound-workspace-status']") as HTMLElement;
+    expect(status).toBeTruthy();
+    expect(container.querySelectorAll("[data-testid='inbound-workspace-status']")).toHaveLength(1);
+    expect(status.querySelectorAll(":scope > button")).toHaveLength(1);
+    expect(status.querySelector("div[hidden]")).toBeTruthy();
+    act(() => { Simulate.click(status.querySelector(":scope > button") as Element); });
+    await waitForText("Show import history");
+    await waitForText("Show Gmail acknowledgement history");
+    expect(status.querySelector(":scope > div[hidden]")).toBeNull();
+    expect(status.textContent).toContain("Email import progress");
+    expect(status.textContent).toContain("Gmail updates");
   });
 
   test("shows compact intent and issue badges in the queue without repeated trust metadata", async () => {
@@ -1564,17 +1603,15 @@ describe("InboundOrdersPage", () => {
     renderPage();
     await waitForText("Operational View");
     await waitForText("Source Documents");
-    await waitForText("Plain fallback should not be primary when HTML exists.");
+    await waitForCondition(() => Boolean(container.querySelector('iframe[title="Original email HTML"]')), "HTML email shown by default");
     await waitForText("PO candidate");
     await waitForText("Artwork candidate");
     await waitForText("Offset House Visual PO.pdf");
     expect(container.textContent).toContain("Metadata only");
     expect(container.textContent).not.toContain("Status: Quarantined");
     expect(container.textContent).toContain("File unavailable: Attachment download failed: Gmail attachment unavailable");
-    expect(container.textContent).toContain("orders@printer.test");
-    expect(container.textContent).toContain("csr@printer.test");
 
-    const emailPanel = container.querySelector("[data-testid='inbound-operational-email-panel']") as HTMLElement;
+    const emailPanel = container.querySelector("[data-testid='clean-source-documents']") as HTMLElement;
     expect(emailPanel).toBeTruthy();
     const originalHtmlButton = Array.from(emailPanel.querySelectorAll("button")).find((button) => button.textContent === "Original HTML") as HTMLButtonElement;
     expect(originalHtmlButton).toBeTruthy();
@@ -1588,7 +1625,22 @@ describe("InboundOrdersPage", () => {
     expect(emailPanel.innerHTML).not.toContain("<script");
     expect(emailPanel.innerHTML).not.toContain("onerror");
     expect(emailPanel.innerHTML).not.toContain("https://tracker.test");
-    expect(emailPanel.querySelectorAll("a[href*='/api/inbound-orders/inbound_1/files/']").length).toBeGreaterThan(0);
+    expect(emailPanel.textContent).toContain("artwork.pdf");
+
+    const sourcePanel = container.querySelector("[data-testid='clean-source-panel']") as HTMLElement;
+    const readerViewport = emailPanel.querySelector("[data-testid='inbound-email-body-viewport']") as HTMLElement;
+    const divider = sourcePanel.querySelector("button[aria-label='Resize evidence panel']") as HTMLButtonElement;
+    expect(readerViewport?.contains(htmlFrame)).toBe(true);
+    expect(readerViewport.className).toContain("w-full");
+    expect(htmlFrame.className).toContain("w-full");
+    const initialPanelFlex = sourcePanel.style.flex;
+    act(() => {
+      Simulate.mouseDown(divider, { clientX: 500 } as any);
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 610, bubbles: true }));
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    expect(sourcePanel.style.flex).not.toBe(initialPanelFlex);
+    expect(sourcePanel.querySelector("[data-testid='inbound-email-body-viewport'] iframe[title='Original email HTML']")).toBeTruthy();
 
     const debugButton = Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.includes("Debug View")) as HTMLButtonElement;
     act(() => {
@@ -2256,6 +2308,36 @@ describe("InboundOrdersPage", () => {
     expect(Array.from(artworkSelect.options).some(option => option.textContent === "Glass Barn Tractor Signs - 2026[1].zip")).toBe(false);
   });
 
+  test("fetches a metadata-only ZIP once without saving trust or downloading to the workstation", async () => {
+    const zipFile = {
+      id: "metadata_zip",
+      inboundRecordId: "inbound_1",
+      fileRecordId: null,
+      sourceFilename: "Pending Artwork.zip",
+      role: "other",
+      mimeType: "application/zip",
+      sizeBytes: 1024,
+      status: "quarantined",
+      metadataJson: { attachmentState: "scan_pending", attachmentExtension: "zip" },
+      reviewNotes: "Stored ZIP requires inspection.",
+    };
+    setupParsedInboundReview({ detailOverrides: { files: [zipFile] } });
+    renderPage();
+    await waitForText("Source Documents");
+    act(() => { Simulate.click(Array.from(container.querySelectorAll("button")).find(button => button.textContent?.includes("Debug View")) as Element); });
+    await waitForText("Source Evidence");
+    const fetchButton = Array.from(container.querySelectorAll("button")).find(button => button.textContent?.trim() === "Fetch once for inspection") as HTMLButtonElement;
+    expect(fetchButton).toBeTruthy();
+    await act(async () => { Simulate.click(fetchButton); });
+    await waitForCondition(() => apiFetchMock.mock.calls.some(([url, options]) => (
+      String(url) === "/api/inbound-orders/inbound_1/files/metadata_zip/trust-action"
+        && JSON.parse(String(options?.body ?? "{}"))?.action === "download_once"
+    )), "one-time ZIP fetch request");
+    expect(apiFetchMock.mock.calls.some(([url]) => String(url).includes("/email/trust-rules"))).toBe(false);
+    expect(apiFetchMock.mock.calls.some(([url]) => String(url).endsWith("/metadata_zip/download"))).toBe(false);
+    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+  });
+
   test("uploads extracted PO evidence to an inbound archive and requires explicit coverage review", async () => {
     const row: any = record({ sourceType: "email", normalizedPayloadJson: { evidenceFingerprint: "v1:initial", importIncomplete: true } });
     const zipFile = { id: "file_zip", inboundRecordId: row.id, fileRecordId: "stored_zip", sourceFilename: "Archive.zip",
@@ -2299,7 +2381,7 @@ describe("InboundOrdersPage", () => {
     await act(async () => { Simulate.change(input); });
     const role = panel.querySelector("select") as HTMLSelectElement;
     await act(async () => { role.value = "po"; Simulate.change(role); });
-    await act(async () => { Simulate.click(Array.from(panel.querySelectorAll("button")).find((button) => button.textContent?.includes("Upload to inbound")) as HTMLButtonElement); });
+    await act(async () => { Simulate.click(Array.from(panel.querySelectorAll("button")).find((button) => button.textContent?.includes("Upload selected files to inbound request")) as HTMLButtonElement); });
     await waitForCondition(() => uploadBody !== null, "extracted upload request");
     expect(uploadBody).toMatchObject({ expectedEvidenceFingerprint: "v1:initial", filename: "PO.pdf", role: "po" });
     await waitForText("PO.pdf");
@@ -2927,7 +3009,6 @@ describe("InboundOrdersPage", () => {
     });
     const rows = [trusted, untrusted];
     let bulkBody: any = null;
-    const promptSpy = jest.spyOn(window, "prompt").mockReturnValue("clean bulk note");
 
     apiFetchMock.mockImplementation(async (url: any, options?: any) => {
       const path = String(url);
@@ -2949,7 +3030,6 @@ describe("InboundOrdersPage", () => {
       return jsonResponse({ message: `Unexpected URL ${path}` }, false, 500);
     });
 
-    try {
       renderPage();
       await waitForText("Clean View");
       const cleanButton = Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.includes("Clean View")) as HTMLButtonElement;
@@ -2976,15 +3056,55 @@ describe("InboundOrdersPage", () => {
       await act(async () => {
         Simulate.click(ignoreOnceButton);
       });
+      expect(document.body.textContent).toContain('Ignore inbound email');
+      const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+      expect(dialog.textContent).toContain('untrusted-bulk@example.net');
+      await act(async () => { Simulate.click(Array.from(dialog.querySelectorAll('button')).find(button => button.textContent === 'Apply ignore rule') as HTMLButtonElement); });
       await waitForCondition(() => Boolean(bulkBody), "clean bulk action submitted");
       expect(bulkBody).toMatchObject({
         action: "ignore_once",
-        note: "clean bulk note",
+        note: "Spam / marketing",
         recordIds: ["untrusted_bulk_clean"],
       });
-    } finally {
-      promptSpy.mockRestore();
-    }
+  });
+
+  test("submits bulk Ignore Domain with the chosen reason for selected sender domains", async () => {
+    const rows = [
+      record({ id: "domain_a", sourceType: "email", rawPayloadJson: { sender: { email: "buyer@alpha.test" }, subject: "Offer A" } }),
+      record({ id: "domain_b", sourceType: "email", rawPayloadJson: { sender: { email: "sales@beta.test" }, subject: "Offer B" } }),
+    ];
+    let submitted: any = null;
+    apiFetchMock.mockImplementation(async (url: any, options?: any) => {
+      const path = String(url);
+      if (path.startsWith("/api/inbound-orders?")) return jsonResponse(listResponse(rows));
+      const detailRow = rows.find(row => path === `/api/inbound-orders/${row.id}`);
+      if (detailRow) return jsonResponse({ success: true, data: detail(detailRow) });
+      if (path.endsWith("/draft-preview")) return jsonResponse(draftPreview());
+      if (path.endsWith("/review-draft")) return jsonResponse({ success: true, data: reviewDraft(parsedDraft()) });
+      if (path === "/api/inbound-orders/bulk-action" && options?.method === "POST") {
+        submitted = JSON.parse(options.body);
+        return jsonResponse({ success: true, data: { updatedIds: submitted.recordIds, errors: [] } });
+      }
+      return jsonResponse({ message: `Unexpected URL ${path}` }, false, 500);
+    });
+
+    renderPage();
+    await waitForText("Clean View");
+    act(() => { Simulate.click(Array.from(container.querySelectorAll("button")).find(button => button.textContent?.includes("Clean View")) as Element); });
+    await waitForText("Source Documents");
+    const queue = container.querySelector("[data-testid='clean-inbound-queue']") as HTMLElement;
+    await waitForCondition(() => Boolean(queue.querySelector("input[aria-label='Select all visible Clean View queue records']")), "bulk queue selection");
+    act(() => { Simulate.change(queue.querySelector("input[aria-label='Select all visible Clean View queue records']") as Element, { target: { checked: true } } as any); });
+    await waitForText("2 selected");
+    act(() => { Simulate.click(Array.from(queue.querySelectorAll("button")).find(button => button.textContent?.includes("Ignore Domain")) as Element); });
+    const dialog = document.body.querySelector("[role='dialog']") as HTMLElement;
+    expect(dialog.textContent).toContain("alpha.test");
+    expect(dialog.textContent).toContain("beta.test");
+    act(() => { Simulate.click(Array.from(dialog.querySelectorAll("button")).find(button => button.textContent === "Vendor / supplier") as Element); });
+    act(() => { Simulate.click(Array.from(dialog.querySelectorAll("button")).find(button => button.textContent === "Apply ignore rule") as Element); });
+    await waitForCondition(() => Boolean(submitted), "bulk Ignore Domain submitted");
+    expect(submitted).toMatchObject({ action: "ignore_domain", recordIds: ["domain_a", "domain_b"], note: "Vendor / supplier" });
+    expect(apiFetchMock.mock.calls.filter(([url]) => String(url) === "/api/inbound-orders/bulk-action")).toHaveLength(1);
   });
 
   test("updates Clean View completion checklist as line item fields are resolved", async () => {

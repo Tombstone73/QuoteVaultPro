@@ -7,7 +7,10 @@ namespace PrintersHero.PrintAgent;
 public sealed class BridgeTrayController : IDisposable
 {
   private readonly NotifyIcon icon;
-  private readonly Icon? brandIcon;
+  private readonly Icon connected = LoadIcon("Connected");
+  private readonly Icon reconnecting = LoadIcon("Reconnecting");
+  private readonly Icon disconnected = LoadIcon("Disconnected");
+  private const string TooltipPrefix = "PrintersHero Print Agent · ";
   private readonly ToolStripMenuItem status = new("Reconnecting");
   private readonly Func<bool> busy;
   private readonly Func<bool> reserveRestart;
@@ -20,11 +23,37 @@ public sealed class BridgeTrayController : IDisposable
     menu.Items.Add(status);
     menu.Items.Add("Check bridge status", null, (_, _) => MessageBox.Show(status.Text, "PrintersHero Print Bridge"));
     menu.Items.Add("Restart Bridge Service", null, (_, _) => Restart());
-    using var brandStream = typeof(BridgeTrayController).Assembly.GetManifestResourceStream("PrintersHero.PrintAgent.Branding.ico");
-    if (brandStream is not null) { using var loaded = new Icon(brandStream); brandIcon = (Icon)loaded.Clone(); }
-    icon = new NotifyIcon { Icon = brandIcon ?? SystemIcons.Application, Text = "PrintersHero Print Bridge", ContextMenuStrip = menu, Visible = true };
+    icon = new NotifyIcon { Icon = reconnecting, Text = TooltipPrefix + "Reconnecting", ContextMenuStrip = menu, Visible = true };
   }
-  public void Update(string text) { status.Text = text; icon.Text = ("PrintersHero · " + text.Split('\n')[0])[..Math.Min(63, ("PrintersHero · " + text.Split('\n')[0]).Length)]; }
+
+  private static Icon LoadIcon(string name)
+  {
+    using var stream = typeof(BridgeTrayController).Assembly.GetManifestResourceStream($"PrintersHero.PrintAgent.{name}.ico")
+      ?? throw new InvalidOperationException($"Missing tray icon: {name}");
+    using var loaded = new Icon(stream, SystemInformation.SmallIconSize);
+    return (Icon)loaded.Clone();
+  }
+
+  // Called on the same STA dispatcher that owns the NotifyIcon and its menu.
+  public void Update(string state, string? error, DateTimeOffset? lastHeartbeat)
+  {
+    var (label, image) = state switch {
+      "connected" => ("Connected", connected),
+      "reconnecting" => ("Reconnecting", reconnecting),
+      "authentication_required" => ("Authentication Required", disconnected),
+      _ => ("Disconnected", disconnected)
+    };
+    if (icon.Icon != image) icon.Icon = image;
+    var tooltip = TooltipPrefix + label;
+    if (icon.Text != tooltip) icon.Text = tooltip;
+    var explanation = error switch {
+      "pairing_required" => "Run setup-agent.cmd to pair again.",
+      "api_unavailable" => "API unreachable; check network and API host.",
+      "realtime_unavailable" => "Wake channel unavailable; reconnecting automatically.",
+      _ => "No connection error reported."
+    };
+    status.Text = $"{label}\nLast presence report: {lastHeartbeat?.ToLocalTime().ToString("g") ?? "not confirmed"}\n{explanation}";
+  }
   private void Restart()
   {
     if (busy()) { MessageBox.Show("A print job is being processed. Wait for it to finish before restarting. Do not retry a possibly printed job automatically.", "Print Bridge busy"); return; }
@@ -38,5 +67,13 @@ public sealed class BridgeTrayController : IDisposable
       Process.Start(start);
     } catch { cancelRestart(); MessageBox.Show("Windows could not launch the local controller. Run scripts\\manage-agent-task.ps1 -Action restart from the installed folder.", "Restart unavailable"); }
   }
-  public void Dispose() { icon.Visible = false; icon.ContextMenuStrip?.Dispose(); icon.Dispose(); brandIcon?.Dispose(); }
+  public void Dispose()
+  {
+    icon.Visible = false;
+    icon.ContextMenuStrip?.Dispose();
+    icon.Dispose();
+    connected.Dispose();
+    reconnecting.Dispose();
+    disconnected.Dispose();
+  }
 }
