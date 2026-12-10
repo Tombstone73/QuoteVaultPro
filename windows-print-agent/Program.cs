@@ -15,7 +15,7 @@ using Supabase.Realtime.Models;
 
 namespace PrintersHero.PrintAgent;
 record Job(string id, string? orderId, string? documentType, JsonElement? printContext, int copies, string? printNote, decimal trailingFeedMm, string? queueName, string? destinationName, string? location);
-record HeartbeatResponse(bool hasPendingDirectPrintJobs, int presenceProtocol = 0);
+record HeartbeatResponse(bool hasPendingDirectPrintJobs, int presenceProtocol = 0, int? recoveryIntervalSeconds = null);
 record ConnectionReport(string state, string? error);
 record Claim(string id, string? orderId, string? documentType, JsonElement? printContext, int copies, string? printNote, decimal trailingFeedMm, string? travelerUrl, string? queueName);
 sealed class QueueChangedBroadcast : BaseBroadcast { }
@@ -129,7 +129,7 @@ static class Program {
           var reply = await Post<HeartbeatResponse>("/api/local-bridge/heartbeat", new {
             name = Environment.MachineName, agentVersion = AgentVersion, windowsQueues, connection, presenceProtocol = 1,
           });
-          schedule.ConfirmHeartbeat(reply?.presenceProtocol ?? 0);
+          schedule.ConfirmHeartbeat(reply?.presenceProtocol ?? 0, reply?.recoveryIntervalSeconds, DateTimeOffset.UtcNow);
           reportedQueues = windowsQueues;
           if (reply?.hasPendingDirectPrintJobs == true) _ = ObserveQueueDrainSignal("heartbeat pending-queue catch-up");
         }

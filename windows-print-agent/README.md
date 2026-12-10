@@ -22,12 +22,16 @@ a data-free `queue_changed` wake signal. The agent then checks its authenticated
 queue, claims, renders, and prints serially until the active queue is empty.
 The updated agent negotiates in-memory presence with the backend. Once opted in,
 30-second status reports carry no database work. It rechecks its durable pairing
-and pending queue on startup and every ten minutes at a shared UTC boundary, and
+and pending queue on startup and at a shared UTC recovery boundary, and
 persists printer inventory when it changes. The first lost backend presence lease
 is renewed promptly, with bounded retries. A restored Realtime channel, including
 channel-only rejoins, always triggers serialized queue catch-up. A healthy
 subscription waits passively between wakes. The sparse database check is a safety
-net for a missed wake whose bounded retry was lost across a restart.
+net for a missed wake whose bounded retry was lost across a restart. Set
+`PRINT_AGENT_RECOVERY_INTERVAL_SECONDS` on the backend to choose 360–900 seconds
+(default 600). The lower bound exceeds Neon’s five-minute idle window. The upper
+bound limits the wait for a rare missed print signal. Agent presence continues
+to refresh in memory every 30 seconds.
 
 Release the compatible backend first. Enable `PRINT_AGENT_VOLATILE_PRESENCE_ENABLED=true`
 only on a single backend replica with the existing Supabase wake settings. Then

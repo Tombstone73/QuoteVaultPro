@@ -34,7 +34,7 @@ describe("Traveler print agent event-driven wake contract", () => {
     expect(agent).toContain('schedule.HeartbeatDue(now,');
     expect(agent).toContain('Post("/api/local-bridge/presence", connection)');
     expect(agent).toContain('Post<HeartbeatResponse>("/api/local-bridge/heartbeat"');
-    expect(agent).toContain('schedule.ConfirmHeartbeat(reply?.presenceProtocol ?? 0)');
+    expect(agent).toContain('schedule.ConfirmHeartbeat(reply?.presenceProtocol ?? 0, reply?.recoveryIntervalSeconds, DateTimeOffset.UtcNow)');
     expect(agent).toContain('schedule.CanRepairLease(now)');
     expect(agent).toContain("_ = ReportPresenceLoop()");
   });

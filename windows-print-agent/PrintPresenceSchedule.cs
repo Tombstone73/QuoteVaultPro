@@ -2,7 +2,8 @@ namespace PrintersHero.PrintAgent;
 
 public sealed class PrintPresenceSchedule
 {
-  private const long RecoverySeconds = 10 * 60;
+  private const int DefaultRecoverySeconds = 600;
+  private int recoverySeconds = DefaultRecoverySeconds;
   private long recoveryAt;
   private long repairAllowedAt;
   private long inventoryRetryAt;
@@ -17,17 +18,25 @@ public sealed class PrintPresenceSchedule
   public void BeginHeartbeat(DateTimeOffset now)
   {
     var seconds = now.ToUnixTimeSeconds();
-    recoveryAt = seconds - seconds % RecoverySeconds + RecoverySeconds;
+    recoveryAt = NextRecoveryAt(seconds);
     inventoryRetryAt = seconds + 60;
   }
 
-  public void ConfirmHeartbeat(int presenceProtocol) => UsesVolatilePresence = presenceProtocol == 1;
+  public void ConfirmHeartbeat(int presenceProtocol, int? intervalSeconds, DateTimeOffset now)
+  {
+    UsesVolatilePresence = presenceProtocol == 1;
+    // Servers that know the original presence protocol may omit this field.
+    recoverySeconds = intervalSeconds is >= 360 and <= 900 ? intervalSeconds.Value : DefaultRecoverySeconds;
+    recoveryAt = NextRecoveryAt(now.ToUnixTimeSeconds());
+  }
+
+  private long NextRecoveryAt(long seconds) => seconds - seconds % recoverySeconds + recoverySeconds;
 
   public bool CanRepairLease(DateTimeOffset now)
   {
     var seconds = now.ToUnixTimeSeconds();
     if (seconds < repairAllowedAt) return false;
-    repairAllowedAt = seconds + RecoverySeconds;
+    repairAllowedAt = seconds + recoverySeconds;
     return true;
   }
 }

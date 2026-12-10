@@ -18,7 +18,8 @@ The installed task loads the current saved pairing configuration at every
 startup, so a successful setup uses the selected token immediately. It uses a
 direct Supabase Realtime wake subscription and negotiated presence. With a
 compatible, opted-in backend, idle presence does not access PostgreSQL. An
-authoritative ten-minute recovery check catches missed signals.
+authoritative recovery check catches missed signals every ten minutes by
+default. The backend can configure this interval.
 A heartbeat discovers queued work after a missed wake; claimed, failed and
 submitted jobs are never automatically replayed. Keep the extracted package
 folder in its chosen location after setup.
