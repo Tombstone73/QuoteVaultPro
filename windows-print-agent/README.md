@@ -1,7 +1,5 @@
 # PrintersHero Windows Print Agent
 
-Version 1.0.34
-
 Setup reports five explicit stages and bounded server confirmation waits. The
 executable and tray reuse the existing PrintersHero icon. No service architecture
 changes or automatic workstation upgrades.
@@ -126,6 +124,8 @@ session. The underlying task script still supports `install`, `start`, `stop`,
 `restart`, `status`, and `uninstall` for diagnostics.
 
 ## Development and release build
+
+Set the release version in `PrintersHero.PrintAgent.csproj`. The executable reports its assembly version metadata and setup reads the packaged executable’s Windows product version before comparing it with the authenticated server report.
 
 For development, normal `dotnet build` remains available. To create the shop
 package on a build machine with the .NET 8 SDK:

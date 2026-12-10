@@ -17,7 +17,6 @@ $script:WebView2DownloadUrl = 'https://developer.microsoft.com/microsoft-edge/we
 $script:PackageRoot = Split-Path -Parent $PSCommandPath
 $script:AgentPath = Join-Path $script:PackageRoot 'PrintersHero.PrintAgent.exe'
 $script:TaskScript = Join-Path $script:PackageRoot 'scripts\manage-agent-task.ps1'
-$script:SetupVersion = '1.0.34'
 
 if (-not $PSBoundParameters.ContainsKey('ApiBaseUrl')) {
   $savedApiBaseUrl = [Environment]::GetEnvironmentVariable('PRINTERSHERO_API_BASE_URL', 'User')
@@ -134,6 +133,14 @@ function Test-AgentRunning {
   return $null -ne (Get-Process -Name 'PrintersHero.PrintAgent' -ErrorAction SilentlyContinue | Select-Object -First 1)
 }
 
+function Get-PackagedAgentVersion([string]$Path = $script:AgentPath) {
+  $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path).ProductVersion
+  if ($version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z') {
+    throw 'The Print Agent executable does not contain a valid release version. Extract the complete package again.'
+  }
+  return $version
+}
+
 function Get-ServerAgentVersion([string]$BaseUrl, [string]$Token) {
   $heartbeat = Invoke-AgentApi $BaseUrl $Token '/api/local-bridge/heartbeat' @{ name = $env:COMPUTERNAME }
   if (-not (Test-SuccessStatus $heartbeat)) { throw 'PrintersHero returned an unsuccessful diagnostic status.' }
@@ -214,6 +221,7 @@ if ($Check) { if (-not (Invoke-AgentCheck)) { exit 1 }; exit 0 }
 if (-not (Test-Path -LiteralPath $script:AgentPath -PathType Leaf)) { throw "Agent executable not found at $script:AgentPath. Extract the complete package before running setup." }
 if (-not (Test-Path -LiteralPath $script:TaskScript -PathType Leaf)) { throw 'The task-management script is missing from this package.' }
 
+$script:SetupVersion = Get-PackagedAgentVersion
 $webViewVersion = Get-WebView2RuntimeVersion
 Write-Host "PrintersHero Print Agent Setup $script:SetupVersion"
 Write-Host 'Installation and connection may take several minutes. Do not close this window.' -ForegroundColor Yellow

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Reflection;
 using PrintersHero.PrintAgent;
 using Supabase.Realtime;
 
@@ -5,6 +7,16 @@ static void Require(bool condition, string message)
 {
   if (!condition) throw new InvalidOperationException(message);
 }
+
+var agentAssembly = typeof(BridgeTrayController).Assembly;
+var programType = agentAssembly.GetType("PrintersHero.PrintAgent.Program")!;
+var reportedVersion = (string)programType.GetField("AgentVersion", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+var packagedExe = Path.ChangeExtension(agentAssembly.Location, ".exe");
+var packagedVersion = FileVersionInfo.GetVersionInfo(packagedExe).ProductVersion;
+Require(Version.TryParse(reportedVersion, out var parsedVersion) && parsedVersion.Build >= 0 && parsedVersion.Revision < 0,
+  "The reported release version must be numeric major.minor.patch with no revision or build metadata.");
+Require(reportedVersion == packagedVersion, "Windows executable metadata must match the version reported in the heartbeat.");
+Console.WriteLine("Agent heartbeat and Windows executable version metadata match.");
 
 foreach (var name in new[] { "Connected", "Reconnecting", "Disconnected" })
 {

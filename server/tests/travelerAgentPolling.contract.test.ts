@@ -120,14 +120,11 @@ describe("Traveler print agent event-driven wake contract", () => {
     ]) expect(agent).toContain(marker);
   });
 
-  test("keeps the agent and setup release version aligned", () => {
-    const setup = read("windows-print-agent/setup-agent.ps1");
-    const readme = read("windows-print-agent/README.md");
-
-    expect(agent).toContain('const string AgentVersion = "1.0.34"');
-    expect(project).toContain("<Version>1.0.34</Version>");
-    expect(setup).toContain("$script:SetupVersion = '1.0.34'");
-    expect(readme).toContain("Version 1.0.34");
+  test("takes the reported version from the numeric project release version", () => {
+    expect(project.match(/<Version>([^<]+)<\/Version>/)?.[1]).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(project).toContain("<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>");
+    expect(agent).toContain("GetCustomAttribute<AssemblyInformationalVersionAttribute>()");
+    expect(agent).not.toMatch(/AgentVersion\s*=\s*"/);
   });
 });
 
