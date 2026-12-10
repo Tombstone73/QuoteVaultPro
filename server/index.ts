@@ -6,7 +6,7 @@ import { recoverQueuedUpsSubmissions } from './services/ups/upsStaffSubmissions'
 import { cleanupAbandonedPortalCarts } from './services/portalStorefrontCartRetention';
 import { cleanupAssistantPendingImages } from './services/assistantImageAttachments';
 import { startAlignedInterval } from './services/alignedInterval';
-import { getInvoiceEmailRecoveryIntervalMs, getStripePaymentRecoveryIntervalMs } from './services/idleRecoveryConfig';
+import { EXCEPTIONAL_RECOVERY_INTERVAL_MS, getInvoiceEmailRecoveryIntervalMs, getStripePaymentRecoveryIntervalMs } from './services/idleRecoveryConfig';
 import "dotenv/config";
 import { inboundEmailProcessingWorker } from "./services/inboundOrders/InboundEmailProcessingWorker";
 import { inboundEmailIngestionService } from "./services/inboundEmailIngestionService";
@@ -486,7 +486,9 @@ process.on('uncaughtException', (error) => {
       // Explicitly authorized staff submissions survive a restart even when
       // scheduled discovery and automatic tenant-wide imports are disabled.
       const resumeStaffPulls=()=>inboundEmailIngestionService.recoverStaffPulls().catch(()=>console.warn('[InboundEmailImport] Staff pull retained for recovery.'));
-      const staffPullTimer=setInterval(()=>{void resumeStaffPulls();},30_000);staffPullTimer.unref?.();void resumeStaffPulls();
+      void resumeStaffPulls();
+      startAlignedInterval(EXCEPTIONAL_RECOVERY_INTERVAL_MS, resumeStaffPulls,
+        () => console.warn('[InboundEmailImport] Staff recovery timer failed.'));
       if (inboundImportsEnabled) {
         const tick = () => inboundEmailIngestionService.recoverInterruptedImports().catch(() => console.warn('[InboundEmailImport] Tick failed; durable work is retained.'));
         const timer = setInterval(() => { void tick(); }, 30_000);

@@ -87,7 +87,7 @@ test('native staff pull and persisted GO resume the same durable discovery and m
   const conversationId=turn.assistantMessage.conversationId,review=readNativeReview(card.plan,{...actor,conversationId,turnId:turn.turnId}),p=await runNativeReview(registry,actor,conversationId,turn.turnId,review,context);if(p.kind!=='prepared')throw Error('No confirmation');
   const go=()=>runNativeReview(registry,actor,conversationId,turn.turnId,review,context,{planId:p.plan.id,expectedVersion:p.plan.version,token:p.token});message={...message,messageId:randomUUID()};
   // Lose the in-process notification after GO commits, then restart without rollout enabled.
-  jest.spyOn(ingestion,'completeStaffPull').mockResolvedValueOnce(null);await go();expect(list).toHaveBeenCalledTimes(1);
+  jest.spyOn(ingestion,'processStaffPull').mockResolvedValueOnce(undefined);await go();expect(list).toHaveBeenCalledTimes(1);
   process.env.WORKER_INBOUND_EMAIL_IMPORTS_ENABLED='false';const restarted=service(adapter,second);
   const childEnv={...process.env,INBOUND_STAFF_PULL_CHILD:'fixture',INBOUND_STAFF_PULL_ORG:org,INBOUND_STAFF_PULL_MESSAGE:JSON.stringify(message)};
   for(const key of ['DATABASE_URL','DIRECT_DATABASE_URL','MIGRATION_DATABASE_URL'])delete (childEnv as NodeJS.ProcessEnv)[key];
@@ -98,6 +98,48 @@ test('native staff pull and persisted GO resume the same durable discovery and m
   await go();await restarted.recoverStaffPulls(org);expect((await mailboxState()).lastPulledAt).toEqual(completed.lastPulledAt);expect(list).toHaveBeenCalledTimes(1);expect(get).toHaveBeenCalledTimes(1);expect(await inbound()).toHaveLength(2);
   const submissions=await db.select().from(schema.inboundEmailImportJobs).where(and(eq(schema.inboundEmailImportJobs.organizationId,org),eq(schema.inboundEmailImportJobs.workKind,'discovery')));expect(submissions).toHaveLength(2);for(const s of submissions)expect(s.discoveryJson?.staffPull?.result?.summary).toEqual(native.body.data.summary);
 },90000);
+
+test('a committed manual pull honors a durable retry deadline with automatic workers disabled', async () => {
+  process.env.WORKERS_ENABLED = 'false';
+  await db.insert(schema.userOrganizations).values({ organizationId:org,userId:user,role:'member' });
+  const list = jest.fn(provider().listRecentMessages).mockRejectedValueOnce({ status:429 });
+  const ingestion = service(provider({ listRecentMessages:list }));
+  const processPull = jest.spyOn(ingestion, 'processStaffPull');
+  const app = express();
+  app.use(express.json());
+  const identity: express.RequestHandler = (req,_res,next) => {
+    Object.assign(req,{organizationId:org,orgRole:'member',user:{id:user,accountType:'INTERNAL_USER'}});
+    next();
+  };
+  registerInboundOrderRoutes(app,{isAuthenticated:identity,tenantContext:identity,assertInternalUser:()=>true,inboundEmailIngestionService:ingestion});
+  jest.useFakeTimers({ doNotFake:['nextTick','setImmediate','clearImmediate'] });
+  try {
+    const response = await request(app).post('/api/inbound-orders/email/pull-latest').send({limit:5}).expect(202);
+    const ids = response.body.data.submissionIds as string[];
+    expect(ids).toHaveLength(1);
+    const [discovery] = await db.select().from(schema.inboundEmailImportJobs).where(eq(schema.inboundEmailImportJobs.id,ids[0]));
+    expect(discovery.status).toBe('retrying');
+    expect(list).toHaveBeenCalledTimes(1);
+    const delay = discovery.nextAttemptAt.getTime() - Date.now();
+    expect(delay).toBeGreaterThan(1_000);
+    await jest.advanceTimersByTimeAsync(delay - 1);
+    expect(list).toHaveBeenCalledTimes(1);
+
+    // The scheduler uses the app clock. The real PostgreSQL claim uses its
+    // own clock, so make the row due before firing the final millisecond.
+    await due();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(processPull).toHaveBeenCalledTimes(2);
+    await processPull.mock.results[1].value;
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(await ingestion.staffPullResult(org, ids)).toMatchObject({summary:{created:1,failed:0}});
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(processPull).toHaveBeenCalledTimes(2);
+  } finally {
+    jest.useRealTimers();
+    processPull.mockRestore();
+  }
+});
 
 test('staff HTTP and persisted GO agree on explicit learning, partial bulk outcomes and no repeated writes',async()=>{
   const app=express();app.use(express.json());const identity:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:org,orgRole:'member',user:{id:user,accountType:'INTERNAL_USER'}});next();};

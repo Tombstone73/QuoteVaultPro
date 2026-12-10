@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { inboundGmailClient } from './inboundOrders/inboundGmailClient';
 
 import { db } from "../db";
@@ -1616,6 +1616,8 @@ export class GmailInboundEmailAdapter implements InboundEmailProviderAdapter {
 
 export class InboundEmailIngestionService {
   private recoveryRunning = false;
+  private readonly staffPullTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
   private readonly imports: InboundEmailImportRepository;
   constructor(
     private readonly dbInstance = db,
@@ -1657,11 +1659,79 @@ export class InboundEmailIngestionService {
 
   // Only explicitly submitted pulls are resumed here. This must not enable
   // scheduled discovery or drain unrelated jobs outside the rollout allowlist.
-  async recoverStaffPulls(organizationId?:string) {
-    const pending=await this.dbInstance.select({id:inboundEmailImportJobs.id,org:inboundEmailImportJobs.organizationId}).from(inboundEmailImportJobs)
-      .where(and(organizationId?eq(inboundEmailImportJobs.organizationId,organizationId):undefined,sql`${inboundEmailImportJobs.discoveryJson}->'staffPull' is not null and ${inboundEmailImportJobs.discoveryJson}->'staffPull'->'result' is null`))
-      .orderBy(inboundEmailImportJobs.updatedAt).limit(20);
-    for(const job of pending){try{await this.completeStaffPull(job.org,job.id);}catch{console.warn('[InboundEmailImport] Staff submission retained',{jobId:job.id});}}
+  async recoverStaffPulls(organizationId?: string) {
+    const jobs = inboundEmailImportJobs;
+    const limit = 20;
+    let afterId: string | undefined;
+
+    for (;;) {
+      const pending: Array<{ id: string; org: string }> = await this.dbInstance
+        .select({ id: jobs.id, org: jobs.organizationId }).from(jobs)
+        .where(and(
+          organizationId ? eq(jobs.organizationId, organizationId) : undefined,
+          afterId ? gt(jobs.id, afterId) : undefined,
+          sql`${jobs.discoveryJson}->'staffPull' is not null and ${jobs.discoveryJson}->'staffPull'->'result' is null`,
+        )).orderBy(jobs.id).limit(limit);
+
+      for (const job of pending) await this.processStaffPull(job.org, job.id);
+      if (pending.length < limit) return;
+      afterId = pending[pending.length - 1].id;
+    }
+  }
+
+  async processStaffPull(org: string, id: string): Promise<void> {
+    if (this.staffPullTimers.has(id)) return;
+    try {
+      if (await this.completeStaffPull(org, id)) return;
+      const next = await this.nextStaffPullAttemptAt(org, id);
+      if (next === null || this.staffPullTimers.has(id)) return;
+
+      // A due claim can lose a mailbox lock to another worker. Back off
+      // briefly in that case, and only for this known unfinished submission.
+      const timer = setTimeout(() => {
+        this.staffPullTimers.delete(id);
+        void this.processStaffPull(org, id);
+      }, Math.max(1_000, next - Date.now()));
+      timer.unref?.();
+      this.staffPullTimers.set(id, timer);
+    } catch {
+      console.warn('[InboundEmailImport] Staff submission retained for recovery.', {jobId:id});
+    }
+  }
+
+  private async nextStaffPullAttemptAt(org: string, id: string): Promise<number | null> {
+    const jobs = inboundEmailImportJobs;
+    const [pull] = await this.dbInstance.select({
+      job: jobs, settings: organizations.settings,
+    }).from(jobs)
+      .innerJoin(inboundEmailMailboxes, and(eq(inboundEmailMailboxes.id, jobs.mailboxId),
+        eq(inboundEmailMailboxes.organizationId, jobs.organizationId), eq(inboundEmailMailboxes.enabled, true),
+        eq(inboundEmailMailboxes.provider, 'gmail')))
+      .innerJoin(organizations, eq(organizations.id, jobs.organizationId))
+      .where(and(eq(jobs.organizationId, org), eq(jobs.id, id)));
+
+    const checkpoint = pull?.job.discoveryJson?.staffPull;
+    if (!checkpoint || checkpoint.result) return null;
+    const settings = resolveInboundEmailIntakeSettingsFromPreferences(pull.settings?.preferences);
+    if (!settings.inboundEmailIntakeEnabled || settings.inboundEmailPullPaused) return null;
+
+    const mailboxScope = and(eq(jobs.organizationId, org), eq(jobs.mailboxId, pull.job.mailboxId));
+    // The claim owner serializes all work in a mailbox, including other
+    // submissions. A live lease blocks any due retry until it clears.
+    const [lease] = await this.dbInstance.select({ expires: jobs.claimExpiresAt }).from(jobs)
+      .where(and(mailboxScope, eq(jobs.status, 'importing'), sql`${jobs.claimExpiresAt} > now()`))
+      .orderBy(desc(jobs.claimExpiresAt)).limit(1);
+
+    const unfinished = await this.dbInstance.select({
+      status: jobs.status, retry: jobs.nextAttemptAt, lease: jobs.claimExpiresAt,
+    }).from(jobs).where(and(mailboxScope, inArray(jobs.id, [id, ...checkpoint.messageJobs]),
+      inArray(jobs.status, ['waiting', 'retrying', 'importing'])));
+
+    // A competing worker may have finished the last child since we checked.
+    // Re-enter completion once to record the parent result if necessary.
+    const due = unfinished.length ? Math.min(...unfinished.map(row =>
+      row.status === 'importing' ? row.lease?.getTime() ?? Date.now() : row.retry.getTime())) : Date.now();
+    return Math.max(due, lease?.expires?.getTime() ?? 0);
   }
 
   async staffPullResult(org:string,ids:string[]):Promise<InboundEmailPullResult|null>{
