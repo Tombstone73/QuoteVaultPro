@@ -1465,11 +1465,63 @@ test('ordinary no-URL research finds and reads a public source without sending p
       structuredCards:[{kind:'public_web_sources',sources:[{label:'Aster HX-17 technical information',href:manufacturerPage}]}]});
     expect(search).toHaveBeenCalledTimes(1);
     expect(new URL(String(search.mock.calls[0][0])).searchParams.get('q')).toBe(terms);
-    expect(readPage.mock.calls).toEqual([[manufacturerPage]]);
+    expect(readPage.mock.calls).toEqual([[manufacturerPage, expect.any(Function)]]);
     expect(await tables()).toEqual(before);
   } finally {
     search.mockRestore();
     readPage.mockRestore();
+    if (originalKey===undefined) delete process.env.PUBLIC_WEB_SEARCH_API_KEY; else process.env.PUBLIC_WEB_SEARCH_API_KEY=originalKey;
+  }
+});
+
+test('ordinary keyless vendor research compares the tenant material with a public product table and linked PDF', async () => {
+  const url = await conversation();
+  const productUrl = 'https://vendor.test/films/selene-17';
+  const pdfUrl = 'https://vendor.test/documents/selene-17.pdf';
+  const sku = 'SELENE-17-24';
+  const [material] = await db.insert(s.materials).values({organizationId:org,name:'Shop Selene film',sku:randomUUID(),vendorSku:sku,
+    type:'roll',materialForm:'roll',inventoryUnit:'square_foot',consumptionUnit:'square_foot',vendorCostUnit:'roll',costPerUnit:'3',
+    inventoryUnitsPerPurchaseUnit:'150',width:'24',rollLengthFt:'75'}).returning();
+  await db.insert(s.materials).values({organizationId:other,name:'Foreign catalog film',sku:randomUUID(),vendorSku:sku,
+    type:'roll',materialForm:'roll',inventoryUnit:'square_foot',consumptionUnit:'square_foot',vendorCostUnit:'roll',costPerUnit:'5'});
+  const pdf = await PDFDocument.create();
+  pdf.addPage().drawText('Selene-17 product family\nStandard roll length: 75 ft. Widths are listed per variant elsewhere.', {x:24,y:700,size:12});
+  const pdfBytes = Buffer.from(await pdf.save());
+  const httpTransport = jest.fn(async (target:URL) => target.href === productUrl
+    ? {statusCode:200,headers:{'content-type':'text/html'},body:Buffer.from('<title>Selene-17 Film</title><meta name=keywords content="'+sku+'"><details><summary>Product family</summary><table><tr><th>Finish</th><td>Satin</td></tr></table></details><a href="/documents/selene-17.pdf">Technical data sheet</a>')}
+    : {statusCode:200,headers:{'content-type':'application/pdf'},body:pdfBytes});
+  const reader = new PublicWebResearchClient(async () => [{address:'93.184.216.34',family:4}],httpTransport);
+  const originalOpen = PublicWebResearchClient.prototype.open;
+  const read = jest.spyOn(PublicWebResearchClient.prototype,'open')
+    .mockImplementation((link,maySendUrl)=>originalOpen.call(reader,link,maySendUrl));
+  const originalKey = process.env.PUBLIC_WEB_SEARCH_API_KEY;
+  delete process.env.PUBLIC_WEB_SEARCH_API_KEY;
+  const open = (link:string) => ({kind:'call_tools',calls:[{toolName:'web.open',arguments:{url:link}}]});
+  try {
+    decide = async ({toolCatalog,observations}) => {
+      switch (observations.length) {
+        case 0:
+          expect(toolCatalog.map(tool=>tool.name)).toContain('web.open');
+          expect(toolCatalog.map(tool=>tool.name)).not.toContain('web.search');
+          return open(productUrl);
+        case 1:
+          expect(observations[0].result?.data).toMatchObject({metadata:{keywords:sku},tableRows:[['Finish','Satin']],documentLinks:[{url:pdfUrl}]});
+          return dispatch('materials.list',{search:sku,includeInactive:true});
+        case 2:
+          expect(observations[1].result?.data).toMatchObject({materials:[{id:material.id,vendorSku:sku,name:'Shop Selene film'}]});
+          return open(pdfUrl);
+        default:
+          expect(observations[2].result?.data).toMatchObject({contentType:'application/pdf',pageCount:1,text:expect.stringContaining('75 ft.')});
+          return {kind:'complete',response:'Our Shop Selene film matches vendor SKU SELENE-17-24. The vendor lists satin finish for the family and confirms a standard 75 ft roll in its technical sheet. No variant width was verified.'};
+      }
+    };
+    const reply = await request(app).post(url+'/turns').set(signed()).send({context,message:'Check our materials for this and tell me which specs the vendor confirms. '+productUrl,clientRequestId:randomUUID()}).expect(201);
+    expect(reply.body.data.message.content).toContain('No variant width was verified.');
+    expect(reply.body.data.message.structuredCards).toContainEqual({kind:'public_web_sources',sources:[{href:productUrl,label:'Selene-17 Film'},{href:pdfUrl,label:'selene-17.pdf'}]});
+    expect(httpTransport.mock.calls.map(([target])=>target.href)).toEqual([productUrl,pdfUrl]);
+    expect(await db.select({id:s.aiExecutionPlans.id}).from(s.aiExecutionPlans).where(eq(s.aiExecutionPlans.conversationId,url.split('/').pop()!))).toHaveLength(0);
+  } finally {
+    read.mockRestore();
     if (originalKey===undefined) delete process.env.PUBLIC_WEB_SEARCH_API_KEY; else process.env.PUBLIC_WEB_SEARCH_API_KEY=originalKey;
   }
 });

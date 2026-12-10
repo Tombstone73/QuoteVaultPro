@@ -3,11 +3,15 @@ import * as http from "node:http";
 import * as https from "node:https";
 import * as net from "node:net";
 import { z } from "zod";
+import { extractMachineReadablePdfText, PdfDocumentLimitError } from "../pdfDocumentText";
+import { extractPublicHtml, type PublicHtmlEvidence } from "./publicWebPageExtraction";
 import type { AssistantOperatorTrustedContext } from "./operatorRuntime";
 import type { AssistantOperatorSemanticTool } from "./operatorToolExecutor";
 
 const MAX_REDIRECTS = 3;
 const MAX_RESPONSE_BYTES = 1_000_000;
+const MAX_PDF_BYTES = 2_000_000;
+const MAX_PDF_PAGES = 8;
 const MAX_EXTRACTED_TEXT = 30_000;
 const REQUEST_TIMEOUT_MS = 8_000;
 const searchInput = z.object({ query: z.string().trim().min(2).max(300), limit: z.number().int().min(1).max(8).default(5) }).strict();
@@ -22,15 +26,17 @@ function normalizedPublicUrl(value: unknown): string | null {
   return url.href;
 }
 
-/** Only staff text and actual search results from this run confer read authority. */
+/** Only staff text and evidence from actual web tools in this run confer read authority. */
 export function canOpenPublicUrl(value: unknown, context: AssistantOperatorTrustedContext): boolean {
   const url = normalizedPublicUrl(value);
   if (!url) return false;
   if (context.staffSuppliedUrls?.some(candidate => normalizedPublicUrl(candidate) === url)) return true;
   return Boolean(context.analysisObservations?.some(observation => {
-    if (observation.gatewayToolName !== 'web.search' || observation.toolName !== 'web.search' || observation.status !== 'succeeded') return false;
-    const data = observation.result?.data as { results?: { url: string }[] } | undefined;
-    return data?.results?.some(candidate => normalizedPublicUrl(candidate.url) === url);
+    if (observation.gatewayToolName !== observation.toolName || observation.status !== 'succeeded') return false;
+    const data = observation.result?.data as { results?: { url: string }[]; documentLinks?: { url: string }[] } | undefined;
+    const links = observation.toolName === 'web.search' ? data?.results
+      : observation.toolName === 'web.open' ? data?.documentLinks : undefined;
+    return links?.some(candidate => normalizedPublicUrl(candidate.url) === url);
   }));
 }
 
@@ -83,17 +89,19 @@ const requestPinned: Request = (url, address) => {
   return new Promise((resolve, reject) => {
     const request = client.request(url, {
       method: "GET",
-      headers: { Accept: "text/html, text/plain, application/json;q=0.8", "User-Agent": "PrintersHero-OperatorResearch/1.0" },
+      headers: { Accept: "text/html, text/plain, application/pdf, application/json;q=0.8", "User-Agent": "PrintersHero-OperatorResearch/1.0" },
       lookup: pinnedPublicLookup(address),
     }, (response) => {
       const chunks: Buffer[] = []; let size = 0;
       const statusCode = response.statusCode ?? 0;
+      const contentType = String(response.headers["content-type"] ?? "").toLowerCase();
+      const maxBytes = /^application\/pdf(?:;|$)/.test(contentType) ? MAX_PDF_BYTES : MAX_RESPONSE_BYTES;
       const finish = (bodyTruncated: boolean) => resolve({ statusCode, headers: response.headers, body: Buffer.concat(chunks, size), bodyTruncated });
       response.on("error", reject);
       response.on("data", (chunk: Buffer) => {
-        const remaining = MAX_RESPONSE_BYTES - size;
+        const remaining = maxBytes - size;
         if (chunk.length > remaining) {
-          if (statusCode >= 200 && statusCode < 300 && /^text\/html(?:;|$)/i.test(String(response.headers["content-type"]))) {
+          if (statusCode >= 200 && statusCode < 300 && /^text\/html(?:;|$)/.test(contentType)) {
             chunks.push(chunk.subarray(0, remaining));
             size += remaining;
             finish(true);
@@ -114,12 +122,30 @@ const requestPinned: Request = (url, address) => {
   });
 };
 
-function textFromHtml(input: string): { title: string | null; text: string; truncated: boolean } {
-  // A bounded prefix can end inside hidden content or partway through a tag.
-  const visible = input.replace(/<!--[\s\S]*?(?:-->|$)|<(script|style)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, " ");
-  const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(visible)?.[1]?.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_EXTRACTED_TEXT) ?? null;
-  const text = visible.replace(/<[^>]*(?:>|$)/g, " ").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/\s+/g, " ").trim();
-  return { title, text: text.slice(0, MAX_EXTRACTED_TEXT), truncated: text.length > MAX_EXTRACTED_TEXT };
+type PublicWebPage = PublicHtmlEvidence & {
+  url: string;
+  domain: string;
+  contentType: string;
+  redirects: number;
+  pageCount?: number;
+  scannedPageNumbers?: number[];
+};
+
+async function extractPublicPdf(bytes: Buffer) {
+  if (bytes.length > MAX_PDF_BYTES || bytes.subarray(0, 5).toString("ascii") !== "%PDF-") {
+    throw new Error("The public document is too large or did not return a valid PDF.");
+  }
+  let document;
+  try {
+    document = await extractMachineReadablePdfText(bytes, AbortSignal.timeout(REQUEST_TIMEOUT_MS), {
+      maxPages: MAX_PDF_PAGES, maxChars: MAX_EXTRACTED_TEXT, strict: true, preserveTextRows: true,
+    });
+  } catch (error) {
+    if (error instanceof PdfDocumentLimitError) throw error;
+    throw new Error("The public PDF could not be read within the document limits.");
+  }
+  if (!document.hasExtractableText) throw new Error("The public PDF has no extractable text.");
+  return { text: document.text, truncated: document.truncated, pageCount: document.pageCount, scannedPageNumbers: document.scannedPageNumbers };
 }
 
 /** Public query policy uses server-owned released facts, not a model claim
@@ -170,9 +196,10 @@ function decodeURIComponentSafe(value: string): string { try { return decodeURIC
 export class PublicWebResearchClient {
   constructor(private readonly lookup: Lookup = publicLookup, private readonly request: Request = requestPinned) {}
 
-  async open(rawUrl: string) {
+  async open(rawUrl: string, maySendUrl: (url: string) => boolean = () => true): Promise<PublicWebPage> {
     let candidate = rawUrl;
     for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
+      if (!maySendUrl(candidate)) throw new Error("The public URL contains sensitive-looking private data.");
       const { url, address } = await resolvePublicUrl(candidate, this.lookup);
       const response = await this.request(url, address);
       if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
@@ -185,9 +212,14 @@ export class PublicWebResearchClient {
       if (response.statusCode === 403) throw new Error("Public page denied unauthenticated access (HTTP 403).");
       if (response.statusCode < 200 || response.statusCode >= 300) throw new Error(`Public page returned HTTP ${response.statusCode}.`);
       const contentType = String(response.headers["content-type"] ?? "").toLowerCase();
-      if (!/^(text\/html|text\/plain|application\/json)(?:;|$)/.test(contentType)) throw new Error("Public page content type is not supported.");
+      if (!/^(text\/html|text\/plain|application\/(?:json|pdf))(?:;|$)/.test(contentType)) throw new Error("Public page content type is not supported.");
+      if (contentType.startsWith("application/pdf")) {
+        if (response.bodyTruncated) throw new Error("The public PDF exceeded the safe size limit.");
+        const fileName = decodeURIComponentSafe(url.pathname.split("/").pop() ?? "").replace(/\s+/g, " ").trim();
+        return { url: url.href, title: fileName.slice(0, 160) || null, domain: url.hostname, contentType, redirects, ...await extractPublicPdf(response.body) };
+      }
       const raw = response.body.toString("utf8");
-      const extracted = contentType.startsWith("text/html") ? textFromHtml(raw) : { title: null, text: raw.slice(0, MAX_EXTRACTED_TEXT), truncated: raw.length > MAX_EXTRACTED_TEXT };
+      const extracted = contentType.startsWith("text/html") ? extractPublicHtml(raw, url) : { title: null, text: raw.slice(0, MAX_EXTRACTED_TEXT), truncated: raw.length > MAX_EXTRACTED_TEXT };
       // A product page may include a sign-in widget. Only classify the page itself
       // as a sign-in screen when both its title and password form identify it.
       if (/^(?:sign[ -]?in|log[ -]?in)(?:$|\s*[-|–:])/i.test(extracted.title ?? '') &&
@@ -261,14 +293,18 @@ export function createPublicWebResearchTools(client = new PublicWebResearchClien
   }, {
     name: "web.open",
     inputSchema: { type: "object", additionalProperties: false, required: ["url"], properties: { url: { type: "string", format: "uri", maxLength: 2000 } } },
-    description: "Read a public URL supplied by staff or returned by web.search in this turn. Returns bounded page text, the source URL and any access limitation. Cannot use site credentials or access private networks.",
+    description: "Read a public page or PDF supplied by staff, returned by web.search, or linked as a document in a page already read this turn. Returns bounded text, product evidence and any accessible document links. HTML extraction does not run JavaScript.",
     async execute({ arguments: args, context }) {
       if (!context.scope.organizationId || !context.permissions.includes("assistant.internal_staff")) return { status: "permission_denied" };
       const parsed = openInput.safeParse(args);
       if (!parsed.success) return { status: "rejected", warning: "Supply one valid public URL." };
       const input = parsed.data;
       if (containsHighRiskEgress(decodeURIComponentSafe(input.url), context)) return { status: "rejected", warning: "The public URL contains sensitive-looking private data." };
-      try { const page = await client.open(input.url); return { status: "succeeded", result: { status: "succeeded", data: { ...page, sourceType: "public_web", access: "public_unauthenticated", retrievedAt: new Date().toISOString() }, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString(), label: "public web page" } } } as any }; }
+      try {
+        const maySendUrl = (url: string) => !containsHighRiskEgress(url, context);
+        const page = await client.open(input.url, maySendUrl);
+        return { status: "succeeded", result: { status: "succeeded", data: { ...page, sourceType: "public_web", access: "public_unauthenticated", retrievedAt: new Date().toISOString() }, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString(), label: "public web page" } } } as any };
+      }
       catch (error) { return { status: "rejected", warning: error instanceof Error ? error.message : "Public page could not be opened safely." }; }
     },
   }];

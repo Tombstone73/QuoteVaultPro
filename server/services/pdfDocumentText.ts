@@ -74,7 +74,7 @@ async function inspectRasterPage(page: any, items: TextRun[], ops: Record<string
 
 // Shared extraction preserves page geometry and AcroForm values. It never
 // executes document actions or infers business fields from PDF content.
-export async function extractMachineReadablePdfText(buffer: Buffer | Uint8Array, signal?: AbortSignal, limits: { maxPages: number; maxChars: number; strict: boolean; inspectRaster?: boolean } = { maxPages: 20, maxChars: 50_000, strict: false }): Promise<PdfDocumentText> {
+export async function extractMachineReadablePdfText(buffer: Buffer | Uint8Array, signal?: AbortSignal, limits: { maxPages: number; maxChars: number; strict: boolean; inspectRaster?: boolean; preserveTextRows?: boolean } = { maxPages: 20, maxChars: 50_000, strict: false }): Promise<PdfDocumentText> {
   try {
     const mod = await import("pdfjs-dist/legacy/build/pdf.mjs");
     const pdfjs = (mod as any).default ?? mod;
@@ -109,12 +109,12 @@ export async function extractMachineReadablePdfText(buffer: Buffer | Uint8Array,
       const pageText = [...content.items.map((item: { str?: string }) => item.str ?? ''), ...fields.map((item: { fieldValue: string }) => item.fieldValue)].join(' ').trim();
       textCharacters += pageText.length;
       if (pageText.length < 20) scannedPageNumbers.push(pageNumber);
-      if (!fields.length) {
+      if (!fields.length && !limits.preserveTextRows) {
         pages.push(`[PDF page ${pageNumber}] ${pageText}`);
         continue;
       }
-      // Retain page geometry instead of trusting arbitrary AcroForm names such
-      // as "Company Name" inside a ship-to box or numeric field identifiers.
+      // Preserve row relationships when PDF text arrives in column order.
+      // Use the same geometry for field values instead of trusting AcroForm names.
       const runs: Array<{ text: string; x: number; y: number }> = content.items.filter((item: { str?: string }) => item.str?.trim()).map((item: { str: string; transform: number[] }) => ({ text: item.str, x: item.transform[4], y: item.transform[5] }));
       for (const field of fields) runs.push({ text: field.fieldValue, x: field.rect[0], y: field.rect[1] });
       runs.sort((a,b) => b.y - a.y || a.x - b.x);

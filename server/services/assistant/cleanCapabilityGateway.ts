@@ -73,7 +73,7 @@ export function createCleanCapabilityGateway(options: {
       if (publicTool) {
         if (!canResearch(context)) return rejected;
         if (toolName === 'web.open' && !canOpenPublicUrl(args.url, context)) {
-          return { toolName, status: 'rejected', warning: 'Use a public link supplied by staff or returned by a successful search in this turn.' };
+          return { toolName, status: 'rejected', warning: 'Use a public link supplied by staff or returned by a successful search or document discovery in this turn.' };
         }
         return { toolName, ...await publicTool.execute({ arguments: args, context }) };
       }

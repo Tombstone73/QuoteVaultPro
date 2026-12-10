@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, jest, test } from "@jest/globals";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { PDFDocument } from "pdf-lib";
 
 const httpsRequest = jest.fn();
 jest.unstable_mockModule("node:https", () => ({ request: httpsRequest }));
@@ -83,6 +84,54 @@ describe("public web research boundary", () => {
     expect(request.setTimeout).toHaveBeenCalledWith(8_000, expect.any(Function));
   });
 
+  test("retains table rows, collapsed sections, product metadata and document links without executing page scripts", async () => {
+    const html = '<title>Fixture film &amp; liner</title><meta name=keywords content="FK-14, reflective film">' +
+      '<script type="application/ld+json">{"@graph":[{"@type":"ProductGroup","name":"Fixture film","hasVariant":' +
+      '[{"@type":"Product","sku":"FK-14","width":{"value":24,"unitText":"in"},"additionalProperty":[{"name":"Roll length","value":75,"unitText":"ft"}]}]}]}</script>' +
+      '<script>window.product = {"sku":"must not execute"};</script><details><summary>Specifications</summary>' +
+      '<table><tr><th>Adhesive</th><td>Clear &amp; removable</td></tr></table><p>Indoor rating</p></details>' +
+      '<a href="/assets/specification.PDF?revision=2&amp;lang=en">Technical data sheet</a>' +
+      '<a href="file:///secret.pdf">Unsafe sheet</a><a href="https://user:pass@vendor.test/secret.pdf">Private sheet</a>';
+    const send = jest.fn(async () => ({statusCode: 200, headers: {"content-type":"text/html"}, body: Buffer.from(html)}));
+    const page = await new PublicWebResearchClient(publicLookup, send).open("https://vendor.test/products/film");
+    expect(page).toMatchObject({title:"Fixture film & liner", metadata:{keywords:"FK-14, reflective film"},
+      tableRows:[["Adhesive","Clear & removable"]],
+      structuredProducts:[{type:"ProductGroup",name:"Fixture film"},{type:"Product",sku:"FK-14",width:{value:24,unit:"in"},additionalProperty:[{name:"Roll length",value:75,unit:"ft"}]}],
+      documentLinks:[{label:"Technical data sheet",url:"https://vendor.test/assets/specification.PDF?revision=2&lang=en"}]});
+    expect(page.text).toContain("Indoor rating");
+    expect(page.text).not.toContain("window.product");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  test("reads a public text PDF with the shared extractor and reports invalid documents and page limits", async () => {
+    const pdf = await PDFDocument.create();
+    const sheet = pdf.addPage();
+    sheet.drawText("Fixture-24", {x:25,y:700,size:12});
+    sheet.drawText("Fixture-48", {x:25,y:680,size:12});
+    sheet.drawText("24 in x 75 ft.", {x:175,y:700,size:12});
+    sheet.drawText("48 in x 100 ft.", {x:175,y:680,size:12});
+    const request = jest.fn(async () => ({statusCode: 200, headers: {"content-type":"application/pdf"}, body: Buffer.from(await pdf.save())}));
+    const reader = new PublicWebResearchClient(publicLookup, request);
+    const url = "https://vendor.test/assets/sheet.pdf";
+    await expect(reader.open(url)).resolves.toMatchObject({contentType:"application/pdf",pageCount:1,text:expect.stringContaining("Fixture-24 | 24 in x 75 ft.\nFixture-48 | 48 in x 100 ft.")});
+    request.mockResolvedValueOnce({statusCode:200,headers:{"content-type":"application/pdf"},body:Buffer.from("<html>Not a PDF</html>")});
+    await expect(reader.open(url)).rejects.toThrow("valid PDF");
+    request.mockResolvedValueOnce({statusCode:200,headers:{"content-type":"application/pdf"},body:Buffer.alloc(2_000_001)});
+    await expect(reader.open(url)).rejects.toThrow("too large");
+    for (let page = 0; page < 8; page++) pdf.addPage();
+    await expect(reader.open(url)).rejects.toThrow("more than 8 pages");
+  });
+
+  test("a discovered PDF still cannot reach a private DNS address or redirect with private PH data", async () => {
+    const request = jest.fn(async () => ({statusCode: 302, headers: {location:"https://public.test/technical.pdf?contact=buyer%40example.com"}, body: Buffer.alloc(0)}));
+    const lookup = async (host:string) => host === "internal-address.test" ? [{address:"10.0.0.5",family:4}] : publicLookup();
+    const [,open] = createPublicWebResearchTools(new PublicWebResearchClient(lookup,request));
+    expect(await open.execute({arguments:{url:"https://internal-address.test/technical.pdf"},context})).toMatchObject({status:"rejected",warning:"Unsafe public web destination."});
+    expect(request).not.toHaveBeenCalled();
+    expect(await open.execute({arguments:{url:"https://public.test/technical.pdf"},context})).toMatchObject({status:"rejected",warning:expect.stringContaining("private data")});
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   test("search tool never accepts obvious private egress payloads and open is a semantic observation", async () => {
     const [search, open] = createPublicWebResearchTools(new PublicWebResearchClient(publicLookup, async () => ({ statusCode: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("Public facts") })));
     await expect(search.execute({ arguments: { query: "customer@example.com invoices" }, context })).resolves.toMatchObject({ status: "rejected" });
@@ -106,6 +155,15 @@ describe("research egress and source provenance", () => {
     expect(canOpenPublicUrl(url, {...context, analysisObservations:[{...observation,status:'failed'}]})).toBe(false);
     expect(canOpenPublicUrl(url+'#specs', {...context, analysisObservations:[observation]})).toBe(true);
     expect(canOpenPublicUrl(url+'?other=1', {...context, analysisObservations:[observation]})).toBe(false);
+  });
+  test("only document links from a successful public read in the same turn grant another read", () => {
+    const url = 'https://cdn.test/technical.pdf';
+    const read = {toolName:'web.open',gatewayToolName:'web.open',status:'succeeded',result:{data:{documentLinks:[{label:'Technical sheet',url}]}}};
+    expect(canOpenPublicUrl(url,context)).toBe(false);
+    expect(canOpenPublicUrl(url,{...context,analysisObservations:[read]})).toBe(true);
+    expect(canOpenPublicUrl(url+'?other=1',{...context,analysisObservations:[read]})).toBe(false);
+    expect(canOpenPublicUrl(url,{...context,analysisObservations:[{...read,status:'rejected'}]})).toBe(false);
+    expect(canOpenPublicUrl(url,{...context,analysisObservations:[{...read,gatewayToolName:'application.dispatch'}]})).toBe(false);
   });
   const fetchOriginal = global.fetch;
   const keyOriginal = process.env.PUBLIC_WEB_SEARCH_API_KEY;

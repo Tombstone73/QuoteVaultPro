@@ -154,6 +154,7 @@
     "openid-client": "^6.8.1",
     "p-queue": "^8.0.1",
     "papaparse": "^5.5.3",
+    "parse5": "^7.3.0",
     "passport": "^0.7.0",
     "passport-local": "^1.0.0",
     "pdf-lib": "^1.17.1",
