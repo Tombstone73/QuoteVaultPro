@@ -13,3 +13,12 @@ MAIN promotion always requires explicit approval. Never automatically push exper
 Keep changes in the assigned worktree. Preserve specialist assignments, non-overlapping file ownership, and the independent read-only reviewer. Keep test data and external effects isolated; do not copy credentials between environments.
 
 PrintersHero owns business rules, permissions, validation, workflow transitions, persistence, and timelines. AI is an interface to the same native operations available to the authenticated user. Preserve existing confirmation and authorization checks and keep native operations independent of AI.
+
+## Database Activity
+
+- Keep Neon able to suspend when no legitimate work exists. Do not introduce continuous empty-queue database polling. Disabled automatic workers must not make recurring PostgreSQL queries.
+- Start explicitly requested work through the canonical application capability after commit. Process active backlogs at the rate the workflow needs. Schedule normal retries at their recorded deadlines and recover interrupted work on startup.
+- Share the existing UTC-aligned four-hour windows for exceptional recovery where safe and the existing daily maintenance window for nonurgent database maintenance.
+- Add recurring frontend polling only for a demonstrated operational requirement. Reuse shared application idle detection for nonessential polling.
+- Keep idle heartbeats off PostgreSQL unless a read or write serves a demonstrated operational requirement.
+- Document the business or technical reason for any exception. Preserve financial integrity, authentication, security, reliable job delivery, and required workflow responsiveness.
