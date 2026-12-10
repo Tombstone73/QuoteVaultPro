@@ -89,10 +89,7 @@ static class Program {
       dispatcher.BeginInvoke(new Action(() => {
         ConnectionReport report;
         lock (ConnectionGate) report = new(ConnectionState, ConnectionError);
-        var label = report.state switch { "connected" => "Connected", "reconnecting" => "Reconnecting", "authentication_required" => "Authentication Required", _ => "Disconnected" };
-        var detail = $"{label}\\nLast presence report: {(LastHeartbeat?.ToLocalTime().ToString("g") ?? "not confirmed")}\\n" +
-          (report.error == "pairing_required" ? "Run setup-agent.cmd to pair again." : report.error == "api_unavailable" ? "API unreachable; check network and API host." : report.error == "realtime_unavailable" ? "Wake channel unavailable; reconnecting automatically." : "No connection error reported.");
-        Tray?.Update(detail);
+        Tray?.Update(report.state, report.error, LastHeartbeat);
       }));
     } catch (InvalidOperationException) { /* Dispatcher is closing. */ }
   }

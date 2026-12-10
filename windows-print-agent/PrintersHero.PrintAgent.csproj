@@ -5,10 +5,10 @@
     <PackageReference Include="Supabase.Realtime" Version="7.4.0" />
   </ItemGroup>
   <PropertyGroup>
-    <ApplicationIcon>..\client\public\branding\favicon.ico</ApplicationIcon>
+    <ApplicationIcon>Branding\Agent.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
-    <EmbeddedResource Include="..\client\public\branding\favicon.ico" Link="Branding\PrintersHero.ico" LogicalName="PrintersHero.PrintAgent.Branding.ico" />
+    <EmbeddedResource Include="Branding\Connected.ico;Branding\Reconnecting.ico;Branding\Disconnected.ico" LogicalName="PrintersHero.PrintAgent.%(Filename).ico" />
     <Compile Remove="tests\**\*.cs" />
     <None Update="setup-agent.ps1" CopyToPublishDirectory="PreserveNewest" />
     <None Update="setup-agent.cmd" CopyToPublishDirectory="PreserveNewest" />

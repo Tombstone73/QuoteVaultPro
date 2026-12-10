@@ -15,12 +15,12 @@ describe("Traveler print agent installer contract", () => {
   const localBridgeSettings = read("client/src/pages/settings/LocalBridgeSettings.tsx");
   const packageCopy = read("scripts/copy-print-agent-package.mjs");
 
-  test("installer reports bounded stages and executable uses the existing tray branding", () => {
+  test("installer reports bounded stages and executable uses the Print Agent branding", () => {
     for (const stage of ["[1/5]", "[2/5]", "[3/5]", "[4/5]", "[5/5]"]) expect(setup).toContain(stage);
     expect(setup).toContain("$request.Timeout = 30000");
     expect(setup).toContain("$request.ReadWriteTimeout = 30000");
-    expect(project).toContain("<ApplicationIcon>..\\client\\public\\branding\\favicon.ico</ApplicationIcon>");
-    expect(project).toContain('LogicalName="PrintersHero.PrintAgent.Branding.ico"');
+    expect(project).toContain("<ApplicationIcon>Branding\\Agent.ico</ApplicationIcon>");
+    expect(project).toContain('LogicalName="PrintersHero.PrintAgent.%(Filename).ico"');
   });
 
   test("uses Microsoft's documented WebView2 runtime registration, not a browser executable", () => {

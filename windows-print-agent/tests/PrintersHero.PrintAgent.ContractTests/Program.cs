@@ -6,11 +6,26 @@ static void Require(bool condition, string message)
   if (!condition) throw new InvalidOperationException(message);
 }
 
-using (var branding = typeof(BridgeConnectionMonitor).Assembly.GetManifestResourceStream("PrintersHero.PrintAgent.Branding.ico"))
+foreach (var name in new[] { "Connected", "Reconnecting", "Disconnected" })
 {
-  Require(branding is not null, "The tray must include the canonical PrintersHero icon.");
-  using var icon = new System.Drawing.Icon(branding!);
-  Require(icon.Width >= 16 && icon.Height >= 16, "The embedded tray branding must be a valid Windows icon.");
+  using var resource = typeof(BridgeTrayController).Assembly.GetManifestResourceStream($"PrintersHero.PrintAgent.{name}.ico");
+  Require(resource != null, $"Missing {name} tray icon.");
+  using var reader = new BinaryReader(resource!);
+  Require(reader.ReadUInt16() == 0 && reader.ReadUInt16() == 1 && reader.ReadUInt16() == 6, "Expected a six-frame Windows ICO.");
+  var sizes = new[] { 16, 20, 24, 32, 48, 256 };
+  for (var i = 0; i < sizes.Length; i++)
+  {
+    var size = sizes[i];
+    resource!.Position = 6 + i * 16;
+    // ICO directory dimensions encode 256 as zero.
+    Require(reader.ReadByte() == size % 256 && reader.ReadByte() == size % 256, $"Missing {size}px {name} entry.");
+    resource.Position += 6;
+    var length = reader.ReadInt32();
+    resource.Position = reader.ReadUInt32();
+    using var png = new MemoryStream(reader.ReadBytes(length));
+    using var frame = new Bitmap(png);
+    Require(frame.Width == size && frame.Height == size && frame.GetPixel(0, 0).A == 0, $"Invalid {size}px {name} frame.");
+  }
 }
 Console.WriteLine("PrintersHero embedded tray icon contract passed.");
 
@@ -169,3 +184,6 @@ schedule.ConfirmHeartbeat(0);
 if (!schedule.HeartbeatDue(window.AddSeconds(30), false))
   throw new InvalidOperationException("Older backends require their original heartbeat contract.");
 Console.WriteLine("Negotiated idle presence, UTC recovery, bounded backend lease renewal, and legacy fallback passed.");
+
+TrayBrandingTests.Run();
+Console.WriteLine("Native tray status icons, tooltips and menu actions passed.");
