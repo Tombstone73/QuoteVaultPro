@@ -7426,10 +7426,10 @@ function CleanOrderWorkstation({
     const key = cleanReadinessIssueKey(issue);
     const previous = issuesByDestination.get(key);
     if (!previous) issuesByDestination.set(key, issue);
-    else if (previous.label !== issue.label) issuesByDestination.set(key, { ...previous, description: [...new Set([previous.description ?? previous.label, issue.label])].join(" ") });
+    else if (previous.label !== issue.label) issuesByDestination.set(key, { ...previous, description: Array.from(new Set([previous.description ?? previous.label, issue.label])).join(" ") });
   }
   const issueOrder: CleanResolutionTarget[] = ["saved-draft", "source-review", "jobLabel", "customer", "po", "dueDate", "fulfillment", "priority", "intent", "product", "quantity", "dimensions", "product-options", "pricing", "artwork", "notes", "review"];
-  const readinessIssues = [...issuesByDestination.values()].sort((left, right) =>
+  const readinessIssues = Array.from(issuesByDestination.values()).sort((left, right) =>
     (left.lineIndex ?? -1) - (right.lineIndex ?? -1) || issueOrder.indexOf(left.target) - issueOrder.indexOf(right.target));
   const fieldIssues = (target: CleanResolutionTarget) => readinessIssues.filter(issue => issue.target === target && issue.lineIndex === null);
   const jobLabelIssues = fieldIssues("jobLabel");
