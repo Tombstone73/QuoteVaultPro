@@ -29,6 +29,7 @@ type CustomerCardProps = {
     selectedContact?: ContactPickerContact | null;
     contacts: any[];
     jobLabel: string;
+    jobLabelError?: string;
     deadlineJson?: OrderDeadlineState | null;
     onDeadlineChange?: (value: OrderDeadlineState | null) => void;
     requestedDueDate: string; // YYYY-MM-DD
@@ -63,6 +64,7 @@ type CustomerCardProps = {
 };
 
 import { useWorkspaceFieldId } from "@/contexts/WorkspaceContext";
+import { OrderEntryDetails } from "./OrderEntryWorkspace";
 
 export const CustomerCard = forwardRef<CustomerSelectRef, CustomerCardProps>(({
     selectedCustomerId,
@@ -71,6 +73,7 @@ export const CustomerCard = forwardRef<CustomerSelectRef, CustomerCardProps>(({
     selectedContact: selectedContactFromPicker = null,
     contacts,
     jobLabel,
+    jobLabelError,
     requestedDueDate, deadlineJson, onDeadlineChange,
     poNumber = "",
     promisedDate = "",
@@ -259,16 +262,17 @@ export const CustomerCard = forwardRef<CustomerSelectRef, CustomerCardProps>(({
                         onContactChange={onContactChange}
                         onContactResolved={onContactResolved}
                     />
-                    <section aria-label="Order details" className="min-w-0 space-y-3 rounded-lg border border-titan-border-subtle bg-titan-bg-card p-4">
-                        <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
+                    <OrderEntryDetails fields={<>
                             <OrderPoField id="order-po-number" value={poNumber} onChange={value => onPoNumberChange?.(value)} readOnly={readOnly} />
-                            <OrderJobLabelField id="order-job-label" value={jobLabel} onChange={onJobLabelChange} readOnly={readOnly} />
+                            <OrderJobLabelField id="order-job-label" value={jobLabel} onChange={onJobLabelChange} readOnly={readOnly}
+                                inputProps={{ required: !readOnly, "aria-invalid": Boolean(jobLabelError), "aria-describedby": jobLabelError ? fieldId("order-job-label-error") : undefined }}
+                                footer={jobLabelError && <p role="alert" id={fieldId("order-job-label-error")} className="text-xs text-destructive">{jobLabelError}</p>} />
                             <OrderDueDateField id="order-due-date" value={requestedDueDate} onChange={onRequestedDueDateChange} readOnly={readOnly} deadline={deadlineJson?.accepted} onDeadlineChange={onDeadlineChange ? value=>onDeadlineChange({requested:deadlineJson?.requested??null,accepted:value}) : undefined} />
                             <div className="min-w-0 space-y-1.5">
                                 <label htmlFor={fieldId("order-promised-date")} className="text-sm font-medium">Promised date</label>
                                 <Input id="order-promised-date" type="date" value={promisedDate} onChange={e => onPromisedDateChange?.(e.target.value)} readOnly={readOnly} className="h-9 min-w-0" />
                             </div>
-                        </div>
+                        </>}>
                         {onAddTag && onRemoveTag && (
                             <div className="flex items-start gap-3">
                                 <label htmlFor={fieldId("order-flags")} className="shrink-0 pt-2 text-sm font-medium">Flags</label>
@@ -279,7 +283,7 @@ export const CustomerCard = forwardRef<CustomerSelectRef, CustomerCardProps>(({
                             </div>
                         )}
                         {orderInternalNotes}
-                    </section>
+                    </OrderEntryDetails>
                     <section aria-label="Commercial and fulfillment" className="min-w-0 space-y-3 rounded-lg border border-titan-border-subtle bg-titan-bg-card p-4">
                         <div className="text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Commercial &amp; Fulfillment</div>
                         <OrderPriorityField id="order-priority" value={priority} onChange={value => onPriorityChange?.(value)} readOnly={readOnly} />

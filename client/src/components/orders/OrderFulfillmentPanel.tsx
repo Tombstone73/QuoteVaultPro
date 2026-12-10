@@ -51,6 +51,25 @@ type Customer = CustomerAddressLike & {
   id: string;
 };
 
+type FulfillmentMethod = "pickup" | "ship" | "deliver";
+
+const fulfillmentMethodLabels: Record<FulfillmentMethod, string> = { pickup: "Pickup", ship: "Ship", deliver: "Deliver" };
+
+export function OrderFulfillmentMethodField({ value, onChange, methods = ["pickup", "ship", "deliver"], disabled, compact = false }: {
+  value: FulfillmentMethod | "";
+  onChange: (method: FulfillmentMethod) => void;
+  methods?: readonly FulfillmentMethod[];
+  disabled?: boolean;
+  compact?: boolean;
+}) {
+  return <Select value={value} onValueChange={(method) => onChange(method as FulfillmentMethod)} disabled={disabled}>
+    <SelectTrigger aria-label="Fulfillment method" className={compact ? "h-8 w-[140px]" : "h-9 w-[128px]"}>
+      <SelectValue placeholder="Choose method" />
+    </SelectTrigger>
+    <SelectContent>{methods.map((method) => <SelectItem key={method} value={method}>{fulfillmentMethodLabels[method]}</SelectItem>)}</SelectContent>
+  </Select>;
+}
+
 type OrderFulfillmentPanelProps = {
   presentation?: "default" | "order-entry" | "order-detail";
   mode?: Mode;
@@ -244,11 +263,9 @@ export function OrderFulfillmentPanel({
         <div className="flex items-center justify-between">
           <CardTitle className={presentation === "order-entry" ? "text-sm font-semibold" : "text-lg font-medium"}>Fulfillment</CardTitle>
           <div className="flex items-center gap-2">
-            <Select
+            <OrderFulfillmentMethodField
               value={fulfillmentMethod}
-              onValueChange={(value) => {
-                const next = value as any;
-
+              onChange={(next) => {
                 // If switching to pickup, clear persisted fulfillment pricing
                 if (next === "pickup") {
                   setShippingDraft("");
@@ -258,16 +275,8 @@ export function OrderFulfillmentPanel({
                 onFulfillmentMethodChange?.(next);
               }}
               disabled={!canEditOrder}
-            >
-              <SelectTrigger aria-label={presentation === "order-entry" ? "Fulfillment method" : undefined} className={presentation === "order-entry" ? "h-9 w-[128px]" : "h-8 w-[140px]"}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="pickup">Pickup</SelectItem>
-                <SelectItem value="ship">Ship</SelectItem>
-                <SelectItem value="deliver">Deliver</SelectItem>
-              </SelectContent>
-            </Select>
+              compact={presentation !== "order-entry"}
+            />
             {!isQuoteMode && fulfillmentStatus && (
               <FulfillmentStatusBadge status={fulfillmentStatus as any} />
             )}

@@ -9,6 +9,24 @@ type OrderEntryWorkspaceProps = {
     actions: ReactNode;
 };
 
+export function OrderEntryDetails({ fields, children }: { fields: ReactNode; children?: ReactNode }) {
+    return <section aria-label="Order details" className="min-w-0 space-y-3 rounded-lg border border-titan-border-subtle bg-titan-bg-card p-4">
+        <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">{fields}</div>
+        {children}
+    </section>;
+}
+
+export function OrderEntryLineHeading({ children, actions }: { children?: ReactNode; actions?: ReactNode }) {
+    return <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2"><h2 className="text-sm font-semibold text-foreground">Line Items</h2>{children}</div>
+        {actions}
+    </div>;
+}
+
+export function OrderEntrySubtotal({ amount, label = "Subtotal" }: { amount: number; label?: string }) {
+    return <div className="flex justify-between gap-2 text-sm"><span className="text-muted-foreground">{label}</span><span className="font-mono font-medium">${amount.toFixed(2)}</span></div>;
+}
+
 /** Creation follows the saved Order: identity, full-width lines, then utility sections. */
 export function OrderEntryWorkspace({ identity, lineItems, fulfillment, summary, actions }: OrderEntryWorkspaceProps) {
     const fieldId = useWorkspaceFieldId();

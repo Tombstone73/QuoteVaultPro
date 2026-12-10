@@ -56,6 +56,7 @@ import { useQuoteEditorState } from "./useQuoteEditorState";
 import type { QuoteDuplicateMode } from "./useQuoteEditorState";
 import { QuoteHeader } from "./components/QuoteHeader";
 import { CustomerCard, type CustomerCardRef } from "./components/CustomerCard";
+import { useWorkspaceFieldId } from "@/contexts/WorkspaceContext";
 import { LineItemsSection } from "./components/LineItemsSection";
 import { SummaryCard } from "./components/SummaryCard";
 import { OrderEntryWorkspace } from "./components/OrderEntryWorkspace";
@@ -139,6 +140,8 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
         setDraftShipToData({});
     }, [state.quoteId]);
     const [createOrderSubmitting, setCreateOrderSubmitting] = useState(false);
+    const [showOrderJobLabelError, setShowOrderJobLabelError] = useState(false);
+    const workspaceFieldId = useWorkspaceFieldId();
     const [recoveringOrderCreate, setRecoveringOrderCreate] = useState(false);
     const [orderRouteAfterSave, setOrderRouteAfterSave] = useState<"save_only" | "route_eligible" | null>(null);
     const [recipientFallbackOpen, setRecipientFallbackOpen] = useState(false);
@@ -979,6 +982,11 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
     const handleCreateOrder = async () => {
         const guard = createOrderSubmitGuardRef.current;
         const recovering = !!guard.submission;
+        if (!recovering && !state.jobLabel.trim()) {
+            setShowOrderJobLabelError(true);
+            document.getElementById(workspaceFieldId("order-job-label"))?.focus();
+            return;
+        }
         const carrier = state.deliveryMethod === "ship" ? preferredCarrier : null;
         if (!recovering && carrier === "Other") {
             toast({ title: "Enter the carrier name", variant: "destructive" });
@@ -1279,6 +1287,7 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
             detailInternalNotes={isQuoteDetail ? <details className="group rounded-md border border-border/60 bg-muted/20" data-testid="quote-internal-notes"><summary className="cursor-pointer px-3 py-2 text-sm font-medium">Internal Notes{state.quoteNotes.trim() ? ` · ${state.quoteNotes.trim().slice(0, 60)}` : ""}</summary><div className="border-t border-border/50 p-3"><Textarea id={workspace.fieldId("quote-job-notes")} placeholder="Visible to internal staff only" value={state.quoteNotes} onChange={e => state.handlers.setQuoteNotes(e.target.value)} readOnly={readOnly} rows={3} className="min-h-[80px]" /></div></details> : undefined}
             detailFulfillmentControl={isQuoteDetail ? <Select value={state.deliveryMethod} onValueChange={value => saveFulfillmentMethod(value as "pickup" | "ship" | "deliver")} disabled={readOnly}><SelectTrigger className="h-9 min-w-0" aria-label="Quote fulfillment method"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="pickup">Pickup</SelectItem><SelectItem value="ship">Ship</SelectItem><SelectItem value="deliver">Deliver</SelectItem></SelectContent></Select> : undefined}
             jobLabel={state.jobLabel}
+            jobLabelError={createTarget === "order" && showOrderJobLabelError && !state.jobLabel.trim() ? "Enter a Job Label before creating the order." : undefined}
             requestedDueDate={state.requestedDueDate}
             deadlineJson={state.deadlineJson}
             onDeadlineChange={state.handlers.setDeadlineJson}

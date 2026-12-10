@@ -38,6 +38,7 @@ import { formatLineItemMeasurementLabel } from "@shared/lineItemPresentation";
 import { deriveVisibleLineItemPriceDisplay } from "@/components/orders/lineItemPricingDisplay";
 import { LineItemCard } from "@/components/line-items/LineItemCard";
 import { OrderProductPicker } from "./OrderProductPicker";
+import { OrderEntryLineHeading } from "./OrderEntryWorkspace";
 import { DetailLineItemsCard, DetailLineItemsContent, DetailLineItemsHeader, DetailLineItemsHeadingRow } from "@/components/orders/DetailSurface";
 import { useOrgPreferences } from "@/hooks/useOrgPreferences";
 import {
@@ -1238,17 +1239,17 @@ export function LineItemsSection({
   return (
     <DetailLineItemsCard detail={detailPresentation} className={createTarget === "order" ? "min-w-0 rounded-lg border border-border/60 bg-card shadow-sm" : "rounded-lg border border-border/40 bg-card/50"}>
       <DetailLineItemsHeader detail={detailPresentation} className={createTarget === "order" ? "rounded-t-lg border-b border-border/60 bg-card px-4 py-3" : "px-4 py-2.5 border-b border-border/40"}>
-        <DetailLineItemsHeadingRow detail={detailPresentation} className={createTarget === "order" ? "flex flex-wrap items-center justify-between gap-2" : "flex items-center gap-2"}>
-          {detailPresentation ? <div className="min-w-0"><div className="text-sm font-semibold">Line Items</div><div className="text-xs text-muted-foreground">{count} {count === 1 ? "item" : "items"}</div></div> : createTarget === "order" && (
-            <h2 className="text-sm font-semibold text-foreground">Line Items</h2>
-          )}
+        {createTarget === "order" ? <OrderEntryLineHeading actions={!readOnly && renderProductPicker(true)}>
+          <Badge variant="outline" className="border-border/60 text-xs">{count} {count === 1 ? 'item' : 'items'}</Badge>
+        </OrderEntryLineHeading> : <DetailLineItemsHeadingRow detail={detailPresentation} className="flex items-center gap-2">
+          {detailPresentation && <div className="min-w-0"><div className="text-sm font-semibold">Line Items</div><div className="text-xs text-muted-foreground">{count} {count === 1 ? "item" : "items"}</div></div>}
           <div className="flex items-center gap-2">
             {!detailPresentation && <Badge variant="outline" className="border-border/60 text-xs">
               {count} {count === 1 ? 'item' : 'items'}
             </Badge>}
-            {(createTarget === "order" || detailPresentation) && !readOnly && renderProductPicker(true)}
+            {detailPresentation && !readOnly && renderProductPicker(true)}
           </div>
-        </DetailLineItemsHeadingRow>
+        </DetailLineItemsHeadingRow>}
       </DetailLineItemsHeader>
 
       <DetailLineItemsContent detail={detailPresentation} className={createTarget === "order" ? "p-3 sm:p-4" : "px-4 py-3"}>

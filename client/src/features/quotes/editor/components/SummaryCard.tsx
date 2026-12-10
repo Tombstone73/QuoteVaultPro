@@ -22,6 +22,7 @@ import type { CustomerWithContacts } from "@/components/CustomerSelect";
 import type { AfterSaveNavigation } from "@/hooks/useUserPreferences";
 import { getQuotePreviewEligibility, getQuoteSendEligibility } from "../quoteActionEligibility";
 import { OrderCreateActions } from "./OrderCreateActions";
+import { OrderEntrySubtotal } from "./OrderEntryWorkspace";
 import { DetailTotalsCard } from "@/components/orders/DetailSurface";
 import { OrderDiscountInput } from "./OrderDiscountInput";
 
@@ -226,10 +227,10 @@ export function SummaryCard({
                     </div>
                 )}
 
-                <div className="flex justify-between text-sm">
+                {presentation === "order" ? <OrderEntrySubtotal amount={subtotal} /> : <div className="flex justify-between text-sm">
                     <span className="text-muted-foreground">Subtotal</span>
                     <span className={presentation === "detail" ? "tabular-nums" : "font-mono font-medium"}>${subtotal.toFixed(2)}</span>
-                </div>
+                </div>}
 
                 <div className="flex items-center justify-between text-sm">
                     <span className="text-muted-foreground">Discount</span>
