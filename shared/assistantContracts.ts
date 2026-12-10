@@ -291,6 +291,17 @@ export const assistantSourceLinkSchema = z.object({
 }).strict();
 export type AssistantSourceLink = z.infer<typeof assistantSourceLinkSchema>;
 
+// Public pages are separate from tenant record links and their access checks.
+export const assistantPublicPageSourceSchema = z.object({
+  label: z.string().trim().min(1).max(160),
+  href: z.string().url().max(2000).refine(value => {
+    try {
+      const url = new URL(value);
+      return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password;
+    } catch { return false; }
+  }),
+}).strict();
+
 export const assistantInvoiceFilterTotalResultSchema = z.object({
   scope: z.enum(["named_filter", "current_filtered", "current_page", "selected_rows"]),
   filterLabel: z.string().min(1).max(120),
@@ -1000,6 +1011,10 @@ const assistantStage1StructuredCardSchema = z.discriminatedUnion("kind", [
     kind: z.literal("source"),
     title: z.string().trim().min(1).max(160),
     sources: z.array(assistantSourceLinkSchema).min(1).max(10),
+  }).strict(),
+  z.object({
+    kind: z.literal("public_web_sources"),
+    sources: z.array(assistantPublicPageSourceSchema).min(1).max(10),
   }).strict(),
   z.object({
     kind: z.literal("tool_status"),

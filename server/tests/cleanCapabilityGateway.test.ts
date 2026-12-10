@@ -139,7 +139,7 @@ test('exclusions are not dispatch addresses; old attachments are not active evid
   expect(await call('application.dispatch', { operation: 'attachments.inspect', arguments: { attachmentId: 'replaced-document' } })).toMatchObject({ status: 'rejected' });
 });
 
-test('public reader is offered only for staff-supplied links and refuses unrelated destinations', async () => {
+test('a staff-supplied public link exposes the reader and unrelated destinations are refused', async () => {
   const gate = createCleanCapabilityGateway({vision:false});
   const staff = {...context,staffSuppliedUrls:['https://catalog.example/item']};
   expect(gate.catalog(staff).map(tool=>tool.name)).toContain('web.open');

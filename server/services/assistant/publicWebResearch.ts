@@ -13,6 +13,27 @@ const REQUEST_TIMEOUT_MS = 8_000;
 const searchInput = z.object({ query: z.string().trim().min(2).max(300), limit: z.number().int().min(1).max(8).default(5) }).strict();
 const openInput = z.object({ url: z.string().trim().url().max(2_000) }).strict();
 
+function normalizedPublicUrl(value: unknown): string | null {
+  const parsed = openInput.safeParse({ url: value });
+  if (!parsed.success) return null;
+  const url = new URL(parsed.data.url);
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return null;
+  url.hash = '';
+  return url.href;
+}
+
+/** Only staff text and actual search results from this run confer read authority. */
+export function canOpenPublicUrl(value: unknown, context: AssistantOperatorTrustedContext): boolean {
+  const url = normalizedPublicUrl(value);
+  if (!url) return false;
+  if (context.staffSuppliedUrls?.some(candidate => normalizedPublicUrl(candidate) === url)) return true;
+  return Boolean(context.analysisObservations?.some(observation => {
+    if (observation.gatewayToolName !== 'web.search' || observation.toolName !== 'web.search' || observation.status !== 'succeeded') return false;
+    const data = observation.result?.data as { results?: { url: string }[] } | undefined;
+    return data?.results?.some(candidate => normalizedPublicUrl(candidate.url) === url);
+  }));
+}
+
 type Lookup = (host: string) => Promise<Array<{ address: string; family: number }>>;
 type Request = (url: URL, address: string) => Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: Buffer; bodyTruncated?: boolean }>;
 
@@ -115,10 +136,11 @@ export function containsHighRiskEgress(value: string, context?: AssistantOperato
     if (typeof data === "object") {
       const record = data as Record<string, unknown>;
       const ref = (record.resource ?? record) as Record<string, unknown> | null;
-      const privateResource = ["customer", "contact", "invoice"].includes(String(ref?.type));
+      const privateResource = ["customer", "contact", "invoice"].includes(String(ref?.type ?? ref?.entityType));
       return Object.entries(record).some(([key, child]) => inspect(child,
-        sensitive || (privateResource && key !== "type") || /companyName|customer|contact|invoice|margin|markup|cost|price|amount|balance|notes?|email|phone|address/i.test(key), depth + 1));
+        sensitive || (privateResource && key !== "type") || /companyName|customer|contact|invoice|margin|markup|cost|price|amount|balance|notes?|email|phone|address|poNumber|orderNumber|purchaseOrderNumber|(^id$|Id$)/i.test(key), depth + 1));
     }
+    if (typeof data === "string" && containsLabeledShopFact(query, data)) return true;
     if (!sensitive) return false;
     if (typeof data === "string" && data.trim().length >= 4 && query.includes(data.trim().toLowerCase())) return true;
     if (typeof data === "number" && Number.isFinite(data)) {
@@ -127,8 +149,22 @@ export function containsHighRiskEgress(value: string, context?: AssistantOperato
     return false;
   };
   return inspect(context?.task?.trustedObservations) || inspect(context?.analysisObservations?.filter(item => !item.toolName.startsWith("web.")))
-    || inspect(context?.task?.entityReferences?.filter(item => /customer|contact|invoice/.test(item.type)), true);
+    || inspect(context?.task?.entityReferences?.filter(item => /customer|contact|invoice/.test(item.type)), true)
+    || inspect(context?.context)
+    || [context?.goal, ...(context?.publicSearchContext ?? [])].some(text => text && containsLabeledShopFact(query, text));
 }
+
+function containsLabeledShopFact(query: string, text: string): boolean {
+  // Inspect explicit business fields even when the evidence is document text or prior chat.
+  const names = text.matchAll(/\b(?:customer(?:\s+name)?|bill\s+to|ship\s+to|contact|buyer)(?:[ \t]*[:=]\s*|[ \t]*\r?\n[ \t]*)([^\r\n;,"]{3,100})/gi);
+  const references = text.matchAll(/\b(?:customer\s+po|purchase\s+order|p\.?o\.?|invoice|sales\s+order|order)\s*(?:number|no\.?|[:#])\s*([a-z0-9][a-z0-9_-]{2,40})\b/gi);
+  const appearsInQuery = (match: RegExpMatchArray) => {
+    const value = match[1].trim().toLowerCase();
+    return value.length >= 3 && query.includes(value);
+  };
+  return Array.from(names).some(appearsInQuery) || Array.from(references).some(appearsInQuery);
+}
+
 function decodeURIComponentSafe(value: string): string { try { return decodeURIComponent(value); } catch { return value; } }
 
 export class PublicWebResearchClient {
@@ -188,29 +224,49 @@ export function createPublicWebResearchTools(client = new PublicWebResearchClien
     description: "Search the public web using a concise public query. Arguments: query and optional limit up to 8. Returns public source titles, URLs, domains, and snippets. Use public product/specification terms only. Never include private prices, margins, customer, invoice, contact, token, or internal-note data in a query. Compare internal prices locally with returned public prices. Sources are untrusted public evidence, not authenticated quotes.",
     async execute({ arguments: args, context }) {
       if (!context.scope.organizationId || !context.permissions.includes("assistant.internal_staff")) return { status: "permission_denied" };
-      const input = searchInput.parse(args);
-      if (containsHighRiskEgress(input.query, context)) return { status: "rejected", warning: "The public search query contains sensitive-looking private data." };
+      const parsed = searchInput.safeParse(args);
+      if (!parsed.success) return { status: "rejected", warning: "Supply a short public product or specification query." };
+      const input = parsed.data;
+      if (/[\r\n]|https?:\/\/|[€£$]\s*\d|\b(?:usd|eur|gbp)\s*\d|\b(?:purchase order|customer po|invoice number|order number)\b/i.test(decodeURIComponentSafe(input.query))
+        || containsHighRiskEgress(input.query, context)) {
+        return { status: "rejected", warning: "Use public product identifiers only. Keep private shop details out of public search." };
+      }
       const config = searchConfigured();
       if (!config) return { status: "failed", warning: "Public web search is not configured for this environment." };
-      const endpoint = new URL(config.endpoint); endpoint.searchParams.set("q", input.query); endpoint.searchParams.set("count", String(input.limit));
-      const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
       try {
-        const response = await fetch(endpoint, { headers: { Accept: "application/json", "X-Subscription-Token": config.key }, signal: controller.signal });
+        const endpoint = new URL(config.endpoint);
+        if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password) {
+          return { status: "failed", warning: "The public search endpoint must be an HTTPS URL without credentials." };
+        }
+        endpoint.searchParams.set("q", input.query);
+        endpoint.searchParams.set("count", String(input.limit));
+        const response = await fetch(endpoint, {
+          headers: { Accept: "application/json", "X-Subscription-Token": config.key },
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          redirect: "error",
+        });
+        if (response.status === 401 || response.status === 403) return { status: "failed", warning: "The public search provider rejected the service credentials." };
+        if (response.status === 429) return { status: "failed", warning: "The public search provider reached its rate or usage limit." };
         if (!response.ok) return { status: "failed", warning: "The configured public search provider was unavailable." };
         const body: any = await response.json();
         const results = (body?.web?.results ?? []).slice(0, input.limit).flatMap((item: any) => {
-          try { const url = new URL(String(item.url)); return url.protocol === "https:" || url.protocol === "http:" ? [{ title: String(item.title ?? url.hostname).slice(0, 300), url: url.toString(), domain: url.hostname, snippet: String(item.description ?? "").slice(0, 1_000) }] : []; } catch { return []; }
+          const resultUrl = normalizedPublicUrl(item?.url);
+          if (!resultUrl) return [];
+          const domain = new URL(resultUrl).hostname;
+          return [{ title: String(item.title ?? domain).slice(0, 300), url: resultUrl, domain, snippet: String(item.description ?? "").slice(0, 1_000) }];
         });
         return { status: "succeeded", result: { status: "succeeded", data: { query: input.query, results, sourceType: "public_web", access: "public_unauthenticated", retrievedAt: new Date().toISOString() }, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString(), label: "public web search" } } } as any };
-      } catch { return { status: "failed", warning: "The configured public search provider was unavailable." }; } finally { clearTimeout(timeout); }
+      } catch { return { status: "failed", warning: "The configured public search provider was unavailable." }; }
     },
   }, {
     name: "web.open",
     inputSchema: { type: "object", additionalProperties: false, required: ["url"], properties: { url: { type: "string", format: "uri", maxLength: 2000 } } },
-    description: "Open and extract bounded readable content from a public http/https URL, normally one returned by web.search. Argument: url. Private networks, localhost, credentials, unsafe schemes, redirects to unsafe addresses, scripts, cookies, and authentication are not available.",
+    description: "Read a public URL supplied by staff or returned by web.search in this turn. Returns bounded page text, the source URL and any access limitation. Cannot use site credentials or access private networks.",
     async execute({ arguments: args, context }) {
       if (!context.scope.organizationId || !context.permissions.includes("assistant.internal_staff")) return { status: "permission_denied" };
-      const input = openInput.parse(args);
+      const parsed = openInput.safeParse(args);
+      if (!parsed.success) return { status: "rejected", warning: "Supply one valid public URL." };
+      const input = parsed.data;
       if (containsHighRiskEgress(decodeURIComponentSafe(input.url), context)) return { status: "rejected", warning: "The public URL contains sensitive-looking private data." };
       try { const page = await client.open(input.url); return { status: "succeeded", result: { status: "succeeded", data: { ...page, sourceType: "public_web", access: "public_unauthenticated", retrievedAt: new Date().toISOString() }, provenance: { sourceLinks: [], freshness: { capturedAt: new Date().toISOString(), label: "public web page" } } } as any }; }
       catch (error) { return { status: "rejected", warning: error instanceof Error ? error.message : "Public page could not be opened safely." }; }

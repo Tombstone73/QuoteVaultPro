@@ -7,10 +7,13 @@ import { makeNativeOperationCard } from './execution/nativeOperationReview';
 import { releasedObservation } from './operatorAnalysisWorkspace';
 import { documentImages, type WithDocumentImages } from '../ai/documentImages';
 
-import { createPublicWebResearchTools } from './publicWebResearch';
+import { canOpenPublicUrl, createPublicWebResearchTools, isPublicWebResearchConfigured } from './publicWebResearch';
 
-const openPage = createPublicWebResearchTools().find(tool => tool.name === 'web.open')!;
-const openDescriptor = {name:openPage.name, description:'Read a public URL supplied by staff. Returns bounded unauthenticated page content or the specific access limitation.', inputSchema:openPage.inputSchema};
+const publicWebTools = createPublicWebResearchTools();
+function canResearch(context?: AssistantOperatorTrustedContext): context is AssistantOperatorTrustedContext {
+  return Boolean(context?.scope.organizationId && context.scope.userId && context.scope.userId === context.actor.userId
+    && context.permissions.includes('assistant.internal_staff') && !context.readOnly);
+}
 const name = z.string().min(1).max(120);
 const discover = z.object({ query: z.string().max(120).optional(), offset: z.number().int().min(0).max(10000).optional(), limit: z.number().int().min(1).max(30).optional() }).strict();
 const inspect = z.object({ operation: name }).strict();
@@ -56,17 +59,23 @@ export function createCleanCapabilityGateway(options: {
     listAuthorized,
     initialCatalog: async context => context.scope.userId === context.actor.userId && context.permissions.includes('assistant.internal_staff') && options.staffOperations
       ? options.staffOperations.modelCatalog(staffActor(context)) : [],
-    catalog: context => context?.staffSuppliedUrls?.length && !context.readOnly && context.actor.userId === context.scope.userId && context.permissions.includes('assistant.internal_staff')
-      ? [...doors, openDescriptor] : doors,
+    catalog(context) {
+      if (!canResearch(context)) return doors;
+      const web = isPublicWebResearchConfigured() ? publicWebTools
+        : context.staffSuppliedUrls?.length ? publicWebTools.filter(tool => tool.name === 'web.open') : [];
+      return [...doors, ...web.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))];
+    },
     async execute({ toolName, arguments: args, context }) {
       const rejected = { toolName, status: 'rejected' as const, warning: 'The operation is unavailable or the gateway arguments are invalid.' };
       const success = (data: Record<string, unknown>) => ({ toolName, status: 'succeeded' as const, result: { status: 'succeeded' as const, data } });
       if (!context.scope.userId || context.actor.userId !== context.scope.userId || !context.permissions.includes('assistant.internal_staff')) return { toolName, status: 'permission_denied' };
-      if (toolName === openPage.name) {
-        if (context.readOnly || typeof args.url !== 'string' || !context.staffSuppliedUrls?.includes(args.url)) {
-          return {toolName,status:'rejected',warning:'Only a public URL supplied by staff in this conversation can be opened.'};
+      const publicTool = publicWebTools.find(tool => tool.name === toolName);
+      if (publicTool) {
+        if (!canResearch(context)) return rejected;
+        if (toolName === 'web.open' && !canOpenPublicUrl(args.url, context)) {
+          return { toolName, status: 'rejected', warning: 'Use a public link supplied by staff or returned by a successful search in this turn.' };
         }
-        return {toolName, ...await openPage.execute({arguments:args, context})};
+        return { toolName, ...await publicTool.execute({ arguments: args, context }) };
       }
       const staff = options.staffOperations;
       const actor = { ...staffActor(context), documentVision: options.vision };

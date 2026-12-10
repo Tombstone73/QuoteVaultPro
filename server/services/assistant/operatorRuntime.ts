@@ -147,6 +147,8 @@ export interface AssistantOperatorToolExecutor {
 
 export interface AssistantOperatorTrustedContext {
   staffSuppliedUrls?: readonly string[];
+  /** Recent PH conversation text for the egress check. Never sent to the search provider. */
+  publicSearchContext?: readonly string[];
   readOnly?: boolean;
   priorReplyUnavailable?: boolean;
   activeAttachmentIds?: readonly string[];

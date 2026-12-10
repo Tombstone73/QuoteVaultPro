@@ -1359,6 +1359,121 @@ test('ordinary material review retains the confirmation after cancellation and r
   }
 });
 
+test('ordinary public URL research separates Grimco confirmation evidence from the public family page', async () => {
+  const url = await conversation();
+  const root = await mkdtemp(path.join(tmpdir(), 'ph-public-product-'));
+  const originalRoot = process.env.FILE_STORAGE_ROOT;
+  process.env.FILE_STORAGE_ROOT = root;
+  const productUrl = 'https://www.grimco.com/catalog/products/briteline7030precisionperf';
+  const pageText = 'Briteline Precision Perf family. Available widths: 54 and 60 inches. Perforation pattern: 70/30.';
+  const readPage = jest.spyOn(PublicWebResearchClient.prototype, 'open')
+    .mockResolvedValueOnce({url:productUrl, domain:'www.grimco.com', title:'Briteline Precision Perf', contentType:'text/html', text:pageText, truncated:false, redirects:0})
+    .mockRejectedValueOnce(new Error('Public page denied unauthenticated access (HTTP 403).'));
+  try {
+    const [local] = await db.insert(s.storageProviderConfigs).values({organizationId:org, providerType:'local_filesystem', role:'canonical', displayName:'Public research fixture', status:'validated',configJson:{}}).returning();
+    await db.insert(s.organizationStorageProfiles).values({organizationId:org, mode:'titan_managed', status:'active', primaryProviderConfigId:local.id,intakeProviderConfigId:local.id})
+      .onConflictDoUpdate({target:s.organizationStorageProfiles.organizationId,set:{primaryProviderConfigId:local.id,intakeProviderConfigId:local.id}});
+    const pdf = await PDFDocument.create();
+    pdf.addPage().drawText('Vendor order confirmation\nSKU BL-PP541507030\n54 in x 150 ft\n2 rolls @ $238 each', {x:40,y:700,size:12});
+    const file = await request(app).post(url+'/attachments').set(signed()).attach('file',Buffer.from(await pdf.save()),{filename:'Fixture confirmation.pdf',contentType:'application/pdf'}).expect(201);
+    const attachmentId = file.body.data.id;
+    decide = async ({observations,toolCatalog,activeAttachmentIds}) => {
+      expect(activeAttachmentIds).toEqual([attachmentId]);
+      if (observations.length === 0) return dispatch('attachments.inspect',{attachmentId});
+      if (observations.length === 1) {
+        expect(JSON.stringify(observations[0].result?.data)).toContain('BL-PP541507030');
+        expect(JSON.stringify(observations[0].result?.data)).toContain('54 in x 150 ft');
+        expect(JSON.stringify(observations[0].result?.data)).toContain('$238');
+        expect(toolCatalog.some(tool => tool.name === 'web.open')).toBe(true);
+        return {kind:'call_tools',calls:[{toolName:'web.open',arguments:{url:productUrl}}]};
+      }
+      expect(observations[1].result?.data).toMatchObject({url:productUrl,text:pageText});
+      expect(JSON.stringify(observations[1].result?.data)).not.toMatch(/\$238|150 ft|BL-PP541507030/);
+      return {kind:'complete',response:'The public family page lists 54- and 60-inch widths and a 70/30 pattern. The confirmation identifies BL-PP541507030 as a 54 in × 150 ft roll at $238 each. The public page did not verify that SKU or price.'};
+    };
+    const turn = await request(app).post(url+'/turns').set(signed()).send({context, message:'What roll sizes and specifications are listed? '+productUrl,attachmentIds:[attachmentId],clientRequestId:randomUUID()}).expect(201);
+    expect(turn.body.data.message).toMatchObject({content:expect.stringContaining('54 in × 150 ft roll at $238 each'),structuredCards:[{kind:'public_web_sources',sources:[{label:'Briteline Precision Perf',href:productUrl}]}]});
+    const reloaded = await request(app).get(url).set(signed()).expect(200);
+    expect(reloaded.body.data.messages.at(-1).structuredCards).toEqual(turn.body.data.message.structuredCards);
+    decide = async ({observations}) => {
+      if (!observations.length) return {kind:'call_tools',calls:[{toolName:'web.open',arguments:{url:productUrl}}]};
+      expect(observations[0]).toMatchObject({toolName:'web.open',status:'rejected',warning:expect.stringContaining('403')});
+      return {kind:'complete',response:'Grimco denied unauthenticated access. The confirmation remains the source for the 54 in × 150 ft roll and $238 purchase cost.'};
+    };
+    const blocked = await request(app).post(url+'/turns').set(signed()).send({context,message:'Can you verify those specifications at the public link?',clientRequestId:randomUUID()}).expect(201);
+    expect(blocked.body.data.message).toMatchObject({content:expect.stringContaining('denied unauthenticated access'),structuredCards:[]});
+    expect(readPage).toHaveBeenCalledTimes(2);
+    expect(await db.select({id:s.aiExecutionPlans.id}).from(s.aiExecutionPlans).where(eq(s.aiExecutionPlans.conversationId,url.split('/').pop()!))).toHaveLength(0);
+  } finally {
+    readPage.mockRestore();
+    if (originalRoot===undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT = originalRoot;
+    await rm(root,{recursive:true,force:true});
+  }
+});
+
+test('ordinary no-URL research finds and reads a public source without sending private order context or writing a proposal', async () => {
+  const url = await conversation();
+  const manufacturerPage = 'https://manufacturer.example/products/hx-17';
+  const terms = 'Aster HX-17 reflective film specifications';
+  const privateName = 'Fixture Confidential Signs';
+  const privateReference = 'SHOP-PO-45621';
+  const privatePrice = '$251.37';
+  const privateId = randomUUID();
+  const initialPrompt = 'Customer: '+privateName+'\nPO: '+privateReference+'\nOrder record ID: '+privateId+'\nNegotiated price: '+privatePrice+'\nMaterial: Aster HX-17 reflective film.';
+  const tables = async () => ({
+    materials: await db.$count(s.materials,eq(s.materials.organizationId,org)),
+    orders: await db.$count(s.orders,eq(s.orders.organizationId,org)),
+    plans: await db.$count(s.aiExecutionPlans,eq(s.aiExecutionPlans.conversationId,url.split('/').pop()!)),
+  });
+  const before = await tables();
+  decide = async () => ({kind:'complete',response:'I have the order context.'});
+  await request(app).post(url+'/turns').set(signed()).send({context,message:initialPrompt,clientRequestId:randomUUID()}).expect(201);
+  const originalKey = process.env.PUBLIC_WEB_SEARCH_API_KEY;
+  process.env.PUBLIC_WEB_SEARCH_API_KEY = 'fixture-key';
+  const search = jest.spyOn(globalThis,'fetch').mockResolvedValue(new Response(JSON.stringify({web:{results:[{
+    title:'Aster HX-17 technical information',url:manufacturerPage,description:'Aster reflective product range. See the product page for specifications.',
+  }]}}),{status:200}));
+  const pageText = 'HX-17 is a 4-mil reflective film sold in 24-in rolls. Published service life: three years.';
+  const readPage = jest.spyOn(PublicWebResearchClient.prototype,'open').mockResolvedValue({
+    url:manufacturerPage,title:'Aster HX-17 technical information',domain:'manufacturer.example',contentType:'text/html',text:pageText,truncated:false,redirects:0,
+  });
+  const callWeb = (toolName:string,args:Record<string,unknown>) => ({kind:'call_tools',calls:[{toolName,arguments:args}]});
+  try {
+    decide = async ({toolCatalog,observations,conversationMessages}) => {
+      expect(conversationMessages).toContainEqual(expect.objectContaining({role:'user',content:initialPrompt}));
+      switch (observations.length) {
+        case 0:
+          expect(toolCatalog.map(tool => tool.name)).toEqual(expect.arrayContaining(['web.search','web.open']));
+          return callWeb('web.open',{url:manufacturerPage});
+        case 1:
+          expect(observations[0]).toMatchObject({status:'rejected'});
+          return {kind:'call_tools',calls:[privateName,privateReference,privatePrice,privateId].map(query=>({toolName:'web.search',arguments:{query}}))};
+        case 5:
+          expect(observations.slice(1).map(observation=>observation.status)).toEqual(['rejected','rejected','rejected','rejected']);
+          return callWeb('web.search',{query:terms});
+        case 6:
+          expect(observations[5].result?.data).toMatchObject({results:[{url:manufacturerPage}]});
+          expect(JSON.stringify(observations[5].result?.data)).not.toContain('4-mil');
+          return callWeb('web.open',{url:manufacturerPage});
+        default:
+          expect(observations[6].result?.data).toMatchObject({url:manufacturerPage,text:pageText});
+          return {kind:'complete',response:'Aster lists HX-17 as a 4-mil film in 24-in rolls with a three-year service life. The page does not state a roll length.'};
+      }
+    };
+    const result = await request(app).post(url+'/turns').set(signed()).send({context,message:'Find the manufacturer or vendor specs for this material.',clientRequestId:randomUUID()}).expect(201);
+    expect(result.body.data.message).toMatchObject({content:expect.stringContaining('4-mil film in 24-in rolls with a three-year service life'),
+      structuredCards:[{kind:'public_web_sources',sources:[{label:'Aster HX-17 technical information',href:manufacturerPage}]}]});
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(new URL(String(search.mock.calls[0][0])).searchParams.get('q')).toBe(terms);
+    expect(readPage.mock.calls).toEqual([[manufacturerPage]]);
+    expect(await tables()).toEqual(before);
+  } finally {
+    search.mockRestore();
+    readPage.mockRestore();
+    if (originalKey===undefined) delete process.env.PUBLIC_WEB_SEARCH_API_KEY; else process.env.PUBLIC_WEB_SEARCH_API_KEY=originalKey;
+  }
+});
+
 test('quote pencil headings use one scoped composer review for eight stable lines', async () => {
   const { registerQuoteRoutes } = await import('../routes/quotes.routes');
   registerQuoteRoutes(app, guards);

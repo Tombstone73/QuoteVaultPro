@@ -4,7 +4,7 @@ import { PassThrough } from "node:stream";
 
 const httpsRequest = jest.fn();
 jest.unstable_mockModule("node:https", () => ({ request: httpsRequest }));
-const { PublicWebResearchClient, createPublicWebResearchTools, containsHighRiskEgress, pinnedPublicLookup, availablePublicWebResearchTools } = await import("../services/assistant/publicWebResearch");
+const { PublicWebResearchClient, createPublicWebResearchTools, canOpenPublicUrl, containsHighRiskEgress, pinnedPublicLookup, availablePublicWebResearchTools } = await import("../services/assistant/publicWebResearch");
 
 const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 const context: any = { scope: { organizationId: "org_a", userId: "user_a" }, actor: { userId: "user_a", email: null }, permissions: ["assistant.internal_staff"], context: {}, correlationId: "c", goal: "research" };
@@ -98,6 +98,15 @@ describe("public web research boundary", () => {
 
 
 describe("research egress and source provenance", () => {
+  test("only a successful gateway search in the current turn can authorize its result URL", () => {
+    const url = 'https://example.test/film';
+    const observation = { toolName:'web.search', gatewayToolName:'web.search', status:'succeeded', result:{ data:{ results:[{url}] } } };
+    expect(canOpenPublicUrl(url, context)).toBe(false);
+    expect(canOpenPublicUrl(url, {...context, analysisObservations:[{...observation,gatewayToolName:'application.dispatch'}]})).toBe(false);
+    expect(canOpenPublicUrl(url, {...context, analysisObservations:[{...observation,status:'failed'}]})).toBe(false);
+    expect(canOpenPublicUrl(url+'#specs', {...context, analysisObservations:[observation]})).toBe(true);
+    expect(canOpenPublicUrl(url+'?other=1', {...context, analysisObservations:[observation]})).toBe(false);
+  });
   const fetchOriginal = global.fetch;
   const keyOriginal = process.env.PUBLIC_WEB_SEARCH_API_KEY;
   afterEach(() => { global.fetch = fetchOriginal; if (keyOriginal === undefined) delete process.env.PUBLIC_WEB_SEARCH_API_KEY; else process.env.PUBLIC_WEB_SEARCH_API_KEY = keyOriginal; });
@@ -131,7 +140,17 @@ describe("research egress and source provenance", () => {
     const outcome = await search.execute({ arguments: { query: "banner competitor public pricing" }, context });
     expect(outcome).toMatchObject({ status: "succeeded", result: { data: { sourceType: "public_web", access: "public_unauthenticated", retrievedAt: expect.any(String), results: [{ url: "https://example.test/pricing", title: "Public banner prices" }] } } });
     expect(String(fetchMock.mock.calls[0][0])).not.toContain("Private Company");
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ redirect: 'error' });
   });
+  test.each([{status:401, detail:'credentials'}, {status:429, detail:'usage limit'}])('describes public search provider HTTP $status without exposing its response', async ({status, detail}) => {
+    process.env.PUBLIC_WEB_SEARCH_API_KEY = 'fixture-key';
+    global.fetch = jest.fn<typeof fetch>().mockResolvedValue(new Response('private provider error body', {status}));
+    const [search] = createPublicWebResearchTools();
+    const result = await search.execute({arguments:{query:'Aster HX-17 specifications'}, context});
+    expect(result).toMatchObject({status:'failed', warning:expect.stringContaining(detail)});
+    expect(JSON.stringify(result)).not.toContain('private provider error body');
+  });
+
   test("public research still requires an authorized tenant staff context", async () => {
     for (const tool of createPublicWebResearchTools()) expect((await tool.execute({ arguments: {}, context: { ...context, permissions: [] } })).status).toBe("permission_denied");
   });

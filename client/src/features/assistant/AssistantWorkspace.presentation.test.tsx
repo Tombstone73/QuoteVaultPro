@@ -47,6 +47,19 @@ function renderSavedReply(cards: any[]) {
 
 
 describe("Assistant workspace presentation", () => {
+  test("opens a verified public citation from the collapsed Sources list", () => {
+    const href = "https://manufacturer.example/products/hx-17";
+    const { container, root } = renderSavedReply([{kind:"public_web_sources",sources:[{href,label:"Manufacturer specifications"}]}]);
+    expect(container.querySelector('a[target="_blank"]')).toBeNull();
+    const toggle = Array.from(container.querySelectorAll('button')).find(button => button.textContent === 'Sources (1)')!;
+    act(() => toggle.click());
+    const link = container.querySelector('a[target="_blank"]');
+    expect(link?.textContent).toBe('Manufacturer specifications');
+    expect(link?.getAttribute('href')).toBe(href);
+    expect(link?.getAttribute('rel')).toBe('noreferrer');
+    act(() => root.unmount());
+  });
+
   afterEach(() => document.body.innerHTML = "");
 
   test("collapses repeated source groups into one reply toggle and keeps distinct jobs", () => {

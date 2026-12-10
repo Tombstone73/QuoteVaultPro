@@ -141,10 +141,11 @@ function replySourceLinks(cards: AssistantStructuredCard[]): AssistantSourceLink
   };
   for (const card of cards) {
     if (card.kind === "source") found.push(...card.sources.map(sourceLink));
+    if (card.kind === "public_web_sources") found.push(...card.sources.map(source => ({ ...source, external: true })));
     if ("sourceLinks" in card) found.push(...card.sourceLinks.map(sourceLink));
     if ("details" in card) visitDetails(card.details, 0);
   }
-  return uniqueLinks(found).filter(link => /^\/(?![\\/])/.test(link.href));
+  return uniqueLinks(found.filter(link => link && (link.external ? /^https?:\/\//i.test(link.href) : /^\/(?![\\/])/.test(link.href))));
 }
 
 export function AssistantReplySources({ cards }: { cards: AssistantStructuredCard[] }) {
@@ -156,7 +157,7 @@ export function AssistantReplySources({ cards }: { cards: AssistantStructuredCar
   sources.forEach(source => labelCounts.set(source.label, (labelCounts.get(source.label) ?? 0) + 1));
   return <div className="text-[11px] text-muted-foreground">
     <button type="button" className="font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-expanded={expanded} aria-controls={expanded ? listId : undefined} onClick={() => setExpanded(value => !value)}>Sources ({sources.length})</button>
-    {expanded ? <ul id={listId} className="mt-1 space-y-0.5 text-xs">{sources.map(source => <li key={source.href}><a href={source.href} className="text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{source.label}{(labelCounts.get(source.label) ?? 0) > 1 ? <span className="ml-1 text-muted-foreground">{source.href}</span> : null}</a></li>)}</ul> : null}
+    {expanded ? <ul id={listId} className="mt-1 space-y-0.5 text-xs">{sources.map(source => <li key={source.href}><a href={source.href} target={source.external ? "_blank" : undefined} rel={source.external ? "noreferrer" : undefined} className="text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{source.label}{(labelCounts.get(source.label) ?? 0) > 1 ? <span className="ml-1 text-muted-foreground">{source.href}</span> : null}</a></li>)}</ul> : null}
   </div>;
 }
 
@@ -299,7 +300,7 @@ function OrderOptionSelectionCard({ card }: { card: AssistantStructuredCard }) {
   </section>;
 }
 
-type AssistantSourceLink = { href: string; label: string };
+type AssistantSourceLink = { href: string; label: string; external?: boolean };
 
 function sourceLink(value: unknown): AssistantSourceLink | null {
   if (!isRecord(value)) return null;
@@ -417,7 +418,7 @@ function ProductionReportingDetails({ details }: { details: unknown }) {
 const lookupKinds = new Set(["search_results", "customer_summary", "order_summary", "product_summary", "operational_metrics", "current_context", "production_queue_summary", "station_comparison", "attention_summary", "urgent_job_list", "order_due_summary", "completed_job_summary", "customer_product_sales", "uninvoiced_order_summary", "revenue_gap_explanation"]);
 
 function isLookupCard(card: AssistantStructuredCard) {
-  if (card.kind === "source") return true;
+  if (card.kind === "source" || card.kind === "public_web_sources") return true;
   if (card.kind === "tool_status") return card.status === "succeeded";
   if (card.kind === "notice") return card.tone === "info";
   if (card.plan || card.details?.configurableProduct) return false;
@@ -654,7 +655,7 @@ export function ResultCards({
       ? <details key={index} className="text-sm"><summary className="cursor-pointer">{card.detailSummary}</summary><p>{card.body}</p></details>
       : <p key={index} className="text-sm">{card.body}</p>;
     if (card.kind === "tool_status") return <p key={index} className="text-sm">{card.detail || `Lookup: ${card.status.replace(/_/g, " ")}`}</p>;
-    if (card.kind === "source") return null;
+    if (card.kind === "source" || card.kind === "public_web_sources") return null;
     if (diagnosticCards.includes(card) || (lookupKinds.has(card.kind) && card.toolStatus && card.toolStatus !== "succeeded")) {
       if (card.kind === "tool_warning" && card.title === "Technical diagnostic available" && card.details?.diagnosticReference && !card.toolStatus) return null;
       return <div key={index} className="text-sm"><p>{card.summary}</p></div>;

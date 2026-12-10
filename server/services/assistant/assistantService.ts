@@ -15,7 +15,7 @@ import { createCleanCapabilityGateway } from "./cleanCapabilityGateway";
 import { verifyNativeHistory, type ReviewExecutionLookup } from './nativeHistoryAuthority';
 import { nativeReviewAction, readNativeReview } from './execution/nativeOperationReview';
 import { CleanAssistantOperatorRuntime } from "./cleanOperatorRuntime";
-import { assistantTurnRequestSchema, assistantStructuredCardSchema } from "@shared/assistantContracts";
+import { assistantPublicPageSourceSchema, assistantTurnRequestSchema, assistantStructuredCardSchema } from "@shared/assistantContracts";
 import type { AssistantToolExecutionAudit } from "./orchestration";
 import { parseAssistantOperatorDecisionText, type AssistantOperatorDecisionProvider, type AssistantOperatorObservation } from "./operatorRuntime";
 import { CleanAssistantOperatorDecisionProvider } from "./operatorDecisionProvider";
@@ -527,15 +527,25 @@ export class AssistantService {
        trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context, readOnly: Boolean(selectedAttachmentId),
         priorReplyUnavailable: conversation.messages.some(message=>message.role==='assistant' && message.historyWithheld),
         correlationId, goal: request.message, activeAttachmentIds: attachmentIds, staffSuppliedUrls: Array.from(staffSuppliedUrls),
+        publicSearchContext: retainedHistory.map(message => message.content),
         task: { id: conversationId, domain: null, canonicalProductIntentProposalId: null, entityReferences: [], trustedObservations: savedReview ? [savedReview] : [] } } });
     signal?.throwIfAborted();
     const cards = run.observations.flatMap(observation => observation.presentation?.cards ?? []);
+    const publicPages = new Map<string, { label: string; href: string }>();
     for (const observation of run.observations) {
+      if (observation.toolName === 'web.open' && observation.status === 'succeeded' && publicPages.size < 10) {
+        const page = observation.result?.data as { url?: string; title?: string | null; domain?: string } | undefined;
+        const source = assistantPublicPageSourceSchema.safeParse({ href: page?.url, label: (page?.title || page?.domain || '').slice(0, 160) });
+        if (source.success) publicPages.set(source.data.href, source.data);
+      }
       const result = observation.result;
       const links = result?.provenance?.sourceLinks.slice(0,10);
       if (links?.length && !observation.presentation?.cards.length && (observation.status==='succeeded' || observation.status==='partial')) {
         cards.push({kind:'partial_result',title:observation.toolName,summary:'Sources used in this response.',sourceLinks:links});
       }
+    }
+    if (publicPages.size && cards.length < 20) {
+      cards.push({ kind: 'public_web_sources', sources: Array.from(publicPages.values()) });
     }
     const failed = run.status === "failed" || run.status === "step_limit";
     if (failed) cards.push({ kind: "tool_warning", title: "Operator did not finish", summary: run.response.slice(0, 2000), sourceLinks: [], toolStatus: "failed" });
