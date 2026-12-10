@@ -7717,15 +7717,22 @@ test("shows requested deadline and original line evidence separately and saves p
   const fixture = reviewDraft(parsed);
   const requested = { date: "2026-06-20", kind: "date_only", sourceText: "We need it on June 20" };
   Object.assign(fixture.reviewedOrderJson, { deadlineJson: { requested, accepted: null }, fulfillmentType: "shipping", shipMethod: "UPS Ground" });
-  Object.assign(fixture.reviewedLineItemsJson[0], { pricingReviewJson: { status: "mismatch", comparisonType: "unit", poPriceCents: 500, poUnitPriceCents: 500, systemUnitPriceCents: 625, systemPriceCents: 1250, differenceCents: 125, sourceEvidence: [], alternatePricingNotes: [] } });
-  const { getSavedBody } = setupParsedInboundReview({ parsed, review: fixture });
+  const pricing = { status: "mismatch", comparisonType: "unit", poPriceCents: 500, poUnitPriceCents: 500, systemUnitPriceCents: 625, systemPriceCents: 1250, differenceCents: 125, sourceEvidence: [], alternatePricingNotes: [] };
+  Object.assign(fixture.reviewedLineItemsJson[0], {
+    pbv2TreeVersionId: "tree_1",
+    optionSelectionsJson: { schemaVersion: 2, selected: { thickness: { value: "3mm_white" }, sides: { value: "single" } } },
+    pricingReviewJson: pricing,
+  });
+  const { getSavedBody } = setupParsedInboundReview({ parsed, review: fixture, pricingResponse: pricing });
   renderPage();
   await waitForCondition(() => Boolean(container.querySelector("#inbound-due-date")), "production date control");
   const productionDate = container.querySelector<HTMLInputElement>("#inbound-due-date")!;
   expect(productionDate.value).toBe("");
   expect(container.querySelector('[data-testid="inbound-requested-date"]')?.textContent).toContain("We need it on June 20");
   expect(container.querySelector('[data-testid="clean-line-item-source-excerpt"]')?.textContent).toBe("Original request: two banners");
-  expect(container.querySelector('[data-testid="inbound-inline-price-comparison"]')?.textContent).toMatch(/PO \$5\.00 \/ ea.*System \$6\.25 \/ ea.*Difference \+\$1\.25/);
+  await waitForCondition(() => /PO \$5\.00 \/ ea.*System \$6\.25 \/ ea.*Difference \+\$1\.25/.test(
+    container.querySelector('[data-testid="inbound-inline-price-comparison"]')?.textContent ?? "",
+  ), "unit-price comparison with the signed difference");
   const button = (name: string) => Array.from(container.querySelectorAll("button")).find(candidate => candidate.textContent?.trim() === name)!;
   const method = container.querySelector<HTMLSelectElement>('[aria-label="Fulfillment method"]')!;
   act(() => Simulate.change(method, { target: { value: "pickup" } } as any));

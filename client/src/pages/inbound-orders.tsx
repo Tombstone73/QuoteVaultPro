@@ -523,7 +523,7 @@ function cleanReviewIssueDestination(issue: InboundReviewIssue): CleanReadinessI
   return { label: issue.label, target, lineIndex: issue.lineIndex, reviewIssueId: issue.id, fieldPath: issue.field };
 }
 function CleanFieldIssues({ issues, id }: { issues: CleanReadinessIssue[]; id?: string }) {
-  const labels = [...new Set(issues.map(issue => issue.description ?? issue.label))];
+  const labels = Array.from(new Set(issues.map(issue => issue.description ?? issue.label)));
   if (!labels.length) return null;
   return <ul id={id} className="mt-1 space-y-0.5 break-words text-xs font-medium text-destructive">
     {labels.map(label => <li key={label}>{label}</li>)}
