@@ -629,7 +629,9 @@ function worker(provider: any) {
 }
 const uncertain=()=>inboundOrderParsedDraftSchema.parse({customer:{},order:{},lineItems:[],artwork:[],globalWarnings:[{code:'possible_revision',severity:'warning',message:'Review synthetic request'}],missingDecisions:[]});
 
-async function editablePersistenceFixture() {
+async function editablePersistenceFixture(
+  customizeParse: (draft: ReturnType<typeof inboundOrderParsedDraftSchema.parse>) => unknown = (draft) => draft,
+) {
   const [customer] = await db.insert(schema.customers).values({ organizationId: org, companyName: 'Draft concurrency QA' }).returning();
   const [product] = await db.insert(schema.products).values({ organizationId: org, name: 'Synthetic fixed print', description: 'QA', isActive: true,
     measurementMode: 'quantity_only', pricingMode: 'quantity', pricingProfileKey: 'default' }).returning();
@@ -637,9 +639,10 @@ async function editablePersistenceFixture() {
     treeJson: { schemaVersion: 2, meta: { fixedDimensions: { widthIn: 24, heightIn: 18 } }, rootNodeIds: ['sides'], nodes: { sides: { id: 'sides', kind: 'question', label: 'Sides',
       input: { type: 'select', required: true, selectionKey: 'sides' }, choices: [{ id: 'single', value: 'single', label: 'Single sided' }, { id: 'double', value: 'double', label: 'Double sided' }] } } } }).returning();
   await db.update(schema.products).set({ pbv2ActiveTreeVersionId: version.id }).where(eq(schema.products.id, product.id));
-  const parsed = inboundOrderParsedDraftSchema.parse({ customer: { companyName: customer.companyName }, order: {},
+  const baseParse = inboundOrderParsedDraftSchema.parse({ customer: { companyName: customer.companyName }, order: {},
     lineItems: [{ productName: product.name, quantity: 2, candidateProductIds: [product.id], productCandidates: [{ id: product.id, label: product.name, confidence: 99 }], optionTexts: ['double-sided'] }] });
-  await repo.createParseAttempt({ organizationId: org, inboundOrderRecordId: id, status: 'success', parsedDraft: parsed,
+  const parsed = inboundOrderParsedDraftSchema.parse(customizeParse(baseParse));
+  const parseAttempt = await repo.createParseAttempt({ organizationId: org, inboundOrderRecordId: id, status: 'success', parsedDraft: parsed,
     rawResponse: { inboundEvidenceFingerprint: (await state()).fingerprint } });
   const service = new InboundOrderService(repo);
   const initialized = await service.getReviewDraft({ ...identity(), actorUserId: user });
@@ -651,13 +654,14 @@ async function editablePersistenceFixture() {
     reviewedArtworkJson: { ...initialized.reviewedArtworkJson, status: 'to_follow' },
     missingDecisionsJson: initialized.missingDecisionsJson.map(decision => ({ ...decision, status: 'acknowledged', resolutionNote: 'Isolated staff review' })),
     reviewNotes: 'Staff corrections retained' });
-  return { service, initialized, input, parsed, customer, product, version };
+  return { service, initialized, input, parsed, parseAttempt, customer, product, version };
 }
 
 test.each(['eod', 'time'] as const)('deadline %s survives inbound save/reload, reparse, explicit reconciliation and Prepress conversion', async kind => {
   await db.update(schema.organizations).set({settings:{timezone:'America/Indiana/Indianapolis'}}).where(eq(schema.organizations.id,org));
-  const {service,input,parsed}=await editablePersistenceFixture();
   const requested={date:'2026-11-10',kind,localTime:kind==='time'?'23:30':null,timezone:null,instant:null,sourceText:'November 10, 2026, end of day / specific customer deadline'};
+  const {service,input,parsed}=await editablePersistenceFixture(draft => ({ ...draft, order: { ...draft.order, requestedDeadline: requested } }));
+  expect(input.reviewedOrderJson.deadlineJson).toEqual({ requested, accepted: null });
   const accepted={...requested,date:'2026-11-11'};
   const submission=inboundOrderReviewDraftSaveSchema.parse({...input,reviewedOrderJson:{...input.reviewedOrderJson,dueDate:accepted.date,deadlineJson:{requested,accepted}},reviewedLineItemsJson:input.reviewedLineItemsJson.map(line=>({...line,quantitySource:'staff_selected'}))});
   const saved=await service.saveReviewDraft({...identity(),actorUserId:user,draft:submission});
@@ -674,6 +678,7 @@ test.each(['eod', 'time'] as const)('deadline %s survives inbound save/reload, r
   expect(order?.deadlineJson?.requested).toMatchObject({date:'2026-11-10',kind,sourceText:requested.sourceText});
   expect(order?.deadlineJson?.accepted).toMatchObject({date:'2026-11-11',kind,timezone:'America/Indiana/Indianapolis',instant:kind==='time'?'2026-11-12T04:30:00.000Z':null});
   expect(order?.dueDate?.slice(0,10)).toBe('2026-11-11');
+  expect(order?.requestedDueDate?.slice(0,10)).toBe('2026-11-10');
   expect(order?.lineItems[0]).toMatchObject({quantity:28,totalPrice:165,workflowState:'ready_for_prepress'});
 });
 
@@ -921,31 +926,47 @@ test('ordinary New Order and inbound missing-artwork entry share the canonical h
   expect(await secondDb.select().from(schema.productionJobs).where(and(eq(schema.productionJobs.organizationId, org), eq(schema.productionJobs.lineItemId, lineId)))).toMatchObject([{ stationKey: 'prepress' }]);
 });
 
-test('concurrent create-order commands and independent process retries cannot duplicate Orders or Prepress owners', async () => {
-  const { input } = await editablePersistenceFixture();
+test('simple pickup without a PO creates exactly one Order and Prepress owner across concurrent submissions and process retries', async () => {
+  const externalReference = 'qa-email-reference-not-a-po';
+  await db.update(schema.inboundOrderRecords).set({ externalReference }).where(eq(schema.inboundOrderRecords.id, id));
+  const { input, customer, initialized } = await editablePersistenceFixture(draft => ({ ...draft, order: { ...draft.order, requestedPickup: true } }));
+  expect(initialized.reviewedOrderJson).toMatchObject({ poNumber: null, fulfillmentType: 'pickup' });
+  expect(input.reviewedOrderJson).toMatchObject({ poNumber: null, fulfillmentType: 'pickup' });
   await db.insert(schema.stations).values({ id: randomUUID(), organizationId: org, key: 'prepress', name: 'Prepress', active: true });
   const results = await Promise.all([request(bulkApp()).post(`/api/inbound-orders/${id}/create-order`).send(input), request(bulkApp(org, other)).post(`/api/inbound-orders/${id}/create-order`).send(input)]);
   expect(results.every(result => [200, 409].includes(result.status))).toBe(true);
+  const winners = results.filter(result => result.status === 200);
+  expect(winners.length).toBeGreaterThan(0);
   const retries = await Promise.all([request(bulkApp()).post(`/api/inbound-orders/${id}/create-order`).send(input), request(bulkApp(org, other)).post(`/api/inbound-orders/${id}/create-order`).send(input)]);
   expect(retries.map(result => result.status)).toEqual([200, 200]);
-  expect(retries[0].body.data.orderId).toBe(retries[1].body.data.orderId);
-  expect(await secondDb.select().from(schema.orders).where(eq(schema.orders.organizationId, org))).toHaveLength(1);
-  expect(await secondDb.select().from(schema.productionJobs).where(eq(schema.productionJobs.organizationId, org))).toHaveLength(1);
+  const orderId = winners[0].body.data.orderId;
+  winners.forEach(result => expect(result.body.data.orderId).toBe(orderId));
+  retries.forEach(result => expect(result.body.data).toMatchObject({ orderId, alreadyConverted: true }));
+  expect(await secondDb.select().from(schema.orders).where(eq(schema.orders.organizationId, org))).toMatchObject([
+    { id: orderId, customerId: customer.id, poNumber: null, shippingMethod: 'pickup', shippingMode: 'single_shipment' },
+  ]);
+  const order = await new OrdersRepository(secondDb as any).getOrderById(org, orderId);
+  expect(order?.lineItems).toMatchObject([{ quantity: 28, requiresPrepress: true, workflowState: 'ready_for_prepress' }]);
+  expect(await secondDb.select().from(schema.productionJobs).where(eq(schema.productionJobs.organizationId, org))).toMatchObject([
+    { lineItemId: order?.lineItems[0].id, stationKey: 'prepress', status: 'queued' },
+  ]);
+  expect(await other.getRecord(org, id)).toMatchObject({ createdOrderId: orderId, externalReference, status: 'submitted' });
   expect((await repo.listEvents(org, id)).filter(event => event.eventType === 'convert.completed')).toHaveLength(1);
-  const childEnv: NodeJS.ProcessEnv = { ...process.env, INBOUND_TEST_CONVERSION_CHILD: 'true', INBOUND_TEST_CONVERSION_INPUT: JSON.stringify({ ...identity(), actorUserId: user, expectedOrderId: retries[0].body.data.orderId, draft: input }) };
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, INBOUND_TEST_CONVERSION_CHILD: 'true', INBOUND_TEST_CONVERSION_INPUT: JSON.stringify({ ...identity(), actorUserId: user, expectedOrderId: orderId, draft: input }) };
   for (const key of ['DATABASE_URL', 'MIGRATION_DATABASE_URL', 'DIRECT_DATABASE_URL']) delete childEnv[key];
   const child = spawn(process.execPath, ['node_modules/jest/bin/jest.js', '--config', 'jest.inbound-postgres.config.js', '--runInBand', '--testMatch', '**/inboundConversionRestart.postgres.child.ts', '--runTestsByPath', 'server/tests/helpers/inboundConversionRestart.postgres.child.ts'], { cwd: process.cwd(), env: childEnv, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   child.stdout.on('data', chunk => { output += String(chunk); }); child.stderr.on('data', chunk => { output += String(chunk); });
   await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => { child.kill(); reject(new Error('Fresh conversion process timed out')); }, 30000);
+    // Cold Jest startup includes transpiling the service graph and verifying the migration ledger.
+    const timeout = setTimeout(() => { child.kill(); reject(new Error(`Fresh conversion process timed out: ${output.slice(-1500)}`)); }, 60000);
     child.once('error', error => { clearTimeout(timeout); reject(error); });
     child.once('close', code => { clearTimeout(timeout); code === 0 ? resolve() : reject(new Error(`Fresh conversion process failed: ${output.slice(-1500)}`)); });
   });
   expect(output).toContain('INBOUND_CONVERSION_RESTART_VERIFIED');
   expect(await secondDb.select().from(schema.orders).where(eq(schema.orders.organizationId, org))).toHaveLength(1);
   expect(await secondDb.select().from(schema.productionJobs).where(eq(schema.productionJobs.organizationId, org))).toHaveLength(1);
-});
+}, 90000);
 
 test('create-order evidence conflict reports a confirmed saved review draft, then reconciles and creates exactly one Order', async () => {
   const { input: initialInput, parsed, initialized } = await editablePersistenceFixture(); const app = bulkApp();
@@ -1214,16 +1235,51 @@ test('stale draft writers are rejected transactionally across real connections w
   await expect(service.saveReviewDraft({ organizationId: 'foreign', inboundRecordId: id, actorUserId: user, draft: input })).rejects.toThrow();
 });
 
-test('ready draft revision can reopen, save and create its canonical held Prepress Order', async () => {
+test('a ready draft reopens, persists the corrected Job Label, and rejects a stale save before conversion', async () => {
   const { service, input } = await editablePersistenceFixture();
+  const initialLabel = 'Synthetic sign run';
+  const correctedLabel = 'Synthetic spring sign run';
+  const app = bulkApp();
+  const readApp = bulkApp(org, other);
+  const url = `/api/inbound-orders/${id}/review-draft`;
   await db.insert(schema.stations).values({ id: randomUUID(), organizationId: org, key: 'prepress', name: 'Prepress', active: true });
-  await service.saveReviewDraft({ ...identity(), actorUserId: user, draft: input });
+  await request(app).put(url).send({ ...input, reviewedOrderJson: { ...input.reviewedOrderJson, jobLabel: initialLabel } }).expect(200);
   const ready = await service.markReviewDraftReady({ ...identity(), actorUserId: user });
-  const result = await service.createOrderFromReviewDraft({ ...identity(), actorUserId: user, draft: { ...input, expectedSnapshotId: ready.snapshotId } });
-  const readback = await new OrdersRepository(db).getOrderById(org, result.orderId);
+  const reopened = (await request(readApp).post(`${url}/reopen`).expect(200)).body.data;
+  expect(reopened).toMatchObject({ status: 'draft', reviewedOrderJson: { jobLabel: initialLabel } });
+  expect(reopened.snapshotId).not.toBe(ready.snapshotId);
+  const submission = { ...input, expectedSnapshotId: reopened.snapshotId,
+    reviewedOrderJson: { ...reopened.reviewedOrderJson, jobLabel: correctedLabel } };
+  const savedResponse = await request(app).put(url).send(submission);
+  expect(savedResponse.body).toMatchObject({ success: true, data: { reviewedOrderJson: { jobLabel: correctedLabel } } });
+  const saved = savedResponse.body.data;
+  const before = await other.listReviewSnapshots(org, id);
+  const stale = await request(readApp).put(url).send({ ...submission, reviewedOrderJson: reopened.reviewedOrderJson }).expect(409);
+  expect(stale.body.message).toContain('Saved draft changed');
+  expect(await other.listReviewSnapshots(org, id)).toEqual(before);
+  const reloaded = (await request(readApp).get(url).expect(200)).body.data;
+  expect(reloaded).toMatchObject({ snapshotId: saved.snapshotId, reviewedOrderJson: { jobLabel: correctedLabel } });
+  const result = await request(readApp).post(`/api/inbound-orders/${id}/create-order`)
+    .send({ ...submission, expectedSnapshotId: reloaded.snapshotId }).expect(200);
+  const orderId = result.body.data.orderId;
+  const orders = new OrdersRepository(secondDb as any);
+  const readback = await orders.getOrderById(org, orderId);
+  expect(readback?.label).toBe(correctedLabel);
   expect(readback?.lineItems[0]).toMatchObject({ quantity: 28, workflowState: 'ready_for_prepress', requiresPrepress: true });
   expect(Number(readback?.lineItems[0].totalPrice)).toBe(165);
   expect(Number(readback?.lineItems[0].width)).toBe(24); expect(Number(readback?.lineItems[0].height)).toBe(18);
+
+  // Simulate an Order persisted before the create-time Job Label requirement.
+  await db.update(schema.orders).set({ label: null }).where(and(eq(schema.orders.organizationId, org), eq(schema.orders.id, orderId)));
+  expect(await orders.getOrderById(org, orderId)).toMatchObject({ id: orderId, label: null, priority: 'normal' });
+  const { canonicalOrderOperations } = await import('../services/orders/canonicalOrderOperations');
+  const updated = await canonicalOrderOperations.updateEditableHeader({
+    organizationId: org, actorUserId: user, actorOrgRole: 'owner', orderId, allowNonNew: true, changes: { priority: 'rush' },
+  });
+  expect(updated).toMatchObject({ id: orderId, label: null, priority: 'rush' });
+  expect(await orders.getOrderById(org, orderId)).toMatchObject({ id: orderId, label: null, priority: 'rush',
+    lineItems: [{ id: readback?.lineItems[0].id, workflowState: 'ready_for_prepress' }],
+  });
 });
 test('real worker/parser/draft path publishes one editable uncertain draft with external AI stubbed',async()=>{
   await importEmail(); const output=uncertain();
@@ -1569,15 +1625,90 @@ test('acceptance: Job Label is versioned, retains staff ownership across parsing
  expect((await service.createOrderFromReviewDraft({...identity(),actorUserId:user,draft})).orderId).toBe(created.orderId);expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId,org))).toHaveLength(1);
 });
 
-test('acceptance: tenant-scoped active PBV2 catalog distinguishes configured yard size from custom Coroplast',async()=>{
- const f=await editablePersistenceFixture();await db.update(schema.products).set({name:'Yard Signs 24x18',category:'Coroplast / Yard Signs',description:'Corrugated plastic yard signs'}).where(eq(schema.products.id,f.product.id));
- const [custom]=await db.insert(schema.products).values({organizationId:org,name:'Coroplast',category:'Coroplast / Yard Signs',description:'Custom sized corrugated plastic yard signs',isActive:true,measurementMode:'dimensions_required'}).returning();
- const [version]=await db.insert(schema.pbv2TreeVersions).values({organizationId:org,productId:custom.id,status:'ACTIVE',schemaVersion:2,treeJson:{schemaVersion:2,rootNodeIds:[],nodes:{}}}).returning();await db.update(schema.products).set({pbv2ActiveTreeVersionId:version.id}).where(eq(schema.products.id,custom.id));
- const input={organizationId:org,productName:'Yard Signs',width:15.5,height:24,dimensionsUnit:'in',materialText:'4mil Coro',limit:5};
- expect((await repo.searchProductCandidates(input)).filter(row=>row.confidence>=72).map(row=>row.id)).toEqual([custom.id]);
- expect((await repo.searchProductCandidates({...input,width:24,height:18})).filter(row=>row.confidence>=72).map(row=>row.id)).toEqual([f.product.id]);
- expect(await other.searchProductCandidates({...input,organizationId:'foreign'})).toEqual([]);
- await db.update(schema.products).set({isActive:false}).where(eq(schema.products.id,custom.id));expect(await repo.searchProductCandidates(input)).toEqual([]);
+test('synthetic yard-sign PO corrections reach the custom product, exact staff price, and held Prepress with source artwork', async () => {
+  const poNumber = 'QA-SIGN-417';
+  const sourceText = '12 yard signs, 16.25 x 24 in, 4mil Coro, contour cut, different artwork on each side';
+  const source = { subject: 'Synthetic park opening signs', bodyText: `${sourceText}; $60 + $20 rush = $80`, messageId: 'qa-sign-message' };
+  await db.update(schema.inboundOrderRecords).set({ sourceMessageId: source.messageId, rawPayloadJson: source })
+    .where(eq(schema.inboundOrderRecords.id, id));
+  await configureArchiveTestStorage();
+  const bytes = Buffer.from('%PDF-1.4\nsynthetic front sign source');
+  const filename = 'qa-sign-front.pdf';
+  const { linkedRecord: front } = await storageApplicationService.finalizeUpload({ organizationId: org, createdByUserId: user,
+    resource: { organizationId: org, resourceType: 'inbound_order', resourceId: id },
+    source: { kind: 'buffer', buffer: bytes, originalFilename: filename, mimeType: 'application/pdf' },
+    persistLink: async (tx, result) => (await tx.insert(schema.inboundOrderFiles).values({ organizationId: org, inboundRecordId: id,
+      fileRecordId: result.fileRecord.id, sourceFilename: filename, role: 'artwork', mimeType: 'application/pdf',
+      sizeBytes: bytes.length, status: 'available', checksum: result.fileRecord.checksum, providerMessageId: source.messageId }).returning())[0],
+  });
+  const f = await editablePersistenceFixture(parsed => ({ ...parsed,
+    order: { ...parsed.order, poNumber, poTotalPriceCents: 8000, requestedPickup: true },
+    lineItems: [{ ...parsed.lineItems[0], sourceText, quantity: 12, width: 24, height: 18,
+      dimensionsUnit: 'in', materialText: '4mil Coro', finishingTexts: ['Contour cut'] }],
+  }));
+  expect(f.initialized.reviewedLineItemsJson).toMatchObject([{ selectedProductId: f.product.id, sourceText }]);
+  await db.update(schema.products).set({ name: 'Yard Signs 24x18', category: 'Coroplast / Yard Signs', description: 'Corrugated plastic yard signs' })
+    .where(eq(schema.products.id, f.product.id));
+  const [custom] = await db.insert(schema.products).values({ organizationId: org, name: 'Coroplast', category: 'Coroplast / Yard Signs',
+    description: 'Custom sized corrugated plastic yard signs', isActive: true, measurementMode: 'dimensions_required', pricingMode: 'area',
+    pricingProfileKey: 'default' }).returning();
+  const [version] = await db.insert(schema.pbv2TreeVersions).values({ organizationId: org, productId: custom.id, status: 'ACTIVE', schemaVersion: 2,
+    treeJson: { schemaVersion: 2, rootNodeIds: [], nodes: {}, meta: { pricingV2: { base: { perSqftCents: 300 } } } } }).returning();
+  await db.update(schema.products).set({ pbv2ActiveTreeVersionId: version.id }).where(eq(schema.products.id, custom.id));
+  const search = { organizationId: org, productName: 'Yard Signs', width: 16.25, height: 24, dimensionsUnit: 'in', materialText: '4mil Coro', limit: 5 };
+  expect((await repo.searchProductCandidates(search)).filter(row => row.confidence >= 72).map(row => row.id)).toEqual([custom.id]);
+  expect((await repo.searchProductCandidates({ ...search, width: 24, height: 18 })).filter(row => row.confidence >= 72).map(row => row.id)).toEqual([f.product.id]);
+  expect(await other.searchProductCandidates({ ...search, organizationId: 'foreign' })).toEqual([]);
+
+  await db.insert(schema.stations).values({ id: randomUUID(), organizationId: org, key: 'prepress', name: 'Prepress', active: true });
+  const draft = inboundOrderReviewDraftSaveSchema.parse({ ...f.input,
+    reviewedArtworkJson: { ...f.input.reviewedArtworkJson, status: 'to_follow', notes: 'Back artwork will follow; keep out of Production.' },
+    reviewedLineItemsJson: [{ ...f.input.reviewedLineItemsJson[0], selectedProductId: custom.id, pbv2TreeVersionId: version.id,
+      width: 16.25, height: 24, dimensionsUnit: 'in', dimensionsSource: 'staff_selected', quantity: 12, quantitySource: 'staff_selected',
+      optionSelectionsJson: null,
+      pricingReviewJson: { priceOverrideMode: 'override_total_after_margin', priceOverrideValueCents: 9457, priceOverrideSource: 'staff' },
+      artworkLinks: [{ fileId: front.id, fileRecordId: front.fileRecordId, filename, role: 'artwork', classification: 'ARTWORK', source: 'staff_selected', assignmentSide: 'front' }],
+    }],
+  });
+  const saved = await f.service.saveReviewDraft({ ...identity(), actorUserId: user, draft });
+  const reloaded = await new InboundOrderService(other).getReviewDraft({ ...identity(), actorUserId: user });
+  expect(reloaded).toMatchObject({ snapshotId: saved.snapshotId, sourceParseAttemptId: f.parseAttempt.id,
+    reviewedLineItemsJson: [{ selectedProductId: custom.id, quantity: 12, width: 16.25, height: 24, materialText: '4mil Coro', sourceText,
+      pricingReviewJson: { status: 'mismatch', comparisonType: 'total', poTotalPriceCents: 8000, systemPriceCents: 9750,
+        differenceCents: 1750, priceOverrideSource: 'staff', effectiveTotalCents: 9457 },
+      artworkLinks: [expect.objectContaining({ fileId: front.id, assignmentSide: 'front' })] }],
+  });
+  const approvedPrice = await f.service.saveReviewDraft({ ...identity(), actorUserId: user, draft: inboundOrderReviewDraftSaveSchema.parse({
+    ...reloaded, expectedSnapshotId: reloaded.snapshotId,
+    reviewedLineItemsJson: reloaded.reviewedLineItemsJson.map(line => ({ ...line, pricingReviewJson: {
+      ...line.pricingReviewJson, acknowledged: true, resolution: 'pricing_exception', resolutionNote: 'Synthetic staff-approved price for corrected size.',
+    } })),
+  }) });
+  expect(approvedPrice.reviewedLineItemsJson[0].pricingReviewJson).toMatchObject({ status: 'resolved', effectiveTotalCents: 9457 });
+  const result = await request(bulkApp(org, other)).post(`/api/inbound-orders/${id}/create-order`)
+    .send({ ...approvedPrice, expectedSnapshotId: approvedPrice.snapshotId }).expect(200);
+  const orderId = result.body.data.orderId;
+  const order = await new OrdersRepository(secondDb as any).getOrderById(org, orderId);
+  expect(order).toMatchObject({ poNumber, customerId: f.customer.id, lineItems: [{ productId: custom.id, quantity: 12,
+    width: '16.25', height: '24.00', totalPrice: 94.57, requiresPrepress: true, workflowState: 'ready_for_prepress',
+    specsJson: { inbound: { recordId: id, sourceText, materialText: '4mil Coro', finishingTexts: ['Contour cut'], artworkBypassed: true } },
+  }] });
+  const lineItemId = order!.lineItems[0].id;
+  expect(await secondDb.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId, orderId))).toMatchObject([
+    { id: lineItemId, totalPrice: '94.57', overridePriceCents: 9457, pbv2SnapshotJson: { treeVersionId: version.id } },
+  ]);
+  expect(await secondDb.select().from(schema.lineItemArtwork).where(eq(schema.lineItemArtwork.orderId, orderId))).toMatchObject([
+    { lineItemId, fileRecordId: front.fileRecordId, role: 'customer_source', side: 'front', status: 'current' },
+  ]);
+  const attachments = await secondDb.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.orderId, orderId));
+  expect(attachments).toMatchObject([{ orderLineItemId: lineItemId, fileRecordId: front.fileRecordId, role: 'artwork', side: 'front' }]);
+  expect(await other.getFile(org, id, front.id)).toMatchObject({ providerMessageId: source.messageId, createdOrderAttachmentId: attachments[0].id });
+  expect(await other.getRecord(org, id)).toMatchObject({ rawPayloadJson: source, sourceMessageId: source.messageId, createdOrderId: orderId });
+  expect(await secondDb.select().from(schema.productionJobs).where(eq(schema.productionJobs.organizationId, org))).toMatchObject([
+    { lineItemId, stationKey: 'prepress', status: 'queued' },
+  ]);
+  await db.update(schema.products).set({ isActive: false }).where(eq(schema.products.id, custom.id));
+  expect(await repo.searchProductCandidates(search)).toEqual([]);
 });
 
 test('acceptance: PO classification API persists canonical tenant-scoped review without clearing quarantine or source history',async()=>{
