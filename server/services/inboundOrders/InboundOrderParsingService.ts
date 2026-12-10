@@ -1,3 +1,4 @@
+import { explicitInboundCustomerPo } from "@shared/inboundCustomerPo";
 import { generateInboundJson } from "./inboundJsonRecovery";
 import { suggestInboundJobLabel } from './inboundJobLabelSuggestion';
 import { aiProviderResolver } from "../ai/aiProviderResolver";
@@ -47,7 +48,7 @@ import {
 import { inferInboundRequestedDate } from "./inboundOrderDateInference";
 import { CustomerIntelligenceService } from "./CustomerIntelligenceService";
 
-const INBOUND_ORDER_PARSE_PROMPT_VERSION = "inbound-order-parse-v3-reviewed-po-catalog-job-label";
+const INBOUND_ORDER_PARSE_PROMPT_VERSION = "inbound-order-parse-v4-draft-source-and-catalog";
 const EDITABLE_REVIEW_DRAFT_KIND = "editable_review_draft";
 
 export type InboundOrderParseResult = {
@@ -489,7 +490,11 @@ export class InboundOrderParsingService {
         ? { draft: validation.draft, repairedResponse: null, repaired: false, warnings: [] as InboundOrderParseWarning[] }
         : this.repairInboundOrderParseResult(rawObject, record);
       validatedFields = repaired.draft;
-      const refinedDraft = this.refineParsedDraft(record, repaired.draft, evidenceBundle);
+      const refinedDraft = this.refineParsedDraft(record, {
+        ...repaired.draft,
+        lineItems: repaired.draft.lineItems.map(line => line.proposedProductId && !prompt.catalogCandidateIds.has(line.proposedProductId)
+          ? { ...line, proposedProductId: null, productProposalReason: null } : line),
+      }, evidenceBundle);
       stage = "candidate_resolution";
       const draftWithCandidates = await deadline.run('candidate_resolution', () => this.addCandidateMatches(args.organizationId, refinedDraft));
       const draftWithCustomerIntelligence = await deadline.run('candidate_resolution', () => this.attachCustomerIntelligence(args.organizationId, draftWithCandidates));
@@ -707,7 +712,7 @@ export class InboundOrderParsingService {
     evidenceBundle?: InboundOrderEvidenceBundle,
     unresolvedAttachments: UnresolvedInboundAttachment[] = [],
     importIncomplete = false,
-  ): Promise<{ system: string; user: string; warnings: InboundOrderParseWarning[] }> {
+  ): Promise<{ system: string; user: string; warnings: InboundOrderParseWarning[]; catalogCandidateIds: ReadonlySet<string> }> {
     const evidence = getManualInboundEvidence(record);
     const bundle = evidenceBundle ?? await this.buildEvidenceBundle(organizationId, record);
     const sourceEvidence = {
@@ -738,7 +743,9 @@ export class InboundOrderParsingService {
       evidenceItems: bundle.items.map((item) => ({
         type: item.type,
         label: item.label,
+        sourceId: item.sourceId,
         fileName: item.fileName,
+        artworkTrimBox: item.artworkTrimBox && { widthIn: item.artworkTrimBox.widthIn, heightIn: item.artworkTrimBox.heightIn },
         rawText: item.rawText,
         pageCount: item.pageCount,
         documentType: item.documentType,
@@ -781,7 +788,20 @@ export class InboundOrderParsingService {
       ));
     }
 
+    let catalog: InboundCandidateResult[] = [];
+    try {
+      const candidates = await this.repository.searchProductCandidates({
+        organizationId,
+        sourceText: [evidence.subject, evidence.bodyText, ...bundle.items.map(item => item.rawText)].filter(Boolean).join("\n").slice(0, 12000),
+        limit: 8,
+        includeDraftContext: true,
+      });
+      if (Array.isArray(candidates)) catalog = candidates;
+    } catch {
+      promptWarnings.push(warning("catalog_context_unavailable", "Catalog choices were unavailable during interpretation. Review the suggested product against the catalog.", "info"));
+    }
     return {
+      catalogCandidateIds: new Set(catalog.map(candidate => candidate.id)),
       warnings: promptWarnings,
       system: [
         "You parse inbound print order requests for TitanOS.",
@@ -789,6 +809,9 @@ export class InboundOrderParsingService {
         "This is parsing only. Do not create orders, quotes, customers, contacts, products, artwork, production, fulfillment, invoices, or payments.",
         "Use null for unknown scalar fields, [] for empty arrays, and confidence values from 0 to 100.",
         "Return candidate IDs only when present in provided context; otherwise leave candidate arrays empty.",
+        "Set order.poNumber only for an actual customer PO number in the evidence, including an explicit PO in the subject. Never copy the subject, intake reference, attachment name or job label into it.",
+        "For each line, use proposedProductId and productProposalReason only when the customer evidence and offered catalog distinguish a suitable product. Prefer explicitly requested variants or materials over shop guidance. Apply area guidance per finished graphic, not across the ordered quantity. If choices materially differ and evidence does not resolve them, leave proposedProductId null and state the specific unresolved choice in productChoiceQuestion.",
+        "Keep PBV2 defaults separate from customer instructions. Return only customer-specified quantity, dimensions and options in their line fields. A measured TrimBox is a possible finished size for its associated artwork. PH will apply that proposal when the size is otherwise unknown. Keep explicit size instructions or conflicts for staff. An artwork PDF with geometry but no text can still be linked as artwork.",
         "Propose order.requestedDeadline with date YYYY-MM-DD, kind date_only/eod/time, localTime HH:mm only for an explicit time, and sourceText with the original customer wording. EOD is semantic: never invent a clock time. A date alone remains date_only. Time is organization-local unless evidence explicitly raises a timezone conflict; flag conflicting zones for staff review. Customer requests are proposals, never accepted production commitments.",
         "Interpret dates using receivedAt/email context. If a month/day has no year, use the context year unless it has already passed, then choose the next reasonable future date and add a warning.",
         PRINTING_SPECIFICATION_GUIDANCE,
@@ -835,6 +858,9 @@ export class InboundOrderParsingService {
             sourceText: null,
             productName: null,
             candidateProductIds: [],
+            proposedProductId: null,
+            productProposalReason: null,
+            productChoiceQuestion: null,
             quantity: null,
             width: null,
             height: null,
@@ -854,6 +880,12 @@ export class InboundOrderParsingService {
         "Source evidence:",
         JSON.stringify(sourceEvidence),
         "",
+        "Active catalog candidates, selectable PBV2 options and shop guidance:",
+        JSON.stringify(catalog.map(({ id, label, metadata }) => ({ id, label,
+          material: metadata.materialName, options: metadata.options,
+          shopProductGuidance: metadata.shopProductGuidance, shopMaterialGuidance: metadata.shopMaterialGuidance,
+        }))),
+        "",
         "Customer intelligence summary, if any. This is summarized history, not source evidence:",
         JSON.stringify(customerIntelligence),
       ].join("\n"),
@@ -872,6 +904,13 @@ export class InboundOrderParsingService {
   }
 
   refineParsedDraft(record: InboundOrderRecord, draft: InboundOrderParsedDraft, evidenceBundle?: InboundOrderEvidenceBundle): InboundOrderParsedDraft {
+    const evidence = getManualInboundEvidence(record);
+    const sourcePo = explicitInboundCustomerPo(evidence.subject) ?? explicitInboundCustomerPo(evidence.bodyText);
+    const interpretedPo = draft.order.poNumber;
+    const poIsIntakeText = interpretedPo && [evidence.reference, evidence.subject].some(value => value?.trim().toLowerCase() === interpretedPo.toLowerCase());
+    const documentPo = evidenceBundle?.items.find(item => item.documentType === "purchase_order" && item.poSummary?.poNumber)?.poSummary?.poNumber;
+    const poNumber = (!poIsIntakeText ? interpretedPo : null) ?? documentPo ?? sourcePo;
+    draft = { ...draft, order: { ...draft.order, poNumber } };
     const signatureRefined = this.removeSignatureOnlyLineItems(record, draft);
     const evidenceRefined = evidenceBundle ? this.applyReconciledEvidence(this.applyAttachmentEvidencePriority(signatureRefined, evidenceBundle), evidenceBundle) : signatureRefined;
     const hasPurchaseOrderDueDate = Boolean(
@@ -904,6 +943,9 @@ export class InboundOrderParsingService {
       decisionsRefined.lineItems = decisionsRefined.lineItems.map((line, index) => {
         const original = draft.lineItems[index];
         return { ...line, confidence: original.confidence,
+          proposedProductId: original.proposedProductId,
+          productProposalReason: original.productProposalReason,
+          productChoiceQuestion: original.productChoiceQuestion,
           ...(original.width != null || original.height != null ? { width: original.width, height: original.height, dimensionsUnit: original.dimensionsUnit } : {}),
           optionTexts: original.optionTexts.length ? original.optionTexts : line.optionTexts,
           finishingTexts: original.finishingTexts.length ? original.finishingTexts : line.finishingTexts,
@@ -1960,7 +2002,7 @@ export class InboundOrderParsingService {
         requestedDeadline: orderDeadlineSchema.safeParse(rawOrder.requestedDeadline).success ? orderDeadlineSchema.parse(rawOrder.requestedDeadline) : null,
         requestedShipMethod: stringValue(rawOrder.requestedShipMethod),
         requestedPickup: typeof rawOrder.requestedPickup === "boolean" ? rawOrder.requestedPickup : null,
-        poNumber: stringValue(rawOrder.poNumber) ?? evidence.reference,
+        poNumber: stringValue(rawOrder.poNumber) ?? explicitInboundCustomerPo(evidence.subject) ?? explicitInboundCustomerPo(evidence.bodyText),
         jobLabel: typeof rawOrder.jobLabel === "string" ? rawOrder.jobLabel.trim().slice(0,255) || null : null,
         poTotalPriceCents: typeof rawOrder.poTotalPriceCents === 'number' && Number.isSafeInteger(rawOrder.poTotalPriceCents) && rawOrder.poTotalPriceCents >= 0 ? rawOrder.poTotalPriceCents : null,
         notes: stringValue(rawOrder.notes) ?? evidence.bodyText,
@@ -1973,6 +2015,9 @@ export class InboundOrderParsingService {
           sourceText: stringValue(row.sourceText),
           productName: stringValue(row.productName),
           candidateProductIds: normalizeStringArray(row.candidateProductIds),
+          proposedProductId: stringValue(row.proposedProductId)?.slice(0, 255),
+          productProposalReason: stringValue(row.productProposalReason)?.slice(0, 1000),
+          productChoiceQuestion: stringValue(row.productChoiceQuestion)?.slice(0, 255),
           productCandidates: [],
           quantity: numberValue(row.quantity),
           width: numberValue(row.width),
@@ -2152,7 +2197,13 @@ export class InboundOrderParsingService {
     }
     lineItems.forEach((lineItem, index) => {
       const field = `lineItems.${index}.product`;
-      if (lineItem.candidateProductIds.length === 0 && !existingFields.has(field)) {
+      if (lineItem.productChoiceQuestion && !lineItem.proposedProductId) {
+        const decision = missingDecision(field, "Choose the print product", lineItem.productChoiceQuestion, "blocking");
+        const existing = missingDecisions.findIndex(item => item.field === field);
+        if (existing >= 0) missingDecisions[existing] = decision;
+        else missingDecisions.push(decision);
+        existingFields.add(field);
+      } else if (lineItem.candidateProductIds.length === 0 && !existingFields.has(field)) {
         missingDecisions.push(missingDecision(
           field,
           "Select the product for this line item.",

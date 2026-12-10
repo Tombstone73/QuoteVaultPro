@@ -442,7 +442,8 @@ describe("InboundOrderParsingService", () => {
     });
     expect(result.draft?.lineItems[0].productCandidates[0]).toMatchObject({ id: "product_1" });
     expect(result.draft?.lineItems[1].productCandidates[0]).toMatchObject({ id: "product_1" });
-    expect(repo.searchProductCandidates).toHaveBeenCalledTimes(2);
+    expect(repo.searchProductCandidates).toHaveBeenCalledTimes(3);
+    expect(repo.searchProductCandidates).toHaveBeenNthCalledWith(1, expect.objectContaining({ includeDraftContext: true }));
     expect(result.draft?.missingDecisions.filter((decision) => decision.field.includes("quantity"))).toHaveLength(0);
     expect(result.draft?.missingDecisions.filter((decision) => decision.field.includes("dimensions"))).toHaveLength(0);
   });

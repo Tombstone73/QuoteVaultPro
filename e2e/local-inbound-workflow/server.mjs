@@ -4,9 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-export async function startFixture(port = 4187, entry = '/e2e/local-inbound-workflow/fixture.tsx') {
+export async function startFixture(port = 4187, entry = '/e2e/local-inbound-workflow/fixture.tsx', apiMiddleware) {
   const server = await createServer({ configFile: false, root, envFile: false, plugins: [react(), {
     name: 'local-inbound-page', configureServer(server) {
+      if (apiMiddleware) server.middlewares.use('/api/inbound-orders', apiMiddleware);
       server.middlewares.use(async (req, res, next) => {
         if (req.url === '/' || req.url?.startsWith('/inbound-orders') || req.url?.startsWith('/orders') || req.url?.startsWith('/quotes') || req.url?.startsWith('/customers') || req.url?.startsWith('/settings/email')) {
           res.setHeader('Content-Type', 'text/html');

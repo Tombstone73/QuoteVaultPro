@@ -56,6 +56,13 @@ export function readInboundPdfSizeAnalysis(value: unknown): InboundPdfSizeAnalys
   };
 }
 
+export function inboundArtworkTrimBox(analysis: InboundPdfSizeAnalysis | null, fileIdentity: string | null) {
+  if (analysis?.status !== "succeeded" || !fileIdentity || analysis.fileIdentity !== fileIdentity
+    || !analysis.uniformPageSize || !analysis.pages.length || !analysis.pages.every(page => page.sourceBox === "TrimBox")
+    || !analysis.effectiveWidthInches || !analysis.effectiveHeightInches) return undefined;
+  return { fileIdentity, widthIn: analysis.effectiveWidthInches, heightIn: analysis.effectiveHeightInches };
+}
+
 /** Only metadata bound to the current, accessible file may accompany a production specification. */
 export function inboundArtworkSizeReview(file: {
   id: string; fileRecordId?: string | null; checksum?: string | null; sizeBytes?: number | null;

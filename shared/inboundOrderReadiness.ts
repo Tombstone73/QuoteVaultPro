@@ -139,8 +139,10 @@ export function quantityDecisionIsResolvedByLineItem(
   decision: Pick<InboundOrderReviewDraftPayload["missingDecisionsJson"][number], "field" | "label" | "reason">,
 ): boolean {
   const lineIndex = quantityLineIndex(decision.field);
-  return lineIndex != null ? hasValidLineItemQuantity(payload.reviewedLineItemsJson[lineIndex])
-    : payload.reviewedLineItemsJson.length > 0 && payload.reviewedLineItemsJson.every(hasValidLineItemQuantity);
+  const isConfirmed = (line: Draft["reviewedLineItemsJson"][number] | undefined) =>
+    hasValidLineItemQuantity(line) && line?.quantitySource !== "entry_default";
+  return lineIndex != null ? isConfirmed(payload.reviewedLineItemsJson[lineIndex])
+    : payload.reviewedLineItemsJson.length > 0 && payload.reviewedLineItemsJson.every(isConfirmed);
 }
 
 export function dimensionsDecisionIsResolvedByLineItem(
@@ -208,6 +210,9 @@ export function inboundReviewDraftProblems(draft: Draft, configurations?: readon
     if (!lineItem.quantity) {
       add(`${label}: quantity is required.`, "quantity", index);
     }
+    if (lineItem.quantitySource === "entry_default") {
+      add(label + ": confirm the proposed quantity.", "quantity", index);
+    }
     if (!lineItem.selectedProductId && !lineItem.productUnresolved) {
       add(`${label}: select a product candidate or mark product unresolved.`, "product", index);
     }
@@ -248,6 +253,8 @@ export function inboundReviewDraftProblems(draft: Draft, configurations?: readon
     if (!configurations && isInboundOptionsDecision(decision) && !isInboundEvidenceDecision(decision)) return;
     if (decision.severity === "blocking") {
       add(`${decision.label}: resolve or acknowledge this blocking decision.`, inboundDecisionReadinessTarget(decision), reviewedLineIndex(decision.field), decision.field);
+    } else if (isArtworkDecision(decision) && isInboundEvidenceDecision(decision)) {
+      add(decision.reason, "review", artworkLineIndex(decision.field), decision.field);
     } else if (!artworkBypassed && isArtworkDecision(decision)) {
       add(`Line ${(artworkLineIndex(decision.field) ?? 0) + 1} needs artwork assignment or an explicit artwork-status decision.`, "artwork", artworkLineIndex(decision.field));
     }

@@ -1,3 +1,6 @@
+import { storageApplicationService } from "../services/storage/StorageApplicationService";
+import { PDFDocument, rgb } from "pdf-lib";
+import type { AiProviderRequest } from "../services/ai/providers/AiProviderAdapter";
 import { afterAll, beforeEach, expect, jest, test } from '@jest/globals';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -15,7 +18,7 @@ import { InboundEmailIngestionService, inboundGmailDiscoveryOptions, type Inboun
 import { InboundEmailProcessingWorker } from '../services/inboundOrders/InboundEmailProcessingWorker';
 import { InboundOrderService } from '../services/inboundOrders/InboundOrderService';
 import { InboundOrderParsingService } from '../services/inboundOrders/InboundOrderParsingService';
-import { inboundOrderParsedDraftSchema } from '@shared/inboundOrdersApi';
+import { inboundOrderParsedDraftSchema, inboundOrderReviewDraftSaveSchema } from '@shared/inboundOrdersApi';
 import { inboundImportContext } from '../services/inboundOrders/inboundEmailImportContext';
 import { staffOperationsFor } from '../operations';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
@@ -895,3 +898,155 @@ test('sender trust downloads eligible files, preserves quarantine and staff snap
   expect((await records.listEvents(org, record.id)).filter(event => event.eventType === 'email.record_trust_action')).toHaveLength(2);
   expect(await aiJobs()).toHaveLength(0);
 });
+
+test.each([
+  { label: "Stark Banner", subject: "Banner needed with hems and grometts", body: null, size: [48, 28], choice: "Banner", quantity: null, po: null, repair: true },
+  { label: "Stage Banner", subject: "PO #EVENT-7 — need a mesh banner", body: "Mesh banner, 36 × 24 in, qty 2.", size: [48, 28], choice: "Mesh Banner", quantity: 2, po: "EVENT-7", repair: false },
+  { label: "Small Print Artwork", subject: "Artwork", body: "need 3 on PSV", size: [8, 12], choice: "PSV Stickers", quantity: 3, po: null, repair: false },
+  { label: "Large Print Artwork", subject: "Artwork", body: "need 3 on PSV", size: [24, 24], choice: "PSV Substance 2755", quantity: 3, po: null, repair: false },
+  { label: "Explicit Stock Artwork", subject: "Artwork", body: "need 3 on PSV, use Substance 2755", size: [8, 12], choice: "PSV Substance 2755", quantity: 3, po: null, repair: false },
+  { label: "Outdoor Banner", subject: "Please print a banner", body: "Qty 2. Still deciding between standard and mesh.", size: [36, 24], choice: null, quantity: 2, po: null, repair: false },
+])("fresh inbound first parse: $label", async sample => {
+  const pdf = await PDFDocument.create();
+  const [width, height] = sample.size;
+  const sheet = pdf.addPage([(width + 1) * 72, (height + 1) * 72]);
+  sheet.setTrimBox(36, 36, width * 72, height * 72);
+  sheet.drawRectangle({ x: 100, y: 100, width: 150, height: 100, color: rgb(0, 0.4, 0.7) });
+  const bytes = Buffer.from(await pdf.save());
+  message = { ...message, subject: sample.subject, bodyText: sample.body, attachments: [{
+    filename: sample.label + ".pdf", mimeType: "application/pdf", size: bytes.length, attachmentId: "art", contentDisposition: "attachment",
+  }] };
+  const choices = [
+    ["stock", "Stock", "13 oz", "18 oz"], ["sides", "Print sides", "Single-sided", "Double-sided"],
+    ["hems", "Hems", "Welded hems", "No hems"], ["grommets", "Grommets", "Every 2 feet", "No grommets"],
+    ["pockets", "Pole pockets", "No pole pockets", "Top and bottom"],
+  ];
+  const productIds = new Map<string, string>();
+  for (const [name, guidance] of [
+    ["Banner", "Use for a general banner request. A specified specialty construction takes precedence."],
+    ["Mesh Banner", "Use when mesh is explicitly requested."],
+    ["PSV Stickers", "For general PSV below 1 sq ft per finished graphic prefer stickers. Explicit stock wins."],
+    ["PSV Substance 2755", "For general PSV at least 1 sq ft per finished graphic prefer Substance 2755. Explicit stock wins."],
+  ]) {
+    const [product] = await db.insert(schema.products).values({ organizationId: org, name, description: name, aiParsingDescription: guidance,
+      isActive: true, measurementMode: "dimensions_required", pricingMode: "area", pricingProfileKey: "default" }).returning();
+    const options = name === "Banner" ? choices : [];
+    const [version] = await db.insert(schema.pbv2TreeVersions).values({ organizationId: org, productId: product.id,
+      status: "ACTIVE", schemaVersion: 2, publishedAt: new Date(), treeJson: { schemaVersion: 2,
+        rootNodeIds: options.map(([key]) => key), nodes: Object.fromEntries(options.map(([key, label, first, second]) => [key, {
+          id: key, kind: "question", label, input: { type: "select", required: true, selectionKey: key, defaultValue: first },
+          choices: [first, second].map(value => ({ value, label: value })),
+        }])), meta: { pricingV2: { base: { perSqftCents: 400, minimumChargeCents: 1200 } } },
+      } }).returning();
+    await db.update(schema.products).set({ pbv2ActiveTreeVersionId: version.id }).where(eq(schema.products.id, product.id));
+    productIds.set(name, product.id);
+  }
+  await db.insert(schema.userOrganizations).values({ organizationId: org, userId: user, role: "owner" });
+  const [canonical] = await db.insert(schema.storageProviderConfigs).values({ organizationId: org, providerType: "local_filesystem",
+    role: "canonical", status: "validated", displayName: "Synthetic canonical storage", configJson: {} }).returning();
+  const [intakeStorage] = await db.insert(schema.storageProviderConfigs).values({ organizationId: org, providerType: "local_filesystem",
+    role: "intake", status: "validated", displayName: "Synthetic intake storage", configJson: {} }).returning();
+  await db.insert(schema.organizationStorageProfiles).values({ organizationId: org, mode: "byos_local", status: "active",
+    primaryProviderConfigId: canonical.id, intakeProviderConfigId: intakeStorage.id });
+  const ingestion = new InboundEmailIngestionService(db, { gmail: provider({
+    downloadAttachment: async () => ({ buffer: bytes, sizeBytes: bytes.length, mimeType: "application/pdf" }),
+  }) }, records, storageApplicationService, imports);
+  await pull(ingestion);
+  const [intake] = await inbound();
+  expect(intake).toBeDefined();
+  const [file] = await records.listFiles(org, intake.id);
+  expect(file).toMatchObject({ sourceFilename: sample.label + ".pdf", status: "available", role: "artwork" });
+  expect(await records.listReviewSnapshots(org, intake.id)).toHaveLength(0);
+  const generateJson = jest.fn(async (prompt: AiProviderRequest) => {
+    expect(prompt.user).toContain(sample.subject);
+    expect(prompt.user).toContain(sample.label + ".pdf");
+    expect(prompt.user).toContain(JSON.stringify({ widthIn: width, heightIn: height }));
+    const catalogJson = prompt.user.split("Active catalog candidates, selectable PBV2 options and shop guidance:\n")[1].split("\n")[0];
+    const catalog = JSON.parse(catalogJson) as { id: string; label: string; options: unknown; shopProductGuidance: string }[];
+    if (sample.choice) expect(catalog.some(item => item.label === sample.choice)).toBe(true);
+    else expect(catalog.map(item => item.label)).toEqual(expect.arrayContaining(["Banner", "Mesh Banner"]));
+    if (sample.choice?.startsWith("PSV")) {
+      expect(catalog.filter(item => item.label.startsWith("PSV"))).toHaveLength(2);
+      expect(catalogJson).toContain("per finished graphic");
+    }
+    if (sample.choice === "Banner") {
+      expect(catalog.find(item => item.label === "Banner")?.options).toEqual(choices.map(([, label, first, second]) =>
+        ({ label, choices: [first, second], default: first })));
+    }
+    const output = { customer: {}, order: { jobLabel: sample.subject, poNumber: sample.repair ? sample.subject : null },
+      lineItems: [{ sourceText: sample.body ?? sample.subject, productName: sample.choice ?? "Banner",
+        proposedProductId: catalog.find(item => item.label === sample.choice)?.id ?? null,
+        productProposalReason: sample.choice ? "Scripted selection from supplied evidence and shop guidance" : null,
+        productChoiceQuestion: sample.choice ? null : "Should this be a standard or mesh banner?",
+        quantity: sample.quantity, width: sample.choice === "Mesh Banner" ? 36 : null, height: sample.choice === "Mesh Banner" ? 24 : null,
+        dimensionsUnit: sample.choice === "Mesh Banner" ? "in" : null, finishingTexts: sample.label === "Stark Banner" ? ["hems", "grommets"] : [], confidence: 90 }],
+      globalWarnings: sample.repair ? ["schema repair fixture"] : [],
+    };
+    return { provider: "stub", model: "scripted", rawText: JSON.stringify(output), requestMetadata: {} };
+  });
+  const parser = new InboundOrderParsingService(records, () => ({ generateJson }) as any, undefined, undefined, undefined, async () => false);
+  const app = express();
+  app.use(express.json());
+  const authenticate: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, { organizationId: org, orgRole: "owner", user: { id: user, role: "owner", accountType: "INTERNAL_USER" } }); next();
+  };
+  registerInboundOrderRoutes(app, { isAuthenticated: authenticate, tenantContext: authenticate, assertInternalUser: () => true,
+    inboundOrdersRepository: records, inboundOrderService: new InboundOrderService(records), inboundOrderParsingService: parser });
+  if (sample.label === "Stark Banner" && process.env.INBOUND_FIRST_PARSE_BROWSER === "true") {
+    const server = app.listen(0, "127.0.0.1");
+    try {
+      await new Promise<void>((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Expected a loopback TCP address.");
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(process.execPath, ["e2e/local-inbound-workflow/first-parse.mjs", String(address.port), intake.id], { stdio: "inherit", windowsHide: true, timeout: 115000 });
+        child.once("error", reject);
+        child.once("exit", code => code === 0 ? resolve() : reject(new Error("First parse browser verification exited " + code)));
+      });
+    } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+  } else {
+    const parsed = await request(app).post("/api/inbound-orders/" + intake.id + "/parse");
+    expect(parsed.status).toBe(200);
+  }
+  expect(generateJson).toHaveBeenCalledTimes(1);
+  const attempt = await records.getLatestParseAttempt(org, intake.id);
+  expect(attempt).toMatchObject({ status: sample.repair ? "repaired" : "success", parsedDraft: { order: { poNumber: sample.po }, evidence: {
+    items: expect.arrayContaining([expect.objectContaining({ sourceId: file.id, artworkTrimBox: expect.objectContaining({ widthIn: width, heightIn: height }) })]),
+  } } });
+  if (sample.repair) expect(attempt?.repairedResponse).toBeTruthy();
+  const reopened = await request(app).get("/api/inbound-orders/" + intake.id + "/review-draft");
+  expect(reopened.status).toBe(200);
+  const review = reopened.body.data;
+  expect(review.reviewedOrderJson).toMatchObject({ jobLabel: sample.label, poNumber: sample.po });
+  expect(review.reviewedArtworkJson.status).toBe("supplied");
+  expect(review.reviewedLineItemsJson[0]).toMatchObject({ selectedProductId: sample.choice ? productIds.get(sample.choice) : null,
+    quantity: sample.quantity ?? 1, quantitySource: sample.quantity == null ? "entry_default" : expect.not.stringMatching(/^entry_default$/),
+    width: sample.choice === "Mesh Banner" ? 36 : width, height: sample.choice === "Mesh Banner" ? 24 : height,
+    ...(sample.choice === "Mesh Banner" ? {} : { dimensionsArtworkFileId: file.id }),
+    artworkLinks: [expect.objectContaining({ fileId: file.id, classification: "ARTWORK" })],
+  });
+  if (sample.choice) expect(review.reviewedLineItemsJson[0].pricingReviewJson.systemPriceCents).toBeGreaterThan(0);
+  else expect(review.missingDecisionsJson).toEqual(expect.arrayContaining([
+    expect.objectContaining({ field: "lineItems.0.product", reason: "Should this be a standard or mesh banner?", status: "still_blocking" }),
+  ]));
+  if (sample.choice === "Banner") {
+    expect(review.reviewedLineItemsJson[0].optionSelectionsJson.selected).toMatchObject(Object.fromEntries(choices.map(([key, , value]) => [key, { value }])));
+    expect(review.reviewedLineItemsJson[0].pricingReviewJson.systemPriceCents).toBe(3733);
+  }
+  expect(await records.listReviewSnapshots(org, intake.id)).toHaveLength(1);
+  if (sample.label === "Stark Banner") {
+    const url = "/api/inbound-orders/" + intake.id;
+    const edited = { ...review.reviewedLineItemsJson[0], width: 46, height: 27, dimensionsSource: "staff_selected", dimensionsArtworkFileId: null };
+    const saved = await request(app).put(url + "/review-draft").send(inboundOrderReviewDraftSaveSchema.parse({
+      ...review, expectedSnapshotId: review.snapshotId, reviewedLineItemsJson: [edited],
+    })).expect(200);
+    const lateScan = await request(app).post(url + "/files/" + file.id + "/pdf-size-scan").send({});
+    expect(lateScan.status).toBe(200);
+    expect((await request(app).post(url + "/parse")).status).toBe(200);
+    const after = await request(app).post(url + "/review-draft/refresh-from-latest-parse")
+      .send({ expectedSnapshotId: saved.body.data.snapshotId }).expect(200);
+    expect(after.body.data.reviewedLineItemsJson[0]).toMatchObject({ width: 46, height: 27, dimensionsSource: "staff_selected" });
+    expect(after.body.data.reviewedOrderJson.poNumber).toBeNull();
+  }
+  expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId, org))).toHaveLength(0);
+}, 145000);

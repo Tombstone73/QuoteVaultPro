@@ -1,3 +1,4 @@
+import { buildPbv2DefaultSelections, getRenderablePbv2QuestionNodeIds } from "@shared/pbv2OrderEntryRuntime";
 import type { OptionTreeV2 } from "@shared/optionTreeV2";
 import { createHash } from 'node:crypto';
 import { readInboundParseOperation } from '@shared/inboundParseLifecycle';
@@ -2509,6 +2510,7 @@ export class InboundOrdersRepository {
     optionTexts?: string[];
     finishingTexts?: string[];
     limit: number;
+    includeDraftContext?: boolean;
   }): Promise<InboundCandidateResult[]> {
     const terms = buildProductKnowledgeSearchTerms({
       sourceText: args.sourceText,
@@ -2569,16 +2571,7 @@ export class InboundOrdersRepository {
       .orderBy(asc(products.name))
       .limit(Math.max(args.limit * 12, 60));
 
-    return scoreProductKnowledgeCandidates(
-      {
-        width: args.width, height: args.height, dimensionsUnit: args.dimensionsUnit,
-        sourceText: args.sourceText,
-        productName: args.productName,
-        materialText: args.materialText,
-        optionTexts: args.optionTexts,
-        finishingTexts: args.finishingTexts,
-      },
-      rows.map((row) => ({
+    const knowledge = rows.map((row) => ({
         id: row.id,
         name: row.name,
         category: row.category,
@@ -2607,9 +2600,26 @@ export class InboundOrdersRepository {
           materialSpecsJson: row.materialSpecsJson ?? null,
           activeTreeJson: row.activeTreeJson ?? null,
         }),
-      })),
-      args.limit,
-    );
+    }));
+    const candidates = scoreProductKnowledgeCandidates(args, knowledge, args.limit);
+    if (!args.includeDraftContext) return candidates;
+    const productsById = new Map(knowledge.map(product => [product.id, product]));
+    return candidates.map(candidate => {
+      const product = productsById.get(candidate.id)!;
+      const tree = product.activeTreeJson;
+      const defaults = buildPbv2DefaultSelections(tree)?.selected ?? {};
+      const options = getRenderablePbv2QuestionNodeIds(tree).slice(0, 24).flatMap(id => {
+        const node = tree?.nodes?.[id];
+        if (!node) return [];
+        const value = defaults[node.input?.selectionKey ?? node.key ?? node.id]?.value;
+        return [{ label: node.label, choices: node.choices?.slice(0, 16).map(choice => choice.label),
+          default: node.choices?.find(choice => choice.value === value)?.label ?? value }];
+      });
+      return { ...candidate, metadata: { ...candidate.metadata, options,
+        shopProductGuidance: product.aiParsingDescription?.slice(0, 900),
+        shopMaterialGuidance: product.materialAiParsingDescription?.slice(0, 900),
+      } };
+    });
   }
 
   async createManualInboundOrder(args: {

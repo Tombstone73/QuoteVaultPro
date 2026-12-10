@@ -83,6 +83,8 @@ function isDimensionRequired(product: OrderEntryProductLike, activeTree?: Option
   return productRequiresEnteredDimensions(product, activeTree);
 }
 
+export const INITIAL_ORDER_LINE_QUANTITY = 1;
+
 export function buildInitialOrderLineItemDraftFromProduct(
   product: OrderEntryProductLike,
   activeTree: OptionTreeV2 | null | undefined,
@@ -160,7 +162,7 @@ export function buildInitialOrderLineItemDraftFromProduct(
     // Persist zero here so UI/API payloads never present a fake 1 × 1 item.
     width: fixedDimensions ? fixedDimensions.widthIn : product.measurementMode === "quantity_only" ? 0 : dimensionsRequired ? 1 : 0,
     height: fixedDimensions ? fixedDimensions.heightIn : product.measurementMode === "quantity_only" ? 0 : dimensionsRequired ? 1 : 0,
-    quantity: 1,
+    quantity: INITIAL_ORDER_LINE_QUANTITY,
     unitPrice: "0.00",
     totalPrice: "0.00",
     ...(typeof requiresDesign === "boolean" ? { requiresDesign } : {}),

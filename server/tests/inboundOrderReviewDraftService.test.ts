@@ -1632,7 +1632,7 @@ describe("InboundOrderService editable review draft", () => {
       actorUserId: "user_1",
     })).rejects.toMatchObject({
       errors: expect.arrayContaining([
-        "PVC: quantity is required.",
+        "PVC: confirm the proposed quantity.",
         "What quantity is needed?: resolve or acknowledge this blocking decision.",
       ]),
     });
@@ -1662,7 +1662,7 @@ describe("InboundOrderService editable review draft", () => {
       inboundRecordId: "inbound_1",
       actorUserId: "user_1",
     })).rejects.toMatchObject({
-      errors: expect.arrayContaining(["PVC: quantity is required."]),
+      errors: expect.arrayContaining(["PVC: confirm the proposed quantity."]),
     });
 
     const saved = await service.saveReviewDraft({

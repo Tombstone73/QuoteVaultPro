@@ -1,3 +1,4 @@
+import { explicitInboundCustomerPo } from "@shared/inboundCustomerPo";
 import { InboundReviewIssuesPanel } from '@/components/inbound/InboundReviewIssuesPanel';
 import { applyInboundReviewProjection, projectInboundReviewIssues, isReviewableInboundInterpretation, inboundReviewField, type InboundReviewIssue } from '@shared/inboundReviewIssues';
 import { OrderJobLabelField } from "@/features/quotes/editor/components/OrderDetailsFields";
@@ -2283,9 +2284,25 @@ function cleanEvidenceHighlightClass(target: CleanHighlightTarget, activeTarget:
     : "";
 }
 
+function cleanPoSource(draft: InboundOrderParsedDraft | null | undefined, poNumber: string | null | undefined) {
+  const value = poNumber?.trim().toLowerCase();
+  if (!value || !draft) return null;
+  for (const item of draft.evidence.items) {
+    if (item.documentType === "purchase_order" && item.poSummary?.fieldSources.poNumber
+      && item.poSummary.poNumber?.toLowerCase() === value) return "po_pdf";
+    if (explicitInboundCustomerPo(item.rawText)?.toLowerCase() !== value) continue;
+    if (item.type === "EMAIL_SUBJECT") return "email_subject";
+    if (item.type === "EMAIL_BODY" || item.type === "THREAD_MESSAGE") return "email_body";
+  }
+  return null;
+}
+
 function cleanSourceLabel(source: string | null | undefined) {
   if (!source) return "Source: AI parse";
   if (source === "attachment") return "Source: Attachment";
+  if (source === "artwork_measurement") return "Source: Artwork TrimBox";
+  if (source === "email_subject") return "Source: Email subject";
+  if (source === "entry_default") return "Source: Order entry default";
   if (source === "staff_selected") return "Source: Staff";
   if (source.includes("email") || source.includes("source") || source.includes("deterministic")) return "Source: Email body";
   if (source.includes("pdf") || source.includes("po")) return "Source: PO";
@@ -2295,6 +2312,9 @@ function cleanSourceLabel(source: string | null | undefined) {
 function cleanShortSourceLabel(source: string | null | undefined, target?: CleanHighlightTarget) {
   if (target === "artwork") return "Attachment";
   if (source === "attachment") return "Attachment";
+  if (source === "artwork_measurement") return "Artwork TrimBox";
+  if (source === "email_subject") return "Email subject";
+  if (source === "entry_default") return "Proposed default";
   if (source?.includes("pdf") || source?.includes("po")) return "PO document";
   if (source?.includes("email") || source?.includes("source") || source?.includes("deterministic")) return "Email";
   if (source === "staff_selected") return "Staff";
@@ -2324,7 +2344,7 @@ function cleanCompletionChecklist(
   const lines = form.reviewedLineItemsJson;
   const hasCustomer = Boolean(form.reviewedCustomerJson.selectedCustomerId || form.reviewedCustomerJson.selectedContactId);
   const hasProduct = lines.length > 0 && lines.every((lineItem) => Boolean(lineItem.selectedProductId));
-  const hasQuantity = lines.length > 0 && lines.every(hasValidLineItemQuantity);
+  const hasQuantity = lines.length > 0 && lines.every(line => hasValidLineItemQuantity(line) && line.quantitySource !== "entry_default");
   const artworkLinked = lines.length > 0 && lines.every((lineItem) => lineItem.artworkLinks.some(isActiveClassifiedArtworkLink));
   const dueDate = Boolean(form.reviewedOrderJson.dueDate);
   const pricingReviewed = lines.length > 0 && lines.every((lineItem) => (
@@ -2367,10 +2387,12 @@ function cleanEvidenceComparison(
       : target === "quantity"
         ? firstLine?.quantitySource
         : target === "dimensions"
-          ? firstLine?.dimensionsSource
+          ? firstLine?.dimensionsArtworkFileId ? "artwork_measurement" : firstLine?.dimensionsSource
           : target === "artwork"
             ? "attachment"
-            : "po_pdf";
+            : target === "po" ? cleanPoSource(draft, form.reviewedOrderJson.poNumber) : null;
+  if (target === "po" && !primarySource) return null;
+  const showEvidenceOnly = target === "po" || primarySource === "artwork_measurement" || primarySource === "entry_default";
   const confidence = target === "customer"
     ? form.reviewedCustomerJson.selectedCustomerConfidence
     : target === "product"
@@ -2391,8 +2413,8 @@ function cleanEvidenceComparison(
   return {
     label: targetLabel[target],
     primary: cleanShortSourceLabel(primarySource, target),
-    secondary: target === "artwork" ? "Email" : target === "po" || target === "dueDate" ? "Email" : "PO document",
-    confidence: cleanConfidenceLabel(confidence),
+    secondary: showEvidenceOnly ? null : target === "artwork" || target === "dueDate" ? "Email" : "PO document",
+    confidence: showEvidenceOnly ? null : cleanConfidenceLabel(confidence),
     conflict,
   };
 }
@@ -6179,6 +6201,7 @@ function CleanLineItemCard({
 }) {
   const dimensionInputPending = inputDrafts[`line:${index}:width`] !== undefined || inputDrafts[`line:${index}:height`] !== undefined;
   const hasQuantity = hasValidLineItemQuantity(lineItem);
+  const quantityProposed = lineItem.quantitySource === "entry_default";
   const hasDimensions = hasValidLineItemDimensions(lineItem);
   const hasRequiredSize = Boolean(measurement && (!measurement.requiresEnteredDimensions || hasDimensions));
   const requiredComplete = Boolean(lineItem.selectedProductId && !lineItem.productUnresolved && measurement?.productId === lineItem.selectedProductId && hasQuantity && hasRequiredSize);
@@ -6249,7 +6272,7 @@ function CleanLineItemCard({
   }, [index, navigationRequest?.sequence]);
   const decisionSteps = [
     { label: "Product", complete: Boolean(hasSelectedProduct && !lineItem.productUnresolved) },
-    { label: "Quantity", complete: hasQuantity },
+    { label: "Quantity", complete: hasQuantity && !quantityProposed },
     { label: "Size", complete: hasRequiredSize },
     { label: sendToPrepress ? "Prepress" : "Artwork", complete: artworkReadyForChosenPath },
     { label: "Product Options", complete: productOptionsComplete },
@@ -6267,7 +6290,7 @@ function CleanLineItemCard({
     : null;
   const applyDetectedSize = (analysis: InboundPdfSizeAnalysis) => {
     if (!measurement?.requiresEnteredDimensions || !analysis.effectiveWidthInches || !analysis.effectiveHeightInches) return;
-    onChange({ width: analysis.effectiveWidthInches, height: analysis.effectiveHeightInches, dimensionsUnit: "in", dimensionsSource: "source_evidence" });
+    onChange({ width: analysis.effectiveWidthInches, height: analysis.effectiveHeightInches, dimensionsUnit: "in", dimensionsSource: "staff_selected", dimensionsArtworkFileId: null });
   };
   const assignArtworkLinks = (links: InboundOrderArtworkLink[]) => {
     if (links.length === 0) return;
@@ -6422,7 +6445,7 @@ function CleanLineItemCard({
   const heightText = inputDrafts[`line:${index}:height`] ?? heightInches;
   const commitDimension = (field: "width" | "height", value: string) => {
     // Both numeric values share a unit. Preserve the other physical size when editing a legacy feet draft.
-    onChange({ width: optionalNumber(field === "width" ? value : widthInches), height: optionalNumber(field === "height" ? value : heightInches), dimensionsUnit: "in", dimensionsSource: "staff_selected" });
+    onChange({ width: optionalNumber(field === "width" ? value : widthInches), height: optionalNumber(field === "height" ? value : heightInches), dimensionsUnit: "in", dimensionsSource: "staff_selected", dimensionsArtworkFileId: null });
     setInputDraft(`line:${index}:${field}`, null);
   };
   const artworkPanel = (
@@ -6694,11 +6717,16 @@ function CleanLineItemCard({
         title={measurement?.productName || (lineItem.selectedProductId ? "Resolving catalog product…" : "Select product")}
         lineLabel={`Line Item ${index + 1}`}
         sizeLabel={sizeDisplay}
-        qtyLabel={`Qty ${lineItem.quantity ?? "—"}`}
+        qtyLabel={quantityProposed ? "Proposed qty " + lineItem.quantity : `Qty ${lineItem.quantity ?? "—"}`}
         unitPriceLabel={formatCents(effectivePricing.effectiveUnitPriceCents)}
         totalLabel={formatCents(effectivePricing.effectiveTotalCents)}
         summaryFooter={<div className="space-y-0.5 break-words text-xs text-muted-foreground" data-testid="clean-line-item-header-summary">
           <div>{lineItemSummaryParts.join(" | ")}</div>
+          {activeArtworkLinks.some(link => link.fileId === lineItem.dimensionsArtworkFileId) && <div>Finished size proposed from {activeArtworkLinks.find(link => link.fileId === lineItem.dimensionsArtworkFileId)?.filename || "linked artwork"} · TrimBox</div>}
+          {quantityProposed && <div className="flex flex-wrap items-center gap-2">
+            <span>Quantity {lineItem.quantity} is an editable order entry default. Customer quantity was unspecified.</span>
+            <Button type="button" size="sm" variant="outline" className="h-6 px-2" onClick={() => onChange({ quantitySource: "staff_selected" })}>Confirm quantity</Button>
+          </div>}
           {originalProductText && <div data-testid="clean-line-item-source-excerpt"><span className="font-medium text-foreground">Original request:</span> {originalProductText}</div>}
           {segmentationReason && <div>Parser split: {segmentationReason}</div>}
           {lineItem.pricingReviewJson && <InboundPriceComparison review={lineItem.pricingReviewJson} />}
@@ -7346,6 +7374,7 @@ function CleanOrderWorkstation({
   const canCreateDraftQuote = quoteBlockers.length === 0 && !isConverting;
   const actionPending = isPreparingManualDraft || isSaving || isMarkingReady || isReopening || isRefreshingFromLatestParse || isConverting;
   const cleanDraft = draftPreview?.draft;
+  const poSource = cleanPoSource(cleanDraft, form.reviewedOrderJson.poNumber);
   const sourceLines = (reviewInterpretation ?? cleanDraft)?.lineItems ?? [];
   const sourceForLine = (line: ReviewDraftFormState["reviewedLineItemsJson"][number]) => {
     const sourceText = line.sourceText?.trim();
@@ -7670,7 +7699,7 @@ function CleanOrderWorkstation({
           data-clean-resolution-target="po"
           data-highlighted={activeTarget === "po" ? "true" : "false"}
           >
-             <OrderPoField id="inbound-po-ref" label="PO Ref" value={form.reviewedOrderJson.poNumber ?? ""} onChange={(value) => updateOrder({ poNumber: textInputValueToNull(value) })} inputProps={{ "data-testid": "clean-po-field", "data-highlighted": activeTarget === "po" ? "true" : "false" } as React.InputHTMLAttributes<HTMLInputElement>} footer={<CleanSourceChip target="po" source="po_pdf" confidence={cleanDraft?.order.confidence} onFocusTarget={onFocusTarget} />} />
+             <OrderPoField id="inbound-po-ref" label="PO Ref" value={form.reviewedOrderJson.poNumber ?? ""} onChange={(value) => updateOrder({ poNumber: textInputValueToNull(value) })} inputProps={{ "data-testid": "clean-po-field", "data-highlighted": activeTarget === "po" ? "true" : "false" } as React.InputHTMLAttributes<HTMLInputElement>} footer={poSource ? <CleanSourceChip target="po" source={poSource} onFocusTarget={onFocusTarget} /> : null} />
              <CleanFieldIssues issues={fieldIssues("po")} />
           </div>
           <div
@@ -7785,7 +7814,7 @@ function CleanOrderWorkstation({
             <CleanAiSummaryRow label="Customer" value={form.reviewedCustomerJson.companyName || form.reviewedCustomerJson.sourceName} source={form.reviewedCustomerJson.selectedCustomerSource} confidence={form.reviewedCustomerJson.selectedCustomerConfidence} target="customer" activeTarget={activeTarget} onFocusTarget={onFocusTarget} />
             <CleanAiSummaryRow label="Product" value={firstLine?.productName} source={firstLine?.selectedProductSource} confidence={firstLine?.interpretedProductConfidence} target="product" activeTarget={activeTarget} onFocusTarget={onFocusTarget} />
             <CleanAiSummaryRow label="Quantity" value={firstLine?.quantity ?? null} source={firstLine?.quantitySource} confidence={cleanDraft?.lineItems[0]?.confidence} target="quantity" activeTarget={activeTarget} onFocusTarget={onFocusTarget} />
-            <CleanAiSummaryRow label="Size" value={firstLineSize} source={firstLine?.dimensionsSource} confidence={cleanDraft?.lineItems[0]?.confidence} target="dimensions" activeTarget={activeTarget} onFocusTarget={onFocusTarget} />
+            <CleanAiSummaryRow label="Size" value={firstLineSize} source={firstLine?.dimensionsArtworkFileId ? "artwork_measurement" : firstLine?.dimensionsSource} confidence={firstLine?.dimensionsArtworkFileId ? null : cleanDraft?.lineItems[0]?.confidence} target="dimensions" activeTarget={activeTarget} onFocusTarget={onFocusTarget} />
             <CleanAiSummaryRow label="Artwork" value={firstLineArtworkLinked ? "Attached" : "Missing"} source={firstLineArtworkLinked ? "attachment" : null} confidence={cleanDraft?.artwork[0]?.confidence} target="artwork" activeTarget={activeTarget} onFocusTarget={onFocusTarget} />
           </div>
           {activeEvidenceComparison && (
@@ -7793,8 +7822,8 @@ function CleanOrderWorkstation({
               <div className="font-bold uppercase tracking-wide text-blue-800 dark:text-blue-100">{activeEvidenceComparison.label} evidence</div>
               <div className="mt-1 grid grid-cols-3 gap-2">
                 <span>Primary: {activeEvidenceComparison.primary}</span>
-                <span>Secondary: {activeEvidenceComparison.secondary}</span>
-                <span>Confidence: {activeEvidenceComparison.confidence}</span>
+                {activeEvidenceComparison.secondary && <span>Secondary: {activeEvidenceComparison.secondary}</span>}
+                {activeEvidenceComparison.confidence && <span>Confidence: {activeEvidenceComparison.confidence}</span>}
               </div>
               {activeEvidenceComparison.conflict && <div className="mt-1 font-semibold text-amber-800 dark:text-amber-200">Conflict detected</div>}
             </div>
@@ -10052,7 +10081,7 @@ export default function InboundOrdersPage() {
         {lastConvertedOrderId && (
           <Alert className="mt-3">
             <Sparkles className="h-4 w-4" />
-            <AlertTitle>Order Created � {lastConvertedOrderNumber}</AlertTitle>
+            <AlertTitle>Order Created � {lastConvertedOrderNumber}</AlertTitle>
             <AlertDescription>
               <a className="font-medium text-primary underline" href={buildOrderDetailReturnPath(`/orders/${lastConvertedOrderId}`, `${window.location.pathname}${window.location.search}${window.location.hash}`)}>
                 Open order {lastConvertedOrderNumber ?? lastConvertedOrderId}

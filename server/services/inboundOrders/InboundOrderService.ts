@@ -1,3 +1,5 @@
+import { INITIAL_ORDER_LINE_QUANTITY } from "@shared/orderLineItemInitialization";
+import { inboundArtworkSizeReview, inboundArtworkTrimBox, inboundPdfFileIdentity, readInboundPdfSizeAnalysis } from "@shared/inboundPdfSizeAnalysis";
 import { productKnowledgeSizeFits } from "../../storage/inboundProductKnowledgeMatcher";
 import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { applyInboundReviewProjection, resolveInboundReviewIssue, isReviewableInboundInterpretation } from '@shared/inboundReviewIssues';
@@ -5,7 +7,6 @@ import { InboundEmailIntakeSettingsService } from '../inboundEmailIntakeSettings
 import { dateOnlyDeadline } from "@shared/orderDeadline";
 import { readInboundParsedDraft } from './inboundParsedDraft';
 import { z } from "zod";
-import { inboundArtworkSizeReview } from "@shared/inboundPdfSizeAnalysis";
 import {
   isActiveClassifiedArtworkLink,
   hasAssignedClassifiedArtwork,
@@ -4548,6 +4549,7 @@ export class InboundOrderService {
     const customerIntelligenceJson = customerIntelligence.summary;
     const reviewedLineItemsJson: InboundOrderReviewDraftPayload["reviewedLineItemsJson"] = [];
     const unsupportedRequestsJson: InboundUnsupportedRequestFinding[] = [];
+    const requiresEnteredDimensionsByLine: boolean[] = [];
     for (let sourceLineItemIndex = 0; sourceLineItemIndex < draft.lineItems.length; sourceLineItemIndex++) {
       const lineItem = draft.lineItems[sourceLineItemIndex];
       const productInterpretation = await this.interpretLineItemProduct(args.organizationId, lineItem);
@@ -4607,6 +4609,7 @@ export class InboundOrderService {
         ));
       }
 
+      requiresEnteredDimensionsByLine.push(requiresEnteredDimensions);
       reviewedLineItemsJson.push({
         sourceLineItemId: null,
         sourceLineItemIndex,
@@ -4618,8 +4621,8 @@ export class InboundOrderService {
         interpretedProductReason: productInterpretation?.reason ?? null,
         interpretedProductConfidence: productInterpretation?.confidence ?? null,
         productUnresolved: !selectedProductId,
-        quantity: lineItem.quantity,
-        quantitySource: lineItem.quantity ? this.reviewQuantitySource(lineItem) : null,
+        quantity: lineItem.quantity ?? (selectedProductId ? INITIAL_ORDER_LINE_QUANTITY : null),
+        quantitySource: lineItem.quantity ? this.reviewQuantitySource(lineItem) : selectedProductId ? "entry_default" : null,
         width: requiresEnteredDimensions ? lineItem.width : null,
         height: requiresEnteredDimensions ? lineItem.height : null,
         dimensionsUnit: requiresEnteredDimensions ? lineItem.dimensionsUnit : null,
@@ -4646,6 +4649,28 @@ export class InboundOrderService {
       files: args.files,
       reviewedLineItemsJson,
     });
+    const linkedLines = artworkLinkSuggestions.reviewedLineItemsJson;
+    const filesById = new Map(args.files.map(file => [file.id, file]));
+    const trimBoxesByFile = new Map(draft.evidence.items.flatMap(item => item.sourceId && item.artworkTrimBox ? [[item.sourceId, item.artworkTrimBox] as const] : []));
+    for (const [index, line] of linkedLines.entries()) {
+      if (!requiresEnteredDimensionsByLine[index] || line.width || line.height) continue;
+      if (draft.evidence.reconciliation?.dimensions.status === "conflict"
+        || draft.evidence.conflicts.some(conflict => /dimension|size/i.test(conflict.code))) continue;
+      const links = line.artworkLinks.filter(isActiveClassifiedArtworkLink);
+      if (links.length !== 1 || linkedLines.some(other => other !== line && other.artworkLinks.some(link => link.fileId === links[0].fileId))) continue;
+      const file = filesById.get(links[0].fileId);
+      if (!file || file.status !== "available") continue;
+      const fileIdentity = inboundPdfFileIdentity(file);
+      const metadata = file.metadataJson as Record<string, unknown> | null;
+      const parsedTrimBox = trimBoxesByFile.get(file.id);
+      const trimBox = parsedTrimBox?.fileIdentity === fileIdentity ? parsedTrimBox
+        : inboundArtworkTrimBox(readInboundPdfSizeAnalysis(metadata?.pdfSizeAnalysis), fileIdentity);
+      if (!trimBox) continue;
+      Object.assign(line, { width: trimBox.widthIn, height: trimBox.heightIn, dimensionsUnit: "in",
+        dimensionsSource: "source_evidence", dimensionsArtworkFileId: file.id });
+    }
+    const assignedArtwork = linkedLines.flatMap(line => line.artworkLinks.filter(isActiveClassifiedArtworkLink));
+    const soleArtworkName = linkedLines.length === 1 && assignedArtwork.length === 1 ? assignedArtwork[0].filename : null;
 
     const payload = inboundOrderReviewDraftPayloadSchema.parse({
       status: "draft",
@@ -4668,7 +4693,7 @@ export class InboundOrderService {
         notes: null,
       },
       reviewedOrderJson: {
-        jobLabel: suggestInboundJobLabel(draft.order.jobLabel, getManualInboundEvidence(args.record).subject, draft.order.poNumber),
+        jobLabel: suggestInboundJobLabel(draft.order.jobLabel, getManualInboundEvidence(args.record).subject, draft.order.poNumber, soleArtworkName),
         poNumber: draft.order.poNumber,
         dueDate: draft.order.requestedDeadline?.date ?? normalizeInboundReviewedDueDate(draft.order.requestedDueDate, args.record.receivedAt),
         deadlineJson: {requested: draft.order.requestedDeadline ?? (normalizeInboundReviewedDueDate(draft.order.requestedDueDate,args.record.receivedAt) ? dateOnlyDeadline(normalizeInboundReviewedDueDate(draft.order.requestedDueDate,args.record.receivedAt)!.slice(0,10),draft.order.requestedDueDate) : null),accepted:null},
@@ -4681,7 +4706,7 @@ export class InboundOrderService {
       },
       reviewedLineItemsJson: artworkLinkSuggestions.reviewedLineItemsJson,
       reviewedArtworkJson: {
-        status: hasArtwork ? "supplied" : "missing",
+        status: hasArtwork || assignedArtwork.length > 0 ? "supplied" : "missing",
         refs: draft.artwork.map((artwork) => ({
           filename: artwork.filename,
           sourceReference: artwork.sourceReference,
@@ -4726,6 +4751,8 @@ export class InboundOrderService {
     }));
     const unassignedAttachments: InboundOrderArtworkLink[] = [];
 
+    const availableArtwork = args.files.filter(file => file.status === "available" && file.fileRecordId
+      && attachmentClassificationFromInboundFile(file).classification === "ARTWORK");
     for (const file of args.files) {
       const baseLink = this.artworkLinkFromInboundFile(file, "unresolved", null, "Stored inbound attachment awaiting staff assignment.");
       if (file.status !== "available" || !file.fileRecordId || (file.metadataJson as any)?.attachmentState === "blocked_file_type") {
@@ -4750,14 +4777,15 @@ export class InboundOrderService {
       const ranked = scores.sort((a, b) => b.score.score - a.score.score);
       const top = ranked[0] ?? null;
       const runnerUp = ranked[1] ?? null;
-      const confident = Boolean(top && top.score.score >= 70 && (!runnerUp || top.score.score - runnerUp.score.score >= 12));
+      const soleArtwork = reviewedLineItemsJson.length === 1 && availableArtwork.length === 1 && availableArtwork[0].id === file.id;
+      const confident = soleArtwork || Boolean(top && top.score.score >= 70 && (!runnerUp || top.score.score - runnerUp.score.score >= 12));
 
       if (confident && top) {
         reviewedLineItemsJson[top.index].artworkLinks.push({
           ...baseLink,
           source: "ai_suggested",
           confidence: Math.min(100, Math.round(top.score.score)),
-          reason: top.score.reason,
+          reason: soleArtwork ? "Only available artwork for the only line." : top.score.reason,
         });
         continue;
       }
@@ -4936,7 +4964,7 @@ export class InboundOrderService {
         } : {}),
         ...(dimensionsWereStaffSelected ? {
           width: existingLineItem.width, height: existingLineItem.height, dimensionsUnit: existingLineItem.dimensionsUnit,
-          dimensionsSource: existingLineItem.dimensionsSource,
+          dimensionsSource: existingLineItem.dimensionsSource, dimensionsArtworkFileId: existingLineItem.dimensionsArtworkFileId,
         } : {}),
         ...(existingLineItem.materialSource === "staff_selected" ? { materialText: existingLineItem.materialText, materialSource: existingLineItem.materialSource } : {}),
         ...(existingLineItem.printSpecsSource === "staff_selected" ? { printSpecs: existingLineItem.printSpecs, printSpecsSource: existingLineItem.printSpecsSource } : {}),
@@ -5524,6 +5552,14 @@ export class InboundOrderService {
     organizationId: string,
     lineItem: InboundOrderParsedDraft["lineItems"][number],
   ): Promise<{ productId: string; label: string; confidence: number; reason: string } | null> {
+    if (!lineItem.proposedProductId && lineItem.productChoiceQuestion) return null;
+    if (lineItem.proposedProductId && lineItem.productProposalReason) {
+      const proposal = await this.repository.getProductActivePbv2Tree(organizationId, lineItem.proposedProductId);
+      if (proposal?.activeTree && productKnowledgeSizeFits(lineItem, proposal.activeTree.treeJson as OptionTreeV2)) {
+        return { productId: proposal.product.id, label: proposal.product.name,
+          confidence: lineItem.confidence, reason: lineItem.productProposalReason };
+      }
+    }
     const candidates = new Map<string, { productId: string; label: string; confidence: number; reason: string }>();
     for (const candidate of lineItem.productCandidates) {
       const trustedProduct = await this.repository.getProductActivePbv2Tree(organizationId, candidate.id);

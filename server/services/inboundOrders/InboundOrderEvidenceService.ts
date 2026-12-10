@@ -1,3 +1,6 @@
+import { inboundCustomerPoEvidence } from "@shared/inboundCustomerPo";
+import { analyzePdfBytes } from "../artwork/analyzePdfSize";
+import { inboundArtworkTrimBox, inboundPdfFileIdentity, readInboundPdfSizeAnalysis } from "@shared/inboundPdfSizeAnalysis";
 import { InboundParseDeadline, InboundParseFailure } from './inboundParseDeadline';
 import { promises as fsPromises } from "fs";
 
@@ -424,10 +427,7 @@ export function extractPurchaseOrderFields(args: {
   const selectedDate = dateCandidates[0] ?? null;
   const dimensions = extractDimensionsWithSource(text);
   const quantity = extractQuantityWithSource(text);
-  const poNumber = firstMatchWithSource(text, [
-    /\bpurchase\s+order\s*(?:number|no\.?|#|:)?\s*[:#]?\s*(?!date\b)([A-Z0-9-]{3,})/i,
-    /\bpo\s*(?:number|no\.?|#|:)?\s*[:#]?\s*(?!date\b)([A-Z0-9-]{3,})/i,
-  ]);
+  const poNumber = inboundCustomerPoEvidence(text);
   const sourceDocument = poNumber?.value ? `Purchase Order ${poNumber.value}` : args.sourceDocument;
   const material = firstMatchWithSource(text, [
     /\bstock\s*[:#]\s*(\d+(?:\.\d+)?\s*(?:mil|mm)\s+(?:white\s+)?(?:coro(?:plast)?|corrugated\s+plastic))\b/i,
@@ -957,8 +957,18 @@ export class InboundOrderEvidenceService {
         const extracted = await (deadline ? deadline.run('pdf_text_extraction', () => extractMachineReadablePdfText(buffer, deadline.signal), 15_000, file.id) : extractMachineReadablePdfText(buffer));
         const scanned = extracted.scannedPageNumbers;
         const noText = !extracted.hasExtractableText;
-        if (noText && !vision) throw new InboundParseFailure('pdf_no_text', 'PDF contains no extractable text and the configured model has no validated vision capability. Review the original or use a supported vision model; no PO details were inferred.', 'pdf_text_extraction');
         const detected = detectAttachmentDocument(extracted.text, fileName);
+        const isArtwork = manual ? manual.classification === "ARTWORK" : file.role === "artwork"
+          && detected.documentType !== "purchase_order" && !isLikelyPurchaseOrderAttachment(file);
+        const fileIdentity = inboundPdfFileIdentity(file);
+        const metadata = file.metadataJson as Record<string, unknown> | null;
+        const cached = readInboundPdfSizeAnalysis(metadata?.pdfSizeAnalysis);
+        const measure = () => analyzePdfBytes(buffer, fileIdentity);
+        const artworkTrimBox = isArtwork ? inboundArtworkTrimBox(
+          cached?.status === "succeeded" && cached.fileIdentity === fileIdentity
+            ? cached : await (deadline ? deadline.run("pdf_geometry", measure, 5_000, file.id) : measure()), fileIdentity,
+        ) : undefined;
+        if (noText && !vision && !artworkTrimBox) throw new InboundParseFailure('pdf_no_text', 'PDF contains no extractable text and the configured model has no validated vision capability. Review the original or use a supported vision model; no PO details were inferred.', 'pdf_text_extraction');
         const poSummary = detected.documentType === "purchase_order" && !extracted.formPageNumbers?.length
           ? extractPurchaseOrderFields({ text: extracted.text, receivedAt: record.receivedAt, sourceDocument: fileName })
           : null;
@@ -968,16 +978,18 @@ export class InboundOrderEvidenceService {
           rawText: extracted.text,
           pageCount: extracted.pageCount,
           ...detected,
+          ...(isArtwork ? { documentType: "artwork_reference" as const, artworkTrimBox } : {}),
           extractionStatus: "successful",
           poSummary,
           warnings: [
             ...(extracted.formPageNumbers?.length ? [warning('pdf_form_fields', 'PDF form values and page layout are supplied as evidence. Field names and heuristic summaries are advisory; interpret values in their visual context.', 'info')] : []),
-            ...(scanned.length ? [warning('pdf_visual_reading', `Pages ${scanned.join(', ')} require visual interpretation; text does not cover them.`, 'info')] : []),
+            ...(noText && artworkTrimBox ? [warning("artwork_pdf_geometry", "The artwork has a measured TrimBox and no extractable text.", "info")] : []),
+            ...(scanned.length && !(noText && artworkTrimBox) ? [warning('pdf_visual_reading', `Pages ${scanned.join(', ')} require visual interpretation; text does not cover them.`, 'info')] : []),
             ...(extracted.truncated ? [warning('pdf_text_coverage_limited', 'Extracted PDF text is bounded or used the fallback reader; review original document coverage.', 'warning')] : []),
           ],
         }, manual, record);
         const visualPages = [...new Set([...scanned, ...(extracted.formPageNumbers ?? [])])];
-        if (item && visualPages.length && vision) {
+        if (item && visualPages.length && vision && !(noText && artworkTrimBox)) {
           const selectedPages = visualPages.slice(0, Math.max(0, 4 - pageImages.length));
           try {
             if (selectedPages.length) {
