@@ -1,3 +1,5 @@
+import { afterOperationalCommit } from './operationalDependencyEvents';
+import { portalMailScheduler } from './accountMailScheduling';
 import { createHash, randomUUID } from 'node:crypto';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -91,6 +93,7 @@ export function registerPortalMailOperations(ops: StaffOperationRegistry) {
             if (!inserted.rows.length) throw fail('A delivery for this recipient is pending or needs reconciliation. No new mail was submitted.');
           }
         }
+        if (pending) afterOperationalCommit(async () => portalMailScheduler.wake());
         return { submissionId:requestId,batchId:b.id,queued:pending };
       } }));
   }

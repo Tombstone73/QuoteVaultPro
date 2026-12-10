@@ -1,3 +1,4 @@
+import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import type { Express, Request, RequestHandler } from "express";
 import { registerCustomerPortalOperations } from '../operations/customerPortal';
 import { registerPortalMailOperations } from '../services/portalMailSubmissions';
@@ -180,7 +181,7 @@ export function registerCustomerPortalAccessAdminRoutes(app: Express, deps: Admi
   const submitMail = (req: Request, operation: string, input: Record<string, unknown>) => {
     const requestKey = req.get('Idempotency-Key') ?? req.body?.requestKey;
     if (!z.string().uuid().safeParse(requestKey).success) throw Object.assign(new Error('A portal submission key is required.'), {status:400});
-    return execute(req, operation, { ...input, requestKey });
+    return withOperationalEventScope(() => execute(req, operation, { ...input, requestKey }));
   };
 
   app.get("/api/customer-portal-onboarding/companies", ...adminGuards, async (req, res) => {

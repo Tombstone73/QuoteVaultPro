@@ -1,3 +1,4 @@
+import { portalMailScheduler, staffAccountNoticeScheduler } from './services/accountMailScheduling';
 import { registerEpsCallbackRoutes } from "./routes/epsCallback.routes";
 import { cleanupLineCreateRequests } from "./services/lineCreateRequests";
 import { runShipmentTrackingTick } from './services/shipmentTrackingService';
@@ -243,30 +244,8 @@ process.on('uncaughtException', (error) => {
           finally { recovering = false; }
         }, 60000).unref();
       }
-      if (isWorkerEnabled('STAFF_ACCOUNT_NOTICE', true)) {
-        let running = false;
-        setInterval(async () => {
-          if (running) return;
-          running = true;
-          try {
-            const { deliverStaffAccountNotice } = await import('./services/staffAccountNotice');
-            for (let i = 0; i < 20 && await deliverStaffAccountNotice(); i++) { /* bounded queue drain */ }
-          } catch { console.warn('[StaffAccountNotice] Worker deferred; claimed deliveries will not be retried.'); }
-          finally { running = false; }
-        }, 15000).unref();
-      }
-      if (isWorkerEnabled('PORTAL_MAIL', true)) {
-        let running = false;
-        setInterval(async () => {
-          if (running) return;
-          running = true;
-          try {
-            const { deliverNextPortalMail } = await import('./services/portalMailWorker');
-            for (let i = 0; i < 20 && await deliverNextPortalMail(); i++) { /* bounded queue drain */ }
-          } catch { console.warn('[PortalMail] Worker deferred; claimed deliveries will not be retried.'); }
-          finally { running = false; }
-        }, 15000).unref();
-      }
+      if (isWorkerEnabled('STAFF_ACCOUNT_NOTICE', true)) staffAccountNoticeScheduler.start();
+      if (isWorkerEnabled('PORTAL_MAIL', true)) portalMailScheduler.start();
       if (isWorkerEnabled('ORDER_CREATE_EFFECTS', true)) {
         let recovering = false;
         setInterval(async () => {

@@ -19,18 +19,26 @@ async function finish(tx:Tx, id:string, state:'sent'|'uncertain'|'stale') {
     status=case when pending>1 then 'running' when failed>0 or ${state}<>'sent' then 'completed_with_failures' else 'completed' end where id=${row.batch_id} and organization_id=${row.organization_id}`);
 }
 
+export async function nextPortalMailReconciliationAt(): Promise<Date | null> {
+  const { rows: [row] } = await db.execute(sql`select min(updated_at) + interval '1 hour' as due_at
+    from portal_mail_submissions where state in ('claimed','sending')`);
+  const due = row?.due_at;
+  return due instanceof Date ? due : due ? new Date(String(due)) : null;
+}
+
 /** Claim only queued work. Once the claim commits, crash recovery never resends it. */
 export async function deliverNextPortalMail(send:Send=(org,mail)=>emailService.sendEmail(org,mail), organizationId?:string):Promise<boolean> {
-  const job=await db.transaction(async tx=>{
-    const interrupted=await tx.execute(sql`select id from portal_mail_submissions where state in ('claimed','sending') and updated_at < now()-interval '1 hour' ${organizationId?sql`and organization_id=${organizationId}`:sql``} order by updated_at limit 1 for update skip locked`);
+  const { job, reconciled }=await db.transaction(async tx=>{
+    const interrupted=await tx.execute(sql`select id from portal_mail_submissions where state in ('claimed','sending') and updated_at <= now()-interval '1 hour' ${organizationId?sql`and organization_id=${organizationId}`:sql``} order by updated_at limit 1 for update skip locked`);
     if (interrupted.rows[0]) await finish(tx,String(interrupted.rows[0].id),'uncertain');
     const {rows:[r]}=await tx.execute(sql`select s.id,s.organization_id,s.revision,s.target,s.item_id,r.actor_user_id, s.created_at from portal_mail_submissions s join portal_mail_requests r on r.id=s.request_id and r.organization_id=s.organization_id
       where s.state='queued' ${organizationId?sql`and s.organization_id=${organizationId}`:sql``} order by s.created_at,s.id limit 1 for update of s skip locked`);
-    if (!r) return null;
+    const reconciled = Boolean(interrupted.rows[0]);
+    if (!r) return {job:null,reconciled};
     await tx.execute(sql`update portal_mail_submissions set state='claimed',updated_at=now() where id=${r.id}`);
-    return {id:String(r.id),org:String(r.organization_id),actor:String(r.actor_user_id),item:String(r.item_id),spec:r.target as Spec,revision:String(r.revision),createdAt:new Date(String(r.created_at)).getTime()};
+    return {reconciled, job:{id:String(r.id),org:String(r.organization_id),actor:String(r.actor_user_id),item:String(r.item_id),spec:r.target as Spec,revision:String(r.revision),createdAt:new Date(String(r.created_at)).getTime()}};
   });
-  if (!job) return false;
+  if (!job) return reconciled;
   let submitted=false;
   try {
     const envelope=await db.transaction(async tx=>{

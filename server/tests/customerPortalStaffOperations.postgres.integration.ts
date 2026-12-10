@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import express from 'express';
 import request from 'supertest';
 import { and, eq, sql } from 'drizzle-orm';
-import { expect, test } from '@jest/globals';
+import { expect, jest, test } from '@jest/globals';
+import { portalMailScheduler } from '../services/accountMailScheduling';
 import { auditLogs, customers, customerContacts, customerContactLinks, customerPortalAccess, organizationAiSettings, organizations, users, userOrganizations } from '@shared/schema';
 import { deliverNextPortalMail } from '../services/portalMailWorker';
 import { db } from '../db';
@@ -63,11 +64,14 @@ test('portal admin operations deny employee and foreign targets; only fresh huma
   expect(csv.text.trim().split(/\r?\n/)).toHaveLength(2); // Same name in another tenant must not add a row.
   await request(app).get('/api/customer-portal-onboarding/export.csv?search=not-a-matching-company').expect(200).expect(r=>expect(r.text.trim().split(/\r?\n/)).toHaveLength(1));
   const selection={customerId:local.id,contactId:contact.id};
+  const wake = jest.spyOn(portalMailScheduler, 'wake');
   const invite=await dispatchNativeGoFixture(app,gateway,actor,'portal.invite_contact',selection);
   const submissions=()=>db.execute(sql`select id,state,target from portal_mail_submissions where organization_id=${org}`);
   expect((await submissions()).rows).toHaveLength(0);
+  expect(wake).not.toHaveBeenCalled();
   const receipt=await invite.go().expect(200); expect([200,409]).toContain((await invite.go()).status);
   expect((await submissions()).rows).toHaveLength(1);
+  expect(wake).toHaveBeenCalledTimes(1);
   let sends=0;
   expect(await deliverNextPortalMail(async (organizationId,mail)=>{ expect(organizationId).toBe(org); expect(mail.to).toBe(contact.email); await mail.beforeProviderSubmission(); sends++; },org)).toBe(true);
   expect((await submissions()).rows[0].state).toBe('sent');
@@ -75,8 +79,10 @@ test('portal admin operations deny employee and foreign targets; only fresh huma
   expect(JSON.stringify([invite.plan,receipt.body,(await submissions()).rows])).not.toMatch(/portalSetupUrl|accept-invite\?|tokenHash/);
   const [issued]=await db.select().from(customerPortalAccess).where(eq(customerPortalAccess.contactId,contact.id));
   const resendPath=`/api/customer-portal-access/${issued.id}/resend-invite`, key=randomUUID();
+  wake.mockClear();
   await request(app).post(resendPath).set('Idempotency-Key',key).expect(202);
   await request(app).post(resendPath).set('Idempotency-Key',key).expect(202);
+  expect(wake).toHaveBeenCalledTimes(1);
   await deliverNextPortalMail(async (_org,mail)=>{ await mail.beforeProviderSubmission(); sends++; throw Error('simulated lost acknowledgement'); },org);
   expect((await submissions()).rows.map(r=>r.state).sort()).toEqual(['sent','uncertain']);
   await request(app).post(resendPath).set('Idempotency-Key',randomUUID()).expect(409);
@@ -113,4 +119,5 @@ test('portal admin operations deny employee and foreign targets; only fresh huma
   expect(revoked).toBe(false);
   const history=await ops.read('portal.batches',actor,{}) as {needsReconciliation:boolean}[];
   expect(history.some(b=>b.needsReconciliation)).toBe(true);
+  wake.mockRestore();
 });

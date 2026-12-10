@@ -1,3 +1,5 @@
+import { afterOperationalCommit } from '../services/operationalDependencyEvents';
+import { staffAccountNoticeScheduler } from '../services/accountMailScheduling';
 import { sql } from 'drizzle-orm';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -64,6 +66,7 @@ async function apply(a: Actor, i: Input, tx: Tx) {
   }
   const { rows: [notice] } = await tx.execute(sql`insert into outbound_notifications(organization_id,related_type,related_id,channel,to_address,status) values(${a.organizationId},${kind},${id},'email',${r.email},'PENDING') returning id`);
   await tx.execute(sql`insert into audit_logs(organization_id,user_id,action_type,entity_type,entity_id,description,new_values) values(${a.organizationId},${a.userId},'staff.account_notice.queued','outbound_notification',${notice.id},'Staff account notice queued',${JSON.stringify({actorRole:a.organizationRole,targetRole:r.role})}::jsonb)`);
+  afterOperationalCommit(async () => staffAccountNoticeScheduler.wake());
   return { success: true, delivery: 'queued', message: 'Staff account notice queued.', data: { user: { id, email:r.email, orgRole:r.role }, id, email:r.email, orgRole:r.role } };
 }
 const policy = { available: async (a:Actor,tx?:Tx) => {
