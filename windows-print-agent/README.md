@@ -1,6 +1,6 @@
 # PrintersHero Windows Print Agent
 
-Version 1.0.33
+Version 1.0.34
 
 Setup reports five explicit stages and bounded server confirmation waits. The
 executable and tray reuse the existing PrintersHero icon. No service architecture
@@ -22,12 +22,20 @@ The agent keeps a direct, outbound Supabase Realtime subscription using its
 paired capability topic. When PrintersHero durably queues a Traveler, it sends
 a data-free `queue_changed` wake signal. The agent then checks its authenticated
 queue, claims, renders, and prints serially until the active queue is empty.
-There is no separate recurring job-queue polling loop. An authenticated heartbeat
-runs every 30 seconds and announces compatible queued work, with a 20-second
-HTTP timeout. It reports the executable version, inventory, and bounded
-connection state. A pending flag signals the existing scheduler; the heartbeat
-itself cannot enqueue or repeat a print. Channel rejoins
-(including a rejoin without socket reopening) trigger one serialized catch-up.
+The updated agent negotiates in-memory presence with the backend. Once opted in,
+30-second status reports carry no database work. It rechecks its durable pairing
+and pending queue on startup and every ten minutes at a shared UTC boundary, and
+persists printer inventory when it changes. The first lost backend presence lease
+is renewed promptly, with bounded retries. A restored Realtime channel, including
+channel-only rejoins, always triggers serialized queue catch-up. A healthy
+subscription waits passively between wakes. The sparse database check is a safety
+net for a missed wake whose bounded retry was lost across a restart.
+
+Release the compatible backend first. Enable `PRINT_AGENT_VOLATILE_PRESENCE_ENABLED=true`
+only on a single backend replica with the existing Supabase wake settings. Then
+install the separately approved agent build. The existing downloadable package and
+older agents keep their legacy heartbeat behavior. Keep the setting off when
+there is no single authoritative backend process for in-memory status.
 The SDK may reconnect normally; an unavailable channel is rebuilt after 60
 seconds, with local backoff capped at 30 seconds. Initial connect/join waits
 are bounded. Claimed and submitted jobs are never retried by reconnect.

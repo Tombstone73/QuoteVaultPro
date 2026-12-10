@@ -14,11 +14,12 @@ using Supabase.Realtime.Models;
 
 namespace PrintersHero.PrintAgent;
 record Job(string id, string? orderId, string? documentType, JsonElement? printContext, int copies, string? printNote, decimal trailingFeedMm, string? queueName, string? destinationName, string? location);
-record HeartbeatResponse(bool hasPendingDirectPrintJobs);
+record HeartbeatResponse(bool hasPendingDirectPrintJobs, int presenceProtocol = 0);
+record ConnectionReport(string state, string? error);
 record Claim(string id, string? orderId, string? documentType, JsonElement? printContext, int copies, string? printNote, decimal trailingFeedMm, string? travelerUrl, string? queueName);
 sealed class QueueChangedBroadcast : BaseBroadcast { }
 static class Program {
-  const string AgentVersion = "1.0.33";
+  const string AgentVersion = "1.0.34";
   const decimal BaseTravelerTrailingFeedMm = 38.1m;
   const decimal MaxAdditionalTrailingFeedMm = 100m;
   static readonly string BaseUrl = (Environment.GetEnvironmentVariable("PRINTERSHERO_API_BASE_URL") ?? "").TrimEnd('/');
@@ -30,7 +31,8 @@ static class Program {
   static readonly object LogGate = new();
   static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(20) };
   static BridgeTrayController? Tray;
-  static string ConnectionState = "reconnecting";
+  static readonly object ConnectionGate = new();
+  static volatile string ConnectionState = "reconnecting";
   static string? ConnectionError;
   static DateTimeOffset? LastHeartbeat;
   static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { NumberHandling = JsonNumberHandling.AllowReadingFromString };
@@ -73,34 +75,75 @@ static class Program {
   }
   static void Log(string message) { try { lock (LogGate) { Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!); File.AppendAllText(LogPath, $"{DateTimeOffset.UtcNow:O} {message}{Environment.NewLine}"); } } catch (IOException) { /* Diagnostics must not stop recovery or duplicate a print. */ } }
   static void SetConnection(string state, string? error = null) {
-    if (ConnectionState == "authentication_required") return;
-    ConnectionState = state; ConnectionError = error;
-  }
-  static async Task ReportPresenceLoop() {
-    while (Volatile.Read(ref AgentShuttingDown) == 0) {
-      await ReportAgentPresenceAsync();
-      var label = ConnectionState switch { "connected" => "Connected", "reconnecting" => "Reconnecting", "authentication_required" => "Authentication Required", _ => "Disconnected" };
-      var detail = $"{label}\nLast heartbeat: {(LastHeartbeat?.ToLocalTime().ToString("g") ?? "not confirmed")}\n" +
-        (ConnectionError == "pairing_required" ? "Run setup-agent.cmd to pair again." : ConnectionError == "api_unavailable" ? "API unreachable; check network and API host." : ConnectionError == "realtime_unavailable" ? "Wake channel unavailable; reconnecting automatically." : "No connection error reported.");
-      var dispatcher = StaDispatcher;
-      if (dispatcher is not null && !dispatcher.IsDisposed) { try { dispatcher.BeginInvoke(new Action(() => Tray?.Update(detail))); } catch (InvalidOperationException) { } }
-      await Task.Delay(TimeSpan.FromSeconds(30));
+    lock (ConnectionGate) {
+      if (ConnectionState == "authentication_required" || (ConnectionState == state && ConnectionError == error)) return;
+      ConnectionState = state; ConnectionError = error;
     }
+    RefreshTray();
   }
-  // Reuse the authenticated heartbeat to discover missed wakes; only queued jobs are eligible.
-  // The paired token scopes every heartbeat to this installation.
-  static async Task ReportAgentPresenceAsync() {
+
+  static void RefreshTray() {
+    var dispatcher = StaDispatcher;
+    if (dispatcher is null || dispatcher.IsDisposed) return;
     try {
-      if (ConnectionState != "authentication_required" && RealtimeClient?.Socket?.IsConnected == true && RealtimeChannel?.State == Supabase.Realtime.Constants.ChannelState.Joined) SetConnection("connected");
-      var windowsQueues = PrinterSettings.InstalledPrinters.Cast<string>().ToArray();
-      var heartbeat = await Post<HeartbeatResponse>("/api/local-bridge/heartbeat", new { name = Environment.MachineName, agentVersion = AgentVersion, windowsQueues, connection = new { state = ConnectionState, error = ConnectionError } });
-      if (heartbeat?.hasPendingDirectPrintJobs == true) _ = ObserveQueueDrainSignal("heartbeat pending-queue catch-up");
-      LastHeartbeat = DateTimeOffset.UtcNow;
-      Log($"Agent version {AgentVersion} registered with PrintersHero.");
-    } catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized || ex.StatusCode == System.Net.HttpStatusCode.Forbidden) {
-      ConnectionState = "authentication_required"; ConnectionError = "pairing_required";
-      Log("Agent authentication required. Run setup-agent.cmd to pair again.");
-    } catch { SetConnection("disconnected", "api_unavailable"); Log("Agent heartbeat failed: API unavailable."); }
+      dispatcher.BeginInvoke(new Action(() => {
+        ConnectionReport report;
+        lock (ConnectionGate) report = new(ConnectionState, ConnectionError);
+        var label = report.state switch { "connected" => "Connected", "reconnecting" => "Reconnecting", "authentication_required" => "Authentication Required", _ => "Disconnected" };
+        var detail = $"{label}\\nLast presence report: {(LastHeartbeat?.ToLocalTime().ToString("g") ?? "not confirmed")}\\n" +
+          (report.error == "pairing_required" ? "Run setup-agent.cmd to pair again." : report.error == "api_unavailable" ? "API unreachable; check network and API host." : report.error == "realtime_unavailable" ? "Wake channel unavailable; reconnecting automatically." : "No connection error reported.");
+        Tray?.Update(detail);
+      }));
+    } catch (InvalidOperationException) { /* Dispatcher is closing. */ }
+  }
+
+  static async Task ReportPresenceLoop() {
+    var schedule = new PrintPresenceSchedule();
+    string[]? reportedQueues = null;
+    while (Volatile.Read(ref AgentShuttingDown) == 0 && ConnectionState != "authentication_required") {
+      try {
+        var windowsQueues = PrinterSettings.InstalledPrinters.Cast<string>().Order(StringComparer.Ordinal).ToArray();
+        var now = DateTimeOffset.UtcNow;
+        var realtimeReady = RealtimeClient?.Socket?.IsConnected == true && RealtimeChannel?.State == Supabase.Realtime.Constants.ChannelState.Joined;
+        ConnectionReport connection;
+        lock (ConnectionGate) {
+          connection = realtimeReady ? new("connected", null) : new(ConnectionState, ConnectionError);
+        }
+        if (schedule.HeartbeatDue(now, reportedQueues is null || !windowsQueues.SequenceEqual(reportedQueues))) {
+          await Heartbeat();
+        } else {
+          try {
+            await Post("/api/local-bridge/presence", connection);
+          } catch (HttpRequestException ex) when (ex.StatusCode is System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.NotFound) {
+            // After a backend restart, renew once promptly from the durable pairing.
+            // A lost lease cannot turn into continuous DB-backed reauthorization.
+            if (!schedule.CanRepairLease(now)) throw;
+            await Heartbeat();
+          }
+        }
+        LastHeartbeat = DateTimeOffset.UtcNow;
+        if (RealtimeClient?.Socket?.IsConnected == true && RealtimeChannel?.State == Supabase.Realtime.Constants.ChannelState.Joined)
+          SetConnection("connected");
+        RefreshTray();
+
+        async Task Heartbeat() {
+          schedule.BeginHeartbeat(now);
+          var reply = await Post<HeartbeatResponse>("/api/local-bridge/heartbeat", new {
+            name = Environment.MachineName, agentVersion = AgentVersion, windowsQueues, connection, presenceProtocol = 1,
+          });
+          schedule.ConfirmHeartbeat(reply?.presenceProtocol ?? 0);
+          reportedQueues = windowsQueues;
+          if (reply?.hasPendingDirectPrintJobs == true) _ = ObserveQueueDrainSignal("heartbeat pending-queue catch-up");
+        }
+      } catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized || ex.StatusCode == System.Net.HttpStatusCode.Forbidden) {
+        SetConnection("authentication_required", "pairing_required");
+        Log("Agent authentication required. Run setup-agent.cmd to pair again.");
+      } catch {
+        SetConnection("disconnected", "api_unavailable");
+        Log("Agent presence unavailable.");
+      }
+      await Task.Delay(TimeSpan.FromSeconds(30)); // In negotiated mode, normal ticks are memory-only.
+    }
   }
   static bool IsTravelerStaThread() => Environment.CurrentManagedThreadId == StaDispatcherThreadId && Thread.CurrentThread.GetApartmentState() == ApartmentState.STA;
   static void EnsureTravelerStaThread() {
@@ -229,11 +272,12 @@ static class Program {
   }
   static async Task DrainDirectPrintQueue(string reason) {
     var discovered = new HashSet<string>(StringComparer.Ordinal);
-    while (Volatile.Read(ref AgentShuttingDown) == 0) {
+    while (Volatile.Read(ref AgentShuttingDown) == 0 && ConnectionState != "authentication_required") {
       List<Job>? jobs;
       try {
         jobs = await Get<List<Job>>("/api/local-bridge/direct-print/jobs");
       } catch (Exception ex) {
+        if (ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized }) SetConnection("authentication_required", "pairing_required");
         Log($"Queue drain failed ({reason}): {ex.Message}");
         return;
       }

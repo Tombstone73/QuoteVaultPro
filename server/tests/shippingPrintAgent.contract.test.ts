@@ -13,7 +13,7 @@ test("shipping agent uses closed dispatch and job-bound opaque canonical URLs, n
 test("active drain empties all wake batches but stops empty/stale batches and remains idle without HTTP polling", () => {
   const agent = read("windows-print-agent/Program.cs");
   const drain = agent.slice(agent.indexOf("static async Task DrainDirectPrintQueue"), agent.indexOf("static async Task Print(Job"));
-  expect(drain).toContain("while (Volatile.Read(ref AgentShuttingDown) == 0)");
+  expect(drain).toContain('while (Volatile.Read(ref AgentShuttingDown) == 0 && ConnectionState != "authentication_required")');
   expect(drain).toContain("discovered.Add(job.id)"); expect(drain).toContain("if (pending.Count == 0) return;"); expect(drain).toContain("await Print(job)");
   expect(drain).not.toContain("Task.Delay"); expect(agent).not.toContain("QueuePollIntervalMs");
 });

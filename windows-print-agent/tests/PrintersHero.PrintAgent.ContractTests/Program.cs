@@ -152,3 +152,20 @@ Require(scheduler.TryReserveRestart(), "Idle scheduler must reserve a local rest
 await AssertFails(scheduler.Request("wake during restart"));
 scheduler.CancelRestart();
 Require(!scheduler.IsBusy, "Failed local restart can restore normal wake handling.");
+
+var schedule = new PrintPresenceSchedule();
+var window = DateTimeOffset.Parse("2026-12-10T12:00:00Z");
+if (!schedule.HeartbeatDue(window, false)) throw new InvalidOperationException("Start with an authoritative recovery.");
+schedule.BeginHeartbeat(window);
+schedule.ConfirmHeartbeat(1);
+for (var seconds = 30; seconds < 600; seconds += 30)
+  if (schedule.HeartbeatDue(window.AddSeconds(seconds), false))
+    throw new InvalidOperationException("An idle presence tick tried to use a DB heartbeat.");
+if (!schedule.HeartbeatDue(window.AddSeconds(600), false) || !schedule.HeartbeatDue(window.AddSeconds(90), true))
+  throw new InvalidOperationException("The authoritative window or an inventory update was missed.");
+if (!schedule.CanRepairLease(window.AddSeconds(60)) || schedule.CanRepairLease(window.AddSeconds(90)))
+  throw new InvalidOperationException("A lost backend lease must trigger bounded renewal.");
+schedule.ConfirmHeartbeat(0);
+if (!schedule.HeartbeatDue(window.AddSeconds(30), false))
+  throw new InvalidOperationException("Older backends require their original heartbeat contract.");
+Console.WriteLine("Negotiated idle presence, UTC recovery, bounded backend lease renewal, and legacy fallback passed.");

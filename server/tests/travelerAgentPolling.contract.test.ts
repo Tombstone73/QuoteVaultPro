@@ -26,19 +26,17 @@ describe("Traveler print agent event-driven wake contract", () => {
     expect(agent).not.toContain("HeartbeatIntervalMs");
     expect(agent).not.toContain("HeartbeatIntervalMs");
     expect(agent).not.toContain("timer.Interval =");
-    expect(agent).toContain('heartbeat?.hasPendingDirectPrintJobs == true');
+    expect(agent).toContain('reply?.hasPendingDirectPrintJobs == true');
     expect(agent).toContain('ObserveQueueDrainSignal("heartbeat pending-queue catch-up")');
   });
 
-  test("reports bounded status heartbeats with pending-only catch-up", () => {
-    const presenceStart = agent.indexOf("static async Task ReportAgentPresenceAsync()");
-    const presenceEnd = agent.indexOf("static bool IsTravelerStaThread", presenceStart);
-    const presence = agent.slice(presenceStart, presenceEnd);
-    expect(presence).toContain('Post<HeartbeatResponse>("/api/local-bridge/heartbeat", new { name = Environment.MachineName, agentVersion = AgentVersion, windowsQueues, connection = new { state = ConnectionState, error = ConnectionError } })');
-    expect(presence).toContain("Agent version {AgentVersion} registered");
-    expect(presence).not.toContain("Task.Delay");
+  test("negotiates idle presence separately from authoritative recovery", () => {
+    expect(agent).toContain('schedule.HeartbeatDue(now,');
+    expect(agent).toContain('Post("/api/local-bridge/presence", connection)');
+    expect(agent).toContain('Post<HeartbeatResponse>("/api/local-bridge/heartbeat"');
+    expect(agent).toContain('schedule.ConfirmHeartbeat(reply?.presenceProtocol ?? 0)');
+    expect(agent).toContain('schedule.CanRepairLease(now)');
     expect(agent).toContain("_ = ReportPresenceLoop()");
-    expect(agent).toContain("TimeSpan.FromSeconds(30)");
   });
 
   test("derives a high-entropy agent-specific wake topic without logging tokens or topics", () => {
@@ -126,10 +124,10 @@ describe("Traveler print agent event-driven wake contract", () => {
     const setup = read("windows-print-agent/setup-agent.ps1");
     const readme = read("windows-print-agent/README.md");
 
-    expect(agent).toContain('const string AgentVersion = "1.0.30"');
-    expect(project).toContain("<Version>1.0.30</Version>");
-    expect(setup).toContain("$script:SetupVersion = '1.0.30'");
-    expect(readme).toContain("Version 1.0.30");
+    expect(agent).toContain('const string AgentVersion = "1.0.34"');
+    expect(project).toContain("<Version>1.0.34</Version>");
+    expect(setup).toContain("$script:SetupVersion = '1.0.34'");
+    expect(readme).toContain("Version 1.0.34");
   });
 });
 
