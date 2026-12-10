@@ -4036,7 +4036,7 @@ export class InboundOrderService {
       throw new InboundEvidenceConflictError("Saved draft changed. Your edits are retained; load the current saved draft before retrying Order creation.");
     }
     const latestParseAttempt = await this.repository.getLatestParseAttempt(args.organizationId, args.inboundRecordId);
-    const pricingSource = this.reviewDraftSourceMetadata(latestSnapshot, latestParseAttempt);
+    const pricingSource = await this.reviewDraftSourceMetadata(latestSnapshot, latestParseAttempt);
     const rawPayload = latestSnapshot ? this.reviewDraftPayloadFromSnapshot(latestSnapshot) : null;
     const enrichedPayload = rawPayload
       ? await this.enrichReviewDraftPricingReview({

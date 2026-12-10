@@ -3418,6 +3418,16 @@ describe("InboundOrderService editable review draft", () => {
     expect(getRecord()).toMatchObject({ status: "submitted", createdOrderId: "order_1" });
   });
 
+  test("compares explicit PO unit price against the system unit price when the legacy alias has no basis", async () => {
+    const { repo } = makeRepository();
+    const service = new InboundOrderService(repo as any, undefined as any, mockPriceLineItem);
+    const result = await service.priceReviewLine({ organizationId: "org_1", lineItem: {
+      selectedProductId: "product_pvc", quantity: 3, width: 24, height: 18, dimensionsUnit: "in",
+      pricingReviewJson: { poPriceCents: 1500, poUnitPriceCents: 1500, comparisonType: null },
+    } });
+    expect(result).toMatchObject({ status: "matched", systemPriceCents: 4500, differenceCents: 0, comparisonType: "unit" });
+  });
+
   test('keeps an incomplete inbound Job Label draft without creating an Order', async () => {
     const { repo, getRecord } = makeRepository();
     const orderRepo = makeOrderRepository();
