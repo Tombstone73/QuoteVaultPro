@@ -16,6 +16,6 @@ describe("local bridge heartbeat version safety", () => {
   test("does not let missing or diagnostic text erase the stored executable version", () => {
     expect(routes).not.toContain("agentVersion: req.body?.agentVersion || null");
     expect(routes).toContain("agentVersion, ...(inventory ? { knownWindowsQueues: inventory, inventoryReportedAt: new Date() } : {})");
-    expect(routes).toContain('data: { status: "active", agentVersion }');
+    expect(routes).toContain('data: { status: "active", agentVersion, hasPendingDirectPrintJobs: !!pending');
   });
 });

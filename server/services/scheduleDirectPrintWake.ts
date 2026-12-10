@@ -2,7 +2,7 @@ import { and, eq } from 'drizzle-orm';
 import { localBridgeAgents, type directPrintJobs } from '@shared/schema';
 import { db } from '../db';
 import { afterOperationalCommit } from './operationalDependencyEvents';
-import { publishPrintAgentWake } from './printAgentWake';
+import { notifyPrintAgentOfQueuedWork } from './printAgentWakeDelivery';
 
 export function scheduleDirectPrintWake(job: Pick<typeof directPrintJobs.$inferSelect, 'organizationId' | 'agentId' | 'status'>) {
   const wake = { status: 'not_published', attempts: 0 };
@@ -16,7 +16,7 @@ export function scheduleDirectPrintWake(job: Pick<typeof directPrintJobs.$inferS
         eq(localBridgeAgents.organizationId, job.organizationId), eq(localBridgeAgents.id, job.agentId),
         eq(localBridgeAgents.status, 'active')));
       if (!agent) return;
-      const result = await publishPrintAgentWake(agent.tokenHash);
+      const result = await notifyPrintAgentOfQueuedWork(agent.tokenHash);
       wake.attempts = result.attempts;
       if (result.published) wake.status = 'published';
     } catch {

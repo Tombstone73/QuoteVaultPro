@@ -1,3 +1,4 @@
+import { readPrintAgentPresence } from './printAgentPresence';
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { directPrintJobs, localBridgeAgents, orders, printerProfiles } from "@shared/schema";
@@ -12,8 +13,7 @@ import { isAgentVersionAtLeast, MINIMUM_PRODUCTION_LABEL_AGENT_VERSION } from ".
 import { buildOrderCreationFingerprint } from "../routes/helpers/orderCreationIdempotency.helpers";
 import { getOrderTravelerSource } from "./orderTravelerSourceService";
 import { canAgentServeQueue } from "./printAgentQueueMapping";
-import { publishPrintAgentWake } from "./printAgentWake";
-import { afterOperationalCommit } from "./operationalDependencyEvents";
+import { scheduleDirectPrintWake } from "./scheduleDirectPrintWake";
 import { StaffOperationError, type StaffOperationTransaction } from "../operations";
 type Store = StaffOperationTransaction | typeof db;
 
@@ -22,7 +22,7 @@ export class ProductionLabelError extends StaffOperationError {}
 const documentType = "production_item_label";
 const fingerprint = (value: unknown) => createHash("sha256").update(buildOrderCreationFingerprint(value)).digest("hex");
 
-function availableProfile(profile: typeof printerProfiles.$inferSelect, agent: typeof localBridgeAgents.$inferSelect | null) {
+function availableProfile(profile: typeof printerProfiles.$inferSelect, agent: typeof localBridgeAgents.$inferSelect | null, requireOnline = true) {
   const media = productionLabelMediaSchema.safeParse({
     widthMm: Number(profile.productionLabelWidthMm), heightMm: Number(profile.productionLabelHeightMm),
   });
@@ -31,7 +31,7 @@ function availableProfile(profile: typeof printerProfiles.$inferSelect, agent: t
     : !isAgentVersionAtLeast(agent.agentVersion, MINIMUM_PRODUCTION_LABEL_AGENT_VERSION)
       ? "Install Print Agent " + MINIMUM_PRODUCTION_LABEL_AGENT_VERSION + " or newer."
     : !canAgentServeQueue(agent, profile.windowsQueueName) ? "Select a Windows queue reported by the paired agent."
-    : bridgeConnectionLabel(agent.status, agent.connectionHealth) !== "Connected" ? "Reconnect the paired Print Agent or use Browser Print." : null;
+    : requireOnline && bridgeConnectionLabel(agent.status, readPrintAgentPresence(agent.tokenHash) ?? agent.connectionHealth) !== "Connected" ? "Reconnect the paired Print Agent or use Browser Print." : null;
   const destination: ProductionLabelDestination = {
     id: profile.id, name: profile.displayName, queueName: profile.windowsQueueName,
     media: media.success ? media.data : null, isDefault: profile.isDefault, unavailableReason,
@@ -52,10 +52,10 @@ export async function listProductionLabelDestinations(organizationId: string) {
     Number(right.isDefault) - Number(left.isDefault) || left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
 }
 
-async function resolveProductionLabelDestination(organizationId: string, id: string, store: Store = db) {
+async function resolveProductionLabelDestination(organizationId: string, id: string, store: Store = db, requireOnline = true) {
   const [row] = await loadProfiles(organizationId, id, store);
   if (!row) throw new ProductionLabelError(409, "Choose an active printer profile enabled for production item labels.");
-  const destination = availableProfile(row.profile, row.agent);
+  const destination = availableProfile(row.profile, row.agent, requireOnline);
   if (destination.unavailableReason || !row.agent || !destination.media || !destination.queueName) {
     throw new ProductionLabelError(409, destination.unavailableReason ?? "The selected printer is unavailable.");
   }
@@ -105,11 +105,7 @@ export async function queueProductionLabels(organizationId: string, orderId: str
     const saved = productionLabelPrintContextSchema.safeParse(job.printContext);
     if (job.documentType !== documentType || !saved.success || saved.data.requestFingerprint !== requestFingerprint)
       throw new ProductionLabelError(409, "This print request key belongs to a different submission.");
-    // The existing queue is authoritative even if a wake cannot be delivered.
-    const [agent] = !duplicate && job.status === "queued" ? await tx.select({ tokenHash: localBridgeAgents.tokenHash }).from(localBridgeAgents).where(and(
-      eq(localBridgeAgents.organizationId, organizationId), eq(localBridgeAgents.id, job.agentId), eq(localBridgeAgents.status, "active"),
-    )).limit(1) : [];
-    if (agent) afterOperationalCommit(async () => { await publishPrintAgentWake(agent.tokenHash); });
+    if (!duplicate) scheduleDirectPrintWake(job);
     return { id: job.id, status: job.status, duplicate, labelCount: saved.data.labelCount };
   }
   const existing = await findExisting();
@@ -135,7 +131,7 @@ export async function validateClaimedProductionLabelDestination(job: typeof dire
   const saved = productionLabelPrintContextSchema.safeParse(job.printContext);
   if (!saved.success || job.documentType !== documentType || job.copies !== 1 || saved.data.labelCount !== saved.data.document.labels.length) return false;
   try {
-    const { agent, queueName, media } = await resolveProductionLabelDestination(job.organizationId, job.destinationId);
+    const { agent, queueName, media } = await resolveProductionLabelDestination(job.organizationId, job.destinationId, db, false);
     return job.agentId === agent.id && saved.data.queueName === queueName
       && media.widthMm === saved.data.document.media.widthMm && media.heightMm === saved.data.document.media.heightMm;
   } catch (error) {

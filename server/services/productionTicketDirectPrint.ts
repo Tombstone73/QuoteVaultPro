@@ -1,3 +1,4 @@
+import { printAgentRecentlyAvailable } from './printAgentPresence';
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { directPrintJobs, localBridgeAgents, orders, printerProfiles, productionJobs } from "@shared/schema";
@@ -7,7 +8,7 @@ import {
 import { db } from "../db";
 import { isAgentVersionAtLeast, MINIMUM_PRODUCTION_TICKET_AGENT_VERSION } from "../lib/directPrintAgentCapabilities";
 import { canAgentServeQueue } from "./printAgentQueueMapping";
-import { publishPrintAgentWake } from "./printAgentWake";
+import { notifyPrintAgentOfQueuedWork } from "./printAgentWakeDelivery";
 
 export class ProductionTicketPrintError extends Error {
   constructor(public readonly status: number, message: string) { super(message); }
@@ -42,7 +43,7 @@ function mappingError(printer: TicketPrinter) {
 }
 
 function availabilityError(printer: TicketPrinter) {
-  return mappingError(printer) ?? (!printer.lastSeenAt || Date.now() - printer.lastSeenAt.getTime() > 90_000
+  return mappingError(printer) ?? (!printAgentRecentlyAvailable(printer.tokenHash, printer.lastSeenAt)
     ? "The paired Print Agent appears offline. Open it on the workstation and refresh printers." : null);
 }
 
@@ -56,7 +57,7 @@ export async function listProductionTicketPrinters(organizationId: string) {
 
 export async function queueProductionTicket(
   organizationId: string, productionJobId: string, userId: string,
-  request: ProductionTicketPrintRequest, wake = publishPrintAgentWake,
+  request: ProductionTicketPrintRequest, wake = notifyPrintAgentOfQueuedWork,
 ) {
   const fingerprint = createHash("sha256").update(JSON.stringify(request.ticket)).digest("hex");
   const whereKey = and(eq(directPrintJobs.organizationId, organizationId), eq(directPrintJobs.requestKey, request.requestKey));

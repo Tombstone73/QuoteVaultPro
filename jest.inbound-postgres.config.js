@@ -55,6 +55,7 @@ export default {
     '**/tests/upsLabelVoid.postgres.integration.ts',
     '**/tests/portalStorefrontCheckout.postgres.test.ts',
     '**/tests/printBridgeConnection.postgres.integration.ts',
+    '**/tests/shopFloorStaffOperations.postgres.integration.ts',
     '**/tests/epsCallbackBoundary.postgres.integration.ts',
     '**/tests/quoteListSearch.postgres.integration.ts',
     '**/tests/inboundEmail.postgres.integration.ts',

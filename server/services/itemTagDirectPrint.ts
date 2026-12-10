@@ -1,3 +1,4 @@
+import { printAgentRecentlyAvailable } from './printAgentPresence';
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { directPrintJobs, localBridgeAgents, orders, printerProfiles } from "@shared/schema";
 import {
@@ -9,7 +10,7 @@ import { db } from "../db";
 import { canAgentServeQueue } from "./printAgentQueueMapping";
 import { getOrderTravelerSource } from "./orderTravelerSourceService";
 import { lineItemArtworkReadResolver, resolveProductionArtworkReferences } from "./artwork/LineItemArtworkReadResolver";
-import { publishPrintAgentWake } from "./printAgentWake";
+import { notifyPrintAgentOfQueuedWork } from "./printAgentWakeDelivery";
 
 export class ItemTagPrintError extends Error {
   constructor(public readonly status: number, message: string) { super(message); }
@@ -41,7 +42,7 @@ function describeDestination(row: DestinationRow, now = Date.now()): ItemTagDest
     ? "Pair this printer with an active Print Agent in Settings → Printers."
     : !canAgentServeQueue(row, row.queueName)
       ? "The paired Print Agent does not report this Windows printer queue."
-      : !row.lastSeenAt || now - new Date(row.lastSeenAt).getTime() > 90_000
+      : !printAgentRecentlyAvailable(row.tokenHash, row.lastSeenAt, now)
         ? "The paired Print Agent appears offline. Open the agent on its workstation and refresh printers."
         : null;
   return { id: row.id, displayName: row.displayName, location: row.location, agentName: row.agentName,
@@ -53,7 +54,7 @@ export async function listItemTagDestinations(organizationId: string) {
 }
 
 export async function queueItemTagPrint(organizationId: string, orderId: string, userId: string,
-  request: ItemTagDirectPrintRequest, wake = publishPrintAgentWake) {
+  request: ItemTagDirectPrintRequest, wake = notifyPrintAgentOfQueuedWork) {
   const whereKey = and(eq(directPrintJobs.organizationId, organizationId), eq(directPrintJobs.requestKey, request.requestKey));
   const getExisting = async () => (await db.select().from(directPrintJobs).where(whereKey).limit(1))[0];
   const respond = (job: typeof directPrintJobs.$inferSelect, duplicate: boolean) => {
