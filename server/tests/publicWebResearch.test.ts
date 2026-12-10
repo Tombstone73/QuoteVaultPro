@@ -94,7 +94,7 @@ describe("public web research boundary", () => {
       '<a href="file:///secret.pdf">Unsafe sheet</a><a href="https://user:pass@vendor.test/secret.pdf">Private sheet</a>';
     const send = jest.fn(async () => ({statusCode: 200, headers: {"content-type":"text/html"}, body: Buffer.from(html)}));
     const page = await new PublicWebResearchClient(publicLookup, send).open("https://vendor.test/products/film");
-    expect(page).toMatchObject({title:"Fixture film & liner", metadata:{keywords:"FK-14, reflective film"},
+    expect(page).toMatchObject({title:"Fixture film & liner", metadata:{keywords:"FK-14, reflective film",keywordScope:"catalog_lookup_only"},
       tableRows:[["Adhesive","Clear & removable"]],
       structuredProducts:[{type:"ProductGroup",name:"Fixture film"},{type:"Product",sku:"FK-14",width:{value:24,unit:"in"},additionalProperty:[{name:"Roll length",value:75,unit:"ft"}]}],
       documentLinks:[{label:"Technical data sheet",url:"https://vendor.test/assets/specification.PDF?revision=2&lang=en"}]});
