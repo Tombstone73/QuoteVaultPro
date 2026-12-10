@@ -5784,7 +5784,7 @@ export async function registerOrderRoutes(
     const materialRevision = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v)).digest('hex');
     registerInventoryOperations(inventoryOps);
     inventoryOps.register(materialLookup);
-    inventoryOps.register(defineStaffRead({ id: 'materials.list', description: 'Search this organization’s material catalog by product name, internal SKU or vendor SKU. Include inactive records when checking for an existing material.', transports: [{ method: 'GET', path: '/api/materials' }],
+    inventoryOps.register(defineStaffRead({ id: 'materials.list', description: 'Search this organization’s material catalog by product name, internal SKU or vendor SKU. Returns stored catalog fields, including width (inches) and rollLengthFt (feet) when populated. Include inactive records when checking for an existing material.', transports: [{ method: 'GET', path: '/api/materials' }],
         input: z.object({ search: z.string().trim().optional(), includeInactive: z.boolean().optional(), limit: z.number().int().min(1).max(200).optional() }).strict(),
         available: () => true, authorize: () => {}, read: async ({ organizationId }, { search, includeInactive, limit }) => {
 
@@ -6127,7 +6127,7 @@ export async function registerOrderRoutes(
         }
     });
 
-    inventoryOps.register(defineStaffRead({ id: 'materials.get', description: 'Read a material and linked product IDs', transports: [{ method: 'GET', path: '/api/materials/:id' }],
+    inventoryOps.register(defineStaffRead({ id: 'materials.get', description: 'Read a material and linked product IDs. Stored width is in inches and rollLengthFt is in feet when populated.', transports: [{ method: 'GET', path: '/api/materials/:id' }],
         input: z.object({ materialId: z.string().min(1) }).strict(), available: () => true, authorize: () => {}, async read({ organizationId }, { materialId }) {
             const material = await storage.getMaterialById(organizationId, materialId);
             if (!material) throw new InventoryOperationError(404, 'Material not found');

@@ -8,7 +8,7 @@ export type PublicHtmlEvidence = {
   documentLinks?: PublicDocumentLink[];
   tableRows?: string[][];
   structuredProducts?: Record<string, unknown>[];
-  metadata?: { description?: string; keywords?: string };
+  metadata?: { description?: string; keywords?: string; keywordScope?: "catalog_lookup_only" };
 };
 
 const hidden = new Set(["script", "style", "template", "noscript", "svg"]);
@@ -156,6 +156,6 @@ export function extractPublicHtml(input: string, pageUrl: URL): PublicHtmlEviden
     ...(links.length && { documentLinks: links }),
     ...(tableRows.length && { tableRows }),
     ...(structuredProducts.length && { structuredProducts }),
-    ...(Object.keys(metadata).length && { metadata }),
+    ...(Object.keys(metadata).length && { metadata: { ...metadata, ...(metadata.keywords && { keywordScope: "catalog_lookup_only" as const }) } }),
   };
 }
