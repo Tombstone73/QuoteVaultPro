@@ -117,6 +117,15 @@ jest.mock("@/components/ui/textarea", () => ({
   Textarea: (props: any) => <textarea {...props} />,
 }));
 
+jest.mock("@/components/orders/OrderFulfillmentPanel", () => ({
+  OrderFulfillmentMethodField: ({ value, onChange, methods, disabled }: any) => (
+    <select aria-label="Fulfillment method" value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
+      <option value="">Choose method</option>
+      {methods.map((method: string) => <option key={method} value={method}>{method}</option>)}
+    </select>
+  ),
+}));
+
 const mockToast = jest.fn();
 
 jest.mock("@/hooks/use-toast", () => ({
@@ -431,6 +440,7 @@ function reviewDraft(parsed = parsedDraft(), overrides: Record<string, any> = {}
     },
     reviewedOrderJson: {
       intent: "unknown",
+      jobLabel: "Banner order",
       poNumber: parsed.order.poNumber ?? null,
       dueDate: parsed.order.requestedDueDate ?? null,
       priority: "normal",
@@ -1947,7 +1957,7 @@ describe("InboundOrdersPage", () => {
     await waitForCondition(() => (
       apiFetchMock.mock.calls.filter(([url]) => String(url) === "/api/inbound-orders/inbound_1/files/file_art/download").length > downloadCallsBefore
     ), "download uses authenticated file fetch");
-    expect(container.textContent).toContain("AI detected:");
+    expect(container.textContent).toContain("Original request:");
     expect(container.querySelector("[data-testid='clean-inline-quantity-input']")).toBeTruthy();
     expect(container.textContent).toContain("Quantity");
     expect(container.textContent).toContain("Size");
@@ -2116,6 +2126,8 @@ describe("InboundOrdersPage", () => {
     });
     await waitForCondition(() => poInput.value === "PO 123 ", "PO Ref preserves typed spaces");
 
+    const method = container.querySelector<HTMLSelectElement>('[aria-label="Fulfillment method"]')!;
+    act(() => Simulate.change(method, { target: { value: "ship" } } as any));
     const carrierInput = labeledControl("Carrier", "input") as HTMLInputElement;
     act(() => {
       Simulate.change(carrierInput, { target: { value: "Fed Ex Freight " } } as any);
@@ -3141,8 +3153,7 @@ describe("InboundOrdersPage", () => {
     await waitForText("Blocking Decisions");
     const quantityChecklistItem = () => container.querySelector("[data-clean-checklist-item='Quantity confirmed']");
     expect(quantityChecklistItem()?.getAttribute("data-complete")).toBe("false");
-    expect(quantityChecklistItem()?.className).toContain("bg-red-700");
-    expect(quantityChecklistItem()?.className).toContain("text-white");
+    expect(quantityChecklistItem()?.className).toContain("text-destructive");
     expect(quantityChecklistItem()?.textContent).toContain("Needs review");
     expect(quantityChecklistItem()?.querySelector("svg")).toBeTruthy();
     const readinessBar = container.querySelector("[data-testid='clean-readiness-status-bar']") as HTMLElement;
@@ -3150,8 +3161,7 @@ describe("InboundOrdersPage", () => {
     // The canonical quantity requirement and its AI observation are one issue.
     expect(Array.from(readinessBar.querySelectorAll("button")).filter(button => button.textContent?.includes("Quantity confirmed"))).toHaveLength(1);
     const additionalIssue = quantityChecklistItem();
-    expect(additionalIssue?.className).toContain("bg-red-700");
-    expect(additionalIssue?.className).toContain("text-white");
+    expect(additionalIssue?.className).toContain("text-destructive");
     expect(container.textContent).toContain("What quantity is needed?");
     expect(container.querySelector("[data-testid='clean-ticket-details']")).toBeNull();
     const lineCard = container.querySelector("[data-testid='clean-line-item-card']") as HTMLElement;
@@ -3174,8 +3184,7 @@ describe("InboundOrdersPage", () => {
     act(() => { Simulate.click(lineCard.querySelector("[aria-label='Increase quantity']") as Element); });
     act(() => { Simulate.click(lineCard.querySelector("[aria-label='Increase quantity']") as Element); });
     expect(quantityChecklistItem()?.getAttribute("data-complete")).toBe("true");
-    expect(quantityChecklistItem()?.className).toContain("border-emerald-500/60");
-    expect(quantityChecklistItem()?.className).not.toContain("bg-red-700");
+    expect(quantityChecklistItem()?.className).not.toContain("text-destructive");
     expect(quantityChecklistItem()?.textContent).toContain("Complete");
     expect(readinessBar.textContent).not.toContain("What quantity is needed?");
     expect(container.textContent).toContain("What quantity is needed?"); // historical observation remains informational
@@ -3290,7 +3299,7 @@ describe("InboundOrdersPage", () => {
     expect(bar.textContent).not.toContain('Quote Ready');
     expect(Number(bar.dataset.unresolvedCount)).toBeGreaterThan(0);
     expect(quoteAction().disabled).toBe(true);
-    expect(bar.textContent).toContain('review observations');
+    expect(bar.dataset.observationCount).toBe('1');
     expect(next().disabled).toBe(false);
     const customerIssue = Array.from(bar.querySelectorAll<HTMLButtonElement>('button')).find(button => button.getAttribute('data-clean-checklist-item') === 'Customer matched')!;
     expect(customerIssue).toBeTruthy();
@@ -7671,8 +7680,63 @@ test.each([false,true])('acceptance: compact source review only offers a genuine
 });
 
 test('acceptance: legacy drafts can explicitly adopt a source job-label suggestion without an automatic save',async()=>{
- const parsed=parsedDraft({order:{...parsedDraft().order,jobLabel:'PO-derived job'}});setupParsedInboundReview({parsed});renderPage();await waitForText('Use suggested job label: PO-derived job');
+ const parsed=parsedDraft({order:{...parsedDraft().order,jobLabel:'PO-derived job'}});const legacy=reviewDraft(parsed);setupParsedInboundReview({parsed,review:{...legacy,reviewedOrderJson:{...legacy.reviewedOrderJson,jobLabel:null}}});renderPage();await waitForText('Use suggested job label: PO-derived job');
  const input=container.querySelector('#inbound-job-label') as HTMLInputElement;expect(input.value).toBe('');const suggest=Array.from(container.querySelectorAll('button')).find(button=>button.textContent?.includes('Use suggested job label: PO-derived job'))!;act(()=>Simulate.click(suggest));expect(input.value).toBe('PO-derived job');expect(apiFetchMock.mock.calls.some(([,options])=>options?.method==='PUT')).toBe(false);
+});
+
+test("Review order focuses the workstation and Next Issue focuses the blank Job Label without suggesting the subject", async () => {
+  window.localStorage.setItem("titanos.inboundOrders.reviewMode", "operational");
+  const parsed = parsedDraft();
+  const review = reviewDraft(parsed);
+  setupParsedInboundReview({ parsed, review: { ...review, reviewedOrderJson: { ...review.reviewedOrderJson, jobLabel: null } } });
+  renderPage();
+  const button = (name: string) => Array.from(container.querySelectorAll("button")).find(candidate => candidate.textContent?.trim() === name)!;
+  await waitForCondition(() => Boolean(button("Review order")), "review entry");
+  act(() => Simulate.click(button("Review order")));
+  await waitForCondition(() => Boolean(container.querySelector("#inbound-job-label")), "review workstation loaded");
+  const label = container.querySelector<HTMLInputElement>("#inbound-job-label")!;
+  const status = container.querySelector<HTMLElement>('[data-testid="clean-readiness-status-bar"]')!;
+  const count = () => Number(status.dataset.unresolvedCount);
+  const originalCount = count();
+  expect(label.value).toBe("");
+  expect(label.getAttribute("aria-invalid")).toBe("true");
+  expect(document.getElementById(label.getAttribute("aria-describedby")!)?.textContent).toBe("Job Label is required.");
+  expect(container.textContent).not.toContain("Use suggested job label: Need banners");
+  act(() => Simulate.click(button("Next Issue")));
+  await waitForCondition(() => document.activeElement === label, "blank label focused");
+  act(() => Simulate.change(label, { target: { value: "  " } } as any));
+  expect(label.value).toBe("  ");
+  expect(count()).toBe(originalCount);
+  act(() => Simulate.change(label, { target: { value: "Shop " } } as any));
+  expect(label.value).toBe("Shop ");
+  expect(count()).toBe(originalCount - 1);
+});
+
+test("shows requested deadline and original line evidence separately and saves pickup as fulfillment", async () => {
+  const parsed = parsedDraft();
+  const fixture = reviewDraft(parsed);
+  const requested = { date: "2026-06-20", kind: "date_only", sourceText: "We need it on June 20" };
+  Object.assign(fixture.reviewedOrderJson, { deadlineJson: { requested, accepted: null }, fulfillmentType: "shipping", shipMethod: "UPS Ground" });
+  Object.assign(fixture.reviewedLineItemsJson[0], { pricingReviewJson: { status: "mismatch", comparisonType: "unit", poPriceCents: 500, poUnitPriceCents: 500, systemUnitPriceCents: 625, systemPriceCents: 1250, differenceCents: 125, sourceEvidence: [], alternatePricingNotes: [] } });
+  const { getSavedBody } = setupParsedInboundReview({ parsed, review: fixture });
+  renderPage();
+  await waitForCondition(() => Boolean(container.querySelector("#inbound-due-date")), "production date control");
+  const productionDate = container.querySelector<HTMLInputElement>("#inbound-due-date")!;
+  expect(productionDate.value).toBe("");
+  expect(container.querySelector('[data-testid="inbound-requested-date"]')?.textContent).toContain("We need it on June 20");
+  expect(container.querySelector('[data-testid="clean-line-item-source-excerpt"]')?.textContent).toBe("Original request: two banners");
+  expect(container.querySelector('[data-testid="inbound-inline-price-comparison"]')?.textContent).toMatch(/PO \$5\.00 \/ ea.*System \$6\.25 \/ ea.*Difference \+\$1\.25/);
+  const button = (name: string) => Array.from(container.querySelectorAll("button")).find(candidate => candidate.textContent?.trim() === name)!;
+  const method = container.querySelector<HTMLSelectElement>('[aria-label="Fulfillment method"]')!;
+  act(() => Simulate.change(method, { target: { value: "pickup" } } as any));
+  expect(container.querySelector('[aria-label="Carrier"]')).toBeNull();
+  act(() => Simulate.click(button("Use requested deadline")));
+  expect(productionDate.value).toBe("2026-06-20");
+  act(() => Simulate.click(button("Save Draft")));
+  await waitForCondition(() => Boolean(getSavedBody()), "pickup persisted in draft");
+  expect(getSavedBody().reviewedOrderJson).toMatchObject({
+    fulfillmentType: "pickup", shipMethod: null, deadlineJson: { requested, accepted: requested },
+  });
 });
 
 

@@ -1,7 +1,8 @@
 import { InboundReviewIssuesPanel } from '@/components/inbound/InboundReviewIssuesPanel';
 import { applyInboundReviewProjection, projectInboundReviewIssues, isReviewableInboundInterpretation, inboundReviewField, type InboundReviewIssue } from '@shared/inboundReviewIssues';
 import { OrderJobLabelField } from "@/features/quotes/editor/components/OrderDetailsFields";
-import { formatOrderDeadline } from "@shared/orderDeadline";
+import { dateOnlyDeadline, deadlineCalendarDate, formatOrderDeadline } from "@shared/orderDeadline";
+import { OrderFulfillmentMethodField } from "@/components/orders/OrderFulfillmentPanel";
 import { InboundStatusDisclosure } from "@/components/inbound/InboundStatusDisclosure";
 import { boundedInboundParse } from '@/lib/inboundParseRequest';
 import { hasArtworkBypassForOrder, inboundReviewDraftProblems, inboundProductConfigurationProblems, validateInboundProductConfiguration, isInboundEvidenceDecision, isInboundArtworkSizeObservation } from "@shared/inboundOrderReadiness";
@@ -12,7 +13,7 @@ import pdfWorkerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 import pdfCMapProbeUrl from "pdfjs-dist/cmaps/78-EUC-H.bcmap?url";
 import pdfStandardFontProbeUrl from "pdfjs-dist/standard_fonts/FoxitFixed.pfb?url";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { OrderEntryWorkspace } from "@/features/quotes/editor/components/OrderEntryWorkspace";
+import { OrderEntryDetails, OrderEntryLineHeading, OrderEntrySubtotal, OrderEntryWorkspace } from "@/features/quotes/editor/components/OrderEntryWorkspace";
 import { OrderCustomerContactEditor } from "@/features/quotes/editor/components/OrderCustomerContactEditor";
 import { OrderProductPicker } from "@/features/quotes/editor/components/OrderProductPicker";
 import { OrderDueDateField, OrderPoField, OrderPriorityField } from "@/features/quotes/editor/components/OrderDetailsFields";
@@ -20,6 +21,7 @@ import { LineItemCard } from "@/components/line-items/LineItemCard";
 import type { CustomerWithContacts } from "@/components/CustomerSelect";
 import { OrderCreateActions } from "@/features/quotes/editor/components/OrderCreateActions";
 import { buildOrderDetailReturnPath } from "@/lib/listDetailNavigationContext";
+import { useWorkspaceUnsavedChanges } from "@/contexts/navigationGuardRegistration";
 import { formatDistanceToNow } from "date-fns";
 import {
   AlertTriangle,
@@ -520,29 +522,12 @@ function cleanReviewIssueDestination(issue: InboundReviewIssue): CleanReadinessI
     : ({ quantity: "quantity", selectedProductId: "product", dimensions: "dimensions", artworkLinks: "artwork", optionSelectionsJson: "product-options", materialText: "product-options", printSpecs: "product-options", optionTexts: "product-options", finishingTexts: "product-options" } as Partial<Record<string, CleanResolutionTarget>>)[field.key] ?? "review";
   return { label: issue.label, target, lineIndex: issue.lineIndex, reviewIssueId: issue.id, fieldPath: issue.field };
 }
-function cleanReadinessDestination(issue: string, form: ReviewDraftFormState): Omit<CleanReadinessIssue, "label"> {
-  const lineNumber = /\bline(?: item)?\s+(\d+)\b/i.exec(issue);
-  const text = issue.toLowerCase();
-  const target: CleanResolutionTarget = /product options|option selections|requires .* before conversion/.test(text) ? "product-options"
-    : /price|pricing/.test(text) ? "pricing"
-    : /artwork|prepress/.test(text) ? "artwork"
-    : /width|height|dimension|\bsize\b|measurement/.test(text) ? "dimensions"
-    : /quantity/.test(text) ? "quantity"
-    : /customer|contact/.test(text) ? "customer"
-    : /product/.test(text) ? "product"
-    : /due date|duedate/.test(text) ? "dueDate"
-    : /ship|pickup|carrier|fulfillment/.test(text) ? "fulfillment"
-    : "review";
-  const namedLine = form.reviewedLineItemsJson.findIndex(line => Boolean(
-    ((line.productName && issue.startsWith(`${line.productName}:`)) || (line.sourceText && issue.startsWith(`${line.sourceText}:`)))
-    && (target === "quantity" ? !hasValidLineItemQuantity(line)
-      : target === "product" ? !line.selectedProductId || line.productUnresolved
-        : target === "pricing" ? !hasUsableInboundLinePrice(line.pricingReviewJson, line.quantity)
-          || (line.pricingReviewJson?.status === "mismatch" && (!line.pricingReviewJson.acknowledged || !line.pricingReviewJson.resolution))
-          : true)
-  ));
-  const lineIndex = lineNumber ? Number(lineNumber[1]) - 1 : namedLine >= 0 ? namedLine : null;
-  return { target, lineIndex };
+function CleanFieldIssues({ issues, id }: { issues: CleanReadinessIssue[]; id?: string }) {
+  const labels = [...new Set(issues.map(issue => issue.description ?? issue.label))];
+  if (!labels.length) return null;
+  return <ul id={id} className="mt-1 space-y-0.5 break-words text-xs font-medium text-destructive">
+    {labels.map(label => <li key={label}>{label}</li>)}
+  </ul>;
 }
 
 const defaultQueueFilters: QueueFilters = {
@@ -1053,7 +1038,7 @@ function markInboundLinePricingNeedsRecalculation(
     systemPriceCents: null,
     systemUnitPriceCents: null,
     differenceCents: null,
-    comparisonType: null,
+    comparisonType: review?.comparisonType ?? null,
     sourceEvidence: review?.sourceEvidence ?? [],
     alternatePricingNotes: review?.alternatePricingNotes ?? [],
     evaluatedAt: null,
@@ -6158,6 +6143,8 @@ function CleanLineItemCard({
   onRemove,
   onSplit,
   segmentationReason,
+  originalRequest,
+  issues,
   activeTarget,
   onFocusTarget,
   navigationRequest,
@@ -6184,6 +6171,8 @@ function CleanLineItemCard({
   onRemove: () => void;
   onSplit: () => void;
   segmentationReason?: string | null;
+  originalRequest?: string | null;
+  issues: CleanReadinessIssue[];
   activeTarget: CleanHighlightTarget | null;
   onFocusTarget: CleanFocusTargetHandler;
   navigationRequest: (CleanReadinessIssue & { sequence: number }) | null;
@@ -6217,9 +6206,7 @@ function CleanLineItemCard({
     ? `${lineItem.width} x ${lineItem.height} ${lineItem.dimensionsUnit === "ft" ? "feet" : "inches"}`
     : "Size needed";
   const hasSelectedProduct = Boolean(lineItem.selectedProductId);
-  const parsedProductContext = [lineItem.sourceText, lineItem.productName]
-    .map((value) => value?.trim())
-    .filter(Boolean)[0] ?? null;
+  const originalProductText = originalRequest?.trim() || lineItem.sourceText?.trim();
   const selectedOptions = Object.entries(ensurePbv2Selections(lineItem.optionSelectionsJson).selected ?? {})
     .map(([key, entry]) => `${key}: ${String(entry?.value ?? "")}`)
     .filter((value) => !value.endsWith(": "))
@@ -6364,13 +6351,13 @@ function CleanLineItemCard({
     if (productId) setProductSelectorOpen(false);
   };
   const productSelector = (
-    <div className={cn("rounded border border-blue-400/40 bg-blue-400/10 p-3", cleanHighlightClass("product", activeTarget))}
+    <div className={cn("space-y-1.5", cleanHighlightClass("product", activeTarget))}
       data-testid="clean-product-catalog-selector"
       data-clean-destination-target="product"
       data-clean-resolution-target="product"
       data-clean-resolution-primary="true"
       onMouseEnter={() => onFocusTarget("product")}>
-      <div className="mb-2 text-xs font-bold uppercase tracking-wide text-blue-800 dark:text-blue-100">Active catalog product</div>
+       <div className="text-xs font-medium">Active catalog product</div>
       <OrderProductPicker
         products={productOptions.map((option) => ({ id: option.id, name: option.label }))}
         open={productSelectorOpen}
@@ -6380,8 +6367,9 @@ function CleanLineItemCard({
         onSelect={(product) => handleProductSelection(product.id)}
         loading={isProductSearchFetching}
         label={needsProductSelection ? "Select product" : "Change product"}
-        selectedProductName={measurement?.productName ?? undefined}
-      />
+         selectedProductName={measurement?.productName ?? undefined}
+       />
+       <CleanFieldIssues issues={issues.filter(issue => issue.target === "product")} />
     </div>
   );
   const [editingPriceField, setEditingPriceField] = useState<"unit" | "total" | null>(null);
@@ -6693,12 +6681,11 @@ function CleanLineItemCard({
   );
   return (
     <div data-testid="clean-line-item-card" data-clean-line-index={index} data-clean-resolution-target="pricing" data-workflow-complete={workflowComplete ? "true" : "false"}>
-      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" data-testid="clean-line-item-decision-strip">
+      <div className="mb-1 flex flex-wrap gap-x-2 gap-y-0.5 text-xs" data-testid="clean-line-item-decision-strip">
         {decisionSteps.map((step) => {
           const informational = quoteOnly && step.label === 'Artwork' && activeArtworkLinks.length === 0;
-          return <Badge key={step.label} variant={informational ? 'outline' : step.complete ? 'secondary' : 'destructive'} className={informational ? 'border-blue-500/40 bg-blue-500/10 text-blue-800 dark:text-blue-200' : undefined}>{step.label}: {informational ? 'Optional for Quote' : step.complete ? 'Ready' : 'Needs review'}</Badge>;
+          return <span key={step.label} className={informational || step.complete ? 'text-muted-foreground' : 'font-medium text-destructive'}>{step.label}: {informational ? 'Optional for Quote' : step.complete ? 'Ready' : 'Needs review'}</span>;
         })}
-        <Badge variant={workflowComplete ? "secondary" : "destructive"}>{workflowComplete ? "Complete" : "Needs decisions"}</Badge>
       </div>
       <LineItemCard
         id={`inbound-${index}`}
@@ -6710,7 +6697,13 @@ function CleanLineItemCard({
         qtyLabel={`Qty ${lineItem.quantity ?? "—"}`}
         unitPriceLabel={formatCents(effectivePricing.effectiveUnitPriceCents)}
         totalLabel={formatCents(effectivePricing.effectiveTotalCents)}
-        summaryFooter={<div className="space-y-1 text-xs text-muted-foreground" data-testid="clean-line-item-header-summary"><div>{lineItemSummaryParts.join(" · ")}</div>{parsedProductContext && <div>AI detected: {parsedProductContext}</div>}{lineItem.sourceText && <div data-testid="clean-line-item-source-excerpt">Source: {lineItem.sourceText}</div>}{segmentationReason && <div>Parser split: {segmentationReason}</div>}</div>}
+        summaryFooter={<div className="space-y-0.5 break-words text-xs text-muted-foreground" data-testid="clean-line-item-header-summary">
+          <div>{lineItemSummaryParts.join(" | ")}</div>
+          {originalProductText && <div data-testid="clean-line-item-source-excerpt"><span className="font-medium text-foreground">Original request:</span> {originalProductText}</div>}
+          {segmentationReason && <div>Parser split: {segmentationReason}</div>}
+          {lineItem.pricingReviewJson && <InboundPriceComparison review={lineItem.pricingReviewJson} />}
+          <CleanFieldIssues issues={issues.filter(issue => ["quantity", "dimensions", "artwork", "pricing"].includes(issue.target))} />
+        </div>}
         isExpanded={workflowOpen}
         onToggleExpand={() => setWorkflowOpen((current) => !current)}
         width={widthText}
@@ -6745,7 +6738,7 @@ function CleanLineItemCard({
         keepPricingDetailsMounted
         widePricingDetails
         primaryControlSlot={<div className="space-y-2" data-testid="clean-line-item-task-product">{productSelector}{evidenceSizePanel}</div>}
-        optionsSlot={<div data-testid="clean-line-item-task-options" data-clean-resolution-target="product-options">{hasSelectedProduct ? <div data-testid="clean-dynamic-product-options"><ReviewLineItemProductOptions lineItem={lineItem} index={index} showDiagnostics={false} onChange={onChange} /></div> : <p className="text-xs text-muted-foreground">Select a product to load product-specific options.</p>}</div>}
+        optionsSlot={<div data-testid="clean-line-item-task-options" data-clean-resolution-target="product-options"><CleanFieldIssues issues={issues.filter(issue => issue.target === "product-options")} />{hasSelectedProduct ? <div data-testid="clean-dynamic-product-options"><ReviewLineItemProductOptions lineItem={lineItem} index={index} showDiagnostics={false} onChange={onChange} /></div> : <p className="text-xs text-muted-foreground">Select a product to load product-specific options.</p>}</div>}
         artworkSlot={artworkPanel}
         description={lineItem.notes ?? ""}
         productionNotes=""
@@ -6758,6 +6751,21 @@ function CleanLineItemCard({
       />
     </div>
   );
+}
+
+function InboundPriceComparison({ review }: { review: InboundOrderLinePricingReview }) {
+  const unitComparison = review.comparisonType === "unit" || (!review.comparisonType && review.poUnitPriceCents != null && review.poExtendedPriceCents == null && review.poTotalPriceCents == null);
+  const po = unitComparison ? review.poUnitPriceCents ?? review.poPriceCents
+    : review.comparisonType === "total" ? review.poTotalPriceCents ?? review.poPriceCents
+    : review.poExtendedPriceCents ?? review.poTotalPriceCents ?? review.poPriceCents;
+  if (po == null) return null;
+  const system = unitComparison ? review.systemUnitPriceCents : review.systemPriceCents;
+  const difference = review.differenceCents;
+  return <div data-testid="inbound-inline-price-comparison" className="flex flex-wrap gap-x-3 tabular-nums">
+    <span>PO <strong className="text-foreground">{formatCents(po)}{unitComparison ? " / ea" : ""}</strong></span>
+    <span>System <strong className="text-foreground">{system == null ? "Not calculated" : `${formatCents(system)}${unitComparison ? " / ea" : ""}`}</strong></span>
+    {difference != null && difference !== 0 && <span className={review.status === "mismatch" ? "font-medium text-destructive" : undefined}>Difference {difference > 0 ? "+" : "-"}{formatCents(Math.abs(difference))}</span>}
+  </div>;
 }
 
 function CleanAiSummaryRow({
@@ -7294,21 +7302,25 @@ function CleanOrderWorkstation({
   const reviewIssues = projectInboundReviewIssues(workingDraft, reviewInterpretation);
   const currentDraft = applyInboundReviewProjection(workingDraft, reviewInterpretation);
   const quotePurpose = form.reviewedOrderJson.intent === 'quote';
-  const currentProblems = inboundReviewDraftProblems(currentDraft, resolvedProductMeasurements, quotePurpose ? 'quote' : 'order');
+  const orderProblems = inboundReviewDraftProblems(currentDraft, resolvedProductMeasurements, "order");
+  const quoteReadinessProblems = inboundReviewDraftProblems(currentDraft, resolvedProductMeasurements, "quote");
+  const currentProblems = quotePurpose ? quoteReadinessProblems : orderProblems;
   const productProblems = form.reviewedLineItemsJson.flatMap((line, index) => inboundProductConfigurationProblems(line, resolvedProductMeasurements[index], index));
   const sourceReviewBlocker = reviewDraft.evidenceReviewRequired
     ? "Source evidence changed. Save Draft preserves work. Review current source documents and confirm source review, or parse current evidence and explicitly reconcile new suggestions before creating an Order." : null;
   const staleDraftBlocker = serverDraftChanged ? "Saved draft changed. Load the current saved draft and review it before creating an Order." : null;
   const quoteErrors = quoteError?.errors ?? [];
+  const pendingInputs: CleanReadinessIssue[] = Object.keys(inputDrafts).map(key => ({ label: `Finish entering ${key.split(":")[2]}.`, target: "dimensions", lineIndex: Number(key.split(":")[1]) }));
   const draftOrderBlockers = cleanUniqueItems([
-    ...currentProblems.map(problem => problem.label),
+    ...orderProblems.map(problem => problem.label),
     ...[sourceReviewBlocker, staleDraftBlocker].filter((message): message is string => Boolean(message)),
     ...productProblems.map(problem => problem.label),
+    ...pendingInputs.map(problem => `Line ${(problem.lineIndex ?? 0) + 1}: ${problem.label}`),
   ]);
   const sourceReviewIssue: CleanReadinessIssue[] = sourceReviewBlocker ? [{ label: sourceReviewBlocker, target: "source-review", lineIndex: null }] : [];
   const savedDraftIssue: CleanReadinessIssue[] = staleDraftBlocker ? [{ label: staleDraftBlocker, target: "saved-draft", lineIndex: null }] : [];
   const quoteAdditionalProblems: CleanReadinessIssue[] = [
-    ...Object.keys(inputDrafts).map(key => ({ label: `Line ${Number(key.split(":")[1]) + 1}: finish entering ${key.split(":")[2]}.`, target: "dimensions" as const, lineIndex: Number(key.split(":")[1]) })),
+    ...pendingInputs,
     ...(!form.reviewedCustomerJson.selectedCustomerId ? [{ label: "Assign a permanent customer before creating a draft quote.", target: "customer" as const, lineIndex: null }] : []),
     ...(form.reviewedLineItemsJson.length === 0 ? [{ label: "Add at least one line item.", target: "product" as const, lineIndex: null }] : []),
     ...form.reviewedLineItemsJson.flatMap((lineItem, index) => [
@@ -7323,7 +7335,7 @@ function CleanOrderWorkstation({
     return issue ? { ...problem, reviewIssueId: issue.id } : problem;
   };
   const quoteProblems: CleanReadinessIssue[] = [
-    ...inboundReviewDraftProblems(currentDraft, resolvedProductMeasurements, "quote").map(withReviewIdentity),
+    ...quoteReadinessProblems.map(withReviewIdentity),
     ...productProblems, ...sourceReviewIssue, ...savedDraftIssue, ...quoteAdditionalProblems,
   ];
   const quoteBlockers = quoteProblems.map(problem => problem.label);
@@ -7334,7 +7346,27 @@ function CleanOrderWorkstation({
   const canCreateDraftQuote = quoteBlockers.length === 0 && !isConverting;
   const actionPending = isPreparingManualDraft || isSaving || isMarkingReady || isReopening || isRefreshingFromLatestParse || isConverting;
   const cleanDraft = draftPreview?.draft;
-  const suggestedJobLabel = (cleanDraft?.order.jobLabel || (selectedRecord ? getManualInboundEvidence(selectedRecord).subject : null))?.trim().slice(0,255);
+  const sourceLines = (reviewInterpretation ?? cleanDraft)?.lineItems ?? [];
+  const sourceForLine = (line: ReviewDraftFormState["reviewedLineItemsJson"][number]) => {
+    const sourceText = line.sourceText?.trim();
+    if (!sourceText) return undefined;
+    const indexedSource = line.sourceLineItemIndex == null ? undefined : sourceLines[line.sourceLineItemIndex];
+    if (indexedSource?.sourceText?.trim() === sourceText) return indexedSource;
+    const candidates = sourceLines.filter(candidate => candidate.sourceText?.trim() === sourceText);
+    return candidates.length === 1 ? candidates[0] : undefined;
+  };
+  const suggestedJobLabel = reviewInterpretation?.order.jobLabel?.trim().slice(0, 255);
+  const parsedDate = reviewInterpretation?.order.requestedDueDate ?? cleanDraft?.order.requestedDueDate;
+  const parsedCalendarDate = deadlineCalendarDate(parsedDate);
+  const requestedDeadline = form.reviewedOrderJson.deadlineJson?.requested ?? reviewInterpretation?.order.requestedDeadline ?? cleanDraft?.order.requestedDeadline
+    ?? (parsedCalendarDate ? dateOnlyDeadline(parsedCalendarDate, parsedDate) : null);
+  const requestedDate = requestedDeadline?.date ?? parsedDate;
+  const acceptedDeadline = form.reviewedOrderJson.deadlineJson?.accepted ?? null;
+  const productionDate = acceptedDeadline?.date ?? (!form.reviewedOrderJson.deadlineJson ? form.reviewedOrderJson.dueDate ?? "" : "");
+  const updateProductionDeadline = (value: typeof acceptedDeadline) => updateOrder({
+    dueDate: value?.date ?? requestedDeadline?.date ?? null,
+    deadlineJson: { requested: requestedDeadline ?? null, accepted: value },
+  });
   const evidenceConflictItems = cleanUniqueItems([
     ...reviewIssues.filter(issue => issue.status === 'open' && issue.disagreement).map(issue => issue.reason),
     ...currentDraft.warningsJson.filter(warning => !warning.acknowledged && !isReviewableInboundInterpretation(warning) && isEvidenceConflictWarning(warning)).map(warning => warning.message),
@@ -7374,27 +7406,8 @@ function CleanOrderWorkstation({
   const internalNoteCount = form.reviewedOrderJson.internalNotes ? 1 : 0;
   const productionNoteCount = form.reviewedOrderJson.customerNotes ? 1 : 0;
   const activeEvidenceComparison = cleanDraft ? cleanEvidenceComparison(activeTarget, form, cleanDraft) : null;
-  const checklistIssues: CleanReadinessIssue[] = completionChecklist
-    .filter((item) => !item.complete && !item.optional)
-    .map((item) => {
-      const lineIndex = item.target === "customer" || item.target === "dueDate" ? null : Math.max(0, form.reviewedLineItemsJson.findIndex((lineItem) => (
-        item.target === "product" ? !lineItem.selectedProductId || lineItem.productUnresolved
-          : item.target === "quantity" ? !hasValidLineItemQuantity(lineItem)
-            : item.target === "artwork" ? !lineItem.artworkLinks.some(isActiveClassifiedArtworkLink)
-              : item.target === "pricing" ? !hasUsableInboundLinePrice(lineItem.pricingReviewJson, lineItem.quantity)
-                || (lineItem.pricingReviewJson?.status === "mismatch" && !lineItem.pricingReviewJson.acknowledged)
-                : false
-      )));
-      const description = draftOrderBlockers.find(label => {
-        const destination = cleanReadinessDestination(label, form);
-        return destination.target === item.target && (destination.lineIndex === null || destination.lineIndex === lineIndex);
-      });
-      return { label: item.label, target: item.target, lineIndex, description };
-    });
   const allReadinessIssues: CleanReadinessIssue[] = quotePurpose ? quoteProblems : [
-    ...checklistIssues,
-    ...Object.keys(inputDrafts).map(key => ({ label: `Line ${Number(key.split(":")[1]) + 1}: finish entering ${key.split(":")[2]}.`, target: "dimensions" as const, lineIndex: Number(key.split(":")[1]) })),
-    ...productProblems, ...currentProblems.map(withReviewIdentity), ...sourceReviewIssue, ...savedDraftIssue,
+    ...currentProblems.map(withReviewIdentity), ...productProblems, ...pendingInputs, ...sourceReviewIssue, ...savedDraftIssue,
   ];
   const reviewIssueIsBlocking = (issue: InboundReviewIssue) => currentProblems.some(problem => {
     if (!problem.fieldPath) return false;
@@ -7405,18 +7418,21 @@ function CleanOrderWorkstation({
   });
   const openReviewIssues = reviewIssues.filter(issue => issue.status === "open");
   const informationReviewIssues = openReviewIssues.filter(issue => !reviewIssueIsBlocking(issue));
-  const seenReadinessIssues = new Set<string>();
-  const readinessIssues = allReadinessIssues.map(issue => {
-    // Global field observations refer to the first current destination for that
-    // requirement. Keep evidence/unknown decisions distinct and actionable.
-    const destination = checklistIssues.find(item => item.target === issue.target);
-    return issue.lineIndex === null && destination && issue.target !== "review" && issue.target !== "source-review" && issue.target !== "saved-draft" ? { ...issue, lineIndex: destination.lineIndex } : issue;
-  }).filter((issue) => {
+  const issuesByDestination = new Map<string, CleanReadinessIssue>();
+  for (const problem of allReadinessIssues) {
+    const matchingLine = problem.lineIndex === null ? allReadinessIssues.find(candidate => candidate.target === problem.target && candidate.lineIndex !== null) : undefined;
+    const issue = problem.lineIndex === null && form.reviewedLineItemsJson.length > 0 && ["product", "quantity", "dimensions", "artwork", "pricing", "product-options"].includes(problem.target)
+      ? { ...problem, lineIndex: matchingLine?.lineIndex ?? 0 } : problem;
     const key = cleanReadinessIssueKey(issue);
-    if (seenReadinessIssues.has(key)) return false;
-    seenReadinessIssues.add(key);
-    return true;
-  });
+    const previous = issuesByDestination.get(key);
+    if (!previous) issuesByDestination.set(key, issue);
+    else if (previous.label !== issue.label) issuesByDestination.set(key, { ...previous, description: [...new Set([previous.description ?? previous.label, issue.label])].join(" ") });
+  }
+  const issueOrder: CleanResolutionTarget[] = ["saved-draft", "source-review", "jobLabel", "customer", "po", "dueDate", "fulfillment", "priority", "intent", "product", "quantity", "dimensions", "product-options", "pricing", "artwork", "notes", "review"];
+  const readinessIssues = [...issuesByDestination.values()].sort((left, right) =>
+    (left.lineIndex ?? -1) - (right.lineIndex ?? -1) || issueOrder.indexOf(left.target) - issueOrder.indexOf(right.target));
+  const fieldIssues = (target: CleanResolutionTarget) => readinessIssues.filter(issue => issue.target === target && issue.lineIndex === null);
+  const jobLabelIssues = fieldIssues("jobLabel");
   const blockingDecisionCount = readinessIssues.length;
   const blockingDecisionItems = cleanUniqueItems(readinessIssues.map(issue => cleanOperatorIssueLabel(issue.label)));
   const focusResolutionTarget = (issue: CleanReadinessIssue) => {
@@ -7442,12 +7458,13 @@ function CleanOrderWorkstation({
       const selector = issue.target === "review" ? "[data-testid='inbound-review-issues']"
         : issue.target === "source-review" ? "section[aria-label='Source evidence review']"
         : issue.target === "saved-draft" ? "[data-testid='inbound-saved-draft-changed']"
-        : issue.target === "jobLabel" ? "#inbound-job-label"
-        : issue.target === "priority" ? "#inbound-priority"
+        : issue.target === "product" && form.reviewedLineItemsJson.length === 0 ? "[data-testid='inbound-add-line']"
+        : issue.target === "artwork" && form.reviewedLineItemsJson.length === 0 ? "[aria-label='Order artwork workflow']"
         : issue.target === "intent" ? "select[aria-label='Prepare as']"
         : issue.target === "notes" ? "[data-testid='clean-notes-section']"
         : `[data-clean-resolution-target="${issue.target}"][data-clean-resolution-primary="true"], [data-clean-resolution-target="${issue.target}"]`;
-      const targetElement = (reviewIssue ?? (scope.matches(selector) ? scope : scope.querySelector(selector))) as HTMLElement | null;
+      const primaryTarget = scope.querySelector<HTMLElement>(`[data-clean-resolution-target="${issue.target}"][data-clean-resolution-primary="true"]`);
+      const targetElement = (reviewIssue ?? primaryTarget ?? (scope.matches(selector) ? scope : scope.querySelector(selector))) as HTMLElement | null;
       let preferredFocus: HTMLElement | null = null;
       if (issue.target === "pricing") {
         const pricingDetails = Array.from(targetElement?.querySelectorAll("button") ?? [])
@@ -7456,6 +7473,9 @@ function CleanOrderWorkstation({
         preferredFocus = pricingDetails ?? null;
       }
       if (issue.target === "source-review") preferredFocus = targetElement?.querySelector<HTMLButtonElement>("div[id] button") ?? targetElement?.querySelector<HTMLButtonElement>("button") ?? null;
+      if (issue.target === "artwork") preferredFocus = targetElement?.querySelector<HTMLSelectElement>("[data-testid='clean-back-artwork-select']")
+        ?? targetElement?.querySelector<HTMLSelectElement>("[data-testid='clean-inline-artwork-select']") ?? null;
+      if (issue.target === "fulfillment" && form.reviewedOrderJson.fulfillmentType === "shipping") preferredFocus = targetElement?.querySelector<HTMLInputElement>("input[aria-label='Carrier']") ?? null;
       if (issue.target === "saved-draft") preferredFocus = targetElement?.querySelector<HTMLButtonElement>("button") ?? null;
       targetElement?.scrollIntoView?.({ block: "center", behavior: "smooth" });
       targetElement?.classList.add("ring-2", "ring-sky-300", "ring-offset-2", "ring-offset-background");
@@ -7471,7 +7491,7 @@ function CleanOrderWorkstation({
   };
 
   return (
-    <section ref={workstationRef} className="flex h-full min-h-0 w-full flex-1 flex-col bg-background dark:bg-slate-950 text-foreground dark:text-slate-100" data-testid="clean-order-workstation">
+    <section ref={workstationRef} tabIndex={-1} aria-label="Order Workstation" className="flex h-full min-h-0 w-full flex-1 flex-col bg-background dark:bg-slate-950 text-foreground dark:text-slate-100" data-testid="clean-order-workstation">
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-border dark:border-slate-700 px-3">
         <div className="text-[11px] font-bold uppercase tracking-[0.18em] text-foreground dark:text-slate-300">Order Workstation</div>
         <div className="flex items-center gap-2">
@@ -7482,10 +7502,9 @@ function CleanOrderWorkstation({
         <div className="flex items-center justify-between gap-2 text-xs">
           <div className="flex min-w-0 items-center gap-2" role="status" aria-live="polite">
             <span className="shrink-0 font-bold uppercase tracking-wide text-foreground dark:text-slate-300">{quotePurpose ? 'Quote Readiness' : 'Order Readiness'}</span>
-            <span className={cn("truncate font-semibold", readinessIssues.length ? "text-red-800 dark:text-red-200" : "text-emerald-800 dark:text-emerald-200")}>
+            <span className={cn("font-semibold", readinessIssues.length ? "text-destructive" : "text-emerald-800 dark:text-emerald-200")}>
               {isConverting ? "Conversion in progress" : readinessIssues.length ? `${readinessIssues.length} requirements need attention` : (quotePurpose ? "Quote Ready - No conversion blockers" : "Order Ready - No conversion blockers")}
             </span>
-            {informationReviewIssues.length > 0 && <span className="shrink-0 text-sky-800 dark:text-sky-200">{informationReviewIssues.length} review observations</span>}
           </div>
           <Button type="button" size="sm" variant="outline" className="h-7 shrink-0 px-2 text-xs" onClick={focusNextIssue} disabled={readinessIssues.length === 0 || isConverting}>
             Next Issue
@@ -7494,34 +7513,32 @@ function CleanOrderWorkstation({
         <div className="mt-1.5 flex max-w-full gap-1.5 overflow-x-auto pb-0.5" data-testid="clean-completion-checklist" aria-label="Order readiness requirements">
           {completionChecklist.map((item) => {
             const issue = readinessIssues.find((candidate) => candidate.target === item.target);
-            const status = item.complete && !issue ? "Complete" : item.optional && !issue ? "Info" : "Needs review";
+            const status = !issue && item.complete ? "Complete" : !issue ? "Info" : "Needs review";
             return <button
               key={item.label}
               type="button"
-              className={cn("inline-flex h-6 shrink-0 items-center gap-1 rounded border px-2 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300",
-                status === "Complete" ? "border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-100"
-                  : status === "Info" ? "border-sky-500/60 bg-sky-50 dark:bg-sky-950/40 text-sky-800 dark:text-sky-100"
-                    : "border-red-600 bg-red-700 text-white hover:bg-red-50 dark:hover:bg-red-800")}
+              className={cn("inline-flex h-6 shrink-0 items-center gap-1 rounded px-1.5 text-[11px] hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                issue ? "font-medium text-destructive" : "text-muted-foreground")}
               data-clean-checklist-item={item.label}
               data-complete={status === "Complete" ? "true" : "false"}
-              title={issue?.description}
-              aria-label={`${item.label}: ${status}${issue?.description ? `. ${issue.description}` : ""}`}
+              title={issue?.description ?? issue?.label}
+              aria-label={`${item.label}: ${status}${issue ? `. ${issue.description ?? issue.label}` : ""}`}
               onClick={() => focusResolutionTarget(issue ?? { label: item.label, target: item.target, lineIndex: item.target === "dueDate" || item.target === "customer" ? null : 0 })}
             >
               {status === "Complete" ? <CheckCircle2 className="h-3 w-3" aria-hidden="true" /> : <AlertTriangle className="h-3 w-3" aria-hidden="true" />}
               {item.label}: {status}
             </button>;
           })}
-          {readinessIssues.filter((issue) => !["review", "source-review", "saved-draft"].includes(issue.target) && !checklistIssues.some(item => cleanReadinessIssueKey(item) === cleanReadinessIssueKey(issue))).map((issue) => (
-            <button key={`${issue.target}:${issue.lineIndex}:${issue.label}`} type="button"
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-red-600 bg-red-700 px-2 text-[11px] text-white hover:bg-red-50 dark:hover:bg-red-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300"
+          {readinessIssues.filter((issue) => !["review", "source-review", "saved-draft"].includes(issue.target) && !completionChecklist.some(item => readinessIssues.find(candidate => candidate.target === item.target) === issue)).map((issue) => (
+            <button key={cleanReadinessIssueKey(issue)} type="button"
+              className="inline-flex h-6 max-w-56 shrink-0 items-center gap-1 rounded px-1.5 text-[11px] font-medium text-destructive hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               title={issue.label} onClick={() => focusResolutionTarget(issue)}>
-              <AlertTriangle className="h-3 w-3" aria-hidden="true" />{issue.label}
+              <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" /><span className="truncate">{issue.label}</span>
             </button>
           ))}
           {readinessIssues.filter((issue) => ["review", "source-review", "saved-draft"].includes(issue.target)).map((issue) => (
             <button key={cleanReadinessIssueKey(issue)} type="button"
-              className="inline-flex h-6 max-w-56 shrink-0 items-center gap-1 rounded border border-red-600 bg-red-700 px-2 text-[11px] text-white hover:bg-red-50 dark:hover:bg-red-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300"
+              className="inline-flex h-6 max-w-56 shrink-0 items-center gap-1 rounded px-1.5 text-[11px] font-medium text-destructive hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               title={issue.label} aria-label={`Review issue: ${issue.label}`} data-review-issue-id={issue.reviewIssueId} onClick={() => focusResolutionTarget(issue)}>
               <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" /><span className="truncate">{issue.label}</span>
             </button>
@@ -7529,7 +7546,7 @@ function CleanOrderWorkstation({
           {openReviewIssues.filter(issue => !readinessIssues.some(blocker => blocker.reviewIssueId === issue.id)).map((issue) => {
             const blocking = reviewIssueIsBlocking(issue);
             return <button key={issue.id} type="button"
-              className={cn("inline-flex h-6 max-w-56 shrink-0 items-center gap-1 rounded border px-2 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300", blocking ? "border-red-600 bg-red-700 text-white" : "border-sky-500/60 bg-sky-50 text-sky-800 dark:bg-sky-950/40 dark:text-sky-100")}
+              className={cn("inline-flex h-6 max-w-56 shrink-0 items-center gap-1 rounded px-1.5 text-[11px] hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", blocking ? "text-destructive" : "text-muted-foreground")}
               title={issue.reason} aria-label={`Review issue: ${issue.label}`} data-review-issue-id={issue.id}
               onClick={() => focusResolutionTarget({ ...cleanReviewIssueDestination(issue), target: "review" })}>
               <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" /><span className="truncate">{issue.label}{blocking ? ": Needs review" : ": Observation"}</span>
@@ -7643,7 +7660,8 @@ function CleanOrderWorkstation({
               }}>Create and assign</Button>
             </DialogFooter>
           </DialogContent>
-        </Dialog>        <div className="mb-4 grid grid-cols-2 gap-2">
+        </Dialog>
+        <OrderEntryDetails fields={<>
           <div
             className={cn("rounded transition-shadow", cleanHighlightClass("po", activeTarget))}
           onMouseEnter={() => onFocusTarget("po")}
@@ -7652,7 +7670,8 @@ function CleanOrderWorkstation({
           data-clean-resolution-target="po"
           data-highlighted={activeTarget === "po" ? "true" : "false"}
           >
-            <OrderPoField id="inbound-po-ref" label="PO Ref" value={form.reviewedOrderJson.poNumber ?? ""} onChange={(value) => updateOrder({ poNumber: textInputValueToNull(value) })} inputProps={{ "data-testid": "clean-po-field", "data-highlighted": activeTarget === "po" ? "true" : "false" } as React.InputHTMLAttributes<HTMLInputElement>} footer={<CleanSourceChip target="po" source="po_pdf" confidence={cleanDraft?.order.confidence} onFocusTarget={onFocusTarget} />} />
+             <OrderPoField id="inbound-po-ref" label="PO Ref" value={form.reviewedOrderJson.poNumber ?? ""} onChange={(value) => updateOrder({ poNumber: textInputValueToNull(value) })} inputProps={{ "data-testid": "clean-po-field", "data-highlighted": activeTarget === "po" ? "true" : "false" } as React.InputHTMLAttributes<HTMLInputElement>} footer={<CleanSourceChip target="po" source="po_pdf" confidence={cleanDraft?.order.confidence} onFocusTarget={onFocusTarget} />} />
+             <CleanFieldIssues issues={fieldIssues("po")} />
           </div>
           <div
             className={cn("rounded transition-shadow", cleanHighlightClass("dueDate", activeTarget))}
@@ -7662,32 +7681,31 @@ function CleanOrderWorkstation({
           data-clean-resolution-target="dueDate"
           data-highlighted={activeTarget === "dueDate" ? "true" : "false"}
           >
-            <OrderDueDateField id="inbound-due-date" value={form.reviewedOrderJson.dueDate ?? ""} onChange={(value) => updateOrder({ dueDate: trimToNull(value) })} deadline={form.reviewedOrderJson.deadlineJson?.accepted ?? form.reviewedOrderJson.deadlineJson?.requested} onDeadlineChange={value=>updateOrder({deadlineJson:{requested:form.reviewedOrderJson.deadlineJson?.requested??null,accepted:value}})} footer={<CleanSourceChip target="dueDate" source="po_pdf" confidence={cleanDraft?.order.confidence} onFocusTarget={onFocusTarget} />} />
-            {form.reviewedOrderJson.deadlineJson?.requested && <div className="space-y-1 text-xs">
-              <p>Customer requested: {formatOrderDeadline(form.reviewedOrderJson.deadlineJson.requested)}</p>
-              {form.reviewedOrderJson.deadlineJson.requested.sourceText && <p className="break-words text-muted-foreground">Source: {form.reviewedOrderJson.deadlineJson.requested.sourceText}</p>}
-              <label className="flex items-center gap-2"><input type="checkbox" checked={Boolean(form.reviewedOrderJson.deadlineJson.accepted)} onChange={event=>updateOrder({dueDate:form.reviewedOrderJson.deadlineJson!.requested!.date,deadlineJson:{requested:form.reviewedOrderJson.deadlineJson!.requested,accepted:event.target.checked ? form.reviewedOrderJson.deadlineJson!.requested : null}})} />Accept this deadline for production</label>
-              {!form.reviewedOrderJson.deadlineJson.accepted && <p>Requested only; no production deadline accepted.</p>}
-            </div>}
-          </div>
-          <OrderJobLabelField id="inbound-job-label" value={form.reviewedOrderJson.jobLabel ?? ""} onChange={value => updateOrder({ jobLabel: trimToNull(value) })} footer={!form.reviewedOrderJson.jobLabel && suggestedJobLabel ? <Button type="button" variant="link" size="sm" className="h-auto max-w-full whitespace-normal px-0 py-0 text-left text-xs" onClick={() => updateOrder({jobLabel:suggestedJobLabel})}>Use suggested job label: {suggestedJobLabel}</Button> : null} />
-          <OrderPriorityField id="inbound-priority" value={form.reviewedOrderJson.priority ?? "normal"} onChange={(value) => updateOrder({ priority: value as ReviewDraftFormState["reviewedOrderJson"]["priority"] })} />
-          <div data-clean-resolution-target="fulfillment" tabIndex={-1}>
-            <OrderEntryField label="Carrier"><Input aria-label="Carrier" value={form.reviewedOrderJson.shipMethod ?? ""} onChange={(event) => updateOrder({ shipMethod: textInputValueToNull(event.target.value) })} /></OrderEntryField>
-          </div>
-        </div>
+             <OrderDueDateField id="inbound-due-date" label="Production due date" value={productionDate} onChange={() => undefined} deadline={acceptedDeadline} onDeadlineChange={updateProductionDeadline} inputProps={{ "aria-invalid": Boolean(fieldIssues("dueDate").length) }} />
+             <CleanFieldIssues issues={fieldIssues("dueDate")} />
+             <div className="mt-1.5 space-y-1 text-xs text-muted-foreground" data-testid="inbound-requested-date">
+               <p className="break-words">Customer requested: {requestedDeadline ? formatOrderDeadline(requestedDeadline) : requestedDate || "No date stated"}</p>
+               {requestedDeadline?.sourceText && requestedDeadline.sourceText !== requestedDeadline.date && <p className="break-words">Source: {requestedDeadline.sourceText}</p>}
+               {requestedDeadline && !productionDate && <Button type="button" variant="outline" size="sm" className="h-auto whitespace-normal px-2 py-1 text-xs" onClick={() => updateProductionDeadline(requestedDeadline)}>Use requested deadline</Button>}
+             </div>
+           </div>
+           <div data-clean-resolution-target="jobLabel">
+             <OrderJobLabelField id="inbound-job-label" value={form.reviewedOrderJson.jobLabel ?? ""} onChange={value => updateOrder({ jobLabel: textInputValueToNull(value) })}
+               inputProps={{ required: !quotePurpose, "aria-invalid": Boolean(jobLabelIssues.length), "aria-describedby": jobLabelIssues.length ? "inbound-job-label-issue" : undefined }}
+               footer={<>
+                 <CleanFieldIssues issues={jobLabelIssues} id="inbound-job-label-issue" />
+                 {!form.reviewedOrderJson.jobLabel?.trim() && suggestedJobLabel && <Button type="button" variant="link" size="sm" className="h-auto max-w-full whitespace-normal px-0 py-0 text-left text-xs" onClick={() => updateOrder({jobLabel:suggestedJobLabel})}>Use suggested job label: {suggestedJobLabel}</Button>}
+               </>} />
+           </div>
+           <div data-clean-resolution-target="priority"><OrderPriorityField id="inbound-priority" value={form.reviewedOrderJson.priority ?? "normal"} onChange={(value) => updateOrder({ priority: value as ReviewDraftFormState["reviewedOrderJson"]["priority"] })} /><CleanFieldIssues issues={fieldIssues("priority")} /></div>
+        </>} />
           </>}
           lineItems={<>
         <div className="mb-4">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <div className="text-sm font-bold text-foreground dark:text-slate-100">Line Items</div>
-              <Badge variant="outline">{form.reviewedLineItemsJson.length}</Badge>
-            </div>
-            <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={addLineItem} disabled={actionPending}>
-              Add line item
-            </Button>
-          </div>
+           <OrderEntryLineHeading actions={<Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={addLineItem} disabled={actionPending} data-testid="inbound-add-line">
+               Add line item
+             </Button>}><Badge variant="outline">{form.reviewedLineItemsJson.length}</Badge></OrderEntryLineHeading>
+           <CleanFieldIssues issues={fieldIssues("product")} />
           <div className="grid gap-3">
             {form.reviewedLineItemsJson.length === 0 ? (
               <div className="rounded border border-dashed border-border dark:border-slate-700 px-3 py-8 text-center text-sm text-muted-foreground dark:text-slate-500">No line items.</div>
@@ -7700,9 +7718,9 @@ function CleanOrderWorkstation({
                 quoteOnly={quotePurpose}
                 index={index}
                 productOptions={mergeReviewOptions(
-                  (cleanDraft?.lineItems[index]?.productCandidates ?? []).map(candidateToReviewOption),
+                   (sourceForLine(lineItem)?.productCandidates ?? []).map(candidateToReviewOption),
                   productCatalogOptions,
-                  lineItem.selectedProductId && !(cleanDraft?.lineItems[index]?.productCandidates ?? []).some((candidate) => candidate.id === lineItem.selectedProductId)
+                   lineItem.selectedProductId && !(sourceForLine(lineItem)?.productCandidates ?? []).some((candidate) => candidate.id === lineItem.selectedProductId)
                     ? [{ id: lineItem.selectedProductId, label: lineItem.productName || lineItem.selectedProductId, description: null }]
                     : [],
                 )}
@@ -7721,7 +7739,9 @@ function CleanOrderWorkstation({
                 onDuplicate={() => duplicateLineItem(index)}
                 onRemove={() => removeLineItem(index)}
                 onSplit={() => splitLineItem(index)}
-                segmentationReason={(cleanDraft?.lineItems[index]?.warnings ?? []).find((item) => item.code === "line_item_segmented_from_source")?.message ?? null}
+                 segmentationReason={sourceForLine(lineItem)?.warnings?.find(item => item.code === "line_item_segmented_from_source")?.message}
+                 originalRequest={sourceForLine(lineItem)?.sourceText}
+                 issues={readinessIssues.filter(issue => issue.lineIndex === index || (index === 0 && issue.lineIndex === null && issue.target === "artwork"))}
                 activeTarget={activeTarget}
                 onFocusTarget={onFocusTarget}
                 navigationRequest={navigationRequest}
@@ -7731,6 +7751,20 @@ function CleanOrderWorkstation({
         </div>
           </>}
           fulfillment={<>
+        <section className="space-y-2 border-t border-border py-3" aria-label="Fulfillment" data-clean-resolution-target="fulfillment">
+          <OrderFulfillmentMethodField
+            value={form.reviewedOrderJson.fulfillmentType === "shipping" ? "ship" : form.reviewedOrderJson.fulfillmentType === "pickup" ? "pickup" : ""}
+            onChange={method => updateOrder({
+              fulfillmentType: method === "pickup" ? "pickup" : method === "ship" ? "shipping" : "unknown",
+              ...(method === "pickup" || /^\s*(?:local\s+)?pick[\s-]*up\s*$/i.test(form.reviewedOrderJson.shipMethod ?? "") ? { shipMethod: null } : {}),
+            })}
+            methods={["pickup", "ship"]}
+            disabled={actionPending}
+          />
+          {form.reviewedOrderJson.fulfillmentType !== "pickup" && <OrderEntryField label="Carrier"><Input aria-label="Carrier" value={form.reviewedOrderJson.shipMethod ?? ""} onChange={(event) => updateOrder({ shipMethod: textInputValueToNull(event.target.value) })} /></OrderEntryField>}
+          {(cleanDraft?.order.requestedPickup || cleanDraft?.order.requestedShipMethod) && <p className="text-xs text-muted-foreground">Customer requested: {cleanDraft.order.requestedPickup ? "Pickup" : cleanDraft.order.requestedShipMethod}</p>}
+          <CleanFieldIssues issues={fieldIssues("fulfillment")} />
+        </section>
         <CleanSupportDetails
           title="Notes"
           summary={`Internal: ${internalNoteCount} / Production: ${productionNoteCount}`}
@@ -7744,6 +7778,7 @@ function CleanOrderWorkstation({
         <CleanCompactAttachments selectedRecord={selectedRecord} files={inboundFiles} onOpenAttachment={onOpenAttachment} />
           </>}
           summary={<>
+        <OrderEntrySubtotal amount={form.reviewedLineItemsJson.reduce((total, line) => total + resolveInboundLineEffectivePricing(line.pricingReviewJson, line.quantity ?? 1).effectiveTotalCents, 0) / 100} />
         <div className="mb-3 rounded border border-blue-400/30 bg-blue-400/10 p-3" data-testid="clean-ai-summary">
           <div className="mb-2 text-xs font-bold uppercase tracking-wide text-blue-800 dark:text-blue-100">Order Summary</div>
           <div className="grid gap-1">
@@ -9347,6 +9382,16 @@ export default function InboundOrdersPage() {
   const selectedRecordIsTerminal = Boolean(selectedRecord && !inboundIsPending(selectedRecord));
   const selectedRecordHasBusinessLink = Boolean(selectedRecord && (selectedRecord.createdQuoteId || inboundLinkedOrderId(selectedRecord)));
   const selectedReviewDraftHasUnsavedEdits = localDraft.dirty;
+  const hasPendingInputs = Object.keys(localDraft.inputDrafts).length > 0;
+  const saveActiveDraft = useCallback(async () => {
+    if (!selectedId || !cleanForm || !selectedReviewDraftHasUnsavedEdits) return;
+    await saveReviewDraftMutation.mutateAsync({ recordId: selectedId, draft: cleanForm });
+  }, [selectedId, cleanForm, selectedReviewDraftHasUnsavedEdits, saveReviewDraftMutation.mutateAsync]);
+  useWorkspaceUnsavedChanges(
+    localDraft.hasOtherDirtyDrafts || (selectedReviewDraftHasUnsavedEdits && !selectedRecordHasBusinessLink),
+    "inbound-order-review",
+    localDraft.hasOtherDirtyDrafts || hasPendingInputs || selectedRecordHasBusinessLink ? undefined : saveActiveDraft,
+  );
   const selectedDraftError = (saveReviewDraftMutation.variables?.recordId === selectedId ? saveReviewDraftMutation.error : null)
     ?? (refreshReviewDraftFromLatestParseMutation.variables?.recordId === selectedId ? refreshReviewDraftFromLatestParseMutation.error : null);
   const focusCleanTarget = useCallback<CleanFocusTargetHandler>((target, options) => {
@@ -9474,9 +9519,10 @@ export default function InboundOrdersPage() {
   const reloadSavedDraft = async () => {
     if (!selectedId || !window.confirm("Discard unsaved edits for this request and load the current saved draft?")) return;
     const submitted = cleanForm;
+    const discardedInputs = localDraft.inputDrafts;
     const response = await reviewDraftQuery.refetch({ throwOnError: true });
     if (response.data?.data) {
-      localDraft.acceptSaved(selectedId, response.data.data, submitted ?? undefined);
+      localDraft.acceptSaved(selectedId, response.data.data, submitted ?? undefined, discardedInputs);
       saveReviewDraftMutation.reset(); refreshReviewDraftFromLatestParseMutation.reset();
     }
   };
@@ -9916,6 +9962,16 @@ export default function InboundOrdersPage() {
                 Debug View
               </Button>
             </div>
+            {selectedRecord && !selectedRecordIsTerminal && !selectedRecordHasBusinessLink && (
+              <Button type="button" size="sm" variant="outline" onClick={() => {
+                setReviewMode("clean");
+                window.requestAnimationFrame(() => {
+                  const editor = workspaceRef.current?.querySelector<HTMLElement>("[data-testid='clean-workstation-panel']");
+                  editor?.scrollIntoView?.({ block: "nearest" });
+                  (editor?.querySelector<HTMLElement>("[data-testid='clean-order-workstation']") ?? editor)?.focus({ preventScroll: true });
+                });
+              }}>Review order</Button>
+            )}
             <Button
               type="button"
               variant="outline"
@@ -10123,6 +10179,7 @@ export default function InboundOrdersPage() {
           <section
             className="relative flex min-h-0 min-w-0 flex-col overflow-hidden min-[1024px]:h-full max-[1023px]:!w-full max-[1023px]:!flex-none max-[1023px]:min-h-[36rem]"
             data-testid="clean-workstation-panel"
+            tabIndex={-1}
             style={{ flex: `1 1 ${Math.max(cleanPanelWidths.draftWidth, 700)}px` } as CSSProperties}
           >
             <button
