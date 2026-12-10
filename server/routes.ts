@@ -29,6 +29,7 @@ import { registerMcpBugReportRoutes } from "./routes/mcpBugReports.routes";
 import { registerChatGptConnectionRoutes } from "./routes/chatGptConnection.routes";
 import { registerAiReviewRoutes } from "./routes/aiReviews.routes";
 import { registerAiTriageBriefRoutes } from "./routes/aiTriageBriefs.routes";
+import { registerWrapNestingRoutes } from "./operations/wrapNesting";
 import { registerAiFoundationRoutes } from "./routes/aiFoundation.routes";
 import { registerAssistantRoutes } from "./routes/assistant.routes";
 import { staffOperationsFor } from './operations';
@@ -549,6 +550,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Company Settings routes extracted to ./routes/companySettings.routes.ts (do NOT re-add here)
   registerCompanySettingsRoutes(app, { isAuthenticated, tenantContext, requireOrgOwnerAdmin });
   registerAiFoundationRoutes(app, { isAuthenticated, tenantContext, requireOrgOwnerAdmin });
+  registerWrapNestingRoutes(app, { isAuthenticated, tenantContext });
   registerAssistantRoutes(app, { isAuthenticated, tenantContext, isAdmin: requireOrgAdmin });
   registerAssistantExecutionRoutes(app, { isAuthenticated, tenantContext });
   registerCustomerRelationsRoutes(app, { isAuthenticated, tenantContext, isAdmin: requireOrgAdmin });

@@ -1,3 +1,4 @@
+import { WrapNestingDialog } from "@/components/WrapNestingDialog";
 import { customLineTitle } from "@shared/lineItemTitle";
 import { useWorkspaceDom } from "@/contexts/WorkspaceContext";
 import { productionItemLink, prepressItemLink } from "@shared/productionItemLocation";
@@ -3066,6 +3067,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
             </div>
           </div>
           <div className="flex items-center gap-2">
+            {count > 0 && <WrapNestingDialog key={orderId} kind="order" recordId={orderId} />}
             <Label htmlFor="order-detail-show-thumbnails" className="cursor-pointer whitespace-nowrap text-sm font-normal">
               Show thumbnails
             </Label>

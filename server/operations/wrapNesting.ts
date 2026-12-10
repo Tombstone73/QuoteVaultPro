@@ -1,0 +1,145 @@
+import type { Express, RequestHandler } from "express";
+import { and, eq, inArray } from "drizzle-orm";
+import { materials, type QuoteWithRelations, type OrderWithRelations } from "@shared/schema";
+import { calculateWrapNest, MAX_WRAP_COPIES, wrapAssumptionsSchema, wrapPreviewInput, wrapPreviewPath,
+  type WrapAssumptions, type WrapLine, type WrapPreview, type WrapPreviewInput } from "@shared/wrapNesting";
+import { deriveRollPrintableWidth } from "@shared/pbv2/rollMediaLayout";
+import { db } from "../db";
+import { storage } from "../storage";
+import { defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationActor } from "./index";
+import { internalQuoteRole } from "./quotes";
+
+type SavedLine = QuoteWithRelations["lineItems"][number] | OrderWithRelations["lineItems"][number];
+const opId = "wrap_nesting.preview";
+
+const positive = (value: unknown) => {
+  const n = (typeof value === "string" || typeof value === "number") ? Number(value) : NaN;
+  return n > 0 && n <= 12000 ? n : null;
+};
+function rotation(value: unknown) {
+  if (value === true || /^(1|true|yes|y|on)$/i.test(String(value))) return true;
+  if (value === false || /^(0|false|no|n|off)$/i.test(String(value))) return false;
+  return undefined;
+}
+
+function savedLaminate(line: SavedLine): WrapLine["laminate"] {
+  const snapshots = line.pbv2SnapshotJson;
+  const selected = line.selectedOptions.find(option => /\blaminat(?:e|ion)\b/i.test(option.optionName ?? ""));
+  if (selected?.value === false || /^(?:none|no|off|no laminat(?:e|ion))$/i.test(String(selected?.value))) return "none";
+  if (selected && typeof selected.value === "string" && !/^(yes|true)$/i.test(selected.value)) {
+    return { id: selected.optionId + ":" + selected.value, label: selected.value };
+  }
+  const effective = snapshots?.pbv2PricingSnapshot?.effectiveSelections ?? snapshots?.selections;
+  if (effective && typeof effective === "object") {
+    const match = Object.entries(effective).find(([key]) => /^(lamination|laminate)(?:__.*)?$/i.test(key));
+    if (match) {
+      const [key, value] = match;
+      if (value === false || /^(?:none|no|off|no laminat(?:e|ion))$/i.test(String(value))) return "none";
+      if (typeof value === "string" && value && !/^(yes|true)$/i.test(value)) {
+        return { id: line.productId + ":" + key + ":" + value, label: value };
+      }
+    }
+  }
+  return null;
+}
+
+async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Promise<WrapPreview> {
+  const { kind, recordId } = input;
+  const { organizationId } = actor;
+  // Use the same tenant and quote-creator selector as the native detail reads.
+  const record = kind === "quote"
+    ? await storage.getQuoteById(organizationId, recordId, internalQuoteRole(actor.organizationRole) ? undefined : actor.userId)
+    : await storage.getOrderById(organizationId, recordId);
+  if (!record) throw new StaffOperationError(404, "The saved record was not found.");
+  const title = "quoteNumber" in record ? "Quote " + (record.displayNumber ?? record.quoteNumber)
+    : "Order " + (record.displayNumber ?? record.orderNumber);
+  const requestedIds = new Set(input.lineIds);
+  if (input.lineIds && requestedIds.size !== input.lineIds.length) throw new StaffOperationError(400, "Select each line once.");
+  const projected = record.lineItems.flatMap((line, index) => {
+    const widthIn = positive(line.width), heightIn = positive(line.height);
+    if (line.product?.organizationId !== organizationId || line.product.isService ||
+        (line.productType !== "wide_roll" && line.product.materialType !== "roll") ||
+        /^(cancell?ed|void(?:ed)?|deleted|archived)$/i.test(line.status) ||
+        widthIn == null || heightIn == null || line.quantity < 1) return [];
+    const raw = line.pbv2SnapshotJson?.pbv2PricingSnapshot;
+    const roll = raw?.rollLayout;
+    const filmId = roll?.materialId ?? ("materialId" in line ? line.materialId : null) ??
+      (line.materialUsages.length === 1 ? line.materialUsages[0].materialId : null) ?? line.product.primaryMaterialId;
+    return [{ line, widthIn, heightIn, number: index + 1, filmId: typeof filmId === "string" && filmId ? filmId : null, roll,
+      printableWidthIn: positive(roll?.printableWidthIn) ?? positive(raw?.formulaVariables?.printable_width),
+      rotation: rotation(raw?.formulaVariables?.allow_rotation ?? roll?.allowRotation ?? line.product.pricingProfileConfig?.allowRotation) }];
+  });
+  if ([...requestedIds].some(id => !projected.some(row => row.line.id === id))) {
+    throw new StaffOperationError(404, "One or more selected lines are no longer available as sized roll pieces.");
+  }
+  const rows = input.lineIds ? projected.filter(row => requestedIds.has(row.line.id)) : projected;
+  const materialIds = Array.from(new Set(rows.flatMap(row => row.filmId ? [row.filmId] : [])));
+  const materialRows = materialIds.length ? await db.select({ id: materials.id, label: materials.name, width: materials.width, edgeWaste: materials.edgeWasteInPerSide })
+    .from(materials).where(and(eq(materials.organizationId, organizationId), inArray(materials.id, materialIds))) : [];
+  const byMaterial = new Map(materialRows.map(row => [row.id, row]));
+  const lines: WrapLine[] = rows.map(({ line, number, widthIn, heightIn, filmId, rotation }) => {
+    const film = filmId ? byMaterial.get(filmId) : undefined;
+    return { id: line.id, number, label: ("productName" in line ? line.productName : line.description).slice(0, 160),
+      widthIn, heightIn, quantity: line.quantity, film: film ? { id: film.id, label: film.label } : null,
+      laminate: savedLaminate(line), rotationLocked: rotation === false };
+  });
+  function common<T>(values: T[]) {
+    return values.length > 0 && values.every(value => value === values[0]) ? values[0] : null;
+  }
+  const media = rows.map(({ filmId, roll, printableWidthIn }) => {
+    const film = filmId ? byMaterial.get(filmId) : undefined;
+    const physicalWidthIn = positive(roll?.physicalRollWidthIn) ?? positive(film?.width);
+    const usableWidthIn = printableWidthIn ?? (film?.edgeWaste == null ? null
+      : deriveRollPrintableWidth({ physicalRollWidthIn: physicalWidthIn, edgeWasteInPerSide: film.edgeWaste }));
+    return { physicalWidthIn, usableWidthIn };
+  });
+  const assumptions: WrapAssumptions = {
+    physicalWidthIn: common(media.map(row => row.physicalWidthIn)),
+    usableWidthIn: common(media.map(row => row.usableWidthIn)),
+    allowRotation: common(rows.map(row => row.rotation ?? null)) === true,
+    ...input.assumptions,
+  };
+  // PBV2's piece, registration, and billing values are per-line formula inputs.
+  // They don't define a shared panel's gap, cutter reserve or billing scope.
+  if (!wrapAssumptionsSchema.safeParse(assumptions).success) {
+    throw new StaffOperationError(400, "Usable width must not exceed the physical roll width.");
+  }
+  if (input.lineIds && lines.reduce((count, line) => count + line.quantity, 0) > MAX_WRAP_COPIES) {
+    throw new StaffOperationError(400, "Select at most " + MAX_WRAP_COPIES + " copies per preview.");
+  }
+  const href = (kind === "quote" ? "/quotes/" : "/orders/") + encodeURIComponent(recordId);
+  return { label: title, href, lines, assumptions, result: input.lineIds && assumptions.usableWidthIn != null
+    ? calculateWrapNest(lines, { ...assumptions, usableWidthIn: assumptions.usableWidthIn }) : null };
+}
+
+export const wrapNestingOperation = defineStaffRead({
+  id: opId,
+  description: "Preview shared roll nesting and footage for saved sized quote or order lines. First omit lineIds to see eligible lines and saved assumptions. Use the stated preview width, spacing, rotation, panel limits and allowances. If spacing is omitted the geometry uses zero; missing lead/trail or billing policy leaves those totals unknown. Read-only; never applies pricing.",
+  transports: [{ method: "POST", path: wrapPreviewPath }],
+  input: wrapPreviewInput, available: () => true, authorize: () => {},
+  read: preview,
+  // Chat gets the same calculation totals without sending SVG coordinates for every copy.
+  projectForDispatch: (_actor, raw) => {
+    const data = raw as WrapPreview;
+    if (!data.result) return data;
+    return { ...data, result: { ...data.result, runs: data.result.runs.map(({ panels, ...run }) => ({
+      ...run,
+      panels: panels.map(({ placements, ...panel }) => ({ ...panel, copyLabels: placements.map(piece => piece.number + "." + piece.copy) })),
+    })) } };
+  },
+  sourceLinks: (data, input) => [{ entityId: input.recordId, label: (data as WrapPreview).label, href: (data as WrapPreview).href }],
+});
+
+export function registerWrapNestingRoutes(app: Express, middleware: { isAuthenticated: RequestHandler; tenantContext: RequestHandler }) {
+  const registry = staffOperationsFor(app);
+  registry.register(wrapNestingOperation);
+  app.post(wrapPreviewPath, middleware.isAuthenticated, middleware.tenantContext, async (req, res, next) => {
+    try {
+      const data = await registry.read(opId, staffActorFromRequest(req), req.body);
+      return res.json({ success: true, data });
+    } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
+      return next(error);
+    }
+  });
+}

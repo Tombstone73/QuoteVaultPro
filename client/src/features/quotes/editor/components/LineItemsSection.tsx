@@ -1,3 +1,4 @@
+import { WrapNestingDialog } from "@/components/WrapNestingDialog";
 import { customLineTitle, withLineTitle } from "@shared/lineItemTitle";
 import { useWorkspaceDom } from "@/contexts/WorkspaceContext";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -1247,6 +1248,7 @@ export function LineItemsSection({
             {!detailPresentation && <Badge variant="outline" className="border-border/60 text-xs">
               {count} {count === 1 ? 'item' : 'items'}
             </Badge>}
+            {quoteId && count > 0 && <WrapNestingDialog key={quoteId} kind="quote" recordId={quoteId} />}
             {detailPresentation && !readOnly && renderProductPicker(true)}
           </div>
         </DetailLineItemsHeadingRow>}

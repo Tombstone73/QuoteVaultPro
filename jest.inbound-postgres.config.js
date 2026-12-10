@@ -21,6 +21,7 @@ export default {
     '**/tests/organizationPreferences.postgres.integration.ts',
     '**/tests/supportTriage.postgres.integration.ts',
     '**/tests/ordinaryComposerContract.postgres.integration.ts',
+    '**/tests/wrapNesting.postgres.integration.ts',
     '**/tests/staffReadCoverage.postgres.integration.ts',
     '**/tests/designJobs.postgres.integration.ts',
     '**/tests/orderEntryChoicesReceipt.postgres.integration.ts',
