@@ -6259,7 +6259,7 @@ function CleanLineItemCard({
     : [
       hasSelectedProduct && !lineItem.productUnresolved ? lineItem.productName || "Product selected" : "Product unresolved",
       hasQuantity ? `Qty ${lineItem.quantity}` : "Quantity needed",
-      hasRequiredSize ? sizeDisplay : "Size needed",
+      sizeDisplay,
       pricingSummary,
       activeArtworkLinks.length ? `Artwork linked · ${activeArtworkLinks.length} file${activeArtworkLinks.length === 1 ? "" : "s"}` : sendToPrepress ? "Artwork to follow in Prepress" : "Artwork needed",
     ];
@@ -6743,7 +6743,7 @@ function CleanLineItemCard({
         widthInputProps={{ "aria-label": "Width", onBlur: () => commitDimension("width", widthText), "data-clean-resolution-target": "dimensions", onFocus: () => onFocusTarget("dimensions") } as React.InputHTMLAttributes<HTMLInputElement>}
         heightInputProps={{ "aria-label": "Height", onBlur: () => commitDimension("height", heightText), "data-clean-resolution-target": "dimensions", onFocus: () => onFocusTarget("dimensions") } as React.InputHTMLAttributes<HTMLInputElement>}
         quantityInputProps={{ "data-testid": "clean-inline-quantity-input", "data-clean-resolution-target": "quantity", "data-clean-resolution-primary": "true", "data-highlighted": activeTarget === "quantity" ? "true" : "false", onFocus: () => onFocusTarget("quantity") } as React.InputHTMLAttributes<HTMLInputElement>}
-        dimsRequired={measurement?.requiresEnteredDimensions ?? false}
+        dimsRequired={measurement?.requiresEnteredDimensions ?? (!hasSelectedProduct && hasDimensions)}
         quantityOnly={measurement ? !measurement.requiresEnteredDimensions : false}
         price={effectivePricing.effectiveTotalCents / 100}
         priceOverride={effectivePricing.hasPriceOverride ? effectivePricing.effectiveTotalCents / 100 : null}

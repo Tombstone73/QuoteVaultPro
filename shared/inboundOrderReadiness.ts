@@ -252,7 +252,9 @@ export function inboundReviewDraftProblems(draft: Draft, configurations?: readon
     if (isDimensionsDecision(decision) && !isInboundEvidenceDecision(decision)) return;
     if (!configurations && isInboundOptionsDecision(decision) && !isInboundEvidenceDecision(decision)) return;
     if (decision.severity === "blocking") {
-      add(`${decision.label}: resolve or acknowledge this blocking decision.`, inboundDecisionReadinessTarget(decision), reviewedLineIndex(decision.field), decision.field);
+      const target = inboundDecisionReadinessTarget(decision);
+      const message = target === "product" ? decision.reason : `${decision.label}: resolve or acknowledge this blocking decision.`;
+      add(message, target, reviewedLineIndex(decision.field), decision.field);
     } else if (isArtworkDecision(decision) && isInboundEvidenceDecision(decision)) {
       add(decision.reason, "review", artworkLineIndex(decision.field), decision.field);
     } else if (!artworkBypassed && isArtworkDecision(decision)) {

@@ -4653,7 +4653,7 @@ export class InboundOrderService {
     const filesById = new Map(args.files.map(file => [file.id, file]));
     const trimBoxesByFile = new Map(draft.evidence.items.flatMap(item => item.sourceId && item.artworkTrimBox ? [[item.sourceId, item.artworkTrimBox] as const] : []));
     for (const [index, line] of linkedLines.entries()) {
-      if (!requiresEnteredDimensionsByLine[index] || line.width || line.height) continue;
+      if (!requiresEnteredDimensionsByLine[index]) continue;
       if (draft.evidence.reconciliation?.dimensions.status === "conflict"
         || draft.evidence.conflicts.some(conflict => /dimension|size/i.test(conflict.code))) continue;
       const links = line.artworkLinks.filter(isActiveClassifiedArtworkLink);
@@ -4666,6 +4666,13 @@ export class InboundOrderService {
       const trimBox = parsedTrimBox?.fileIdentity === fileIdentity ? parsedTrimBox
         : inboundArtworkTrimBox(readInboundPdfSizeAnalysis(metadata?.pdfSizeAnalysis), fileIdentity);
       if (!trimBox) continue;
+      if (line.width != null || line.height != null) {
+        // The model may echo a supplied TrimBox in the size fields. Retain a
+        // separate text/document size instruction, or any different size.
+        if (draft.evidence.reconciliation?.dimensions.status !== "missing") continue;
+        const size = normalizeInboundDimensionsToInches({ width: line.width, height: line.height, unit: line.dimensionsUnit });
+        if (size.actualWidthIn !== trimBox.widthIn || size.actualHeightIn !== trimBox.heightIn) continue;
+      }
       Object.assign(line, { width: trimBox.widthIn, height: trimBox.heightIn, dimensionsUnit: "in",
         dimensionsSource: "source_evidence", dimensionsArtworkFileId: file.id });
     }

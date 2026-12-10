@@ -978,8 +978,9 @@ test.each([
         proposedProductId: catalog.find(item => item.label === sample.choice)?.id ?? null,
         productProposalReason: sample.choice ? "Scripted selection from supplied evidence and shop guidance" : null,
         productChoiceQuestion: sample.choice ? null : "Should this be a standard or mesh banner?",
-        quantity: sample.quantity, width: sample.choice === "Mesh Banner" ? 36 : null, height: sample.choice === "Mesh Banner" ? 24 : null,
-        dimensionsUnit: sample.choice === "Mesh Banner" ? "in" : null, finishingTexts: sample.label === "Stark Banner" ? ["hems", "grommets"] : [], confidence: 90 }],
+        quantity: sample.quantity, width: sample.choice === "Mesh Banner" ? 36 : sample.repair ? width : null,
+        height: sample.choice === "Mesh Banner" ? 24 : sample.repair ? height : null,
+        dimensionsUnit: sample.choice === "Mesh Banner" || sample.repair ? "in" : null, finishingTexts: sample.label === "Stark Banner" ? ["hems", "grommets"] : [], confidence: 90 }],
       globalWarnings: sample.repair ? ["schema repair fixture"] : [],
     };
     return { provider: "stub", model: "scripted", rawText: JSON.stringify(output), requestMetadata: {} };
