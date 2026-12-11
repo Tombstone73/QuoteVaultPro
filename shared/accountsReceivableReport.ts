@@ -20,6 +20,7 @@ export type AccountsReceivableRow = {
   terms: string;
   totalCents: number;
   paidCents: number;
+  sourceSettlementCents?: number;
   remainingCents: number;
   lastSentAt: string | null;
   qbSyncStatus: string;

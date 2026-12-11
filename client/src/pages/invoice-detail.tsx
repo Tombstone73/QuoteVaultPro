@@ -2232,6 +2232,9 @@ export default function InvoiceDetailPage() {
                   <div className="mt-1 text-sm font-semibold">{(invoice as any).lockedReason ? formatPoSource((invoice as any).lockedReason) : 'Production workflow disabled'}</div>
                 </div>
               </div>
+              {Number((invoice as any).sourceSettlementCents) > 0 && (
+                <p className="mt-3 text-sm">Settled in QuickBooks {formatCurrencyFromCents(Number((invoice as any).sourceSettlementCents))}</p>
+              )}
               {isImportedFromQuickBooks ? (
                 <div className="mt-3 text-xs text-muted-foreground">Imported QuickBooks invoices are accounting history or active A/R snapshots only. Production workflow is disabled for this record.</div>
               ) : null}

@@ -139,7 +139,7 @@ export async function getAccountsReceivableReport(input: { organizationId: strin
     })) continue;
     const sendTracking = sendStatuses.get(invoice.id);
     const sendStatus = mapSendStatus(sendTracking?.customerSendStatus);
-    const firstApprovalDateAnchor = hasFirstApprovalInvoiceDateAnchor(invoice as Record<string, unknown>);
+    const firstApprovalDateAnchor = invoice.importSource === 'quickbooks' || hasFirstApprovalInvoiceDateAnchor(invoice as Record<string, unknown>);
     const dueDate = firstApprovalDateAnchor
       ? invoiceDocumentDatePart(invoice.dueDate)
       : isoDate(invoice.dueDate, timezone);
@@ -157,6 +157,7 @@ export async function getAccountsReceivableReport(input: { organizationId: strin
       ...aging,
       invoiceStatus: display.displayStatus, approvalStatus: 'Approved', sendStatus, terms: invoice.customTerms || invoice.terms,
       totalCents: display.totalCents, paidCents: display.paidCents, remainingCents: display.remainingCents,
+      ...(display.sourceSettlementCents ? { sourceSettlementCents: display.sourceSettlementCents } : {}),
       lastSentAt: sendTracking?.lastSentAt ? new Date(sendTracking.lastSentAt).toISOString() : null, qbSyncStatus: invoice.qbSyncStatus || invoice.syncStatus || 'not_synced', jobStatus: mapJobStatus(source.order),
     };
     if (filters.customerId && row.customerId !== filters.customerId) continue;

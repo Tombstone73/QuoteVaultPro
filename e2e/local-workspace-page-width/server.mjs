@@ -9,8 +9,7 @@ export const origin = 'http://127.0.0.1:4206';
 const htmlRoutes = new Set(['/', '/orders', '/portal', '/vendors/qa-vendor', '/settings/appearance', '/settings/integrations/quickbooks-sync-queue', ...routes.map(({ pathname }) => pathname)]);
 const policy = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-export async function startFixture() {
-  const entry = '/e2e/local-workspace-tabs/app-fixture.tsx';
+export async function startFixture(fixtureOrigin = origin, entry = '/e2e/local-workspace-tabs/app-fixture.tsx') {
   const server = await createServer({
     configFile: false,
     envFile: false,
@@ -19,9 +18,9 @@ export async function startFixture() {
       name: 'local-workspace-width-fixture',
       configureServer(vite) {
         vite.middlewares.use(async (req, res, next) => {
-          const url = new URL(req.url, origin);
+          const url = new URL(req.url, fixtureOrigin);
           const { pathname } = url;
-          if (req.headers.host !== new URL(origin).host) {
+          if (req.headers.host !== new URL(fixtureOrigin).host) {
             res.writeHead(403).end();
             return;
           }
@@ -53,7 +52,7 @@ export async function startFixture() {
       'import.meta.env.VITE_PUBLIC_APP_ENV': JSON.stringify('local'),
     },
     optimizeDeps: { entries: [entry.slice(1)] },
-    server: { host: '127.0.0.1', port: Number(new URL(origin).port), strictPort: true, fs: { allow: [root] } },
+    server: { host: '127.0.0.1', port: Number(new URL(fixtureOrigin).port), strictPort: true, fs: { allow: [root] } },
   });
   await server.listen();
   return server;

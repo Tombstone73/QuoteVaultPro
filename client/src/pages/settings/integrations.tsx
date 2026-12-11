@@ -199,6 +199,7 @@ type QBInvoicePreviewRow = {
   balance: number;
   classification: 'open_ar' | 'historical';
   alreadyImported: boolean;
+  stagedForArReview?: boolean;
   localInvoiceId: string | null;
   canImport: boolean;
   cannotImportReason?: string;
@@ -342,7 +343,16 @@ export default function SettingsIntegrations() {
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
   const [selectedQBIds, setSelectedQBIds] = useState<Set<string>>(new Set());
   const [isImportingInvoices, setIsImportingInvoices] = useState(false);
-  const [importReview,setImportReview]=useState<{rows:{id:string;doc:string;total:number;tax:number;balance:number;currency:string;classification:string;warnings:string[];numbering:string;ar:string}[];confirm:()=>Promise<void>}|null>(null);
+  const [importReview, setImportReview] = useState<{
+    rows: { id: string; doc: string; total: number | null; balance: number | null; tax: number | null; currency: string;
+      numbering: string; customerName: string | null; amountDueCents: number | null; action: 'post' | 'activate' | 'historical' | 'skip'; warnings: string[] }[];
+    netArCents: number; confirm: () => Promise<void>;
+  } | null>(null);
+  const [lastImportSelection, setLastImportSelection] = useState<{
+    scope: string | null; selection: { invoices: { qbId: string; classification: 'open_ar' | 'historical' | 'skip' }[]; mode: string };
+  } | null>(null);
+  const reviewMoney = (value: number | null, currency = 'USD') => value == null ? 'Unavailable'
+    : value.toLocaleString('en-US', { style: 'currency', currency });
   const [showReferenceDiagnostics, setShowReferenceDiagnostics] = useState(false);
   const [expandedDebugIds, setExpandedDebugIds] = useState<Set<string>>(new Set());
   const [invoiceOverrides, setInvoiceOverrides] = useState<Record<string, 'suggested' | 'open_ar' | 'historical' | 'skip'>>({});
@@ -770,24 +780,39 @@ export default function SettingsIntegrations() {
       return;
     }
 
+    await inspectSelectedImport({ invoices: invoicesPayload, mode: bulkOverride ?? 'suggested' });
+  };
+
+  async function inspectSelectedImport(selection: NonNullable<typeof lastImportSelection>['selection']) {
     setIsImportingInvoices(true);
     try {
-      const selection={invoices:invoicesPayload,mode:bulkOverride??'suggested'};
-      const inspected=await quickBooksRequest('/api/integrations/quickbooks/import/inspection',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(selection)});
-      const inspection=await inspected.json();if(!inspected.ok||!inspection.data?.digest)throw new Error(inspection.error||'Unable to inspect selected invoices');
-      setImportReview({rows:inspection.data.rows,confirm:async()=>{
-      setIsImportingInvoices(true);
-      try {
-      setImportReview(null);
-      await confirmedImport.confirm(inspection.jobId,{...selection,reviewDigest:inspection.data.digest});
-      }catch(error:any){toast({title:'Import not confirmed',description:error.message,variant:'destructive'});}finally{setIsImportingInvoices(false);}
-      }});
+      const inspected = await quickBooksRequest('/api/integrations/quickbooks/import/inspection', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(selection),
+      });
+      const inspection = await inspected.json();
+      if (!inspected.ok || !inspection.data?.digest) throw new Error(inspection.error || 'Unable to inspect selected invoices');
+      setImportReview({
+        rows: inspection.data.rows,
+        netArCents: inspection.data.netArCents,
+        confirm: async () => {
+          setIsImportingInvoices(true);
+          try {
+            setLastImportSelection({ scope: receiptScope(activeOrgId, user?.id), selection });
+            setImportReview(null);
+            await confirmedImport.confirm(inspection.jobId, { ...selection, reviewDigest: inspection.data.digest });
+          } catch (error: any) {
+            toast({ title: 'Import not confirmed', description: error.message, variant: 'destructive' });
+          } finally {
+            setIsImportingInvoices(false);
+          }
+        },
+      });
     } catch (error: any) {
-      toast({ title: 'Import failed', description: error.message, variant: 'destructive' });
+      toast({ title: 'Review unavailable', description: error.message, variant: 'destructive' });
     } finally {
       setIsImportingInvoices(false);
     }
-  };
+  }
 
   const validateImportMutation = useMutation({
     mutationFn: async () => {
@@ -955,13 +980,29 @@ export default function SettingsIntegrations() {
     <div>
       {confirmedImport.notice && <div role="status" className="mb-4 rounded border p-3">
         {confirmedImport.notice.text}
+        {confirmedImport.notice.stale && lastImportSelection?.scope === receiptScope(activeOrgId, user?.id) && lastImportSelection && (
+          <Button variant="outline" size="sm" disabled={isImportingInvoices}
+            onClick={() => void inspectSelectedImport(lastImportSelection.selection)}>Review current amounts</Button>
+        )}
         {confirmedImport.notice.check && <Button variant="outline" size="sm" onClick={confirmedImport.check}>Check import receipt</Button>}
         {confirmedImport.notice.reconcile && <Button variant="outline" size="sm" onClick={confirmedImport.reconciled}>I reconciled this import</Button>}
       </div>}
       <Dialog open={!!importReview} onOpenChange={open=>{if(!open&&!isImportingInvoices)setImportReview(null);}}><DialogContent className="max-w-4xl max-h-[80vh] overflow-auto"><DialogTitle>Confirm QuickBooks invoice import</DialogTitle>
-        <p>Review source amounts and local accounting effects. No active customer debt will be created.</p>
-        {importReview?.rows.map(row=><section key={row.id} className="border-t py-2 break-words"><strong>{row.doc||'Unnumbered invoice'} (QuickBooks ID {row.id})</strong><p>{row.currency} {row.total} total, {row.tax} tax, {row.balance} source balance. {row.classification}; numbering: {row.numbering}; A/R: {row.ar}.</p><ul className="list-disc pl-5">{row.warnings.map((detail,index)=><li key={index}>{detail}</li>)}</ul></section>)}
-        <Button disabled={isImportingInvoices} onClick={()=>void importReview?.confirm()}>Confirm reviewed import</Button></DialogContent></Dialog>
+        <p className="font-semibold">Net addition to active A/R: {reviewMoney((importReview?.netArCents ?? 0) / 100)}</p>
+        {importReview?.rows.map(row => (
+          <section key={row.id} className="border-t py-2 break-words">
+            <strong>{row.doc || 'Unnumbered invoice'} · {row.customerName || 'Customer unresolved'}</strong>
+            <p className="text-sm text-muted-foreground">QuickBooks ID {row.id} · {{
+              post: 'Post open balance', activate: 'Activate staged invoice', historical: 'Import closed history', skip: 'Skip',
+            }[row.action]}</p>
+            <p>Invoice total {reviewMoney(row.total, row.currency)} · Tax {reviewMoney(row.tax, row.currency)} · Source balance {reviewMoney(row.balance, row.currency)}</p>
+            {row.amountDueCents != null && <p>PH invoice {row.numbering} · Amount due {reviewMoney(row.amountDueCents / 100)}</p>}
+            {row.warnings.length > 0 && <ul className="list-disc pl-5">{row.warnings.map(detail => <li key={detail}>{detail}</li>)}</ul>}
+          </section>
+        ))}
+        <Button disabled={isImportingInvoices || !importReview?.rows.some(row => row.action !== 'skip')}
+          onClick={() => void importReview?.confirm()}>{importReview?.netArCents ? 'Post reviewed invoices' : 'Confirm historical import'}</Button>
+      </DialogContent></Dialog>
       <div className="mb-6">
         <Link href="/">
           <Button variant="ghost" size="sm">
@@ -1183,7 +1224,7 @@ export default function SettingsIntegrations() {
                             {invoicePreviewScope === 'open_ar' ? 'Open A/R' : invoicePreviewScope === 'historical' ? 'Historical' : 'All unsynced'} — page {invoicePreviewPage?.page ?? 1}
                           </p>
                           <p className="text-xs text-muted-foreground">
-                            {invoicePreview.length} unsynced candidate{invoicePreview.length === 1 ? '' : 's'} on this page · {invoicePreviewPage?.alreadyImportedExcludedOnPage ?? 0} already linked and excluded
+                            {invoicePreview.length} candidate{invoicePreview.length === 1 ? '' : 's'} on this page · {invoicePreviewPage?.alreadyImportedExcludedOnPage ?? 0} already linked and excluded
                           </p>
                           {invoicePreviewPage?.hasNextPage && invoicePreviewPage.sourceRowsOnPage > 0
                             && invoicePreviewPage.alreadyImportedExcludedOnPage === invoicePreviewPage.sourceRowsOnPage && (
@@ -1200,7 +1241,7 @@ export default function SettingsIntegrations() {
                             size="sm"
                             variant="ghost"
                             className="text-xs"
-                            onClick={() => setSelectedQBIds(new Set(invoicePreview.filter(r => r.canImport && !r.alreadyImported).map(r => r.qbInvoiceId)))}
+                            onClick={() => setSelectedQBIds(new Set(invoicePreview.filter(r => r.canImport && (!r.alreadyImported || r.stagedForArReview)).map(r => r.qbInvoiceId)))}
                           >
                             Select eligible on this page
                           </Button>
@@ -1211,26 +1252,26 @@ export default function SettingsIntegrations() {
                             disabled={(importSummary?.importable ?? 0) === 0 || isImportingInvoices || isLoadingPreview}
                           >
                             {isImportingInvoices ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Download className="w-4 h-4 mr-2" />}
-                            Import Selected ({selectedQBIds.size})
+                            Review Selected ({selectedQBIds.size})
                           </Button>
                           <Button
                             size="sm"
                             variant="outline"
-                            onClick={() => handleImportInvoices(undefined, new Set(invoicePreview.filter(r => r.canImport && !r.alreadyImported).map(r => r.qbInvoiceId)))}
-                            disabled={invoicePreview.filter(r => r.canImport && !r.alreadyImported).length === 0 || isImportingInvoices || isLoadingPreview}
+                            onClick={() => handleImportInvoices(undefined, new Set(invoicePreview.filter(r => r.canImport && (!r.alreadyImported || r.stagedForArReview)).map(r => r.qbInvoiceId)))}
+                            disabled={invoicePreview.filter(r => r.canImport && (!r.alreadyImported || r.stagedForArReview)).length === 0 || isImportingInvoices || isLoadingPreview}
                           >
-                            Import this batch
+                            Review this batch
                           </Button>
                         </div>
                       </div>
                       {importSummary && importSummary.importable > 0 && (
                         <p className="text-xs text-muted-foreground">
-                          {[importSummary.openAr > 0 && `${importSummary.openAr} will be staged for A/R review`, importSummary.historical > 0 && `${importSummary.historical} zero-balance historical`, importSummary.skipped > 0 && `${importSummary.skipped} skip`, importSummary.excluded > 0 && `${importSummary.excluded} excluded`].filter(Boolean).join(' · ')}
+                          {[importSummary.openAr > 0 && `${importSummary.openAr} to review for A/R posting`, importSummary.historical > 0 && `${importSummary.historical} zero-balance historical`, importSummary.skipped > 0 && `${importSummary.skipped} skip`, importSummary.excluded > 0 && `${importSummary.excluded} excluded`].filter(Boolean).join(' · ')}
                         </p>
                       )}
                       <div className="grid grid-cols-2 gap-2">
                         <Button className="w-full" onClick={() => handleImportInvoices('open_ar')} disabled={selectedQBIds.size === 0 || isImportingInvoices || isLoadingPreview} variant="outline" size="sm" title="Override only the selected records on this page">
-                          Stage selected for A/R review
+                          Review selected for posting
                         </Button>
                         <Button className="w-full" onClick={() => handleImportInvoices('historical')} disabled={selectedQBIds.size === 0 || isImportingInvoices || isLoadingPreview} variant="outline" size="sm" title="Override only the selected records on this page">
                           Mark selected zero-balance historical
@@ -1393,7 +1434,7 @@ export default function SettingsIntegrations() {
                                       <SelectContent>
                                         <SelectItem value="suggested">Suggested</SelectItem>
                                         <SelectItem value="historical">Historical</SelectItem>
-                                        <SelectItem value="open_ar">Open source balance — stage for review</SelectItem>
+                                        <SelectItem value="open_ar">Open A/R</SelectItem>
                                         <SelectItem value="skip">Skip</SelectItem>
                                       </SelectContent>
                                     </Select>
@@ -1404,7 +1445,7 @@ export default function SettingsIntegrations() {
                                   <TableCell className="text-xs">
                                     <div className="flex items-center gap-1 flex-wrap">
                                       {row.alreadyImported
-                                        ? <Badge variant="outline" className="text-xs">Imported</Badge>
+                                        ? <Badge variant="outline" className="text-xs">{row.stagedForArReview ? 'Staged · Review to post' : 'Imported'}</Badge>
                                         : row.canImport
                                           ? <Badge variant="secondary" className="text-xs">New</Badge>
                                           : <Badge variant="destructive" className="text-xs" title={row.cannotImportReason}>Excluded</Badge>

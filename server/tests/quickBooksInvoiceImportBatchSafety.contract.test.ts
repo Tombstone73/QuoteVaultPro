@@ -14,7 +14,7 @@ test('invoice preview is scope-filtered and bounded before it reaches the browse
   expect(service).toContain("WHERE Balance <= '0'");
   expect(service).toContain('STARTPOSITION ${startPosition} MAXRESULTS ${pageSize + 1}');
   expect(service).toContain('const sourcePage = qbInvoices.slice(0, pageSize);');
-  expect(service).toContain('const rows = allRows.filter((row) => !row.alreadyImported);');
+  expect(service).toContain("input.scope === 'open_ar' && row.stagedForArReview");
   expect(service).not.toContain('fetchQBInvoicesForPreview');
 });
 
@@ -37,9 +37,9 @@ test('preview selection starts empty and all selection/import actions are page-b
   expect(page).toContain("['all_unsynced', 'Preview All Unsynced']");
   expect(page).toContain('<SelectItem value="25">25 per page</SelectItem>');
   expect(page).toContain('Select eligible on this page');
-  expect(page).toContain('Import Selected ({selectedQBIds.size})');
-  expect(page).toContain('Import this batch');
-  expect(page).toContain("new Set(invoicePreview.filter(r => r.canImport && !r.alreadyImported).map(r => r.qbInvoiceId))");
+  expect(page).toContain('Review Selected ({selectedQBIds.size})');
+  expect(page).toContain('Review this batch');
+  expect(page).toContain("new Set(invoicePreview.filter(r => r.canImport && (!r.alreadyImported || r.stagedForArReview)).map(r => r.qbInvoiceId))");
 });
 
 
@@ -49,17 +49,17 @@ test('canonical source IDs, historical numbering, and financial snapshots remain
   expect(service).toContain('eq(invoices.qbInvoiceId, qbInvoice.Id)');
   expect(service).toContain('eq(invoices.externalAccountingId, qbInvoice.Id)');
   expect(service).toContain('resolveHistoricalQuickBooksInvoiceNumber(qbInvoice.DocNumber)');
-  expect(service).toContain('generateNextInvoiceNumber(organizationId,db)');
-  expect(service).toContain('qbImportBalanceDue: balance.toFixed(2)');
+  expect(service).not.toContain('generateNextInvoiceNumber(organizationId,db)');
+  expect(service).toContain('qbImportBalanceDue: (balanceCents / 100).toFixed(2)');
 });
 
-test('QuickBooks import stages positive balances and cannot activate A/R from a preview override', () => {
+test('QuickBooks confirmation binds the reviewed balance and keeps outbound sync blocked', () => {
   const service = read('server/quickbooksService.ts');
-  expect(service).toContain("const isHistorical = classification === 'historical' && balance === 0;");
-  expect(service).toContain("const historicalArState = isHistorical ? 'historical_closed' : 'historical_review_required';");
-  expect(service).toContain("balanceDue: '0.00'");
+  expect(service).toContain('if(plan.review.digest!==digest)');
+  expect(service).toContain("const historicalArState = isHistorical ? 'historical_closed' : 'historical_open_ar_reconciled';");
+  expect(service).toContain("amountPaid: '0.00'");
   expect(service).toContain("existing.historicalArState === 'historical_open_ar_reconciled'");
-  expect(service).not.toContain('result.importedOpenAr++');
+  expect(service).toContain('result.importedOpenAr++');
   expect(service).toContain('IMPORTED_INVOICE_QB_SYNC_BLOCKED');
   expect(service).toContain('IMPORTED_PAYMENT_QB_SYNC_BLOCKED');
 });

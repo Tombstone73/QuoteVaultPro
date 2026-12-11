@@ -55,6 +55,15 @@ export function resolveHistoricalArState(input: HistoricalArAuthorityInput): His
   return 'historical_review_required';
 }
 
+/** Amount already settled by the imported source ledger, with no PH payment attribution. */
+export function quickBooksSourceSettlementCents(input: HistoricalArAuthorityInput): number | null {
+  if (input.importSource !== 'quickbooks' || !input.historicalArApprovalEvidence) return null;
+  const evidence = input.historicalArApprovalEvidence as Record<string, unknown>;
+  if (evidence.paymentEvidence !== 'quickbooks_invoice_balance' || typeof evidence.settledInSourceCents !== 'number'
+    || !Number.isSafeInteger(evidence.settledInSourceCents) || evidence.settledInSourceCents < 0) return null;
+  return evidence.settledInSourceCents;
+}
+
 export function approvedHistoricalArBalanceCents(input: HistoricalArAuthorityInput): number {
   return resolveHistoricalArState(input) === 'historical_open_ar_reconciled'
     ? Number(input.historicalArSourceBalanceCents)
