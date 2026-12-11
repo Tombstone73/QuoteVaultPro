@@ -70,7 +70,7 @@ async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Pro
       printableWidthIn: positive(roll?.printableWidthIn) ?? positive(raw?.formulaVariables?.printable_width),
       rotation: rotation(raw?.formulaVariables?.allow_rotation ?? roll?.allowRotation ?? line.product.pricingProfileConfig?.allowRotation) }];
   });
-  if ([...requestedIds].some(id => !projected.some(row => row.line.id === id))) {
+  if (Array.from(requestedIds).some(id => !projected.some(row => row.line.id === id))) {
     throw new StaffOperationError(404, "One or more selected lines are no longer available as sized roll pieces.");
   }
   const rows = input.lineIds ? projected.filter(row => requestedIds.has(row.line.id)) : projected;

@@ -41,22 +41,24 @@ try {
   await expect(wrap.getByText("3.1, 6.1, 11.1 exceed the usable width", { exact: false })).toBeVisible();
   await expect(wrap.getByText("Incomplete nest", { exact: true })).toHaveCount(2);
   const before = await wrap.getByText("Occupied artwork length (partial)", { exact: true }).locator("..").locator("dd").innerText();
+  expect(before).toBe("68.083 ft (817 in)");
 
   for (const line of [3, 6, 11]) {
     await wrap.getByRole("button", { name: "Tile to fit line " + line }).click();
     const editor = wrap.getByRole("group", { name: "Tile line " + line });
     await expect(calculate).toBeDisabled();
-    await editor.getByLabel("Seam overlap (in)").fill("1");
+    await editor.getByLabel("Seam overlap (in)").fill(line === 11 ? "20" : "1");
+    if (line === 11) await expect(editor.getByRole("row", { name: /3 \(last\)/ })).toBeVisible();
   }
   const firstTileWidth = wrap.getByRole("group", { name: "Tile line 3" }).getByLabel("Tile 1 finished width (in)");
   await firstTileWidth.fill("50");
-  await expect(wrap.getByText("Each printed tile, including overlap, must fit within the usable width.")).toBeVisible();
+  await expect(wrap.getByText("Tile 1 exceeds the usable width including overlap.")).toBeVisible();
   await expect(calculate).toBeDisabled();
   await firstTileWidth.fill("40");
   await expect(wrap.getByRole("group", { name: "Tile line 3" }).getByRole("cell", { name: "41", exact: true })).toBeVisible();
   await calculate.click();
   await expect(wrap.getByText("12 of 12")).toBeVisible();
-  await expect(wrap.getByText("Printed tiles placed").locator("..").locator("dd")).toHaveText("6");
+  await expect(wrap.getByText("Printed tiles placed").locator("..").locator("dd")).toHaveText("7");
   const after = await wrap.getByText("Occupied artwork length", { exact: true }).locator("..").locator("dd").innerText();
   const layout = wrap.getByRole("img", { name: /To-scale layout/ });
   const firstTile = layout.locator("g").filter({ has: wrapPage.locator("title", { hasText: /^3\.1 T1\/2$/ }) }).locator("rect");
@@ -65,14 +67,30 @@ try {
     Number(rect.getAttribute("x")) + Number(rect.getAttribute("width")) <= 50.000001));
   expect(await withinRoll()).toBe(true);
 
-  await firstTileWidth.fill("47");
+  const line3 = wrap.getByRole("group", { name: "Tile line 3" });
+  await line3.getByLabel("Seam overlap (in)").fill("0");
+  await firstTileWidth.fill("50");
   await expect(wrap.getByText("12 of 12")).toHaveCount(0);
   await calculate.click();
   await expect(wrap.getByText("12 of 12")).toBeVisible();
-  await expect(firstTile).toHaveAttribute("width", "48");
+  await expect(firstTile).toHaveAttribute("width", "50");
   expect(await withinRoll()).toBe(true);
+  const sharesRoll = await layout.evaluateAll(panels => panels.some(panel => {
+    const byLabel = label => Array.from(panel.querySelectorAll("g")).find(piece => piece.querySelector("title")?.textContent === label)?.querySelector("rect");
+    const tile = byLabel("3.1 T2/2");
+    const intact = byLabel("12.1");
+    if (!tile || !intact) return false;
+    const bounds = rect => ["x", "y", "width", "height"].map(attr => Number(rect.getAttribute(attr)));
+    const [x, y, w, h] = bounds(tile);
+    const [ix, iy, iw, ih] = bounds(intact);
+    return w === 23 && iw === 26 && Math.max(x - ix - iw, ix - x - w) >= 0.25 &&
+      Math.max(y, iy) < Math.min(y + h, iy + ih);
+  }));
+  expect(sharesRoll).toBe(true);
   const edited = await wrap.getByText("Occupied artwork length", { exact: true }).locator("..").locator("dd").innerText();
-  console.log("Verified the order tiling workflow. Occupied footage " + before + " partial, " + after + " tiled, " + edited + " after seam edit.");
+  expect(edited).not.toBe(after);
+  console.log("Verified the order tiling workflow. Occupied footage " + before + " partial, " + after + " tiled, " + edited +
+    " after a butt seam edit. The 23 in tile shares roll width with the intact 26 in piece.");
   await wrapPage.close();
 
   const page = await browser.newPage({ serviceWorkers: "block" });

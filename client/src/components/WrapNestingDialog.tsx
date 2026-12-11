@@ -66,7 +66,7 @@ function TileEditor({ line, draft, change, resolved }: {
     {resolved.widths && <div className="space-y-2">
       <p className="text-xs text-muted-foreground">
         {resolved.rotated && "Graphic rotated 90° before tiling. "}
-        Tiles are listed across the graphic in assembly order. Each tile except the last carries overlap toward the next tile.
+        Tiles are listed left to right in assembly order. Each tile except the last carries overlap on its right edge.
       </p>
       <table className="w-full text-left text-xs">
         <thead><tr><th scope="col">Tile</th><th scope="col">Finished width (in)</th><th scope="col">Printed width (in)</th></tr></thead>
