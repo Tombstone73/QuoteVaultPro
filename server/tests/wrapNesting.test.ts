@@ -1,5 +1,5 @@
 import { expect, test } from "@jest/globals";
-import { calculateWrapNest, type WrapLine } from "@shared/wrapNesting";
+import { calculateWrapNest, suggestWrapTilePlan, wrapTileGeometry, type WrapLine } from "@shared/wrapNesting";
 
 const referenceLines: WrapLine[] = [[2,23.12,9.53],[2,28.52,12.25],[3,24,24],[4,24,13],[6,33,3.5],[2,12,12],[4,29,14.5]]
   .map(([quantity, widthIn, heightIn], index) => ({
@@ -51,7 +51,66 @@ test("compatible lines group; rotations, allowances, rejected copies and changes
   const first = result.runs[0];
   expect(first.unplaced).toMatchObject([{ lineId: "too-wide", copy: 1 }]);
   expect(first.panels.flatMap(panel => panel.placements).find(p => p.lineId === "locked")).toMatchObject({ w: 8, h: 49, rotated: false });
-  expect(first.productionIn).toBe(52);
-  expect(first.billableIn).toBe(60);
+  expect(first.productionIn).toBeNull();
+  expect(first.billableIn).toBeNull();
+  expect(result.productionIn).toBeNull();
+  expect(result.billableIn).toBeNull();
   expect(calculateWrapNest([{ ...lines[0], quantity: 4 }], config).placedCopies).toBe(4);
+});
+
+const tiledAssumptions = { usableWidthIn: 50, spacingIn: 0.25, leadIn: 0, trailIn: 0,
+  billingIncrementIn: 12, billingScope: "run" as const };
+const oversized = { ...referenceLines[0], widthIn: 73, heightIn: 60, quantity: 1, rotationLocked: true };
+const installed = { lineId: oversized.id, overlapIn: 1, finishedWidthsIn: [40], rotated: false };
+
+test("editable seams preserve finished width and printed tiles share the nest with intact graphics", () => {
+  const geometry = wrapTileGeometry(oversized, tiledAssumptions, installed);
+  expect(geometry.tiles?.map(tile => [tile.finishedWidthIn, tile.w])).toEqual([[40, 41], [33, 33]]);
+  const intact = { ...oversized, id: "intact", number: 2, widthIn: 21 };
+  const lines = [oversized, intact];
+  const result = calculateWrapNest(lines, tiledAssumptions, [{ ...installed, finishedWidthsIn: [27] }]);
+  expect(result).toMatchObject({ requestedCopies: 2, placedCopies: 2, placedTiles: 2,
+    finishedAreaSqFt: calculateWrapNest(lines, tiledAssumptions).finishedAreaSqFt,
+  });
+  expect(result.occupiedIn).toBeLessThan(121);
+  expect(result.billableIn).toBeGreaterThanOrEqual(result.occupiedIn);
+  const panel = result.runs[0].panels.find(panel => panel.placements.some(piece => piece.lineId === intact.id))!;
+  const tile = panel.placements.find(piece => piece.tile?.index === 1)!;
+  const neighbor = panel.placements.find(piece => piece.lineId === intact.id)!;
+  expect(tile.w).toBe(28);
+  expect(tile.y).toBe(neighbor.y);
+  expect(Math.max(tile.x - neighbor.x - neighbor.w, neighbor.x - tile.x - tile.w)).toBeGreaterThanOrEqual(0.25);
+});
+
+test("three-tile plans use the minimum count, handle a butt seam, and reject invalid seam edits", () => {
+  const wide = { ...oversized, widthIn: 120, quantity: 2 };
+  const suggestion = suggestWrapTilePlan(wide, tiledAssumptions, 1)!;
+  expect(suggestion.finishedWidthsIn).toHaveLength(2);
+  const result = calculateWrapNest([wide], tiledAssumptions, [suggestion]);
+  expect(result).toMatchObject({ requestedCopies: 2, placedCopies: 2, placedTiles: 6 });
+  const placements = result.runs[0].panels.flatMap(panel => panel.placements);
+  expect(placements.every(piece => piece.x + piece.w <= 50.000001)).toBe(true);
+  for (const copy of [1, 2]) {
+    const tiles = placements.filter(piece => piece.copy === copy);
+    expect(tiles.map(piece => piece.tile?.index).sort()).toEqual([1, 2, 3]);
+    expect(tiles.reduce((width, tile) => width + tile.w, 0)).toBeCloseTo(122);
+  }
+  expect(suggestWrapTilePlan({ ...wide, widthIn: 100 }, tiledAssumptions, 0)?.finishedWidthsIn).toEqual([50]);
+  expect(suggestWrapTilePlan({ ...wide, widthIn: 100 }, tiledAssumptions, 1)?.finishedWidthsIn).toHaveLength(2);
+  expect(() => calculateWrapNest([oversized], tiledAssumptions, [{ ...installed, finishedWidthsIn: [50] }])).toThrow(/including overlap/);
+  expect(() => calculateWrapNest([oversized], tiledAssumptions, [{ ...installed, finishedWidthsIn: [40, 33] }])).toThrow(/last tile/);
+  expect(() => calculateWrapNest([oversized], tiledAssumptions, [installed, installed])).toThrow(/one tile plan/);
+});
+
+test("orientation constraints apply to the entire graphic and panel length remains a separate limit", () => {
+  const line = { ...oversized, widthIn: 85, heightIn: 73, rotationLocked: false };
+  const settings = { ...tiledAssumptions, maxPanelLengthIn: 90, allowRotation: true };
+  const plan = { ...installed, rotated: true };
+  const result = calculateWrapNest([line], settings, [plan]);
+  expect(result.placedCopies).toBe(1);
+  expect(result.runs[0].panels.flatMap(panel => panel.placements).every(tile => tile.rotated && tile.h === 85)).toBe(true);
+  expect(() => calculateWrapNest([{ ...line, rotationLocked: true }], settings, [plan])).toThrow(/orientation is unavailable/);
+  const tooShort = { ...settings, maxPanelLengthIn: 73, leadIn: 1 };
+  expect(calculateWrapNest([line], tooShort).runs[0].unplaced[0].reason).toBe("length");
+  expect(() => calculateWrapNest([line], tooShort, [plan])).toThrow(/maximum panel length/);
 });

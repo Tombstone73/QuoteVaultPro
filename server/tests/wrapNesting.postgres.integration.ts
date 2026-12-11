@@ -101,6 +101,24 @@ test("saved quote, saved order and ordinary chat use one native wrap preview", a
   await db.update(schema.quoteLineItems).set({ quantity: 3 }).where(eq(schema.quoteLineItems.id, quoteLines[0].id));
   const changed = (await request(app).post(wrapPreviewPath).set(headers()).send(selection).expect(200)).body.data.result;
   expect(changed).toMatchObject({ requestedCopies: 24, placedCopies: 24 });
+
+  const oversized = orderLines[0];
+  await db.update(schema.orderLineItems).set({ width: "73", height: "59" }).where(eq(schema.orderLineItems.id, oversized.id));
+  const staffPreview = { kind: "order", recordId: order.id, lineIds: [oversized.id],
+    assumptions: { usableWidthIn: 50, allowRotation: false, leadIn: 0, trailIn: 0, billingScope: "run", billingIncrementIn: 12 },
+  };
+  const partial = (await request(app).post(wrapPreviewPath).set(headers()).send(staffPreview).expect(200)).body.data.result;
+  expect(partial).toMatchObject({ requestedCopies: 2, placedCopies: 0, productionIn: null, billableIn: null });
+  const tilePlan = { lineId: oversized.id, overlapIn: 1, rotated: false, finishedWidthsIn: [40] };
+  const tiled = (await request(app).post(wrapPreviewPath).set(headers()).send({ ...staffPreview, tilePlans: [tilePlan] })
+    .expect(200)).body.data.result;
+  expect(tiled).toMatchObject({ requestedCopies: 2, placedCopies: 2, placedTiles: 4, productionIn: 236, billableIn: 240 });
+  const rejected = await request(app).post(wrapPreviewPath).set(headers()).send({
+    ...staffPreview, tilePlans: [{ ...tilePlan, finishedWidthsIn: [50] }],
+  }).expect(400);
+  expect(rejected.body.message).toContain("including overlap");
+  const [unchanged] = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id, oversized.id));
+  expect(unchanged).toMatchObject({ width: "73.00", height: "59.00", quantity: 2, totalPrice: "25.00" });
 });
 
 test("mixed saved laminate formats share a run, while different or missing materials stay separate", async () => {

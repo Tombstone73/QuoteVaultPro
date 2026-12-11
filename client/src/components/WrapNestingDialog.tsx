@@ -4,7 +4,8 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { apiRequest } from "@/lib/queryClient";
-import { wrapAssumptionsSchema, wrapPreviewPath, type WrapAssumptions, type WrapPreview, type WrapPreviewInput } from "@shared/wrapNesting";
+import { suggestWrapTilePlan, wrapAssumptionsSchema, wrapLineFit, wrapPieceLabel, wrapPreviewPath, wrapTileGeometry,
+  type WrapAssumptions, type WrapLine, type WrapPreview, type WrapPreviewInput, type WrapTilePlan } from "@shared/wrapNesting";
 
 const fields = [
   ["physicalWidthIn", "Physical width (in)"],
@@ -19,47 +20,124 @@ const format = (value: number) => Number(value.toFixed(3)).toLocaleString();
 const footage = (value: number | null) => value == null ? "Unspecified" : format(value / 12) + " ft";
 const laminateLabel = (value: WrapPreview["lines"][number]["laminate"]) => value === "none" ? "No laminate" : value?.label ?? "Laminate unknown";
 
+type TileDraft = { overlapIn: number | null; edited?: { rotated: boolean; finishedWidthsIn: (number | null)[] } };
+type SizedAssumptions = Parameters<typeof wrapLineFit>[1];
+
+type ResolvedTileDraft = {
+  error?: string;
+  widths?: (number | null)[];
+  rotated?: boolean;
+  tiles?: ReturnType<typeof wrapTileGeometry>["tiles"];
+  plan?: WrapTilePlan;
+};
+
+function resolveTileDraft(line: WrapLine, settings: SizedAssumptions, draft: TileDraft): ResolvedTileDraft {
+  if (draft.overlapIn == null) return { error: "Enter seam overlap. Use 0 for a butt seam." };
+  if (draft.overlapIn < 0 || draft.overlapIn >= settings.usableWidthIn) {
+    return { error: "Seam overlap must be zero or greater and less than the usable width." };
+  }
+  const suggested = suggestWrapTilePlan(line, settings, draft.overlapIn);
+  if (!suggested) return { error: "A split could not be suggested with this overlap and usable width." };
+  const widths = draft.edited?.finishedWidthsIn ?? suggested.finishedWidthsIn;
+  const rotated = draft.edited?.rotated ?? suggested.rotated;
+  if (widths.some(width => width == null)) return { widths, rotated, error: "Enter each editable finished width." };
+  const plan: WrapTilePlan = { ...suggested, rotated, finishedWidthsIn: widths.map(width => width!) };
+  const geometry = wrapTileGeometry(line, settings, plan);
+  return { widths, rotated, ...geometry, plan: geometry.tiles ? plan : undefined };
+}
+
+function TileEditor({ line, draft, change, resolved }: {
+  line: WrapLine;
+  draft: TileDraft;
+  change: (draft?: TileDraft) => void;
+  resolved: ResolvedTileDraft;
+}) {
+  return <fieldset className="space-y-2 rounded-md border p-3 text-sm">
+    <legend className="px-1 font-medium">Tile line {line.number}</legend>
+    <div className="flex flex-wrap items-end gap-2">
+      <label className="space-y-1 text-xs">
+        <span>Seam overlap (in)</span>
+        <Input type="number" min="0" step="any" value={draft.overlapIn ?? ""} placeholder="Enter overlap"
+          onChange={event => change({ ...draft, overlapIn: event.target.value === "" ? null : Number(event.target.value) })} />
+      </label>
+      {draft.edited && <Button size="sm" variant="outline" onClick={() => change({ overlapIn: draft.overlapIn })}>Reset suggested widths</Button>}
+      <Button size="sm" variant="outline" onClick={() => change()}>Remove tiling</Button>
+    </div>
+    {resolved.widths && <div className="space-y-2">
+      <p className="text-xs text-muted-foreground">
+        {resolved.rotated && "Graphic rotated 90° before tiling. "}
+        Tiles are listed across the graphic in assembly order. Each tile except the last carries overlap toward the next tile.
+      </p>
+      <table className="w-full text-left text-xs">
+        <thead><tr><th scope="col">Tile</th><th scope="col">Finished width (in)</th><th scope="col">Printed width (in)</th></tr></thead>
+        <tbody>
+          {resolved.widths.map((value, i) => <tr key={i}>
+            <th scope="row">{i + 1}</th>
+            <td><Input className="my-1 max-w-32" aria-label={"Tile " + (i + 1) + " finished width (in)"} type="number" min="0" step="any"
+              value={value ?? ""} onChange={event => {
+                const next = event.target.value === "" ? null : Number(event.target.value);
+                change({ ...draft, edited: { rotated: resolved.rotated!, finishedWidthsIn: resolved.widths!.map((old, index) => index === i ? next : old) } });
+              }} /></td>
+            <td>{resolved.tiles ? format(resolved.tiles[i].w) : "—"}</td>
+          </tr>)}
+          <tr><th scope="row">{resolved.widths.length + 1} (last)</th>
+            <td>{resolved.tiles ? format(resolved.tiles.at(-1)!.finishedWidthIn) : "—"} (remainder)</td>
+            <td>{resolved.tiles ? format(resolved.tiles.at(-1)!.w) : "—"}</td></tr>
+        </tbody>
+      </table>
+    </div>}
+    {resolved.error && <p className="text-xs text-destructive">{resolved.error}</p>}
+  </fieldset>;
+}
+
 function NestDiagram({ result, assumptions }: { result: NonNullable<WrapPreview["result"]>; assumptions: WrapAssumptions }) {
   const width = assumptions.usableWidthIn!;
+  const partial = result.placedCopies < result.requestedCopies;
   return <div className="space-y-4">
     <dl className="grid gap-3 rounded-md border p-3 text-sm sm:grid-cols-3">
-      <div><dt>Copies placed</dt><dd className="font-semibold">{result.placedCopies} of {result.requestedCopies}</dd></div>
+      <div><dt>Finished copies placed</dt><dd className="font-semibold">{result.placedCopies} of {result.requestedCopies}</dd></div>
+      {result.placedTiles > 0 && <div><dt>Printed tiles placed</dt><dd className="font-semibold">{result.placedTiles}</dd></div>}
       <div><dt>Finished artwork</dt><dd className="font-semibold">{format(result.finishedAreaSqFt)} sq ft</dd></div>
-      <div><dt>Occupied artwork length</dt><dd className="font-semibold">{footage(result.occupiedIn)} ({format(result.occupiedIn)} in)</dd></div>
+      <div><dt>Occupied artwork length{partial && " (partial)"}</dt><dd className="font-semibold">{footage(result.occupiedIn)} ({format(result.occupiedIn)} in)</dd></div>
       <div><dt>Known production allowances</dt><dd className="font-semibold">{footage(result.knownAllowanceIn)}</dd></div>
-      <div><dt>Production footage</dt><dd className="font-semibold">{footage(result.productionIn)}</dd></div>
-      <div><dt>Billable footage</dt><dd className="font-semibold">{footage(result.billableIn)}</dd></div>
+      <div><dt>Production footage</dt><dd className="font-semibold">{partial ? "Incomplete nest" : footage(result.productionIn)}</dd></div>
+      <div><dt>Billable footage</dt><dd className="font-semibold">{partial ? "Incomplete nest" : footage(result.billableIn)}</dd></div>
     </dl>
     <p className="text-sm text-muted-foreground">
       {assumptions.spacingIn == null && "Spacing is unspecified. The drawing uses 0 in. "}
       {assumptions.maxPanelLengthIn == null && "No maximum panel length was supplied. "}
-      {result.productionIn == null && "Enter both panel allowances, using 0 if none, to calculate production footage. "}
-      {result.billableIn == null && "Billable footage requires the production allowances and a rounding policy. "}
-      {result.placedCopies < result.requestedCopies && "Footage covers placed copies only."}
+      {!partial && result.productionIn == null && "Enter both panel allowances, using 0 if none, to calculate production footage. "}
+      {!partial && result.billableIn == null && "Billable footage requires the production allowances and a rounding policy. "}
+      {partial && "Occupied length covers placed copies only. Place all copies to calculate whole-job footage."}
     </p>
     {result.runs.map((run, index) => <section key={run.lineIds[0]} className="space-y-2">
       <h3 className="text-sm font-semibold">Run {index + 1} · {run.film?.label ?? "Film unknown"} · {laminateLabel(run.laminate)}</h3>
       {(!run.film || !run.laminate) && <p className="text-xs text-muted-foreground">This line is on its own run because material compatibility could not be verified.</p>}
-      {run.unplaced.length > 0 && <p role="alert" className="text-sm text-destructive">
-        Cannot fit {run.unplaced.map(piece => piece.number + "." + piece.copy).join(", ")} within the usable width and panel length in an allowed orientation.
-      </p>}
+      {(["width", "length"] as const).map(reason => {
+        const pieces = run.unplaced.filter(piece => piece.reason === reason);
+        return pieces.length > 0 && <p key={reason} role="alert" className="text-sm text-destructive">
+          {pieces.map(wrapPieceLabel).join(", ")} {reason === "width"
+            ? "exceed the usable width. Use Tile to fit on those lines."
+            : "exceed the maximum panel length after allowances in every allowed orientation."}
+        </p>;
+      })}
       <div className="flex flex-wrap items-start gap-4">
         {run.panels.map((panel, index) => {
           const lead = assumptions.leadIn ?? 0;
           const height = panel.occupiedIn + panel.knownAllowanceIn;
           const units = Math.min(5, 400 / width, 440 / height);
           return <figure key={index} className="space-y-1">
-            <figcaption className="text-xs">Panel {index + 1} · {format(panel.occupiedIn)} in occupied{panel.productionIn != null ? " · " + format(panel.productionIn) + " in production" : ""} · {panel.placements.length} copies</figcaption>
+            <figcaption className="text-xs">Panel {index + 1} · {format(panel.occupiedIn)} in occupied{panel.productionIn != null ? " · " + format(panel.productionIn) + " in production" : ""} · {panel.placements.length} {panel.placements.some(piece => piece.tile) ? "printed pieces" : "copies"}</figcaption>
             <svg
               role="img" aria-label={"To-scale layout for panel " + (index + 1) + ", roll direction downward"}
               viewBox={["0", "0", width, height].join(" ")} width={width * units} height={height * units}
               className="max-w-full border bg-muted text-foreground"
             >
-              {panel.placements.map(piece => <g key={piece.lineId + ":" + piece.copy}>
+              {panel.placements.map(piece => <g key={piece.lineId + ":" + wrapPieceLabel(piece)}>
                 <rect x={piece.x} y={piece.y + lead} width={piece.w} height={piece.h} fill="hsl(var(--primary) / .23)" stroke="currentColor" strokeWidth={0.12} />
-                <title>{piece.number}.{piece.copy}{piece.rotated ? " · rotated 90°" : ""}</title>
-                {Math.min(piece.w, piece.h) >= 2 && <text textAnchor="middle" dominantBaseline="middle" fontSize={Math.min(2.2, piece.w / 3.7, piece.h / 1.6)}
-                  x={piece.x + piece.w / 2} y={piece.y + lead + piece.h / 2} fill="currentColor">{piece.number}.{piece.copy}</text>}
+                <title>{wrapPieceLabel(piece)}{piece.rotated ? " · rotated 90°" : ""}</title>
+                {Math.min(piece.w, piece.h) >= 2 && <text textAnchor="middle" dominantBaseline="middle" fontSize={Math.min(2.2, piece.w / (piece.tile ? 7 : 3.7), piece.h / 1.6)}
+                  x={piece.x + piece.w / 2} y={piece.y + lead + piece.h / 2} fill="currentColor">{wrapPieceLabel(piece)}</text>}
               </g>)}
             </svg>
           </figure>;
@@ -72,10 +150,11 @@ function NestDiagram({ result, assumptions }: { result: NonNullable<WrapPreview[
 export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "kind" | "recordId">) {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
+  const [tileDrafts, setTileDrafts] = useState<Record<string, TileDraft>>({});
   const [settings, setSettings] = useState<WrapAssumptions>({});
   const [snapshot, setSnapshot] = useState<WrapPreview>();
   const mutation = useMutation({
-    mutationFn: async (params: Pick<WrapPreviewInput, "lineIds" | "assumptions">) => {
+    mutationFn: async (params: Pick<WrapPreviewInput, "lineIds" | "assumptions" | "tilePlans">) => {
       const response = await apiRequest("POST", wrapPreviewPath, { kind, recordId, ...params });
       const body: { data: WrapPreview } = await response.json();
       return body.data;
@@ -90,11 +169,21 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
     },
   });
   const validation = wrapAssumptionsSchema.safeParse(settings);
+  const sizedSettings = validation.success && settings.usableWidthIn != null ? { ...settings, usableWidthIn: settings.usableWidthIn } : null;
+  const tilingOptions = (snapshot?.lines ?? []).filter(line => selected.includes(line.id)).map(line => {
+    const fit = sizedSettings ? wrapLineFit(line, sizedSettings) : undefined;
+    const draft = tileDrafts[line.id];
+    const resolved = draft && sizedSettings && fit?.kind === "tile" ? resolveTileDraft(line, sizedSettings, draft) : undefined;
+    return { id: line.id, fit, resolved };
+  });
+  const tilePlans = tilingOptions.flatMap(({ resolved }) => resolved?.plan ? [resolved.plan] : []);
+  const invalidTiles = tilingOptions.some(({ resolved }) => resolved?.error);
   const clearResult = () => setSnapshot(prev => prev ? { ...prev, result: null } : prev);
   return <Dialog open={open} onOpenChange={next => {
     setOpen(next);
     if (next) {
       setSelected([]);
+      setTileDrafts({});
       setSnapshot(undefined);
       mutation.mutate({});
     }
@@ -110,17 +199,43 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
       {snapshot && (snapshot.lines.length === 0 ? <p>No saved, sized roll lines are available.</p> : <>
         <fieldset disabled={mutation.isPending} className="space-y-2">
           <legend className="text-sm font-semibold">Lines to nest</legend>
-          {snapshot.lines.map(line => <label key={line.id} className="flex items-start gap-2 text-sm">
-            <input type="checkbox" className="mt-1" checked={selected.includes(line.id)} onChange={event => {
-              setSelected(list => event.target.checked ? [...list, line.id] : list.filter(id => id !== line.id));
+          {snapshot.lines.map(line => {
+            const option = tilingOptions.find(candidate => candidate.id === line.id);
+            const draft = tileDrafts[line.id];
+            const changeTiling = (value?: TileDraft) => {
+              setTileDrafts(old => {
+                const next = { ...old };
+                if (value) next[line.id] = value;
+                else delete next[line.id];
+                return next;
+              });
               clearResult();
-            }} />
-            <span>{line.number}. {line.label} · {line.quantity} × {format(line.widthIn)} × {format(line.heightIn)} in
-              <span className="block text-xs text-muted-foreground">
-                {line.film?.label ?? "Film unknown"} · {laminateLabel(line.laminate)}{line.rotationLocked ? " · Rotation locked" : ""}
-              </span>
-            </span>
-          </label>)}
+            };
+            return <div key={line.id} className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-start gap-2 text-sm">
+                  <input type="checkbox" className="mt-1" checked={selected.includes(line.id)} onChange={event => {
+                    setSelected(list => event.target.checked ? [...list, line.id] : list.filter(id => id !== line.id));
+                    clearResult();
+                  }} />
+                  <span>{line.number}. {line.label} · {line.quantity} × {format(line.widthIn)} × {format(line.heightIn)} in
+                    <span className="block text-xs text-muted-foreground">
+                      {line.film?.label ?? "Film unknown"} · {laminateLabel(line.laminate)}{line.rotationLocked ? " · Rotation locked" : ""}
+                    </span>
+                  </span>
+                </label>
+                {option?.fit?.kind === "tile" && <div className="flex items-center gap-2">
+                  <span className="text-xs text-muted-foreground">{format(sizedSettings!.usableWidthIn)} in usable width</span>
+                  {!draft && <Button variant="outline" size="sm" aria-label={"Tile to fit line " + line.number}
+                    onClick={() => changeTiling({ overlapIn: null })}>Tile to fit</Button>}
+                </div>}
+              </div>
+              {option?.fit?.kind === "length" && <p className="text-xs text-destructive">
+                Exceeds the maximum panel length after allowances in every allowed orientation.
+              </p>}
+              {draft && option?.resolved && <TileEditor line={line} draft={draft} change={changeTiling} resolved={option.resolved} />}
+            </div>;
+          })}
         </fieldset>
         <fieldset disabled={mutation.isPending} className="grid grid-cols-2 gap-3 sm:grid-cols-3">
           <legend className="text-sm font-semibold">Preview assumptions</legend>
@@ -151,14 +266,14 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
         </fieldset>
         {!validation.success && <p role="alert" className="text-sm text-destructive">Check the preview assumptions. Usable width must be positive and cannot exceed physical width.</p>}
         <div className="flex items-center gap-3">
-          <Button disabled={!selected.length || !validation.success || settings.usableWidthIn == null || mutation.isPending} onClick={() => {
+          <Button disabled={!selected.length || !validation.success || invalidTiles || settings.usableWidthIn == null || mutation.isPending} onClick={() => {
             clearResult();
-            mutation.mutate({ lineIds: selected, assumptions: settings });
+            mutation.mutate({ lineIds: selected, assumptions: settings, ...(tilePlans.length ? { tilePlans } : {}) });
           }}>Calculate nest</Button>
           {settings.usableWidthIn == null && <span className="text-sm text-muted-foreground">Enter the usable print width.</span>}
         </div>
         {snapshot.result && <>
-          <p className="text-sm">Roll direction ↓ · {format(snapshot.assumptions.usableWidthIn!)} in usable · labels show line and copy.</p>
+          <p className="text-sm">Roll direction ↓ · {format(snapshot.assumptions.usableWidthIn!)} in usable · labels show line, copy{snapshot.result.placedTiles > 0 ? ", and tile sequence" : ""}.</p>
           <NestDiagram result={snapshot.result} assumptions={snapshot.assumptions} />
         </>}
       </>)}

@@ -1,7 +1,7 @@
 import type { Express, RequestHandler } from "express";
 import { and, eq, inArray } from "drizzle-orm";
 import { materials, type QuoteWithRelations, type OrderWithRelations } from "@shared/schema";
-import { calculateWrapNest, MAX_WRAP_COPIES, wrapAssumptionsSchema, wrapPreviewInput, wrapPreviewPath,
+import { calculateWrapNest, MAX_WRAP_COPIES, WrapTilePlanError, wrapPieceLabel, wrapAssumptionsSchema, wrapPreviewInput, wrapPreviewPath,
   type WrapAssumptions, type WrapLine, type WrapPreview, type WrapPreviewInput } from "@shared/wrapNesting";
 import { resolveSavedLineItemOptions, type ResolvedSavedLineItemOption } from "@shared/lineItemOptionSelections";
 import { normalizePbv2Tree } from "@shared/pbv2OrderEntryRuntime";
@@ -109,13 +109,22 @@ async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Pro
     throw new StaffOperationError(400, "Select at most " + MAX_WRAP_COPIES + " copies per preview.");
   }
   const href = (kind === "quote" ? "/quotes/" : "/orders/") + encodeURIComponent(recordId);
-  return { label: title, href, lines, assumptions, result: input.lineIds && assumptions.usableWidthIn != null
-    ? calculateWrapNest(lines, { ...assumptions, usableWidthIn: assumptions.usableWidthIn }) : null };
+  if (input.tilePlans?.length && (!input.lineIds || assumptions.usableWidthIn == null)) {
+    throw new StaffOperationError(400, "Select the lines and enter the usable width before tiling.");
+  }
+  try {
+    const result = input.lineIds && assumptions.usableWidthIn != null
+      ? calculateWrapNest(lines, { ...assumptions, usableWidthIn: assumptions.usableWidthIn }, input.tilePlans) : null;
+    return { label: title, href, lines, assumptions, result };
+  } catch (error) {
+    if (error instanceof WrapTilePlanError) throw new StaffOperationError(400, error.message);
+    throw error;
+  }
 }
 
 export const wrapNestingOperation = defineStaffRead({
   id: opId,
-  description: "Preview shared roll nesting and footage for saved sized quote or order lines. First omit lineIds to see eligible lines and saved assumptions. Use the stated preview width, spacing, rotation, panel limits and allowances. If spacing is omitted the geometry uses zero; missing lead/trail or billing policy leaves those totals unknown. Read-only; never applies pricing.",
+  description: "Preview shared roll nesting and footage for saved sized quote or order lines. First omit lineIds to see eligible lines and saved assumptions. Use the stated preview width, spacing, rotation, panel limits and allowances. Optional tilePlans split oversized lines into finished widths before nesting, with seam overlap added to all but the last tile. If spacing is omitted the geometry uses zero; missing lead/trail or billing policy leaves those totals unknown. Read-only; never applies pricing.",
   transports: [{ method: "POST", path: wrapPreviewPath }],
   input: wrapPreviewInput, available: () => true, authorize: () => {},
   read: preview,
@@ -125,7 +134,7 @@ export const wrapNestingOperation = defineStaffRead({
     if (!data.result) return data;
     return { ...data, result: { ...data.result, runs: data.result.runs.map(({ panels, ...run }) => ({
       ...run,
-      panels: panels.map(({ placements, ...panel }) => ({ ...panel, copyLabels: placements.map(piece => piece.number + "." + piece.copy) })),
+      panels: panels.map(({ placements, ...panel }) => ({ ...panel, copyLabels: placements.map(wrapPieceLabel) })),
     })) } };
   },
   sourceLinks: (data, input) => [{ entityId: input.recordId, label: (data as WrapPreview).label, href: (data as WrapPreview).href }],

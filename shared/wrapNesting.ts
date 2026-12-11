@@ -18,12 +18,23 @@ export const wrapAssumptionsSchema = z.object({
   }
 });
 export type WrapAssumptions = z.infer<typeof wrapAssumptionsSchema>;
+const MAX_TILES_PER_COPY = 200;
+const MAX_PRINT_PIECES = 400;
+const wrapTilePlanSchema = z.object({
+  lineId: z.string().uuid(),
+  overlapIn: allowance,
+  rotated: z.boolean(),
+  // The final tile takes the remainder of the finished graphic.
+  finishedWidthsIn: z.array(dimension).min(1).max(MAX_TILES_PER_COPY - 1),
+}).strict();
+export type WrapTilePlan = z.infer<typeof wrapTilePlanSchema>;
 export const wrapPreviewPath = "/api/wrap-nesting/preview";
 export const wrapPreviewInput = z.object({
   kind: z.enum(["quote", "order"]),
   recordId: z.string().uuid(),
   lineIds: z.array(z.string().uuid()).min(1).max(100).optional(),
   assumptions: wrapAssumptionsSchema.optional(),
+  tilePlans: z.array(wrapTilePlanSchema).max(100).optional(),
 }).strict();
 export type WrapPreviewInput = z.infer<typeof wrapPreviewInput>;
 
@@ -39,19 +50,94 @@ export type WrapLine = {
   rotationLocked: boolean;
 };
 
-type Piece = { line: WrapLine; copy: number };
+type PlacementSize = { w: number; h: number; rotated: boolean };
+type TilePiece = PlacementSize & { index: number; count: number };
+type Piece = { line: WrapLine; copy: number; tile?: TilePiece };
 type Rect = { x: number; y: number; w: number; h: number };
-export type WrapPlacement = Rect & { lineId: string; number: number; copy: number; rotated: boolean };
+export type WrapPlacement = Rect & {
+  lineId: string; number: number; copy: number; rotated: boolean; tile?: { index: number; count: number };
+};
 type Panel = { free: Rect[]; placements: WrapPlacement[]; occupiedIn: number };
 const EPS = 1e-7;
 export const MAX_WRAP_COPIES = 200;
 
-function orientations(piece: Piece, allow: boolean) {
-  const { widthIn: w, heightIn: h, rotationLocked } = piece.line;
+export function wrapPieceLabel(piece: Pick<WrapPlacement, "number" | "copy" | "tile">) {
+  return piece.number + "." + piece.copy + (piece.tile ? " T" + piece.tile.index + "/" + piece.tile.count : "");
+}
+
+function lineOrientations(line: WrapLine, allow: boolean) {
+  const { widthIn: w, heightIn: h, rotationLocked } = line;
   const options = [{ w, h, rotated: false }];
   if (allow && !rotationLocked && w !== h) options.push({ w: h, h: w, rotated: true });
   return options;
 }
+
+function orientations(piece: Piece, allow: boolean): PlacementSize[] {
+  return piece.tile ? [{ w: piece.tile.w, h: piece.tile.h, rotated: piece.tile.rotated }] : lineOrientations(piece.line, allow);
+}
+
+function panelArtworkLimit(assumptions: WrapAssumptions) {
+  return assumptions.maxPanelLengthIn == null ? Infinity
+    : assumptions.maxPanelLengthIn - (assumptions.leadIn ?? 0) - (assumptions.trailIn ?? 0);
+}
+
+type SizedAssumptions = WrapAssumptions & { usableWidthIn: number };
+
+export function wrapLineFit(line: WrapLine, assumptions: SizedAssumptions) {
+  const limit = panelArtworkLimit(assumptions);
+  const width = assumptions.usableWidthIn;
+  const lengthFits = lineOrientations(line, assumptions.allowRotation ?? false).filter(size => size.h <= limit + EPS);
+  if (lengthFits.some(size => size.w <= width + EPS)) return { kind: "intact" } as const;
+  if (!lengthFits.length) return { kind: "length" } as const;
+  return { kind: "tile", orientations: lengthFits } as const;
+}
+
+export function wrapTileGeometry(line: WrapLine, assumptions: SizedAssumptions, plan: WrapTilePlan) {
+  const fit = wrapLineFit(line, assumptions);
+  if (fit.kind === "length") return { error: "This graphic exceeds the maximum panel length after allowances in every allowed orientation." };
+  if (fit.kind === "intact") return { error: "This graphic fits without tiling under the current assumptions." };
+
+  const size = fit.orientations.find(option => option.rotated === plan.rotated);
+  if (!size) return { error: "This tile orientation is unavailable under the current assumptions." };
+  const { overlapIn, finishedWidthsIn } = plan;
+  const remainder = size.w - sum(finishedWidthsIn);
+  if (finishedWidthsIn.some(width => width <= EPS) || remainder <= EPS) {
+    return { error: "Each finished tile width must be positive, including the last tile." };
+  }
+  // The last tile has no extra image beyond the outer edge. The preceding
+  // tile's overlap must fit inside the remaining artwork.
+  if (remainder + EPS < overlapIn) return { error: "The last tile must be at least as wide as the seam overlap." };
+
+  const widths = [...finishedWidthsIn, remainder];
+  const tiles = widths.map((finishedWidthIn, i) => ({
+    index: i + 1, count: widths.length, finishedWidthIn,
+    w: finishedWidthIn + (i < widths.length - 1 ? overlapIn : 0),
+    h: size.h, rotated: size.rotated,
+  }));
+  if (tiles.some(tile => tile.w > assumptions.usableWidthIn + EPS)) {
+    return { error: "Each printed tile, including overlap, must fit within the usable width." };
+  }
+  return { tiles };
+}
+
+export function suggestWrapTilePlan(line: WrapLine, assumptions: SizedAssumptions, overlapIn: number): WrapTilePlan | undefined {
+  const fit = wrapLineFit(line, assumptions);
+  const step = assumptions.usableWidthIn - overlapIn;
+  if (fit.kind !== "tile" || overlapIn < 0 || step <= EPS) return;
+  const [choice] = fit.orientations.map(size => ({
+    size, count: 1 + Math.ceil((size.w - assumptions.usableWidthIn - EPS) / step),
+  })).sort((a, b) => a.count - b.count);
+  if (choice.count > MAX_TILES_PER_COPY) return;
+
+  // Equal printed widths are a starting point. Staff can move any seam.
+  const width = (choice.size.w - overlapIn) / choice.count;
+  const plan = { lineId: line.id, rotated: choice.size.rotated, overlapIn,
+    finishedWidthsIn: Array<number>(choice.count - 1).fill(Number(width.toFixed(6))) };
+  if (wrapTileGeometry(line, assumptions, plan).tiles) return plan;
+  return { ...plan, finishedWidthsIn: plan.finishedWidthsIn.map(() => width) };
+}
+
+export class WrapTilePlanError extends Error {}
 
 // MaxRects split and containment pruning adapted from PrintersHero Prepress src/core/optimize.ts.
 function splitFreeRects(free: Rect[], used: Rect) {
@@ -97,7 +183,9 @@ function pack(pieces: Piece[], width: number, length: number, gap: number, allow
         ][variant];
         const score = [...priority, free.y, free.x, Number(size.rotated)];
         if (!best || lexLess(score, best.score)) {
-          best = { panel, score, placement: { ...size, x: free.x, y: free.y, lineId: piece.line.id, number: piece.line.number, copy: piece.copy } };
+          best = { panel, score, placement: { ...size, x: free.x, y: free.y, lineId: piece.line.id, number: piece.line.number, copy: piece.copy,
+            ...(piece.tile ? { tile: { index: piece.tile.index, count: piece.tile.count } } : {}),
+          } };
         }
       }
     }
@@ -117,12 +205,15 @@ function sum(values: number[]) {
 }
 
 function bestPack(pieces: Piece[], width: number, maxLength: number, gap: number, allow: boolean, allowanceIn: number) {
+  const widthOf = (p: Piece) => p.tile?.w ?? p.line.widthIn;
+  const heightOf = (p: Piece) => p.tile?.h ?? p.line.heightIn;
+  const areaOf = (p: Piece) => widthOf(p) * heightOf(p);
   const metrics = [
-    (p: Piece) => p.line.widthIn * p.line.heightIn,
-    (p: Piece) => Math.max(p.line.widthIn, p.line.heightIn),
-    (p: Piece) => Math.min(p.line.widthIn, p.line.heightIn),
-    (p: Piece) => p.line.heightIn,
-    (p: Piece) => p.line.widthIn,
+    areaOf,
+    (p: Piece) => Math.max(widthOf(p), heightOf(p)),
+    (p: Piece) => Math.min(widthOf(p), heightOf(p)),
+    heightOf,
+    widthOf,
   ];
   const orders = metrics.map(metric => [...pieces].sort((a, b) => metric(b) - metric(a)));
   // Deterministic alternate orders reduce wasted length on mixed-size work.
@@ -141,7 +232,7 @@ function bestPack(pieces: Piece[], width: number, maxLength: number, gap: number
   const longest = Math.max(0, ...pieces.map(piece => Math.min(...orientations(piece, allow).filter(o => o.w <= width + EPS && o.h <= maxLength + EPS).map(o => o.h))));
   const caps = [maxLength];
   if (pieces.length >= 7 && pieces.length <= 35) {
-    const estimated = sum(pieces.map(({ line }) => line.widthIn * line.heightIn)) / (2 * width);
+    const estimated = sum(pieces.map(areaOf)) / (2 * width);
     for (let cap = Math.ceil(Math.max(longest, estimated)); cap < Math.min(maxLength, estimated * 1.8); cap += 3) caps.push(cap);
   }
   function tryOrder(order: Piece[], cap: number, variant: number) {
@@ -177,13 +268,24 @@ function bestPack(pieces: Piece[], width: number, maxLength: number, gap: number
   return best!.panels;
 }
 
-export function calculateWrapNest(lines: WrapLine[], assumptions: WrapAssumptions & { usableWidthIn: number }) {
+export function calculateWrapNest(lines: WrapLine[], assumptions: SizedAssumptions, tilePlans: WrapTilePlan[] = []) {
   const requestedCopies = sum(lines.map(line => line.quantity));
   if (requestedCopies > MAX_WRAP_COPIES) throw new Error("Select at most " + MAX_WRAP_COPIES + " copies per preview.");
   const gap = assumptions.spacingIn ?? 0;
   const allow = assumptions.allowRotation ?? false;
   const allowanceKnown = assumptions.leadIn != null && assumptions.trailIn != null;
   const allowanceIn = (assumptions.leadIn ?? 0) + (assumptions.trailIn ?? 0);
+  const tilesByLine = new Map<string, TilePiece[]>();
+  for (const plan of tilePlans) {
+    const line = lines.find(candidate => candidate.id === plan.lineId);
+    if (!line || tilesByLine.has(plan.lineId)) throw new WrapTilePlanError("Supply one tile plan per selected line.");
+    const geometry = wrapTileGeometry(line, assumptions, plan);
+    if (!geometry.tiles) throw new WrapTilePlanError("Line " + line.number + ". " + geometry.error);
+    tilesByLine.set(line.id, geometry.tiles);
+  }
+  if (sum(lines.map(line => line.quantity * (tilesByLine.get(line.id)?.length ?? 1))) > MAX_PRINT_PIECES) {
+    throw new WrapTilePlanError("Select fewer lines or tiles. A preview supports at most " + MAX_PRINT_PIECES + " printed pieces.");
+  }
   const groups = new Map<string, WrapLine[]>();
   for (const line of lines) {
     // Only a verified material combination permits sharing an otherwise separate roll.
@@ -194,20 +296,33 @@ export function calculateWrapNest(lines: WrapLine[], assumptions: WrapAssumption
     group.push(line);
     groups.set(key, group);
   }
-  const runs = [...groups.values()].map(runLines => {
-    const pieces = runLines.flatMap(line => Array.from({ length: line.quantity }, (_, i) => ({ line, copy: i + 1 })));
+  const runs = Array.from(groups.values(), runLines => {
+    const unplaced: { lineId: string; number: number; copy: number; reason: "width" | "length" }[] = [];
+    const eligible: Piece[] = [];
+    for (const line of runLines) {
+      const fit = wrapLineFit(line, assumptions);
+      const tiles = tilesByLine.get(line.id);
+      for (let copy = 1; copy <= line.quantity; copy++) {
+        if (tiles) {
+          // The entire plan passed preflight. Every tile fits an empty panel.
+          for (const tile of tiles) eligible.push({ line, copy, tile });
+        } else if (fit.kind === "intact") {
+          eligible.push({ line, copy });
+        } else {
+          unplaced.push({ lineId: line.id, number: line.number, copy, reason: fit.kind === "length" ? "length" : "width" });
+        }
+      }
+    }
     const width = assumptions.usableWidthIn;
-    const unlimited = sum(pieces.map(({ line }) => Math.max(line.widthIn, line.heightIn) + gap));
-    const cap = assumptions.maxPanelLengthIn == null ? unlimited : assumptions.maxPanelLengthIn - allowanceIn;
-    const fits = (piece: Piece) => orientations(piece, allow).some(o => o.w <= width + EPS && o.h <= cap + EPS);
-    const eligible = pieces.filter(fits);
-    const unplaced = pieces.filter(piece => !fits(piece)).map(({ line, copy }) => ({ lineId: line.id, number: line.number, copy }));
+    const cap = assumptions.maxPanelLengthIn == null
+      ? sum(eligible.map(piece => Math.max(...orientations(piece, allow).map(size => Math.max(size.w, size.h))) + gap))
+      : panelArtworkLimit(assumptions);
     const panels = bestPack(eligible, width, cap, gap, allow, allowanceIn).map(({ occupiedIn, placements }) => ({
       occupiedIn, placements, knownAllowanceIn: allowanceIn, productionIn: allowanceKnown ? occupiedIn + allowanceIn : null,
     }));
     const occupiedIn = sum(panels.map(panel => panel.occupiedIn));
     const knownAllowanceIn = panels.length * allowanceIn;
-    const productionIn = allowanceKnown ? occupiedIn + knownAllowanceIn : null;
+    const productionIn = allowanceKnown && !unplaced.length ? occupiedIn + knownAllowanceIn : null;
     const increment = assumptions.billingIncrementIn;
     const rounded = (length: number) => Math.ceil(Math.max(0, length - EPS) / increment!) * increment!;
     const billableIn = productionIn == null || !increment || !assumptions.billingScope ? null
@@ -217,10 +332,12 @@ export function calculateWrapNest(lines: WrapLine[], assumptions: WrapAssumption
       panels, occupiedIn, unplaced, knownAllowanceIn, productionIn, billableIn };
   });
   const finishedAreaSqFt = sum(lines.map(line => line.quantity * line.widthIn * line.heightIn / 144));
-  return { runs, requestedCopies, finishedAreaSqFt, placedCopies: requestedCopies - sum(runs.map(run => run.unplaced.length)),
+  const placedCopies = requestedCopies - sum(runs.map(run => run.unplaced.length));
+  const placedTiles = sum(runs.flatMap(run => run.panels.map(panel => panel.placements.filter(piece => piece.tile).length)));
+  return { runs, requestedCopies, finishedAreaSqFt, placedCopies, placedTiles,
     occupiedIn: sum(runs.map(run => run.occupiedIn)),
     knownAllowanceIn: sum(runs.map(run => run.knownAllowanceIn)),
-    productionIn: allowanceKnown ? sum(runs.map(run => run.productionIn!)) : null,
+    productionIn: allowanceKnown && placedCopies === requestedCopies ? sum(runs.map(run => run.productionIn!)) : null,
     billableIn: runs.every(run => run.billableIn != null) ? sum(runs.map(run => run.billableIn!)) : null };
 }
 

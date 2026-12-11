@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { BrowserRouter, Link, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Link, Route, Routes, useParams } from "react-router-dom";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { NavigationGuardProvider } from "@/contexts/NavigationGuardContext";
 import { ThemeProvider } from "@/hooks/useTheme";
@@ -16,14 +16,22 @@ import "@/index.css";
 
 const quoteId = "21024000-0000-4000-8000-000000000001";
 const orderId = "21024000-0000-4000-8000-000000000002";
+const oversizedOrderId = "21024000-0000-4000-8000-000000000003";
 const film = { id: "fixture-film", label: "Wrap film" };
 const laminate = { id: "matte", label: "Matte laminate" };
 const base = { physicalWidthIn: 54, usableWidthIn: 50, spacingIn: 0.1875, maxPanelLengthIn: 96, allowRotation: true };
 const source = [[2,23.12,9.53],[2,28.52,12.25],[3,24,24],[4,24,13],[6,33,3.5],[2,12,12],[4,29,14.5]];
-const linesFor = (kind: "quote" | "order"): WrapLine[] => source.map(([quantity, widthIn, heightIn], index) => ({
-  id: "21024000-0000-4000-8000-" + (kind === "quote" ? "1" : "2") + String(index + 1).padStart(11, "0"),
-  number: index + 1, label: "Wrap " + (index + 1), quantity, widthIn, heightIn, film, laminate, rotationLocked: false,
-}));
+// Dimensions visible in the reported file list, using one copy per row.
+const oversizedSource = [[43,125],[49,125],[73,59],[35,47],[35,47],[73,59],
+  [49,125],[43,125],[35,85],[35,120],[85,76],[26,18]].map(([w,h]) => [1,w,h]);
+const linesFor = (kind: "quote" | "order", oversized = false): WrapLine[] =>
+  (oversized ? oversizedSource : source).map(([quantity, widthIn, heightIn], index) => ({
+    id: "21024000-0000-4000-8000-" + (kind === "quote" ? "1" : oversized ? "3" : "2") + String(index + 1).padStart(11, "0"),
+    number: index + 1, label: "Wrap " + (index + 1), quantity, widthIn, heightIn,
+    film: oversized ? { ...film, label: "Avery 1105 Cast Vinyl" } : film,
+    laminate: oversized ? { id: "gloss", label: "Gloss" } : laminate,
+    rotationLocked: oversized,
+  }));
 let instructions: ShopInstruction[] = [];
 const fetchLocal = window.fetch.bind(window);
 window.fetch = async (input, init) => {
@@ -32,10 +40,11 @@ window.fetch = async (input, init) => {
   if (!url.pathname.startsWith("/api/")) return fetchLocal(input, init);
   if (url.pathname === wrapPreviewPath && init?.method === "POST") {
     const parsed = wrapPreviewInput.parse(JSON.parse(String(init.body)));
-    const lines = linesFor(parsed.kind).filter(line => !parsed.lineIds || parsed.lineIds.includes(line.id));
-    const settings = { ...base, ...parsed.assumptions };
+    const oversized = parsed.recordId === oversizedOrderId;
+    const lines = linesFor(parsed.kind, oversized).filter(line => !parsed.lineIds || parsed.lineIds.includes(line.id));
+    const settings = { ...base, ...(oversized ? { spacingIn: 0.25, maxPanelLengthIn: null, allowRotation: false } : {}), ...parsed.assumptions };
     const result = parsed.lineIds && settings.usableWidthIn != null
-      ? calculateWrapNest(lines, { ...settings, usableWidthIn: settings.usableWidthIn }) : null;
+      ? calculateWrapNest(lines, { ...settings, usableWidthIn: settings.usableWidthIn }, parsed.tilePlans) : null;
     return Response.json({ success: true, data: { label: (parsed.kind === "quote" ? "Quote" : "Order") + " #21224 synthetic", lines, assumptions: settings, result } });
   }
   if (url.pathname === "/api/ai/shop-instructions") {
@@ -67,12 +76,14 @@ function QuoteLines() {
     onUpdateLineItem={() => {}} onDuplicateLineItem={() => {}} onRemoveLineItem={() => {}} />;
 }
 function OrderLines() {
-  const lines = linesFor("order").map(line => ({
-    id: line.id, productId: "film", orderId, status: "new", workflowState: "new", productType: "wide_roll",
+  const oversized = useParams().id === "oversized";
+  const recordId = oversized ? oversizedOrderId : orderId;
+  const lines = linesFor("order", oversized).map(line => ({
+    id: line.id, productId: "film", orderId: recordId, status: "new", workflowState: "new", productType: "wide_roll",
     description: line.label, width: String(line.widthIn), height: String(line.heightIn), quantity: line.quantity,
     unitPrice: "25", totalPrice: "25",
   })) as OrderLineItem[];
-  return <OrderLineItemsSection orderId={orderId} orderNumber={21224} lineItems={lines} readOnly />;
+  return <OrderLineItemsSection orderId={recordId} orderNumber={21224} lineItems={lines} readOnly />;
 }
 
 createRoot(document.getElementById("root")!).render(<ThemeProvider><QueryClientProvider client={queryClient}>
