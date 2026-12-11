@@ -7,6 +7,7 @@ import path from 'node:path';
 import express from 'express';
 import request from 'supertest';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
+import sharp from 'sharp';
 import { and, eq } from 'drizzle-orm';
 import * as s from '@shared/schema';
 import { db, pool } from '../db';
@@ -34,6 +35,8 @@ import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab
 import { presentNativeReview } from '@shared/nativeReviewPresentation';
 import { PublicWebResearchClient } from '../services/assistant/publicWebResearch';
 import { AssistantService } from '../services/assistant/assistantService';
+import { CleanAssistantOperatorDecisionProvider } from '../services/assistant/operatorDecisionProvider';
+import type { ResolvedAiProvider } from '../services/ai/aiProviderResolver';
 import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
 import { DrizzleAssistantRepository } from '../storage/assistant.repo';
 import { tenantContext } from '../tenantContext';
@@ -53,6 +56,11 @@ const context = { contextVersion: 'v1', route: '/', pageTitle: 'Workspace', capt
 type Decide = AssistantOperatorDecisionProvider['decide'];
 const dispatch = (operation: string, args: Record<string, unknown>) => ({ kind: 'call_tools' as const, calls: [{ toolName: 'application.dispatch', arguments: { operation, arguments: args } }] });
 let decide: Decide;
+const scriptedConfig: ResolvedAiProvider = {
+  enabled: true, model: 'scripted', provider: 'openai', endpoint: null, apiKey: null,
+  mode: 'bring_your_own', feature: 'assistant', source: 'settings', settings: null,
+};
+let operatorConfig = scriptedConfig;
 
 beforeAll(async () => {
   await db.insert(s.organizations).values([org, other].map(id => ({ id, slug: id, name: 'Composer contract' })));
@@ -78,7 +86,7 @@ beforeAll(async () => {
   registerCatalogSettingsRoutes(app, {...guards,requireOrgOwnerAdmin:manager});
   const repository = new DrizzleAssistantRepository();
   const service = new AssistantService(repository, { getCapabilities: async () => ({ enabled: true, toolsEnabled: true, providerConfigured: true }) },
-    () => ({ decide: input => decide(input) }), { resolveProvider: async () => ({ enabled: true, model: 'scripted', provider: 'openai' }) } as never, staffOperationsFor(app));
+    () => ({ decide: input => decide(input) }), { resolveProvider: async () => operatorConfig }, staffOperationsFor(app));
   registerAssistantRoutes(app, guards, { service, repository });
   registerAssistantExecutionRoutes(app, guards);
 });
@@ -106,6 +114,130 @@ test('ordinary composer keeps a newly mounted native read after reload and retry
   expect(retry.body.data.message.content).toBe(first.body.data.message.content);
   await request(app).get(url).set(signed(other)).expect(404);
   await request(app).get(url).set({'x-test-session':secondActor,'x-organization-id':org}).expect(404);
+});
+
+test('ordinary New Chat sends screenshot pixels on demand and reopens the same original on follow-up', async () => {
+  const files = [
+    ['Panel A', '48 x 28'], ['Panel B', '28 x 48'], ['Panel C', '12 x 24'], ['Panel D', '24 x 12'],
+    ['Panel E', '32 x 17'], ['Panel F', '17 x 32'], ['Panel G', '36 x 20'], ['Panel H', '20 x 36'],
+    ['Panel I', '45 x 9'], ['Panel J', '10.5 x 8'], ['Panel K', '8 x 10.5'],
+  ].map(([name, size]) => `${name} ${size}.TIF`);
+  const olderFile = 'Old proof.pdf';
+  const svgRows = [...files, olderFile].map((name, i) =>
+    `<text x="28" y="${85 + i * 31}" font-size="19">${name}</text><text x="438" y="${85 + i * 31}" font-size="17">${i < files.length ? '12/11/2026' : '12/02/2026'}</text>`).join('');
+  const bytes = await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="630" height="465">
+    <rect width="100%" height="100%" fill="white"/><g font-family="sans-serif" fill="#141414">
+    <text x="28" y="44" font-size="20">Name</text><text x="438" y="44" font-size="20">Date modified</text>
+    ${svgRows}</g></svg>`)).png().toBuffer();
+  const imageDataUrl = `data:image/png;base64,${bytes.toString('base64')}`;
+  const answers = [
+    `11 TIF rows, in order:\n${files.join('\n')}\nOlder PDF: ${olderFile}. Units, quantities, and order inclusion are unspecified.`,
+    'Panel A is 48 x 28 and Panel B is 28 x 48. The screenshot does not specify units.',
+    'I found image.png, but the configured assistant model cannot read its pixels. Managed AI can enable this with PRINTERSHERO_MANAGED_AI_MODEL set to deepseek-flash on the official DeepSeek endpoint.',
+    'The original filename is Layout artwork.pdf.',
+  ];
+  const initialGoals = [
+    'Can you read the filenames and dimensions on the attached screenshot?',
+    'On that same screenshot, what were the first two dimensions in order?',
+    'Can you read the screenshot I had attached?',
+    'What is the filename of the original artwork attachment?',
+  ];
+  const root = await mkdtemp(path.join(tmpdir(), 'ph-screenshot-chat-'));
+  const originalRoot = process.env.FILE_STORAGE_ROOT;
+  process.env.FILE_STORAGE_ROOT = root;
+  let attachmentId: string, originalId: string;
+  let turnIndex = 0, requestIndex = 0;
+  const wire = jest.spyOn(globalThis, 'fetch').mockImplementation(async (endpoint, init) => {
+    expect(String(endpoint)).toBe('https://api.deepseek.com/responses');
+    const body = JSON.parse(String(init?.body));
+    expect(body.model).toBe(operatorConfig.model);
+    const content = body.input.flatMap((item: { content?: unknown }) => Array.isArray(item.content) ? item.content : []);
+    const images = content.filter((part: { type: string }) => part.type === 'input_image');
+    const callId = `read-attachment-${turnIndex}`;
+    if (requestIndex++ === 0) {
+      expect(images).toEqual([]);
+      const current = JSON.parse(body.input.at(-1).content);
+      expect(current.goal).toBe(initialGoals[turnIndex]);
+      const metadataOnly = turnIndex === 3;
+      const selected = metadataOnly ? originalId : attachmentId;
+      expect(current.activeAttachmentIds).toEqual([selected]);
+      expect(current.nativeOperations).toEqual(expect.arrayContaining([expect.objectContaining({id: 'attachments.inspect'})]));
+      const fn = body.tools.find((tool: { description?: string }) => tool.description?.startsWith('application.dispatch:'));
+      return Response.json({ status: 'completed', output: [{ type: 'function_call', call_id: callId, name: fn.name,
+        arguments: JSON.stringify({ operation: 'attachments.inspect', arguments: { attachmentId: selected, ...(metadataOnly && {metadataOnly: true}) } }) }] });
+    }
+    expect(requestIndex).toBe(2);
+    const output = body.input.find((item: { call_id?: string; type: string }) => item.type === 'function_call_output' && item.call_id === callId);
+    const evidence = JSON.parse(output.output).data;
+    if (turnIndex < 2) {
+      expect(evidence).toMatchObject({ fileName: 'image.png', inspection: 'visual_input' });
+      expect(images).toEqual([{ type: 'input_image', image_url: imageDataUrl, detail: 'high' }]);
+    } else if (turnIndex === 2) {
+      expect(evidence).toMatchObject({ fileName: 'image.png', inspection: 'vision_unavailable', visualInspectionPerformed: false,
+        notice: expect.stringContaining('no validated image input') });
+      expect(JSON.stringify(body.input)).toContain('PRINTERSHERO_MANAGED_AI_MODEL');
+      expect(images).toEqual([]);
+    } else {
+      expect(evidence).toMatchObject({ fileName: 'Layout artwork.pdf', mimeType: 'application/pdf', inspection: 'metadata_only' });
+      expect(evidence).not.toHaveProperty('text');
+      expect(images).toEqual([]);
+    }
+    expect(output.output).not.toContain('data:image');
+    return Response.json({ status: 'completed', output: [{ type: 'output_text', text: answers[turnIndex] }] });
+  });
+  try {
+    const [local] = await db.insert(s.storageProviderConfigs).values({
+      organizationId: org, providerType: 'local_filesystem', role: 'canonical',
+      displayName: 'Screenshot fixture', status: 'validated', configJson: {},
+    }).returning();
+    await db.insert(s.organizationStorageProfiles).values({ organizationId: org, mode: 'titan_managed', status: 'active', primaryProviderConfigId: local.id, intakeProviderConfigId: local.id })
+      .onConflictDoUpdate({ target: s.organizationStorageProfiles.organizationId, set: { primaryProviderConfigId: local.id, intakeProviderConfigId: local.id } });
+
+    operatorConfig = { ...scriptedConfig, mode: 'printershero_managed', source: 'printershero_managed_env',
+      provider: 'openai_compatible', endpoint: 'https://api.deepseek.com', apiKey: 'fixture', model: 'deepseek-flash' };
+    const newDecision = () => new CleanAssistantOperatorDecisionProvider(org, undefined, { resolveProvider: async () => operatorConfig });
+    let decision = newDecision();
+    decide = input => decision.decide(input);
+    const url = await conversation();
+    const upload = await request(app).post(url + '/attachments').set(signed()).attach('file', bytes, { filename: 'image.png', contentType: 'image/png' }).expect(201);
+    attachmentId = upload.body.data.id;
+    const send = async (index: number, attachmentIds: string[] = [], target = url) => {
+      turnIndex = index;
+      requestIndex = 0;
+      decision = newDecision();
+      const turn = await request(app).post(target + '/turns').set(signed())
+        .send({context, message: initialGoals[index], attachmentIds, clientRequestId: randomUUID()}).expect(201);
+      expect(requestIndex).toBe(2);
+      expect(turn.body.data.message.content).toBe(answers[index]);
+      expect(turn.body.data.message.structuredCards).not.toEqual(expect.arrayContaining([expect.objectContaining({kind: 'action_proposal'})]));
+      expect(JSON.stringify(turn.body)).not.toContain(imageDataUrl);
+      const reopened = await request(app).get(target).set(signed()).expect(200);
+      expect(reopened.body.data.messages.at(-1).content).toBe(answers[index]);
+      expect(JSON.stringify(reopened.body)).not.toContain(imageDataUrl);
+    };
+    await send(0, [attachmentId]);
+    await send(1);
+    await request(app).get(url + '/attachments/' + attachmentId).set(signed(other)).expect(404);
+    await request(app).get(url + '/attachments/' + attachmentId).set({ 'x-test-session': secondActor, 'x-organization-id': org }).expect(404);
+
+    const visionConfig = operatorConfig;
+    operatorConfig = { ...visionConfig, model: 'deepseek-v4-pro' };
+    await send(2);
+    operatorConfig = visionConfig;
+
+    const artwork = await PDFDocument.create();
+    artwork.addPage().drawText('Original artwork fixture');
+    const artUrl = await conversation();
+    const original = await request(app).post(artUrl + '/attachments').set(signed())
+      .attach('file', Buffer.from(await artwork.save()), { filename: 'Layout artwork.pdf', contentType: 'application/pdf' }).expect(201);
+    originalId = original.body.data.id;
+    await send(3, [originalId], artUrl);
+  } finally {
+    wire.mockRestore();
+    operatorConfig = scriptedConfig;
+    if (originalRoot === undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT = originalRoot;
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('initial native catalog supports direct dispatch and optional discovery and inspection', async () => {

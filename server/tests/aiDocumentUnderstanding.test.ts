@@ -71,7 +71,7 @@ describe("shared document understanding", () => {
   test("existing attachment inspector reads explicit additional pages in owning scope; bytes never serialize", async () => {
     const bytes = await scannedPdf(5);
     const readPages = jest.fn(async (_scope: unknown, _id: string, pages: readonly number[]) => renderAssistantPdfPages(bytes, pages));
-    const read = attachmentFixture({ readFile: async () => ({ attachment: { id: attachmentId, fileName: "po.pdf", mimeType: "application/pdf", sizeBytes: bytes.length }, extracted: await extractAssistantAttachment(bytes, "po.pdf") }), readPdfPages: readPages }, true);
+    const read = attachmentFixture({ readInspection: async () => ({ kind: "document", attachment: { id: attachmentId, fileName: "po.pdf", mimeType: "application/pdf", sizeBytes: bytes.length }, extracted: await extractAssistantAttachment(bytes, "po.pdf") }), readPdfPages: readPages }, true);
     const context = { scope: { organizationId: "org_test", userId: "staff_test" }, conversationId: "conversation_test", permissions: ["assistant.internal_staff"] } as any;
     const result = await read('attachments.inspect', {attachmentId,pages:[5]}, context);
     expect(readPages).toHaveBeenCalledWith({ organizationId: "org_test", userId: "staff_test", conversationId: "conversation_test" }, attachmentId, [5]);
@@ -87,9 +87,9 @@ describe("shared document understanding", () => {
     pdf.addPage().drawText("Other page with unrelated content");
     const bytes = Buffer.from(await pdf.save());
     const extracted = await extractAssistantAttachment(bytes, "po.pdf");
-    const readFile = jest.fn(async () => ({ attachment: { id: attachmentId, fileName: "po.pdf", mimeType: "application/pdf" as const, sizeBytes: bytes.length }, extracted }));
+    const readInspection = jest.fn(async () => ({ kind: "document" as const, attachment: { id: attachmentId, fileName: "po.pdf", mimeType: "application/pdf" as const, sizeBytes: bytes.length }, extracted }));
     const readPdfPages = jest.fn(async () => []);
-    const read = attachmentFixture({ readFile, readPdfPages });
+    const read = attachmentFixture({ readInspection, readPdfPages });
     const scope = { organizationId: "org_test", userId: "staff_test" };
     const context = { scope, conversationId: "conversation_test", permissions: ["assistant.internal_staff"] } as any;
     const run = (pages: number[], slice = {}) => read('attachments.inspect', { attachmentId, pages, ...slice }, context);
@@ -99,7 +99,7 @@ describe("shared document understanding", () => {
     expect(await run([2], { startCharacter: 13, charLimit: 3 })).toMatchObject({ text: "Qty", startCharacter: 13, endCharacter: 16, omittedBefore: 13, omittedAfter: text.length - 16 });
     expect(await run([2], { charLimit: 4 })).toMatchObject({ text: "", coverage: "unavailable", complete: false });
     await expect(run([4])).rejects.toThrow();
-    expect(readFile).toHaveBeenCalledWith({ ...scope, conversationId: context.conversationId }, attachmentId);
+    expect(readInspection).toHaveBeenCalledWith({ ...scope, conversationId: context.conversationId }, attachmentId, { metadataOnly: undefined, requestedPdfPages: [1], vision: false });
     expect(readPdfPages).not.toHaveBeenCalled();
   });
 });

@@ -38,6 +38,7 @@ test('normal attachment route mount owns both chat reads and native views, with 
     expect((await read('attachments.compare_records',{target:'orders_by_number',matchColumn:'Customer',amountColumn:'Amount'})).status).toBe('permission_denied');
     expect(original).not.toHaveBeenCalled();
   }
+  await request(app).get(url).query({view:'inspect',pages:1}).expect(400);
   const pdf=await PDFDocument.create();
   pdf.addPage().drawText('First page fixture text'); pdf.addPage().drawText('Selected page fixture text');
   contents=Buffer.from(await pdf.save()); Object.assign(row,{originalFilename:'source.pdf',mimeType:'application/pdf',sizeBytes:contents.length});
@@ -48,4 +49,19 @@ test('normal attachment route mount owns both chat reads and native views, with 
   expect(result.result?.data).toMatchObject({pages:[2],pageCount:2});
   expect(observationDocumentImages([result])).toHaveLength(1);
   expect(JSON.stringify(result)).not.toContain('data:image');
+  original.mockClear();
+  const inspectImage = (vision: boolean, metadataOnly = false) => createCleanCapabilityGateway({vision,staffOperations:registry})
+    .execute({toolName:'application.dispatch',arguments:{operation:'attachments.inspect',arguments:{attachmentId:id,metadataOnly}},context});
+  const metadata = await inspectImage(true, true);
+  expect(metadata.result?.data).toMatchObject({fileName:'source.pdf', inspection:'metadata_only'});
+  expect(original).not.toHaveBeenCalled();
+
+  Object.assign(row, { originalFilename:'image.png', mimeType:'image/png' });
+  const unavailable = await inspectImage(false);
+  expect(unavailable.result?.data).toMatchObject({fileName:'image.png', inspection:'vision_unavailable', visualInspectionPerformed:false});
+  expect(original).not.toHaveBeenCalled();
+  original.mockResolvedValueOnce(null as never);
+  const missing = await inspectImage(true);
+  expect(missing).toMatchObject({status:'rejected', warning:'The original image is unavailable in storage.'});
+  expect(observationDocumentImages([missing])).toEqual([]);
 });

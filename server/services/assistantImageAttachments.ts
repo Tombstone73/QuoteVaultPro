@@ -102,15 +102,16 @@ export async function removeAssistantImage(scope: AssistantImageScope, id: strin
 
 export async function loadAssistantProviderImages(scope: AssistantImageScope, ids: readonly string[]): Promise<AssistantProviderImage[]> {
   const rows = await getAssistantImageRows(scope, ids);
-  return Promise.all(rows.filter(row => row.mimeType.startsWith("image/")).map(async row => {
-    const file = await readArtworkFileForOrganization({
-      organizationId: scope.organizationId, fileRecordId: row.fileRecordId, variant: "original",
-    });
-    if (!file || file.buffer.length > ASSISTANT_IMAGE_MAX_BYTES) {
-      throw new AssistantImageError(409, "An attached image is unavailable. Remove it or retry after storage recovers.");
-    }
-    return { mimeType: row.mimeType as ImageMime, dataUrl: "data:" + row.mimeType + ";base64," + file.buffer.toString("base64") };
-  }));
+  return Promise.all(rows.filter(row => row.mimeType.startsWith("image/")).map(row => readAssistantProviderImage(scope, row)));
+}
+
+async function readAssistantProviderImage(scope: AssistantImageScope, row: typeof aiMessageAttachments.$inferSelect): Promise<AssistantProviderImage> {
+  const file = await readArtworkFileForOrganization({
+    organizationId: scope.organizationId, fileRecordId: row.fileRecordId, variant: "original",
+  });
+  if (!file) throw new AssistantImageError(404, "The original image is unavailable in storage.");
+  if (file.buffer.length > ASSISTANT_IMAGE_MAX_BYTES) throw new AssistantImageError(413, "The original image exceeds the 5 MB visual inspection limit.");
+  return { mimeType: row.mimeType as ImageMime, dataUrl: `data:${row.mimeType};base64,${file.buffer.toString("base64")}` };
 }
 
 /** File bytes remain in private storage. Extracted context is rebuilt from the
@@ -150,11 +151,31 @@ export async function loadAssistantProviderAttachmentContext(scope: AssistantIma
 
 export async function readAssistantExtractedFile(scope: AssistantImageScope, id: string): Promise<{ attachment: AssistantImageAttachment; extracted: AssistantExtractedFile }> {
   const [row] = await getAssistantImageRows(scope, [id]);
-  const file = await readArtworkFileForOrganization({ organizationId: scope.organizationId, fileRecordId: row!.fileRecordId, variant: "original" });
+  return { attachment: assistantImageDto(row!), extracted: await extractAssistantOriginal(scope, row!) };
+}
+
+async function extractAssistantOriginal(scope: AssistantImageScope, row: typeof aiMessageAttachments.$inferSelect): Promise<AssistantExtractedFile> {
+  const file = await readArtworkFileForOrganization({ organizationId: scope.organizationId, fileRecordId: row.fileRecordId, variant: "original" });
   if (!file || file.buffer.length > ASSISTANT_ATTACHMENT_MAX_BYTES) throw new AssistantImageError(404, "File is unavailable.");
-  const extracted = await extractAssistantAttachment(file.buffer, row!.originalFilename);
-  if (extracted.mimeType !== row!.mimeType) throw new AssistantImageError(409, "The file no longer matches its recorded type.");
-  return { attachment: assistantImageDto(row!), extracted };
+  const extracted = await extractAssistantAttachment(file.buffer, row.originalFilename);
+  if (extracted.mimeType !== row.mimeType) throw new AssistantImageError(409, "The file no longer matches its recorded type.");
+  return extracted;
+}
+
+/** Select an inspection path after authorizing the attachment. Metadata reads
+ * and unavailable vision need no access to the original bytes. */
+export async function readAssistantInspectionSource(scope: AssistantImageScope, id: string, options: {
+  metadataOnly?: boolean; requestedPdfPages?: readonly number[]; vision: boolean;
+}) {
+  const [row] = await getAssistantImageRows(scope, [id]);
+  const attachment = assistantImageDto(row!);
+  if (options.metadataOnly) return { kind: "metadata" as const, attachment };
+  if (options.requestedPdfPages && attachment.mimeType !== "application/pdf") throw new AssistantImageError(400, "Page inspection requires a PDF.");
+  if (attachment.mimeType.startsWith("image/")) {
+    if (!options.vision) return { kind: "vision_unavailable" as const, attachment };
+    return { kind: "image" as const, attachment, image: await readAssistantProviderImage(scope, row!) };
+  }
+  return { kind: "document" as const, attachment, extracted: await extractAssistantOriginal(scope, row!) };
 }
 
 /** Only unlinked images older than the grace period can be pruned. */

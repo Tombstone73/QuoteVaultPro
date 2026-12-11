@@ -23,12 +23,11 @@ const rows = [
 describe("assistant table comparison", () => {
   test("text-only registration preserves table samples and full-sheet totals", async () => {
     const read = attachmentFixture({
-      readFile: async () => ({ attachment: { id: attachmentId, fileName: "comparison.csv", mimeType: "text/csv", sizeBytes: 120 }, extracted: await extracted }),
+      readInspection: async () => ({ kind: "document", attachment: { id: attachmentId, fileName: "comparison.csv", mimeType: "text/csv", sizeBytes: 120 }, extracted: await extracted }),
     });
     const context = { scope: { organizationId: "org_test", userId: "staff_test" }, conversationId: "conversation_test", permissions: ["assistant.internal_staff"] } as any;
     const response = await read('attachments.inspect', { attachmentId, rowLimit: 1, sumColumns: ['Amount'] }, context);
     expect(response).toMatchObject({ totalRows: 6, displayedRows: 1, rows: [{ rowNumber: 2 }], completeRowInspection: false, totals: [{ total: "40.00", invalidRowCount: 1 }] });
-    await expect(read('attachments.inspect', { attachmentId, pages: [1] }, context)).rejects.toThrow('PDF');
   });
 
   test("reports deterministic matches, duplicates, differences, unknown currency, and source rows without writes", async () => {
@@ -67,7 +66,7 @@ describe("assistant table comparison", () => {
   test("pages long document text and states uncovered content explicitly", async () => {
     const document = await extractAssistantAttachment(Buffer.from("A".repeat(25_000) + "PO 00042"), "po.txt");
     const read = attachmentFixture({
-      readFile: async () => ({ attachment: { id: attachmentId, fileName: "po.txt", mimeType: "text/plain", sizeBytes: 25_008 }, extracted: document }),
+      readInspection: async () => ({ kind: "document", attachment: { id: attachmentId, fileName: "po.txt", mimeType: "text/plain", sizeBytes: 25_008 }, extracted: document }),
     });
     const response = await read('attachments.inspect', { attachmentId, startCharacter: 24_000, charLimit: 2_000 }, {scope:{organizationId:'org_test',userId:'staff_test'},conversationId:'conversation_test',permissions:['assistant.internal_staff']});
     expect(response).toMatchObject({ startCharacter: 24_000, endCharacter: 25_008, totalCharacters: 25_008, complete: false, omittedBefore: 24_000, omittedAfter: 0 });

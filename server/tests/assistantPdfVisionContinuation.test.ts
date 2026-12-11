@@ -11,9 +11,9 @@ import { StaffOperationRegistry } from '../operations';
 import { attachmentEvidence } from '../services/documents/attachmentEvidence';
 
 jest.unstable_mockModule("../db", () => ({ db: {}, pool: {}, hasQuoteAttachmentPagesTable: () => false, hasPageCountStatusColumn: () => false }));
-const readFile = jest.fn<typeof import('../services/assistantImageAttachments').readAssistantExtractedFile>();
+const readInspection = jest.fn<typeof import('../services/assistantImageAttachments').readAssistantInspectionSource>();
 const readPdfPages = jest.fn<typeof import('../services/assistantImageAttachments').readAssistantPdfPages>();
-jest.unstable_mockModule('../services/assistantImageAttachments', () => ({readAssistantExtractedFile:readFile, readAssistantPdfPages:readPdfPages}));
+jest.unstable_mockModule('../services/assistantImageAttachments', () => ({readAssistantInspectionSource:readInspection, readAssistantPdfPages:readPdfPages}));
 afterEach(() => { jest.restoreAllMocks(); });
 
 const scope = { organizationId: "pdf-fixture-org", userId: "pdf-fixture-actor" };
@@ -25,7 +25,7 @@ const text = "Invoice FIX-42 from Fixture Paper Company. Two cartons of sample p
 
 test("native inspection reports a specific inaccessible-file limit without releasing content", async () => {
   const { createCleanCapabilityGateway } = await import("../services/assistant/cleanCapabilityGateway");
-  readFile.mockReset().mockRejectedValue(new AssistantImageError(404,"File is unavailable."));
+  readInspection.mockReset().mockRejectedValue(new AssistantImageError(404,"File is unavailable."));
   const staffOperations=new StaffOperationRegistry();
   attachmentEvidence().forEach(operation=>staffOperations.register(operation));
   const gateway=createCleanCapabilityGateway({vision:false,staffOperations});
@@ -64,7 +64,7 @@ test.each([
   }
   const fileName = "fixture.pdf", bytes = Buffer.from(await pdf.save());
   const extracted = await extractAssistantAttachment(bytes, fileName);
-  readFile.mockReset().mockResolvedValue({ attachment: { id: attachmentId, fileName, mimeType: 'application/pdf', sizeBytes: bytes.length } as Awaited<ReturnType<typeof readFile>>['attachment'], extracted });
+  readInspection.mockReset().mockResolvedValue({ kind: 'document', attachment: { id: attachmentId, fileName, mimeType: 'application/pdf', sizeBytes: bytes.length }, extracted });
   readPdfPages.mockReset().mockImplementation(async (_scope, _id, selected) => renderAssistantPdfPages(bytes, selected));
   const staffOperations = new StaffOperationRegistry();
   attachmentEvidence().forEach(op => staffOperations.register(op));
@@ -90,7 +90,7 @@ test.each([
   expect(result.observations.filter(o => o.status !== 'succeeded').map(o => ({name:o.toolName,warning:o.warning,code:o.failureCode}))).toEqual([]);
   expect(result.observations.map(o => [o.toolName, o.status])).toEqual(["application.inspect", ...selections.map(() => "attachments.inspect")].map(name => [name, "succeeded"]));
   expect(result).toMatchObject({ status: "completed", response: answer });
-  expect(readFile.mock.calls).toEqual(selections.map(() => [{ ...scope, conversationId }, attachmentId]));
+  expect(readInspection.mock.calls).toEqual(selections.map(selection => [{ ...scope, conversationId }, attachmentId, { metadataOnly: undefined, requestedPdfPages: pages ? selection : undefined, vision }]));
   expect(readPdfPages.mock.calls).toEqual(vision ? selections.map(s => [{ ...scope, conversationId }, attachmentId, s]) : []);
   expect(wire).toHaveBeenCalledTimes(3);
   const requests = wire.mock.calls.map(([, init]) => String(init?.body));
