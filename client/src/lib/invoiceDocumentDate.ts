@@ -9,7 +9,7 @@ export function formatInvoiceDocumentDate(
 ): string {
   if (!hasEstablishedInvoiceDate(invoice)) return 'Pending approval';
   const value = invoice.issueDate as Date | string | null;
-  if (!hasFirstApprovalInvoiceDateAnchor(invoice)) return formatLegacy(value);
+  if (invoice.importSource !== 'quickbooks' && !hasFirstApprovalInvoiceDateAnchor(invoice)) return formatLegacy(value);
   const date = value instanceof Date ? value : new Date(String(value));
   return new Intl.DateTimeFormat('en-US', {
     timeZone: 'UTC', year: 'numeric', month: style, day: 'numeric',
@@ -22,7 +22,7 @@ export function formatInvoiceDueDate(
   style: 'short' | 'numeric' = 'short',
 ): string {
   const value = invoice.dueDate as Date | string | null;
-  if (!value || !hasFirstApprovalInvoiceDateAnchor(invoice)) return formatLegacy(value);
+  if (!value || (invoice.importSource !== 'quickbooks' && !hasFirstApprovalInvoiceDateAnchor(invoice))) return formatLegacy(value);
   const date = value instanceof Date ? value : new Date(String(value));
   return new Intl.DateTimeFormat('en-US', {
     timeZone: 'UTC', year: 'numeric', month: style, day: 'numeric',
@@ -34,7 +34,7 @@ export function invoiceDueDateInputValue(invoice: Record<string, unknown>): stri
   if (!value) return '';
   const date = value instanceof Date ? value : new Date(String(value));
   if (Number.isNaN(date.getTime())) return '';
-  if (hasFirstApprovalInvoiceDateAnchor(invoice)) return date.toISOString().slice(0, 10);
+  if (invoice.importSource === 'quickbooks' || hasFirstApprovalInvoiceDateAnchor(invoice)) return date.toISOString().slice(0, 10);
   const localYear = date.getFullYear();
   const localMonth = String(date.getMonth() + 1).padStart(2, '0');
   const localDay = String(date.getDate()).padStart(2, '0');

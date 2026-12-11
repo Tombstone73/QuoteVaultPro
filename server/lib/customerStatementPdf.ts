@@ -55,13 +55,18 @@ export async function generateCustomerStatementPdfBytes(statement: CustomerState
   for (const item of statement.openItems) {
     const poJob = [item.poNumber, item.orderNumber ? `Job ${item.orderNumber}` : null].filter(Boolean).join(" · ") || "—";
     const poJobLines = wrapCustomerStatementPdfText(poJob, customerStatementPdfColumns.poJob.width, (value) => regular.widthOfTextAtSize(value, 8));
-    const rowHeight = Math.max(15, poJobLines.length * 10 + 5);
+    const rowHeight = Math.max(item.sourceSettlementCents ? 25 : 15, poJobLines.length * 10 + 5);
     // Keep the entire logical invoice row on one page, including all wrapped
     // description lines and its financial values.
     if (y - rowHeight < 54) { page = pdf.addPage([612, 792]); y = 750; text(`${statement.organization.companyName} — Customer Statement`, 42, 12, true); next(24); tableHeader(); }
     text(item.invoiceNumber, customerStatementPdfColumns.invoice.x, 8); text(item.issueDate || "—", customerStatementPdfColumns.issued.x, 8); text(item.dueDate || "—", customerStatementPdfColumns.due.x, 8);
     poJobLines.forEach((line, index) => { page.drawText(line, { x: customerStatementPdfColumns.poJob.x, y: y - index * 10, size: 8, font: regular, color: rgb(0.1, 0.12, 0.16) }); });
-    rightText(money(item.originalCents), customerStatementPdfColumns.original, 8); rightText(money(item.paidCents), customerStatementPdfColumns.paid, 8); rightText(money(item.remainingCents), customerStatementPdfColumns.balance, 8, true); next(rowHeight);
+    rightText(money(item.originalCents), customerStatementPdfColumns.original, 8); rightText(money(item.paidCents), customerStatementPdfColumns.paid, 8); rightText(money(item.remainingCents), customerStatementPdfColumns.balance, 8, true);
+    if (item.sourceSettlementCents) {
+      next(10);
+      text(`Settled in QuickBooks: ${money(item.sourceSettlementCents)}`, customerStatementPdfColumns.original.x, 7);
+      next(rowHeight - 10);
+    } else next(rowHeight);
   }
   next(8); text(`Open A/R: ${money(statement.summary.outstandingCents)}`, 42, 10, true);
   if (statement.summary.unappliedCreditCents) { text(`Unapplied customer credit: ${money(statement.summary.unappliedCreditCents)}`, 230, 10); }

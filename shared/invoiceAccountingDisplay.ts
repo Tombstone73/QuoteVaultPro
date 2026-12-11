@@ -1,5 +1,5 @@
 import { computeInvoicePaymentRollup, getInvoicePaymentStatusLabel } from './rollups/invoicePaymentRollup';
-import { approvedHistoricalArBalanceCents, resolveHistoricalArState, type HistoricalArAuthorityInput } from './historicalArAuthority';
+import { approvedHistoricalArBalanceCents, quickBooksSourceSettlementCents, resolveHistoricalArState, type HistoricalArAuthorityInput } from './historicalArAuthority';
 
 export type InvoiceAccountingDisplayInput = HistoricalArAuthorityInput & {
   status?: string | null;
@@ -40,6 +40,7 @@ export type ImportedQuickBooksPaymentSummary = {
 export type InvoiceAccountingDisplay = {
   totalCents: number;
   paidCents: number;
+  sourceSettlementCents?: number;
   creditCents: number;
   remainingCents: number;
   paymentStatusLabel: string;
@@ -251,17 +252,20 @@ export function normalizeInvoiceAccountingDisplay(
 
   const displayRemainingCents = Math.max(0, Math.min(displayTotalCents, rawRemainingCents));
 
+  const sourceSettlementCents = historicalArState === 'historical_review_required' ? null : quickBooksSourceSettlementCents(invoice);
   const rawPaidCents = historicalArState
-    ? historicalArState === 'historical_review_required'
-      ? moneyToCents(invoice.amountPaid)
+    ? sourceSettlementCents != null || historicalArState === 'historical_review_required'
+      ? (hasPaymentRows && sourceSettlementCents != null ? nativePaymentRollup.amountPaidCents : moneyToCents(invoice.amountPaid))
       : Math.max(0, displayTotalCents - displayRemainingCents)
     : nativePaymentRollup.amountPaidCents;
 
   const displayPaidCents = Math.max(0, rawPaidCents);
   const creditCents = historicalArState ? 0 : Math.max(0, displayPaidCents - displayTotalCents);
   const isFullyPaid = historicalArState !== 'historical_review_required'
-    && creditCents === 0 && displayTotalCents > 0 && displayRemainingCents <= 0 && displayPaidCents >= displayTotalCents;
-  const paymentStatusLabel = historicalArState === 'historical_review_required' ? 'Historical Review Required' : centsToPaymentStatusLabel({
+    && creditCents === 0 && displayTotalCents > 0 && displayRemainingCents <= 0 && displayPaidCents + (sourceSettlementCents ?? 0) >= displayTotalCents;
+  const carriedBalance = historicalArState === 'historical_open_ar_reconciled' && (sourceSettlementCents ?? 0) > 0;
+  const paymentStatusLabel = historicalArState === 'historical_review_required' ? 'Historical Review Required'
+    : carriedBalance ? 'Partially Settled' : historicalArState === 'historical_closed' && sourceSettlementCents != null ? 'Closed in QuickBooks' : centsToPaymentStatusLabel({
     rawStatus,
     paidCents: displayPaidCents,
     remainingCents: displayRemainingCents,
@@ -278,6 +282,7 @@ export function normalizeInvoiceAccountingDisplay(
     if (historicalArState === 'historical_review_required') displayStatus = 'Historical Review Required';
     else if (historicalArState === 'historical_closed') displayStatus = 'Paid Historical';
     else if (displayRemainingCents <= 0) displayStatus = 'Paid';
+    else if (carriedBalance) displayStatus = 'Partially Settled';
     else if (displayPaidCents <= 0) displayStatus = INVOICE_UNPAID_DISPLAY_STATUS;
     else displayStatus = 'Partially Paid';
   } else if (creditCents > 0) {
@@ -297,6 +302,7 @@ export function normalizeInvoiceAccountingDisplay(
   return {
     totalCents: displayTotalCents,
     paidCents: displayPaidCents,
+    ...(sourceSettlementCents ? { sourceSettlementCents } : {}),
     creditCents,
     remainingCents: displayRemainingCents,
     paymentStatusLabel,

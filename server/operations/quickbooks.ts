@@ -72,12 +72,18 @@ export async function jobDetail(organizationId:string,id:string) {
 const count=z.number().int().nonnegative();
 const pass=z.object({attempted:count,succeeded:count,failed:count});
 const resultSchema=z.union([
-  z.object({review:z.object({digest:z.string().regex(/^[a-f0-9]{64}$/),rows:z.array(z.object({id:key,doc:z.string(),total:z.number(),tax:z.number(),balance:z.number(),currency:z.string(),classification:z.string(),warnings:z.array(z.string()),numbering:z.string(),ar:z.string(),source:z.string(),customer:z.string().nullable(),local:z.string().nullable()})).max(100)})}),
+  z.object({review:z.object({
+    digest:z.string().regex(/^[a-f0-9]{64}$/), netArCents:count.optional(),
+    rows:z.array(z.object({id:key,doc:z.string(),total:z.number().nullable(),tax:z.number().nullable(),balance:z.number().nullable(),
+      currency:z.string(),classification:z.string(),warnings:z.array(z.string()),numbering:z.string(),ar:z.string(),source:z.string(),
+      customer:z.string().nullable(),local:z.string().nullable(),customerName:z.string().nullable().optional(),
+      amountDueCents:count.nullable().optional(),action:z.enum(['post','activate','historical','skip']).optional()})).max(100),
+  })}),
   z.object({outcome:z.enum(['synced','already_synced','disconnected','already_disconnected'])}),
   z.object({found:z.boolean()}),z.object({ids:z.array(key).max(50)}),z.object({triggered:z.literal(true)}),
   z.object({requested:count,synced:count,failed:count,skipped:count,rejected:count}),z.object({invoices:pass,payments:pass}),
   z.object({total:count,needsReview:count}),z.object({rows:z.array(z.object({qbInvoiceId:key,classification:z.enum(['open_ar','historical']),canImport:z.boolean()})).max(200)}),
-  z.object({created:count,updated:count,skipped:count,excluded:count,failed:count,importedOpenAr:count,importedHistorical:count,stagedForReview:count.optional(),numberingConflicts:count.optional()}),z.object({skipped:count}),
+  z.object({created:count,updated:count,skipped:count,excluded:count,failed:count,importedOpenAr:count,importedHistorical:count,stagedForReview:count.optional(),numberingConflicts:count.optional(),netArCents:count.optional()}),z.object({skipped:count}),
 ]);
 export async function submissionResult(a:Actor,id:string,byReview=false) {
   const [r]=await db.select({id:jobs.id,payload:jobs.payloadJson}).from(jobs).where(and(jobScope(a.organizationId),byReview
@@ -167,7 +173,10 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
     } catch (error) {
       // If completion committed but its acknowledgement was lost, do not overwrite that receipt.
       const operation=(claim.payload as {operation:string}).operation;
-      const stale=error instanceof Error && (['Stale submission','QuickBooks inspection selection changed','QuickBooks review changed; no invoices imported','Invoice numbering changed since review','Inspect this exact invoice selection before confirming.'].includes(error.message));
+      const sqlState = (error as { code?: string; cause?: { code?: string } })?.code
+        ?? (error as { cause?: { code?: string } })?.cause?.code;
+      const rolledBackImport = operation === 'import_invoices' && (sqlState === '40001' || sqlState === '23505');
+      const stale=rolledBackImport || error instanceof Error && (['Stale submission','QuickBooks inspection selection changed','QuickBooks review changed; no invoices imported','Invoice numbering changed since review','Inspect this exact invoice selection before confirming.'].includes(error.message));
       const readOnly=/^(inspect_|debug_|preview_)/.test(operation);
       const state=stale?'stale':readOnly?'failed':'uncertain';
       await db.update(jobs).set({status:'error',updatedAt:new Date(),payloadJson:sql`${marker} || ${JSON.stringify({state})}::jsonb`}).where(owned);

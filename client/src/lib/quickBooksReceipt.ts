@@ -13,7 +13,7 @@ export const receiptScope=(org?:string|null,user?:string|null)=>org&&user?JSON.s
 export function useConfirmedImport(scope:string|null){
   const key=scope && `qb-confirmed:${scope}`;
   const [version,refresh]=useState(0);
-  const [notice,setNotice]=useState<{key:string;text:string;check:boolean;reconcile?:string}|null>(null);
+  const [notice,setNotice]=useState<{key:string;text:string;check:boolean;stale?:boolean;reconcile?:string}|null>(null);
   useEffect(()=>{
     if(!key)return;
     let review:string|null;
@@ -36,10 +36,10 @@ export function useConfirmedImport(scope:string|null){
         }
         if(body.jobId && ['completed','stale','failed','abandoned','uncertain'].includes(body.state)){
           const result=body.data;
-          const text=res.ok && body.state==='completed' && result?`Import job ${body.jobId} completed: ${result.created} created, ${result.updated} updated, ${result.skipped} skipped, ${result.failed} failed; ${result.importedOpenAr} Open A/R, ${result.importedHistorical} historical, ${result.stagedForReview??0} staged for review, ${result.excluded} excluded, ${result.numberingConflicts??0} numbering conflicts.`:body.error;
+          const text=res.ok && body.state==='completed' && result?`Import job ${body.jobId} completed: ${result.created} created, ${result.updated} updated, ${result.skipped} skipped, ${result.failed} failed; ${result.importedOpenAr} Open A/R, ${result.importedHistorical} historical, ${result.stagedForReview??0} staged for review, ${result.excluded} excluded, ${result.numberingConflicts??0} numbering conflicts.${Number.isSafeInteger(result.netArCents) ? ` Added ${(result.netArCents/100).toLocaleString('en-US',{style:'currency',currency:'USD'})} to active A/R.` : ''}`:body.error;
           if(!text)throw new Error('Missing authenticated receipt');
           const reconcile=['abandoned','uncertain'].includes(body.state);
-          setNotice({key,text,check:false,reconcile:reconcile?review:undefined});
+          setNotice({key,text,check:false,stale:body.state==='stale',reconcile:reconcile?review:undefined});
           if(!reconcile)sessionStorage.removeItem(key);
           return;
         }

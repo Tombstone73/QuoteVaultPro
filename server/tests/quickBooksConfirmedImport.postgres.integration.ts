@@ -1,75 +1,225 @@
-import { afterAll, expect, test } from '@jest/globals';
+import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
-import { eq,sql } from 'drizzle-orm';
-import { organizations,users,customers,invoices,globalVariables,accountingSyncJobs,userOrganizations } from '@shared/schema';
-import { db,pool } from '../db';
-import { inspectQBImport,importQBInvoicesByIds } from '../quickbooksService';
-import { StaffOperationRegistry } from '../operations';
-import { registerQuickBooksControls } from '../operations/quickbooks';
-import { fingerprint } from '../operations/readEvidence';
-import { makeNativeOperationCard } from '../services/assistant/execution/nativeOperationReview';
+import { spawn } from 'node:child_process';
+import { and, eq } from 'drizzle-orm';
+import express from 'express';
+import request from 'supertest';
+import { accountingSyncJobs, customers, globalVariables, invoices, oauthConnections, organizations, payments, userOrganizations, users } from '@shared/schema';
+import { db, pool } from '../db';
+import { inspectQBImport, importQBInvoicesByIds } from '../quickbooksService';
+import { registerQuickBooksRoutes } from '../routes/quickbooks.routes';
+import { registerMvpInvoicingRoutes } from '../routes/mvpInvoicing.routes';
+import { registerAccountsReceivableReportRoutes } from '../routes/accountsReceivableReport.routes';
+import { registerCustomerRelationsRoutes } from '../routes/customerRelations.routes';
+import { getCustomerStatement } from '../services/customerStatement.service';
+import { getAccountsReceivableReport } from '../services/accountsReceivableReport';
+import { encryptQuickBooksToken } from '../services/quickbooksCredentialManager';
 
-afterAll(()=>pool.end());
-test('checked source batch, numbering effects, local writes and completion receipt are indivisible',async()=>{
-  const org=randomUUID(),user=randomUUID();
-  await db.insert(organizations).values({id:org,name:'QB review fixture',slug:org});await db.insert(users).values({id:user});
-  await db.insert(customers).values({organizationId:org,companyName:'Fixture',externalAccountingId:'customer'});
-  const sources=[{Id:'42',DocNumber:'45291',CustomerRef:{value:'customer'},Balance:0,TotalAmt:200,TxnDate:'2026-01-01',CurrencyRef:{value:'USD'}}];
-  const read=async()=>structuredClone(sources),s={organizationId:org,user,ids:['42'],mode:'historical' as const,modes:{}};
-  const reviewed=await inspectQBImport(s,read);
-  expect(reviewed.rows[0]).toMatchObject({balance:0,total:200,currency:'USD',classification:'historical',ar:'historical_closed',numbering:'45291'});
-  const apply=(done:Parameters<typeof importQBInvoicesByIds>[6])=>importQBInvoicesByIds(org,s.ids,s.mode,user,{},reviewed.digest,done,read);
-  for(const change of [{TotalAmt:201},{Balance:50},{DocNumber:'45292'},{CurrencyRef:{value:'EUR'}}]){
-    const original=structuredClone(sources[0]);Object.assign(sources[0],change);
-    await expect(apply(async()=>{throw Error('unexpected write');})).rejects.toThrow('review changed');sources[0]=original;
-  }
-  await expect(apply(async()=>{throw Error('receipt unavailable');})).rejects.toThrow('receipt unavailable');
-  expect(await db.select().from(invoices).where(eq(invoices.organizationId,org))).toHaveLength(0);
-  const result=await apply(async()=>{});expect(result).toMatchObject({created:1,numberingConflicts:0,stagedForReview:0,importedHistorical:1});
-  expect((await db.select().from(invoices).where(eq(invoices.organizationId,org)))[0]).toMatchObject({total:'200.00',balanceDue:'0.00',historicalArState:'historical_closed'});
-  await expect(apply(async()=>{})).rejects.toThrow('review changed');
-  sources[0]={...sources[0],Id:'43',Balance:90};
-  const open={...s,ids:['43'],mode:'open_ar' as const};
-  const openReview=await inspectQBImport(open,read);
-  expect(openReview.rows[0]).toMatchObject({ar:'historical_review_required',numbering:expect.stringContaining('1000')});
-  await db.insert(globalVariables).values({organizationId:org,name:'next_invoice_number',value:'2050',category:'numbering'});
-  await expect(importQBInvoicesByIds(org,open.ids,open.mode,user,{},openReview.digest,async()=>{},read)).rejects.toThrow('review changed');
-  const fresh=await inspectQBImport(open,read);
-  const staged=await importQBInvoicesByIds(org,open.ids,open.mode,user,{},fresh.digest,async()=>{},read);
-  expect(staged).toMatchObject({created:1,stagedForReview:1,importedOpenAr:0});
+const org = randomUUID(), user = randomUUID(), customer = randomUUID();
+const realm = 'invoice-migration-fixture';
+const app = express();
+const prefix = '/api/integrations/quickbooks';
+const sourceInvoice = (Id: string, DocNumber: string, TotalAmt = 393.25, Balance = TotalAmt) => ({
+  Id, DocNumber, TotalAmt, Balance, TxnDate: '2026-12-01', DueDate: '2026-12-06',
+  CustomerRef: { value: 'customer-fixture' }, TxnTaxDetail: { TotalTax: 0 }, CurrencyRef: { value: 'USD' },
+});
+const primary = sourceInvoice('17186', '13214');
+const partial = { ...sourceInvoice('17187', '13215', 1000, 393.25),
+  LinkedTxn: [{ TxnType: 'Payment', TxnId: '900' }, { TxnType: 'ChargeCredit', TxnId: '901' }] };
+const closed = sourceInvoice('17188', '13216', 200, 0);
+const collision = sourceInvoice('17189', '13217');
+const staged = sourceInvoice('17190', '13218', 75);
+const conflicts = sourceInvoice('17191', '13219', 90);
+const linkedNative = sourceInvoice('17192', '13220', 30);
+const changed = sourceInvoice('17193', '13221', 100);
+const otherCompany = sourceInvoice('17194', '13222', 10);
+const browserBalanceChange = sourceInvoice('17195', '13223', 88);
+const sources = [primary, partial, closed, collision, staged, conflicts, linkedNative, changed, otherCompany, browserBalanceChange];
+let browserBalanceReads = 0;
+const saved = (id: string) => db.select().from(invoices)
+  .where(and(eq(invoices.organizationId, org), eq(invoices.qbInvoiceId, id)));
+const selection = (id: string, classification: 'open_ar' | 'historical' = 'open_ar') => ({
+  invoices: [{ qbId: id, classification }], mode: 'suggested',
+});
+const inspect = async (input: ReturnType<typeof selection>) => {
+  const response = await request(app).post(prefix + '/import/inspection').send(input).expect(200);
+  return { input, reviewJobId: response.body.jobId, reviewDigest: response.body.data.digest, review: response.body.data };
+};
+const post = (review: Awaited<ReturnType<typeof inspect>>) => request(app).post(prefix + '/import/invoices')
+  .send({ ...review.input, reviewJobId: review.reviewJobId, reviewDigest: review.reviewDigest });
+const poll = (reviewId: string) => request(app).get(prefix + '/jobs/' + reviewId + '/submission').query({ view: 'browser', by: 'review' });
+
+beforeAll(async () => {
+  jest.replaceProperty(process, 'env', {
+    ...process.env, QB_TOKEN_ENCRYPTION_KEY: 'offline-invoice-migration-fixture', QUICKBOOKS_CLIENT_ID: 'fixture-client',
+    QUICKBOOKS_CLIENT_SECRET: 'fixture-secret', QUICKBOOKS_REDIRECT_URI: 'https://fixture.invalid/qb/callback', QUICKBOOKS_ENVIRONMENT: 'sandbox',
+  });
+  jest.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const requestUrl = new URL(String(url));
+    expect(init?.method).toBe('GET');
+    expect(requestUrl.pathname).toBe('/v3/company/' + realm + '/query');
+    const query = requestUrl.searchParams.get('query') ?? '';
+    const ids = query.match(/WHERE Id IN \(([^)]+)\)/)?.[1].match(/\d+/g);
+    if (ids?.includes(browserBalanceChange.Id) && ++browserBalanceReads === 2) browserBalanceChange.Balance = 77;
+    const result = sources.filter(invoice => ids ? ids.includes(invoice.Id) : query.includes("Balance > '0'") ? invoice.Balance > 0 : true);
+    return Response.json({ QueryResponse: { Invoice: result } });
+  });
+  await db.insert(organizations).values({ id: org, name: 'Migration fixture', slug: org, settings: { timezone: 'America/Indiana/Indianapolis' } });
+  await db.insert(users).values({ id: user, role: 'admin', accountType: 'INTERNAL_USER' });
+  await db.insert(userOrganizations).values({ organizationId: org, userId: user, role: 'admin', isActive: true });
+  await db.insert(customers).values({ id: customer, organizationId: org, companyName: 'Fixture Customer', externalAccountingId: 'customer-fixture' });
+  await db.insert(oauthConnections).values({ organizationId: org, provider: 'quickbooks', companyId: realm,
+    accessToken: encryptQuickBooksToken('fixture-access'), refreshToken: encryptQuickBooksToken('fixture-refresh'),
+    expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000) });
+  await db.insert(globalVariables).values({ organizationId: org, name: 'next_invoice_number', value: '20211', category: 'numbering' });
+  app.use(express.json());
+  const pass: express.RequestHandler = (_req, _res, next) => next();
+  const auth: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, { user: { id: user, accountType: 'INTERNAL_USER', role: 'admin' }, orgRole: 'admin', organizationId: org });
+    next();
+  };
+  const guards = { isAuthenticated: auth, tenantContext: pass, isAdminOrOwner: pass, isAdmin: pass, requireOrgOwnerAdmin: pass };
+  registerQuickBooksRoutes(app, guards);
+  await registerMvpInvoicingRoutes(app, guards);
+  registerAccountsReceivableReportRoutes(app, guards);
+  registerCustomerRelationsRoutes(app, guards);
 });
 
-test('a local-only edit invalidates the whole overwrite batch; the receipt and overwrites roll back together',async()=>{
-  const org=randomUUID(),user=randomUUID(),customer=randomUUID(),other=randomUUID();
-  await db.insert(organizations).values({id:org,name:'Local overwrite fixture',slug:org});await db.insert(users).values({id:user});
-  await db.insert(customers).values([{id:customer,organizationId:org,companyName:'Mapped',externalAccountingId:'cq'},{id:other,organizationId:org,companyName:'Prior'}]);
-  const sources=['A','B'].map((Id,i)=>({Id,DocNumber:String(2001+i),CustomerRef:{value:'cq'},Balance:50,TotalAmt:200,TxnDate:'2026-01-01',CurrencyRef:{value:'USD'}}));
-  const local=await db.insert(invoices).values(sources.map((r,i)=>({organizationId:org,createdByUserId:user,customerId:other,qbInvoiceId:r.Id,externalAccountingId:r.Id,invoiceNumber:2001+i,importSource:'quickbooks',status:'paid',invoiceVersion:7,total:'150.00',tax:'3.00',amountPaid:'140.00',balanceDue:'10.00',qbImportBalanceDue:'15.00',historicalArState:'historical_closed'}))).returning();
-  const read=async()=>structuredClone(sources),s={organizationId:org,user,ids:['A','B'],mode:'auto' as const,modes:{}};
-  const review=()=>inspectQBImport(s,read),confirm=(digest:string,done:Parameters<typeof importQBInvoicesByIds>[6])=>importQBInvoicesByIds(org,s.ids,s.mode,user,{},digest,done,read);
-  const first=await review();const details=first.rows[1].warnings.join('\n');
-  for(const value of [local[1].id,other,customer,'total 150.00 -> 200.00','Paid 140.00 -> 150.00','local balance due 10.00 -> 0.00','Local invoice version 7'])expect(details).toContain(value);
-  // Confirm the real GO card preserves both full overwrite disclosures from the stored inspection.
-  process.env.QB_TOKEN_ENCRYPTION_KEY='offline-test';
-  await db.insert(userOrganizations).values({organizationId:org,userId:user,role:'admin',isActive:true});
-  const [reviewJob]=await db.insert(accountingSyncJobs).values({organizationId:org,provider:'quickbooks',resourceType:'invoices',direction:'pull',status:'synced',payloadJson:{kind:'qb_staff_v1',actor:user,operation:'inspect_import',result:{review:first},selection:fingerprint({ids:s.ids,mode:'auto',modes:{},skipped:0}),connection:fingerprint([null,null])}}).returning();
-  const registry=new StaffOperationRegistry();registerQuickBooksControls(registry,async()=>'queue_only');
-  const op='quickbooks.import_invoices',prepared=await registry.preview(op,{organizationId:org,userId:user,organizationRole:'admin',permissions:[]},{mode:'auto',quickBooksInvoiceIds:s.ids,reviewJobId:reviewJob.id,reviewDigest:first.digest});
-  expect(makeNativeOperationCard(op,prepared)).toMatchObject({plan:{snapshot:{preview:{details:{review:first}}}}});
-  const changes:Partial<typeof invoices.$inferInsert>[]=[{total:'155.00'},{subtotalCents:502},{amountPaid:'133.00'},{balanceDue:'17.00'},{qbImportBalanceDue:'18.00'},{invoiceVersion:8},{status:'billed'},{customerId:customer},{externalAccountingId:null},{historicalArState:'historical_review_required'}];
-  const current=()=>db.select().from(invoices).where(eq(invoices.organizationId,org)).orderBy(invoices.invoiceNumber);
-  for(const change of changes){
-    const prior=await review();await db.update(invoices).set(change).where(eq(invoices.id,local[1].id));const edited=await current();
-    await expect(confirm(prior.digest,async()=>{throw Error('unexpected completion');})).rejects.toThrow('review changed');
-    expect(await current()).toEqual(edited);
+afterAll(async () => { jest.restoreAllMocks(); await pool.end(); });
+
+test('posts #13214 for $393.25 through Settings and reads back the same invoice, customer balance, aging and statement', async () => {
+  const before = await request(app).get('/api/customers/' + customer + '/transactions').expect(200);
+  expect(before.body.summary.openBalance).toBe('0.00');
+  const review = await inspect(selection(primary.Id));
+  expect(review.review).toMatchObject({ netArCents: 39325, rows: [{
+    doc: '13214', numbering: '13214', customerName: 'Fixture Customer', total: 393.25, balance: 393.25, amountDueCents: 39325, action: 'post',
+  }] });
+  if (process.env.QB_AR_BROWSER_VALIDATION === '1') {
+    const listener = app.listen(0, '127.0.0.1');
+    try {
+      await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
+      const address = listener.address();
+      if (!address || typeof address === 'string') throw new Error('Disposable fixture listener missing');
+      const child = spawn(process.execPath, ['e2e/local-workspace-page-width/verify-quickbooks-open-ar.mjs', String(address.port), org, user], {
+        cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let log = '';
+      child.stdout.on('data', chunk => { log += chunk; });
+      child.stderr.on('data', chunk => { log += chunk; });
+      await new Promise<void>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', code => code === 0 ? resolve() : reject(new Error(log)));
+      });
+      console.info(log.trim());
+      expect(await saved(browserBalanceChange.Id)).toHaveLength(0);
+    } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }
+  } else {
+    await post(review).expect(200);
+    await post(review).expect(200);
+    expect((await poll(review.reviewJobId).expect(200)).body.data).toMatchObject({ created: 1, importedOpenAr: 1, netArCents: 39325 });
   }
-  const before=await current(),last=await review();
-  await expect(confirm(last.digest,async()=>{
-    // A second session cannot acquire the invoice lock before the receipt commits.
-    await expect(db.transaction(tx=>tx.execute(sql`select id from invoices where id=${local[1].id} for update nowait`))).rejects.toThrow();
-    throw Error('receipt failed');
-  })).rejects.toThrow('receipt failed');
-  expect(await current()).toEqual(before);
-  const clean=await review();expect(await confirm(clean.digest,async()=>{})).toMatchObject({updated:2,stagedForReview:2});
-  expect((await current())[1]).toMatchObject({total:'200.00',totalCents:20000,amountPaid:'150.00',balanceDue:'0.00',customerId:customer});
+
+  const rows = await saved(primary.Id);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ displayNumber: '13214', invoiceNumber: 13214, balanceDue: '393.25', total: '393.25',
+    historicalArState: 'historical_open_ar_reconciled', historicalArApprovedByUserId: user,
+    historicalArApprovalEvidence: { sourceCompanyId: realm, sourceInvoiceId: '17186', remainingCents: 39325, originalCents: 39325 } });
+  const detail = await request(app).get('/api/invoices/' + rows[0].id).expect(200);
+  expect(detail.body.data.invoice).toMatchObject({ displayNumber: '13214', displayRemainingCents: 39325 });
+  const transactions = await request(app).get('/api/customers/' + customer + '/transactions').expect(200);
+  expect(transactions.body.summary.openBalance).toBe('393.25');
+  const ar = await getAccountsReceivableReport({ organizationId: org, filters: { customerId: customer }, now: new Date('2026-12-11T17:00:00Z') });
+  expect(ar.summary.totalOutstandingCents).toBe(39325);
+  expect(ar.rows).toMatchObject([{ invoiceNumber: '13214', issueDate: '2026-12-01', dueDate: '2026-12-06', daysPastDue: 5, remainingCents: 39325 }]);
+  expect((await request(app).get('/api/customers/' + customer + '/statement').expect(200)).body.summary.outstandingBalance).toBe('393.25');
+  expect((await getCustomerStatement({ organizationId: org, customerId: customer })).openItems)
+    .toMatchObject([{ invoiceNumber: '13214', remainingCents: 39325 }]);
+  const again = await inspect(selection(primary.Id));
+  expect(again.review).toMatchObject({ netArCents: 0, rows: [{ action: 'skip' }] });
+  await post(again).expect(200);
+  expect((await saved(primary.Id))).toHaveLength(1);
+  expect((await request(app).get('/api/customers/' + customer + '/transactions').expect(200)).body.summary.openBalance).toBe('393.25');
+  expect(await db.select().from(payments).where(eq(payments.organizationId, org))).toHaveLength(0);
+  const jobs = await db.select().from(accountingSyncJobs).where(eq(accountingSyncJobs.organizationId, org));
+  expect(jobs.every(job => job.direction === 'pull')).toBe(true);
+  expect((await db.select().from(globalVariables).where(and(eq(globalVariables.organizationId, org), eq(globalVariables.name, 'next_invoice_number'))))[0].value).toBe('20211');
+}, 150_000);
+
+test('keeps the original face value, carries only the balance, and keeps source settlement separate from PH payments', async () => {
+  const review = await inspect(selection(partial.Id));
+  expect(review.review).toMatchObject({ netArCents: 39325, rows: [{ total: 1000, amountDueCents: 39325 }] });
+  await post(review).expect(200);
+  const [invoice] = await saved(partial.Id);
+  expect(invoice).toMatchObject({ total: '1000.00', balanceDue: '393.25', amountPaid: '0.00',
+    historicalArApprovalEvidence: { settledInSourceCents: 60675, linkedTransactions: [{ id: '900', type: 'Payment' }, { id: '901', type: 'ChargeCredit' }] } });
+  const detail = await request(app).get('/api/invoices/' + invoice.id).expect(200);
+  expect(detail.body.data.invoice).toMatchObject({ displayPaidCents: 0, displayRemainingCents: 39325, sourceSettlementCents: 60675 });
+  expect((await db.select().from(payments).where(eq(payments.invoiceId, invoice.id)))).toHaveLength(0);
+});
+
+test('imports paid history at zero and identifies a number collision before posting', async () => {
+  const historical = await inspect(selection(closed.Id, 'historical'));
+  expect(historical.review).toMatchObject({ netArCents: 0, rows: [{ amountDueCents: 0, action: 'historical' }] });
+  await post(historical).expect(200);
+  expect((await saved(closed.Id))[0]).toMatchObject({ displayNumber: '13216', balanceDue: '0.00', historicalArState: 'historical_closed' });
+  await db.insert(invoices).values({ organizationId: org, createdByUserId: user, customerId: customer, invoiceNumber: 13217, displayNumber: 'INV-13217' });
+  const blocked = await inspect(selection(collision.Id));
+  expect(blocked.review).toMatchObject({ netArCents: 0, rows: [{ action: 'skip', warnings: [expect.stringContaining('number collision')] }] });
+  await post(blocked).expect(200);
+  expect(await saved(collision.Id)).toHaveLength(0);
+});
+
+async function stage(invoice: typeof primary, evidence: Record<string, unknown> | null = null) {
+  return (await db.insert(invoices).values({ organizationId: org, createdByUserId: user, customerId: customer,
+    invoiceNumber: Number(invoice.DocNumber) + 10000, displayNumber: 'INV-' + (Number(invoice.DocNumber) + 10000),
+    status: 'billed', importSource: 'quickbooks', qbInvoiceId: invoice.Id, externalAccountingId: invoice.Id, qbDocNumber: invoice.DocNumber,
+    issueDate: new Date(invoice.TxnDate), dueDate: new Date(invoice.DueDate), total: invoice.TotalAmt.toFixed(2), tax: '0.00',
+    balanceDue: '0.00', qbImportBalanceDue: invoice.Balance.toFixed(2), historicalArState: 'historical_review_required',
+    historicalArApprovalEvidence: evidence, amountPaid: '0.00', importedAt: new Date(),
+  }).returning())[0];
+}
+
+test('offers zero-balance staged imports, activates one in place, and excludes native, wrong-company and locally paid invoices', async () => {
+  const legacy = await stage(staged);
+  const paymentConflict = await stage(conflicts);
+  await stage(otherCompany, { sourceCompanyId: 'different-company' });
+  await db.insert(invoices).values({ organizationId: org, createdByUserId: user, customerId: customer,
+    invoiceNumber: 13220, qbInvoiceId: linkedNative.Id, balanceDue: '30.00', total: '30.00' });
+  await db.insert(payments).values({ organizationId: org, invoiceId: paymentConflict.id, provider: 'manual', method: 'check',
+    status: 'succeeded', amount: '20.00', amountCents: 2000, paidAt: new Date() });
+  const preview = await request(app).get(prefix + '/import-preview/invoices').query({ scope: 'open_ar' }).expect(200);
+  expect(preview.body.data.rows).toContainEqual(expect.objectContaining({ qbInvoiceId: staged.Id, stagedForArReview: true, localInvoiceId: legacy.id }));
+  expect(preview.body.data.rows).not.toContainEqual(expect.objectContaining({ qbInvoiceId: linkedNative.Id }));
+  const review = await inspect(selection(staged.Id));
+  expect(review.review).toMatchObject({ netArCents: 7500, rows: [{ action: 'activate', numbering: '13218' }] });
+  await post(review).expect(200);
+  expect((await saved(staged.Id))).toMatchObject([{ id: legacy.id, displayNumber: '13218', balanceDue: '75.00' }]);
+  for (const [item, warning] of [[conflicts, 'payment or credit activity'], [linkedNative, 'native PH invoice'], [otherCompany, 'different QuickBooks company']] as const) {
+    const blocked = await inspect(selection(item.Id));
+    expect(blocked.review).toMatchObject({ netArCents: 0, rows: [{ action: 'skip', warnings: [expect.stringContaining(warning)] }] });
+    await post(blocked).expect(200);
+  }
+  expect((await saved(conflicts.Id))[0]).toMatchObject({ id: paymentConflict.id, balanceDue: '0.00' });
+  expect((await db.select().from(payments).where(eq(payments.invoiceId, paymentConflict.id)))[0].amountCents).toBe(2000);
+});
+
+test('amount changes require a fresh reviewed posting and a completion failure rolls it back', async () => {
+  const prior = await inspect(selection(changed.Id));
+  changed.Balance = 81.25;
+  const stale = await post(prior);
+  expect([200, 202, 409]).toContain(stale.status);
+  expect((await poll(prior.reviewJobId).expect(409)).body.state).toBe('stale');
+  expect(await saved(changed.Id)).toHaveLength(0);
+  const fresh = await inspect(selection(changed.Id));
+  expect(fresh.review).toMatchObject({ netArCents: 8125, rows: [{ total: 100, balance: 81.25, amountDueCents: 8125 }] });
+  const selected = { organizationId: org, user, ids: [changed.Id], mode: 'open_ar' as const, modes: {} };
+  const read = async () => ({ companyId: realm, invoices: [changed] });
+  const checked = await inspectQBImport(selected, read);
+  await expect(importQBInvoicesByIds(org, selected.ids, selected.mode, user, {}, checked.digest, async () => {
+    throw new Error('receipt failed');
+  }, read)).rejects.toThrow('receipt failed');
+  expect(await saved(changed.Id)).toHaveLength(0);
+  const competing = await inspect(selection(changed.Id));
+  await Promise.all([post(fresh), post(competing)]);
+  expect(await saved(changed.Id)).toMatchObject([{ balanceDue: '81.25' }]);
 });

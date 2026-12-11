@@ -10,7 +10,7 @@ export type CustomerStatement = {
   organization: { companyName: string; email: string | null; phone: string | null; address: string | null };
   customer: { id: string; companyName: string; email: string | null; phone: string | null; billingAddress: string | null };
   summary: { outstandingCents: number; unappliedCreditCents: number; amountDueCents: number; agingCents: { current: number; oneToThirty: number; thirtyOneToSixty: number; sixtyOneToNinety: number; ninetyPlus: number; noDueDate: number } };
-  openItems: Array<{ invoiceId: string; invoiceNumber: string; issueDate: string | null; dueDate: string | null; poNumber: string | null; orderNumber: string | null; originalCents: number; paidCents: number; remainingCents: number; agingBucket: string }>;
+  openItems: Array<{ invoiceId: string; invoiceNumber: string; issueDate: string | null; dueDate: string | null; poNumber: string | null; orderNumber: string | null; originalCents: number; paidCents: number; sourceSettlementCents?: number; remainingCents: number; agingBucket: string }>;
   recentPayments: Array<{ id: string; invoiceId: string; amountCents: number; paidAt: string | null; method: string | null }>;
   unappliedCredits: Array<{ id: string; amountCents: number; sourceType: string; createdAt: string; reference: string | null; reason: string | null }>;
 };
@@ -68,7 +68,8 @@ export async function getCustomerStatement(input: { organizationId: string; cust
       amountDueCents: Math.max(0, outstandingCents - unappliedCreditCents),
       agingCents: { current: aging.current, oneToThirty: aging["1-30"], thirtyOneToSixty: aging["31-60"], sixtyOneToNinety: aging["61-90"], ninetyPlus: aging["90+"], noDueDate: aging.no_due_date },
     },
-    openItems: ar.rows.map((row) => ({ invoiceId: row.id, invoiceNumber: row.invoiceNumber, issueDate: row.issueDate, dueDate: row.dueDate, poNumber: row.purchaseOrderNumber, orderNumber: row.orderNumber, originalCents: row.totalCents, paidCents: row.paidCents, remainingCents: row.remainingCents, agingBucket: row.agingBucket })),
+    openItems: ar.rows.map((row) => ({ invoiceId: row.id, invoiceNumber: row.invoiceNumber, issueDate: row.issueDate, dueDate: row.dueDate, poNumber: row.purchaseOrderNumber, orderNumber: row.orderNumber, originalCents: row.totalCents, paidCents: row.paidCents, ...(row.sourceSettlementCents ? { sourceSettlementCents: row.sourceSettlementCents } : {}),
+      remainingCents: row.remainingCents, agingBucket: row.agingBucket })),
     recentPayments: relevantPayments.map((payment) => ({ id: payment.id, invoiceId: payment.invoiceId, amountCents: Number(payment.amountCents || 0), paidAt: (payment.paidAt || payment.appliedAt)?.toISOString?.() || null, method: payment.method || null })),
     unappliedCredits: activeCredits.map((credit: any) => ({ id: credit.id, amountCents: Number(credit.remainingCents || 0), sourceType: credit.sourceType, createdAt: credit.createdAt.toISOString(), reference: credit.reference || null, reason: credit.reason || null })),
   };

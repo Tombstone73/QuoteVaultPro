@@ -4,13 +4,13 @@ import { expect, test } from '@jest/globals';
 
 const source = (relativePath: string) => fs.readFileSync(path.join(process.cwd(), relativePath), 'utf8');
 
-test('historical QuickBooks imports use the source DocNumber and bypass native allocation', () => {
+test('reviewed QuickBooks imports use the source DocNumber and bypass native allocation', () => {
   const quickBooksImport = source('server/quickbooksService.ts');
 
   expect(quickBooksImport).toContain('resolveHistoricalQuickBooksInvoiceNumber(qbInvoice.DocNumber)');
   expect(quickBooksImport).toContain('findHistoricalQuickBooksInvoiceNumberConflicts');
-  expect(quickBooksImport).toContain('Historical QuickBooks invoices retain their source DocNumber');
-  expect(quickBooksImport).not.toMatch(/isHistorical[\s\S]{0,350}generateNextInvoiceNumber\(organizationId\)/);
+  expect(quickBooksImport).toContain('displayNumber: identity.displayNumber, numberCore: identity.numberCore');
+  expect(quickBooksImport).not.toContain('generateNextInvoiceNumber');
 });
 
 test('the controlled backfill is dry-run first and does not change native counters', () => {

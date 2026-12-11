@@ -42,8 +42,8 @@ export async function inspectImport(org:string,user:string,input:z.infer<typeof 
   return result({review},{success:true,data:review});
 }
 export function importResult(data:qb.QBInvoiceImportResult){
-  const {created,updated,skipped,excluded,failed,importedOpenAr,importedHistorical,stagedForReview,numberingConflicts}=data;
-  return result({created,updated,skipped,excluded,failed,importedOpenAr,importedHistorical,stagedForReview,numberingConflicts},{success:true,data});
+  const {created,updated,skipped,excluded,failed,importedOpenAr,importedHistorical,stagedForReview,numberingConflicts,netArCents}=data;
+  return result({created,updated,skipped,excluded,failed,importedOpenAr,importedHistorical,stagedForReview,numberingConflicts,netArCents},{success:true,data});
 }
 export async function importInvoices(org:string,user:string,input:z.infer<typeof confirmedImportInput>,complete:Parameters<typeof qb.importQBInvoicesByIds>[6]){
   const {ids,mode,modes,skipped:skipCount}=resolveInvoiceImport(input);
