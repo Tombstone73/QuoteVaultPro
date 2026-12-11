@@ -78,6 +78,8 @@ export interface OrgPreferences {
 
   fulfillment?: {
     pickupRetentionDaysAfterPickedUp?: number;
+    prefillPackageOne?: boolean;
+    autoConfirmLabelPurchases?: boolean;
     verificationPolicy?: "strict_separate_verification" | "packing_completes_fulfillment";
   };
 

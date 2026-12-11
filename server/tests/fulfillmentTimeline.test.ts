@@ -45,11 +45,13 @@ describe('canonical fulfillment events in the existing Order timeline', () => {
     datasets.set(schema.shipmentOrders, [{ shipmentId: 'combined-shipment' }]);
     datasets.set(schema.shipments, [
       { id: 'combined-shipment', orderId: 'primary-order', status: 'SHIPPED', shippedAt: new Date('2026-10-01T12:00:00Z'), createdByUserId: null, trackingNumber: null },
-      { id: 'draft-shipment', orderId: 'secondary-order', status: 'DRAFT', shippedAt: null, createdByUserId: null },
+      { id: 'draft-shipment', orderId: 'secondary-order', status: 'DRAFT', shippedAt: new Date('2026-10-01T12:00:00Z'), createdByUserId: null },
       { id: 'void-shipment', orderId: 'secondary-order', status: 'VOIDED', shippedAt: null, createdByUserId: null },
     ]);
     datasets.set(schema.fulfillmentEvents, [
       { id: 'ship-event', entityType: 'SHIPMENT', entityId: 'combined-shipment', eventType: 'SHIPMENT_SHIPPED', actorUserId: 'shipping-actor', createdAt: new Date('2026-10-01T12:00:00Z'), payloadJson: { itemCount: 2 } },
+      { id: 'label-event', entityType: 'SHIPMENT', entityId: 'draft-shipment', eventType: 'SHIPMENT_UPDATED', actorUserId: 'shipping-actor', createdAt: new Date('2026-10-01T11:00:00Z'), payloadJson: { action: 'ups_label_purchased' } },
+      { id: 'tracking-event', entityType: 'SHIPMENT', entityId: 'draft-shipment', eventType: 'SHIPMENT_UPDATED', actorUserId: 'shipping-actor', createdAt: new Date('2026-10-01T10:00:00Z'), payloadJson: { action: 'manual_package_tracking_changed' } },
       { id: 'admin-event', entityType: 'ORDER', entityId: 'secondary-order', eventType: 'ADMINISTRATIVE_FULFILLMENT_REOPENED', actorUserId: null, createdAt: new Date('2026-10-01T13:00:00Z'), payloadJson: { method: 'ship', reason: 'Correct allocation', items: [{ orderLineItemId: 'line-one', quantity: 1 }] } },
       { id: 'other-reversal', entityType: 'SHIPMENT', entityId: 'combined-shipment', eventType: 'SHIPMENT_REVERSED', actorUserId: null, createdAt: new Date(), payloadJson: { orderId: 'primary-order' } },
     ]);
@@ -60,7 +62,9 @@ describe('canonical fulfillment events in the existing Order timeline', () => {
     expect(result.success).toBe(true);
     const shipped = result.data.filter((event: any) => event.eventType === 'SHIPMENT_SHIPPED' || event.eventType === 'shipped');
     expect(shipped).toHaveLength(1);
-    expect(shipped[0].actorUserId).toBe('shipping-actor');
+    expect(shipped[0]).toMatchObject({ actorUserId: 'shipping-actor', message: 'Shipment marked as shipped' });
+    expect(result.data.find((event: any) => event.id === 'fulfillment_event:label-event').message).toBe('UPS label purchased');
+    expect(result.data.find((event: any) => event.id === 'fulfillment_event:tracking-event').message).toBe('Manual package tracking updated');
     expect(result.data.find((event: any) => event.id === 'fulfillment_event:admin-event').metadata.payload.reason).toBe('Correct allocation');
     expect(result.data.some((event: any) => event.id === 'fulfillment_event:other-reversal')).toBe(false);
     expect(result.data.some((event: any) => event.id === 'shipment_shipped:draft-shipment' || event.id === 'shipment_shipped:void-shipment')).toBe(false);

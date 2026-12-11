@@ -36,7 +36,7 @@ export const detail = defineStaffRead({ ...scoped, id: 'fulfillment.order_detail
   transports: [{ method: 'GET', path: '/api/fulfillment/orders/:orderId' }], input: z.object({ orderId: fulfillmentOrderIdSchema }).strict(),
   async read(actor, { orderId }) {
     const data = await fulfillment.getOrderDetail(actor.organizationId, orderId, actor.organizationRole);
-    const tracking = await loadOrderTrackingSummaries(actor.organizationId, [orderId]);
+    const tracking = await loadOrderTrackingSummaries(actor.organizationId, [orderId], db, true);
     return { ...data, shipmentTracking: tracking.get(orderId) ?? null };
   } });
 
@@ -123,7 +123,7 @@ export const createDraft = defineStaffProtected({ ...scoped, id: 'fulfillment.cr
   async preview(actor, input, tx) {
     const details = await (tx ? fulfillment.inTransaction(tx) : fulfillment).previewShipmentDraft(actor.organizationId, input);
     return { revision: revision(details), summary: `Create shipment draft for ${details.orderIds.length} order(s) with one package`, details };
-  }, execute: (actor, input, tx) => fulfillment.inTransaction(tx).createShipment(actor.organizationId, { ...input, allocateReady: true, actorUserId: actor.userId }) });
+  }, execute: (actor, input, tx) => fulfillment.inTransaction(tx).createShipment(actor.organizationId, { ...input, initializePackage: true, actorUserId: actor.userId }) });
 
 export function registerFulfillmentOperations(registry: StaffOperationRegistry) {
   for (const op of [billingReconcile,readyByOrder,readyByTicket,repack,productionOptions, productionOverride, completeProduction, methodChange, pickupCorrection, customerTarget, customerAddress]) registry.register(op);

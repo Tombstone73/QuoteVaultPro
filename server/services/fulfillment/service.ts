@@ -14,7 +14,7 @@ import { isCanceledOrder } from '@shared/operationalState';
 import { isFulfillmentQueueEligibleOrder } from './eligibility';
 import { BillingInvoiceAutomationService, billingInvoiceAutomationService, type BillingInvoiceAutomationResult } from '../billingInvoiceAutomation';
 import { reconcileOrderAutoCloseFailSoft } from '../orderAutoCloseService';
-import { fulfillmentPackingModeFromSettings, fulfillmentVerificationPolicyFromSettings, shipmentDateValue, type FulfillmentPackingMode, type FulfillmentVerificationPolicy } from '@shared/fulfillmentVerification';
+import { fulfillmentShippingPreferences, fulfillmentPackingModeFromSettings, fulfillmentVerificationPolicyFromSettings, shipmentDateValue, type FulfillmentVerificationPolicy } from '@shared/fulfillmentVerification';
 import { effectiveOrderFulfillmentMethod, type CanonicalOrderFulfillmentMethod } from '@shared/orderFulfillmentMethod';
 import { planFulfillmentMethodChange } from './methodChangePolicy';
 import { canonicalOrderOperations } from '../orders/canonicalOrderOperations';
@@ -726,28 +726,33 @@ export class FulfillmentService {
 
   async previewShipmentDraft(orgId: string, payload: { scope: 'SINGLE_ORDER' | 'MULTI_ORDER'; orderIds: string[]; primaryOrderId?: string }) {
     const { normalizedOrderIds, primaryOrderId, ordersForValidation, lineEligibility } = await this.shipmentDraftTargets(orgId, payload);
-    const reserved = await this.shipmentRepo.listDraftReservationQuantities(orgId, lineEligibility.map(line => line.id));
+    const { prefillPackageOne } = await this.getShippingPreferences(orgId);
+    const reserved = prefillPackageOne
+      ? await this.shipmentRepo.listDraftReservationQuantities(orgId, lineEligibility.map(line => line.id))
+      : new Map<string, number>();
     const carrier = inheritedShipmentCarrier(ordersForValidation.map(order => effectiveOrderFulfillmentMethod(order.shippingMethod) === 'ship' ? order.carrier : null));
     return { scope: payload.scope, primaryOrderId, orderIds: normalizedOrderIds, initialPackages: 1, ...carrier,
       shippingContext: await resolveShipmentShippingContext(orgId, normalizedOrderIds, this.dbInstance),
-      allocations: remainingPackageAllocations(lineEligibility, reserved) };
+      allocations: prefillPackageOne ? remainingPackageAllocations(lineEligibility, reserved) : [] };
   }
 
   async createShipment(orgId: string, payload: {
-    scope: 'SINGLE_ORDER' | 'MULTI_ORDER'; orderIds: string[]; primaryOrderId?: string; actorUserId?: string | null; allocateReady?: boolean;
+    scope: 'SINGLE_ORDER' | 'MULTI_ORDER'; orderIds: string[]; primaryOrderId?: string; actorUserId?: string | null; allocateReady?: boolean; initializePackage?: boolean;
   }) {
     const { normalizedOrderIds, primaryOrderId } = await this.shipmentDraftTargets(orgId, payload);
 
-    const allocateReady = payload.allocateReady || await this.getPackingMode(orgId) === 'simple_verified_packing';
+    const preferences = await this.getShippingPreferences(orgId);
+    const allocateReady = payload.allocateReady ?? (payload.initializePackage
+      ? preferences.prefillPackageOne : preferences.packingMode === 'simple_verified_packing');
     const shipment = await this.dbInstance.transaction(async transaction => {
       const tx = transaction as unknown as typeof db;
       const created = await this.shipmentRepo.createDraftShipment(orgId, {
         scope: payload.scope, orderIds: normalizedOrderIds, primaryOrderId, createdByUserId: payload.actorUserId,
         autoInitializeAllocations: allocateReady,
       }, tx);
-      if (allocateReady) {
+      if (allocateReady || payload.initializePackage) {
         const box = await this.shipmentRepo.createShipmentPackage(orgId, created.id, {}, tx);
-        await this.shipmentRepo.allocateRemainingToPackage(orgId, created.id, box.id, tx);
+        if (allocateReady) await this.shipmentRepo.allocateRemainingToPackage(orgId, created.id, box.id, tx);
       }
       return created;
     });
@@ -786,16 +791,17 @@ export class FulfillmentService {
       remainingQuantity: line.projection.remainingQuantity,
       reservedHere: thisDraft.get(line.id) ?? 0,
       reservedElsewhere: otherDrafts.get(line.id) ?? 0 }));
-    const [tracking, reversal] = await Promise.all([
-      loadShipmentTrackingSources(orgId, [shipmentId], this.dbInstance),
+    const [tracking, reversal, shippingPreferences] = await Promise.all([
+      loadShipmentTrackingSources(orgId, [shipmentId], this.dbInstance, true),
       shipment.repackSourceId || (shipment.status === 'VOIDED' && shipment.shippedAt)
         ? readRepackLink(this.dbInstance, orgId, shipmentId) : Promise.resolve(null),
+      this.getShippingPreferences(orgId),
     ]);
     const canInitializeAllocations = shipment.status === 'DRAFT' && shipment.items.length === 0 &&
       shipment.packages.length === 1 && !shipment.repackSourceId &&
       Boolean(await this.shipmentRepo.getPendingInitialPackage(orgId, shipmentId));
     return { ...shipment, shippingContext, orderingCustomer, lineAvailability, trackingPackages: tracking[0]?.trackingPackages ?? [], reversal,
-      canInitializeAllocations, packingMode: await this.getPackingMode(orgId), boxCount: shipment.packages.length };
+      canInitializeAllocations, labelState: tracking[0]?.labelState ?? null, autoConfirmLabelPurchases: shippingPreferences.autoConfirmLabelPurchases, packingMode: shippingPreferences.packingMode, boxCount: shipment.packages.length };
   }
 
   async savePackageTracking(orgId: string, shipmentId: string, input: {
@@ -1029,10 +1035,11 @@ export class FulfillmentService {
     return fulfillmentVerificationPolicyFromSettings(organization?.settings);
   }
 
-  private async getPackingMode(orgId: string): Promise<FulfillmentPackingMode> {
+  private async getShippingPreferences(orgId: string) {
     const [organization] = await this.dbInstance.select({ settings: organizations.settings })
       .from(organizations).where(eq(organizations.id, orgId)).limit(1);
-    return fulfillmentPackingModeFromSettings(organization?.settings);
+    return { ...fulfillmentShippingPreferences(organization?.settings),
+      packingMode: fulfillmentPackingModeFromSettings(organization?.settings) };
   }
 
   private async assertExplicitAllocationsEligible(orgId: string, items: Array<{ orderId: string; orderLineItemId: string; quantity: number }>) {
@@ -1193,7 +1200,7 @@ export class FulfillmentService {
       minimum: plan.minimumVerified, maximum: plan.maxVerifiable };
   }
 
-  async markShipmentShipped(orgId: string, shipmentId: string, actorUserId?: string | null, options: { suppressBillingAutomation?: boolean; clientRequestId?: string; requireProductionComplete?: boolean; expectedUpdatedAt?: string } = {}) {
+  async markShipmentShipped(orgId: string, shipmentId: string, actorUserId?: string | null, options: { suppressBillingAutomation?: boolean; clientRequestId?: string; requireProductionComplete?: boolean; expectedUpdatedAt?: string; confirmingUpsPurchaseId?: string } = {}) {
     const existing = await this.shipmentRepo.getShipmentById(orgId, shipmentId);
     if (!existing) {
       throw new FulfillmentHttpError(404, 'Shipment not found', 'NOT_FOUND');
@@ -1217,7 +1224,7 @@ export class FulfillmentService {
       orderLineItemId: String(item.orderLineItemId),
       quantity: Number(item.quantity || 0),
     })));
-    const result = options.clientRequestId || options.requireProductionComplete || options.expectedUpdatedAt
+    const result = options.clientRequestId || options.requireProductionComplete || options.expectedUpdatedAt || options.confirmingUpsPurchaseId
       ? await this.shipmentRepo.markShipped(orgId, shipmentId, actorUserId, options)
       : await this.shipmentRepo.markShipped(orgId, shipmentId, actorUserId);
 

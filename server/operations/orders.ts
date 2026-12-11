@@ -113,7 +113,7 @@ export const orderDetail = defineStaffRead({ ...staff, id: 'orders.detail', desc
     const billing = await readOrderBillingDecision({ organizationId, orderId });
     const detail = { ...order, billingStatus: billing?.target ?? order.billingStatus };
     if(view==='summary')return {id:order.id,orderNumber,state:order.state,statusPillValue:order.statusPillValue,customerId:order.customerId,dueDate:order.dueDate,billingStatus:detail.billingStatus,total:order.total,sourceLink};
-    return projectStaffOrder((await projectOrderShipmentTracking(organizationId, await projectOrderCreditHolds(organizationId, [detail])))[0]);
+    return projectStaffOrder((await projectOrderShipmentTracking(organizationId, await projectOrderCreditHolds(organizationId, [detail]), true))[0]);
   },
   sourceLinks:(data,i)=>i.view?[(data as {sourceLink:{entityId:string;label:string;href:string}}).sourceLink]:[],
 });

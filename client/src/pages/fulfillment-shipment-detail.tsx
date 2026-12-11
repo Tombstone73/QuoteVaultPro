@@ -44,6 +44,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   getOrderDetails,
+  invalidateFulfillment,
   getCurrentOrderDestination,
   getFulfillmentOrderDetail,
   apiCall,
@@ -88,7 +89,7 @@ type UpsCustomerCharge = { orderId: string; orderNumber: string | null; shipping
   shippingChargeRateServiceCode: string | null; shippingChargeRateOptionId: string | null; updatedAt: string;
   billingStatus: 'pending' | 'invoiced' | 'no_charge' | 'review';
   billedInvoice: { id: string; displayNumber: string | null; invoiceNumber: number } | null };
-type UpsLabelHistory = Omit<HistoricalUpsPurchase, 'labels'> & { packageIds?: string[] | null; environment: 'unknown' | 'test' | 'live'; serviceName: string; estimateCents: number;
+type UpsLabelHistory = Omit<HistoricalUpsPurchase, 'labels'> & { packageIds?: string[] | null; autoConfirmShipment?: boolean; environment: 'unknown' | 'test' | 'live'; serviceName: string; estimateCents: number;
   estimateCurrency: string; carrierCostCents: number | null; carrierCurrency: string | null; transportationPayer?: UpsPayerEvidence;
   providerShipmentId: string | null; purchasedAt: string | null; errorCode: string | null;
   rejection?: UpsPurchaseRejection | null;
@@ -266,7 +267,7 @@ function ShipmentEditor({
   onMutationComplete,
 }: ShipmentEditorProps) {
   const { toast } = useToast();
-  const { guardedNavigate: navigate } = useNavigationGuard();
+  const { guardedNavigate: navigate, registerGuard, notifyGuardChanged } = useNavigationGuard();
   const shipmentId = embeddedShipmentId;
   const location = useLocation();
 
@@ -843,9 +844,12 @@ function ShipmentEditor({
   );
   const hasAllocationChanges = !!shipment && (allocationKey(draftShipmentItems) !== allocationKey(shipment.items) ||
     (shipment.canInitializeAllocations === true && Object.values(allocationInputByLineItemId).includes('0')));
-  const initializeAllocations = shipment?.canInitializeAllocations === true && !hasAllocationChanges &&
+  const [fillPackageOne, setFillPackageOne] = useState(false);
+  useEffect(() => setFillPackageOne(false), [shipmentId]);
+  const canFillPackageOne = shipment?.canInitializeAllocations === true && !hasAllocationChanges &&
     Array.from(availabilityByLineItemId.values()).some(line =>
       Math.min(line.readyQuantity, line.remainingQuantity) > line.reservedElsewhere);
+  const initializeAllocations = fillPackageOne && canFillPackageOne;
   const hasUnsavedChanges = shipment?.status === "DRAFT" && (
     Object.values(allocationInputByLineItemId).some(value => value === '') ||
     Object.values(splitQuantityInputs).some(value => value === '') ||
@@ -1135,6 +1139,15 @@ function ShipmentEditor({
     }
   };
 
+  const isDraft = shipment?.status === 'DRAFT';
+  const autoConfirmLabel = shipment?.autoConfirmLabelPurchases === true && upsEnvironment === 'live';
+  const needsShipmentConfirmation = isDraft && (shipment.labelState === 'needs_confirmation' ||
+    upsActivePurchase?.autoConfirmShipment === true && upsActivePurchase.status === 'PURCHASED');
+  const emptyBoxes = shipment?.packages.filter(pkg => !draftShipmentItems.some(item => item.packageId === pkg.id && item.quantity > 0)) ?? [];
+  if (autoConfirmLabel && emptyBoxes.length > 0) purchaseBlockers.push({
+    key: 'empty-boxes', text: "Pack quantities in every box before buying labels, or remove unused boxes.",
+  });
+
   const buySelectedUpsLabel = async () => {
     if (!upsCarrierPermitted || !shipmentId || !upsQuoteId || !selectedUpsOptionId || purchaseBlockers.length || upsPurchaseInFlight.current || billingInFlight.current) return;
     let customerCharge = editedChargeReady && chargeCents !== null && editableCustomerCharge
@@ -1190,12 +1203,14 @@ function ShipmentEditor({
       setUpsActionPending(true); setUpsActionError(null); setUpsActionMessage(null);
       try {
         const purchased = await apiCall<{ environment: 'test' | 'live'; carrierCostCents: number; transportationPayer?: UpsPayerEvidence;
-          carrierCurrency: string; mappingRequired: boolean; labels: Array<{ trackingNumber: string }> }>(
+          carrierCurrency: string; shipmentConfirmation?: "manual" | "mapping_required" | "needs_confirmation" | "shipped"; mappingRequired: boolean; labels: Array<{ trackingNumber: string }> }>(
           `/api/fulfillment/shipments/${shipmentId}/ups-labels/purchase`,
-          { method: 'POST', body: JSON.stringify({ quoteId: purchaseQuoteId, optionId: purchaseOptionId, customerCharge }) });
+          { method: 'POST', body: JSON.stringify({ quoteId: purchaseQuoteId, optionId: purchaseOptionId, customerCharge, markShipped: shipment?.autoConfirmLabelPurchases === undefined ? undefined : autoConfirmLabel }) });
         const refreshed = await shipmentQuery.refetch();
         acceptCarrierReadback(refreshed.data);
         await reloadUpsState(shipmentId);
+        invalidateFulfillment?.(queryClient);
+        await onMutationComplete?.();
         setCustomerChargeInput(null);
         const paidByCustomer = purchased.transportationPayer && purchased.transportationPayer.mode !== 'company';
         const billing = paidByCustomer ? 'UPS transportation billed to the customer account'
@@ -1204,6 +1219,8 @@ function ShipmentEditor({
           ? `UPS recorded ${purchased.labels.length} package labels. ${billing}. Match each label to its physical box before printing or dispatch. Do not buy again.`
           : purchased.environment === 'test'
           ? `Test label created. This sample label and tracking cannot be used for shipping. ${paidByCustomer ? "Customer account billing was simulated." : `UPS sandbox amount: ${purchased.carrierCurrency} ${(purchased.carrierCostCents / 100).toFixed(2)}.`}`
+          : purchased.shipmentConfirmation === 'shipped' ? "UPS label purchased and shipment marked shipped."
+          : purchased.shipmentConfirmation === 'needs_confirmation' ? "UPS label saved. Use Finish shipment to confirm the packed quantities."
           : `UPS live label purchased. ${billing}. Shipment remains DRAFT until marked shipped.`);
       } catch (error) {
         const failure = toFulfillmentError(error);
@@ -1308,7 +1325,11 @@ function ShipmentEditor({
       setUpsLabelHistory(history);
       acceptCarrierReadback(refreshed.data);
       setBoxByUpsLabelId({}); setBoxMappingConfirmed(false);
-      setUpsActionMessage('Every UPS label is saved against its verified box. The shipment remains DRAFT until marked shipped.');
+      invalidateFulfillment?.(queryClient);
+      await onMutationComplete?.();
+      setUpsActionMessage(refreshed.data.status === 'SHIPPED' ? 'Labels matched and shipment marked shipped.'
+        : purchase.autoConfirmShipment ? 'Labels matched. Use Finish shipment to confirm the packed quantities.'
+        : 'Every UPS label is saved against its verified box. The shipment remains DRAFT until marked shipped.');
     } catch (error) { setUpsActionError(toFulfillmentError(error).message); }
     finally { setUpsActionPending(false); }
   };
@@ -1578,27 +1599,59 @@ function ShipmentEditor({
       packageId: nextPackage.id, quantity: unallocated }]);
   };
 
-  const handleMarkShipped = async () => {
-    if (!shipmentId || !shipment || markShippedDisabled || dispatchInFlight.current) return;
+  const handleMarkShipped = async (forDeparture = false) => {
+    if (!shipmentId || !shipment || markShippedDisabled || dispatchInFlight.current || (needsShipmentConfirmation && !upsStateLoaded)) {
+      if (forDeparture) throw new Error("Review the shipment's packing and tracking before confirming it.");
+      return;
+    }
     dispatchInFlight.current = true;
     setDispatchPending(true);
     try {
-      if (!await flushDraft(true) || !mounted.current) return;
+      if (!await flushDraft(true) || !mounted.current) {
+        if (forDeparture) throw new Error("Save the draft before confirming the shipment.");
+        return;
+      }
       setLastError(null);
       const response = await markShipped.mutateAsync();
       setLastResponse(response);
       toast({ title: "Shipment marked shipped", description: `${shipment.shipmentReference || "Shipment"} is now SHIPPED` });
-      await shipmentQuery.refetch();
+      const refreshed = await shipmentQuery.refetch();
+      if (forDeparture && refreshed.data?.status !== "SHIPPED") throw new Error("Reload to verify the saved shipment before leaving.");
+      if (refreshed.data?.status === "SHIPPED") departureAction.current.active = false;
       await onMutationComplete?.();
     } catch (error) {
       const parsed = toFulfillmentError(error);
       setLastError({ code: parsed.code, message: parsed.message });
       toast({ title: "Mark shipped failed", description: parsed.message, variant: "destructive" });
+      if (forDeparture) throw new Error(parsed.message);
     } finally {
       dispatchInFlight.current = false;
       if (mounted.current) setDispatchPending(false);
     }
   };
+
+  const hasPurchasedLiveLabel = upsActivePurchase?.status === 'PURCHASED' && upsActivePurchase.environment === 'live'
+    && Boolean(upsActivePurchase.labels.length) && upsActivePurchase.labels.every(label =>
+      Boolean(label.packageId) && label.trackingNumber.toUpperCase() !== '1ZXXXXXXXXXXXXXXXX');
+  const departureWarning = needsShipmentConfirmation || (isDraft && hasPurchasedLiveLabel &&
+    !shipment.autoConfirmLabelPurchases && !markShippedDisabled && emptyBoxes.length === 0);
+  const departureAction = useRef({ active: false, finish: async () => {} });
+  departureAction.current = { active: departureWarning, finish: () => handleMarkShipped(true) };
+  useEffect(() => registerGuard?.(() => departureAction.current.active, () => departureAction.current.active,
+    "shipment confirmation", {
+      save: () => departureAction.current.finish(),
+      departure: {
+        message: "The label is purchased and this shipment is still a draft. Mark it as shipped before leaving?",
+        saveLabel: "Mark as shipped", leaveLabel: "Leave as draft", stayLabel: "Keep working",
+      },
+    }), [registerGuard]);
+  useEffect(() => {
+    notifyGuardChanged?.();
+    if (!departureWarning) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [departureWarning, notifyGuardChanged]);
 
   const handleVoid = async () => {
     if (!shipmentId || !shipment) return;
@@ -1653,7 +1706,6 @@ function ShipmentEditor({
     );
   }
 
-  const isDraft = shipment.status === "DRAFT";
   const isSingleOrderShipment = shipment.orders.length === 1;
   const advancedPacking = shipment.packingMode === "advanced_separate_packing" || splitMode;
   const packedItems = isDraft ? savedValidShipmentItems.filter(item => shipment.packages.some(pkg => pkg.id === item.packageId)) : shipment.items;
@@ -1805,6 +1857,29 @@ function ShipmentEditor({
       </header>
 
       <main className={embedded ? "p-0" : "p-4 md:p-6"}>
+        <section className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-card p-3" aria-label="Shipment actions">
+          <div className="min-w-0">
+            <p className="font-semibold">{shipment.shipmentReference || "Shipment"} · {needsShipmentConfirmation
+              ? "Label purchased · Shipment needs confirmation" : shipment.status === "SHIPPED" ? "Shipped"
+              : hasPurchasedLiveLabel ? "UPS label purchased · Awaiting shipment confirmation" : shipment.status === "DRAFT" ? "Draft" : shipment.status}</p>
+            <p className="text-sm text-muted-foreground">{isDraft ? packedCount : shipment.items.reduce((sum, item) => sum + item.quantity, 0)} packed · {shipment.packages.length} {shipment.packages.length === 1 ? "package" : "packages"}
+              {(shipment.carrier || shipment.serviceLevel) && <> · {[shipment.carrier, shipment.serviceLevel].filter(Boolean).join(" · ")}</>}</p>
+            {shipment.trackingPackages?.map(track => <p key={track.trackingNumber} className="break-all text-sm">{track.source === "manual" ? "Manual tracking" : "Tracking"} {track.trackingNumber}</p>)}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {hasPurchasedLiveLabel && upsActivePurchase && upsActivePurchase.labels.every(label => !!label.packageId) &&
+              <ShippingDocumentPrintDialog shipmentId={shipment.id} documentType="ups_label" purchaseId={upsActivePurchase.id}
+                packageIds={upsActivePurchase.labels.map(label => label.packageId!)} label="Print / reprint label" />}
+            {isDraft && (needsShipmentConfirmation || hasPurchasedLiveLabel || !autoConfirmLabel || !upsCarrierPermitted || hasManualTracking) &&
+              <Button type="button" disabled={markShippedDisabled || (needsShipmentConfirmation && !upsStateLoaded)} onClick={() => void handleMarkShipped()}>{needsShipmentConfirmation ? "Finish shipment" : "MARK AS SHIPPED"}</Button>}
+            {isDraft && (!hasPurchasedLiveLabel || markShippedDisabled) &&
+              <Button type="button" variant="outline" onClick={() => shipmentPackagesSection.current?.scrollIntoView?.({ block: "start" })}>Review packages</Button>}
+          </div>
+          {isDraft && needsShipmentConfirmation && !upsStateLoaded && <p role="status" className="w-full text-sm">
+            Load the saved label before finishing. <button type="button" className="underline" onClick={() => void reloadUpsState(shipment.id)}>Reload label</button>
+          </p>}
+          {lastError && needsShipmentConfirmation && <p role="alert" className="w-full text-sm text-destructive">{lastError.message}</p>}
+        </section>
         <div className={`grid grid-cols-1 items-start gap-6 ${embedded ? "xl:grid-cols-[minmax(0,1fr)_300px]" : "xl:grid-cols-[320px_minmax(0,1fr)_300px]"}`}>
           <aside className={embedded ? "hidden" : "order-3 flex min-w-0 flex-col gap-4 xl:order-none"}>
             <div className="mb-2 flex items-center justify-between px-1">
@@ -1924,9 +1999,326 @@ function ShipmentEditor({
               </div>}
             </section>
 
+            <div ref={shipmentPackagesSection} className="scroll-mt-24 overflow-hidden rounded-xl border border-border bg-card">
+              <div className="flex items-center justify-between border-b border-border bg-muted/30 px-6 py-3">
+                <div><h3 className="text-sm font-bold uppercase tracking-wider">Packages</h3><p className="text-xs text-muted-foreground">{advancedPacking ? "Assign split quantities to physical packages." : "Package count is derived from package records."}</p></div>
+                <Button type="button" variant="secondary" size="sm" aria-busy={addingPackage}
+                  disabled={!isDraft || upsDraftLocked || addingPackage || initializingAllocations} onClick={() => void handleAddPackage()}>
+                  {addingPackage ? 'ADDING...' : 'ADD BOX'}
+                </Button>
+              </div>
+              <div className="divide-y divide-border">
+                {shipment.packages.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No packages yet. Create one to group physical contents and print a package ticket.</p> : shipment.packages.map((pkg, index) => {
+                  const fields = index === 0 ? { weight: form.weight, length: form.length, width: form.width, height: form.height, notes: form.packageNotes } : packageFieldsById[pkg.id] ?? { weight: pkg.weightLbs ?? "", length: pkg.dimLengthIn ?? "", width: pkg.dimWidthIn ?? "", height: pkg.dimHeightIn ?? "", notes: pkg.notes ?? "" };
+                  const updateFields = (key: keyof typeof fields, value: string) => index === 0 ? setForm(previous => ({ ...previous, [key === "notes" ? "packageNotes" : key]: value })) : setPackageFieldsById((previous) => ({ ...previous, [pkg.id]: { ...fields, [key]: value } }));
+                  return <div key={pkg.id} className="px-6 py-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="font-semibold">{boxTitle(pkg.ordinal, shipment.packages)}</p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <code className="select-text break-all text-xs text-muted-foreground">{pkg.packageReference}</code>
+                          <Button type="button" variant="secondary" size="sm" aria-label={`Copy Box ${pkg.ordinal} reference`}
+                            onClick={() => void copyReference(pkg.packageReference)}><Copy />Copy</Button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2"><span className="text-xs text-muted-foreground">{packedItems.filter(item => item.packageId === pkg.id).reduce((sum, item) => sum + item.quantity, 0)} saved eligible unit(s)</span>
+                        {isDraft && !upsDraftLocked && <><Button type="button" variant="secondary" size="sm" disabled={addingPackage}
+                          onClick={() => void handleAddPackage(pkg.id)}>Duplicate Box</Button>
+                          <Button type="button" variant="outline" size="sm" disabled={addingPackage ||
+                            draftShipmentItems.some(item => item.packageId === pkg.id && item.quantity > 0)}
+                            title={draftShipmentItems.some(item => item.packageId === pkg.id && item.quantity > 0) ? 'Move or remove assigned quantities first' : undefined}
+                            onClick={() => void handleRemovePackage(pkg.id)}>Remove Box</Button></>}</div></div>
+                    <div className="mt-2"><h4 className="text-xs font-medium text-muted-foreground">Dimensions, weight & package notes</h4><div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-4">
+                      {([['weight', 'Weight (lbs)'], ['length', 'Length (in)'], ['width', 'Width (in)'], ['height', 'Height (in)']] as const).map(([key, label]) => <label key={key} className="flex flex-col gap-1 text-[10px] font-bold uppercase tracking-widest text-muted-foreground">{label}<input type="text" inputMode="decimal" className="h-9 rounded border border-input bg-background px-2 text-sm normal-case" value={fields[key]} onChange={(event) => updateFields(key, event.target.value)} disabled={!isDraft || upsDraftLocked} /></label>)}
+                      <label className="col-span-2 flex flex-col gap-1 text-xs font-medium text-muted-foreground md:col-span-4">UPS package type
+                        <select aria-label={`UPS package type: ${pkg.packageReference}`} className="h-9 rounded border border-input bg-background px-2 text-sm normal-case" value={upsPackageTypes[pkg.id] ?? '02'} disabled={!isDraft || upsDraftLocked}
+                          onChange={event => setUpsPackageTypes(previous => ({ ...previous, [pkg.id]: event.target.value as '02' | '21' }))}>
+                          <option value="02">Customer supplied package</option><option value="21">UPS Express Box</option>
+                        </select>
+                      </label>
+                      <label className="col-span-2 flex flex-col gap-1 text-xs font-medium text-muted-foreground md:col-span-4">Package Notes<textarea aria-label={`Package notes: ${pkg.packageReference}`} rows={2} className="resize-none rounded border border-input bg-background p-2 text-sm normal-case" value={fields.notes} onChange={(event) => updateFields('notes', event.target.value)} disabled={!isDraft || upsDraftLocked} /></label>
+                    </div></div>
+                  </div>;
+                })}
+              </div>
+            </div>
+            {isDraft && <section aria-label="Shipment carrier" className="rounded-xl border border-border bg-card p-4 space-y-2">
+              <ShippingCarrierField label="Shipment Carrier" value={form.carrier}
+                disabled={upsDraftLocked || !upsStateLoaded || upsPurchaseInFlight.current || payerSaving || payerDraft !== null}
+                onChange={carrier => setForm(previous => ({ ...previous, carrier }))} />
+              <p className="text-xs text-muted-foreground">This carrier controls rating and shipping for the shipment. Use Manual package tracking below for labels you already have.</p>
+              {carrierSelectionRequired && <p role="alert" className="text-sm text-destructive">The linked Orders specify different carriers. Choose a carrier for this shipment.</p>}
+              {carrierNameRequired && <p role="alert" className="text-sm text-destructive">Enter the carrier name.</p>}
+              {!upsCarrierPermitted && !carrierSelectionRequired && <p className="text-xs text-muted-foreground">Enter tracking for labels obtained outside PrintersHero.</p>}
+            </section>}
+            {isDraft && upsCarrierPermitted && <section className="rounded-xl border border-border bg-card p-4 space-y-3" aria-label="UPS rates">
+              <div><h3 className="text-sm font-bold">UPS carrier rate estimates</h3><p className="text-xs text-muted-foreground">Rates use the saved DRAFT destination and Company Settings origin. Selecting a service does not buy a label. Customer shipping charge is saved separately from UPS carrier cost.</p>
+                <label className="mt-3 grid max-w-xs gap-1 text-xs font-medium">Planned Ship Date
+                  <input aria-label="Planned Ship Date" type="date" value={form.shipDate} disabled={!isDraft || upsDraftLocked}
+                    className="h-9 rounded border border-input bg-background px-2 text-sm" onChange={event => setForm(previous => ({ ...previous, shipDate: event.target.value }))} />
+                </label>
+                {!form.shipDate && <p className="mt-1 text-xs text-muted-foreground">Set a planned Ship Date to ask UPS for delivery estimates.</p>}
+              </div>
+              <div className="space-y-2 rounded-md border border-border p-3 text-sm">
+                {upsPayer && <p><strong>UPS Billing</strong> · {upsPayerLabel(upsPayer)}</p>}
+                {upsPayerQuery.isPending && <p className="text-muted-foreground">Loading UPS payer…</p>}
+                {upsPayerQuery.isError && <div className="flex flex-wrap items-center gap-2">
+                  <p role="alert">{upsPayerQuery.error.message}</p>
+                  <Button type="button" size="sm" variant="outline" onClick={() => void upsPayerQuery.refetch()}>Retry</Button>
+                </div>}
+                {externalPayer && <p className="text-xs text-muted-foreground">UPS bills transportation to this account. PrintersHero can bill a separate handling charge.</p>}
+                {payerDraft ? <>
+                  <UpsPayerFields value={payerDraft === "choose" ? null : payerDraft} saved={upsPayer} onChange={setPayerDraft} disabled={payerSaving || upsDraftLocked} />
+                  <div className="flex flex-wrap gap-2">
+                    <Button type="button" size="sm" onClick={() => void saveUpsPayer()} disabled={payerDraft === "choose" || payerSaving || upsDraftLocked}>Save UPS payer</Button>
+                    <Button type="button" size="sm" variant="outline" disabled={payerSaving}
+                      onClick={() => { setPayerDraft(null); setPayerError(null); }}>Cancel</Button>
+                  </div>
+                </> : upsPayer && !upsDraftLocked && upsStateLoaded && !upsPayerQuery.isError && (
+                  <Button type="button" size="sm" variant="outline" disabled={upsRatesLoading || upsChargePending || dispatchPending || upsPurchaseInFlight.current}
+                    onClick={() => { setPayerError(null); setPayerDraft(upsPayer.mode === "conflict" ? "choose" : upsPayerDraft(upsPayer)); }}>
+                    {upsPayer.mode === 'conflict' ? "Choose UPS payer" : externalPayer ? "Edit UPS payer" : "Change UPS payer"}
+                  </Button>
+                )}
+                {payerError && <p role="alert" className="text-destructive">{payerError}</p>}
+              </div>
+              <Button type="button" size="sm" variant={selectedUpsRate && upsQuoteId && !upsRatesStale ? 'secondary' : 'default'}
+                aria-busy={upsRatesLoading} disabled={rateBlockerCodes.length > 0}
+                aria-describedby={rateBlockerCodes.length ? upsBlockerId + "-rates" : undefined}
+                onClick={() => void requestUpsRates()}>{upsRatesLoading ? 'Getting UPS rates…' : 'Get UPS Rates'}</Button>
+              {rateBlockerCodes.length > 0 && <div id={upsBlockerId + "-rates"} className="space-y-2 text-sm" aria-live="polite">
+                <ul className="list-disc space-y-1 pl-5">{rateBlockerCodes.map(reason => <li key={reason}>{shipmentRateBlockerText[reason]}</li>)}</ul>
+                {trackingDirty && !trackingBusy && <Button type="button" size="sm" variant="outline"
+                  onClick={() => setTrackingEdits({})}>Discard manual tracking edits</Button>}
+              </div>}
+              {externalPayer && upsQuoteId && !upsRatesStale && upsRates?.some(rate => !rate.negotiated) && <p className="text-xs text-muted-foreground">
+                For options marked published, UPS did not return the customer's negotiated rates. The final UPS charge may differ.
+              </p>}
+              {upsRateError && upsQuoteId && !upsRatesStale && <p role="alert" className="text-sm text-destructive">{upsRateError}</p>}
+              {!upsDraftLocked && !upsRatesStale && upsQuoteId && <p role="status" className="text-xs text-muted-foreground">{quoteExpired
+                ? 'UPS quote expired; displayed rates are for reference. Buy will refresh the selected service first.'
+                : `UPS quote available until ${upsQuoteExpiresAt ? new Date(upsQuoteExpiresAt).toLocaleTimeString() : 'the server expiry time'}.`}</p>}
+              {originVerification && <p className="text-xs text-muted-foreground">Shop origin verification: {originVerification.message}</p>}
+              {destinationVerification?.key === addressKey(shippingContext?.destination) &&
+                <p className="text-xs text-muted-foreground">Ship To verification: {destinationVerification.result.message}</p>}
+              {upsRates && <div className="space-y-2" role="status">{upsRates.map(rate => <label key={rate.optionId} className="flex items-start gap-2 rounded border p-2 text-sm">
+                <input type="radio" name="ups-rate" checked={selectedUpsOptionId === rate.optionId} disabled={upsDraftLocked || upsChargePending || upsRatesStale || !upsQuoteId} onChange={() => setSelectedUpsOptionId(rate.optionId)} aria-label={`Select ${rate.serviceName} ${rate.currency} ${rate.total} estimate${rate.estimatedArrival ? ` arriving ${rate.estimatedArrival}` : ''}`} />
+                <span><strong>{rate.serviceName}</strong> · {rate.currency} {rate.total} {externalPayer ? (rate.negotiated ? 'customer UPS account estimate' : 'published UPS estimate') : rate.negotiated ? 'negotiated account rate' : 'UPS returned rate'}
+                  <span className="block text-xs text-muted-foreground">{rate.estimatedArrival && /^\d{4}-\d{2}-\d{2}$/.test(rate.estimatedArrival)
+                    ? `${rate.deliveryCommitment === 'guaranteed' ? 'UPS committed arrival' : 'Estimated arrival'}: ${new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${rate.estimatedArrival}T12:00:00Z`))}${rate.estimatedDeliveryTime ? ` by ${formatUpsDeliveryTime(rate.estimatedDeliveryTime)}` : ''}`
+                    : `Delivery estimate unavailable${!form.shipDate ? ' — set a planned Ship Date and request rates again' : ' — UPS did not return an arrival date for this service'}`}</span></span>
+              </label>)}</div>}
+              {isReplacement && <p className="text-xs text-muted-foreground">Replacement labels use the existing customer shipping charge.</p>}
+              {hasManualTracking && <p className="text-xs text-muted-foreground">UPS rates cover boxes without external tracking.</p>}
+              {selectedUpsRate && upsQuoteId && upsCustomerCharges.length > 1 && <p className="text-xs text-amber-700">Combined shipment: review the customer charge on each linked Order.</p>}
+              {upsEnvironment === 'test' && <p role="status" className="flex items-start gap-2 rounded-md border border-amber-500 bg-secondary p-3 text-sm text-secondary-foreground">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span><strong>UPS TEST MODE.</strong> Label purchases here are simulated. Test labels and tracking cannot be used for real shipping.</span>
+              </p>}
+              <div className="space-y-2 rounded border p-3 text-sm">
+                {selectedUpsRate && upsQuoteId && <p>Selected service: <strong>{selectedUpsRate.serviceName}</strong> · {externalPayer ? (selectedUpsRate.negotiated ? 'Customer UPS account estimate' : 'Published UPS estimate') : 'Estimated UPS carrier cost'}: <strong>{selectedUpsRate.currency} {selectedUpsRate.total}</strong>{selectedUpsRate.estimatedArrival && <> · Arrival {selectedUpsRate.estimatedArrival}</>}</p>}
+                {singleCustomerCharge && selectedUpsRate && upsQuoteId && displayedCustomerCharge !== null && <p>
+                  Customer charge: <strong>${(displayedCustomerCharge / 100).toFixed(2)}</strong>{customerChargeMode && <> ({customerChargeMode})</>}
+                  {useAutomaticCharge && customerShippingHandlingFeeCents > 0 &&
+                    <span className="block text-xs text-muted-foreground">Includes ${(customerShippingHandlingFeeCents / 100).toFixed(2)} company handling.</span>}
+                </p>}
+                {customerChargeControls}
+                {autoConfirmLabel && <p className="text-xs text-muted-foreground">
+                  {shipment.shipmentReference || "This shipment"} · Labels for {shipment.packages.filter(pkg => !pkg.manualTrackingNumber).map(pkg => "Package " + pkg.ordinal).join(", ") || "no remaining packages"}.
+                  {shipment.packages.filter(pkg => !pkg.manualTrackingNumber).length > 1 && " Shipment confirmation follows matching the labels to their boxes."}
+                </p>}
+                <Button type="button" size="sm" aria-busy={upsActionPending}
+                  disabled={purchaseBlockers.length > 0} aria-describedby={purchaseBlockers.length ? upsBlockerId : undefined}
+                  onClick={() => void buySelectedUpsLabel()}>{upsActionPending ? 'Purchasing…' : upsEnvironment === 'test' ? 'Create Test UPS Label' : autoConfirmLabel ? 'Buy label & mark shipped' : 'Buy UPS Label'}</Button>
+                {purchaseBlockers.length > 0 && <div id={upsBlockerId} role="status" className="space-y-1 text-sm text-foreground">
+                  <p className="font-semibold">Cannot purchase label</p>
+                  <ul className="list-disc space-y-2 pl-5">
+                    {purchaseBlockers.map(blocker => <li key={blocker.key}>
+                      {blocker.text}
+                      {blocker.action && <Button type="button" variant="outline" size="sm" className="ml-2"
+                        onClick={blocker.action.run}>{blocker.action.label}</Button>}
+                    </li>)}
+                  </ul>
+                </div>}
+                {upsPurchaseError && <p role="alert" className="text-sm text-destructive">{upsPurchaseError}</p>}
+              </div>
+            </section>}
+            {upsCustomerCharges.length > 0 && <section aria-label="Shipping billing" className="space-y-3 rounded-xl border border-border bg-card p-4">
+              <h3 className="text-sm font-bold">Shipping billing</h3>
+              {upsCustomerCharges.map(row => {
+                const automaticPreview = useAutomaticCharge && row === editableCustomerCharge;
+                const editedPreview = editedChargeReady && row === editableCustomerCharge;
+                const displayCents = automaticPreview ? selectedRateChargeCents : editedPreview ? chargeCents
+                  : row.shippingChargeDecision === 'unset' ? (externalPayer ? 0 : null) : row.shippingCents;
+                return (
+                  <div key={row.orderId} className="space-y-1 text-sm">
+                    {automaticPreview && selectedUpsRate && <p>{selectedUpsRate.serviceName} · Estimated carrier cost: {selectedUpsRate.currency} {selectedUpsRate.total}</p>}
+                    <p>Customer shipping charge · Order {row.orderNumber}: <strong>{displayCents === null ? 'Unset' : `USD ${(displayCents / 100).toFixed(2)}`}</strong></p>
+                    {automaticPreview && <p className="text-xs text-muted-foreground">Automatically based on the selected UPS rate. Editable. Buying the label saves this amount.</p>}
+                    {editedPreview && <p className="text-xs text-muted-foreground">{isDraft && upsCarrierPermitted ? 'Manual amount. Buying the label saves this amount.' : 'Manual amount. Save it to update the customer shipping charge.'}</p>}
+                    {!automaticPreview && !editedPreview && row.shippingChargeDecision === 'ups_rate' &&
+                      <p className="text-xs text-muted-foreground">Saved from a UPS rate.</p>}
+                    <p>Billing status: {row.billingStatus === 'invoiced' ? 'Invoiced' : row.billingStatus === 'review'
+                      ? 'Review in Invoices' : externalPayer && displayCents === 0 ? 'Transportation billed by UPS'
+                        : row.billingStatus === 'no_charge' ? 'Free shipping' : 'Not yet invoiced'}</p>
+                    {row.billedInvoice && <Button type="button" variant="outline" size="sm"
+                      onClick={() => navigate(ROUTES.invoices.detail(row.billedInvoice!.id))}>
+                      Open Invoice {row.billedInvoice.displayNumber ?? row.billedInvoice.invoiceNumber}
+                    </Button>}
+                    {row.billingStatus === 'review' && !row.billedInvoice && <Button type="button" variant="outline" size="sm"
+                      onClick={() => navigate(ROUTES.orders.detail(row.orderId))}>Review Order invoices</Button>}
+                  </div>
+                );
+              })}
+              {(shipment.status === 'SHIPPED' || (isDraft && !upsCarrierPermitted)) && customerChargeControls}
+            </section>}
+            {(upsLabelHistory.length > 0 || upsActionError || upsActionMessage) && <section ref={upsLabelHistorySection} aria-label="UPS label history" className="rounded-xl border border-border bg-card p-4 space-y-3">
+              <h3 className="text-sm font-bold">UPS labels and carrier cost</h3>
+              {upsActionError && <p role="alert" className="text-sm text-destructive">{upsActionError}</p>}
+              {upsActionMessage && <p role="status" className="text-sm">{upsActionMessage}</p>}
+              {upsLabelHistory.map(purchase => purchase.status === 'REJECTED'
+                ? <details key={purchase.id} className="rounded border border-border px-3 py-2 text-sm"
+                    open={purchase.id === upsLabelHistory.at(-1)?.id}>
+                    <summary className="cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                      <strong>UPS rejected this label request</strong>
+                      {' · '}{purchase.serviceName}
+                      {purchase.rejection && <> · <time dateTime={purchase.rejection.failedAt}>
+                        {new Date(purchase.rejection.failedAt).toLocaleString()}
+                      </time></>}
+                    </summary>
+                    <div className="mt-2 space-y-1 text-xs">
+                      <p className="break-words text-destructive">{purchase.rejection?.providerDescription ?? 'No provider explanation is available for this attempt.'}</p>
+                      {purchase.rejection?.affectedField && <p>Review {purchase.rejection.affectedField}.</p>}
+                      <p className="break-words text-muted-foreground">
+                        {purchase.rejection?.httpStatus ? "HTTP " + purchase.rejection.httpStatus : purchase.errorCode}
+                        {purchase.rejection?.providerCode && <> · UPS code {purchase.rejection.providerCode}</>}
+                        {purchase.rejection?.requestReference && <> · Request reference <span className="break-all">{purchase.rejection.requestReference}</span></>}
+                      </p>
+                      {purchase.transportationPayer?.mode && purchase.transportationPayer.mode !== 'company' && <p>
+                        UPS transportation payer · {upsPayerLabel(purchase.transportationPayer)}
+                      </p>}
+                      <p>Original UPS estimate: {purchase.estimateCurrency} {(purchase.estimateCents / 100).toFixed(2)} · Carrier cost not confirmed</p>
+                    </div>
+                  </details>
+                : <div key={purchase.id} className="rounded border p-3 text-sm space-y-2">
+                <p><strong>{purchase.serviceName}</strong> · {purchase.environment === 'test' && purchase.status === 'PURCHASED' ? 'TEST LABEL CREATED' : purchase.status.replaceAll('_', ' ')}
+                  {purchase.environment === 'test' && purchase.status !== 'PURCHASED' && ' · Sandbox / Test'}
+                  {purchase.environment === 'unknown' && ' · Environment unverified'}
+                  {purchase.providerShipmentId && <> · UPS {purchase.providerShipmentId}</>}
+                </p>
+                {(purchase.environment !== 'live' || purchase.labels.some(label => label.trackingNumber.toUpperCase() === '1ZXXXXXXXXXXXXXXXX')) &&
+                  <p role="alert" className="text-xs font-semibold text-amber-700">This label is not verified for real shipping. Do not dispatch or print it as a shipping label. Historical environment is unverified unless explicitly recorded.</p>}
+                <p>Original UPS estimate: {purchase.estimateCurrency} {(purchase.estimateCents / 100).toFixed(2)} · Recorded UPS carrier cost: {purchase.carrierCostCents == null ? 'Not confirmed' : `${purchase.carrierCurrency} ${(purchase.carrierCostCents / 100).toFixed(2)}`}</p>
+                                {purchase.transportationPayer && purchase.transportationPayer.mode !== 'company' && <p>
+                  UPS transportation payer · {upsPayerLabel(purchase.transportationPayer)}
+                </p>}
+                {purchase.carrierCostCents != null && (!purchase.transportationPayer || purchase.transportationPayer.mode === 'company') && <p className="text-xs text-muted-foreground">
+                  {purchase.carrierCurrency === purchase.estimateCurrency
+                    ? `Difference from estimate: ${purchase.carrierCurrency} ${((purchase.carrierCostCents - purchase.estimateCents) / 100).toFixed(2)}.`
+                    : 'Estimate and purchased cost use different currencies; conversion is needed to compare them.'}
+                  {' '}Buying this label did not change the customer shipping charge.</p>}
+                {purchase.status === 'VOID_ACCEPTED' && <p className="text-xs text-amber-700">UPS accepted the void request. Carrier credit is not confirmed; original cost remains recorded.</p>}
+                {purchase.status === 'EXTERNAL_CANCEL_REPORTED' && <p className="text-xs text-amber-700">Operator reported external cancellation: {purchase.externalCancelReason}. UPS void and carrier credit are not confirmed here.</p>}
+                {purchase.status === 'SAMPLE_RETIRED' && <p className="text-xs text-amber-700">Sample label retired locally. Original label, cost, and audit history remain. No UPS void or carrier credit was confirmed.</p>}
+                {purchase.adjustments?.map(adjustment => <p key={adjustment.id} className="text-xs">{adjustment.kind === 'CONFIRMED_CREDIT' ? 'Confirmed carrier credit' : 'Carrier cost adjustment'}: {adjustment.currency} {(adjustment.amountCents / 100).toFixed(2)} · {adjustment.providerReference}</p>)}
+                {purchase.errorCode && <p className="text-xs text-destructive">Carrier action needs review: {purchase.errorCode}</p>}
+                {purchase.status === 'UNCERTAIN' && <UpsPurchaseRecovery shipmentId={shipment.id} purchaseId={purchase.id} canRecover={purchase.canRecoverRecordedPurchase === true} savedResponseAvailable={purchase.savedPurchaseResponseAvailable === true} onChanged={async () => { acceptCarrierReadback((await shipmentQuery.refetch()).data); await refreshUpsState(shipment.id); }} />}
+                {purchase.voidProviderCode && <p className="text-xs text-destructive">UPS void response code: {purchase.voidProviderCode}</p>}
+                {purchase.status === 'MAPPING_REQUIRED' && <div className="rounded border border-amber-500 p-3 space-y-2">
+                  <p role="alert" className="text-xs font-semibold">UPS completed this purchase, but its response did not identify which saved box owns each label. Preview each label and match the printed box reference. Printing and dispatch remain blocked until all labels are matched. Do not buy again.</p>
+                  {purchase.labels.map(label => <label key={label.id} className="flex flex-wrap items-center gap-2 text-xs">
+                    <span>UPS label {label.providerResultOrdinal ?? '?'} · {label.trackingNumber}</span>
+                    <Button type="button" variant="secondary" size="sm" onClick={() => void openUpsLabel(purchase.id, label, false)}>Preview label</Button>
+                    <select aria-label={`Box for UPS label ${label.trackingNumber}`} className="rounded border bg-background p-1"
+                      value={boxByUpsLabelId[label.id] ?? ''} onChange={event => { setBoxByUpsLabelId(previous => ({ ...previous, [label.id]: event.target.value })); setBoxMappingConfirmed(false); }}>
+                      <option value="">Select physical box</option>
+                      {shipment.packages.filter(pkg => !purchase.packageIds || purchase.packageIds.includes(pkg.id))
+                        .map(pkg => <option key={pkg.id} value={pkg.id}>Box {pkg.ordinal} · {pkg.packageReference}</option>)}
+                    </select>
+                  </label>)}
+                  <label className="flex items-start gap-2 text-xs"><input type="checkbox" checked={boxMappingConfirmed}
+                    onChange={event => setBoxMappingConfirmed(event.target.checked)} />I checked each label’s printed box reference against the selected physical box.</label>
+                  <Button type="button" variant="outline" size="sm" disabled={upsActionPending || !boxMappingConfirmed ||
+                    purchase.labels.some(label => !boxByUpsLabelId[label.id]) ||
+                    new Set(purchase.labels.map(label => boxByUpsLabelId[label.id])).size !== purchase.labels.length}
+                    onClick={() => void verifyBoxMapping(purchase)}>Save verified box mapping</Button>
+                </div>}
+                {purchase.status === 'PURCHASED' && purchase.environment === 'live' && purchase.labels.length > 1 &&
+                  purchase.labels.every(label => label.packageId && label.trackingNumber.toUpperCase() !== '1ZXXXXXXXXXXXXXXXX') &&
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ShippingDocumentPrintDialog shipmentId={shipment.id} documentType="ups_label" purchaseId={purchase.id}
+                      packageIds={shipment.packages.map(pkg => pkg.id)} label="Print All Labels" />
+                    <Button type="button" variant="secondary" size="sm" onClick={() => void downloadAllUpsLabels(purchase.id)}>Download All Labels</Button>
+                  </div>}
+                {purchase.labels.map(label => {
+                  const box = shipment.packages.find(pkg => pkg.id === label.packageId);
+                  const printable = purchase.environment === 'live' && label.trackingNumber.toUpperCase() !== '1ZXXXXXXXXXXXXXXXX';
+                  return <div key={label.id} className="space-y-2 rounded border border-border p-2">
+                    <p className="break-words">{box ? boxTitle(box.ordinal, shipment.packages) : label.packageId ? 'Box' : 'Unmatched label'} · {label.trackingNumber}</p>
+                    {purchase.status === 'PURCHASED' && label.packageId && <div className="flex flex-wrap items-center gap-2">
+                      {printable && <ShippingDocumentPrintDialog shipmentId={shipment.id} documentType="ups_label" purchaseId={purchase.id} packageId={label.packageId} label="Direct Print" />}
+                      <Button type="button" variant="secondary" size="sm" onClick={() => void openUpsLabel(purchase.id, label, printable)}>
+                        {printable ? 'Preview / Browser Print' : 'Preview evidence'}
+                      </Button>
+                      {printable && <Button type="button" variant="secondary" size="sm" onClick={() => void downloadUpsLabel(purchase.id, label, purchase.environment, true)}>Download 4 × 6 PDF</Button>}
+                      <Button type="button" variant="secondary" size="sm" onClick={() => void downloadUpsLabel(purchase.id, label, purchase.environment)}>Download evidence</Button>
+                    </div>}
+                  </div>;
+                })}
+                {['PURCHASED', 'MAPPING_REQUIRED', 'VOID_UNCERTAIN', 'VOID_REQUESTING', 'VOID_ACCEPTED', 'EXTERNAL_CANCEL_REPORTED'].includes(purchase.status) && <UpsLabelVoidControl shipmentId={shipment.id} shipmentReference={shipment.shipmentReference || shipment.id} shipmentStatus={shipment.status} purchaseId={purchase.id} onChanged={async () => {
+                  acceptCarrierReadback((await shipmentQuery.refetch()).data);
+                  await Promise.all([refreshUpsState(shipment.id), ...(canReviewRepack ? [repackAvailability.refetch()] : [])]);
+                }} />}
+                {['PURCHASED', 'MAPPING_REQUIRED'].includes(purchase.status) && <Button type="button" variant="outline" size="sm" disabled={upsActionPending} onClick={() => setExternalCancelPurchaseId(purchase.id)}>Report external cancellation</Button>}
+                {isDraft && purchase.status === 'PURCHASED' && purchase.environment !== 'live' &&
+                  purchase.providerShipmentId?.toUpperCase() === '1ZXXXXXXXXXXXXXXXX' && purchase.labels.length > 0 &&
+                  purchase.labels.every(label => label.trackingNumber.toUpperCase() === '1ZXXXXXXXXXXXXXXXX') &&
+                  <Button type="button" variant="outline" size="sm" disabled={upsActionPending}
+                    onClick={() => setRetireSamplePurchaseId(purchase.id)}>Retire sample label for replacement</Button>}
+                {retireSamplePurchaseId === purchase.id && <div className="space-y-2 rounded border border-amber-500 p-2">
+                  <p className="text-xs">Owner/Admin review: this retires only the saved placeholder label. It does not contact UPS, confirm a void or refund, change the customer charge, or mark the shipment shipped. The original evidence remains in history.</p>
+                  {purchase.environment === 'unknown' && <p className="text-xs font-semibold">This historical label’s environment is unverified. Confirm test-mode provenance and record its evidence before proceeding.</p>}
+                  <textarea aria-label="Sample retirement reason" className="w-full rounded border p-2" value={retireSampleReason}
+                    onChange={event => setRetireSampleReason(event.target.value)} placeholder="Why is this sample label being replaced?" />
+                  <input aria-label="Test environment evidence reference" className="w-full rounded border p-2" value={retireSampleEvidence}
+                    onChange={event => setRetireSampleEvidence(event.target.value)} placeholder="Deployment, UPS account, or support evidence reference" />
+                  <Button type="button" variant="outline" size="sm" disabled={upsActionPending || retireSampleReason.trim().length < 10 ||
+                    (purchase.environment === 'unknown' && retireSampleEvidence.trim().length < 8)} onClick={() => void retireSampleLabel()}>Retire saved sample</Button>
+                  <Button type="button" variant="secondary" size="sm" className="ml-2" onClick={() => setRetireSamplePurchaseId(null)}>Cancel</Button>
+                </div>}
+                {purchase.status === 'PURCHASED' && upsEnvironment !== null && purchase.environment !== upsEnvironment &&
+                  <p className="text-xs text-amber-700">Provider void requires a connection to this label’s original {purchase.environment === 'unknown' ? 'verified' : purchase.environment} environment. Use carrier support for historical unverified labels.</p>}
+                {externalCancelPurchaseId === purchase.id && <div className="space-y-2 rounded border p-2"><p className="text-xs">This records an operator report only. It does not call UPS, refund a carrier cost, or reverse fulfillment.</p><textarea aria-label="External cancellation reason" className="w-full rounded border p-2" value={externalCancelReason} onChange={event => setExternalCancelReason(event.target.value)} placeholder="Reason" /><input aria-label="External cancellation reference" className="w-full rounded border p-2" value={externalCancelReference} onChange={event => setExternalCancelReference(event.target.value)} placeholder="UPS or support reference, if available" /><button type="button" className="rounded border px-2 py-1 text-xs" disabled={upsActionPending || externalCancelReason.trim().length < 3} onClick={() => void recordExternalCancellation()}>Record external cancellation</button><button type="button" className="ml-2 rounded border px-2 py-1 text-xs" onClick={() => setExternalCancelPurchaseId(null)}>Cancel</button></div>}
+                {purchase.carrierCostCents != null && <Button type="button" variant="outline" size="sm" onClick={() => setCarrierAdjustmentPurchaseId(purchase.id)}>Record carrier credit / adjustment</Button>}
+                {carrierAdjustmentPurchaseId === purchase.id && <div className="space-y-2 rounded border p-2"><p className="text-xs">Use carrier billing evidence. A void request alone does not prove a credit.</p><select aria-label="Carrier adjustment type" className="w-full rounded border p-2" value={carrierAdjustmentKind} onChange={event => setCarrierAdjustmentKind(event.target.value as 'CONFIRMED_CREDIT' | 'CARRIER_ADJUSTMENT')}><option value="CONFIRMED_CREDIT">Confirmed carrier credit</option><option value="CARRIER_ADJUSTMENT">Later carrier cost adjustment (+ or −)</option></select><input aria-label="Carrier adjustment amount" type="number" step="0.01" className="w-full rounded border p-2" value={carrierAdjustmentAmount} onChange={event => setCarrierAdjustmentAmount(event.target.value)} placeholder="Amount in carrier currency" /><input aria-label="Carrier adjustment reference" className="w-full rounded border p-2" value={carrierAdjustmentReference} onChange={event => setCarrierAdjustmentReference(event.target.value)} placeholder="UPS statement or credit reference" /><button type="button" className="rounded border px-2 py-1 text-xs" disabled={upsActionPending || !carrierAdjustmentAmount || !carrierAdjustmentReference.trim()} onClick={() => void recordCarrierAdjustment(purchase)}>Record evidence</button><button type="button" className="ml-2 rounded border px-2 py-1 text-xs" onClick={() => setCarrierAdjustmentPurchaseId(null)}>Cancel</button></div>}
+              </div>)}
+            </section>}
+            {!isReversed && <PackageTrackingPanel shipment={shipment} busy={trackingBusy} edits={trackingEdits} setEdits={setTrackingEdits}
+              editable={isDraft && !upsActionPending && upsStateLoaded && (!upsActivePurchase || upsActivePurchase.status === 'PURCHASED')}
+              onSave={savePackageTracking} />}
+            {shipment.reversal && (isReversed
+              ? <ReversedShipmentHistory reversal={shipment.reversal} shipment={shipment} purchases={upsLabelHistory} loading={!upsStateLoaded && !upsActionError} error={!upsStateLoaded && Boolean(upsActionError)} />
+              : <ReversedShipmentHistory reversal={shipment.reversal} {...predecessor} onOpen={() => openRelatedShipment(shipment.reversal!.originalShipmentId)} />)}
+            {!isReversed && !isReplacement && !hasManualTracking && (isDraft || shipment.trackingPackages?.some(track => track.source === 'legacy')) &&
+              <section className="overflow-hidden rounded-xl border border-border bg-card">
+                <div className="border-b border-border bg-muted/30 px-4 py-3"><h3 className="text-sm font-bold">Carrier &amp; Tracking</h3></div>
+                <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2">
+                  {([["carrier", "Carrier"], ["serviceLevel", "Service Level"], ["trackingNumber", "Tracking Number"]] as const)
+                    .filter(([key]) => !(isDraft && key === 'carrier') &&
+                      (key !== 'trackingNumber' || shipment.packages.length <= 1 || shipment.trackingPackages?.some(track => track.source === 'legacy')))
+                    .map(([key, label]) => <label key={key} className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">{label}<div className="flex gap-1">
+                      <input aria-label={label} type="text" className="h-9 min-w-0 flex-1 rounded border border-input bg-background px-2 text-sm text-foreground"
+                        value={form[key]} disabled={!isDraft || upsDraftLocked} onChange={event => setForm(previous => ({ ...previous, [key]: event.target.value }))} />
+                      {key === 'trackingNumber' && form.trackingNumber && <button type="button" aria-label="Copy tracking number" className="rounded border px-2 hover:bg-muted"
+                        onClick={() => navigator.clipboard?.writeText(form.trackingNumber)}><Copy className="h-4 w-4" /></button>}
+                    </div></label>)}
+                </div>
+              </section>}
             <div ref={packingSection} className="overflow-hidden rounded-xl border border-border bg-card">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-4 py-3">
                 <h3 className="text-sm font-bold uppercase tracking-wider">Items in Shipment</h3>
+                {canFillPackageOne && isDraft && !upsDraftLocked && <Button type="button" variant="outline" size="sm"
+                  disabled={fillPackageOne} onClick={() => setFillPackageOne(true)}>Fill Package 1 with available quantities</Button>}
                 <span className="text-xs text-muted-foreground">{lineItemsByOrder.reduce((acc, group) => acc + group.lineItems.length, 0)} items total across {lineItemsByOrder.length} orders</span>
               </div>
               {!advancedPacking && <div className="flex flex-wrap items-center justify-between gap-3 p-6 text-sm"><div><p className="font-semibold">Items packed: {packedCount}</p><p className="mt-1 text-muted-foreground">Choose how many units are leaving now. Reduce Qty in this shipment for a partial shipment; set zero to leave a line out.</p></div>{isDraft && !upsDraftLocked && <Button type="button" variant="secondary" size="sm" onClick={() => setSplitMode(true)}>Split Shipment / Packages</Button>}</div>}
@@ -2118,317 +2510,6 @@ function ShipmentEditor({
               </div>
             </div>
 
-            <div ref={shipmentPackagesSection} className="overflow-hidden rounded-xl border border-border bg-card">
-              <div className="flex items-center justify-between border-b border-border bg-muted/30 px-6 py-3">
-                <div><h3 className="text-sm font-bold uppercase tracking-wider">Packages</h3><p className="text-xs text-muted-foreground">{advancedPacking ? "Assign split quantities to physical packages." : "Package count is derived from package records."}</p></div>
-                <Button type="button" variant="secondary" size="sm" aria-busy={addingPackage}
-                  disabled={!isDraft || upsDraftLocked || addingPackage || initializingAllocations} onClick={() => void handleAddPackage()}>
-                  {addingPackage ? 'ADDING...' : 'ADD BOX'}
-                </Button>
-              </div>
-              <div className="divide-y divide-border">
-                {shipment.packages.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No packages yet. Create one to group physical contents and print a package ticket.</p> : shipment.packages.map((pkg, index) => {
-                  const fields = index === 0 ? { weight: form.weight, length: form.length, width: form.width, height: form.height, notes: form.packageNotes } : packageFieldsById[pkg.id] ?? { weight: pkg.weightLbs ?? "", length: pkg.dimLengthIn ?? "", width: pkg.dimWidthIn ?? "", height: pkg.dimHeightIn ?? "", notes: pkg.notes ?? "" };
-                  const updateFields = (key: keyof typeof fields, value: string) => index === 0 ? setForm(previous => ({ ...previous, [key === "notes" ? "packageNotes" : key]: value })) : setPackageFieldsById((previous) => ({ ...previous, [pkg.id]: { ...fields, [key]: value } }));
-                  return <div key={pkg.id} className="px-6 py-4">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <p className="font-semibold">{boxTitle(pkg.ordinal, shipment.packages)}</p>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <code className="select-text break-all text-xs text-muted-foreground">{pkg.packageReference}</code>
-                          <Button type="button" variant="secondary" size="sm" aria-label={`Copy Box ${pkg.ordinal} reference`}
-                            onClick={() => void copyReference(pkg.packageReference)}><Copy />Copy</Button>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2"><span className="text-xs text-muted-foreground">{packedItems.filter(item => item.packageId === pkg.id).reduce((sum, item) => sum + item.quantity, 0)} saved eligible unit(s)</span>
-                        {isDraft && !upsDraftLocked && <><Button type="button" variant="secondary" size="sm" disabled={addingPackage}
-                          onClick={() => void handleAddPackage(pkg.id)}>Duplicate Box</Button>
-                          <Button type="button" variant="outline" size="sm" disabled={addingPackage ||
-                            draftShipmentItems.some(item => item.packageId === pkg.id && item.quantity > 0)}
-                            title={draftShipmentItems.some(item => item.packageId === pkg.id && item.quantity > 0) ? 'Move or remove assigned quantities first' : undefined}
-                            onClick={() => void handleRemovePackage(pkg.id)}>Remove Box</Button></>}</div></div>
-                    <div className="mt-2"><h4 className="text-xs font-medium text-muted-foreground">Dimensions, weight & package notes</h4><div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-4">
-                      {([['weight', 'Weight (lbs)'], ['length', 'Length (in)'], ['width', 'Width (in)'], ['height', 'Height (in)']] as const).map(([key, label]) => <label key={key} className="flex flex-col gap-1 text-[10px] font-bold uppercase tracking-widest text-muted-foreground">{label}<input type="text" inputMode="decimal" className="h-9 rounded border border-input bg-background px-2 text-sm normal-case" value={fields[key]} onChange={(event) => updateFields(key, event.target.value)} disabled={!isDraft || upsDraftLocked} /></label>)}
-                      <label className="col-span-2 flex flex-col gap-1 text-xs font-medium text-muted-foreground md:col-span-4">UPS package type
-                        <select aria-label={`UPS package type: ${pkg.packageReference}`} className="h-9 rounded border border-input bg-background px-2 text-sm normal-case" value={upsPackageTypes[pkg.id] ?? '02'} disabled={!isDraft || upsDraftLocked}
-                          onChange={event => setUpsPackageTypes(previous => ({ ...previous, [pkg.id]: event.target.value as '02' | '21' }))}>
-                          <option value="02">Customer supplied package</option><option value="21">UPS Express Box</option>
-                        </select>
-                      </label>
-                      <label className="col-span-2 flex flex-col gap-1 text-xs font-medium text-muted-foreground md:col-span-4">Package Notes<textarea aria-label={`Package notes: ${pkg.packageReference}`} rows={2} className="resize-none rounded border border-input bg-background p-2 text-sm normal-case" value={fields.notes} onChange={(event) => updateFields('notes', event.target.value)} disabled={!isDraft || upsDraftLocked} /></label>
-                    </div></div>
-                  </div>;
-                })}
-              </div>
-            </div>
-            {isDraft && <section aria-label="Shipment carrier" className="rounded-xl border border-border bg-card p-4 space-y-2">
-              <ShippingCarrierField label="Shipment Carrier" value={form.carrier}
-                disabled={upsDraftLocked || !upsStateLoaded || upsPurchaseInFlight.current || payerSaving || payerDraft !== null}
-                onChange={carrier => setForm(previous => ({ ...previous, carrier }))} />
-              <p className="text-xs text-muted-foreground">This carrier controls rating and shipping for the shipment. Use Manual package tracking below for labels you already have.</p>
-              {carrierSelectionRequired && <p role="alert" className="text-sm text-destructive">The linked Orders specify different carriers. Choose a carrier for this shipment.</p>}
-              {carrierNameRequired && <p role="alert" className="text-sm text-destructive">Enter the carrier name.</p>}
-              {!upsCarrierPermitted && !carrierSelectionRequired && <p className="text-xs text-muted-foreground">Enter tracking for labels obtained outside PrintersHero.</p>}
-            </section>}
-            {isDraft && upsCarrierPermitted && <section className="rounded-xl border border-border bg-card p-4 space-y-3" aria-label="UPS rates">
-              <div><h3 className="text-sm font-bold">UPS carrier rate estimates</h3><p className="text-xs text-muted-foreground">Rates use the saved DRAFT destination and Company Settings origin. Selecting a service does not buy a label. Customer shipping charge is saved separately from UPS carrier cost.</p>
-                <label className="mt-3 grid max-w-xs gap-1 text-xs font-medium">Planned Ship Date
-                  <input aria-label="Planned Ship Date" type="date" value={form.shipDate} disabled={!isDraft || upsDraftLocked}
-                    className="h-9 rounded border border-input bg-background px-2 text-sm" onChange={event => setForm(previous => ({ ...previous, shipDate: event.target.value }))} />
-                </label>
-                {!form.shipDate && <p className="mt-1 text-xs text-muted-foreground">Set a planned Ship Date to ask UPS for delivery estimates.</p>}
-              </div>
-              <div className="space-y-2 rounded-md border border-border p-3 text-sm">
-                {upsPayer && <p><strong>UPS Billing</strong> · {upsPayerLabel(upsPayer)}</p>}
-                {upsPayerQuery.isPending && <p className="text-muted-foreground">Loading UPS payer…</p>}
-                {upsPayerQuery.isError && <div className="flex flex-wrap items-center gap-2">
-                  <p role="alert">{upsPayerQuery.error.message}</p>
-                  <Button type="button" size="sm" variant="outline" onClick={() => void upsPayerQuery.refetch()}>Retry</Button>
-                </div>}
-                {externalPayer && <p className="text-xs text-muted-foreground">UPS bills transportation to this account. PrintersHero can bill a separate handling charge.</p>}
-                {payerDraft ? <>
-                  <UpsPayerFields value={payerDraft === "choose" ? null : payerDraft} saved={upsPayer} onChange={setPayerDraft} disabled={payerSaving || upsDraftLocked} />
-                  <div className="flex flex-wrap gap-2">
-                    <Button type="button" size="sm" onClick={() => void saveUpsPayer()} disabled={payerDraft === "choose" || payerSaving || upsDraftLocked}>Save UPS payer</Button>
-                    <Button type="button" size="sm" variant="outline" disabled={payerSaving}
-                      onClick={() => { setPayerDraft(null); setPayerError(null); }}>Cancel</Button>
-                  </div>
-                </> : upsPayer && !upsDraftLocked && upsStateLoaded && !upsPayerQuery.isError && (
-                  <Button type="button" size="sm" variant="outline" disabled={upsRatesLoading || upsChargePending || dispatchPending || upsPurchaseInFlight.current}
-                    onClick={() => { setPayerError(null); setPayerDraft(upsPayer.mode === "conflict" ? "choose" : upsPayerDraft(upsPayer)); }}>
-                    {upsPayer.mode === 'conflict' ? "Choose UPS payer" : externalPayer ? "Edit UPS payer" : "Change UPS payer"}
-                  </Button>
-                )}
-                {payerError && <p role="alert" className="text-destructive">{payerError}</p>}
-              </div>
-              <Button type="button" size="sm" variant={selectedUpsRate && upsQuoteId && !upsRatesStale ? 'secondary' : 'default'}
-                aria-busy={upsRatesLoading} disabled={rateBlockerCodes.length > 0}
-                aria-describedby={rateBlockerCodes.length ? upsBlockerId + "-rates" : undefined}
-                onClick={() => void requestUpsRates()}>{upsRatesLoading ? 'Getting UPS rates…' : 'Get UPS Rates'}</Button>
-              {rateBlockerCodes.length > 0 && <div id={upsBlockerId + "-rates"} className="space-y-2 text-sm" aria-live="polite">
-                <ul className="list-disc space-y-1 pl-5">{rateBlockerCodes.map(reason => <li key={reason}>{shipmentRateBlockerText[reason]}</li>)}</ul>
-                {trackingDirty && !trackingBusy && <Button type="button" size="sm" variant="outline"
-                  onClick={() => setTrackingEdits({})}>Discard manual tracking edits</Button>}
-              </div>}
-              {externalPayer && upsQuoteId && !upsRatesStale && upsRates?.some(rate => !rate.negotiated) && <p className="text-xs text-muted-foreground">
-                For options marked published, UPS did not return the customer's negotiated rates. The final UPS charge may differ.
-              </p>}
-              {upsRateError && upsQuoteId && !upsRatesStale && <p role="alert" className="text-sm text-destructive">{upsRateError}</p>}
-              {!upsDraftLocked && !upsRatesStale && upsQuoteId && <p role="status" className="text-xs text-muted-foreground">{quoteExpired
-                ? 'UPS quote expired; displayed rates are for reference. Buy will refresh the selected service first.'
-                : `UPS quote available until ${upsQuoteExpiresAt ? new Date(upsQuoteExpiresAt).toLocaleTimeString() : 'the server expiry time'}.`}</p>}
-              {originVerification && <p className="text-xs text-muted-foreground">Shop origin verification: {originVerification.message}</p>}
-              {destinationVerification?.key === addressKey(shippingContext?.destination) &&
-                <p className="text-xs text-muted-foreground">Ship To verification: {destinationVerification.result.message}</p>}
-              {upsRates && <div className="space-y-2" role="status">{upsRates.map(rate => <label key={rate.optionId} className="flex items-start gap-2 rounded border p-2 text-sm">
-                <input type="radio" name="ups-rate" checked={selectedUpsOptionId === rate.optionId} disabled={upsDraftLocked || upsChargePending || upsRatesStale || !upsQuoteId} onChange={() => setSelectedUpsOptionId(rate.optionId)} aria-label={`Select ${rate.serviceName} ${rate.currency} ${rate.total} estimate${rate.estimatedArrival ? ` arriving ${rate.estimatedArrival}` : ''}`} />
-                <span><strong>{rate.serviceName}</strong> · {rate.currency} {rate.total} {externalPayer ? (rate.negotiated ? 'customer UPS account estimate' : 'published UPS estimate') : rate.negotiated ? 'negotiated account rate' : 'UPS returned rate'}
-                  <span className="block text-xs text-muted-foreground">{rate.estimatedArrival && /^\d{4}-\d{2}-\d{2}$/.test(rate.estimatedArrival)
-                    ? `${rate.deliveryCommitment === 'guaranteed' ? 'UPS committed arrival' : 'Estimated arrival'}: ${new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${rate.estimatedArrival}T12:00:00Z`))}${rate.estimatedDeliveryTime ? ` by ${formatUpsDeliveryTime(rate.estimatedDeliveryTime)}` : ''}`
-                    : `Delivery estimate unavailable${!form.shipDate ? ' — set a planned Ship Date and request rates again' : ' — UPS did not return an arrival date for this service'}`}</span></span>
-              </label>)}</div>}
-              {isReplacement && <p className="text-xs text-muted-foreground">Replacement labels use the existing customer shipping charge.</p>}
-              {hasManualTracking && <p className="text-xs text-muted-foreground">UPS rates cover boxes without external tracking.</p>}
-              {selectedUpsRate && upsQuoteId && upsCustomerCharges.length > 1 && <p className="text-xs text-amber-700">Combined shipment: review the customer charge on each linked Order.</p>}
-              {upsEnvironment === 'test' && <p role="status" className="flex items-start gap-2 rounded-md border border-amber-500 bg-secondary p-3 text-sm text-secondary-foreground">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                <span><strong>UPS TEST MODE.</strong> Label purchases here are simulated. Test labels and tracking cannot be used for real shipping.</span>
-              </p>}
-              <div className="space-y-2 rounded border p-3 text-sm">
-                {selectedUpsRate && upsQuoteId && <p>Selected service: <strong>{selectedUpsRate.serviceName}</strong> · {externalPayer ? (selectedUpsRate.negotiated ? 'Customer UPS account estimate' : 'Published UPS estimate') : 'Estimated UPS carrier cost'}: <strong>{selectedUpsRate.currency} {selectedUpsRate.total}</strong>{selectedUpsRate.estimatedArrival && <> · Arrival {selectedUpsRate.estimatedArrival}</>}</p>}
-                {singleCustomerCharge && selectedUpsRate && upsQuoteId && displayedCustomerCharge !== null && <p>
-                  Customer charge: <strong>${(displayedCustomerCharge / 100).toFixed(2)}</strong>{customerChargeMode && <> ({customerChargeMode})</>}
-                  {useAutomaticCharge && customerShippingHandlingFeeCents > 0 &&
-                    <span className="block text-xs text-muted-foreground">Includes ${(customerShippingHandlingFeeCents / 100).toFixed(2)} company handling.</span>}
-                </p>}
-                {customerChargeControls}
-                <Button type="button" size="sm" aria-busy={upsActionPending}
-                  disabled={purchaseBlockers.length > 0} aria-describedby={purchaseBlockers.length ? upsBlockerId : undefined}
-                  onClick={() => void buySelectedUpsLabel()}>{upsActionPending ? 'Purchasing…' : upsEnvironment === 'test' ? 'Create Test UPS Label' : 'Buy UPS Label'}</Button>
-                {purchaseBlockers.length > 0 && <div id={upsBlockerId} role="status" className="space-y-1 text-sm text-foreground">
-                  <p className="font-semibold">Cannot purchase label</p>
-                  <ul className="list-disc space-y-2 pl-5">
-                    {purchaseBlockers.map(blocker => <li key={blocker.key}>
-                      {blocker.text}
-                      {blocker.action && <Button type="button" variant="outline" size="sm" className="ml-2"
-                        onClick={blocker.action.run}>{blocker.action.label}</Button>}
-                    </li>)}
-                  </ul>
-                </div>}
-                {upsPurchaseError && <p role="alert" className="text-sm text-destructive">{upsPurchaseError}</p>}
-              </div>
-            </section>}
-            {upsCustomerCharges.length > 0 && <section aria-label="Shipping billing" className="space-y-3 rounded-xl border border-border bg-card p-4">
-              <h3 className="text-sm font-bold">Shipping billing</h3>
-              {upsCustomerCharges.map(row => {
-                const automaticPreview = useAutomaticCharge && row === editableCustomerCharge;
-                const editedPreview = editedChargeReady && row === editableCustomerCharge;
-                const displayCents = automaticPreview ? selectedRateChargeCents : editedPreview ? chargeCents
-                  : row.shippingChargeDecision === 'unset' ? (externalPayer ? 0 : null) : row.shippingCents;
-                return (
-                  <div key={row.orderId} className="space-y-1 text-sm">
-                    {automaticPreview && selectedUpsRate && <p>{selectedUpsRate.serviceName} · Estimated carrier cost: {selectedUpsRate.currency} {selectedUpsRate.total}</p>}
-                    <p>Customer shipping charge · Order {row.orderNumber}: <strong>{displayCents === null ? 'Unset' : `USD ${(displayCents / 100).toFixed(2)}`}</strong></p>
-                    {automaticPreview && <p className="text-xs text-muted-foreground">Automatically based on the selected UPS rate. Editable. Buying the label saves this amount.</p>}
-                    {editedPreview && <p className="text-xs text-muted-foreground">{isDraft && upsCarrierPermitted ? 'Manual amount. Buying the label saves this amount.' : 'Manual amount. Save it to update the customer shipping charge.'}</p>}
-                    {!automaticPreview && !editedPreview && row.shippingChargeDecision === 'ups_rate' &&
-                      <p className="text-xs text-muted-foreground">Saved from a UPS rate.</p>}
-                    <p>Billing status: {row.billingStatus === 'invoiced' ? 'Invoiced' : row.billingStatus === 'review'
-                      ? 'Review in Invoices' : externalPayer && displayCents === 0 ? 'Transportation billed by UPS'
-                        : row.billingStatus === 'no_charge' ? 'Free shipping' : 'Not yet invoiced'}</p>
-                    {row.billedInvoice && <Button type="button" variant="outline" size="sm"
-                      onClick={() => navigate(ROUTES.invoices.detail(row.billedInvoice!.id))}>
-                      Open Invoice {row.billedInvoice.displayNumber ?? row.billedInvoice.invoiceNumber}
-                    </Button>}
-                    {row.billingStatus === 'review' && !row.billedInvoice && <Button type="button" variant="outline" size="sm"
-                      onClick={() => navigate(ROUTES.orders.detail(row.orderId))}>Review Order invoices</Button>}
-                  </div>
-                );
-              })}
-              {(shipment.status === 'SHIPPED' || (isDraft && !upsCarrierPermitted)) && customerChargeControls}
-            </section>}
-            {(upsLabelHistory.length > 0 || upsActionError || upsActionMessage) && <section ref={upsLabelHistorySection} aria-label="UPS label history" className="rounded-xl border border-border bg-card p-4 space-y-3">
-              <h3 className="text-sm font-bold">UPS labels and carrier cost</h3>
-              {upsActionError && <p role="alert" className="text-sm text-destructive">{upsActionError}</p>}
-              {upsActionMessage && <p role="status" className="text-sm">{upsActionMessage}</p>}
-              {upsLabelHistory.map(purchase => purchase.status === 'REJECTED'
-                ? <details key={purchase.id} className="rounded border border-border px-3 py-2 text-sm"
-                    open={purchase.id === upsLabelHistory.at(-1)?.id}>
-                    <summary className="cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                      <strong>UPS rejected this label request</strong>
-                      {' · '}{purchase.serviceName}
-                      {purchase.rejection && <> · <time dateTime={purchase.rejection.failedAt}>
-                        {new Date(purchase.rejection.failedAt).toLocaleString()}
-                      </time></>}
-                    </summary>
-                    <div className="mt-2 space-y-1 text-xs">
-                      <p className="break-words text-destructive">{purchase.rejection?.providerDescription ?? 'No provider explanation is available for this attempt.'}</p>
-                      {purchase.rejection?.affectedField && <p>Review {purchase.rejection.affectedField}.</p>}
-                      <p className="break-words text-muted-foreground">
-                        {purchase.rejection?.httpStatus ? "HTTP " + purchase.rejection.httpStatus : purchase.errorCode}
-                        {purchase.rejection?.providerCode && <> · UPS code {purchase.rejection.providerCode}</>}
-                        {purchase.rejection?.requestReference && <> · Request reference <span className="break-all">{purchase.rejection.requestReference}</span></>}
-                      </p>
-                      {purchase.transportationPayer?.mode && purchase.transportationPayer.mode !== 'company' && <p>
-                        UPS transportation payer · {upsPayerLabel(purchase.transportationPayer)}
-                      </p>}
-                      <p>Original UPS estimate: {purchase.estimateCurrency} {(purchase.estimateCents / 100).toFixed(2)} · Carrier cost not confirmed</p>
-                    </div>
-                  </details>
-                : <div key={purchase.id} className="rounded border p-3 text-sm space-y-2">
-                <p><strong>{purchase.serviceName}</strong> · {purchase.environment === 'test' && purchase.status === 'PURCHASED' ? 'TEST LABEL CREATED' : purchase.status.replaceAll('_', ' ')}
-                  {purchase.environment === 'test' && purchase.status !== 'PURCHASED' && ' · Sandbox / Test'}
-                  {purchase.environment === 'unknown' && ' · Environment unverified'}
-                  {purchase.providerShipmentId && <> · UPS {purchase.providerShipmentId}</>}
-                </p>
-                {(purchase.environment !== 'live' || purchase.labels.some(label => label.trackingNumber.toUpperCase() === '1ZXXXXXXXXXXXXXXXX')) &&
-                  <p role="alert" className="text-xs font-semibold text-amber-700">This label is not verified for real shipping. Do not dispatch or print it as a shipping label. Historical environment is unverified unless explicitly recorded.</p>}
-                <p>Original UPS estimate: {purchase.estimateCurrency} {(purchase.estimateCents / 100).toFixed(2)} · Recorded UPS carrier cost: {purchase.carrierCostCents == null ? 'Not confirmed' : `${purchase.carrierCurrency} ${(purchase.carrierCostCents / 100).toFixed(2)}`}</p>
-                                {purchase.transportationPayer && purchase.transportationPayer.mode !== 'company' && <p>
-                  UPS transportation payer · {upsPayerLabel(purchase.transportationPayer)}
-                </p>}
-                {purchase.carrierCostCents != null && (!purchase.transportationPayer || purchase.transportationPayer.mode === 'company') && <p className="text-xs text-muted-foreground">
-                  {purchase.carrierCurrency === purchase.estimateCurrency
-                    ? `Difference from estimate: ${purchase.carrierCurrency} ${((purchase.carrierCostCents - purchase.estimateCents) / 100).toFixed(2)}.`
-                    : 'Estimate and purchased cost use different currencies; conversion is needed to compare them.'}
-                  {' '}Buying this label did not change the customer shipping charge.</p>}
-                {purchase.status === 'VOID_ACCEPTED' && <p className="text-xs text-amber-700">UPS accepted the void request. Carrier credit is not confirmed; original cost remains recorded.</p>}
-                {purchase.status === 'EXTERNAL_CANCEL_REPORTED' && <p className="text-xs text-amber-700">Operator reported external cancellation: {purchase.externalCancelReason}. UPS void and carrier credit are not confirmed here.</p>}
-                {purchase.status === 'SAMPLE_RETIRED' && <p className="text-xs text-amber-700">Sample label retired locally. Original label, cost, and audit history remain. No UPS void or carrier credit was confirmed.</p>}
-                {purchase.adjustments?.map(adjustment => <p key={adjustment.id} className="text-xs">{adjustment.kind === 'CONFIRMED_CREDIT' ? 'Confirmed carrier credit' : 'Carrier cost adjustment'}: {adjustment.currency} {(adjustment.amountCents / 100).toFixed(2)} · {adjustment.providerReference}</p>)}
-                {purchase.errorCode && <p className="text-xs text-destructive">Carrier action needs review: {purchase.errorCode}</p>}
-                {purchase.status === 'UNCERTAIN' && <UpsPurchaseRecovery shipmentId={shipment.id} purchaseId={purchase.id} canRecover={purchase.canRecoverRecordedPurchase === true} savedResponseAvailable={purchase.savedPurchaseResponseAvailable === true} onChanged={async () => { acceptCarrierReadback((await shipmentQuery.refetch()).data); await refreshUpsState(shipment.id); }} />}
-                {purchase.voidProviderCode && <p className="text-xs text-destructive">UPS void response code: {purchase.voidProviderCode}</p>}
-                {purchase.status === 'MAPPING_REQUIRED' && <div className="rounded border border-amber-500 p-3 space-y-2">
-                  <p role="alert" className="text-xs font-semibold">UPS completed this purchase, but its response did not identify which saved box owns each label. Preview each label and match the printed box reference. Printing and dispatch remain blocked until all labels are matched. Do not buy again.</p>
-                  {purchase.labels.map(label => <label key={label.id} className="flex flex-wrap items-center gap-2 text-xs">
-                    <span>UPS label {label.providerResultOrdinal ?? '?'} · {label.trackingNumber}</span>
-                    <Button type="button" variant="secondary" size="sm" onClick={() => void openUpsLabel(purchase.id, label, false)}>Preview label</Button>
-                    <select aria-label={`Box for UPS label ${label.trackingNumber}`} className="rounded border bg-background p-1"
-                      value={boxByUpsLabelId[label.id] ?? ''} onChange={event => { setBoxByUpsLabelId(previous => ({ ...previous, [label.id]: event.target.value })); setBoxMappingConfirmed(false); }}>
-                      <option value="">Select physical box</option>
-                      {shipment.packages.filter(pkg => !purchase.packageIds || purchase.packageIds.includes(pkg.id))
-                        .map(pkg => <option key={pkg.id} value={pkg.id}>Box {pkg.ordinal} · {pkg.packageReference}</option>)}
-                    </select>
-                  </label>)}
-                  <label className="flex items-start gap-2 text-xs"><input type="checkbox" checked={boxMappingConfirmed}
-                    onChange={event => setBoxMappingConfirmed(event.target.checked)} />I checked each label’s printed box reference against the selected physical box.</label>
-                  <Button type="button" variant="outline" size="sm" disabled={upsActionPending || !boxMappingConfirmed ||
-                    purchase.labels.some(label => !boxByUpsLabelId[label.id]) ||
-                    new Set(purchase.labels.map(label => boxByUpsLabelId[label.id])).size !== purchase.labels.length}
-                    onClick={() => void verifyBoxMapping(purchase)}>Save verified box mapping</Button>
-                </div>}
-                {purchase.status === 'PURCHASED' && purchase.environment === 'live' && purchase.labels.length > 1 &&
-                  purchase.labels.every(label => label.packageId && label.trackingNumber.toUpperCase() !== '1ZXXXXXXXXXXXXXXXX') &&
-                  <div className="flex flex-wrap items-center gap-2">
-                    <ShippingDocumentPrintDialog shipmentId={shipment.id} documentType="ups_label" purchaseId={purchase.id}
-                      packageIds={shipment.packages.map(pkg => pkg.id)} label="Print All Labels" />
-                    <Button type="button" variant="secondary" size="sm" onClick={() => void downloadAllUpsLabels(purchase.id)}>Download All Labels</Button>
-                  </div>}
-                {purchase.labels.map(label => {
-                  const box = shipment.packages.find(pkg => pkg.id === label.packageId);
-                  const printable = purchase.environment === 'live' && label.trackingNumber.toUpperCase() !== '1ZXXXXXXXXXXXXXXXX';
-                  return <div key={label.id} className="space-y-2 rounded border border-border p-2">
-                    <p className="break-words">{box ? boxTitle(box.ordinal, shipment.packages) : label.packageId ? 'Box' : 'Unmatched label'} · {label.trackingNumber}</p>
-                    {purchase.status === 'PURCHASED' && label.packageId && <div className="flex flex-wrap items-center gap-2">
-                      {printable && <ShippingDocumentPrintDialog shipmentId={shipment.id} documentType="ups_label" purchaseId={purchase.id} packageId={label.packageId} label="Direct Print" />}
-                      <Button type="button" variant="secondary" size="sm" onClick={() => void openUpsLabel(purchase.id, label, printable)}>
-                        {printable ? 'Preview / Browser Print' : 'Preview evidence'}
-                      </Button>
-                      {printable && <Button type="button" variant="secondary" size="sm" onClick={() => void downloadUpsLabel(purchase.id, label, purchase.environment, true)}>Download 4 × 6 PDF</Button>}
-                      <Button type="button" variant="secondary" size="sm" onClick={() => void downloadUpsLabel(purchase.id, label, purchase.environment)}>Download evidence</Button>
-                    </div>}
-                  </div>;
-                })}
-                {['PURCHASED', 'MAPPING_REQUIRED', 'VOID_UNCERTAIN', 'VOID_REQUESTING', 'VOID_ACCEPTED', 'EXTERNAL_CANCEL_REPORTED'].includes(purchase.status) && <UpsLabelVoidControl shipmentId={shipment.id} shipmentReference={shipment.shipmentReference || shipment.id} shipmentStatus={shipment.status} purchaseId={purchase.id} onChanged={async () => {
-                  acceptCarrierReadback((await shipmentQuery.refetch()).data);
-                  await Promise.all([refreshUpsState(shipment.id), ...(canReviewRepack ? [repackAvailability.refetch()] : [])]);
-                }} />}
-                {['PURCHASED', 'MAPPING_REQUIRED'].includes(purchase.status) && <Button type="button" variant="outline" size="sm" disabled={upsActionPending} onClick={() => setExternalCancelPurchaseId(purchase.id)}>Report external cancellation</Button>}
-                {isDraft && purchase.status === 'PURCHASED' && purchase.environment !== 'live' &&
-                  purchase.providerShipmentId?.toUpperCase() === '1ZXXXXXXXXXXXXXXXX' && purchase.labels.length > 0 &&
-                  purchase.labels.every(label => label.trackingNumber.toUpperCase() === '1ZXXXXXXXXXXXXXXXX') &&
-                  <Button type="button" variant="outline" size="sm" disabled={upsActionPending}
-                    onClick={() => setRetireSamplePurchaseId(purchase.id)}>Retire sample label for replacement</Button>}
-                {retireSamplePurchaseId === purchase.id && <div className="space-y-2 rounded border border-amber-500 p-2">
-                  <p className="text-xs">Owner/Admin review: this retires only the saved placeholder label. It does not contact UPS, confirm a void or refund, change the customer charge, or mark the shipment shipped. The original evidence remains in history.</p>
-                  {purchase.environment === 'unknown' && <p className="text-xs font-semibold">This historical label’s environment is unverified. Confirm test-mode provenance and record its evidence before proceeding.</p>}
-                  <textarea aria-label="Sample retirement reason" className="w-full rounded border p-2" value={retireSampleReason}
-                    onChange={event => setRetireSampleReason(event.target.value)} placeholder="Why is this sample label being replaced?" />
-                  <input aria-label="Test environment evidence reference" className="w-full rounded border p-2" value={retireSampleEvidence}
-                    onChange={event => setRetireSampleEvidence(event.target.value)} placeholder="Deployment, UPS account, or support evidence reference" />
-                  <Button type="button" variant="outline" size="sm" disabled={upsActionPending || retireSampleReason.trim().length < 10 ||
-                    (purchase.environment === 'unknown' && retireSampleEvidence.trim().length < 8)} onClick={() => void retireSampleLabel()}>Retire saved sample</Button>
-                  <Button type="button" variant="secondary" size="sm" className="ml-2" onClick={() => setRetireSamplePurchaseId(null)}>Cancel</Button>
-                </div>}
-                {purchase.status === 'PURCHASED' && upsEnvironment !== null && purchase.environment !== upsEnvironment &&
-                  <p className="text-xs text-amber-700">Provider void requires a connection to this label’s original {purchase.environment === 'unknown' ? 'verified' : purchase.environment} environment. Use carrier support for historical unverified labels.</p>}
-                {externalCancelPurchaseId === purchase.id && <div className="space-y-2 rounded border p-2"><p className="text-xs">This records an operator report only. It does not call UPS, refund a carrier cost, or reverse fulfillment.</p><textarea aria-label="External cancellation reason" className="w-full rounded border p-2" value={externalCancelReason} onChange={event => setExternalCancelReason(event.target.value)} placeholder="Reason" /><input aria-label="External cancellation reference" className="w-full rounded border p-2" value={externalCancelReference} onChange={event => setExternalCancelReference(event.target.value)} placeholder="UPS or support reference, if available" /><button type="button" className="rounded border px-2 py-1 text-xs" disabled={upsActionPending || externalCancelReason.trim().length < 3} onClick={() => void recordExternalCancellation()}>Record external cancellation</button><button type="button" className="ml-2 rounded border px-2 py-1 text-xs" onClick={() => setExternalCancelPurchaseId(null)}>Cancel</button></div>}
-                {purchase.carrierCostCents != null && <Button type="button" variant="outline" size="sm" onClick={() => setCarrierAdjustmentPurchaseId(purchase.id)}>Record carrier credit / adjustment</Button>}
-                {carrierAdjustmentPurchaseId === purchase.id && <div className="space-y-2 rounded border p-2"><p className="text-xs">Use carrier billing evidence. A void request alone does not prove a credit.</p><select aria-label="Carrier adjustment type" className="w-full rounded border p-2" value={carrierAdjustmentKind} onChange={event => setCarrierAdjustmentKind(event.target.value as 'CONFIRMED_CREDIT' | 'CARRIER_ADJUSTMENT')}><option value="CONFIRMED_CREDIT">Confirmed carrier credit</option><option value="CARRIER_ADJUSTMENT">Later carrier cost adjustment (+ or −)</option></select><input aria-label="Carrier adjustment amount" type="number" step="0.01" className="w-full rounded border p-2" value={carrierAdjustmentAmount} onChange={event => setCarrierAdjustmentAmount(event.target.value)} placeholder="Amount in carrier currency" /><input aria-label="Carrier adjustment reference" className="w-full rounded border p-2" value={carrierAdjustmentReference} onChange={event => setCarrierAdjustmentReference(event.target.value)} placeholder="UPS statement or credit reference" /><button type="button" className="rounded border px-2 py-1 text-xs" disabled={upsActionPending || !carrierAdjustmentAmount || !carrierAdjustmentReference.trim()} onClick={() => void recordCarrierAdjustment(purchase)}>Record evidence</button><button type="button" className="ml-2 rounded border px-2 py-1 text-xs" onClick={() => setCarrierAdjustmentPurchaseId(null)}>Cancel</button></div>}
-              </div>)}
-            </section>}
-            {!isReversed && <PackageTrackingPanel shipment={shipment} busy={trackingBusy} edits={trackingEdits} setEdits={setTrackingEdits}
-              editable={isDraft && !upsActionPending && upsStateLoaded && (!upsActivePurchase || upsActivePurchase.status === 'PURCHASED')}
-              onSave={savePackageTracking} />}
-            {shipment.reversal && (isReversed
-              ? <ReversedShipmentHistory reversal={shipment.reversal} shipment={shipment} purchases={upsLabelHistory} loading={!upsStateLoaded && !upsActionError} error={!upsStateLoaded && Boolean(upsActionError)} />
-              : <ReversedShipmentHistory reversal={shipment.reversal} {...predecessor} onOpen={() => openRelatedShipment(shipment.reversal!.originalShipmentId)} />)}
-            {!isReversed && !isReplacement && !hasManualTracking && (isDraft || shipment.trackingPackages?.some(track => track.source === 'legacy')) &&
-              <section className="overflow-hidden rounded-xl border border-border bg-card">
-                <div className="border-b border-border bg-muted/30 px-4 py-3"><h3 className="text-sm font-bold">Carrier &amp; Tracking</h3></div>
-                <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2">
-                  {([["carrier", "Carrier"], ["serviceLevel", "Service Level"], ["trackingNumber", "Tracking Number"]] as const)
-                    .filter(([key]) => !(isDraft && key === 'carrier') &&
-                      (key !== 'trackingNumber' || shipment.packages.length <= 1 || shipment.trackingPackages?.some(track => track.source === 'legacy')))
-                    .map(([key, label]) => <label key={key} className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">{label}<div className="flex gap-1">
-                      <input aria-label={label} type="text" className="h-9 min-w-0 flex-1 rounded border border-input bg-background px-2 text-sm text-foreground"
-                        value={form[key]} disabled={!isDraft || upsDraftLocked} onChange={event => setForm(previous => ({ ...previous, [key]: event.target.value }))} />
-                      {key === 'trackingNumber' && form.trackingNumber && <button type="button" aria-label="Copy tracking number" className="rounded border px-2 hover:bg-muted"
-                        onClick={() => navigator.clipboard?.writeText(form.trackingNumber)}><Copy className="h-4 w-4" /></button>}
-                    </div></label>)}
-                </div>
-              </section>}
             <details className="rounded-xl border border-border bg-card p-4" open={!!form.internalNotes || undefined}><summary className="cursor-pointer text-sm font-semibold">Shipment Internal Notes</summary><textarea aria-label="Shipment internal notes" className="mt-3 w-full resize-none rounded border border-input bg-background p-3 text-sm" rows={2} placeholder="Internal shipping instructions..." value={form.internalNotes} disabled={!isDraft || upsDraftLocked} onChange={event => setForm(previous => ({ ...previous, internalNotes: event.target.value }))} /></details>
           </section>
 
@@ -2495,8 +2576,16 @@ function ShipmentEditor({
 
             {isDraft && <div className="flex flex-col gap-3">
               <div role="status" className="text-xs text-muted-foreground">{draftSaveState === 'saving' ? 'Saving draft…' : draftSaveState === 'failed' ? 'Save failed' : validationErrors.size > 0 && savedEditableDraftKey.current === draftKey ? 'Package and address details saved; correct the highlighted allocation before shipping.' : hasUnsavedChanges ? 'Unsaved changes' : draftSaveState === 'saved' ? 'Saved' : 'Draft saved'}{draftSaveError && <span className="block text-destructive">{draftSaveError}</span>}{draftSaveState === 'failed' && !['DRAFT_STALE', 'DRAFT_REQUEST_ID_REUSED'].includes(lastError?.code ?? '') && <button type="button" className="mt-1 font-semibold underline" onClick={retryDraftSave}>Retry save</button>}</div>
-              <Button type="button" className="w-full rounded-lg py-3" aria-busy={markShipped.isPending || updateShipment.isPending}
-                disabled={markShippedDisabled} onClick={() => void handleMarkShipped()}>{(markShipped.isPending || updateShipment.isPending) ? <Loader2 className="animate-spin" /> : <CheckCircle />}MARK AS SHIPPED</Button>
+              {(markShippedDisabled && (!autoConfirmLabel || needsShipmentConfirmation || !upsCarrierPermitted)) &&
+                <p className="text-sm text-muted-foreground" role="status">{trackingDirty ? "Save or discard manual tracking edits before finishing."
+                  : validationErrors.size > 0 ? "Correct the highlighted quantities before finishing."
+                  : allocatedCount <= 0 ? "Allocate quantities to a package before finishing."
+                  : missingDestination.length > 0 ? "Complete the destination address before finishing."
+                  : missingBlindSender.length > 0 ? "Complete the blind sender address before finishing."
+                  : carrierSelectionRequired || carrierNameRequired ? "Choose the shipment carrier before finishing."
+                  : upsActivePurchase?.status === "MAPPING_REQUIRED" ? "Match each purchased label to its package before finishing."
+                  : upsActionPending || dispatchPending ? "Shipment action in progress."
+                  : "Resolve pending label, tracking, or draft changes before finishing."}</p>}
             </div>}
             {lastError && <p role="alert" className="rounded border border-destructive/30 p-3 text-sm text-destructive">{lastError.message}</p>}
             {repackAvailability.data?.eligible && <button type="button" className="rounded border px-3 py-2 text-sm font-semibold hover:bg-muted"

@@ -297,17 +297,23 @@ describe("FulfillmentWorkspacePage direct fulfillment route", () => {
     act(() => root.unmount());
   });
 
-  test('all multiple saved drafts are selectable without creating or silently picking one', () => {
+  test('resumes the labeled draft ahead of a newer empty draft without creating a shipment', async () => {
     detail = makeDetail({ fulfillmentType: 'SHIP' });
     detail.shipments = ['draft-one', 'draft-two'].map(id => ({ id, shipmentReference: id, status: 'DRAFT', scope: 'SINGLE_ORDER', orderCount: 1 }));
+    detail.shipmentTracking = { statusLabel: 'Not shipped', hasShipments: true, trackingPackages: [], staffShipments: [
+      { id: 'draft-one', shipmentReference: 'draft-one', status: 'DRAFT', updatedAt: '2026-12-11', packedQuantity: 0, packageCount: 0, tracking: [] },
+      { id: 'draft-two', shipmentReference: 'draft-two', status: 'DRAFT', updatedAt: '2026-12-10', packedQuantity: 400, packageCount: 1,
+        tracking: [{ source: 'purchased', number: '1ZQA400' }], labelState: 'purchased' },
+    ] };
     const { container, root } = render();
-    expect(container.textContent).toContain('Choose a saved draft shipment');
-    expect(container.querySelector('[data-testid="shipment-editor"]')).toBeNull();
-    expect(button(container, 'Start shipment')).toBeUndefined();
-    act(() => Simulate.click(button(container, 'draft-two')));
     expect(container.querySelector('[data-testid="shipment-editor"]')?.getAttribute('data-shipment-id')).toBe('draft-two');
-    act(() => Simulate.click(button(container, 'draft-one')));
+    expect(container.textContent).toContain('400 packed');
+    expect(container.textContent).toContain('1ZQA400');
+    expect(button(container, 'Start another shipment')).toBeTruthy();
+    await act(async () => Simulate.click(button(container, 'Open draft-one · Empty draft')));
     expect(container.querySelector('[data-testid="shipment-editor"]')?.getAttribute('data-shipment-id')).toBe('draft-one');
+    await act(async () => Simulate.click(button(container, 'Open draft-two · UPS label purchased · Awaiting shipment confirmation')));
+    expect(container.querySelector('[data-testid="shipment-editor"]')?.getAttribute('data-shipment-id')).toBe('draft-two');
     expect(createShipment).not.toHaveBeenCalled();
     act(() => root.unmount());
   });
@@ -319,7 +325,9 @@ describe("FulfillmentWorkspacePage direct fulfillment route", () => {
     expect(container.querySelector('[data-testid="shipment-editor"]')?.getAttribute('data-shipment-id')).toBe('shipment-1');
     await act(async () => Simulate.click(button(container, terminalAction)));
     act(rerender);
-    expect(container.querySelector('[data-testid="shipment-editor"]')).toBeNull();
+    if (terminalAction === "Mock saved partial shipment") {
+      expect(container.querySelector('[data-testid="shipment-editor"]')?.getAttribute('data-shipment-id')).toBe('shipment-1');
+    } else expect(container.querySelector('[data-testid="shipment-editor"]')).toBeNull();
     expect(button(container, 'Start shipment').disabled).toBe(false);
     await act(async () => Simulate.click(button(container, 'Start shipment')));
     expect(container.querySelector('[data-testid="shipment-editor"]')?.getAttribute('data-shipment-id')).toBe('shipment-2');

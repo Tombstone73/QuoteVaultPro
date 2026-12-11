@@ -302,7 +302,7 @@ test('saved unpacked quantities stay unpacked and never count as packed', async 
   } finally { act(() => root.unmount()); }
 });
 
-test('an untouched empty draft initializes on the server and uses the saved stock allocation after reopen', async () => {
+test('an untouched empty draft stays empty until staff fills Package 1 and preserves the saved allocation after reopen', async () => {
   jest.useFakeTimers();
   immutableQuery = true;
   shipment.canInitializeAllocations = true;
@@ -329,6 +329,9 @@ test('an untouched empty draft initializes on the server and uses the saved stoc
   try {
     await act(async () => root.render(<FulfillmentShipmentEditor />));
     expect(container.querySelector<HTMLSelectElement>('select[aria-label^="Package assignment: Magnetic"]')!.value).toBe('');
+    await act(async () => { jest.advanceTimersByTime(500); });
+    expect(save).not.toHaveBeenCalled();
+    act(() => Simulate.click(button(container, 'Fill Package 1 with available quantities')));
     await act(async () => { jest.advanceTimersByTime(500); });
     expect(save).toHaveBeenCalledTimes(1);
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ initializeAllocations: true, expectedUpdatedAt: '2026-10-01T12:00:00.000Z' }));
@@ -569,7 +572,7 @@ test('existing split package quantities remain separate and zero removes only th
   }
 });
 
-test('destination leads packing, documents precede Save/Mark, and each document has explicit Preview and direct Print', async () => {
+test('shipment actions precede line items and each document has explicit Preview and direct Print', async () => {
   const container = document.createElement('div'); const root = createRoot(container);
   try {
     await act(async () => root.render(<FulfillmentShipmentEditor />));
@@ -581,8 +584,8 @@ test('destination leads packing, documents precede Save/Mark, and each document 
     expect(container.textContent).toContain('Rounded corners');
     const text = container.textContent!;
     expect(text.indexOf('Ship To')).toBeLessThan(text.indexOf('Items in Shipment'));
-    expect(text.indexOf('Items in Shipment')).toBeLessThan(text.indexOf('Carrier & Tracking'));
-    expect(text.indexOf('Documents')).toBeLessThan(text.indexOf('MARK AS SHIPPED'));
+    expect(text.indexOf('Carrier & Tracking')).toBeLessThan(text.indexOf('Items in Shipment'));
+    expect(text.indexOf('MARK AS SHIPPED')).toBeLessThan(text.indexOf('Items in Shipment'));
     expect(text).not.toContain('SAVE DRAFT');
     expect(Array.from(container.querySelectorAll('a[aria-label^="Preview"]')).map(a => a.getAttribute('href'))).toEqual([
       '/fulfillment/shipments/shipment-1/manifest?documentType=packing_slip',

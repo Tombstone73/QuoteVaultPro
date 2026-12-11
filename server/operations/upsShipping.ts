@@ -9,7 +9,7 @@ import { organizationBusinessToday } from '../lib/orderDueDate';
 import { getOrganizationTimezone } from '../services/orderDueDateService';
 import { upsEnvironmentMode, upsConnectionStatus } from '../services/ups/upsConnection';
 import { applyUpsRateToCustomerCharge, billShipmentCustomerCharge, customerShippingChargeFromUpsRate, getUpsCustomerCharges, manualCustomerShippingCharge } from '../services/ups/upsCharges';
-import { getUpsLabelHistory, recoverRecordedUpsPurchase } from '../services/ups/upsLabels';
+import { getUpsLabelHistory, recoverRecordedUpsPurchase, upsPurchaseConfirmsShipment } from '../services/ups/upsLabels';
 import { enqueueUpsSubmission } from '../services/ups/upsStaffSubmissions';
 import { getUpsRates, resolveUpsShippingContext, selectedUpsQuoteRate, verifyUpsShipmentDestination } from '../services/ups/upsRates';
 import { canonicalFulfillmentOperations } from '../services/fulfillment/canonicalFulfillmentOperations';
@@ -155,10 +155,10 @@ export const selectRate = defineStaffProtected({ ...staff,id:'ups.applySelectedR
   },async execute(a,i,tx){return applyUpsRateToCustomerCharge({...i,organizationId:a.organizationId,actorUserId:a.userId},tx);} });
 
 export const purchase = defineStaffProtected({ ...staff,id:'ups.purchaseLabel',version:'2',description:'Queue the reviewed UPS purchase for post-commit submission. The estimate is not a guaranteed final carrier cost. Do not retry an uncertain purchase.',
-  input:selection.extend({customerCharge:z.discriminatedUnion('source',[
+  input:selection.extend({markShipped:z.boolean().optional(),customerCharge:z.discriminatedUnion('source',[
     z.object({source:z.literal('selected_rate'),expectedShippingCents:cents.optional()}).strict(),
     z.object({source:z.literal('manual'),shippingCents:cents,expectedOrderUpdatedAt:z.string().datetime({offset:true})}).strict()]).optional()}).strict(),
-  transports:[{method:'POST',path:`${base}/ups-labels/purchase`}],effects:['Commit native billing decision and purchase claim','Request UPS labels once; retain uncertain attempts for investigation'],
+  transports:[{method:'POST',path:`${base}/ups-labels/purchase`}],effects:['Commit native billing decision and purchase claim','Request UPS labels once; retain uncertain attempts for investigation','Confirm the packed shipment when the enabled tenant setting and saved labels allow it'],
   async preview(a,i,tx){const v=await selectedOffer(a,i,tx);
     const history=await getUpsLabelHistory(a.organizationId,i.shipmentId);
     if(history.some(p=>['REQUESTING','UNCERTAIN','PURCHASED','MAPPING_REQUIRED','VOID_REQUESTING','VOID_UNCERTAIN'].includes(p.status)))throw new StaffOperationError(409,'Existing or uncertain purchase: inspect attempt history.');
@@ -166,7 +166,9 @@ export const purchase = defineStaffProtected({ ...staff,id:'ups.purchaseLabel',v
     if(automatic && !i.customerCharge)throw new StaffOperationError(409,'Choose and review the customer shipping charge first.');
     const total=i.customerCharge?.source==='manual'?i.customerCharge.shippingCents:i.customerCharge?.source==='selected_rate'&&automatic?customerShippingChargeFromUpsRate(i.quoteId,v.rate,v.fee).shippingCents:null;
     if(i.customerCharge?.source==='selected_rate' && i.customerCharge.expectedShippingCents !== (total ?? v.charges[0]?.shippingCents))throw new StaffOperationError(409,'Specify the exact reviewed customer shipping amount.');
-    return {summary:`Purchase ${v.rate.serviceName}: estimated ${v.rate.currency} ${v.rate.total}`,revision:fingerprint([v.display,v.charges,v.details.shipment.updatedAt,history.map(p=>[p.id,p.status,p.updatedAt])]),details:{...v.display,customerCharge:total===null?'preserve existing':'set reviewed amount',newCustomerShippingCents:total}};
+    const markShipped = await upsPurchaseConfirmsShipment(a.organizationId, upsEnvironmentMode(), tx ?? db);
+    if (i.markShipped !== undefined && i.markShipped !== markShipped) throw new StaffOperationError(409, 'The shipment confirmation setting changed. Review the purchase again.');
+    return {summary:`Purchase ${v.rate.serviceName}: estimated ${v.rate.currency} ${v.rate.total}${markShipped ? ' and confirm the packed shipment when labels are ready' : ''}`,revision:fingerprint(markShipped ? [v.display,v.charges,v.details.shipment.updatedAt,history.map(p=>[p.id,p.status,p.updatedAt]),markShipped] : [v.display,v.charges,v.details.shipment.updatedAt,history.map(p=>[p.id,p.status,p.updatedAt])]),details:{...v.display,...(markShipped ? {markShipped} : {}),customerCharge:total===null?'preserve existing':'set reviewed amount',newCustomerShippingCents:total}};
   },execute:(a,i,tx)=>enqueueUpsSubmission(a,'ups.purchaseLabel','2',i,tx) });
 
 export const voidLabel = defineStaffProtected({ ...admin,id:'ups.voidLabel',version:'2',description:'Queue an owner/admin UPS void after commit. Carrier acceptance and credits are not implied.',

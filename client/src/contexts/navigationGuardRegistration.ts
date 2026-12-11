@@ -1,12 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useRef } from "react";
 import type { NavigateOptions } from "react-router-dom";
 import { useWorkspace, type WorkspaceNavigation } from "./WorkspaceContext";
-import type { NavigationGuardDiagnostics, NavigationGuardFn, NavigationGuardTarget } from "./navigationGuardCore";
+import type { NavigationGuardDiagnostics, NavigationGuardFn, NavigationGuardOptions, NavigationGuardScope, NavigationGuardTarget } from "./navigationGuardCore";
 
 interface NavigationGuardContextValue {
-  registerGuard: (guard: NavigationGuardFn, shouldBlock: () => boolean, label?: string, workspace?: { workspaceId?: string; isWorkspaceActive?: () => boolean; save?: () => Promise<void> }) => () => void;
+  registerGuard: (guard: NavigationGuardFn, shouldBlock: () => boolean, label?: string, workspace?: NavigationGuardScope) => () => void;
   requestExit?: (workspaceId?: string, target?: NavigationGuardTarget) => boolean | Promise<boolean>;
   guardedNavigate: (to: NavigationGuardTarget, options?: NavigateOptions, workspaceId?: string, navigation?: WorkspaceNavigation) => void;
+  hasDepartureGuard?: (workspaceId?: string) => boolean;
   isGuardActive: (workspaceId?: string) => boolean;
   getGuardDiagnostics: () => NavigationGuardDiagnostics;
   subscribeGuards?: (listener: () => void) => () => void;
@@ -19,7 +20,7 @@ export const useOptionalNavigationGuard = () => {
   const context = useContext(NavigationGuardContext);
   const workspace = useWorkspace();
   const owner = useRef(workspace); owner.current = workspace;
-  const registerGuard = useCallback((guard: NavigationGuardFn, shouldBlock: () => boolean, label?: string, options?: { save?: () => Promise<void> }) => context?.registerGuard(guard, shouldBlock, label, {
+  const registerGuard = useCallback((guard: NavigationGuardFn, shouldBlock: () => boolean, label?: string, options?: NavigationGuardOptions) => context?.registerGuard(guard, shouldBlock, label, {
     ...options, workspaceId: owner.current?.id, isWorkspaceActive: () => owner.current?.isActive() ?? true,
   }) ?? (() => {}), [context?.registerGuard, workspace?.id]);
   const guardedNavigate = useCallback((to: NavigationGuardTarget, options?: NavigateOptions) => {

@@ -1,14 +1,18 @@
 import { assertUpsShipmentCarrier, carrierSelectionRequiredSql } from '../fulfillment/shipmentCarrier';
 import { createHash, randomUUID } from 'node:crypto';
 import { and, eq, getTableColumns, gt, inArray, ne, sql } from 'drizzle-orm';
-import { companySettings, fulfillmentEvents, invoices, orderLineItems, orders, shipmentItems, shipmentOrders, shipmentPackages, shipments,
+import { companySettings, fulfillmentEvents, invoices, orderLineItems, organizations, orders, shipmentItems, shipmentOrders, shipmentPackages, shipments,
   upsCarrierAdjustments, upsLabelPurchases, upsLabelPurchaseOrders, upsPackageLabels, upsShipmentRateQuotes } from '@shared/schema';
 import type { ShippingParty } from '@shared/shippingDocuments';
 import { db } from '../../db';
-import type { StaffOperationTransaction } from '../../operations';
+import type { StaffOperationActor, StaffOperationTransaction } from '../../operations';
+import { hasCurrentStaffMembership } from '../../operations/currentStaffMembership';
 import { isFulfillmentQueueEligibleOrder } from '../fulfillment/eligibility';
 import { FulfillmentDashboardRepo, ShipmentRepo } from '../fulfillment/repository';
 import { FulfillmentHttpError } from '../fulfillment/types';
+import { canonicalFulfillmentOperations } from '../fulfillment/canonicalFulfillmentOperations';
+import { withOperationalEventScope } from '../operationalDependencyEvents';
+import { fulfillmentShippingPreferences } from '@shared/fulfillmentVerification';
 import { assertRepackAllocations, repackSourceSql } from '../fulfillment/shipmentRepackEvidence';
 import { assertUnusedPackageTracking } from '../fulfillment/packageTracking';
 import { isCanceledOrder } from '@shared/operationalState';
@@ -197,6 +201,8 @@ async function purchaseHistory(orgId: string, shipmentId: string) {
     return { ...row, rejection,
       transportationPayer: purchasePayerEvidence(providerEvidence),
       packageIds: purchasedBoxIds(providerEvidence),
+      autoConfirmShipment: object(providerEvidence).autoConfirmShipment === true,
+      selectedOptionId: str(object(providerEvidence).selectedQuoteOptionId),
       savedPurchaseResponseAvailable: Boolean(object(providerEvidence).response),
       voidProviderCode: str(object(providerEvidence).voidProviderCode) || null,
       voidResult: object(providerEvidence).voidResult ?? null,
@@ -323,12 +329,60 @@ async function persistUpsPurchase(orgId: string, attempt: typeof upsLabelPurchas
   }
 }
 
+export async function upsPurchaseConfirmsShipment(orgId: string, environment: string, runner: Pick<typeof db, 'select'> = db) {
+  if (environment !== 'live') return false;
+  const [organization] = await runner.select({ settings: organizations.settings }).from(organizations)
+    .where(eq(organizations.id, orgId)).limit(1);
+  return fulfillmentShippingPreferences(organization?.settings).autoConfirmLabelPurchases;
+}
+
+type ShipmentConfirmation = 'manual' | 'mapping_required' | 'needs_confirmation' | 'shipped';
+
+export async function finishPurchasedShipment(actor: StaffOperationActor, shipmentId: string, purchaseId: string): Promise<ShipmentConfirmation> {
+  const orgId = actor.organizationId;
+  try {
+    await withOperationalEventScope(() => db.transaction(async tx => {
+      if (!await hasCurrentStaffMembership(actor, tx)) {
+        throw new FulfillmentHttpError(403, 'Current staff authority required to confirm shipment.', 'FORBIDDEN');
+      }
+      await canonicalFulfillmentOperations.inTransaction(tx).markShipmentShipped(orgId, shipmentId, actor.userId, {
+        clientRequestId: purchaseId, confirmingUpsPurchaseId: purchaseId,
+      });
+    }));
+    return 'shipped';
+  } catch {
+    // A failure after the transition commits can leave only post-commit work
+    // unacknowledged. The saved shipment is authoritative for this response.
+    const [shipment] = await db.select({ status: shipments.status }).from(shipments)
+      .where(and(eq(shipments.organizationId, orgId), eq(shipments.id, shipmentId))).limit(1).catch(() => []);
+    if (shipment?.status === 'SHIPPED') return 'shipped';
+    console.warn('[ups-label] Purchased label saved; shipment confirmation pending.', { shipmentId, purchaseId });
+    return 'needs_confirmation';
+  }
+}
+
 export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
   quoteId: string;
   optionId: string;
+  markShipped?: boolean;
   customerCharge?: { source: 'selected_rate'; expectedShippingCents?: number }
     | { source: 'manual'; shippingCents: number; expectedOrderUpdatedAt: string };
-}, actorUserId?: string | null, beforeClaim?: (tx: StaffOperationTransaction) => Promise<void>, recordClaim?: (tx: StaffOperationTransaction, attemptId:string) => Promise<void>) {
+}, actorUserId?: string | null, beforeClaim?: (tx: StaffOperationTransaction) => Promise<void>, recordClaim?: (tx: StaffOperationTransaction, attemptId:string) => Promise<void>, actor?: StaffOperationActor) {
+  // Browser retries may arrive after the rate expired or the shipment became
+  // terminal. Recover only the exact recorded auto-confirmation purchase.
+  const prior = input.markShipped === false ? undefined : (await purchaseHistory(orgId, shipmentId)).find(row =>
+    row.autoConfirmShipment && row.quoteId === input.quoteId && row.selectedOptionId === input.optionId &&
+    (row.status === 'PURCHASED' || row.status === 'MAPPING_REQUIRED'));
+  if (prior) {
+    const [shipment] = await db.select({ status: shipments.status }).from(shipments)
+      .where(and(eq(shipments.organizationId, orgId), eq(shipments.id, shipmentId))).limit(1);
+    const shipmentConfirmation: ShipmentConfirmation = shipment?.status === 'SHIPPED' ? 'shipped' :
+      prior.status === 'MAPPING_REQUIRED' ? 'mapping_required' : 'needs_confirmation';
+    return { attemptId: prior.id, environment: prior.environment, providerShipmentId: prior.providerShipmentId,
+      transportationPayer: prior.transportationPayer, carrierCostCents: prior.carrierCostCents, carrierCurrency: prior.carrierCurrency,
+      shipmentConfirmation, mappingRequired: prior.status === 'MAPPING_REQUIRED',
+      labels: prior.labels.map(({ packageId, trackingNumber }) => ({ packageId, trackingNumber })) };
+  }
   const details = await resolveUpsShippingContext(orgId, shipmentId);
   const credentials = await upsRateCredentials(orgId);
   if (!details.packages.length) throw new FulfillmentHttpError(409, 'All boxes already have external tracking.', 'UPS_NO_UNLABELED_PACKAGES');
@@ -457,11 +511,17 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
       if (quote.expiresAt.getTime() <= Date.now()) throw new FulfillmentHttpError(409,
         'The UPS rate expired before the purchase was ready. Get fresh rates. No UPS label was requested.', 'UPS_RATE_STALE');
     }
+    const autoConfirmShipment = await upsPurchaseConfirmsShipment(orgId, credentials.row.mode, tx);
+    if (input.markShipped !== undefined && input.markShipped !== autoConfirmShipment) throw new FulfillmentHttpError(409,
+      'The shipment confirmation setting changed. Reload and review the purchase action. No label was requested.', 'UPS_RATE_STALE');
+    if (autoConfirmShipment) await new ShipmentRepo(tx as any).validateDispatchBeforeUpsPurchase(orgId, shipmentId, {
+      packageIds: boxesForUps.map(box => box.id), externalPayer: external,
+    });
     // Commit the verified charge and the durable purchase attempt before calling UPS.
     const [created] = await tx.insert(upsLabelPurchases).values({ organizationId: orgId, shipmentId, quoteId: quote.id,
       environment: credentials.row.mode,
       serviceCode: rate.serviceCode, serviceName: rate.serviceName, estimateCents, estimateCurrency: rate.currency,
-      providerEvidence: { transportationPayer: upsPayerEvidence(details.payer), packageIds: boxesForUps.map(box => box.id), selectedQuoteOptionId: rate.optionId, selectedEstimatedArrival: rate.estimatedArrival,
+      providerEvidence: { autoConfirmShipment, transportationPayer: upsPayerEvidence(details.payer), packageIds: boxesForUps.map(box => box.id), selectedQuoteOptionId: rate.optionId, selectedEstimatedArrival: rate.estimatedArrival,
         selectedEstimatedDeliveryTime: rate.estimatedDeliveryTime ?? null, selectedQuotedTotal: rate.total,
         selectedQuoteCurrency: rate.currency },
       providerTransactionId: randomUUID().replace(/-/g, ''), requestFingerprint: fingerprint,
@@ -539,7 +599,9 @@ export async function buyUpsLabel(orgId: string, shipmentId: string, input: {
       trackingNumbers: normalized.labels.map(label => label.trackingNumber), response: recoverablePurchaseResponse(body, external) }).catch(() => undefined);
     throw new FulfillmentHttpError(409, `UPS returned a purchased label, but local recording needs recovery. Do not buy again. Review attempt ${attempt.id} in UPS label history and recover its saved response.`, 'UPS_LOCAL_RECOVERY_REQUIRED');
   }
-  return { attemptId: attempt.id, environment: attempt.environment, providerShipmentId: normalized.providerShipmentId,
+  const shipmentConfirmation: ShipmentConfirmation = object(attempt.providerEvidence).autoConfirmShipment !== true ? 'manual' :
+    details.packages.length > 1 ? 'mapping_required' : actor ? await finishPurchasedShipment(actor, shipmentId, attempt.id) : 'needs_confirmation';
+  return { attemptId: attempt.id, environment: attempt.environment, providerShipmentId: normalized.providerShipmentId, shipmentConfirmation,
     transportationPayer: upsPayerEvidence(details.payer),
     carrierCostCents: normalized.carrierCostCents, carrierCurrency: normalized.carrierCurrency,
     mappingRequired: details.packages.length > 1,
@@ -671,7 +733,8 @@ export async function verifyUpsPackageLabelMapping(orgId: string, shipmentId: st
       entityType: 'SHIPMENT', entityId: shipmentId, eventType: 'SHIPMENT_UPDATED',
       payloadJson: { action: 'ups_package_labels_mapped', purchaseId, assignments,
         providerShipmentId: purchase.providerShipmentId } });
-    return { status: 'PURCHASED' as const, trackingNumber };
+    return { status: 'PURCHASED' as const, trackingNumber,
+      autoConfirmShipment: object(purchase.providerEvidence).autoConfirmShipment === true };
   });
 }
 

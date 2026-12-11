@@ -23,7 +23,7 @@ const fields = group({
   fileUploadNaming:group({fileUploadJobPrefixMode:z.enum(['none','numeric_only','full_job_number']),prepressFileLabelMode:z.enum(['optional','required'])}),
   production:group({materialsOverrideMode:z.enum(['prepress_only','prepress_and_production']),documentNumberDisplayMode:z.enum(['full','number_only'])}),
   proofing:group({proofApprovalLockEnabled:b,policy:z.enum(['automatic','manual_requested_only'])}),
-  fulfillment:group({pickupRetentionDaysAfterPickedUp:z.number().finite(),verificationPolicy:z.enum(['strict_separate_verification','packing_completes_fulfillment'])}),
+  fulfillment:group({prefillPackageOne:z.boolean(),autoConfirmLabelPurchases:z.boolean(),pickupRetentionDaysAfterPickedUp:z.number().finite(),verificationPolicy:z.enum(['strict_separate_verification','packing_completes_fulfillment'])}),
   sidebar:group({showOperationalBadges:b}), billingInvoiceTriggerPolicy:z.enum(BILLING_INVOICE_TRIGGER_POLICIES),
   invoiceSendAutomation:group({approveForAccountingAfterSuccessfulSend:b,dueDateOnFirstSuccessfulCustomerSend:z.enum(INVOICE_DUE_DATE_ON_CUSTOMER_SEND)}),
   quickBooks:group({syncPolicy:z.enum(['queue_only','immediate']),autoQueueApprovedInvoices:b}), inboundEmail:inboundEmailIntakeSettingsPatchSchema,

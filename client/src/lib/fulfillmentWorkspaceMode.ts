@@ -1,3 +1,5 @@
+import { preferredShipmentDraft, type StaffShipmentProgress } from "@shared/shipmentTracking";
+
 export interface FulfillmentWorkspaceShipment {
   id: string;
   status: string;
@@ -11,6 +13,7 @@ export interface FulfillmentWorkspaceShipment {
 export function resolveFulfillmentWorkspaceMode(input: {
   fulfillmentType: 'SHIP' | 'PICKUP';
   shipments: FulfillmentWorkspaceShipment[];
+  shipmentProgress?: StaffShipmentProgress[];
 }) {
   const uniqueShipments = Array.from(new Map(input.shipments.map((shipment) => [shipment.id, shipment])).values());
   const drafts = uniqueShipments.filter((shipment) => shipment.status === 'DRAFT');
@@ -19,7 +22,10 @@ export function resolveFulfillmentWorkspaceMode(input: {
   }
   const singleDrafts = drafts.filter((shipment) => shipment.scope === 'SINGLE_ORDER' && shipment.orderCount === 1);
   const combinedShipments = uniqueShipments.filter((shipment) => shipment.status !== 'VOIDED' && (shipment.scope === 'MULTI_ORDER' || shipment.orderCount > 1));
-  return { mode: 'ship' as const, singleDraftShipmentId: singleDrafts.length === 1 ? singleDrafts[0].id : null, historicalDrafts: drafts, combinedShipments };
+  return { mode: 'ship' as const, singleDraftShipmentId: preferredShipmentDraft(singleDrafts.map(shipment => ({
+    updatedAt: null, labelState: null, packedQuantity: 0, packageCount: 0,
+    ...shipment, ...input.shipmentProgress?.find(progress => progress.id === shipment.id),
+  })))?.id ?? null, historicalDrafts: drafts, combinedShipments };
 }
 import type { ReferrerRoute } from "@/lib/nav/smartBack";
 
