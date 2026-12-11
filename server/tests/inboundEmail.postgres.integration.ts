@@ -675,6 +675,96 @@ async function editablePersistenceFixture(
   return { service, initialized, input, parsed, parseAttempt, customer, product, version };
 }
 
+
+test.each(['current', 'split'] as const)('inbound PDF artwork stays editable and removable (%s)', async representation => {
+  await configureArchiveTestStorage();
+  const filename = 'Synthetic Sign (SKU# 1602).pdf';
+  const art = await storeInboundPdf(org, user, id, filename, 'artwork', 'Fixture artwork');
+  const { service, input, version } = await editablePersistenceFixture();
+  const reviewed = inboundOrderReviewDraftSaveSchema.parse({
+    ...input,
+    reviewedLineItemsJson: input.reviewedLineItemsJson.map(line => ({
+      ...line, optionSelectionsJson: { schemaVersion: 2, selected: { sides: { choiceId: 'double', value: 'double' } } },
+      pbv2TreeVersionId: version.id,
+      artworkLinks: [{ fileId: art.id, fileRecordId: art.fileRecordId, filename, role: 'artwork',
+        assignmentSide: 'both', productionQuantity: line.quantity, source: 'staff_selected' }],
+    })),
+    reviewedArtworkJson: { ...input.reviewedArtworkJson, status: 'supplied', unassignedAttachments: [] },
+  });
+  const { orderId } = await service.createOrderFromReviewDraft({ ...identity(), actorUserId: user, draft: reviewed });
+  const [line] = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId, orderId));
+  const [attachment] = await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.orderLineItemId, line.id));
+  const relations = await db.select().from(schema.lineItemArtwork).where(eq(schema.lineItemArtwork.lineItemId, line.id));
+  expect(relations.map(row => row.side)).toEqual(['both']);
+  expect(attachment).toMatchObject({ side: 'both', originalFilename: filename });
+  if (representation === 'split') {
+    // Persist exactly the previous inbound writer's front and back copies.
+    const [original] = relations;
+    await db.update(schema.lineItemArtwork).set({ side: 'front' }).where(eq(schema.lineItemArtwork.id, original.id));
+    await db.insert(schema.lineItemArtwork).values({ ...original, id: randomUUID(), side: 'back' });
+    await db.update(schema.orderAttachments).set({ side: 'front' }).where(eq(schema.orderAttachments.id, attachment.id));
+    await db.insert(schema.orderAttachments).values({ ...attachment, id: randomUUID(), side: 'back' });
+  }
+  const app = express();
+  app.use(express.json());
+  const auth: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, { user: { id: user, role: 'admin', accountType: 'INTERNAL_USER' }, organizationId: org, actorOrgRole: 'admin', orgRole: 'admin' });
+    next();
+  };
+  const pass: express.RequestHandler = (_req, _res, next) => next();
+  const guards = { isAuthenticated: auth, tenantContext: pass, isAdmin: pass, isAdminOrOwner: pass, platformIsAdmin: pass, assertInternalUser: () => true };
+  const { registerOrderLineItemFileRoutes } = await import('../routes/orderLineItemFiles.routes');
+  registerOrderLineItemFileRoutes(app, guards);
+  const url = `/api/orders/${orderId}/line-items/${line.id}/files`;
+  if (representation === 'split' && process.env.INBOUND_LINE_ARTWORK_BROWSER === '1') {
+    await db.insert(schema.userOrganizations).values({ organizationId: org, userId: user, role: 'admin', isDefault: true });
+    const { registerOrderRoutes } = await import('../routes/orders.routes');
+    const { registerArtworkAccessRoutes } = await import('../routes/artworkAccess.routes');
+    const { registerAttachmentRoutes } = await import('../routes/attachments.routes');
+    await registerAttachmentRoutes(app, guards);
+    await registerOrderRoutes(app, guards);
+    registerArtworkAccessRoutes(app, guards);
+    const listener = app.listen(0, '127.0.0.1');
+    try {
+      await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
+      const address = listener.address();
+      if (!address || typeof address === 'string') throw new Error('Disposable browser backend did not start');
+      const child = spawn(process.execPath, ['e2e/local-inbound-workflow/verify-order-artwork.mjs', String(address.port), orderId, line.id, filename],
+        { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let log = '';
+      child.stdout.on('data', chunk => { log += chunk; });
+      child.stderr.on('data', chunk => { log += chunk; });
+      await new Promise<void>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', code => code === 0 ? resolve() : reject(new Error(log)));
+      });
+      console.info(log.trim());
+    } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }
+  } else {
+    const loaded = await request(app).get(url).expect(200);
+    expect(loaded.body.data).toEqual([expect.objectContaining({ id: attachment.id, fileName: filename, originalFilename: filename, side: 'both' })]);
+    const target = `${url}/${attachment.id}`;
+    await request(app).patch(target + '/artwork-allocation').send({ role: 'artwork', productionQuantity: 28 }).expect(200);
+    expect((await request(app).get(url)).body.data[0]).toMatchObject({ productionQuantity: 28 });
+    if (representation === 'current') {
+      await request(app).patch(target + '/artwork-side').send({ side: 'front' }).expect(200);
+      expect((await request(app).get(url)).body.data[0]).toMatchObject({ side: 'front' });
+    }
+    // A second order-level link to the same bytes must survive the line removal.
+    const [otherLink] = await db.insert(schema.orderAttachments).values({ orderId, fileRecordId: art.fileRecordId, fileName: filename, role: 'reference' }).returning();
+    await request(app).delete(target).expect(200);
+    await request(app).delete(target).expect(404).expect(({ body }) => {
+      expect(body.code).toBe('ORDER_ARTWORK_NOT_FOUND');
+    });
+    expect(await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.id, otherLink.id))).toHaveLength(1);
+  }
+  expect((await request(app).get(url).expect(200)).body.data).toEqual([]);
+  const original = await repo.getFile(org, id, art.id);
+  expect(original).toMatchObject({ sourceFilename: filename, fileRecordId: art.fileRecordId, status: 'available' });
+  const [originalRecord] = await db.select().from(schema.fileRecords).where(eq(schema.fileRecords.id, art.fileRecordId!));
+  expect(originalRecord.lifecycleState).toBe('stored_hot');
+}, 120_000);
+
 test.each(['eod', 'time'] as const)('deadline %s survives inbound save/reload, reparse, explicit reconciliation and Prepress conversion', async kind => {
   await db.update(schema.organizations).set({settings:{timezone:'America/Indiana/Indianapolis'}}).where(eq(schema.organizations.id,org));
   const requested={date:'2026-11-10',kind,localTime:kind==='time'?'23:30':null,timezone:null,instant:null,sourceText:'November 10, 2026, end of day / specific customer deadline'};

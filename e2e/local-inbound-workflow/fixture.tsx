@@ -1,6 +1,6 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter } from 'react-router-dom';
+import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { ThemeProvider, useTheme } from '@/hooks/useTheme';
 import { queryClient } from '@/lib/queryClient';
@@ -10,6 +10,7 @@ import { defaultInboundEmailIntakeSettings } from '@shared/inboundEmailIntakeSet
 import InboundOrdersPage from '@/pages/inbound-orders';
 import EmailSettings from '@/pages/settings/email';
 import OrderNewRoute from '@/pages/order-new';
+import OrderDetail from '@/pages/order-detail';
 import { OrderAttachmentsPanel } from '@/components/OrderAttachmentsPanel';
 import { WorkspaceHarness } from '../local-workspace-isolation/WorkspaceHarness';
 import { WorkspaceTabsHarness } from '../local-workspace-tabs/WorkspaceTabsHarness';
@@ -156,6 +157,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   if (!path.startsWith('/api/')) return originalFetch(input, init);
   if ((window.location.port === '4189' || (window as any).__nativeInboundFixture) && (path === '/api/inbound-orders' || path.startsWith('/api/inbound-orders/'))) return originalFetch(input, init);
   if ((window as any).__nativeOrderAttachmentFixture && /^\/api\/(?:orders|artwork)\//.test(path)) return originalFetch(input, init);
+  if ((window as any).__nativeOrderArtworkFixture && path.startsWith("/api/uploads/")) return originalFetch(input, init);
   const raw = (data:unknown) => new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});
   if ((window as any).__workspaceTabsFixture && /^\/api\/orders\/(existing-a|existing-b|qa-direct-order)$/.test(path) && method === 'GET') return raw({
     ...(path.endsWith('qa-direct-order') ? directOrderPayload : {}),
@@ -413,7 +415,7 @@ function ThemeControls() {
 
 createRoot(document.getElementById('root')!).render(
   <ThemeProvider><QueryClientProvider client={queryClient}><BrowserRouter><NavigationGuardProvider><TooltipProvider>
-    <ThemeControls /><div className="h-[calc(100vh-32px)]">{(window as any).__workspaceTabsFixture ? <WorkspaceTabsHarness/> : new URLSearchParams(location.search).has('workspace-isolation') ? <WorkspaceHarness/> : location.pathname === '/settings/email' ? <EmailSettings /> : location.pathname === '/orders/new' ? <SingleEditorWorkspace><OrderNewRoute /></SingleEditorWorkspace> : (window as any).__nativeOrderAttachmentFixture && /^\/orders\/[\w-]+$/.test(location.pathname)
+    <ThemeControls /><div className="h-[calc(100vh-32px)]">{(window as any).__workspaceTabsFixture ? <WorkspaceTabsHarness/> : new URLSearchParams(location.search).has('workspace-isolation') ? <WorkspaceHarness/> : location.pathname === '/settings/email' ? <EmailSettings /> : location.pathname === '/orders/new' ? <SingleEditorWorkspace><OrderNewRoute /></SingleEditorWorkspace> : (window as any).__nativeOrderArtworkFixture ? <Routes><Route path="/orders/:id" element={<SingleEditorWorkspace><OrderDetail /></SingleEditorWorkspace>} /></Routes> : (window as any).__nativeOrderAttachmentFixture && /^\/orders\/[\w-]+$/.test(location.pathname)
       ? <section className="mx-auto max-w-2xl p-4"><h1>Attachments</h1><OrderAttachmentsPanel orderId={location.pathname.split('/').pop()!} /></section>
       : <InboundOrdersPage />}</div>
   </TooltipProvider></NavigationGuardProvider></BrowserRouter></QueryClientProvider></ThemeProvider>,

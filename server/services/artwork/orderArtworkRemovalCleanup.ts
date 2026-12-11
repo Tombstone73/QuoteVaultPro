@@ -36,7 +36,9 @@ export async function reviewRemovalCleanup(org: string, file: string, removedLin
       if(!supported)return;
       const args={organizationId:org,fileRecordId:file,sourcePlacementId:placement.id,keys,exclusions:{assetIds,derivativeIds:derivatives.map(d=>d.id)}};
       // Shared files usually stop here without acquiring cleanup locks.
-      if((await countLiveStorageReferences(args)).totalLiveReferences)return;
+      const [inboundOriginal] = await db.select({ id: inboundOrderFiles.id }).from(inboundOrderFiles)
+        .where(eq(inboundOrderFiles.fileRecordId, file)).limit(1);
+      if (inboundOriginal || (await countLiveStorageReferences(args)).totalLiveReferences) return;
       try { await db.transaction(async tx=>{
         // Legacy writers can insert a key-only alias without touching the canonical
         // row. Prevent phantom references during the last check and delete. Do not
@@ -58,6 +60,7 @@ export async function reviewRemovalCleanup(org: string, file: string, removedLin
     // Unlike tenant-visible business reads, collision checks must also see other
     // tenants sharing a backend. No foreign rows are projected to the reviewer.
     const result=await tx.execute(sql`select 1 where exists(select 1 from ${lineItemArtwork} where ${lineItemArtwork.fileRecordId}=${file} and ${lineItemArtwork.status}='current')
+      or exists(select 1 from ${inboundOrderFiles} where ${inboundOrderFiles.fileRecordId}=${file})
       or exists(select 1 from ${storageJobs} where (${storageJobs.fileRecordId}=${file} or ${storageJobs.sourcePlacementId}=${placement.id}) and ${storageJobs.state}::text in ('queued','running','retryable_failed'))
       or exists(select 1 from ${storagePlacements} where ${storagePlacements.id}<>${placement.id} and ${storagePlacements.placementState}<>'deleted' and ${or(eq(storagePlacements.fileRecordId,file),inArray(storagePlacements.objectKey,aliases),inArray(storagePlacements.localPathRef,aliases))})
       or exists(select 1 from ${fileDerivatives} where ${inArray(fileDerivatives.objectKey,aliases)} and ${fileDerivatives.state}<>'deleted' and ${derivatives.length?notInArray(fileDerivatives.id,derivatives.map(d=>d.id)):sql`true`})

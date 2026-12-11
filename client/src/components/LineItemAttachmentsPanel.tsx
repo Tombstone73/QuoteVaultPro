@@ -185,7 +185,6 @@ export function LineItemAttachmentsPanel({
   const [artworkRoleDrafts, setArtworkRoleDrafts] = useState<Record<string, 'artwork' | 'reference'>>({});
   const [artworkRoleStatuses, setArtworkRoleStatuses] = useState<Record<string, 'saving' | 'saved' | 'failed'>>({});
   const artworkRolePendingRef = useRef(new Set<string>());
-  const useSameArtworkBothSides = controlledUseSameArtworkBothSides ?? uncontrolledUseSameArtworkBothSides;
   // Store ensured IDs to use during upload (props may not have updated yet)
   const ensuredIdsRef = useRef<{ quoteId: string | null; lineItemId: string | null }>({
     quoteId: null,
@@ -338,6 +337,8 @@ export function LineItemAttachmentsPanel({
   const frontArtwork = artworkAttachments.find((file) => file.side === 'front') ?? null;
   const backArtwork = artworkAttachments.find((file) => file.side === 'back') ?? null;
   const sharedArtwork = artworkAttachments.find((file) => file.side === 'both') ?? null;
+  const useSameArtworkBothSides = (doubleSided && Boolean(sharedArtwork))
+    || (controlledUseSameArtworkBothSides ?? uncontrolledUseSameArtworkBothSides);
   const automaticBothSideAssignmentRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -788,7 +789,9 @@ export function LineItemAttachmentsPanel({
       });
 
       if (!response.ok) {
-        throw new Error("Failed to delete file");
+        const payload = await response.json().catch(() => null);
+        await queryClient.invalidateQueries({ queryKey: [filesApiPath], exact: true });
+        throw new Error(payload?.error || "Could not remove this artwork. Reopen the order before trying again.");
       }
 
       // Optimistic UI removal
@@ -799,7 +802,7 @@ export function LineItemAttachmentsPanel({
 
       onSavedAttachmentRemoved?.({ id: file.id, fileRecordId: file.fileRecordId ?? null, side: file.side ?? null });
 
-      queryClient.invalidateQueries({ queryKey: [filesApiPath] });
+      await queryClient.invalidateQueries({ queryKey: [filesApiPath], exact: true });
 
       toast({
         title: "File Removed",

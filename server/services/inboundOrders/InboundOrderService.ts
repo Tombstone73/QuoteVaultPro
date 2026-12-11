@@ -6228,50 +6228,43 @@ export class InboundOrderService {
           );
         }
 
-        const attachmentSides = artworkLink.assignmentSide === "both"
-          ? ["front", "back"] as const
-          : artworkLink.assignmentSide === "front" || artworkLink.assignmentSide === "back"
-            ? [artworkLink.assignmentSide]
-            : ["na"] as const;
-        const createdAttachments = [];
-        for (const side of attachmentSides) {
-          await canonicalArtworkWriteService.attachSourceArtwork({
-            tx: args.tx,
-            organizationId: args.organizationId,
-            orderId: args.order.id,
-            lineItemId: String(orderLineItem.id),
-            fileRecordId: inboundFile.fileRecordId,
-            side,
-            allocationQuantity: artworkLink.productionQuantity,
-            allocationGroupId: artworkLink.productionGroupId ?? null,
-            actorUserId: args.actorUserId,
-            origin: "customer_upload",
-          });
-          createdAttachments.push(await args.orderRepository.createOrderAttachment({
-            orderId: args.order.id,
-            orderLineItemId: String(orderLineItem.id),
-            fileRecordId: inboundFile.fileRecordId,
-            uploadedByUserId: args.actorUserId,
-            uploadedByName: null,
-            fileName: inboundFile.sourceFilename ?? artworkLink.filename ?? "Inbound artwork",
-            fileUrl: null,
-            fileSize: inboundFile.sizeBytes ?? artworkLink.sizeBytes ?? null,
-            mimeType: inboundFile.mimeType ?? artworkLink.mimeType ?? null,
-            description: `Artwork attached during inbound review conversion (${args.inboundRecordId})${artworkLink.assignmentSide === "both" ? "; same artwork for both sides." : ""}`,
-            originalFilename: inboundFile.sourceFilename ?? artworkLink.filename ?? null,
-            role: "artwork",
-            side,
-            isPrimary: side !== "na",
-            productionQuantity: artworkLink.productionQuantity,
-            productionGroupId: artworkLink.productionGroupId ?? null,
-          }));
-        }
+        const side = artworkLink.assignmentSide === "unassigned" ? "na" : artworkLink.assignmentSide;
+        await canonicalArtworkWriteService.attachSourceArtwork({
+          tx: args.tx,
+          organizationId: args.organizationId,
+          orderId: args.order.id,
+          lineItemId: String(orderLineItem.id),
+          fileRecordId: inboundFile.fileRecordId,
+          side,
+          allocationQuantity: artworkLink.productionQuantity,
+          allocationGroupId: artworkLink.productionGroupId ?? null,
+          actorUserId: args.actorUserId,
+          origin: "customer_upload",
+        });
+        const attachment = await args.orderRepository.createOrderAttachment({
+          orderId: args.order.id,
+          orderLineItemId: String(orderLineItem.id),
+          fileRecordId: inboundFile.fileRecordId,
+          uploadedByUserId: args.actorUserId,
+          uploadedByName: null,
+          fileName: inboundFile.sourceFilename ?? artworkLink.filename ?? "Inbound artwork",
+          fileUrl: null,
+          fileSize: inboundFile.sizeBytes ?? artworkLink.sizeBytes ?? null,
+          mimeType: inboundFile.mimeType ?? artworkLink.mimeType ?? null,
+          description: `Artwork attached during inbound review conversion (${args.inboundRecordId})${artworkLink.assignmentSide === "both" ? "; same artwork for both sides." : ""}`,
+          originalFilename: inboundFile.sourceFilename ?? artworkLink.filename ?? null,
+          role: "artwork",
+          side,
+          isPrimary: side !== "na",
+          productionQuantity: artworkLink.productionQuantity,
+          productionGroupId: artworkLink.productionGroupId ?? null,
+        });
 
         const updated = await args.conversionRepository.updateFile({
           organizationId: args.organizationId,
           inboundRecordId: args.inboundRecordId,
           fileId: inboundFile.id,
-          patch: { createdOrderAttachmentId: createdAttachments[0].id },
+          patch: { createdOrderAttachmentId: attachment.id },
         });
         if (!updated) {
           throw new InboundOrderConversionValidationError(

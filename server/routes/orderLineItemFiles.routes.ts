@@ -28,6 +28,7 @@ import {
   assets,
   assetLinks,
   fileRecords,
+  inboundOrderFiles,
   storagePlacements,
   orderAuditLog,
   lineItemProofVersions,
@@ -60,6 +61,34 @@ import {
   resolveArtworkSetMembers,
   updateArtworkSetQuantity,
 } from "../services/artwork/artworkSetOperations";
+
+type SourceSides = {
+  side: string | null;
+  role: string;
+  origin: string;
+  quantity: number | null;
+  group: string | null;
+};
+
+// Inbound used to write two edges for one source explicitly selected for both
+// sides. Only treat that exact, consistent pair as one editable file.
+function inboundSharedSource<T extends SourceSides>(rows: T[]) {
+  if (rows.length !== 2 || rows.some(row => row.role !== "customer_source" || row.origin !== "customer_upload")) return null;
+  const front = rows.find(row => row.side === "front");
+  const back = rows.find(row => row.side === "back");
+  return front && back && front.quantity === back.quantity && front.group === back.group ? { front, back } : null;
+}
+
+function matchingFrontBackAttachments<T extends {
+  side: string | null; role: string | null; productionQuantity: number | null; productionGroupId: string | null;
+}>(rows: T[]) {
+  if (rows.length !== 2) return null;
+  const front = rows.find(row => row.side === "front");
+  const back = rows.find(row => row.side === "back");
+  return front && back && (front.role === "artwork" || front.role === "reference")
+    && front.role === back.role && front.productionQuantity === back.productionQuantity
+    && front.productionGroupId === back.productionGroupId ? { front, back } : null;
+}
 
 function getUserId(user: any): string | undefined {
   return user?.claims?.sub || user?.id;
@@ -232,7 +261,8 @@ export function registerOrderLineItemFileRoutes(
   });
 
   async function loadFiles(organizationId: string, {orderId,lineItemId}:z.infer<typeof target>) {
-      const leaf = (s:string|null) => s && /^[^:/\\?#\x00-\x1f]{1,255}$/.test(s) ? s : 'Artwork';
+      // These labels are filenames, not storage paths or URL fragments.
+      const leaf = (s:string|null) => s && /^[^:/\\?\x00-\x1f]{1,255}$/.test(s) ? s : 'Artwork';
 
       console.log(`[OrderLineItemFiles:GET] orderId=${orderId}, lineItemId=${lineItemId}, orgId=${organizationId}`);
 
@@ -273,7 +303,10 @@ export function registerOrderLineItemFileRoutes(
       // panel, but only when they correspond to a selected canonical record.
       // They never participate in artwork discovery.
       const compatibilityRows = await db
-        .select({ id: orderAttachments.id, fileRecordId: orderAttachments.fileRecordId, role: orderAttachments.role })
+        .select({
+          id: orderAttachments.id, fileRecordId: orderAttachments.fileRecordId, role: orderAttachments.role,
+          side: orderAttachments.side, productionQuantity: orderAttachments.productionQuantity, productionGroupId: orderAttachments.productionGroupId,
+        })
         .from(orderAttachments)
         .where(and(
           eq(orderAttachments.orderId, orderId),
@@ -285,35 +318,47 @@ export function registerOrderLineItemFileRoutes(
           .filter((row) => !!row.fileRecordId)
           .map((row) => [row.fileRecordId!, row]),
       );
-       const canonicalArtwork = resolution.artwork.filter(a => a.orderId === orderId && a.lineItemId === lineItemId).map((artwork) => ({
-        relationshipId: artwork.relationshipId,
-        origin: artwork.origin,
-        artworkRole: artwork.role,
-        id: compatibilityByFileRecordId.get(artwork.fileRecordId)?.id ?? artwork.relationshipId,
-        fileRecordId: artwork.fileRecordId,
-        fileName: leaf(artwork.file.originalFilename),
-        originalFilename: leaf(artwork.file.originalFilename),
-        ...(namingPolicy ? { displayFilename: buildOrderLineItemArtworkDisplayFilename({
+      const scopedArtwork = resolution.artwork.filter(a => a.orderId === orderId && a.lineItemId === lineItemId);
+      const canonicalArtwork = scopedArtwork.flatMap(artwork => {
+        const sameFile = scopedArtwork.filter(row => row.fileRecordId === artwork.fileRecordId);
+        const sharedAttachments = matchingFrontBackAttachments(compatibilityRows.filter(row => row.fileRecordId === artwork.fileRecordId));
+        const pair = sharedAttachments && inboundSharedSource(sameFile.map(row => ({
+          ...row, quantity: row.allocationQuantity, group: row.allocationGroupId,
+        })));
+        if (pair?.back.relationshipId === artwork.relationshipId) return [];
+        const compatibility = sameFile.length === 1
+          ? compatibilityByFileRecordId.get(artwork.fileRecordId)
+          : compatibilityRows.find(row => row.fileRecordId === artwork.fileRecordId && row.side === artwork.side);
+        return [{
+          relationshipId: artwork.relationshipId,
+          origin: artwork.origin,
+          artworkRole: artwork.role,
+          id: compatibility?.id ?? artwork.relationshipId,
+          fileRecordId: artwork.fileRecordId,
+          fileName: leaf(artwork.file.originalFilename),
           originalFilename: leaf(artwork.file.originalFilename),
-          orderNumber: order.orderNumber,
-          namingPolicy,
-        }) } : {}),
-        fileUrl: artwork.file.contentPath,
-        originalUrl: artwork.file.contentPath,
-        downloadUrl: `${artwork.file.contentPath}?download=1`,
-        previewUrl: `${artwork.file.contentPath}?variant=preview`,
-        thumbUrl: `${artwork.file.contentPath}?variant=thumbnail`,
-        thumbnailUrl: `${artwork.file.contentPath}?variant=thumbnail`,
-        fileSize: artwork.file.sizeBytes,
-        sizeBytes: artwork.file.sizeBytes,
-        mimeType: artwork.file.mimeType,
-        createdAt: artwork.createdAt.toISOString(),
-        side: artwork.side === "unknown" ? "na" : artwork.side,
-        role: compatibilityByFileRecordId.get(artwork.fileRecordId)?.role === "reference" ? "reference" as const : "artwork" as const,
-        productionQuantity: artwork.allocationQuantity,
-        productionGroupId: artwork.allocationGroupId,
-        source: "canonical" as const,
-      }));
+          ...(namingPolicy ? { displayFilename: buildOrderLineItemArtworkDisplayFilename({
+            originalFilename: leaf(artwork.file.originalFilename),
+            orderNumber: order.orderNumber,
+            namingPolicy,
+          }) } : {}),
+          fileUrl: artwork.file.contentPath,
+          originalUrl: artwork.file.contentPath,
+          downloadUrl: `${artwork.file.contentPath}?download=1`,
+          previewUrl: `${artwork.file.contentPath}?variant=preview`,
+          thumbUrl: `${artwork.file.contentPath}?variant=thumbnail`,
+          thumbnailUrl: `${artwork.file.contentPath}?variant=thumbnail`,
+          fileSize: artwork.file.sizeBytes,
+          sizeBytes: artwork.file.sizeBytes,
+          mimeType: artwork.file.mimeType,
+          createdAt: artwork.createdAt.toISOString(),
+          side: pair ? "both" as const : artwork.side === "unknown" ? "na" as const : artwork.side,
+          role: compatibility?.role === "reference" ? "reference" as const : "artwork" as const,
+          productionQuantity: artwork.allocationQuantity,
+          productionGroupId: artwork.allocationGroupId,
+          source: "canonical" as const,
+        }];
+      });
       const references = await db.select({id:assets.id,linkId:assetLinks.id,fileRecordId:fileRecords.id,name:fileRecords.originalFilename,mimeType:fileRecords.mimeType,sizeBytes:fileRecords.sizeBytes})
         .from(assetLinks).innerJoin(assets,and(eq(assets.id,assetLinks.assetId),eq(assets.organizationId,organizationId)))
         .leftJoin(fileRecords,and(eq(fileRecords.id,assets.fileRecordId),eq(fileRecords.organizationId,organizationId)))
@@ -350,7 +395,7 @@ export function registerOrderLineItemFileRoutes(
     const [line]=await r.select({quantity:orderLineItems.quantity,specs:orderLineItems.specsJson,updated:orderLineItems.updatedAt,state:orderLineItems.workflowState,status:orders.status,closedAt:orders.closedAt}).from(orderLineItems).innerJoin(orders,and(eq(orders.id,orderLineItems.orderId),eq(orders.organizationId,org))).where(and(eq(orderLineItems.id,i.lineItemId),eq(orders.id,i.orderId))).limit(1);
     if(!line) throw new StaffOperationError(404,'Order line unavailable');
     if(line.closedAt||['closed','canceled','cancelled'].includes(line.status)) throw new StaffOperationError(409,'Order closed');
-    const artwork=await r.select({id:lineItemArtwork.id,file:fileRecords.id,role:lineItemArtwork.role,side:lineItemArtwork.side,quantity:lineItemArtwork.allocationQuantity,group:lineItemArtwork.allocationGroupId}).from(lineItemArtwork).innerJoin(fileRecords,and(eq(fileRecords.organizationId,org),eq(fileRecords.id,lineItemArtwork.fileRecordId))).where(and(eq(lineItemArtwork.organizationId,org),eq(lineItemArtwork.orderId,i.orderId),eq(lineItemArtwork.lineItemId,i.lineItemId),eq(lineItemArtwork.status,'current'))).orderBy(lineItemArtwork.id);
+    const artwork=await r.select({id:lineItemArtwork.id,file:fileRecords.id,role:lineItemArtwork.role,origin:lineItemArtwork.origin,side:lineItemArtwork.side,quantity:lineItemArtwork.allocationQuantity,group:lineItemArtwork.allocationGroupId}).from(lineItemArtwork).innerJoin(fileRecords,and(eq(fileRecords.organizationId,org),eq(fileRecords.id,lineItemArtwork.fileRecordId))).where(and(eq(lineItemArtwork.organizationId,org),eq(lineItemArtwork.orderId,i.orderId),eq(lineItemArtwork.lineItemId,i.lineItemId),eq(lineItemArtwork.status,'current'))).orderBy(lineItemArtwork.id);
     const attachments=await r.select().from(orderAttachments).where(and(eq(orderAttachments.orderId,i.orderId),eq(orderAttachments.orderLineItemId,i.lineItemId))).orderBy(orderAttachments.id);
     const links=await r.select({id:assets.id,file:fileRecords.id,linkId:assetLinks.id,role:assetLinks.role}).from(assetLinks).innerJoin(assets,and(eq(assetLinks.assetId,assets.id),eq(assets.organizationId,org))).innerJoin(fileRecords,and(eq(fileRecords.id,assets.fileRecordId),eq(fileRecords.organizationId,org))).where(and(eq(assetLinks.organizationId,org),eq(assetLinks.parentType,'order_line_item'),eq(assetLinks.parentId,i.lineItemId))).orderBy(assetLinks.id);
     const workflow=await r.select().from(lineItemFiles).where(and(eq(lineItemFiles.organizationId,org),eq(lineItemFiles.orderId,i.orderId),eq(lineItemFiles.lineItemId,i.lineItemId),eq(lineItemFiles.status,'active'))).orderBy(lineItemFiles.id);
@@ -359,20 +404,53 @@ export function registerOrderLineItemFileRoutes(
     if(candidates.length>1)throw new StaffOperationError(409,'Ambiguous artwork handle');
     const match=candidates[0];
     if(i.fileId && (!match || !(artwork.some(a=>a.file===match)||links.some(l=>l.file===match)))) throw new StaffOperationError(404,'Scoped canonical artwork unavailable');
-    if(match && (attachments.filter(a=>a.fileRecordId===match).length>1 || artwork.filter(a=>a.file===match).length>1)) throw new StaffOperationError(409,'Ambiguous artwork relationship');
+    const matchingAttachments = attachments.filter(row => row.fileRecordId === match);
+    const matchingArtwork = artwork.filter(row => row.file === match);
+    const pair = inboundSharedSource(matchingArtwork);
+    const sharedAttachments = matchingFrontBackAttachments(matchingAttachments);
+    const sharedInbound = pair && sharedAttachments
+      ? { backArtworkId: pair.back.id, frontAttachmentId: sharedAttachments.front.id, backAttachmentId: sharedAttachments.back.id }
+      : null;
+    if (match && !sharedInbound && (matchingAttachments.length > 1 || matchingArtwork.length > 1)) {
+      throw new StaffOperationError(409, "This file has conflicting artwork links. Reopen the order and review its artwork relationships before editing.");
+    }
     const proofs=await r.select({id:lineItemProofVersions.id,file:lineItemProofVersions.proofFileId,status:lineItemProofVersions.status,updated:lineItemProofVersions.updatedAt}).from(lineItemProofVersions).where(and(eq(lineItemProofVersions.organizationId,org),eq(lineItemProofVersions.orderId,i.orderId),eq(lineItemProofVersions.lineItemId,i.lineItemId))).orderBy(lineItemProofVersions.id);
-    const a=attachments.find(a=>a.fileRecordId===match),rel=artwork.find(a=>a.file===match);
+    const a = sharedInbound ? sharedAttachments!.front : matchingAttachments[0];
+    const rel = pair && sharedInbound ? pair.front : matchingArtwork[0];
+    const attachmentIds = matchingAttachments.map(row => row.id);
+    const relationshipIds = matchingArtwork.map(row => row.id);
     const source=match?await r.select({id:fileRecords.id,state:fileRecords.lifecycleState,checksum:fileRecords.checksum,size:fileRecords.sizeBytes,updated:fileRecords.updatedAt}).from(fileRecords).where(and(eq(fileRecords.organizationId,org),eq(fileRecords.id,match))).limit(1):[];
     if(match && (!source.length || !['stored_hot','stored_warm','stored_cold'].includes(source[0].state)))throw new StaffOperationError(409,'Original unavailable');
     if(jobs.some(j=>['in_progress','paused'].includes(j.status))) throw new StaffOperationError(409,'Return active production work before editing artwork');
     const selectedLinks=links.filter(l=>l.file===match);
-    return {summary:'Update reviewed order line artwork',details:{...i,fileRecordId:match,attachmentId:a?.id??null,relationshipId:rel?.id??null,artworkRole:rel?.role??null,assetIds:Array.from(new Set(selectedLinks.map(l=>l.id))),mirrorIds:a?workflow.filter(w=>w.fileRecordId===match&&w.sourceOrderAttachmentId===a.id&&['original','reference'].includes(w.role)).map(w=>w.id):[],linkIds:selectedLinks.map(l=>l.linkId),proofSelected:proofs.some(p=>p.file===a?.id),finalSelected:workflow.some(w=>w.role==='final'&&(w.fileRecordId===match||w.sourceOrderAttachmentId===a?.id))},revision:fingerprint([line,artwork,attachments,links,workflow,jobs,proofs,source])};
+    return {
+      summary: "Update reviewed order line artwork",
+      details: {
+        ...i, fileRecordId: match, attachmentId: a?.id ?? null, relationshipId: rel?.id ?? null,
+        artworkRole: rel?.role ?? null, attachmentIds, relationshipIds, sharedInbound,
+        assetIds: Array.from(new Set(selectedLinks.map(link => link.id))),
+        linkIds: selectedLinks.map(link => link.linkId),
+        mirrorIds: workflow.filter(file => file.fileRecordId === match && file.sourceOrderAttachmentId
+          && attachmentIds.includes(file.sourceOrderAttachmentId) && ["original", "reference"].includes(file.role)).map(file => file.id),
+        proofSelected: proofs.some(proof => proof.file && attachmentIds.includes(proof.file)),
+        finalSelected: workflow.some(file => file.role === "final" && (file.fileRecordId === match
+          || (file.sourceOrderAttachmentId && attachmentIds.includes(file.sourceOrderAttachmentId)))),
+      },
+      revision: fingerprint([line,artwork,attachments,links,workflow,jobs,proofs,source]),
+    };
   }
   const authorizeFile = async (a:StaffOperationActor,i:z.infer<typeof fileTarget>,tx?:StaffOperationTransaction)=>{await reviewFile(a,i,tx);};
   const editRoute = (operation:string) => async(req:any,res:any) => {
     if(!middleware.assertInternalUser(req,res)) return;
     try {const a=staffActorFromRequest(req);return res.json(await withOperationalEventScope(()=>db.transaction(tx=>registry.execute(operation,a,{...req.body,...req.params},tx))));}
-    catch(e:any){return res.status(e instanceof StaffOperationError ? e.status : e.statusCode??500).json({error:'Artwork edit unavailable',code:e instanceof OrderLineItemArtworkAssignmentError?e.code:undefined});}
+    catch (error: any) {
+      if (error instanceof OrderLineItemArtworkAssignmentError) return res.status(error.statusCode).json({ error: error.message, code: error.code });
+      if (error instanceof StaffOperationError && error.status < 500) {
+        const code = error.status === 409 ? "ORDER_ARTWORK_CONFLICT" : error.status === 404 ? "ORDER_ARTWORK_NOT_FOUND" : "ORDER_ARTWORK_EDIT_REJECTED";
+        return res.status(error.status).json({ error: error.message, code });
+      }
+      return res.status(error.statusCode ?? 500).json({ error: "Artwork edit unavailable. Reopen the order before trying again.", code: "ORDER_ARTWORK_EDIT_FAILED" });
+    }
   };
   registry.register(defineStaffProtected({...policy,id:'orderArtwork.side',version:'1',input:sideInput,transports:[{method:'PATCH',path:`${base}/:fileId/artwork-side`}],description:'Assign a side to a scoped artwork file.',effects:['Update artwork sides, line specifications and proof state'],authorize:authorizeFile,preview:reviewFile,execute:assignSide}));
   app.patch('/api/orders/:orderId/line-items/:lineItemId/files/:fileId/artwork-side',isAuthenticated,tenantContext,editRoute('orderArtwork.side'));
@@ -419,11 +497,11 @@ export function registerOrderLineItemFileRoutes(
     return {cleanup,review:{summary:'Remove the order line artwork and synchronize its proof. After commit, delete the original and previews only if no live references remain.',details:{...d,cleanupAssetIds:cleanup.assetIds,derivativeIds:cleanup.derivativeIds,variantIds:cleanup.variantIds},revision:fingerprint([review.revision,cleanup.revision])}};}
   registry.register(defineStaffProtected({...policy,authorizeReceipt,id:'orderArtwork.remove',version:'2',input:fileTarget,transports:[{method:'DELETE',path:`${base}/:fileId`}],description:'Remove the reviewed artwork relationship and conditionally clean up its stored files.',effects:['Unlink the attachment and asset links, retire the customer source and exact workflow mirrors, clear side intent and synchronize proof state','After commit, recheck storage references. Preserve shared files; retire derivative and orphan asset metadata only after confirmed deletion.'],preview:async(a,i,tx)=>(await removal(a,i,tx)).review,
     async execute(actor,i,tx){const {review:{details:d},cleanup}=await removal(actor,i,tx),org=actor.organizationId;
-      if(d.attachmentId){await tx.update(lineItemFiles).set({status:'retired'}).where(and(eq(lineItemFiles.organizationId,org),eq(lineItemFiles.orderId,i.orderId),eq(lineItemFiles.lineItemId,i.lineItemId),eq(lineItemFiles.fileRecordId,d.fileRecordId!),eq(lineItemFiles.sourceOrderAttachmentId,d.attachmentId),eq(lineItemFiles.status,'active'),inArray(lineItemFiles.role,['original','reference'])));
-        await tx.delete(orderAttachments).where(and(eq(orderAttachments.id,d.attachmentId),eq(orderAttachments.orderId,i.orderId),eq(orderAttachments.orderLineItemId,i.lineItemId)));}
+      if(d.mirrorIds.length) await tx.update(lineItemFiles).set({status:'retired'}).where(and(eq(lineItemFiles.organizationId,org),inArray(lineItemFiles.id,d.mirrorIds)));
+      if(d.attachmentIds.length) await tx.delete(orderAttachments).where(and(inArray(orderAttachments.id,d.attachmentIds),eq(orderAttachments.orderId,i.orderId),eq(orderAttachments.orderLineItemId,i.lineItemId)));
       if(d.linkIds.length)await tx.delete(assetLinks).where(and(eq(assetLinks.organizationId,org),eq(assetLinks.parentType,'order_line_item'),eq(assetLinks.parentId,i.lineItemId),inArray(assetLinks.id,d.linkIds)));
       await retireCurrentCustomerSourceArtworkForFileRecord({tx,organizationId:org,orderId:i.orderId,lineItemId:i.lineItemId,fileRecordId:d.fileRecordId,actorUserId:actor.userId});
-      await clearRemovedArtworkSideIntent({...i,fileIds:[i.fileId,d.relationshipId,d.fileRecordId,d.attachmentId]},tx);
+      await clearRemovedArtworkSideIntent({...i,fileIds:[i.fileId,d.fileRecordId,...d.relationshipIds,...d.attachmentIds]},tx);
       await autoSyncCanonicalProofForLineItem(tx,{organizationId:org,lineItemId:i.lineItemId,actorUserId:actor.userId,reason:'artwork_deleted'});
       await tx.insert(orderAuditLog).values({orderId:i.orderId,orderLineItemId:i.lineItemId,userId:actor.userId,actionType:'file_removed',metadata:d});
       afterOperationalCommit(cleanup.afterCommit);
@@ -432,11 +510,28 @@ export function registerOrderLineItemFileRoutes(
   app.delete('/api/orders/:orderId/line-items/:lineItemId/files/:fileId',isAuthenticated,tenantContext,editRoute('orderArtwork.remove'));
   async function assignSide(actor:StaffOperationActor,{orderId,lineItemId,fileId,side}:z.infer<typeof sideInput>,tx:StaffOperationTransaction) {
       const organizationId=actor.organizationId;
+      const { details } = await reviewFile(actor, { orderId, lineItemId, fileId }, tx);
+      const shared = details.sharedInbound;
+      if (shared) {
+        if (details.proofSelected || details.finalSelected || details.mirrorIds.length) {
+          throw new StaffOperationError(409, "This shared artwork is in use by a proof or production workflow. Return that work before changing its sides.");
+        }
+        // A new explicit side selection replaces the legacy split selection.
+        // Preserve the source and its inbound provenance under the surviving link.
+        await tx.update(inboundOrderFiles).set({ createdOrderAttachmentId: shared.frontAttachmentId }).where(and(
+          eq(inboundOrderFiles.organizationId, organizationId), eq(inboundOrderFiles.fileRecordId, details.fileRecordId!),
+          eq(inboundOrderFiles.createdOrderAttachmentId, shared.backAttachmentId),
+        ));
+        await tx.delete(orderAttachments).where(and(eq(orderAttachments.orderId, orderId),
+          eq(orderAttachments.orderLineItemId, lineItemId), eq(orderAttachments.id, shared.backAttachmentId)));
+        await tx.update(lineItemArtwork).set({ status: "superseded", supersededAt: new Date(), supersededByUserId: actor.userId })
+          .where(and(eq(lineItemArtwork.organizationId, organizationId), eq(lineItemArtwork.id, shared.backArtworkId)));
+      }
         const assigned = await assignOrderLineItemArtworkSide({
         organizationId,
         orderId,
         lineItemId,
-        fileId,
+        fileId: shared?.frontAttachmentId ?? fileId,
         side,
         store: {
           findOrder: async (scopedOrganizationId, scopedOrderId) => {
@@ -785,10 +880,10 @@ export function registerOrderLineItemFileRoutes(
           .where(and(eq(orderLineItems.id, lineItemId), eq(orderLineItems.orderId, orderId), eq(orders.organizationId, organizationId)))
           .limit(1);
         if (!lineItem) throw Object.assign(new Error("Line item not found"), { statusCode: 404 });
-        await lockWorkflowLines(tx, organizationId, [lineItemId]);
+        const { details } = await reviewFile(actor, { orderId, lineItemId, fileId }, tx);
 
         let [attachment] = await tx.select().from(orderAttachments).where(and(
-          eq(orderAttachments.id, fileId), eq(orderAttachments.orderId, orderId), eq(orderAttachments.orderLineItemId, lineItemId),
+          eq(orderAttachments.id, details.attachmentId ?? fileId), eq(orderAttachments.orderId, orderId), eq(orderAttachments.orderLineItemId, lineItemId),
         )).limit(1);
         if (!attachment) {
           const [canonicalArtwork] = await tx.select({ fileRecordId: lineItemArtwork.fileRecordId })
@@ -834,7 +929,7 @@ export function registerOrderLineItemFileRoutes(
           const [selectedFinal] = await tx.select({ id: lineItemFiles.id }).from(lineItemFiles).where(and(
             eq(lineItemFiles.organizationId, organizationId), eq(lineItemFiles.orderId, orderId),
             eq(lineItemFiles.lineItemId, lineItemId), eq(lineItemFiles.role, "final"),
-            eq(lineItemFiles.status, "active"), eq(lineItemFiles.sourceOrderAttachmentId, attachment.id),
+            eq(lineItemFiles.status, "active"), inArray(lineItemFiles.sourceOrderAttachmentId, details.attachmentIds.length ? details.attachmentIds : [attachment.id]),
           )).limit(1);
           const [activeJob] = await tx.select({ id: productionJobs.id }).from(productionJobs).where(and(
             eq(productionJobs.organizationId, organizationId), eq(productionJobs.orderId, orderId),
@@ -854,12 +949,14 @@ export function registerOrderLineItemFileRoutes(
             side: attachment.side, actorUserId: actor.userId, origin: "staff_upload",
           });
         }
-        const [updated] = await tx.update(orderAttachments).set({
+        const allocationAttachmentIds = details.sharedInbound ? details.attachmentIds : [attachment.id];
+        const updatedAttachments = await tx.update(orderAttachments).set({
           role,
           productionQuantity: role === "artwork" ? productionQuantity : null,
           productionGroupId: role === "artwork" ? productionGroupId : null,
           updatedAt: new Date(),
-        }).where(eq(orderAttachments.id, attachment.id)).returning();
+        }).where(inArray(orderAttachments.id, allocationAttachmentIds)).returning();
+        const updated = updatedAttachments.find(row => row.id === attachment.id)!;
         if (updated.fileRecordId) {
           const linkedAssetIds = await tx.select({ id: assets.id }).from(assets)
             .innerJoin(assetLinks, and(eq(assetLinks.assetId, assets.id), eq(assetLinks.organizationId, organizationId),
@@ -891,7 +988,7 @@ export function registerOrderLineItemFileRoutes(
               eq(lineItemFiles.lineItemId, lineItemId),
               eq(lineItemFiles.role, "final"),
               eq(lineItemFiles.status, "active"),
-              eq(lineItemFiles.sourceOrderAttachmentId, attachment.id),
+              inArray(lineItemFiles.sourceOrderAttachmentId, allocationAttachmentIds),
             ))
           : [];
         const mappedFinalGroupIds = new Set(mappedFinalCandidates.map((file) => file.productionGroupId?.trim() || ""));
@@ -920,7 +1017,10 @@ export function registerOrderLineItemFileRoutes(
           updated: {id:updated.id,fileRecordId:updated.fileRecordId,productionQuantity:updated.productionQuantity,productionGroupId:updated.productionGroupId,role},
           status: buildArtworkAllocationStatus({
             lineQuantity: lineItem.quantity,
-            members: canonicalMembers.length > 0 ? canonicalMembers : members,
+            members: canonicalMembers.length > 0 ? canonicalMembers : details.sharedInbound
+              ? members.filter(member => member.id !== details.sharedInbound!.backAttachmentId).map(member =>
+                member.id === details.sharedInbound!.frontAttachmentId ? { ...member, side: "both" as const } : member)
+              : members,
           }),
           canonicalFinalArtwork: {
             updated: mappedFinals.length > 0,
