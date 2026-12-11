@@ -13,7 +13,7 @@ describe("Quote-to-Order atomic conversion source contract", () => {
   });
   test("the repository serializes conversion and reuses valid reciprocal linkage", () => {
     const source = read("server/storage/orders.repo.ts");
-    expect(source).toContain("return this.dbInstance.transaction(async (tx)");
+    expect(source).toContain("return withOperationalEventScope(() => this.dbInstance.transaction(async (tx)");
     expect(source).toContain('.for("update")');
     expect(source).toContain("return existingOrder");
     expect(source).toContain("existingOrder.quoteId !== quote.id");
@@ -37,7 +37,10 @@ describe("Quote-to-Order atomic conversion source contract", () => {
     const routes = read("server/routes/orders.routes.ts");
     const portal = read("server/services/portal.service.ts");
     const assistant = read("server/services/assistant/orderIntakeService.ts");
-    expect(routes.match(/canonicalOrderOperations\.convertQuoteToOrder/g)?.length).toBeGreaterThanOrEqual(3);
+    const operation = read("server/operations/quoteConversion.ts");
+    expect(routes).toContain("staffOps.execute(quoteConversion.id");
+    expect(routes).toContain("staffOps.execute(legacyQuoteConversion.id");
+    expect(operation).toContain("canonicalOrderOperations.convertQuoteToOrder({");
     expect(portal).toContain("canonicalOrderOperations.convertQuoteToOrder({");
     expect(assistant).toContain("canonicalOrderOperations.convertQuoteToOrder({");
   });

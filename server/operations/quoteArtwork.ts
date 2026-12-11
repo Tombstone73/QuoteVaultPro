@@ -19,11 +19,11 @@ type Target = { organizationId: string; quoteId: string; lineItemId?: string };
 
 export async function quoteArtworkScope(t: Target, tx?: StaffOperationTransaction, editable = false) {
   const r = tx ?? db;
-  const q = r.select({ id: quotes.id, quoteNumber: quotes.quoteNumber, status: quotes.status, validUntil: quotes.validUntil, convertedToOrderId: quotes.convertedToOrderId }).from(quotes)
+  const q = r.select({ id: quotes.id, quoteNumber: quotes.quoteNumber, status: quotes.status, validUntil: quotes.validUntil, convertedToOrderId: quotes.convertedToOrderId, conversionManifest: quotes.conversionManifest }).from(quotes)
     .where(and(eq(quotes.organizationId, t.organizationId), eq(quotes.id, t.quoteId))).limit(1);
   const [quote] = await (tx ? q.for('share') : q);
   if (!quote) throw new StaffOperationError(404, 'Quote not found');
-  if (editable && isQuoteLocked(getEffectiveWorkflowState(quote.status, quote.validUntil, !!quote.convertedToOrderId))) throw new StaffOperationError(409, 'Quote is locked');
+  if (editable && (quote.conversionManifest || isQuoteLocked(getEffectiveWorkflowState(quote.status, quote.validUntil, !!quote.convertedToOrderId)))) throw new StaffOperationError(409, 'Quote is locked');
   if (t.lineItemId) {
     const l = r.select({ id: quoteLineItems.id }).from(quoteLineItems).where(and(eq(quoteLineItems.id, t.lineItemId), eq(quoteLineItems.quoteId, t.quoteId))).limit(1);
     if (!(await (tx ? l.for('share') : l)).length) throw new StaffOperationError(404, 'Line item not found');

@@ -96,7 +96,7 @@ import { registerManualFulfillmentStatus } from '../services/fulfillment/orderSt
 import { existingTenantContext, portalContext, tenantContext, getPortalCustomer } from "../tenantContext";
 import { recomputeOrderBillingStatus } from "../services/orderBillingService";
 import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
-import { quoteConversion, legacyQuoteConversion } from '../operations/quoteConversion';
+import { quoteConversion, quoteConversionPreview, legacyQuoteConversion } from '../operations/quoteConversion';
 import { fingerprint as artifactFingerprint, pureReadEvidence, scopedReadEvidence } from '../operations/readEvidence';
 import { updateOrderArtifact, updateOrderVisibility } from '../operations/orderArtifactMetadata';
 import { attachOriginal, attachOrderLink, linkOrderOriginal, scopedOrderKey } from '../operations/orderAttachmentOriginal';
@@ -6524,16 +6524,29 @@ export async function registerOrderRoutes(
         }
     });
 
+    app.get("/api/quotes/:id/conversion-preview", isAuthenticated, tenantContext, async (req: any, res) => {
+        try {
+            const actor = staffActorFromRequest(req);
+            const { selection } = await quoteConversionPreview(actor.organizationId, req.params.id);
+            return res.json(selection.preview);
+        } catch (error) {
+            return res.status(error instanceof StaffOperationError ? error.status : 500)
+                .json({ message: error instanceof StaffOperationError ? error.message : "Quote conversion preview is unavailable." });
+        }
+    });
+
     app.post("/api/quotes/:id/convert-to-order", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
             const userId = getUserId(req.user);
             if (!userId) return res.status(401).json({ success: false, message: "User not authenticated" });
-            const { poNumber, dueDate, promisedDate, priority, notesInternal, deadlineJson } = req.body || {};
+            const { poNumber, dueDate, promisedDate, priority, notesInternal, deadlineJson, selectedLineIds, expectedSourceFingerprint } = req.body || {};
             const convertQuoteForRequest = async () => {
                 const input = {
                     quoteId: req.params.id,
+                    selectedLineIds,
+                    expectedSourceFingerprint,
                     deadlineJson: deadlineJson === undefined ? undefined : orderDeadlineStateSchema.nullable().parse(deadlineJson),
                     poNumber: poNumber ? String(poNumber) : undefined,
                     dueDate: dueDate ? new Date(dueDate).toISOString() : undefined,

@@ -12,7 +12,7 @@ import { QuoteSourceBadge } from "@/components/quote-source-badge";
 import { useAuth } from "@/hooks/useAuth";
 import { Page, PageHeader, ContentLayout, DataCard, StatusPill } from "@/components/titan";
 import { useToast } from "@/hooks/use-toast";
-import { ConvertQuoteToOrderDialog } from "@/components/convert-quote-to-order-dialog";
+import { ConvertQuoteToOrderDialog, type ConvertQuoteFormValues } from "@/components/convert-quote-to-order-dialog";
 import { useConvertQuoteToOrder } from "@/hooks/useOrders";
 import { QuoteAttachmentsPanel } from "@/components/QuoteAttachmentsPanel";
 import { TimelinePanel } from "@/components/TimelinePanel";
@@ -111,8 +111,11 @@ export default function QuoteDetail() {
   const convertToOrder = useConvertQuoteToOrder(quoteId);
   const [showConvertDialog, setShowConvertDialog] = useState(false);
 
-  const handleConvertToOrder = (values: { dueDate: string; promisedDate: string; priority: string; notes: string }) => {
+  const handleConvertToOrder = (values: ConvertQuoteFormValues) => {
     convertToOrder.mutate({
+      selectedLineIds: values.selectedLineIds,
+      expectedSourceFingerprint: values.expectedSourceFingerprint,
+      deadlineJson: values.deadlineJson,
       dueDate: values.dueDate || undefined,
       promisedDate: values.promisedDate || undefined,
       priority: values.priority || undefined,
@@ -162,7 +165,8 @@ export default function QuoteDetail() {
     );
   }
 
-  const isApprovedLocked = workflowState === 'approved' || workflowState === 'converted';
+  const partialConversion = Boolean(quote.conversionManifest && !convertedToOrderId);
+  const isApprovedLocked = partialConversion || workflowState === 'approved' || workflowState === 'converted';
   const displayLineItems = (() => {
     const lineItems = quote.lineItems ?? [];
     const byId = new Map(lineItems.map((item: any) => [String(item.id), item] as const));
@@ -180,7 +184,7 @@ export default function QuoteDetail() {
     }
     return roots.flatMap((parent) => [parent, ...(childrenByParent.get(String(parent.id)) ?? [])]);
   })();
-  const lockedHint = workflowState === 'approved' 
+  const lockedHint = partialConversion ? 'Partially converted. Convert the remaining lines from this saved quote.' : workflowState === 'approved'
     ? 'Approved quotes are locked. Revise to change.'
     : workflowState === 'converted'
     ? 'This quote has been converted to an order.'
@@ -281,6 +285,9 @@ export default function QuoteDetail() {
                 <Package className="w-4 h-4 mr-2" />
                 {convertToOrder.isPending ? 'Converting...' : 'Convert to Order'}
               </Button>
+            )}
+            {quote.conversionManifest && isInternalUser && (
+              <Button variant="outline" onClick={() => setShowConvertDialog(true)}>View converted lines</Button>
             )}
             {convertedToOrderId && (
               <Button
@@ -584,6 +591,8 @@ export default function QuoteDetail() {
         </div>
       </ContentLayout>
       <ConvertQuoteToOrderDialog
+        quoteId={quote.id}
+        requestedDeadline={quote.deadlineJson?.requested}
         open={showConvertDialog}
         onOpenChange={setShowConvertDialog}
         isLoading={convertToOrder.isPending}

@@ -162,13 +162,15 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
 
     // Get effective workflow state (includes derived states like converted)
     const workflowState = useQuoteWorkflowState(state.quote as any);
-    const isLocked = workflowState === 'approved' || workflowState === 'converted';
-    const lockedHint = workflowState === 'approved'
+    const conversionQuote = state.quote as Pick<import('@shared/schema').Quote, 'conversionManifest' | 'convertedToOrderId'> | undefined;
+    const convertedToOrderId = conversionQuote?.convertedToOrderId ?? null;
+    const partialConversion = Boolean(conversionQuote?.conversionManifest && !convertedToOrderId);
+    const isLocked = partialConversion || workflowState === 'approved' || workflowState === 'converted';
+    const lockedHint = partialConversion ? 'Partially converted. Convert the remaining lines from this saved quote.' : workflowState === 'approved'
         ? 'Approved quotes are locked. Use Revise Quote to create a new draft.'
         : workflowState === 'converted'
         ? 'Converted quotes are locked. View the order for changes or use Revise Quote for a new draft.'
         : '';
-    const convertedToOrderId = (state.quote as any)?.convertedToOrderId ?? null;
     const lockToastShownRef = useRef(false);
 
     const handleSessionExpired = (source: string) => {
@@ -1548,7 +1550,7 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
                     editMode={newQuoteEditMode}
                     editModeDisabled={state.isSaving || isLocked}
                     onEditModeChange={setNewQuoteEditMode}
-                    showReviseButton={isLocked}
+                    showReviseButton={isLocked && !partialConversion}
                     isRevisingQuote={reviseMutation.isPending}
                     onBack={handleBack}
                     onSectionHome={handleBack}
@@ -1566,6 +1568,9 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
                         <Lock className="h-4 w-4 text-amber-600 dark:text-amber-400" />
                         <AlertDescription className="flex items-center justify-between text-amber-900 dark:text-amber-100">
                             <span>{lockedHint}</span>
+                            {conversionQuote?.conversionManifest && (
+                                <Button variant="outline" onClick={() => setShowConvertDialog(true)}>View converted lines</Button>
+                            )}
                             {workflowState === 'converted' && convertedToOrderId && (
                                 <Button
                                     variant="link"
@@ -1743,6 +1748,7 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
 
             {/* Convert to Order Dialog */}
             <ConvertQuoteToOrderDialog
+                quoteId={state.quoteId}
                 open={showConvertDialog}
                 onOpenChange={setShowConvertDialog}
                 isLoading={state.convertToOrderHook?.isPending}

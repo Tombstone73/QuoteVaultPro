@@ -896,7 +896,7 @@ export function useConvertQuoteToOrder(quoteId?: string | null) {
   const navigate = useNavigate();
 
   return useMutation({
-    mutationFn: async (data: { deadlineJson?: OrderDeadlineState | null; quoteId?: string; poNumber?: string; dueDate?: string; promisedDate?: string; priority?: string; notesInternal?: string; customerId?: string; contactId?: string; idempotencyKey?: string }) => {
+    mutationFn: async (data: { selectedLineIds?: string[]; expectedSourceFingerprint?: string; deadlineJson?: OrderDeadlineState | null; quoteId?: string; poNumber?: string; dueDate?: string; promisedDate?: string; priority?: string; notesInternal?: string; customerId?: string; contactId?: string; idempotencyKey?: string }) => {
       const targetQuoteId = data.quoteId ?? quoteId;
       if (!targetQuoteId) throw new Error("Missing quote id");
       const { quoteId: _omit, ...rest } = data;

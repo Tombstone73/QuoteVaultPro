@@ -1822,6 +1822,7 @@ export const quotes = pgTable("quotes", {
 
   // Legacy field - kept for backward compatibility
   convertedToOrderId: varchar("converted_to_order_id"),
+  conversionManifest: jsonb("conversion_manifest").$type<import('./quoteConversionSelection').QuoteConversionManifest>(),
 
   createdAt: timestamp("created_at").defaultNow().notNull(),
   // Advanced together by the database for every persisted Quote/header/line mutation.
@@ -1947,6 +1948,7 @@ export const quoteLineItems = pgTable("quote_line_items", {
 ]);
 
 export const insertQuoteSchema = createInsertSchema(quotes).omit({
+  conversionManifest: true,
   id: true,
   quoteNumber: true,
   createdAt: true,

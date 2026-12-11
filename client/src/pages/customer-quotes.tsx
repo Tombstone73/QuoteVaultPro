@@ -4,13 +4,10 @@ import { useLocation } from "wouter";
 import { buildOrderDetailReturnPath } from "@/lib/listDetailNavigationContext";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { ConvertQuoteToOrderDialog, type ConvertQuoteFormValues } from "@/components/convert-quote-to-order-dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { FileText, Package, Eye, ArrowLeft } from "lucide-react";
 import { format } from "date-fns";
 import { useToast } from "@/hooks/use-toast";
@@ -23,8 +20,6 @@ export default function CustomerQuotes() {
   const [, navigate] = useLocation();
   const [convertDialogOpen, setConvertDialogOpen] = useState(false);
   const [selectedQuoteId, setSelectedQuoteId] = useState<string | null>(null);
-  const [orderNotes, setOrderNotes] = useState("");
-  const [orderPriority, setOrderPriority] = useState<"normal" | "rush" | "low">("normal");
 
   const convertToOrder = useConvertQuoteToOrder();
 
@@ -49,7 +44,7 @@ export default function CustomerQuotes() {
     setConvertDialogOpen(true);
   };
 
-  const handleConfirmConvert = async () => {
+  const handleConfirmConvert = async (values: ConvertQuoteFormValues) => {
     if (!selectedQuoteId) return;
     
     const quote = quotes?.find(q => q.id === selectedQuoteId);
@@ -64,8 +59,13 @@ export default function CustomerQuotes() {
     try {
       const result = await convertToOrder.mutateAsync({
         quoteId: selectedQuoteId,
-        priority: orderPriority,
-        notesInternal: orderNotes || undefined,
+        priority: values.priority,
+        notesInternal: values.notes || undefined,
+        dueDate: values.dueDate || undefined,
+        promisedDate: values.promisedDate || undefined,
+        deadlineJson: values.deadlineJson,
+        selectedLineIds: values.selectedLineIds,
+        expectedSourceFingerprint: values.expectedSourceFingerprint,
       });
       const order = result?.data?.order;
 
@@ -73,12 +73,10 @@ export default function CustomerQuotes() {
 
       setConvertDialogOpen(false);
       setSelectedQuoteId(null);
-      setOrderNotes("");
-      setOrderPriority("normal");
 
       toast({
-        title: "Quote converted",
-        description: `Quote ${quote?.quoteNumber} converted to order ${order?.orderNumber}`,
+        title: "Order created",
+        description: `Selected lines from quote ${quote?.quoteNumber} added to order ${order?.orderNumber}`,
       });
 
       if (order?.id) {
@@ -210,60 +208,14 @@ export default function CustomerQuotes() {
         </CardContent>
       </Card>
 
-      {/* Convert to Order Dialog */}
-      <Dialog open={convertDialogOpen} onOpenChange={setConvertDialogOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Convert Quote to Order</DialogTitle>
-            <DialogDescription>
-              This will create a new order from your quote.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4 py-4">
-            <div className="space-y-2">
-              <Label htmlFor="priority">Priority</Label>
-              <Select value={orderPriority} onValueChange={(value: any) => setOrderPriority(value)}>
-                <SelectTrigger id="priority">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="low">Low</SelectItem>
-                  <SelectItem value="normal">Normal</SelectItem>
-                  <SelectItem value="rush">Rush</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="notes">Special Instructions (Optional)</Label>
-              <Input
-                id="notes"
-                placeholder="Any special requirements or notes..."
-                value={orderNotes}
-                onChange={(e) => setOrderNotes(e.target.value)}
-              />
-            </div>
-          </div>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setConvertDialogOpen(false);
-                setSelectedQuoteId(null);
-                setOrderNotes("");
-                setOrderPriority("normal");
-              }}
-            >
-              Cancel
-            </Button>
-            <Button
-              onClick={handleConfirmConvert}
-              disabled={convertToOrder.isPending}
-            >
-              {convertToOrder.isPending ? "Creating..." : "Create Order"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ConvertQuoteToOrderDialog
+        open={convertDialogOpen}
+        quoteId={selectedQuoteId}
+        requestedDeadline={quotes?.find(quote => quote.id === selectedQuoteId)?.deadlineJson?.requested}
+        isLoading={convertToOrder.isPending}
+        onOpenChange={open => { setConvertDialogOpen(open); if (!open) setSelectedQuoteId(null); }}
+        onSubmit={handleConfirmConvert}
+      />
     </div>
   );
 }
