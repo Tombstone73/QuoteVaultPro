@@ -1,3 +1,4 @@
+import { computeOperationalCounts } from "../services/operationalSummary";
 import { afterAll, afterEach, beforeEach, expect, jest, test } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -1766,6 +1767,11 @@ test('ordinary single-PO conversion links the original with a blank PO number an
     orderLineItemId: null, customerPoCurrent: true, customerVisible: false,
   })]);
   expect((await repo.getFile(org, id, file.id))?.createdOrderAttachmentId).toBe(attachments[0].id);
+  const completed = await request(app).get("/api/inbound-orders").query({ statusGroup: "converted" }).expect(200);
+  expect(completed.body.data).toEqual([expect.objectContaining({ id, accountabilityBucket: "converted", pendingPurchaseOrders: [] })]);
+  expect(completed.body.summary).toMatchObject({ needsReview: 0, convertedSubmitted: 1, withWarnings: 0 });
+  await expect(computeOperationalCounts(org, ["inbound.queue"])).resolves.toEqual({ "inbound.queue": 0 });
+
 });
 
 test('separate PO attachments retain independent drafts, artwork, order links and retry safety', async () => {
@@ -1830,6 +1836,27 @@ test('separate PO attachments retain independent drafts, artwork, order links an
   expect((await open(api('foreign-org'), files[0].po.id)).status).toBe(409);
   expect((await open(app, randomUUID())).status).toBe(409);
   expect((await request(app).get(`${base}/${id}`)).body.data.purchaseOrderReviews).toEqual([]);
+  const queue = (statusGroup: string, rest: Record<string, string> = {}) =>
+    request(app).get(base).query({ statusGroup, ...rest }).expect(200);
+  const checkQueue = async (remaining: string[]) => {
+    const active = await queue("active");
+    const row = active.body.data.find((item: { id: string }) => item.id === id);
+    if (remaining.length) {
+      expect(row.pendingPurchaseOrders.map((item: { sourceFileId: string }) => item.sourceFileId)).toEqual(remaining);
+      expect(row.pendingPurchaseOrders.every((item: { canOpen: boolean }) => item.canOpen)).toBe(true);
+      expect((await queue("active", { hasWarnings: "true" })).body.data).toContainEqual(expect.objectContaining({ id }));
+    } else {
+      expect(row).toBeUndefined();
+      expect((await queue("active", { hasWarnings: "true" })).body.data).not.toContainEqual(expect.objectContaining({ id }));
+      expect((await queue("converted", { search: scenarios[0].po! })).body.data)
+        .toContainEqual(expect.objectContaining({ id, pendingPurchaseOrders: [], documentOrderCount: 2 }));
+    }
+    const completed = await queue("converted");
+    expect(completed.body.summary.convertedSubmitted).toBe(completed.body.data.length);
+    expect(active.body.data.length).toBe(active.body.summary.needsReview + active.body.summary.readyReviewed + active.body.summary.waitingOnCustomer);
+    await expect(computeOperationalCounts(org, ["inbound.queue"])).resolves.toEqual({ "inbound.queue": active.body.data.length });
+  };
+  await checkQueue(files.map(row => row.po.id));
   const browser = process.env.INBOUND_PO_BROWSER_VALIDATION === '1';
   if (browser) {
     const auth: express.RequestHandler = (req, _res, next) => {
@@ -1894,11 +1921,42 @@ test('separate PO attachments retain independent drafts, artwork, order links an
       const email = await request(app).get(`${base}/${id}`).expect(200);
       expect(email.body.data.purchaseOrderReviews).toHaveLength(i + 1);
       expect(email.body.data.record.createdOrderId).toBeNull();
+      await checkQueue(files.slice(i + 1).map(row => row.po.id));
+      if (i === 0) {
+        // A historical email-level link, including one to the already entered
+        // first PO, cannot discharge the second document.
+        await db.update(schema.inboundOrderRecords).set({ createdOrderId: email.body.data.purchaseOrderReviews[0].orderId })
+          .where(eq(schema.inboundOrderRecords.id, id));
+        await checkQueue([files[1].po.id]);
+        await db.update(schema.inboundOrderRecords).set({ createdOrderId: null }).where(eq(schema.inboundOrderRecords.id, id));
+      }
     }
   }
   expect(modelCalls).toEqual([['North Graphic'], ['South Graphic']]);
   const linked = await repo.listPurchaseOrderReviews(org, id);
   expect(linked).toHaveLength(2);
+  await checkQueue([]);
+  // Recreate the historical disagreement: exact document links, raw Needs Review,
+  // a stale parser warning and no parent Order link or parent completion write.
+  const [completedParent] = await db.select().from(schema.inboundOrderRecords).where(eq(schema.inboundOrderRecords.id, id));
+  await db.update(schema.inboundOrderRecords).set({
+    status: "needs_review", reviewOutcome: null, requiresHumanDecision: true, reviewRequiredReason: "Old parser warning",
+    normalizedPayloadJson: { ...completedParent.normalizedPayloadJson, evidenceResolution: null,
+      unresolvedEvidenceFingerprint: completedParent.normalizedPayloadJson.evidenceFingerprint },
+  }).where(eq(schema.inboundOrderRecords.id, id));
+  await db.insert(schema.inboundOrderWarnings).values({ organizationId: org, inboundRecordId: id, code: "OLD_PARSE_WARNING", message: "Old draft warning" });
+  expect((await queue("active")).body.data).toContainEqual(expect.objectContaining({ id, hasNewEvidence: true }));
+  await db.insert(schema.inboundOrderEvents).values({
+    organizationId: org, inboundRecordId: id, eventType: "evidence.reopened", actorType: "system",
+    createdAt: completedParent.createdAt, metadataJson: { evidenceFingerprint: completedParent.normalizedPayloadJson.evidenceFingerprint },
+  });
+  await checkQueue([]);
+  await repo.getEvidenceState(org, id); // unchanged source rescan
+  await checkQueue([]);
+  await db.update(schema.inboundOrderRecords).set({ status: completedParent.status, reviewOutcome: completedParent.reviewOutcome,
+    requiresHumanDecision: completedParent.requiresHumanDecision, reviewRequiredReason: completedParent.reviewRequiredReason,
+    normalizedPayloadJson: completedParent.normalizedPayloadJson }).where(eq(schema.inboundOrderRecords.id, id));
+
   expect(new Set(linked.map(link => link.orderId)).size).toBe(2);
   const persisted = await db.select().from(schema.orders).where(eq(schema.orders.organizationId, org));
   expect(persisted).toHaveLength(2);
@@ -1921,6 +1979,12 @@ test('separate PO attachments retain independent drafts, artwork, order links an
   expect((await record())?.createdOrderId).toBeNull();
 
   const previous = linked.find(link => link.sourceFileId === files[0].po.id)!;
+  const later = !browser ? await storeInboundPdf(org, user, id, "New third PO.pdf", "po", "A later, separately actionable purchase") : null;
+  if (later) {
+    await checkQueue([later.id]);
+    expect((await request(app).get(base + "/" + id).expect(200)).body.data.purchaseOrderReviews)
+      .toEqual(expect.arrayContaining(linked));
+  }
   const previousOrderId = previous.orderId!;
   const otherOrderId = linked.find(link => link.sourceFileId === files[1].po.id)!.orderId!;
   const orderFiles = (orderId: string) => db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.orderId, orderId));
@@ -1934,6 +1998,9 @@ test('separate PO attachments retain independent drafts, artwork, order links an
 
     const revisionOpened = await request(app).post(`${base}/${revisionEmailId}/purchase-order-reviews`).send({ fileId: revision.id, purpose: 'revision' }).expect(201);
     const revisionId = revisionOpened.body.data.reviewId;
+    expect((await queue("active")).body.data).toContainEqual(expect.objectContaining({
+      id: revisionEmailId, pendingPurchaseOrders: [expect.objectContaining({ sourceFileId: revision.id, purpose: "revision" })],
+    }));
     expect((await repo.listFiles(org, revisionId)).map(file => file.fileRecordId)).toEqual([revision.fileRecordId]);
     const revisionDetail = (await request(app).get(`${base}/${revisionId}`).expect(200)).body.data;
     const attach = (target: string | undefined, server = app) => request(server).post(`${base}/${revisionId}/attach-to-order`).send({
@@ -1972,5 +2039,47 @@ test('separate PO attachments retain independent drafts, artwork, order links an
   expect(revisionAudit).toEqual([expect.objectContaining({ metadata: expect.objectContaining({
     purchaseOrderRevision: { sourceFileId: revision.id, attachmentId: revised[0].id, supersedesAttachmentId: original.id },
   }) })]);
+  if (later) {
+    const asOrder = await open(app, later.id).expect(201);
+    const revisionReview = await request(app).post(base + "/" + id + "/purchase-order-reviews")
+      .send({ fileId: later.id, purpose: "revision" }).expect(200);
+    expect(revisionReview.body.data).toMatchObject({ reviewId: asOrder.body.data.reviewId, purpose: "revision" });
+    const revisionPath = base + "/" + revisionReview.body.data.reviewId;
+    const current = (await request(app).get(revisionPath).expect(200)).body.data.record;
+    await request(app).post(revisionPath + "/attach-to-order").send({
+      orderId: otherOrderId, expectedEvidenceFingerprint: current.normalizedPayloadJson.evidenceFingerprint,
+      replacesPurchaseOrderAttachmentId: unrelated.id, includeMessageHistory: false, includeParsedNotes: false,
+    }).expect(200);
+    await checkQueue([]);
+    expect(await repo.listPurchaseOrderReviews(org, id)).toEqual(expect.arrayContaining([...linked,
+      expect.objectContaining({ sourceFileId: later.id, orderId: otherOrderId, purpose: "revision" })]));
+
+    const supporting = await storeInboundPdf(org, user, id, "Supporting document.pdf", "po", "A reference mistaken for a new PO");
+    await checkQueue([supporting.id]);
+    await request(app).post(base + "/" + id + "/files/classification/bulk").send({
+      fileIds: [supporting.id], classification: "REFERENCE",
+    }).expect(200);
+    await checkQueue([]);
+
+    const further = await storeInboundPdf(org, user, id, "Later revision with unrelated instructions.pdf", "po", "A changed purchase document");
+    const parentBeforeText = (await repo.getRecord(org, id))!;
+    await repo.updateRecordWithEvent({
+      organizationId: org, inboundRecordId: id,
+      patch: { rawPayloadJson: { ...parentBeforeText.rawPayloadJson, bodyText: "Separate new instructions require review." } },
+      event: { actorType: 'system', eventType: 'email.thread_source_refreshed' },
+    });
+    const reopened = await request(app).post(base + "/" + id + "/purchase-order-reviews")
+      .send({ fileId: further.id, purpose: "revision" }).expect(201);
+    const furtherPath = base + "/" + reopened.body.data.reviewId;
+    const openRevision = (await request(app).get(furtherPath).expect(200)).body.data.record;
+    const replaces = (await orderFiles(otherOrderId)).find(file => file.role === 'customer_po' && file.customerPoCurrent)!;
+    await request(app).post(furtherPath + "/attach-to-order").send({
+      orderId: otherOrderId, expectedEvidenceFingerprint: openRevision.normalizedPayloadJson.evidenceFingerprint,
+      replacesPurchaseOrderAttachmentId: replaces.id, includeMessageHistory: false, includeParsedNotes: false,
+    }).expect(200);
+    expect((await queue("active")).body.data).toContainEqual(expect.objectContaining({
+      id, documentOrderCount: 2, pendingPurchaseOrders: [], hasNewEvidence: true,
+    }));
+  }
   expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId, org))).toHaveLength(2);
 }, 180_000);

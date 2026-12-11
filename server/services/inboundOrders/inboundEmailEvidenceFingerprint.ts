@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { InboundOrderFile, InboundOrderRecord } from "@shared/schema";
 import { getManualInboundEvidence } from "@shared/inboundOrdersApi";
 
 /** Hash only source evidence, never review state, timestamps of our own writes,
@@ -102,6 +103,28 @@ export function fingerprintInboundEmailEvidence(record: {
     candidates,
     attachments: attachmentEvidence,
   })).digest("hex");
+}
+
+/** Compare earlier email evidence with the current email minus a known set of
+ * separately handled documents. Exact provider attachment IDs exclude only
+ * those attachments; new text, message IDs and unrelated files still count. */
+export function fingerprintWithoutInboundDocuments(record: InboundOrderRecord, files: InboundOrderFile[], handledIds: Set<string>) {
+  const documentKeys = new Set(files.filter(file => handledIds.has(file.id) && file.providerMessageId && file.providerAttachmentId)
+    .map(file => JSON.stringify([file.providerMessageId, file.providerAttachmentId])));
+  const removeCandidates = (payload: Record<string, unknown>) => {
+    if (!Array.isArray(payload.attachments) || !documentKeys.size) return payload;
+    return { ...payload, attachments: payload.attachments.filter(value => {
+      const candidate = object(value);
+      return !documentKeys.has(JSON.stringify([
+        candidate.providerMessageId ?? candidate.messageId ?? record.sourceMessageId,
+        candidate.attachmentId ?? candidate.providerAttachmentId,
+      ]));
+    }) };
+  };
+  return fingerprintInboundEmailEvidence({
+    ...record, rawPayloadJson: removeCandidates(record.rawPayloadJson),
+    normalizedPayloadJson: removeCandidates(record.normalizedPayloadJson),
+  }, files.filter(file => !handledIds.has(file.id)));
 }
 
 export const INBOUND_EVIDENCE_REVIEW_REQUIRED = "Source evidence changed or is untracked. Staff edits are preserved. Parse current evidence and deliberately refresh the review draft before approval.";

@@ -37,6 +37,13 @@ try {
   await page.routeWebSocket(/.*/, socket => socket.close());
   const goToEmail = () => page.goto(source, { waitUntil: 'domcontentloaded', timeout: 60000 });
   const docs = page.getByTestId('clean-source-documents');
+  const queue = page.getByTestId('clean-inbound-queue');
+  const queueRow = queue.getByRole('button', { name: /Two separate purchases/ });
+  const queueStatus = async (value) => {
+    await queue.getByRole('button', { name: 'Open Clean View queue filters' }).click();
+    await page.getByLabel('Clean queue status filter').selectOption(value);
+    await page.keyboard.press('Escape');
+  };
   const links = docs.getByRole('region', { name: 'Orders and PO drafts for this email' });
   const line = page.getByTestId('clean-line-item-card');
   const expectResponse = (method, ending) => page.waitForResponse(response =>
@@ -67,6 +74,8 @@ try {
   }
 
   await goToEmail();
+  await queueStatus('active');
+  await expect(queueRow).toContainText('2 POs remaining');
   for (const [index, row] of [
     { po: '45101', filename: 'PO 45101.pdf', name: 'North Graphic', quantity: '7', artwork: 'North-artwork.pdf' },
     { po: '', filename: 'South PO.pdf', name: 'South Graphic', quantity: '12', artwork: 'South-artwork.pdf' },
@@ -76,7 +85,9 @@ try {
     await expect(actions).toHaveCount(2 - index, { timeout: 15000 });
     const opened = expectResponse('POST', '/purchase-order-reviews');
     const parsed = expectResponse('POST', '/parse');
-    await actions.first().click();
+    if (index === 0) await actions.first().click();
+    else await queue.getByTestId('pending-queue-po').filter({ hasText: row.filename })
+      .getByRole('button', { name: 'Create order from this PO', exact: true }).click();
     await valid(await opened);
     await valid(await parsed);
     await expect(page.getByTestId('clean-po-field')).toHaveValue(row.po, { timeout: 20000 });
@@ -111,6 +122,16 @@ try {
     await valid(result);
     const order = (await result.json()).data;
     await expect(links.getByRole('link')).toHaveCount(index + 1, { timeout: 15000 });
+    if (index === 0) {
+      await expect(queueRow).toContainText('1 PO remaining');
+      await expect(queue.getByTestId('pending-queue-po')).toHaveCount(1);
+      await expect(queue.getByTestId('pending-queue-po')).toContainText('South PO.pdf');
+    } else {
+      await expect(queueRow).toHaveCount(0);
+      const confirmation = page.getByRole('region', { name: 'PO review status' });
+      await expect(confirmation.getByRole('heading', { name: '2 orders entered' })).toBeVisible();
+      await expect(confirmation.getByRole('link')).toHaveCount(2);
+    }
     await links.getByRole('listitem').filter({ hasText: row.filename }).getByRole('link').click();
     await expect(page.getByRole('heading', { name: 'Attachments', exact: true })).toBeVisible();
     await expect(customerPurchaseOrders.getByRole('listitem')).toHaveCount(1);
@@ -118,6 +139,15 @@ try {
     orders.push({ ...order, filename: row.filename, originalDigest: await verifyOriginal(current, row.filename) });
     await goToEmail();
     await expect(links.getByRole('link')).toHaveCount(index + 1);
+    if (index === 0) {
+      await queueStatus('active');
+      await queue.getByRole('checkbox', { name: 'Issue', exact: true }).check();
+      await expect(queueRow).toContainText('1 PO remaining');
+      await expect(queue.getByTestId('pending-queue-po')).toContainText('South PO.pdf');
+    } else {
+      await expect(queueRow).toContainText('2 orders entered');
+      await expect(queueRow).not.toContainText('Issue');
+    }
   }
 
   const [north, south] = orders;
@@ -159,7 +189,7 @@ try {
   await expect(rows).toHaveCount(1);
   await expect(rows.first()).toContainText('Customer PO · Current');
   expect(await verifyOriginal(rows.first(), south.filename)).toBe(south.originalDigest);
-  console.log('Browser: created both Orders, including one with a blank PO number, and opened and downloaded the exact source PDFs. Same-name revisions and a retry preserved two copies with the correct designations.');
+  console.log('Browser: after the first Order and reload, Issue showed the remaining PO and its action. After the second, the workstation confirmed both Order links and the email moved to Completed. Exact PDFs and same-name revisions stayed independently accessible.');
 } finally {
   if (browser) await browser.close();
   await ui.close();

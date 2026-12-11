@@ -4,7 +4,20 @@ export type InboundAccountabilityRecord = {
   createdQuoteId?: string | null; archivedAt?: unknown; normalizedPayloadJson?: Record<string, any> | null;
   accountabilityBucket?: InboundQueueBucket;
   linkedParentOrderId?: string | null;
+  pendingPurchaseOrders?: InboundPendingPurchaseOrder[];
+  classifiedPurchaseOrderCount?: number;
+  documentOrderCount?: number;
+  hasUnresolvedAttachments?: boolean;
+  hasNewEvidence?: boolean;
 };
+export type InboundPendingPurchaseOrder = {
+  sourceFileId: string;
+  filename: string | null;
+  reviewId: string | null;
+  purpose: "order" | "revision";
+  canOpen: boolean;
+};
+
 export type InboundQueueBucket = "needs_review" | "waiting" | "ready" | "converted" | "rejected" | "ignored" | "deleted";
 export function inboundLinkedOrderId(record: InboundAccountabilityRecord): string | null {
   return record.createdOrderId || record.normalizedPayloadJson?.attachedOrderId || record.linkedParentOrderId || null;

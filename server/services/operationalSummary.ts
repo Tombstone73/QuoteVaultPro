@@ -1,3 +1,4 @@
+import { inboundPendingQueueSql } from "./inboundOrders/inboundQueuePolicy";
 /**
  * operationalSummary.ts
  *
@@ -109,7 +110,8 @@ export async function computeOperationalCounts(organizationId: string, dependenc
       .where(
         and(
           eq(inboundOrderRecords.organizationId, organizationId),
-          inArray(inboundOrderRecords.status as any, ["received", "processing", "needs_review"]),
+          sql`${inboundOrderRecords.purchaseOrderEmailId} is null`,
+          inboundPendingQueueSql(),
         ),
       ))),
     'design.queue': async () => count(await (db

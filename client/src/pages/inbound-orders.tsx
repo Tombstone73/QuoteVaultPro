@@ -8,7 +8,7 @@ import { InboundStatusDisclosure } from "@/components/inbound/InboundStatusDiscl
 import { boundedInboundParse } from '@/lib/inboundParseRequest';
 import { hasArtworkBypassForOrder, inboundReviewDraftProblems, inboundProductConfigurationProblems, validateInboundProductConfiguration, isInboundEvidenceDecision, isInboundArtworkSizeObservation } from "@shared/inboundOrderReadiness";
 import { InboundAccountabilityNotice } from "@/components/inbound/InboundAccountabilityNotice";
-import { inboundAccountabilityLabel, inboundIsPending, inboundLinkedOrderId } from "@shared/inboundAccountability";
+import { inboundAccountabilityLabel, inboundIsPending, inboundLinkedOrderId, type InboundPendingPurchaseOrder } from "@shared/inboundAccountability";
 import { type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import pdfWorkerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 import pdfCMapProbeUrl from "pdfjs-dist/cmaps/78-EUC-H.bcmap?url";
@@ -655,7 +655,22 @@ function shouldShowInlineTrustActions(record: ClientInboundOrderRecord): boolean
     && (record.senderTrustStatus === "untrusted" || record.attachmentDownloadPolicy === "pending_trust");
 }
 
+function getQueueStatusText(record: ClientInboundOrderRecord): string {
+  if (record.accountabilityBucket === "converted") {
+    const count = record.documentOrderCount ?? 1;
+    return count > 1 ? `${count} orders entered` : "Order entered";
+  }
+  const pending = record.pendingPurchaseOrders?.length ?? 0;
+  if (pending && inboundIsPending(record)) return `${pending} PO${pending === 1 ? "" : "s"} remaining`;
+  return inboundAccountabilityLabel(record) ?? statusLabels[record.status];
+}
+
 function getQueueIssueChip(record: ClientInboundOrderRecord): string | null {
+  if (!inboundIsPending(record)) return null;
+  if (record.hasUnresolvedAttachments) return "Attachments need review";
+  if (record.pendingPurchaseOrders?.length) return "PO review remaining";
+  if (record.hasNewEvidence) return "New evidence";
+  if (record.documentOrderCount) return null;
   if (record.senderTrustStatus === "untrusted") return "Untrusted";
   if (record.senderTrustStatus === "ignored") return "Ignored";
   // Existing bytes still require an explicit download after Trust Sender.
@@ -682,7 +697,7 @@ function isUntrustedInboundRecord(record: ClientInboundOrderRecord): boolean {
 }
 
 function isLikelyPoEvidenceFile(file: ClientInboundOrderFile): boolean {
-  if (file.role === "po") return true;
+  if (attachmentClassificationFromMetadata(attachmentSafetyMetadata(file), file.role).classification === "PO") return true;
   const filename = String(file.sourceFilename ?? "").toLowerCase();
   const mimeType = String(file.mimeType ?? "").toLowerCase();
   const isPdf = mimeType.includes("pdf") || filename.endsWith(".pdf");
@@ -4129,7 +4144,7 @@ function QueueTriageControls({
     { value: "needs_review", label: "Needs Review", count: summary?.needsReview ?? 0 },
     { value: "waiting", label: "Waiting", count: summary?.waitingOnCustomer ?? 0 },
     { value: "ready", label: "Ready", count: summary?.readyReviewed ?? 0 },
-    { value: "converted", label: "Converted", count: summary?.convertedSubmitted ?? 0 },
+    { value: "converted", label: "Completed", count: summary?.convertedSubmitted ?? 0 },
     { value: "rejected", label: "Rejected", count: summary?.rejectedTerminal ?? 0 },
     { value: "ignored", label: "Ignored", count: summary?.ignored ?? 0 },
   ];
@@ -4462,7 +4477,7 @@ function InboundQueuePanel({
                         </Badge>
                       ) : null}
                       {intentLabel ? <span className="text-[11px] text-muted-foreground">/</span> : null}
-                      <span className="text-[11px] font-medium text-muted-foreground">{record.linkedOrderNumber ? `Order ${record.linkedOrderNumber} - ${inboundAccountabilityLabel(record) ?? statusLabels[record.status]}` : inboundAccountabilityLabel(record) ?? statusLabels[record.status]}</span>
+                      <span className="text-[11px] font-medium text-muted-foreground">{getQueueStatusText(record)}</span>
                       {issueChip && (
                         <Badge variant="outline" className="h-5 border-amber-300 bg-amber-50 px-1.5 text-[10px] text-amber-800">
                           {issueChip}
@@ -5315,6 +5330,8 @@ function CleanInboundQueue({
   onBulkAction,
   onCombineSelected,
   onAttachToExistingOrder,
+  onPurchaseOrderAction,
+  isOpeningPurchaseOrderReview,
 }: {
   records: ClientInboundOrderRecord[];
   selectedId: string | null;
@@ -5332,13 +5349,15 @@ function CleanInboundQueue({
   onBulkAction: (action: InboundQueueCleanupAction) => void;
   onCombineSelected: () => void;
   onAttachToExistingOrder: (recordId: string) => void;
+  onPurchaseOrderAction: (recordId: string, file: InboundPendingPurchaseOrder) => void;
+  isOpeningPurchaseOrderReview: boolean;
 }) {
   const [quickFilters, setQuickFilters] = useState({
     trusted: false,
     untrusted: false,
     issue: false,
   });
-  const quickFilterActive = quickFilters.trusted || quickFilters.untrusted || quickFilters.issue;
+  const quickFilterActive = filters.statusGroup !== "converted" && (quickFilters.trusted || quickFilters.untrusted || quickFilters.issue);
   const visibleRecords = quickFilterActive
     ? records.filter((record) => (
       (quickFilters.trusted && isTrustedInboundRecord(record))
@@ -5387,11 +5406,15 @@ function CleanInboundQueue({
                 aria-label="Clean queue status filter"
                 className="h-8 rounded-md border border-border dark:border-slate-700 bg-muted dark:bg-slate-900 px-2 text-xs text-foreground dark:text-slate-100"
                 value={filters.statusGroup}
-                onChange={(event) => onChange({ ...filters, statusGroup: event.target.value as QueueStatusFilter })}
+                onChange={(event) => {
+                  const statusGroup = event.target.value as QueueStatusFilter;
+                  onChange({ ...filters, statusGroup, ...(statusGroup === "converted" && { hasWarnings: false }) });
+                }}
               >
                 <option value="active">Active queue</option>
                 <option value="needs_review">Needs Review</option>
                 <option value="ready">Ready</option>
+                <option value="converted">Completed</option>
                 <option value="all">All statuses</option>
               </select>
               <select
@@ -5415,7 +5438,7 @@ function CleanInboundQueue({
             </PopoverContent>
           </Popover>
         </div>
-        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-foreground dark:text-slate-300" data-testid="clean-queue-quick-filters">
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-foreground dark:text-slate-300" data-testid="clean-queue-quick-filters" style={filters.statusGroup === "converted" ? { display: "none" } : undefined}>
           {([
             ["trusted", "Trusted"],
             ["untrusted", "Untrusted"],
@@ -5517,13 +5540,14 @@ function CleanInboundQueue({
           const selected = selectedId === record.id;
           const issue = getQueueIssueChip(record);
           const intent = getInboundIntentLabel(record);
+          const pending = inboundIsPending(record) ? record.pendingPurchaseOrders ?? [] : [];
           const combinedSourceCount = combinedInboundSources(record).length;
           return (
+            <div key={record.id} className="border-b border-border dark:border-slate-800">
             <button
-              key={record.id}
               type="button"
               className={cn(
-                "block w-full border-b border-border dark:border-slate-800 px-3 py-2 text-left transition-colors",
+                "block w-full px-3 py-2 text-left transition-colors",
                 selected ? "bg-muted dark:bg-slate-800 shadow-[inset_2px_0_0_#93c5fd]" : "hover:bg-muted dark:hover:bg-slate-900",
               )}
               onClick={() => onSelect(record.id)}
@@ -5545,7 +5569,7 @@ function CleanInboundQueue({
               <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-foreground dark:text-slate-300">
                 <span>{intent ?? "Unknown"}</span>
                 <span>/</span>
-                <span>{record.linkedOrderNumber ? `Order ${record.linkedOrderNumber} - ${inboundAccountabilityLabel(record) ?? statusLabels[record.status]}` : inboundAccountabilityLabel(record) ?? statusLabels[record.status]}</span>
+                <span>{getQueueStatusText(record)}</span>
                 {combinedSourceCount > 1 && (
                   <span className="rounded border border-blue-400/50 bg-blue-400/10 px-1.5 py-0.5 font-semibold text-blue-800 dark:text-blue-100">
                     Combined from {combinedSourceCount} emails
@@ -5567,6 +5591,18 @@ function CleanInboundQueue({
                 )}
               </div>
             </button>
+            {pending.map(file => (
+              <div key={file.sourceFileId} className="space-y-1 px-3 pb-2 text-xs" data-testid="pending-queue-po">
+                <p className="break-words font-medium">{file.filename ?? "PO attachment"}</p>
+                <Button type="button" size="sm" variant="outline" className="h-auto whitespace-normal"
+                  disabled={!file.canOpen || isOpeningPurchaseOrderReview}
+                  onClick={() => onPurchaseOrderAction(record.id, file)}>
+                  {file.purpose === "revision" ? "Resume revision" : file.reviewId ? "Resume PO draft" : "Create order from this PO"}
+                </Button>
+                {!file.canOpen && <p>Open Source Documents to resolve this attachment.</p>}
+              </div>
+            ))}
+            </div>
           );
         })}
       </div>
@@ -6034,10 +6070,11 @@ function CleanSourceDocuments({
                     <div className="mt-1 text-[11px] font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-200">Likely PO / Reference PDF</div>
                   )}
                 </div>
-                {record.sourceType === "email" && !record.purchaseOrderEmailId && !review && file.fileRecordId && file.inboundRecordId === record.id
+                {record.sourceType === "email" && !record.purchaseOrderEmailId && !review?.orderId && file.fileRecordId && file.inboundRecordId === record.id
+                  && (record.accountabilityBucket !== 'converted' || record.pendingPurchaseOrders?.some(item => item.sourceFileId === file.id))
                   && ["available", "linked"].includes(file.status) && /\.(pdf|docx|txt|csv)$/i.test(file.sourceFilename ?? "") && <div className="mt-2 flex flex-wrap gap-2">
-                  {!supporting && <Button type="button" size="sm" title="Start a separate draft for review" onClick={() => onStartPurchaseOrderReview(file.id, "order")} disabled={isOpeningPurchaseOrderReview}>Create order from this PO</Button>}
-                  <Button type="button" size="sm" variant="outline" onClick={() => onStartPurchaseOrderReview(file.id, "revision")} disabled={isOpeningPurchaseOrderReview}>Attach as revision</Button>
+                  {!supporting && !review && <Button type="button" size="sm" title="Start a separate draft for review" onClick={() => onStartPurchaseOrderReview(file.id, "order")} disabled={isOpeningPurchaseOrderReview}>Create order from this PO</Button>}
+                  {review?.purpose !== "revision" && <Button type="button" size="sm" variant="outline" onClick={() => onStartPurchaseOrderReview(file.id, "revision")} disabled={isOpeningPurchaseOrderReview}>Attach as revision</Button>}
                   {!supporting && <Button type="button" size="sm" variant="outline" onClick={() => onMarkPurchaseOrderSupporting(file.id)} disabled={isBulkClassifying}>Use as supporting evidence</Button>}
                 </div>}
                 {supporting && <p className="text-xs text-muted-foreground">Supporting evidence for review or attachment to an existing Order.</p>}
@@ -8952,8 +8989,8 @@ export default function InboundOrdersPage() {
     mutationFn: ({ recordId, fileId, purpose }: { recordId: string; fileId: string; purpose: "order" | "revision" }) =>
       postJson<{ success: true; data: { reviewId: string; orderId: string | null; purpose: "order" | "revision"; created: boolean } }>(
         `/api/inbound-orders/${recordId}/purchase-order-reviews`, { fileId, purpose }),
-    onSuccess: ({ data }, { recordId }) => {
-      void queryClient.invalidateQueries({ queryKey: ["/api/inbound-orders", recordId], exact: true });
+    onSuccess: ({ data }) => {
+      void queryClient.invalidateQueries({ queryKey: ["/api/inbound-orders"] });
       selectPurchaseOrderReview(data.reviewId);
       if (data.purpose === "revision" && !data.orderId) {
         openAttachToExistingOrder(data.reviewId, true);
@@ -9510,7 +9547,14 @@ export default function InboundOrdersPage() {
   );
   const selectedRecordIsTerminal = Boolean(selectedRecord && !inboundIsPending(selectedRecord));
   const selectedRecordHasBusinessLink = Boolean(selectedRecord && (selectedRecord.createdQuoteId || inboundLinkedOrderId(selectedRecord)));
-  const emailUsesPurchaseOrderReviews = Boolean(selectedRecord && !selectedRecord.purchaseOrderEmailId && detailQuery.data?.data.purchaseOrderReviews?.length);
+  const emailUsesPurchaseOrderReviews = Boolean(selectedRecord && !selectedRecord.purchaseOrderEmailId
+    && (detailQuery.data?.data.purchaseOrderReviews?.length || (selectedRecord.classifiedPurchaseOrderCount ?? 0) > 1));
+  const pendingPoFiles = selectedRecord?.pendingPurchaseOrders ?? [];
+  const emailCompleted = selectedRecord?.accountabilityBucket === "converted";
+  const reviewedOrderLinks = new Map((detailQuery.data?.data.purchaseOrderReviews ?? [])
+    .filter(review => review.orderId).map(review => [review.orderId!, review.orderNumber]));
+  const mainOrder = detailQuery.data?.data.linkedOrder;
+  if (mainOrder) reviewedOrderLinks.set(mainOrder.id, mainOrder.orderNumber);
   const selectedReviewDraftHasUnsavedEdits = localDraft.dirty;
   const hasPendingInputs = Object.keys(localDraft.inputDrafts).length > 0;
   const saveActiveDraft = useCallback(async () => {
@@ -10241,6 +10285,12 @@ export default function InboundOrdersPage() {
               onBulkAction={runBulkQueueAction}
               onCombineSelected={openCombineDialog}
               onAttachToExistingOrder={openAttachToExistingOrder}
+              isOpeningPurchaseOrderReview={openPurchaseOrderReviewMutation.isPending}
+              onPurchaseOrderAction={(recordId, file) => {
+                if (file.reviewId && file.purpose === "revision") openAttachToExistingOrder(file.reviewId, true);
+                else if (file.reviewId) selectPurchaseOrderReview(file.reviewId);
+                else openPurchaseOrderReviewMutation.mutate({ recordId, fileId: file.sourceFileId, purpose: file.purpose });
+              }}
             />
             <button
               type="button"
@@ -10337,10 +10387,23 @@ export default function InboundOrdersPage() {
                 <h2 className="font-semibold">PO revision</h2>
                 <p className="mt-2 text-sm">Attach this document to an existing Order from Source Documents.</p>
               </section>
-            ) : emailUsesPurchaseOrderReviews && !selectedRecordHasBusinessLink ? (
-              <section className="h-full bg-card p-4 text-card-foreground">
-                <h2 className="font-semibold">Review each PO separately</h2>
-                <p className="mt-2 text-sm">Open a draft or choose another PO in Source Documents. Use Attach to Order for revisions to an existing Order.</p>
+            ) : emailUsesPurchaseOrderReviews ? (
+              <section className="h-full overflow-auto bg-card p-4 text-card-foreground" aria-label="PO review status">
+                <h2 className="font-semibold">{emailCompleted
+                  ? reviewedOrderLinks.size > 1 ? `${reviewedOrderLinks.size} orders entered` : "Order entered"
+                  : pendingPoFiles.length ? "PO review remaining" : "Review remaining email evidence"}</h2>
+                {reviewedOrderLinks.size > 0 && <ul className="mt-2 space-y-1 text-sm">
+                  {Array.from(reviewedOrderLinks, ([id, number]) => <li key={id}>
+                    <a className="font-semibold underline" href={buildOrderDetailReturnPath(`/orders/${encodeURIComponent(id)}`, `${window.location.pathname}${window.location.search}`)}>Order {number ?? "link"}</a>
+                  </li>)}
+                </ul>}
+                {!emailCompleted && pendingPoFiles.length > 0 && <p className="mt-2 text-sm">
+                  Open {pendingPoFiles.map(file => file.filename ?? "the PO attachment").join(", ")} in Source Documents to enter the order or review a revision.
+                </p>}
+                {!emailCompleted && selectedRecord?.hasUnresolvedAttachments && <p className="mt-2 text-sm">Resolve the unavailable attachments in Source Documents.</p>}
+                {!emailCompleted && !pendingPoFiles.length && !selectedRecord?.hasUnresolvedAttachments && <p className="mt-2 text-sm">
+                  Review the new source evidence, then use Attach to Existing Order to resolve it against the intended order.
+                </p>}
               </section>
             ) : <CleanOrderWorkstation
               selectedRecord={selectedRecord}

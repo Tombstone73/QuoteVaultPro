@@ -17,7 +17,7 @@ describe('invoice, inbound, and approval producers', () => {
       stageInvoiceTransition({ organizationId: 'tenant-a', invoiceId: 'invoice-1', previous: created,
         next: { ...created }, origin: 'staff' });
       stageInboundQueueTransition({ organizationId: 'tenant-a', recordId: 'inbound-1', previousStatus: 'received', nextStatus: 'processing', origin: 'worker' });
-      stageInboundQueueTransition({ organizationId: 'tenant-a', recordId: 'inbound-1', previousStatus: 'ready', nextStatus: 'processing', origin: 'worker' });
+      stageInboundQueueTransition({ organizationId: 'tenant-a', recordId: 'inbound-1', previousStatus: 'waiting_on_customer', nextStatus: 'submitted', origin: 'worker' });
       stageQuoteApprovalTransition({ organizationId: 'tenant-a', quoteId: 'quote-1', previousStatus: 'draft', nextStatus: 'pending_approval', origin: 'staff' });
       expect(events).toHaveLength(0);
     }, { origin: 'staff' });

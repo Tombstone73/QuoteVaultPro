@@ -11,9 +11,9 @@ export const inboundEmailRetryDelayMs = (attempts: number) => Math.min(15 * 60_0
 /** Technical processing state never owns the human/business disposition. */
 export function eligibleForAutomaticInboundDraft(record: {
   sourceType: string; status: string; reviewOutcome?: string | null; createdOrderId?: string | null;
-  createdQuoteId?: string | null; archivedAt?: unknown; normalizedPayloadJson?: Record<string, unknown> | null;
+  accountabilityBucket?: string; createdQuoteId?: string | null; archivedAt?: unknown; normalizedPayloadJson?: Record<string, unknown> | null;
 }) {
-  return record.sourceType === "email" && !record.createdOrderId && !record.createdQuoteId && !record.archivedAt
+  return record.sourceType === "email" && record.accountabilityBucket !== "converted" && !record.createdOrderId && !record.createdQuoteId && !record.archivedAt
     && !["ignored", "terminal", "submitted", "approved"].includes(record.status)
     && !["ignored", "rejected", "deleted"].includes(record.reviewOutcome ?? "")
     && !record.normalizedPayloadJson?.combinedParentRecordId && !record.normalizedPayloadJson?.attachedOrderId

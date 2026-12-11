@@ -5,7 +5,7 @@ import { readInboundParseOperation } from '@shared/inboundParseLifecycle';
 import { and, asc, desc, eq, getTableColumns, inArray, isNull, or, sql } from "drizzle-orm";
 import { getManualInboundEvidence, inboundOrderReviewDraftPayloadSchema, type InboundPurchaseOrderReview } from "@shared/inboundOrdersApi";
 import { inboundIsPending, inboundLinkedOrderId } from "@shared/inboundAccountability";
-import { inboundParentOrderIdSql, inboundQueueBucketSql, inboundLinkedOrderNumberSql } from "../services/inboundOrders/inboundQueuePolicy";
+import { inboundPendingQueueSql, inboundQueueBucketSql, inboundQueueHasIssueSql, inboundQueueProjection } from "../services/inboundOrders/inboundQueuePolicy";
 import { assertInboundImportClaim, assertInboundImportComplete, bindInboundImportRecord, unresolvedInboundAttachments } from "../services/inboundOrders/inboundEmailImportContext";
 import { scheduleGmailAcknowledgement, acknowledgementSourceSnapshot } from './inboundGmailAcknowledgement.repo';
 import { reconcileDismissedImportJobs } from '../services/inboundOrders/inboundEmailImportDisposition';
@@ -68,7 +68,7 @@ import {
   type QuoteLineItem,
 } from "@shared/schema";
 import { isPublicFreeEmailDomain } from "@shared/inboundEmailTrustDomains";
-import { fingerprintInboundEmailEvidence, evidenceFingerprintFromSnapshot, evidenceFingerprintFromAttempt, InboundEvidenceConflictError, INBOUND_EVIDENCE_REVIEW_REQUIRED } from "../services/inboundOrders/inboundEmailEvidenceFingerprint";
+import { fingerprintInboundEmailEvidence, fingerprintWithoutInboundDocuments, evidenceFingerprintFromSnapshot, evidenceFingerprintFromAttempt, InboundEvidenceConflictError, INBOUND_EVIDENCE_REVIEW_REQUIRED } from "../services/inboundOrders/inboundEmailEvidenceFingerprint";
 import { assertInboundEmailProcessingClaim, synchronizeInboundEmailProcessing } from "./inboundEmailProcessing.repo";
 import { inboundEmailProcessingJobs } from "@shared/schema";
 import { eligibleForAutomaticInboundDraft, type InboundEmailProcessingClaim } from "@shared/inboundEmailProcessing";
@@ -85,6 +85,8 @@ import {
   resolveAiParsingDescription,
   scoreProductKnowledgeCandidates,
 } from "./inboundProductKnowledgeMatcher";
+
+type InboundQueueRecord = InboundOrderRecord & import("@shared/inboundAccountability").InboundAccountabilityRecord & { linkedOrderNumber?: string | null };
 
 export type InboundOrderListFilters = {
   status?: InboundOrderRecordStatus;
@@ -354,7 +356,7 @@ export class InboundOrdersRepository {
   constructor(private readonly dbInstance = db) {}
 
   classificationTransaction<T>(run:(repo:InboundOrdersRepository)=>Promise<T>):Promise<T> {
-    return this.dbInstance.transaction(tx=>run(new InboundOrdersRepository(tx as unknown as typeof db)));
+    return this.badgeTransaction(tx => run(new InboundOrdersRepository(tx as unknown as typeof db)));
   }
 
   private badgeTransaction<T>(work: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>, origin: OperationalEventOrigin = 'staff'): Promise<T> {
@@ -375,7 +377,7 @@ export class InboundOrdersRepository {
     return record ? bindInboundImportRecord(tx, record) : null;
   }
 
-  private async synchronizeEvidence(organizationId: string, inboundRecordId: string, tx: any): Promise<{ record: InboundOrderRecord; files: InboundOrderFile[]; fingerprint: string }> {
+  private async synchronizeEvidence(organizationId: string, inboundRecordId: string, tx: any): Promise<{ record: InboundQueueRecord; files: InboundOrderFile[]; fingerprint: string }> {
     const repository = new InboundOrdersRepository(tx);
     const record = await repository.getRecord(organizationId, inboundRecordId);
     if (!record) throw new InboundEvidenceConflictError("Inbound record not found for this organization.");
@@ -401,15 +403,16 @@ export class InboundOrdersRepository {
       } : {}),
     }).where(and(eq(inboundOrderRecords.organizationId, organizationId), eq(inboundOrderRecords.id, inboundRecordId))).returning();
     stageInboundQueueTransition({ organizationId, recordId: inboundRecordId,
-      previousStatus: record.status, nextStatus: updated?.status, origin: 'worker' });
+      previousStatus: record.status, nextStatus: updated?.status, origin: 'worker', reviewChanged: changed });
     if (changed) await tx.insert(inboundOrderEvents).values({ organizationId, inboundRecordId,
       actorType: "system", eventType: "evidence.reopened", fromStatus: record.status, toStatus: "needs_review",
       message: "New evidence requires staff review. Existing links, prior decisions and draft edits are preserved.",
       metadataJson: { previousFingerprint: previousFingerprint ?? null, evidenceFingerprint: fingerprint,
         previousStatus: record.status, previousReviewOutcome: record.reviewOutcome ?? null, previousResolution: metadata.evidenceResolution ?? null } });
-    if (!record.purchaseOrderEmailId) await synchronizeInboundEmailProcessing(tx, { record: updated ?? record, fingerprint, draft });
+    const projected = await repository.getRecord(organizationId, inboundRecordId) ?? record;
+    if (!record.purchaseOrderEmailId) await synchronizeInboundEmailProcessing(tx, { record: projected, fingerprint, draft });
     if (resolution?.kind === 'dismissed') await reconcileDismissedImportJobs(tx, organizationId, inboundRecordId);
-    return { record: updated ?? record, files, fingerprint };
+    return { record: projected, files, fingerprint };
   }
 
   async completeEmailImport(organizationId: string, inboundRecordId: string, actorUserId: string): Promise<void> {
@@ -445,7 +448,7 @@ export class InboundOrdersRepository {
     return {record,files,fingerprint:fingerprintInboundEmailEvidence(record,files)};
   }
 
-  async getEvidenceState(organizationId: string, inboundRecordId: string): Promise<{ record: InboundOrderRecord; files: InboundOrderFile[]; fingerprint: string }> {
+  async getEvidenceState(organizationId: string, inboundRecordId: string): Promise<{ record: InboundQueueRecord; files: InboundOrderFile[]; fingerprint: string }> {
     return this.badgeTransaction(async (tx) => {
       if (!await this.lockEvidence(organizationId, inboundRecordId, tx)) throw new InboundEvidenceConflictError("Inbound record not found for this organization.");
       return this.synchronizeEvidence(organizationId, inboundRecordId, tx);
@@ -499,17 +502,17 @@ export class InboundOrdersRepository {
   async listInboundOrders(
     organizationId: string,
     filters: InboundOrderListFilters,
-  ): Promise<InboundOrderRecord[]> {
+  ): Promise<InboundQueueRecord[]> {
     return this.listRecords(organizationId, filters);
   }
 
   async listRecords(
     organizationId: string,
     filters: InboundOrderListFilters,
-  ): Promise<InboundOrderRecord[]> {
+  ): Promise<InboundQueueRecord[]> {
     const predicates = [eq(inboundOrderRecords.organizationId, organizationId), isNull(inboundOrderRecords.purchaseOrderEmailId)];
     const bucket = inboundQueueBucketSql();
-    const pending = sql`${bucket} in ('needs_review', 'waiting', 'ready')`;
+    const pending = inboundPendingQueueSql();
     if (filters.status) predicates.push(eq(inboundOrderRecords.status, filters.status));
     else if (filters.statusGroup === "active") predicates.push(pending);
     else if (filters.statusGroup) predicates.push(sql`${bucket} = ${filters.statusGroup}`);
@@ -531,13 +534,7 @@ export class InboundOrdersRepository {
       predicates.push(eq(inboundOrderRecords.assignedToUserId, filters.assignedToUserId));
     }
 
-    if (filters.hasWarnings === true) {
-      predicates.push(sql`exists (
-        select 1 from ${inboundOrderWarnings}
-        where ${inboundOrderWarnings.organizationId} = ${organizationId}
-          and ${inboundOrderWarnings.inboundRecordId} = ${inboundOrderRecords.id}
-      )`);
-    }
+    if (filters.hasWarnings === true) predicates.push(inboundQueueHasIssueSql());
 
     if (filters.hasDecisionFlags === true) {
       predicates.push(sql`exists (
@@ -570,6 +567,15 @@ export class InboundOrdersRepository {
         or ${inboundOrderRecords.normalizedPayloadJson}::text ilike ${pattern}
         or ${inboundOrderRecords.extractedCustomerJson}::text ilike ${pattern}
         or ${inboundOrderRecords.extractedOrderJson}::text ilike ${pattern}
+        or exists (
+          select 1 from inbound_order_records as review
+          left join inbound_order_files as original on original.organization_id = review.organization_id
+            and original.id = review.purchase_order_source_file_id
+          left join orders as linked_order on linked_order.organization_id = review.organization_id
+            and linked_order.id = coalesce(review.created_order_id, nullif(review.normalized_payload_json->>'attachedOrderId', ''))
+          where review.organization_id = ${organizationId} and review.purchase_order_email_id = ${inboundOrderRecords.id}
+            and (original.source_filename ilike ${pattern} or linked_order.order_number::text ilike ${pattern} or linked_order.po_number ilike ${pattern})
+        )
         or exists (
           select 1 from ${customers}
           where ${customers.organizationId} = ${organizationId}
@@ -666,7 +672,7 @@ export class InboundOrdersRepository {
                   : [desc(inboundOrderRecords.receivedAt), desc(inboundOrderRecords.createdAt)];
 
     return this.dbInstance
-      .select({ ...getTableColumns(inboundOrderRecords), accountabilityBucket: inboundQueueBucketSql(), linkedParentOrderId: inboundParentOrderIdSql(), linkedOrderNumber: inboundLinkedOrderNumberSql() })
+      .select({ ...getTableColumns(inboundOrderRecords), ...inboundQueueProjection() })
       .from(inboundOrderRecords)
       .where(and(...predicates))
       .orderBy(...orderBy)
@@ -688,11 +694,7 @@ export class InboundOrdersRepository {
         convertedSubmitted: sql<number>`count(*) filter (where ${bucket} = 'converted')`,
         rejectedTerminal: sql<number>`count(*) filter (where ${bucket} = 'rejected')`,
         ignored: sql<number>`count(*) filter (where ${bucket} = 'ignored')`,
-        withWarnings: sql<number>`count(*) filter (where ${bucket} in ('needs_review', 'waiting', 'ready') and exists (
-          select 1 from ${inboundOrderWarnings}
-          where ${inboundOrderWarnings.organizationId} = ${organizationId}
-            and ${inboundOrderWarnings.inboundRecordId} = ${inboundOrderRecords.id}
-        ))`,
+        withWarnings: sql<number>`count(*) filter (where ${inboundQueueHasIssueSql()})`,
       })
       .from(inboundOrderRecords)
       .where(and(eq(inboundOrderRecords.organizationId, organizationId), isNull(inboundOrderRecords.purchaseOrderEmailId)));
@@ -1357,9 +1359,9 @@ export class InboundOrdersRepository {
     return this.getRecord(organizationId, inboundRecordId);
   }
 
-  async getRecord(organizationId: string, inboundRecordId: string): Promise<InboundOrderRecord | null> {
+  async getRecord(organizationId: string, inboundRecordId: string): Promise<InboundQueueRecord | null> {
     const [record] = await this.dbInstance
-      .select({ ...getTableColumns(inboundOrderRecords), accountabilityBucket: inboundQueueBucketSql(), linkedParentOrderId: inboundParentOrderIdSql(), linkedOrderNumber: inboundLinkedOrderNumberSql() })
+      .select({ ...getTableColumns(inboundOrderRecords), ...inboundQueueProjection() })
       .from(inboundOrderRecords)
       .where(
         and(
@@ -1438,13 +1440,37 @@ export class InboundOrdersRepository {
       }
       const repository = new InboundOrdersRepository(tx as unknown as typeof db);
       const existing = (await repository.listPurchaseOrderReviews(organizationId, emailId)).find(review => review.sourceFileId === fileId);
-      if (existing) return { reviewId: existing.id, orderId: existing.orderId, purpose: existing.purpose, created: false };
       const files = await repository.listFiles(organizationId, emailId);
+      const parentFingerprint = fingerprintInboundEmailEvidence(email, files);
+      if (existing) {
+        if (args.purpose === 'revision' && existing.purpose === 'order' && !existing.orderId) {
+          const review = await repository.lockEvidence(organizationId, existing.id, tx);
+          if (!review || review.createdOrderId || review.createdQuoteId || review.status === 'processing') {
+            throw new InboundEvidenceConflictError("The PO review is already being submitted. Refresh before changing its purpose.");
+          }
+          await tx.update(inboundOrderRecords).set({
+            normalizedPayloadJson: { ...review.normalizedPayloadJson, purchaseOrderReviewPurpose: 'revision',
+              purchaseOrderParentEvidenceFingerprint: parentFingerprint },
+            updatedAt: new Date(),
+          }).where(and(eq(inboundOrderRecords.organizationId, organizationId), eq(inboundOrderRecords.id, review.id)));
+          await tx.insert(inboundOrderEvents).values({ organizationId, inboundRecordId: review.id, actorType: 'user', actorUserId,
+            eventType: 'purchase_order_review.reclassified', message: 'Staff chose to attach this PO as a revision to an existing Order.' });
+          return { reviewId: existing.id, orderId: null, purpose: 'revision' as const, created: false };
+        }
+        return { reviewId: existing.id, orderId: existing.orderId, purpose: existing.purpose, created: false };
+      }
       const usable = (file: InboundOrderFile) => Boolean(file.fileRecordId) && ["available", "linked"].includes(file.status)
         && !["blocked_file_type", "scan_pending", "quarantined", "pending_trust"].includes(String(file.metadataJson.attachmentState));
       const selected = files.find(file => file.id === fileId && file.inboundRecordId === emailId);
       if (!selected || !usable(selected) || !/\.(pdf|docx|txt|csv)$/i.test(selected.sourceFilename ?? "")) {
         throw new InboundEvidenceConflictError("Select an available PO document stored with this email.");
+      }
+      if (email.createdOrderId && selected.createdOrderAttachmentId) {
+        const original = await repository.getRecord(organizationId, emailId);
+        if (original?.classifiedPurchaseOrderCount && !original.pendingPurchaseOrders?.some(file => file.sourceFileId === fileId)
+          && selected.role === 'po') {
+          throw new InboundEvidenceConflictError("This source PO is already linked to the Order entered from the email.");
+        }
       }
       const evidence = getManualInboundEvidence(email);
       const classification = selected.metadataJson.attachmentClassification as { source?: string; classification?: string } | undefined;
@@ -1462,7 +1488,10 @@ export class InboundOrdersRepository {
         matchedCustomerId: customer?.selectedCustomerSource === "staff_selected" ? customer.selectedCustomerId : email.matchedCustomerId,
         matchedContactId: customer?.selectedContactSource === "staff_selected" ? customer.selectedContactId : email.matchedContactId,
         receivedAt: email.receivedAt,
-        normalizedPayloadJson: { purchaseOrderReviewPurpose: args.purpose },
+        normalizedPayloadJson: {
+          purchaseOrderReviewPurpose: args.purpose,
+          purchaseOrderParentEvidenceFingerprint: parentFingerprint,
+        },
         rawPayloadJson: { subject: evidence.subject, bodyText: evidence.bodyText, notes: evidence.notes,
           ...(typeof email.rawPayloadJson.bodyHtml === "string" && { bodyHtml: email.rawPayloadJson.bodyHtml }),
           sender: { name: evidence.senderName, email: evidence.senderEmail } },
@@ -1487,6 +1516,46 @@ export class InboundOrdersRepository {
       await this.synchronizeEvidence(organizationId, review.id, tx);
       return { reviewId: review.id, orderId: null, purpose: args.purpose, created: true };
     });
+  }
+
+  private async resolvePurchaseOrderEmailEvidence(tx: typeof db, child: InboundOrderRecord, actorUserId: string | null | undefined) {
+    if (!child.purchaseOrderEmailId) return;
+    const repository = new InboundOrdersRepository(tx);
+    const parent = await repository.getRecord(child.organizationId, child.purchaseOrderEmailId);
+    if (!parent) return;
+    stageInboundQueueTransition({ organizationId: parent.organizationId, recordId: parent.id, origin: 'staff', reviewChanged: true });
+    if (parent.pendingPurchaseOrders?.length || !parent.documentOrderCount || parent.hasUnresolvedAttachments
+      || ['ignored', 'rejected', 'deleted'].includes(parent.reviewOutcome ?? '')) return;
+    const files = await repository.listFiles(parent.organizationId, parent.id);
+    try { await assertInboundImportComplete(tx, parent, files); }
+    catch (error) { if (error instanceof InboundEvidenceConflictError) return; throw error; }
+    const fingerprint = fingerprintInboundEmailEvidence(parent, files);
+    if (child.normalizedPayloadJson.purchaseOrderParentEvidenceFingerprint !== fingerprint) return;
+    if (parent.hasNewEvidence) {
+      const resolution = parent.normalizedPayloadJson.evidenceResolution as { fingerprint?: string; at?: string } | undefined;
+      if (resolution?.fingerprint) {
+        const previouslyResolvedAt = resolution.at ? Date.parse(resolution.at) : NaN;
+        const reviews = await repository.listPurchaseOrderReviews(parent.organizationId, parent.id);
+        const linkedDocumentIds = new Set(reviews.filter(review => review.orderId).map(review => review.sourceFileId));
+        const newerDocuments = new Set(files.filter(file => linkedDocumentIds.has(file.id)
+          && file.createdAt.getTime() > previouslyResolvedAt).map(file => file.id));
+        // A document-level action cannot also resolve new email text, an
+        // edited earlier document, or any unrelated material.
+        if (fingerprintWithoutInboundDocuments(parent, files, newerDocuments) !== resolution.fingerprint) return;
+      } else {
+        const siblings = await tx.select({ source: inboundOrderRecords.purchaseOrderSourceFileId, metadata: inboundOrderRecords.normalizedPayloadJson })
+          .from(inboundOrderRecords).where(and(eq(inboundOrderRecords.organizationId, parent.organizationId),
+            eq(inboundOrderRecords.purchaseOrderEmailId, parent.id)));
+        const reviewLinks = await repository.listPurchaseOrderReviews(parent.organizationId, parent.id);
+        if (reviewLinks.some(review => review.orderId &&
+          siblings.find(sibling => sibling.source === review.sourceFileId)?.metadata.purchaseOrderParentEvidenceFingerprint !== fingerprint)) return;
+      }
+    }
+    await tx.update(inboundOrderRecords).set({
+      normalizedPayloadJson: { ...parent.normalizedPayloadJson, evidenceFingerprint: fingerprint, unresolvedEvidenceFingerprint: null,
+        evidenceResolution: { kind: 'order', fingerprint, actorUserId, at: new Date().toISOString() } },
+      status: 'submitted', reviewOutcome: 'order_created', requiresHumanDecision: false, reviewRequiredReason: null, updatedAt: new Date(),
+    }).where(and(eq(inboundOrderRecords.organizationId, parent.organizationId), eq(inboundOrderRecords.id, parent.id)));
   }
 
   async listCombinedChildRecords(organizationId: string, parentRecordId: string): Promise<InboundOrderRecord[]> {
@@ -1622,7 +1691,7 @@ export class InboundOrdersRepository {
   }, executor: any = this.dbInstance): Promise<InboundOrderFile | null> {
     return executor.transaction(async (tx: any) => {
       if (!await this.lockEvidence(args.organizationId, args.inboundRecordId, tx)) return null;
-      await this.synchronizeEvidenceAndParent(args.organizationId, args.inboundRecordId, tx);
+      const before = await this.synchronizeEvidenceAndParent(args.organizationId, args.inboundRecordId, tx);
       const repository = new InboundOrdersRepository(tx);
       const childRecords = await repository.listCombinedChildRecords(args.organizationId, args.inboundRecordId);
       const accessibleRecordIds = [args.inboundRecordId, ...childRecords.map((record) => record.id)];
@@ -1635,7 +1704,28 @@ export class InboundOrdersRepository {
           inArray(inboundOrderFiles.inboundRecordId, accessibleRecordIds),
         ))
         .returning();
-      if (updated) await this.synchronizeEvidenceAndParent(args.organizationId, args.inboundRecordId, tx);
+      if (updated) {
+        const after = await this.synchronizeEvidenceAndParent(args.organizationId, args.inboundRecordId, tx);
+        const classification = updated.metadataJson.attachmentClassification as { source?: string; classification?: string } | undefined;
+        const previousResolution = before.record.normalizedPayloadJson.evidenceResolution as { kind?: string; fingerprint?: string } | undefined;
+        const isolatedNewDocument = previousResolution?.kind === 'order'
+          && previousResolution.fingerprint === fingerprintWithoutInboundDocuments(before.record, before.files, new Set([updated.id]));
+        if ((!before.record.hasNewEvidence || isolatedNewDocument) && !before.record.purchaseOrderEmailId
+          && before.record.pendingPurchaseOrders?.some(file => file.sourceFileId === updated.id)
+          && classification?.source === 'manual_override' && ['REFERENCE', 'OTHER', 'IGNORE_INLINE'].includes(classification.classification ?? '')
+          && !after.record.pendingPurchaseOrders?.length && !after.record.hasUnresolvedAttachments && after.record.documentOrderCount) {
+          // This specific classification was the last unresolved document. Preserve the
+          // existing Order links and acknowledge only the evidence this edit changed.
+          try {
+            await assertInboundImportComplete(tx, after.record, after.files);
+            await tx.update(inboundOrderRecords).set({
+              status: 'submitted', reviewOutcome: 'order_created', requiresHumanDecision: false, reviewRequiredReason: null,
+              normalizedPayloadJson: { ...after.record.normalizedPayloadJson, unresolvedEvidenceFingerprint: null,
+                evidenceResolution: { kind: 'order', fingerprint: after.fingerprint, actorUserId: updated.metadataJson.attachmentClassificationUpdatedByUserId, at: new Date().toISOString() } },
+            }).where(and(eq(inboundOrderRecords.organizationId, args.organizationId), eq(inboundOrderRecords.id, args.inboundRecordId)));
+          } catch (error) { if (!(error instanceof InboundEvidenceConflictError)) throw error; }
+        }
+      }
       return updated ?? null;
     });
   }
@@ -2747,7 +2837,7 @@ export class InboundOrdersRepository {
         for (const key of Object.keys(patch)) if (key !== "parsedAt") delete (patch as any)[key];
       }
       if (current.sourceType === "email") {
-        if (args.event.eventType === "parse.requested" && (current.createdOrderId || current.createdQuoteId || ["ignored", "terminal", "submitted", "approved"].includes(current.status))) {
+        if (args.event.eventType === "parse.requested" && (!inboundIsPending(evidence.record) || current.createdOrderId || current.createdQuoteId || ["ignored", "terminal", "submitted", "approved"].includes(current.status))) {
           throw new InboundEvidenceConflictError("Inbound record was linked or dismissed before parsing could start.");
         }
         if (args.event.eventType === "parse.completed" && !args.automaticProcessing) {
@@ -2831,6 +2921,9 @@ export class InboundOrdersRepository {
         origin: args.automaticProcessing ? 'worker' : 'staff' });
 
       if (attachedOrder && !current.purchaseOrderEmailId) await scheduleGmailAcknowledgement(tx, evidence.record, attachedOrder, evidence.fingerprint);
+      if (attachedOrder && current.purchaseOrderEmailId) {
+        await this.resolvePurchaseOrderEmailEvidence(tx as unknown as typeof db, persistedRecord, args.event.actorUserId);
+      }
 
       const [event] = await tx
         .insert(inboundOrderEvents)
@@ -2870,7 +2963,8 @@ export class InboundOrdersRepository {
         const repository = new InboundOrdersRepository(tx as unknown as typeof db);
         const emailId = current.purchaseOrderEmailId ?? current.id;
         const reviews = await repository.listPurchaseOrderReviews(args.organizationId, emailId);
-        if (!current.purchaseOrderEmailId && reviews.length) {
+        if (!current.purchaseOrderEmailId
+          && (reviews.length || ((await repository.getRecord(args.organizationId, emailId))?.classifiedPurchaseOrderCount ?? 0) > 1)) {
           throw new InboundEvidenceConflictError("Create orders from the individual PO reviews for this email.");
         }
         const poNumber = args.purchaseOrderNumber?.trim().toLowerCase();
@@ -3001,6 +3095,7 @@ export class InboundOrdersRepository {
       }
 
       if (!state.record.purchaseOrderEmailId) await scheduleGmailAcknowledgement(tx, state.record, args.orderId, state.fingerprint);
+      else if (updated) await this.resolvePurchaseOrderEmailEvidence(tx as unknown as typeof db, updated, args.actorUserId);
       await tx.insert(inboundOrderEvents).values({
         organizationId: args.organizationId,
         inboundRecordId: args.inboundRecordId,

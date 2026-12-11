@@ -930,6 +930,11 @@ export type InboundSenderTrustSummary = {
 
 export type InboundOrderRecordWithTrust = InboundOrderRecord & InboundSenderTrustSummary & {
   accountabilityBucket?: import("./inboundAccountability").InboundQueueBucket;
+  pendingPurchaseOrders?: import("./inboundAccountability").InboundPendingPurchaseOrder[];
+  classifiedPurchaseOrderCount?: number;
+  documentOrderCount?: number;
+  hasUnresolvedAttachments?: boolean;
+  hasNewEvidence?: boolean;
   linkedParentOrderId?: string | null;
   linkedOrderNumber?: string | null;
 };
