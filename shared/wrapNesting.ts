@@ -100,6 +100,9 @@ export function wrapTileGeometry(line: WrapLine, assumptions: SizedAssumptions, 
   const size = fit.orientations.find(option => option.rotated === plan.rotated);
   if (!size) return { error: "This tile orientation is unavailable under the current assumptions." };
   const { overlapIn, finishedWidthsIn } = plan;
+  if (overlapIn >= assumptions.usableWidthIn - EPS) {
+    return { error: "Seam overlap must be less than the usable width." };
+  }
   const remainder = size.w - sum(finishedWidthsIn);
   if (finishedWidthsIn.some(width => width <= EPS) || remainder <= EPS) {
     return { error: "Each finished tile width must be positive, including the last tile." };
@@ -114,8 +117,9 @@ export function wrapTileGeometry(line: WrapLine, assumptions: SizedAssumptions, 
     w: finishedWidthIn + (i < widths.length - 1 ? overlapIn : 0),
     h: size.h, rotated: size.rotated,
   }));
-  if (tiles.some(tile => tile.w > assumptions.usableWidthIn + EPS)) {
-    return { error: "Each printed tile, including overlap, must fit within the usable width." };
+  const oversized = tiles.find(tile => tile.w > assumptions.usableWidthIn + EPS);
+  if (oversized) {
+    return { error: "Tile " + oversized.index + " exceeds the usable width including overlap." };
   }
   return { tiles };
 }
@@ -168,7 +172,8 @@ function pack(pieces: Piece[], width: number, length: number, gap: number, allow
   for (const piece of pieces) {
     const create = { free: [{ x: 0, y: 0, w: width + gap, h: length + gap }], placements: [], occupiedIn: 0 };
     let best: { panel: Panel; placement: WrapPlacement; score: number[] } | undefined;
-    for (const [index, panel] of [...panels, create].entries()) {
+    for (let index = 0; index <= panels.length; index++) {
+      const panel = panels[index] ?? create;
       for (const free of panel.free) for (const size of orientations(piece, allow)) {
         if (size.w + gap > free.w + EPS || size.h + gap > free.h + EPS) continue;
         const end = free.y + size.h;
@@ -243,8 +248,8 @@ function bestPack(pieces: Piece[], width: number, maxLength: number, gap: number
     if (!best || lexLess(score, best.score)) best = candidate;
     return candidate;
   }
-  for (const [index, order] of orders.entries()) for (let variant = 0; variant < 5; variant++) {
-    tryOrder(order, index < metrics.length || variant < 2 ? maxLength : caps[(index * 3 + variant) % caps.length], variant);
+  for (let index = 0; index < orders.length; index++) for (let variant = 0; variant < 5; variant++) {
+    tryOrder(orders[index], index < metrics.length || variant < 2 ? maxLength : caps[(index * 3 + variant) % caps.length], variant);
   }
   if (pieces.length >= 7 && pieces.length <= 35) {
     const random = (limit: number) => {

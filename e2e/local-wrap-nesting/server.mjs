@@ -1,7 +1,8 @@
 import { startFixture } from "../local-inbound-workflow/server.mjs";
-export const previewOrigin = "http://127.0.0.1:4194";
+const port = Number(process.env.WRAP_PREVIEW_PORT ?? 4194);
+export const previewOrigin = "http://127.0.0.1:" + port;
 export function startWrapPreview() {
-  return startFixture(4194, "/e2e/local-wrap-nesting/fixture.tsx");
+  return startFixture(port, "/e2e/local-wrap-nesting/fixture.tsx");
 }
 if (process.argv[1] === import.meta.filename) {
   await startWrapPreview();
