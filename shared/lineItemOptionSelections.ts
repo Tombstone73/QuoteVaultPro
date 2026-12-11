@@ -115,10 +115,12 @@ function unwrapSavedChoiceValue(value: unknown): unknown {
 function findChoiceForSavedValue(node: OptionNodeV2, value: unknown, choiceLabel?: string): any | null {
   const choices = Array.isArray(node.choices) ? node.choices : [];
   const unwrapped = unwrapSavedChoiceValue(value);
+  if (unwrapped == null || (typeof unwrapped === "string" && !unwrapped.trim())) return null;
   const exact = choices.find((choice: any) => choiceAliases(choice)
     .some((alias) => alias !== undefined && String(alias) === String(unwrapped)));
   if (exact) return exact;
   const desired = comparable(choiceLabel ?? unwrapped);
+  if (!desired) return null;
   return choices.find((choice: any) => choiceAliases(choice).some((alias) => comparable(alias) === desired)) ?? null;
 }
 

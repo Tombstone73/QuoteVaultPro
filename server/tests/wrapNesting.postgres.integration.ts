@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import * as schema from "@shared/schema";
-import { wrapPreviewPath } from "@shared/wrapNesting";
+import { wrapPreviewPath, type WrapPreview } from "@shared/wrapNesting";
 import { db, pool } from "../db";
 import { staffOperationsFor } from "../operations";
 import { registerWrapNestingRoutes } from "../operations/wrapNesting";
@@ -14,6 +14,7 @@ import type { AssistantOperatorDecisionProvider } from "../services/assistant/op
 import { DrizzleAssistantRepository } from "../storage/assistant.repo";
 import { tenantContext } from "../tenantContext";
 
+const dimensions = [[2,23.12,9.53],[2,28.52,12.25],[3,24,24],[4,24,13],[6,33,3.5],[2,12,12],[4,29,14.5]];
 const app = express();
 app.use(express.json());
 const org = randomUUID(), other = randomUUID(), staff = randomUUID();
@@ -47,7 +48,6 @@ test("saved quote, saved order and ordinary chat use one native wrap preview", a
   const [product] = await db.insert(schema.products).values({ organizationId: org, name: "Wrap print", description: "Film", primaryMaterialId: film.id, materialType: "roll" }).returning();
   const [quote] = await db.insert(schema.quotes).values({ organizationId: org, userId: staff, customerId: buyer.id, status: "draft", quoteNumber: 21224, totalPrice: "175" }).returning();
   const [order] = await db.insert(schema.orders).values({ organizationId: org, createdByUserId: staff, customerId: buyer.id, orderNumber: "21224", total: "175" }).returning();
-  const dimensions = [[2,23.12,9.53],[2,28.52,12.25],[3,24,24],[4,24,13],[6,33,3.5],[2,12,12],[4,29,14.5]];
   const common = dimensions.map(([quantity, width, height]) => ({
     productId: product.id, width: String(width), height: String(height), quantity, productType: "wide_roll",
     pbv2SnapshotJson: { pbv2PricingSnapshot: { formulaVariables: { allow_rotation: true }, rollLayout: {
@@ -101,4 +101,68 @@ test("saved quote, saved order and ordinary chat use one native wrap preview", a
   await db.update(schema.quoteLineItems).set({ quantity: 3 }).where(eq(schema.quoteLineItems.id, quoteLines[0].id));
   const changed = (await request(app).post(wrapPreviewPath).set(headers()).send(selection).expect(200)).body.data.result;
   expect(changed).toMatchObject({ requestedCopies: 24, placedCopies: 24 });
+});
+
+test("mixed saved laminate formats share a run, while different or missing materials stay separate", async () => {
+  const [buyer] = await db.insert(schema.customers).values({ organizationId: org, companyName: "Laminate fixture" }).returning();
+  const [film, otherFilm] = await db.insert(schema.materials).values(["Same", "Different"].map(name => ({
+    organizationId: org, name: name + " film", sku: "FIXTURE-" + name, type: "roll", width: "54", costPerUnit: "1",
+  }))).returning();
+  const tree = { schemaVersion: 2, rootNodeIds: ["finish-node"], edges: [], nodes: {
+    "finish-node": { id: "finish-node", kind: "question", label: "Lamination", input: {
+      type: "select", selectionKey: "surface_finish", defaultValue: "gloss",
+    }, choices: [
+      { id: "laminate-choice-1", value: "gloss", label: "Gloss" },
+      { id: "laminate-choice-2", value: "matte", label: "Matte" },
+      { id: "laminate-choice-3", value: "none", label: "No Lamination" },
+    ] },
+  } };
+  const historicalTree = { ...tree, nodes: { "finish-node": { ...tree.nodes["finish-node"],
+    kind: undefined, type: "INPUT", key: "surface_finish", input: { type: "select" },
+  } } };
+  const [product] = await db.insert(schema.products).values({ organizationId: org, name: "Fixture Wrap", description: "Film",
+    primaryMaterialId: film.id, materialType: "roll", optionTreeJson: tree }).returning();
+  const [order] = await db.insert(schema.orders).values({ organizationId: org, createdByUserId: staff, customerId: buyer.id,
+    orderNumber: "QA-LAMINATE", total: "0" }).returning();
+  const choices = (value: unknown) => ({ schemaVersion: 2, selected: { surface_finish: { value } } });
+  const summary = (value: string) => [{ optionId: "finish-node", optionName: "Lamination", value, setupCost: 0, calculatedCost: 0 }];
+  const common = { orderId: order.id, productId: product.id, productType: "wide_roll", description: "Fixture line",
+    unitPrice: "0", totalPrice: "0", width: "15", height: "20", quantity: 1, pbv2SnapshotJson: { treeJson: tree } };
+  const [first, second, third, fourth, fifth, sixth, seventh, matte, blank, missing, differentFilm, noLaminate] =
+    await db.insert(schema.orderLineItems).values([
+      ...dimensions.map(([quantity, width, height], i) => ({
+        ...common, quantity, width: String(width), height: String(height), sortOrder: i,
+        ...(i === 1 ? { selectedOptions: summary("gloss"), pbv2SnapshotJson: null } :
+          i === 2 ? { specsJson: { selectedOptions: summary("laminate-choice-1") }, pbv2SnapshotJson: { treeJson: historicalTree } } :
+          i === 3 ? { pbv2SnapshotJson: { treeJson: tree, selections: choices("laminate-choice-1") } } :
+          { optionSelectionsJson: choices({ choiceId: "laminate-choice-1" }) }),
+      })),
+      { ...common, sortOrder: 7, optionSelectionsJson: choices("matte") },
+      { ...common, sortOrder: 8, optionSelectionsJson: choices(null) },
+      { ...common, sortOrder: 9 },
+      { ...common, sortOrder: 10, materialId: otherFilm.id, optionSelectionsJson: choices("gloss") },
+      { ...common, sortOrder: 11, optionSelectionsJson: choices("none") },
+    ]).returning();
+  const benchmarkIds = [first, second, third, fourth, fifth, sixth, seventh].map(line => line.id);
+  const assumptions = { usableWidthIn: 50, spacingIn: 0.1875, allowRotation: true, maxPanelLengthIn: 96 };
+  async function preview(lineIds: string[]): Promise<WrapPreview> {
+    const response = await request(app).post(wrapPreviewPath).set(headers()).send({
+      kind: "order", recordId: order.id, lineIds, assumptions,
+    }).expect(200);
+    return response.body.data;
+  }
+  const benchmark = await preview(benchmarkIds);
+  const { result } = benchmark;
+  expect({
+    labels: benchmark.lines.map(line => typeof line.laminate === "object" ? line.laminate?.label : line.laminate),
+    runs: result!.runs.length, placed: result!.placedCopies,
+  }).toEqual({ labels: Array(7).fill("Gloss"), runs: 1, placed: 23 });
+  expect(result!.runs[0].lineIds).toEqual(benchmarkIds);
+
+  const contrasted = await preview([first, second, matte, blank, missing, differentFilm, noLaminate].map(line => line.id));
+  expect(contrasted.lines.map(line => line.laminate === "none" ? "none" : line.laminate?.label ?? null))
+    .toEqual(["Gloss", "Gloss", "Matte", null, null, "Gloss", "none"]);
+  expect(contrasted.result!.runs.map(run => run.lineIds)).toEqual([
+    [first.id, second.id], [matte.id], [blank.id], [missing.id], [differentFilm.id], [noLaminate.id],
+  ]);
 });

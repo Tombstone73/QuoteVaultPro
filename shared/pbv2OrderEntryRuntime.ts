@@ -40,7 +40,7 @@ function parseMaybeJson(value: unknown): unknown {
   }
 }
 
-function normalizePbv2Tree(tree: unknown): OptionTreeV2 | null {
+export function normalizePbv2Tree(tree: unknown): OptionTreeV2 | null {
   const raw = parseMaybeJson(tree);
   if (!raw || typeof raw !== "object") return null;
 

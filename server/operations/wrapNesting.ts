@@ -3,6 +3,8 @@ import { and, eq, inArray } from "drizzle-orm";
 import { materials, type QuoteWithRelations, type OrderWithRelations } from "@shared/schema";
 import { calculateWrapNest, MAX_WRAP_COPIES, wrapAssumptionsSchema, wrapPreviewInput, wrapPreviewPath,
   type WrapAssumptions, type WrapLine, type WrapPreview, type WrapPreviewInput } from "@shared/wrapNesting";
+import { resolveSavedLineItemOptions, type ResolvedSavedLineItemOption } from "@shared/lineItemOptionSelections";
+import { normalizePbv2Tree } from "@shared/pbv2OrderEntryRuntime";
 import { deriveRollPrintableWidth } from "@shared/pbv2/rollMediaLayout";
 import { db } from "../db";
 import { storage } from "../storage";
@@ -23,24 +25,23 @@ function rotation(value: unknown) {
 }
 
 function savedLaminate(line: SavedLine): WrapLine["laminate"] {
-  const snapshots = line.pbv2SnapshotJson;
-  const selected = line.selectedOptions.find(option => /\blaminat(?:e|ion)\b/i.test(option.optionName ?? ""));
-  if (selected?.value === false || /^(?:none|no|off|no laminat(?:e|ion))$/i.test(String(selected?.value))) return "none";
-  if (selected && typeof selected.value === "string" && !/^(yes|true)$/i.test(selected.value)) {
-    return { id: selected.optionId + ":" + selected.value, label: selected.value };
-  }
-  const effective = snapshots?.pbv2PricingSnapshot?.effectiveSelections ?? snapshots?.selections;
-  if (effective && typeof effective === "object") {
-    const match = Object.entries(effective).find(([key]) => /^(lamination|laminate)(?:__.*)?$/i.test(key));
-    if (match) {
-      const [key, value] = match;
-      if (value === false || /^(?:none|no|off|no laminat(?:e|ion))$/i.test(String(value))) return "none";
-      if (typeof value === "string" && value && !/^(yes|true)$/i.test(value)) {
-        return { id: line.productId + ":" + key + ":" + value, label: value };
-      }
-    }
-  }
-  return null;
+  const tree = normalizePbv2Tree(line.pbv2SnapshotJson?.treeJson ?? line.product.optionTreeJson);
+  const isLaminate = ({ optionLabel, optionKey }: ResolvedSavedLineItemOption) =>
+    /\blaminat(?:e|ion)\b/i.test(optionLabel) ||
+    /\blaminat(?:e|ion)\b/i.test(optionKey.replace(/[_-]/g, " "));
+  const option = resolveSavedLineItemOptions(line, tree).find(isLaminate) ??
+    (tree ? resolveSavedLineItemOptions(line, null).find(isLaminate) : undefined);
+  if (!option) return null;
+
+  const value = option.dropdownValue;
+  const label = option.selectedLabel.trim();
+  const absent = /^(?:none|no|off|no laminat(?:e|ion))$/i;
+  if (value === false || absent.test(label) || (typeof value === "string" && absent.test(value.trim()))) return "none";
+  if (typeof value !== "string" || !value.trim() || /^(?:yes|true)$/i.test(value.trim()) || !label) return null;
+
+  // PBV2 keys and choice values are local to a product. Use the resolved
+  // value for compatibility so equivalent saved formats can share a run.
+  return { id: JSON.stringify([line.productId, option.optionKey, value.trim()]), label };
 }
 
 async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Promise<WrapPreview> {
