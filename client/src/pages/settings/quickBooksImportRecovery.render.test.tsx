@@ -63,3 +63,90 @@ test.each(['stale','abandoned','uncertain','failed'])('shows the authenticated %
     expect(sessionStorage.getItem(key)).toBe(['abandoned','uncertain'].includes(state)?'review-1':null);
   }finally{act(()=>root.unmount());client.clear();sessionStorage.clear();}
 });
+
+
+test('paginates source batches, explains a fully linked page, and clears the previous page selection', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  sessionStorage.clear();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const client = new QueryClient({ defaultOptions: { queries: { enabled: false, queryFn: async () => ({}), retry: false } } });
+  client.setQueryData(['/api/integrations/quickbooks/status'], { connected: true });
+
+  const candidate = (id: string) => ({
+    qbInvoiceId: id, qbDocNumber: id, classification: 'open_ar', totalAmt: 20, balance: 20, canImport: true,
+  });
+  const pages = {
+    'open_ar:1': { rows: [], sourceRowsOnPage: 50, alreadyImportedExcludedOnPage: 50, hasNextPage: true },
+    'open_ar:2': {
+      rows: Array.from({ length: 50 }, (_, index) => candidate('AR-' + (index + 51))),
+      sourceRowsOnPage: 50, alreadyImportedExcludedOnPage: 0, hasNextPage: false,
+    },
+    'historical:1': {
+      rows: [candidate('H-1')], sourceRowsOnPage: 50, alreadyImportedExcludedOnPage: 49, hasNextPage: true,
+    },
+    'historical:2': {
+      rows: [candidate('H-51')], sourceRowsOnPage: 2, alreadyImportedExcludedOnPage: 1, hasNextPage: false,
+    },
+    'all_unsynced:1': {
+      rows: [candidate('ALL-1')], sourceRowsOnPage: 1, alreadyImportedExcludedOnPage: 0, hasNextPage: false,
+    },
+  };
+  const seen: string[] = [];
+  jest.mocked(apiFetch).mockImplementation(async path => {
+    const url = new URL(path, 'http://fixture.test');
+    expect(url.pathname).toBe('/api/integrations/quickbooks/import-preview/invoices');
+    const scope = url.searchParams.get('scope');
+    const page = Number(url.searchParams.get('page'));
+    const key = scope + ':' + page as keyof typeof pages;
+    expect(url.searchParams.get('pageSize')).toBe('50');
+    expect(pages[key]).toBeDefined();
+    seen.push(key);
+    return reply({ data: { ...pages[key], scope, page, pageSize: 50 } });
+  });
+
+  const button = (label: string) => {
+    const element = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.trim() === label);
+    expect(element).toBeDefined();
+    return element!;
+  };
+  const click = async (label: string) => {
+    await act(async () => button(label).click());
+  };
+  try {
+    await act(async () => root.render(<QueryClientProvider client={client}><SettingsIntegrations /></QueryClientProvider>));
+    await click('Preview Open A/R');
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(
+      'All 50 invoices on this page are already linked. Continue to the next page.',
+    );
+    expect(button('Open A/R')).toBeDefined();
+    expect(button('Next page').disabled).toBe(false);
+    await click('Next page');
+    expect(host.textContent).toContain('AR-51');
+    expect(host.textContent).toContain('AR-100');
+    expect(button('Next page').disabled).toBe(true);
+    expect(host.querySelector('[role="status"]')).toBeNull();
+
+    await click('Historical');
+    expect(host.textContent).toContain('1 unsynced candidate on this page · 49 already linked and excluded');
+    await click('Select eligible on this page');
+    expect(button('Import Selected (1)').disabled).toBe(false);
+    await click('Next page');
+    expect(host.textContent).toContain('Historical — page 2');
+    expect(host.textContent).toContain('H-51');
+    expect(button('Import Selected (0)').disabled).toBe(true);
+    expect(button('Next page').disabled).toBe(true);
+
+    await click('Select eligible on this page');
+    await click('All unsynced');
+    expect(host.textContent).toContain('ALL-1');
+    expect(button('Import Selected (0)').disabled).toBe(true);
+    expect(seen).toEqual(['open_ar:1', 'open_ar:2', 'historical:1', 'historical:2', 'all_unsynced:1']);
+  } finally {
+    act(() => root.unmount());
+    client.clear();
+    host.remove();
+    sessionStorage.clear();
+  }
+});

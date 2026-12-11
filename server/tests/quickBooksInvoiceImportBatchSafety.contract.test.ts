@@ -12,7 +12,8 @@ test('invoice preview is scope-filtered and bounded before it reaches the browse
   expect(previewInput.safeParse({pageSize:201}).success).toBe(false);
   expect(service).toContain("WHERE Balance > '0'");
   expect(service).toContain("WHERE Balance <= '0'");
-  expect(service).toContain('STARTPOSITION ${startPosition} MAXRESULTS ${pageSize}');
+  expect(service).toContain('STARTPOSITION ${startPosition} MAXRESULTS ${pageSize + 1}');
+  expect(service).toContain('const sourcePage = qbInvoices.slice(0, pageSize);');
   expect(service).toContain('const rows = allRows.filter((row) => !row.alreadyImported);');
   expect(service).not.toContain('fetchQBInvoicesForPreview');
 });

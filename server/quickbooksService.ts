@@ -3552,7 +3552,6 @@ export type QBInvoicePreviewPage = {
   scope: QBInvoicePreviewScope;
   page: number;
   pageSize: number;
-  sourceTotal: number | null;
   sourceRowsOnPage: number;
   alreadyImportedExcludedOnPage: number;
   hasNextPage: boolean;
@@ -3579,14 +3578,14 @@ export async function fetchQBInvoicePreviewPage(input: {
     ? " WHERE Balance <= '0'"
     : '';
   const startPosition = ((page - 1) * pageSize) + 1;
-  const query = `SELECT * FROM Invoice${whereClause} STARTPOSITION ${startPosition} MAXRESULTS ${pageSize}`;
+  const query = `SELECT * FROM Invoice${whereClause} ORDERBY TxnDate DESC, DocNumber ASC STARTPOSITION ${startPosition} MAXRESULTS ${pageSize + 1}`;
   const response = await makeQBRequest('GET', `/query?query=${encodeURIComponent(query)}`, undefined, input.organizationId);
   const qbInvoices: any[] = Array.isArray(response?.QueryResponse?.Invoice)
     ? response.QueryResponse.Invoice
     : [];
-  const sourceTotalValue = Number(response?.QueryResponse?.totalCount);
-  const sourceTotal = Number.isFinite(sourceTotalValue) ? sourceTotalValue : null;
-  const allRows = await buildQBInvoicePreviewRows(input.organizationId, qbInvoices, input.includeReferenceDebug === true);
+  // Only the requested rows enter local matching. The lookahead belongs to the next page.
+  const sourcePage = qbInvoices.slice(0, pageSize);
+  const allRows = await buildQBInvoicePreviewRows(input.organizationId, sourcePage, input.includeReferenceDebug === true);
   const rows = allRows.filter((row) => !row.alreadyImported);
 
   return {
@@ -3594,12 +3593,9 @@ export async function fetchQBInvoicePreviewPage(input: {
     scope: input.scope,
     page,
     pageSize,
-    sourceTotal,
     sourceRowsOnPage: allRows.length,
     alreadyImportedExcludedOnPage: allRows.length - rows.length,
-    hasNextPage: sourceTotal !== null
-      ? startPosition + allRows.length <= sourceTotal
-      : allRows.length === pageSize,
+    hasNextPage: qbInvoices.length > pageSize,
   };
 }
 

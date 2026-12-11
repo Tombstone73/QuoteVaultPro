@@ -44,6 +44,7 @@ export default {
     '**/tests/productionCancellationIntegrity.postgres.integration.ts',
     '**/tests/inboundReviewCorrections.postgres.integration.ts',
     '**/tests/quickBooksPaymentMethods.postgres.integration.ts',
+    '**/tests/quickBooksInvoicePreviewPagination.postgres.integration.ts',
     '**/tests/orderReconciliationDiagnostic.postgres.integration.ts',
     '**/tests/closeJobOverrideRegression.postgres.integration.ts',
     '**/tests/assistantLongOrderInput.postgres.integration.ts',

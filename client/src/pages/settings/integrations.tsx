@@ -217,7 +217,6 @@ type QBInvoicePreviewPage = {
   scope: QBInvoicePreviewScope;
   page: number;
   pageSize: 25 | 50 | 100 | 200;
-  sourceTotal: number | null;
   sourceRowsOnPage: number;
   alreadyImportedExcludedOnPage: number;
   hasNextPage: boolean;
@@ -1174,7 +1173,7 @@ export default function SettingsIntegrations() {
                             disabled={isLoadingPreview || isImportingInvoices}
                             onClick={() => handlePreviewInvoices({ scope, page: 1 })}
                           >
-                            {label}{invoicePreviewScope === scope && invoicePreviewPage?.sourceTotal != null ? ` (${invoicePreviewPage.sourceTotal})` : ''}
+                            {label}
                           </Button>
                         ))}
                       </div>
@@ -1184,8 +1183,17 @@ export default function SettingsIntegrations() {
                             {invoicePreviewScope === 'open_ar' ? 'Open A/R' : invoicePreviewScope === 'historical' ? 'Historical' : 'All unsynced'} — page {invoicePreviewPage?.page ?? 1}
                           </p>
                           <p className="text-xs text-muted-foreground">
-                            {invoicePreview.length} unsynced candidate{invoicePreview.length === 1 ? '' : 's'} shown; {invoicePreviewPage?.alreadyImportedExcludedOnPage ?? 0} already-imported source ID{(invoicePreviewPage?.alreadyImportedExcludedOnPage ?? 0) === 1 ? '' : 's'} excluded from this page. Nothing is selected by default.
+                            {invoicePreview.length} unsynced candidate{invoicePreview.length === 1 ? '' : 's'} on this page · {invoicePreviewPage?.alreadyImportedExcludedOnPage ?? 0} already linked and excluded
                           </p>
+                          {invoicePreviewPage?.hasNextPage && invoicePreviewPage.sourceRowsOnPage > 0
+                            && invoicePreviewPage.alreadyImportedExcludedOnPage === invoicePreviewPage.sourceRowsOnPage && (
+                            <p role="status" className="mt-1 text-sm">
+                              {invoicePreviewPage.sourceRowsOnPage === 1
+                                ? 'The invoice on this page is already linked.'
+                                : `All ${invoicePreviewPage.sourceRowsOnPage} invoices on this page are already linked.`}
+                              {' Continue to the next page.'}
+                            </p>
+                          )}
                         </div>
                         <div className="flex flex-wrap gap-2">
                           <Button
