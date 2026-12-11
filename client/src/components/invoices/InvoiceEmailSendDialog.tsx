@@ -85,11 +85,11 @@ export function InvoiceEmailSendDialog({ invoiceId, open, onOpenChange, onQueued
     }
     // Do not hydrate a reopened dialog from a stale query-cache value while
     // its required fresh server draft is still being fetched.
-    if (draftInitializedForOpen || invoiceEmailDraft.isFetching || !invoiceEmailDraft.data) return;
+    if (draftInitializedForOpen || invoiceEmailDraft.isFetching || invoiceEmailDraft.isError || !invoiceEmailDraft.data) return;
     setSubject(invoiceEmailDraft.data.subject);
     setMessage(invoiceEmailDraft.data.message);
     setDraftInitializedForOpen(true);
-  }, [draftInitializedForOpen, invoiceEmailDraft.data, open]);
+  }, [draftInitializedForOpen, invoiceEmailDraft.data, invoiceEmailDraft.isFetching, invoiceEmailDraft.isError, open]);
 
   const resetCompose = () => {
     setSelectedRecipientEmail("");
@@ -180,7 +180,11 @@ export function InvoiceEmailSendDialog({ invoiceId, open, onOpenChange, onQueued
           <div className="space-y-1.5">
             <Label htmlFor="invoice-customer-email">Choose customer email</Label>
             <Select value={selectedRecipientEmail} onValueChange={(email) => { setSelectedRecipientEmail(email); setRecipientEmailError(null); }} disabled={invoiceEmailRecipients.isLoading || recipientOptions.length === 0}>
-              <SelectTrigger id="invoice-customer-email"><SelectValue placeholder={invoiceEmailRecipients.isLoading ? "Loading customer emails…" : "No saved customer email"} /></SelectTrigger>
+              <SelectTrigger id="invoice-customer-email">
+                <SelectValue placeholder={invoiceEmailRecipients.isLoading
+                  ? "Loading customer emails…"
+                  : recipientOptions.length > 0 ? "Select a saved email (optional)" : "No saved customer email"} />
+              </SelectTrigger>
               <SelectContent>{recipientOptions.map((recipient) => <SelectItem key={recipient.email.toLowerCase()} value={recipient.email}>{recipient.name} — {recipient.email}</SelectItem>)}</SelectContent>
             </Select>
             {invoiceEmailRecipients.isError ? <p className="text-xs text-destructive">Unable to load saved customer emails. You can still enter another email below.</p> : recipientOptions.length === 0 && !invoiceEmailRecipients.isLoading ? <p className="text-xs text-muted-foreground">No saved customer email is available for this invoice.</p> : null}
