@@ -49,6 +49,8 @@ beforeEach(() => {
       id: "line_1",
       productId: "product_1",
       product: { name: "Banner" },
+      description: "Outdoor signage",
+      productionNotes: "QA PRIVATE DO NOT EMAIL",
       width: 24,
       height: 36,
       quantity: 1,
@@ -77,6 +79,22 @@ beforeEach(() => {
 });
 
 describe("sendOrderEmailWithRecipientFallback", () => {
+  test("the actual customer email PDF omits internal production notes", async () => {
+    await sendOrderEmailWithRecipientFallback(deps, input({ recipientEmail: "once@example.invalid" }));
+    const attachment = sendOrderEmail.mock.calls[0][3]?.attachments?.[0];
+    expect(attachment).toBeDefined();
+    const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const pdf = await getDocument({ data: new Uint8Array(attachment!.content), useSystemFonts: true }).promise;
+    try {
+      const page = await pdf.getPage(1);
+      const text = (await page.getTextContent()).items.map(item => "str" in item ? item.str : "").join(" ");
+      expect(text).toContain("Outdoor signage");
+      expect(text).not.toContain("QA PRIVATE DO NOT EMAIL");
+    } finally {
+      await pdf.destroy();
+    }
+  });
+
   test("sends to a use-once recipient with order PDF attached by default", async () => {
     const result = await sendOrderEmailWithRecipientFallback(
       deps,

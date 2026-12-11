@@ -1912,16 +1912,18 @@ export class InboundOrdersRepository {
     return quote ?? null;
   }
 
-  async searchCustomers(organizationId: string, search: string | null, limit: number, options?: { exactEmail?: boolean }): Promise<InboundCustomerSearchResult[]> {
+  async searchCustomers(organizationId: string, search: string | null, limit: number, options?: { exactEmail?: boolean; exactCompanyName?: boolean }): Promise<InboundCustomerSearchResult[]> {
     const predicates = [
       eq(customers.organizationId, organizationId),
       sql`coalesce(${customers.status}, 'active') not in ('archived', 'superseded')`,
     ];
     const trimmed = search?.trim();
 
-    if (options?.exactEmail && !trimmed) return [];
+    if ((options?.exactEmail || options?.exactCompanyName) && !trimmed) return [];
     if (trimmed && options?.exactEmail) {
       predicates.push(sql`lower(btrim(${customers.email})) = ${trimmed.toLowerCase()}`);
+    } else if (trimmed && options?.exactCompanyName) {
+      predicates.push(sql`lower(regexp_replace(btrim(${customers.companyName}), '[[:space:]]+', ' ', 'g')) = ${trimmed.toLowerCase().replace(/\s+/g, " ")}`);
     } else if (trimmed) {
       const pattern = `%${trimmed}%`;
       predicates.push(sql`(
@@ -1966,7 +1968,7 @@ export class InboundOrdersRepository {
     customerId: string | null,
     search: string | null,
     limit: number,
-    options?: { exactEmail?: boolean },
+    options?: { exactEmail?: boolean; exactFullName?: boolean },
   ): Promise<InboundContactSearchResult[]> {
     const predicates = [
       eq(customers.organizationId, organizationId),
@@ -1977,12 +1979,14 @@ export class InboundOrdersRepository {
     if (customerId) predicates.push(eq(customerContactLinks.customerId, customerId));
     const trimmed = search?.trim();
 
-    if (options?.exactEmail && !trimmed) return [];
-    if (options?.exactEmail) {
+    if ((options?.exactEmail || options?.exactFullName) && !trimmed) return [];
+    if (options?.exactEmail || options?.exactFullName) {
       predicates.push(eq(customerContacts.status, "active"), sql`coalesce(${customers.status}, 'active') not in ('archived', 'superseded')`);
     }
     if (trimmed && options?.exactEmail) {
       predicates.push(sql`lower(btrim(${customerContacts.email})) = ${trimmed.toLowerCase()}`);
+    } else if (trimmed && options?.exactFullName) {
+      predicates.push(sql`lower(regexp_replace(btrim(${customerContacts.firstName} || ' ' || ${customerContacts.lastName}), '[[:space:]]+', ' ', 'g')) = ${trimmed.toLowerCase().replace(/\s+/g, " ")}`);
     } else if (trimmed) {
       const pattern = `%${trimmed}%`;
       predicates.push(sql`(

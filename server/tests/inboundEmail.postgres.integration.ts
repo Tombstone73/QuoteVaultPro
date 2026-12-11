@@ -1,3 +1,5 @@
+import { getOrderTravelerSource } from "../services/orderTravelerSourceService";
+import { getPortalOrder } from "../services/portal.service";
 import { computeOperationalCounts } from "../services/operationalSummary";
 import { afterAll, afterEach, beforeEach, expect, jest, test } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
@@ -731,9 +733,13 @@ test.each(['contact', 'both', 'customer', 'duplicate-customer', 'duplicate-conta
   const before = await db.select({ id: schema.customers.id }).from(schema.customers).where(eq(schema.customers.organizationId, org));
   const draft = await fixture.service.getReviewDraft({ ...identity(), actorUserId: user });
   if (kind === 'duplicate-contact' || kind === 'multiple-links' || kind === 'duplicate-customer') {
-    expect(draft.reviewedCustomerJson).toMatchObject({ selectedCustomerId: null, selectedContactId: null, senderMatch: { status: 'ambiguous' } });
+    expect(draft.reviewedCustomerJson).toMatchObject({
+      selectedCustomerId: kind === 'duplicate-contact' ? fixture.customer.id : null,
+      selectedContactId: null, senderMatch: { status: 'ambiguous' },
+    });
     expect(draft.reviewedCustomerJson.senderMatch?.candidates).toHaveLength(2);
-    expect(draft.validationErrors.join(' ')).toContain('multiple customer/contact relationships');
+    if (kind === 'duplicate-contact') expect(draft.validationErrors.join(' ')).not.toContain('multiple customer/contact relationships');
+    else expect(draft.validationErrors.join(' ')).toContain('multiple customer/contact relationships');
   } else if (kind === 'unknown') {
     expect(draft.reviewedCustomerJson).toMatchObject({ selectedCustomerId: null, selectedContactId: null, senderMatch: { status: 'none' } });
   } else {
@@ -745,12 +751,116 @@ test.each(['contact', 'both', 'customer', 'duplicate-customer', 'duplicate-conta
   expect((await new InboundOrderService(other).getReviewDraft({ ...identity(), actorUserId: user })).reviewedCustomerJson).toEqual(draft.reviewedCustomerJson);
 });
 
+test('a document-specific PO matches its buyer independently of attachment trust and retains explicit CRM choices', async () => {
+  await configureArchiveTestStorage();
+  const buyerName = 'Fixture Brand Press';
+  const [buyer] = await db.insert(schema.customers).values({ organizationId: org, companyName: buyerName, email: 'accounts@buyer.invalid' }).returning();
+  const [supplier] = await db.insert(schema.customers).values({ organizationId: org, companyName: 'Fixture Supplier' }).returning();
+  const [contact] = await db.insert(schema.customerContacts).values({ organizationId: org, firstName: 'Jane', lastName: 'Buyer', email: 'jane@buyer.invalid' }).returning();
+  await db.insert(schema.customerContactLinks).values({ organizationId: org, customerId: buyer.id, contactId: contact.id });
+  await repo.createEmailTrustRule({ organizationId: org, ruleType: 'sender_email_exact', ruleValue: 'trusted@forwarder.invalid', enabled: true, createdByUserId: user });
+  const service = new InboundOrderService(repo);
+  const provider = jest.fn(async ({ user: prompt }: { user: string }) => {
+    expect(prompt).toContain(buyerName);
+    expect(prompt).toContain('Fixture Supplier');
+    const extracted = inboundOrderParsedDraftSchema.parse({
+      customer: { companyName: buyerName, sourceName: 'Jane Buyer' }, order: { poNumber: '153265' }, lineItems: [],
+    });
+    return { provider: 'fixture', model: 'buyer-test', rawText: JSON.stringify(extracted), parsed: extracted, requestMetadata: {} };
+  });
+  const parser = new InboundOrderParsingService(repo, () => ({ generateJson: provider }) as any,
+    undefined, undefined, undefined, async () => false);
+  const app = express();
+  app.use(express.json());
+  registerInboundOrderRoutes(app, {
+    isAuthenticated: (req: any, _res: any, next: () => void) => {
+      req.user = { id: user, role: 'admin', accountType: 'INTERNAL_USER' }; next();
+    },
+    tenantContext: (req: any, _res: any, next: () => void) => {
+      req.organizationId = org; req.actorOrgRole = 'admin'; req.orgRole = 'admin'; next();
+    },
+    assertInternalUser: () => true,
+    inboundOrderService: service, inboundOrderParsingService: parser, inboundOrdersRepository: repo,
+  });
+
+  const open = async (sender: string) => {
+    const parentId = randomUUID();
+    await db.insert(schema.inboundOrderRecords).values({
+      id: parentId, organizationId: org, sourceType: 'email', status: 'needs_review',
+      rawPayloadJson: { subject: "Forwarded purchase order", sender: { email: sender } },
+    });
+    const file = await storeInboundPdf(org, user, parentId, 'PO 153265.pdf', 'po',
+      'Purchase Order Number: 153265\nCustomer Name: Fixture Brand Press\nContact: Jane Buyer\nSupplier: Fixture Supplier');
+    const opened = await request(app).post('/api/inbound-orders/' + parentId + '/purchase-order-reviews').send({ fileId: file.id }).expect(201);
+    const reviewId = opened.body.data.reviewId;
+    const base = '/api/inbound-orders/' + reviewId;
+    await request(app).post(base + '/parse').send({}).expect(200);
+    const detail = (await request(app).get(base).expect(200)).body.data;
+    const draft = (await request(app).get(base + '/review-draft').expect(200)).body.data;
+    return { reviewId, detail, draft };
+  };
+
+  const trusted = await open('trusted@forwarder.invalid');
+  const untrusted = await open('untrusted@elsewhere.invalid');
+  for (const result of [trusted, untrusted]) {
+    expect(result.draft.reviewedCustomerJson).toMatchObject({
+      selectedCustomerId: buyer.id, selectedCustomerSource: 'crm_match', selectedContactId: contact.id,
+    });
+    expect(result.draft.reviewedCustomerJson.selectedCustomerId).not.toBe(supplier.id);
+  }
+  expect(trusted.detail.record).toMatchObject({ senderTrustStatus: 'trusted_sender', attachmentDownloadPolicy: 'auto_download_allowed' });
+  expect(untrusted.detail.record).toMatchObject({ senderTrustStatus: 'untrusted', attachmentDownloadPolicy: 'pending_trust' });
+  expect(provider).toHaveBeenCalledTimes(2);
+
+  const [snapshot] = await db.select().from(schema.inboundOrderReviewSnapshots).where(eq(schema.inboundOrderReviewSnapshots.id, untrusted.draft.snapshotId));
+  await db.update(schema.inboundOrderReviewSnapshots).set({ payloadJson: { ...snapshot.payloadJson, reviewedCustomerJson: {
+    ...untrusted.draft.reviewedCustomerJson, buyerMatch: null, selectedCustomerId: null, selectedContactId: null,
+    selectedCustomerSource: null, selectedContactSource: null,
+  } } }).where(eq(schema.inboundOrderReviewSnapshots.id, snapshot.id));
+  const repaired = await service.getReviewDraft({ organizationId: org, inboundRecordId: untrusted.reviewId, actorUserId: user });
+  expect(repaired.reviewedCustomerJson.selectedCustomerId).toBe(buyer.id);
+  expect(provider).toHaveBeenCalledTimes(2);
+
+  await db.update(schema.customerContacts).set({ status: 'archived' }).where(eq(schema.customerContacts.id, contact.id));
+  const noContact = await open('untrusted@elsewhere.invalid');
+  expect(noContact.draft.reviewedCustomerJson).toMatchObject({ selectedCustomerId: buyer.id, selectedContactId: null, unresolvedContact: true });
+  const [duplicate] = await db.insert(schema.customers).values({ organizationId: org, companyName: buyerName, email: 'different-account@buyer.invalid' }).returning();
+  const ambiguous = await open('untrusted@elsewhere.invalid');
+  expect(ambiguous.draft.reviewedCustomerJson.selectedCustomerId).toBeNull();
+  expect(ambiguous.draft.reviewedCustomerJson.buyerMatch.candidates.map((match: { customerId: string }) => match.customerId).sort())
+    .toEqual([buyer.id, duplicate.id].sort());
+
+  const target = { organizationId: org, inboundRecordId: ambiguous.reviewId, actorUserId: user };
+  const overridden = await service.saveReviewDraft({ ...target, draft: inboundOrderReviewDraftSaveSchema.parse({
+    ...ambiguous.draft, expectedSnapshotId: ambiguous.draft.snapshotId,
+    reviewedCustomerJson: { ...ambiguous.draft.reviewedCustomerJson, selectedCustomerId: duplicate.id, selectedCustomerSource: 'staff_selected',
+      selectedContactId: null, selectedContactSource: 'staff_selected', unresolvedCustomer: false, unresolvedContact: false },
+  }) });
+  await request(app).post('/api/inbound-orders/' + ambiguous.reviewId + '/parse').send({}).expect(200);
+  const refreshed = await service.refreshReviewDraftFromLatestParse({ ...target, expectedSnapshotId: overridden.snapshotId });
+  expect(refreshed.reviewedCustomerJson).toMatchObject({
+    selectedCustomerId: duplicate.id, selectedCustomerSource: 'staff_selected', selectedContactId: null, selectedContactSource: 'staff_selected',
+  });
+
+  await db.update(schema.customers).set({ status: 'archived' }).where(eq(schema.customers.id, buyer.id));
+  await db.update(schema.customers).set({ status: 'archived' }).where(eq(schema.customers.id, duplicate.id));
+  await db.update(schema.customers).set({ email: 'supplier@forwarder.invalid' }).where(eq(schema.customers.id, supplier.id));
+  const differentSenderCustomer = await open('supplier@forwarder.invalid');
+  expect(differentSenderCustomer.draft.reviewedCustomerJson).toMatchObject({
+    selectedCustomerId: null, buyerMatch: { companyName: buyerName, candidates: [] },
+    senderMatch: { status: 'matched', candidates: [expect.objectContaining({ customerId: supplier.id })] },
+  });
+}, 90_000);
+
 test('sender matching ignores foreign and archived contacts and uses literal email equality', async () => {
   const { service, customer, contacts, email } = await senderIdentityFixture();
   const foreign = `foreign-${randomUUID()}`;
   await db.insert(schema.organizations).values({ id: foreign, name: 'Synthetic foreign tenant', slug: foreign });
   const [foreignContact] = await db.insert(schema.customerContacts).values({ organizationId: foreign, firstName: 'Foreign', lastName: 'Buyer', email }).returning();
-  await db.insert(schema.customerContactLinks).values({ organizationId: foreign, customerId: customer.id, contactId: foreignContact.id });
+  await expect(db.insert(schema.customerContactLinks).values({ organizationId: foreign, customerId: customer.id, contactId: foreignContact.id }))
+    .rejects.toThrow('Company contact relationship must stay in the same organization');
+  const [foreignCustomer] = await db.insert(schema.customers).values({ organizationId: foreign, companyName: customer.companyName }).returning();
+  await db.insert(schema.customerContactLinks).values({ organizationId: foreign, customerId: foreignCustomer.id, contactId: foreignContact.id });
   const [archived] = await db.insert(schema.customerContacts).values({ organizationId: org, firstName: 'Archived', lastName: 'Buyer', email, status: 'archived' }).returning();
   await db.insert(schema.customerContactLinks).values({ organizationId: org, customerId: customer.id, contactId: archived.id });
   const matched = await service.getReviewDraft({ ...identity(), actorUserId: user });
@@ -798,7 +908,9 @@ test('legacy unmatched identity can repair after staff saved other fields withou
 
 test('staff identity survives reparse, reconciliation and persistence and reaches held Prepress Order unchanged', async () => {
   const sender = await senderIdentityFixture();
-  const fixture = await editablePersistenceFixture();
+  const fixture = await editablePersistenceFixture(draft => ({
+    ...draft, customer: { ...draft.customer, companyName: sender.customer.companyName },
+  }));
   expect(fixture.initialized.reviewedCustomerJson.selectedCustomerId).toBe(sender.customer.id);
   const [contact] = await db.insert(schema.customerContacts).values({ organizationId: org, firstName: 'Staff', lastName: 'Chosen', email: 'staff-chosen@example.invalid' }).returning();
   await db.insert(schema.customerContactLinks).values({ organizationId: org, customerId: fixture.customer.id, contactId: contact.id });
@@ -1780,9 +1892,10 @@ test('separate PO attachments retain independent drafts, artwork, order links an
     email: 'buyer@example.invalid' }).returning();
   await db.insert(schema.customerContactLinks).values({ organizationId: org, customerId: customer.id, contactId: contact.id });
   await db.update(schema.inboundOrderRecords).set({ matchedCustomerId: customer.id, matchedContactId: contact.id,
-    rawPayloadJson: { subject: 'Two separate purchases', bodyText: 'Please prepare both for pickup. PO 99999 is an older order.', sender: { email: contact.email } } })
+    rawPayloadJson: { subject: 'Two separate purchases', bodyText: 'Please prepare both for pickup. PO 99999 is an older order.', sender: { email: 'forwarded@outside.invalid' } } })
     .where(eq(schema.inboundOrderRecords.id, id));
   await configureArchiveTestStorage();
+  const staffNote = 'QA PRIVATE: protect the printed face.\nKeep this with the North line only.';
   const scenarios = [
     { po: '45101', filename: 'PO 45101.pdf', name: 'North Graphic', quantity: 7, art: 'North-artwork.pdf' },
     { po: null, filename: 'South PO.pdf', name: 'South Graphic', quantity: 12, art: 'South-artwork.pdf' },
@@ -1810,7 +1923,8 @@ test('separate PO attachments retain independent drafts, artwork, order links an
       expect(prompt).toContain('Please prepare both for pickup');
       expect(prompt).not.toContain('artwork.pdf');
       const [row] = evidence;
-      const result = { ...parsed, order: { ...parsed.order, poNumber: row.po ? '99999' : null, jobLabel: row.name, requestedPickup: true },
+      const result = { ...parsed, customer: { ...parsed.customer, sourceName: 'Purchase Contact' },
+        order: { ...parsed.order, poNumber: row.po ? '99999' : null, jobLabel: row.name, requestedPickup: true },
         lineItems: [{ ...parsed.lineItems[0], productName: product.name, sourceText: row.name, proposedProductId: product.id,
           quantity: row.quantity, width: 24, height: 18, dimensionsUnit: 'in', optionTexts: ['Single sided'] }] };
       return { provider: 'fixture', model: 'selected-document', rawText: JSON.stringify(result), parsed: result, requestMetadata: {} };
@@ -1906,6 +2020,7 @@ test('separate PO attachments retain independent drafts, artwork, order links an
         reviewedLineItemsJson: reviewed.reviewedLineItemsJson.map((line: any) => ({ ...line, selectedProductId: product.id, pbv2TreeVersionId: version.id,
           optionSelectionsJson: { schemaVersion: 2, selected: { sides: { choiceId: 'single', value: 'single' } } },
           pricingReviewJson: { priceOverrideMode: 'override_unit_after_margin', priceOverrideValueCents: 125, priceOverrideSource: 'staff' },
+          productionNotes: i === 0 ? staffNote : null,
           artworkLinks: [{ ...art, source: 'staff_selected', productionQuantity: scenarios[i].quantity }] })),
         reviewedArtworkJson: { ...reviewed.reviewedArtworkJson, status: 'supplied',
           unassignedAttachments: reviewed.reviewedArtworkJson.unassignedAttachments.filter((file: any) => file.fileId !== art.fileId) },
@@ -1964,7 +2079,15 @@ test('separate PO attachments retain independent drafts, artwork, order links an
     const source = linked.find(link => link.sourceFileId === files[i].po.id)!;
     const order = await new OrdersRepository(secondDb as any).getOrderById(org, source.orderId!);
     expect(order).toMatchObject({ customerId: customer.id, contactId: contact.id, poNumber: scenarios[i].po,
-      lineItems: [{ productId: product.id, quantity: scenarios[i].quantity }] });
+      lineItems: [{ productId: product.id, quantity: scenarios[i].quantity, productionNotes: i === 0 ? staffNote : null }] });
+    expect(order!.lineItems[0].description).not.toContain('QA PRIVATE');
+    const traveler = await getOrderTravelerSource(org, order!.id);
+    expect(traveler?.lineItems[0].productionNotes).toBe(i === 0 ? staffNote : null);
+    expect(await getOrderTravelerSource('foreign-org', order!.id)).toBeNull();
+    const portalRequest = { organizationId: org, portalCustomerId: customer.id, portalCustomer: customer, user: { id: user } } as unknown as Parameters<typeof getPortalOrder>[0];
+    const portal = await getPortalOrder(portalRequest, order!.id);
+    expect(portal?.id).toBe(order!.id);
+    expect(JSON.stringify(portal)).not.toContain('QA PRIVATE');
     const attachments = await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.orderId, order!.id));
     const assigned = attachments.filter(attachment => attachment.orderLineItemId);
     expect(assigned.map(attachment => attachment.fileRecordId)).toEqual([files[i].art.fileRecordId]);

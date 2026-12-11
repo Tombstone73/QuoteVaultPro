@@ -2342,7 +2342,7 @@ export async function registerOrderRoutes(
                 .from(orderAttachments)
                 .where(eq(orderAttachments.orderId, order.id));
             const artworkRefs = artworkRows.map((row) => ({ orderLineItemId: row.orderLineItemId, filename: row.originalFilename || row.fileName, role: row.role }));
-            const pdfBytes = await generateOrderPdfBytes({ order: order as any, organization, artworkRefs });
+            const pdfBytes = await generateOrderPdfBytes({ order: order as any, organization, artworkRefs, audience: "staff" });
             await db.insert(auditLogs).values({
                 organizationId,
                 userId: getUserId(req.user) ?? null,

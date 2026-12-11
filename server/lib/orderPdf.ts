@@ -41,6 +41,7 @@ type OrderPdfLineItem = {
 };
 
 type OrderPdfInput = {
+  audience?: "staff" | "customer";
   order: {
     id?: string | null;
     orderNumber?: string | number | null;
@@ -275,7 +276,7 @@ export async function generateOrderPdfBytes(input: OrderPdfInput): Promise<Uint8
     row.description ? `Description: ${row.description}` : null,
     row.material ? `Material: ${row.material}` : null,
     ...row.productionOptions,
-    row.productionNotes ? `Production instructions: ${row.productionNotes}` : null,
+    input.audience === "staff" && row.productionNotes ? `Production instructions: ${row.productionNotes}` : null,
     ...(row.line.id ? artworkByLine.get(row.line.id) ?? [] : []),
   ].filter((value): value is string => !!value);
   const rowHeight = (row: (typeof groups)[number]["rows"][number]) => {

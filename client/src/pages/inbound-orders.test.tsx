@@ -425,6 +425,7 @@ function reviewDraft(parsed = parsedDraft(), overrides: Record<string, any> = {}
       sourceName: parsed.customer.sourceName ?? null,
       sourceEmail: parsed.customer.sourceEmail ?? null,
       companyName: parsed.customer.companyName ?? null,
+      buyerMatch: null as import("@shared/inboundOrdersApi").InboundOrderReviewDraftPayload["reviewedCustomerJson"]["buyerMatch"],
       senderMatch: null as import("@shared/inboundOrdersApi").InboundOrderReviewDraftPayload["reviewedCustomerJson"]["senderMatch"],
       selectedCustomerId: (parsed.customer.candidateCustomerIds?.[0] ?? null) as string | null,
       selectedCustomerSource: parsed.customer.candidateCustomerIds?.[0] ? "interpreted_customer_match" : null,
@@ -3655,6 +3656,34 @@ describe("InboundOrdersPage", () => {
     act(() => { Simulate.click(Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Save Draft')!); });
     await waitForCondition(() => Boolean(getSavedBody()), 'confirmed sender saved');
     expect(getSavedBody().reviewedCustomerJson).toMatchObject({ selectedCustomerId: 'customer_2', selectedContactId: 'contact_2', selectedCustomerSource: 'staff_selected', selectedContactSource: 'staff_selected' });
+  });
+
+  test("shows ambiguous buyer evidence separately and saves the selected CRM customer without a contact", async () => {
+    const parsed = parsedDraft(); const review = reviewDraft(parsed);
+    review.reviewedCustomerJson = { ...review.reviewedCustomerJson, companyName: 'Fixture Buyer', selectedCustomerId: null,
+      selectedContactId: null, unresolvedCustomer: true, unresolvedContact: true, senderMatch: null,
+      buyerMatch: { companyName: 'Fixture Buyer', source: 'po', candidates: [
+        { customerId: 'customer_1', customerName: 'Fixture Buyer', email: 'one@buyer.invalid' },
+        { customerId: 'customer_2', customerName: 'Fixture Buyer', email: 'two@buyer.invalid' },
+      ] } };
+    const { getSavedBody } = setupParsedInboundReview({ parsed, review });
+    renderPage();
+    const region = () => container.querySelector('[aria-label="Buyer customer candidates"]');
+    await waitForCondition(() => Boolean(region()), 'buyer candidates');
+    expect(container.querySelector("[data-clean-summary-target='customer']")?.textContent).toContain('Buyer evidence');
+    expect(container.querySelector("button[aria-label='Change customer']")).toBeNull();
+    const selected = Array.from(region()!.querySelectorAll('button')).find(button => button.textContent?.includes('two@buyer.invalid'));
+    act(() => { Simulate.click(selected!); });
+    expect(region()).toBeNull();
+    expect(container.querySelector("button[aria-label='Change customer']")).toBeTruthy();
+    expect(container.querySelector("button[aria-label='Change contact']")).toBeNull();
+
+    const save = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Save Draft');
+    act(() => { Simulate.click(save!); });
+    await waitForCondition(() => Boolean(getSavedBody()), 'buyer choice saved');
+    expect(getSavedBody().reviewedCustomerJson).toMatchObject({
+      selectedCustomerId: 'customer_2', selectedCustomerSource: 'staff_selected', selectedContactId: null,
+    });
   });
 
   test("binds legacy option selections to the resolved active tree without replacing staff choices", async () => {

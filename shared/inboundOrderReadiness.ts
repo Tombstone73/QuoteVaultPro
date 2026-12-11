@@ -194,7 +194,9 @@ export function inboundReviewDraftProblems(draft: Draft, configurations?: readon
     add(ORDER_JOB_LABEL_REQUIRED_MESSAGE, 'jobLabel', null, 'reviewedOrderJson.jobLabel');
   }
   const customer = draft.reviewedCustomerJson;
-  if (customer.senderMatch?.status === "ambiguous" && customer.selectedCustomerSource !== "staff_selected" && customer.selectedContactSource !== "staff_selected") {
+  if (!customer.selectedCustomerId && customer.selectedCustomerSource !== "staff_selected" && (customer.buyerMatch?.candidates.length ?? 0) > 1) {
+    add("More than one CRM customer matches the buyer. Choose the customer for this order.", "customer");
+  } else if (!customer.selectedCustomerId && customer.senderMatch?.status === "ambiguous" && customer.selectedCustomerSource !== "staff_selected" && customer.selectedContactSource !== "staff_selected") {
     add("Sender email matches multiple customer/contact relationships. Confirm the correct customer and contact.", "customer");
   }
   if (!customer.selectedCustomerId && !customer.unresolvedCustomer) {
@@ -297,7 +299,10 @@ export function inboundDecisionResolvedByCurrentDraft(draft: Draft, decision: Pi
   }
   if (target === "product") return lines.length > 0 && lines.every(line => Boolean(line.selectedProductId && !line.productUnresolved));
   if (target === "customer") return Boolean(draft.reviewedCustomerJson.selectedCustomerId && !draft.reviewedCustomerJson.unresolvedCustomer);
-  if (target === "contact") return Boolean(draft.reviewedCustomerJson.selectedContactId && !draft.reviewedCustomerJson.unresolvedContact);
+  // An identified customer can be entered without an individual contact.
+  // Evidence conflicts are handled above and still require review.
+  if (target === "contact") return Boolean(draft.reviewedCustomerJson.selectedCustomerId
+    || (draft.reviewedCustomerJson.selectedContactId && !draft.reviewedCustomerJson.unresolvedContact));
   if (target === "dueDate") return Boolean(draft.reviewedOrderJson.dueDate?.trim());
   if (target === "fulfillment") {
     const field = decisionField(decision.field).replace(/^order\./, "");

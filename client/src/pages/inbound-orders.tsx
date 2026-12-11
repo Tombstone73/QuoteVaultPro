@@ -2320,6 +2320,7 @@ function cleanSourceLabel(source: string | null | undefined) {
   if (source === "email_subject") return "Source: Email subject";
   if (source === "entry_default") return "Source: Order entry default";
   if (source === "staff_selected") return "Source: Staff";
+  if (source === "buyer_evidence") return "Source: Buyer evidence. Customer is unassigned.";
   if (source.includes("email") || source.includes("source") || source.includes("deterministic")) return "Source: Email body";
   if (source.includes("pdf") || source.includes("po")) return "Source: PO";
   return `Source: ${selectionSourceLabel(source, null)}`;
@@ -2334,6 +2335,7 @@ function cleanShortSourceLabel(source: string | null | undefined, target?: Clean
   if (source?.includes("pdf") || source?.includes("po")) return "PO document";
   if (source?.includes("email") || source?.includes("source") || source?.includes("deterministic")) return "Email";
   if (source === "staff_selected") return "Staff";
+  if (source === "buyer_evidence") return "Buyer evidence";
   if (!source) return "AI";
   return selectionSourceLabel(source, null).replace(/^Source /, "");
 }
@@ -6847,7 +6849,8 @@ function CleanLineItemCard({
         optionsSlot={<div data-testid="clean-line-item-task-options" data-clean-resolution-target="product-options"><CleanFieldIssues issues={issues.filter(issue => issue.target === "product-options")} />{hasSelectedProduct ? <div data-testid="clean-dynamic-product-options"><ReviewLineItemProductOptions lineItem={lineItem} index={index} showDiagnostics={false} onChange={onChange} /></div> : <p className="text-xs text-muted-foreground">Select a product to load product-specific options.</p>}</div>}
         artworkSlot={artworkPanel}
         description={lineItem.notes ?? ""}
-        productionNotes=""
+        productionNotes={lineItem.productionNotes ?? ""}
+        onProductionNotesChange={(value) => onChange({ productionNotes: value || null })}
         onDescriptionChange={(value) => onChange({ notes: textInputValueToNull(value) })}
         onDuplicate={onDuplicate}
         onRemove={onRemove}
@@ -7228,6 +7231,12 @@ function CleanOrderWorkstation({
     enabled: Boolean(selectedRecord && reviewDraft),
   });
   const selectedCustomerId = form?.reviewedCustomerJson.selectedCustomerId ?? null;
+  const buyerCandidates = !selectedCustomerId ? form?.reviewedCustomerJson.buyerMatch?.candidates ?? [] : [];
+  const senderCandidates = form?.reviewedCustomerJson.senderMatch?.status === "ambiguous"
+    ? form.reviewedCustomerJson.senderMatch.candidates.filter(candidate => !selectedCustomerId
+      || (candidate.customerId === selectedCustomerId && candidate.contactId))
+    : [];
+
   const selectedContactId = form?.reviewedCustomerJson.selectedContactId ?? null;
   const selectedCustomerQuery = useQuery({
     queryKey: ["/api/customers", selectedCustomerId],
@@ -7719,19 +7728,33 @@ function CleanOrderWorkstation({
             })}
             footer={<Button type="button" variant="outline" size="sm" onClick={() => setCustomerDialogOpen(true)}>Create customer from inbound evidence</Button>}
           />
-          {form.reviewedCustomerJson.senderMatch?.status === "ambiguous"
-            && form.reviewedCustomerJson.selectedCustomerSource !== "staff_selected"
-            && form.reviewedCustomerJson.selectedContactSource !== "staff_selected" && (
-            <section className="mt-2 rounded border border-amber-500/50 bg-amber-50 dark:bg-amber-950/30 p-3 text-sm text-amber-800 dark:text-amber-100" aria-label="Exact sender matches" data-testid="inbound-sender-match-candidates">
-              <p>Multiple active relationships match {form.reviewedCustomerJson.senderMatch.email}. Confirm the correct customer and contact:</p>
+          {buyerCandidates.length > 0 && form.reviewedCustomerJson.selectedCustomerSource !== "staff_selected" && (
+            <section className="mt-2 rounded border border-border p-3 text-sm" aria-label="Buyer customer candidates">
+              <p>Choose the customer for {form.reviewedCustomerJson.buyerMatch?.companyName}.</p>
               <ul className="mt-2 space-y-2">
-                {form.reviewedCustomerJson.senderMatch.candidates.map(candidate => <li key={`${candidate.customerId}:${candidate.contactId ?? "customer"}`}>
+                {buyerCandidates.map(candidate => <li key={candidate.customerId}>
                   <Button type="button" variant="outline" className="h-auto max-w-full whitespace-normal text-left" onClick={() => updateCustomer({
                     selectedCustomerId: candidate.customerId, companyName: candidate.customerName, selectedCustomerSource: "staff_selected",
-                    selectedCustomerReason: "Staff confirmed an exact sender match.", selectedCustomerConfidence: 100,
+                    selectedCustomerReason: "Staff selected a CRM customer from the buyer evidence.", selectedCustomerConfidence: null,
+                    selectedContactId: null, selectedContactSource: null, selectedContactReason: null, selectedContactConfidence: null,
+                    unresolvedCustomer: false, unresolvedContact: true,
+                  })}>{candidate.customerName}{candidate.email ? ` — ${candidate.email}` : ""}</Button>
+                </li>)}
+              </ul>
+            </section>
+          )}
+          {senderCandidates.length > 1 && form.reviewedCustomerJson.selectedContactSource !== "staff_selected"
+            && (!selectedCustomerId ? form.reviewedCustomerJson.selectedCustomerSource !== "staff_selected" : !selectedContactId) && (
+            <section className="mt-2 rounded border border-amber-500/50 bg-amber-50 dark:bg-amber-950/30 p-3 text-sm text-amber-800 dark:text-amber-100" aria-label="Exact sender matches" data-testid="inbound-sender-match-candidates">
+              <p>{selectedCustomerId ? "Select the contact if needed." : `Multiple active relationships match ${form.reviewedCustomerJson.senderMatch?.email}. Confirm the correct customer and contact:`}</p>
+              <ul className="mt-2 space-y-2">
+                {senderCandidates.map(candidate => <li key={`${candidate.customerId}:${candidate.contactId ?? "customer"}`}>
+                  <Button type="button" variant="outline" className="h-auto max-w-full whitespace-normal text-left" onClick={() => updateCustomer({
+                    ...(!selectedCustomerId && { selectedCustomerId: candidate.customerId, companyName: candidate.customerName, selectedCustomerSource: "staff_selected",
+                      selectedCustomerReason: "Staff confirmed an exact sender match.", selectedCustomerConfidence: 100, unresolvedCustomer: false }),
                     selectedContactId: candidate.contactId, selectedContactSource: "staff_selected",
                     selectedContactReason: "Staff confirmed the sender relationship.", selectedContactConfidence: candidate.contactId ? 100 : null,
-                    unresolvedCustomer: false, unresolvedContact: false,
+                    unresolvedContact: false,
                   })}>{candidate.customerName}{candidate.contactName ? ` — ${candidate.contactName}` : " — customer email match"}</Button>
                 </li>)}
               </ul>
@@ -7889,7 +7912,10 @@ function CleanOrderWorkstation({
         <div className="mb-3 rounded border border-blue-400/30 bg-blue-400/10 p-3" data-testid="clean-ai-summary">
           <div className="mb-2 text-xs font-bold uppercase tracking-wide text-blue-800 dark:text-blue-100">Order Summary</div>
           <div className="grid gap-1">
-            <CleanAiSummaryRow label="Customer" value={form.reviewedCustomerJson.companyName || form.reviewedCustomerJson.sourceName} source={form.reviewedCustomerJson.selectedCustomerSource} confidence={form.reviewedCustomerJson.selectedCustomerConfidence} target="customer" activeTarget={activeTarget} onFocusTarget={onFocusTarget} />
+            <CleanAiSummaryRow label="Customer"
+              value={selectedCustomerId ? selectedCustomerQuery.data?.companyName || assignedCustomerLabel : form.reviewedCustomerJson.buyerMatch?.companyName || form.reviewedCustomerJson.companyName || form.reviewedCustomerJson.sourceName}
+              source={selectedCustomerId ? form.reviewedCustomerJson.selectedCustomerSource : "buyer_evidence"}
+              confidence={form.reviewedCustomerJson.selectedCustomerConfidence} target="customer" activeTarget={activeTarget} onFocusTarget={onFocusTarget} />
             <CleanAiSummaryRow label="Product" value={firstLine?.productName} source={firstLine?.selectedProductSource} confidence={firstLine?.interpretedProductConfidence} target="product" activeTarget={activeTarget} onFocusTarget={onFocusTarget} />
             <CleanAiSummaryRow label="Quantity" value={firstLine?.quantity ?? null} source={firstLine?.quantitySource} confidence={cleanDraft?.lineItems[0]?.confidence} target="quantity" activeTarget={activeTarget} onFocusTarget={onFocusTarget} />
             <CleanAiSummaryRow label="Size" value={firstLineSize} source={firstLine?.dimensionsArtworkFileId ? "artwork_measurement" : firstLine?.dimensionsSource} confidence={firstLine?.dimensionsArtworkFileId ? null : cleanDraft?.lineItems[0]?.confidence} target="dimensions" activeTarget={activeTarget} onFocusTarget={onFocusTarget} />

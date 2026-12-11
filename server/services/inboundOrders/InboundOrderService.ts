@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { INITIAL_ORDER_LINE_QUANTITY } from "@shared/orderLineItemInitialization";
 import { inboundArtworkSizeReview, inboundArtworkTrimBox, inboundPdfFileIdentity, readInboundPdfSizeAnalysis } from "@shared/inboundPdfSizeAnalysis";
 import { productKnowledgeSizeFits } from "../../storage/inboundProductKnowledgeMatcher";
@@ -595,7 +596,23 @@ type InboundCustomerInterpretation = {
   customerId: string | null; customerSource: "ai_inferred" | "crm_match" | null; customerReason: string | null; customerConfidence: number | null;
   contactId: string | null; contactSource: "ai_inferred" | "crm_match" | null; contactReason: string | null; contactConfidence: number | null;
   senderMatch?: InboundOrderReviewDraftPayload["reviewedCustomerJson"]["senderMatch"];
+  buyerMatch?: InboundOrderReviewDraftPayload["reviewedCustomerJson"]["buyerMatch"];
+  buyerContactName?: string | null;
+  matchedCompanyName?: string;
 };
+
+
+function inboundBuyerEvidence(draft: InboundOrderParsedDraft) {
+  const documents = draft.evidence.items.filter(item => item.documentType === "purchase_order" && item.poSummary);
+  // A document-specific review contains only the chosen PO. On an email with
+  // multiple documents, do not take the company or contact from another PO.
+  const po = documents.length === 1 ? documents[0].poSummary : null;
+  return {
+    companyName: po?.customer?.trim() || draft.customer.companyName?.trim() || null,
+    contactName: draft.customer.sourceName?.trim() || po?.contact?.trim() || null,
+    source: po?.customer?.trim() ? "po" as const : "extracted" as const,
+  };
+}
 
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -4761,10 +4778,11 @@ export class InboundOrderService {
       status: "draft",
       reviewedCustomerJson: {
         senderMatch: customerInterpretation.senderMatch ?? null,
-        sourceName: draft.customer.sourceName,
+        buyerMatch: customerInterpretation.buyerMatch,
+        sourceName: customerInterpretation.buyerContactName ?? draft.customer.sourceName,
         sourceEmail: draft.customer.sourceEmail ?? customerInterpretation.senderMatch?.email ?? null,
         sourcePhone: draft.customer.sourcePhone,
-        companyName: customerInterpretation.senderMatch?.status === "matched" ? customerInterpretation.senderMatch.candidates[0]?.customerName ?? draft.customer.companyName : draft.customer.companyName,
+        companyName: customerInterpretation.matchedCompanyName ?? customerInterpretation.buyerMatch?.companyName ?? draft.customer.companyName,
         selectedCustomerId: customerInterpretation.customerId,
         selectedCustomerSource: customerInterpretation.customerSource,
         selectedCustomerReason: customerInterpretation.customerReason,
@@ -5061,6 +5079,7 @@ export class InboundOrderService {
         ...(existingLineItem.optionTextsSource === "staff_selected" ? { optionTexts: existingLineItem.optionTexts, optionTextsSource: existingLineItem.optionTextsSource } : {}),
         ...(existingLineItem.finishingTextsSource === "staff_selected" ? { finishingTexts: existingLineItem.finishingTexts, finishingTextsSource: existingLineItem.finishingTextsSource } : {}),
         notes: existingLineItem.notes,
+        productionNotes: existingLineItem.productionNotes,
         quantity: refreshedQuantity,
         quantitySource: quantityWasStaffSelected ? existingLineItem.quantitySource : lineItem.quantitySource,
         pricingReviewJson,
@@ -5089,8 +5108,7 @@ export class InboundOrderService {
     return inboundOrderReviewDraftPayloadSchema.parse({
       ...refreshedPayload,
       reviewResolutionsJson: existingPayload.reviewResolutionsJson,
-      reviewedCustomerJson: existingPayload.reviewedCustomerJson.selectedCustomerSource === "staff_selected" || existingPayload.reviewedCustomerJson.selectedContactSource === "staff_selected"
-        ? existingPayload.reviewedCustomerJson : refreshedPayload.reviewedCustomerJson,
+      reviewedCustomerJson: this.mergeStaffIdentity(existingPayload.reviewedCustomerJson, refreshedPayload.reviewedCustomerJson),
       reviewedLineItemsJson,
       reviewedOrderJson: {
         ...refreshedPayload.reviewedOrderJson,
@@ -5109,6 +5127,32 @@ export class InboundOrderService {
         ],
       },
     });
+  }
+
+  private mergeStaffIdentity(
+    existing: InboundOrderReviewDraftPayload["reviewedCustomerJson"],
+    refreshed: InboundOrderReviewDraftPayload["reviewedCustomerJson"],
+  ) {
+    const retainContact = existing.selectedContactSource === "staff_selected";
+    // Preserve the customer relationship of a contact explicitly selected by
+    // staff. Clearing Contact alone leaves Customer matching independent.
+    const retainCustomer = existing.selectedCustomerSource === "staff_selected" || (retainContact && Boolean(existing.selectedContactId));
+    return {
+      ...refreshed,
+      ...(retainCustomer && {
+        companyName: existing.companyName, selectedCustomerId: existing.selectedCustomerId,
+        selectedCustomerSource: existing.selectedCustomerSource, selectedCustomerReason: existing.selectedCustomerReason,
+        selectedCustomerConfidence: existing.selectedCustomerConfidence, unresolvedCustomer: existing.unresolvedCustomer,
+      }),
+      ...(retainContact ? {
+        selectedContactId: existing.selectedContactId, selectedContactSource: existing.selectedContactSource,
+        selectedContactReason: existing.selectedContactReason, selectedContactConfidence: existing.selectedContactConfidence,
+        unresolvedContact: existing.unresolvedContact,
+      } : retainCustomer && existing.selectedCustomerId !== refreshed.selectedCustomerId ? {
+        selectedContactId: null, selectedContactSource: null, selectedContactReason: null,
+        selectedContactConfidence: null, unresolvedContact: true,
+      } : {}),
+    };
   }
 
   private async reviewPricingSource(organizationId: string, inboundRecordId: string, sourceId: string | null, latest: InboundOrderParseAttempt | null) {
@@ -5303,9 +5347,17 @@ export class InboundOrderService {
     }
 
     const emailDraft = args.record.sourceType === "email";
-    if (emailDraft && (payload.reviewedCustomerJson.senderMatch || payload.reviewedCustomerJson.selectedCustomerId || payload.reviewedCustomerJson.selectedContactId
-      || payload.reviewedCustomerJson.selectedCustomerSource === "staff_selected" || payload.reviewedCustomerJson.selectedContactSource === "staff_selected"
-      || (await this.reviewDraftDtoFromSnapshot(args.record, args.snapshot, args.latestAttempt, false)).evidenceReviewRequired)) return args.snapshot;
+    const savedIdentity = payload.reviewedCustomerJson;
+    const needsInitialSenderMatch = !savedIdentity.senderMatch;
+    const senderCustomers = new Set(savedIdentity.senderMatch?.candidates.map(candidate => candidate.customerId));
+    const needsSenderCustomerRepair = !savedIdentity.buyerMatch && savedIdentity.senderMatch?.status === "ambiguous" && senderCustomers.size === 1;
+    const needsBuyerMatch = !savedIdentity.buyerMatch && Boolean(inboundBuyerEvidence(parsedDraft).companyName);
+    if (emailDraft && (
+      savedIdentity.selectedCustomerId || savedIdentity.selectedContactId
+      || savedIdentity.selectedCustomerSource === "staff_selected"
+      || (!needsInitialSenderMatch && !needsBuyerMatch && !needsSenderCustomerRepair)
+      || (await this.reviewDraftDtoFromSnapshot(args.record, args.snapshot, args.latestAttempt, false)).evidenceReviewRequired
+    )) return args.snapshot;
     if (emailDraft && getPathValue(args.snapshot.payloadJson, "metadata.initializedFromParse") !== true) {
       const history = await this.repository.listReviewSnapshots(args.organizationId, args.inboundRecordId);
       const identityHistory = history.map(snapshot => ({ snapshot, payload: this.reviewDraftPayloadFromSnapshot(snapshot) })).filter(item => item.payload);
@@ -5314,7 +5366,7 @@ export class InboundOrderService {
       // selected or deliberately cleared. Preserve every other saved field.
       if (!identityHistory.some(item => getPathValue(item.snapshot.payloadJson, "metadata.initializedFromParse") === true)
         || identityHistory.some(item => Boolean(item.payload?.reviewedCustomerJson.selectedCustomerId || item.payload?.reviewedCustomerJson.selectedContactId
-          || item.payload?.reviewedCustomerJson.selectedCustomerSource === "staff_selected" || item.payload?.reviewedCustomerJson.selectedContactSource === "staff_selected"))) return args.snapshot;
+          || item.payload?.reviewedCustomerJson.selectedCustomerSource === "staff_selected"))) return args.snapshot;
     }
     const interpreted = await this.interpretCustomerAndContact(args.organizationId, parsedDraft, args.record);
     const customer = { ...payload.reviewedCustomerJson };
@@ -5326,10 +5378,21 @@ export class InboundOrderService {
     });
     const customerIntelligenceJson = customerIntelligence.summary;
     let changed = false;
-    if (emailDraft && interpreted.senderMatch) { customer.senderMatch = interpreted.senderMatch; customer.sourceEmail = customer.sourceEmail ?? interpreted.senderMatch.email; changed = true; }
+    if (emailDraft && interpreted.senderMatch && !isDeepStrictEqual(customer.senderMatch, interpreted.senderMatch)) {
+      customer.senderMatch = interpreted.senderMatch;
+      customer.sourceEmail = customer.sourceEmail ?? interpreted.senderMatch.email;
+      changed = true;
+    }
+    if (emailDraft && interpreted.buyerMatch && !customer.buyerMatch) {
+      customer.buyerMatch = interpreted.buyerMatch;
+      customer.companyName = interpreted.buyerMatch.companyName;
+      customer.sourceName = interpreted.buyerContactName ?? customer.sourceName;
+      changed = true;
+    }
 
     if (!customer.selectedCustomerId && (emailDraft || !customer.unresolvedCustomer) && interpreted.customerId) {
       customer.selectedCustomerId = interpreted.customerId;
+      if (interpreted.matchedCompanyName) customer.companyName = interpreted.matchedCompanyName;
       customer.unresolvedCustomer = false;
       customer.selectedCustomerSource = interpreted.customerSource;
       customer.selectedCustomerReason = interpreted.customerReason;
@@ -5345,6 +5408,7 @@ export class InboundOrderService {
     if (
       customerMatchesInterpreted
       && !customer.selectedContactId
+      && customer.selectedContactSource !== "staff_selected"
       && (emailDraft || !customer.unresolvedContact)
       && interpreted.contactId
     ) {
@@ -5441,11 +5505,11 @@ export class InboundOrderService {
     const empty: InboundCustomerInterpretation = { customerId: null, customerSource: null, customerReason: null, customerConfidence: null,
       contactId: null, contactSource: null, contactReason: null, contactConfidence: null, senderMatch: { email, status: "none", candidates: [] } };
     if (!email) return empty;
-    // These are the same CRM lookups used by the manual inbound editor. Two
-    // distinct rows suffice to reject ambiguity; no scored/fuzzy fallback.
+    // These are the same exact CRM lookups used by the inbound editor.
+    const limit = 20;
     const [customers, contacts] = await Promise.all([
-      this.repository.searchCustomers(organizationId, email, 2, { exactEmail: true }),
-      this.repository.searchCustomerContacts(organizationId, null, email, 2, { exactEmail: true }),
+      this.repository.searchCustomers(organizationId, email, limit, { exactEmail: true }),
+      this.repository.searchCustomerContacts(organizationId, null, email, limit, { exactEmail: true }),
     ]);
     const candidates: NonNullable<InboundCustomerInterpretation["senderMatch"]>["candidates"] = [];
     for (const contact of contacts) {
@@ -5461,11 +5525,59 @@ export class InboundOrderService {
       if (customer.email?.trim().toLowerCase() !== email || candidates.some(candidate => candidate.customerId === customer.id)) continue;
       candidates.push({ customerId: customer.id, customerName: customer.companyName, contactId: null, contactName: null });
     }
-    if (candidates.length !== 1) return { ...empty, senderMatch: { email, status: candidates.length ? "ambiguous" : "none", candidates } };
+    const customerIds = new Set(candidates.map(candidate => candidate.customerId));
+    const complete = customers.length < limit && contacts.length < limit;
+    const senderMatch = { email, status: complete && candidates.length === 1 ? "matched" as const : candidates.length ? "ambiguous" as const : "none" as const, candidates };
+    if (!complete || customerIds.size !== 1) return { ...empty, senderMatch };
     const match = candidates[0];
-    return { customerId: match.customerId, customerSource: "crm_match", customerReason: "Unique exact sender email and active CRM relationship.", customerConfidence: 100,
-      contactId: match.contactId, contactSource: match.contactId ? "crm_match" : null, contactReason: match.contactId ? "Unique exact sender contact email and customer link." : null,
-      contactConfidence: match.contactId ? 100 : null, senderMatch: { email, status: "matched", candidates } };
+    const contactId = candidates.length === 1 ? match.contactId : null;
+    return { customerId: match.customerId, customerSource: "crm_match", customerReason: "Exact sender email identifies one active CRM customer.", customerConfidence: 100,
+      matchedCompanyName: match.customerName,
+      contactId, contactSource: contactId ? "crm_match" : null, contactReason: contactId ? "Unique exact sender contact email and customer link." : null,
+      contactConfidence: contactId ? 100 : null, senderMatch };
+  }
+
+  private async interpretEmailCustomer(
+    organizationId: string, draft: InboundOrderParsedDraft, record: InboundOrderRecord,
+  ): Promise<InboundCustomerInterpretation> {
+    const evidence = inboundBuyerEvidence(draft);
+    const sender = await this.interpretEmailSender(organizationId, getInboundRecordSenderEmail(record) ?? draft.customer.sourceEmail);
+    if (!evidence.companyName) return sender;
+
+    const exact = await this.repository.searchCustomers(organizationId, evidence.companyName, 8, { exactCompanyName: true });
+    const companyName = evidence.companyName;
+    const normalize = (name: string) => name.trim().toLowerCase().replace(/\s+/g, " ");
+    const options = exact.length ? exact : (await this.repository.searchCustomers(organizationId, companyName, 8))
+      .filter(customer => normalize(customer.companyName).includes(normalize(companyName)));
+    const buyerMatch = {
+      companyName, source: evidence.source,
+      candidates: options.map(customer => ({ customerId: customer.id, customerName: customer.companyName, email: customer.email })),
+    };
+    const buyer = exact.length === 1 ? exact[0] : exact.find(customer => customer.id === sender.customerId);
+    if (!buyer) {
+      const senderSupportsBuyer = options.some(customer => customer.id === sender.customerId);
+      if (!exact.length && (senderSupportsBuyer || (!options.length && evidence.source === "extracted" && !record.purchaseOrderSourceFileId))) {
+        return { ...sender, buyerMatch };
+      }
+      // Keep a conflicting or ambiguous buyer open for staff selection.
+      // An exact sender relationship alone can belong to a forwarder.
+      return { ...sender, buyerMatch, customerId: null, customerSource: null, customerReason: null, customerConfidence: null,
+        matchedCompanyName: undefined, contactId: null, contactSource: null, contactReason: null, contactConfidence: null };
+    }
+
+    const contacts = evidence.contactName
+      ? await this.repository.searchCustomerContacts(organizationId, buyer.id, evidence.contactName, 3, { exactFullName: true })
+      : [];
+    const contactId = evidence.contactName
+      ? contacts.length === 1 ? contacts[0].id : contacts.find(contact => contact.id === sender.contactId)?.id ?? null
+      : sender.customerId === buyer.id ? sender.contactId : null;
+    return {
+      ...sender, buyerMatch, buyerContactName: evidence.contactName, matchedCompanyName: buyer.companyName,
+      customerId: buyer.id, customerSource: "crm_match", customerConfidence: 100,
+      customerReason: exact.length === 1 ? "Exact buyer company name identifies one active CRM customer." : "Exact buyer company name and sender relationship identify the CRM customer.",
+      contactId, contactSource: contactId ? "crm_match" : null, contactConfidence: contactId ? 100 : null,
+      contactReason: contactId ? evidence.contactName ? "Exact contact name on the selected customer." : sender.contactReason : null,
+    };
   }
 
   private async interpretCustomerAndContact(
@@ -5473,7 +5585,7 @@ export class InboundOrderService {
     draft: InboundOrderParsedDraft,
     record?: InboundOrderRecord,
   ): Promise<InboundCustomerInterpretation> {
-    if (record?.sourceType === "email") return this.interpretEmailSender(organizationId, getInboundRecordSenderEmail(record) ?? draft.customer.sourceEmail);
+    if (record?.sourceType === "email") return this.interpretEmailCustomer(organizationId, draft, record);
     const customerCandidates = new Map<string, { id: string; confidence: number; reason: string; source: "ai_inferred" | "crm_match" }>();
     for (const candidate of draft.customer.customerCandidates) {
       customerCandidates.set(candidate.id, {
@@ -6245,7 +6357,7 @@ export class InboundOrderService {
         requiresDesign: false,
         requiresPrepress: artworkBypassed,
         requiresProofApproval: false,
-        productionNotes: [lineItem.notes, ...(artworkBypassed ? [`Artwork Required before Production. Prepress instructions: ${artwork.notes?.trim() || "Staff requested artwork preparation in Prepress."}`] : []), ...sizeReviewNotes].filter(Boolean).join("\n") || null,
+        productionNotes: [lineItem.productionNotes, lineItem.notes, ...(artworkBypassed ? [`Artwork Required before Production. Prepress instructions: ${artwork.notes?.trim() || "Staff requested artwork preparation in Prepress."}`] : []), ...sizeReviewNotes].filter(Boolean).join("\n") || null,
         specsJson: {
           inbound: {
             recordId: detail.record.id,

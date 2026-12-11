@@ -12,6 +12,7 @@ if (!Number.isInteger(backendPort) || backendPort < 1024 || backendPort > 65535 
 const port = 4199;
 const origin = `http://127.0.0.1:${port}`;
 const source = `${origin}/inbound-orders?recordId=${recordId}`;
+const staffNote = 'QA PRIVATE: protect the printed face.\nKeep this with the North line only.';
 const ui = await startFixture(port, undefined, async (req, res) => {
   const url = new URL(req.url, origin);
   if (!/^\/(?:inbound-orders|orders|artwork)(?:\/|$)/.test(url.pathname)) { res.writeHead(404).end(); return; }
@@ -39,9 +40,11 @@ try {
   const docs = page.getByTestId('clean-source-documents');
   const queue = page.getByTestId('clean-inbound-queue');
   const queueRow = queue.getByRole('button', { name: /Two separate purchases/ });
-  const queueStatus = async (value) => {
+  const remainingPOs = queueRow.locator('..').getByTestId('pending-queue-po');
+  const queueStatus = async (value, clearSearch = false) => {
     await queue.getByRole('button', { name: 'Open Clean View queue filters' }).click();
     await page.getByLabel('Clean queue status filter').selectOption(value);
+    if (clearSearch) await page.getByPlaceholder('Search queue').fill('');
     await page.keyboard.press('Escape');
   };
   const links = docs.getByRole('region', { name: 'Orders and PO drafts for this email' });
@@ -92,6 +95,9 @@ try {
     await valid(await parsed);
     await expect(page.getByTestId('clean-po-field')).toHaveValue(row.po, { timeout: 20000 });
     await expect(page.getByRole('textbox', { name: 'Job Label', exact: true })).toHaveValue(row.name);
+    const workstation = page.getByTestId('clean-workstation-panel');
+    await expect(workstation.getByRole('button', { name: 'Change customer', exact: true })).toBeVisible();
+    await expect(workstation.getByRole('button', { name: 'Change contact', exact: true })).toBeVisible();
     await expect(page.getByTestId('clean-inline-quantity-input')).toHaveValue(row.quantity);
     const expand = line.getByRole('button', { name: 'Expand line item' });
     if (await expand.count()) await expand.click();
@@ -103,12 +109,27 @@ try {
     await price.fill('1.25');
     await price.press('Tab');
 
+    const staffNotes = line.getByRole('textbox', { name: 'Staff only notes' });
+    await expect(staffNotes).toHaveValue('');
     if (index === 0) {
-      const saved = expectResponse('PUT', '/review-draft');
-      await page.getByRole('button', { name: 'Save Draft', exact: true }).click();
-      await valid(await saved);
+      await staffNotes.pressSequentially('QA PRIVATE: protect the printed face.');
+      await staffNotes.press('Enter');
+      await staffNotes.pressSequentially('Keep this with the North line only.');
+      await expect(staffNotes).toHaveValue(staffNote);
       await docs.getByRole('button', { name: 'Back to source email' }).click();
       await links.getByRole('button', { name: 'Resume draft', exact: true }).click();
+      if (await expand.count()) await expand.click();
+      await expect(staffNotes).toHaveValue(staffNote);
+      const saved = expectResponse('PUT', '/review-draft');
+      await page.getByRole('button', { name: 'Save Draft', exact: true }).click();
+      const savedResponse = await saved;
+      await valid(savedResponse);
+      expect((await savedResponse.json()).data.reviewedLineItemsJson[0].productionNotes).toBe(staffNote);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(page.getByTestId('clean-po-field')).toHaveValue(row.po);
+      await queueStatus('active', true);
+      if (await expand.count()) await expand.click();
+      await expect(staffNotes).toHaveValue(staffNote);
       await expect(page.getByTestId('clean-po-field')).toHaveValue(row.po);
       await expect(line.getByTestId('clean-line-item-header-summary')).toContainText('Artwork linked');
       if (await expand.count()) await expand.click();
@@ -124,8 +145,8 @@ try {
     await expect(links.getByRole('link')).toHaveCount(index + 1, { timeout: 15000 });
     if (index === 0) {
       await expect(queueRow).toContainText('1 PO remaining');
-      await expect(queue.getByTestId('pending-queue-po')).toHaveCount(1);
-      await expect(queue.getByTestId('pending-queue-po')).toContainText('South PO.pdf');
+      await expect(remainingPOs).toHaveCount(1);
+      await expect(remainingPOs).toContainText('South PO.pdf');
     } else {
       await expect(queueRow).toHaveCount(0);
       const confirmation = page.getByRole('region', { name: 'PO review status' });
@@ -143,7 +164,7 @@ try {
       await queueStatus('active');
       await queue.getByRole('checkbox', { name: 'Issue', exact: true }).check();
       await expect(queueRow).toContainText('1 PO remaining');
-      await expect(queue.getByTestId('pending-queue-po')).toContainText('South PO.pdf');
+      await expect(remainingPOs).toContainText('South PO.pdf');
     } else {
       await expect(queueRow).toContainText('2 orders entered');
       await expect(queueRow).not.toContainText('Issue');
@@ -189,7 +210,7 @@ try {
   await expect(rows).toHaveCount(1);
   await expect(rows.first()).toContainText('Customer PO · Current');
   expect(await verifyOriginal(rows.first(), south.filename)).toBe(south.originalDigest);
-  console.log('Browser: after the first Order and reload, Issue showed the remaining PO and its action. After the second, the workstation confirmed both Order links and the email moved to Completed. Exact PDFs and same-name revisions stayed independently accessible.');
+  console.log('Browser: both PO drafts selected their buyer and contact with an untrusted sender. The first line retained Staff Only Notes after typing, switching drafts, saving and reloading. The second stayed blank. Both Orders completed, and the original and revision files remained accessible.');
 } finally {
   if (browser) await browser.close();
   await ui.close();

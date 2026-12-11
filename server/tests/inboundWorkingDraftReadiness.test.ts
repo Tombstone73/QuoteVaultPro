@@ -56,10 +56,14 @@ describe('canonical working-draft readiness', () => {
   test('sender ambiguity requires deliberate confirmation and historical contact observations clear from the current draft', () => {
     const current = draft();
     current.reviewedCustomerJson.senderMatch = { email: 'qa@example.invalid', status: 'ambiguous', candidates: [] };
+    const selected = current.reviewedCustomerJson.selectedCustomerId;
+    current.missingDecisionsJson = [{ field: 'customer.contact', label: 'Contact missing', reason: 'Historical AI finding', severity: 'blocking', status: 'still_blocking', resolutionNote: null }];
+    expect(validateInboundReviewDraft(current)).toEqual([]);
+    current.reviewedCustomerJson.selectedCustomerId = null;
     expect(validateInboundReviewDraft(current).join(' ')).toContain('multiple customer/contact relationships');
+    current.reviewedCustomerJson.selectedCustomerId = selected;
     current.reviewedCustomerJson.selectedCustomerSource = 'staff_selected';
     current.reviewedCustomerJson.selectedContactId = 'confirmed-contact';
-    current.missingDecisionsJson = [{ field: 'customer.contact', label: 'Contact missing', reason: 'Historical AI finding', severity: 'blocking', status: 'still_blocking', resolutionNote: null }];
     expect(validateInboundReviewDraft(current)).toEqual([]);
   });
   test('three stickers corrected by staff clear historical field aliases, due date and shipping', () => {

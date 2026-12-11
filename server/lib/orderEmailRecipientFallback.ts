@@ -159,7 +159,7 @@ export async function sendOrderEmailWithRecipientFallback(
   if (payload.attachPdf) {
     try {
       const organization = await deps.getOrganizationById(input.organizationId);
-      const pdfBytes = await generateOrderPdfBytes({ order: order as any, organization });
+      const pdfBytes = await generateOrderPdfBytes({ order: order as any, organization, audience: "customer" });
       attachments = [{
         filename: orderPdfFilename(order),
         content: Buffer.from(pdfBytes),

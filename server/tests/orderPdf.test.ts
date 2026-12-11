@@ -58,6 +58,14 @@ describe("order PDF generation", () => {
     expect(text).toContain("Outdoor adhesive");
   });
 
+  test("includes production notes in the explicit staff copy", async () => {
+    const order = { ...validOrder, lineItems: validOrder.lineItems.map(line => ({
+      ...line, productionNotes: "QA PRIVATE STAFF COPY",
+    })) };
+    const { text } = await pdfText(await generateOrderPdfBytes({ audience: "staff", order }));
+    expect(text).toContain("QA PRIVATE STAFF COPY");
+  });
+
   test("allows a saved order with valid saved line items", async () => {
     expect(getOrderPdfEligibility(validOrder).eligible).toBe(true);
 

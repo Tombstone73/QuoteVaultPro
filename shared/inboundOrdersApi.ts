@@ -411,6 +411,11 @@ export const inboundOrderReviewValueSourceSchema = z.enum([
 ]);
 
 export const inboundOrderReviewedCustomerSchema = z.object({
+  buyerMatch: z.object({
+    companyName: z.string(),
+    source: z.enum(["po", "extracted"]),
+    candidates: z.array(z.object({ customerId: z.string().min(1), customerName: z.string(), email: z.string().nullable() })),
+  }).nullable().optional(),
   senderMatch: z.object({
     email: z.string().max(255).nullable(),
     status: z.enum(["matched", "ambiguous", "none"]),
@@ -631,6 +636,7 @@ export const inboundOrderReviewedLineItemSchema = z.object({
   // artwork file, so retain that behavior unless staff explicitly chooses
   // one finished item per artwork file.
   artworkQuantityMode: inboundOrderArtworkQuantityModeSchema.default("same_quantity_each"),
+  productionNotes: z.string().max(10000).nullish(),
   notes: nullableTextSchema.default(null),
 });
 
