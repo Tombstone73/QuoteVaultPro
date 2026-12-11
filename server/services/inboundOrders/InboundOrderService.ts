@@ -55,10 +55,12 @@ import {
   type InboundEmailTrustRuleType,
   type Quote,
   type OrderWithRelations,
+  type OrderAttachment,
 } from "@shared/schema";
 import {
   inboundCustomerIntelligenceSummarySchema,
   inboundOrderParsedDraftSchema,
+  inboundPurchaseOrderRevisionTargets,
   inboundOrderReviewedLineItemSchema,
   inboundOrderReviewDraftPayloadSchema,
   type InboundEmailPullDiagnosticsResponse,
@@ -325,6 +327,7 @@ export type InboundOrderAttachToOrderInput = {
   organizationId: string;
   inboundRecordId: string;
   orderId: string;
+  replacesPurchaseOrderAttachmentId?: string | null;
   actorUserId: string;
   includeMessageHistory: boolean;
   includeAttachments: boolean;
@@ -917,6 +920,15 @@ function attachmentFailureDetailFromFile(file: Record<string, unknown>): Record<
     unsupportedMimeReason,
     status: file.status ?? null,
   });
+}
+
+function inboundPurchaseOrderFile(record: InboundOrderRecord, files: readonly InboundOrderFile[]) {
+  if (record.purchaseOrderSourceFileId) {
+    return files.find(file => file.inboundRecordId === record.id
+      && file.metadataJson.purchaseOrderReviewOriginalFileId === record.purchaseOrderSourceFileId);
+  }
+  const candidates = files.filter(file => attachmentClassificationFromInboundFile(file).classification === "PO");
+  return candidates.length === 1 ? candidates[0] : undefined;
 }
 
 function attachmentClassificationFromInboundFile(file: InboundOrderFile): InboundAttachmentClassificationResult {
@@ -2951,15 +2963,47 @@ export class InboundOrderService {
       }
     }
 
-    const existingAttachments = typeof (this.orderRepository as any).listAllOrderAttachments === "function"
-      ? await (this.orderRepository as any).listAllOrderAttachments(args.orderId)
+    const isPoRevision = normalized.purchaseOrderReviewPurpose === "revision";
+    if (isPoRevision) {
+      if (!args.includeAttachments || !record.purchaseOrderSourceFileId) {
+        throw new InboundOrderTransitionError("The selected PO document must be included in the revision.", 400);
+      }
+      if (!await this.orderRepository.lockOrderForAttachmentRevision(args.organizationId, args.orderId)) {
+        throw new InboundOrderTransitionError("Selected order was not found for this organization.", 404);
+      }
+    }
+    const existingAttachments: OrderAttachment[] = typeof this.orderRepository.listAllOrderAttachments === "function"
+      ? await this.orderRepository.listAllOrderAttachments(args.orderId)
       : [];
-    const existingFileRecordIds = new Set(existingAttachments.map((attachment: any) => attachment.fileRecordId).filter(Boolean));
+    const existingFileRecordIds = new Set(existingAttachments.map(attachment => attachment.fileRecordId).filter(Boolean));
     const createdAttachmentIds: string[] = [];
     const skippedAttachments: Array<{ fileId: string; reason: string }> = [];
 
+    let purchaseOrderRevision: { sourceFileId: string; attachmentId: string; supersedesAttachmentId: string | null } | undefined;
+    if (isPoRevision) {
+      const targets = inboundPurchaseOrderRevisionTargets(existingAttachments);
+      const targetId = args.replacesPurchaseOrderAttachmentId;
+      const prior = targetId ? targets.find(file => file.id === targetId) : targets.length === 1 && targetId === undefined ? targets[0] : undefined;
+      if ((targetId && !prior) || (targetId === null && targets.length > 0)) {
+        throw new InboundEvidenceConflictError("The Order's PO changed. Reload its attachments and select the PO to revise.");
+      }
+      if (!prior && targets.length > 1) {
+        throw new InboundEvidenceConflictError("Select which Customer PO this revision replaces.");
+      }
+      const file = inboundPurchaseOrderFile(record, detail.files);
+      const attachment = await this.attachInboundPurchaseOrderFile({
+        organizationId: args.organizationId, actorUserId: args.actorUserId, orderId: args.orderId,
+        file, conversionRepository: this.repository, orderRepository: this.orderRepository,
+      });
+      if (prior) await this.orderRepository.updateOrderAttachment(prior.id, { customerPoCurrent: false });
+      createdAttachmentIds.push(attachment.id);
+      existingFileRecordIds.add(attachment.fileRecordId);
+      purchaseOrderRevision = { sourceFileId: record.purchaseOrderSourceFileId!, attachmentId: attachment.id, supersedesAttachmentId: prior?.id ?? null };
+    }
+
     if (args.includeAttachments) {
       for (const file of detail.files) {
+        if (purchaseOrderRevision && file.metadataJson.purchaseOrderReviewOriginalFileId === purchaseOrderRevision.sourceFileId) continue;
         const classification = attachmentClassificationFromInboundFile(file).classification;
         const isJunk = classification === "IGNORE_INLINE";
         if (isJunk && !args.includeJunkAttachments) {
@@ -3058,6 +3102,7 @@ export class InboundOrderService {
         createdAttachmentIds,
         skippedAttachments,
         parsedNotes,
+        ...(purchaseOrderRevision && { purchaseOrderRevision }),
       },
     });
 
@@ -3089,7 +3134,7 @@ export class InboundOrderService {
         fromStatus: record.status,
         toStatus: "submitted",
         message: `Attached to existing order ${(order as any).orderNumber ?? args.orderId}.`,
-        metadataJson: { orderId: args.orderId, createdAttachmentIds, skippedAttachments },
+        metadataJson: { orderId: args.orderId, createdAttachmentIds, skippedAttachments, ...(purchaseOrderRevision && { purchaseOrderRevision }) },
       },
     });
     if (!updated) throw new InboundOrderTransitionError("Inbound record could not be marked attached to the order.", 500);
@@ -4119,6 +4164,13 @@ export class InboundOrderService {
           orderRepository,
           tx,
         });
+        const purchaseOrderFile = inboundPurchaseOrderFile(detail.record, detail.files);
+        const customerPurchaseOrderAttachment = purchaseOrderFile || detail.record.purchaseOrderSourceFileId
+          ? await this.attachInboundPurchaseOrderFile({
+              organizationId: args.organizationId, actorUserId: args.actorUserId, orderId: order.id,
+              file: purchaseOrderFile, conversionRepository, orderRepository,
+            })
+          : undefined;
         await this.materializeReviewedArchiveDocumentsForOrder({
           organizationId: args.organizationId, inboundRecordId: args.inboundRecordId,
           actorUserId: args.actorUserId, files: detail.files, order,
@@ -4170,6 +4222,10 @@ export class InboundOrderService {
             sourceType: detail.record.sourceType,
             ...(detail.record.purchaseOrderEmailId && {
               inboundEmailId: detail.record.purchaseOrderEmailId, sourcePurchaseOrderFileId: detail.record.purchaseOrderSourceFileId,
+            }),
+            ...(customerPurchaseOrderAttachment && {
+              customerPurchaseOrderAttachmentId: customerPurchaseOrderAttachment.id,
+              sourcePurchaseOrderFileId: detail.record.purchaseOrderSourceFileId ?? purchaseOrderFile?.id,
             }),
             sourceSubject: stringFromUnknown(getPathValue(detail.record.rawPayloadJson, "subject")),
             sourceReference: detail.record.externalReference ?? null,
@@ -5948,6 +6004,35 @@ export class InboundOrderService {
     errors.push(...await this.validateRequiredPbv2Selections(record.organizationId, normalizedPayload, configurations));
 
     return Array.from(new Set(errors));
+  }
+
+  private async attachInboundPurchaseOrderFile(args: {
+    organizationId: string;
+    actorUserId: string;
+    orderId: string;
+    file: InboundOrderFile | undefined;
+    conversionRepository: InboundOrdersRepository;
+    orderRepository: OrdersRepository;
+  }): Promise<OrderAttachment> {
+    const { file } = args;
+    if (!file?.fileRecordId || !["available", "linked"].includes(file.status)
+      || ["blocked_file_type", "scan_pending", "quarantined", "pending_trust"].includes(String(file.metadataJson.attachmentState))) {
+      throw new InboundOrderTransitionError("The original Customer PO is unavailable. Restore the inbound file and retry.", 409);
+    }
+    const attachment = await args.orderRepository.createOrderAttachment({
+      orderId: args.orderId, orderLineItemId: null, fileRecordId: file.fileRecordId,
+      uploadedByUserId: args.actorUserId, uploadedByName: "Inbound Customer PO",
+      fileName: file.sourceFilename?.slice(0, 500) || "Customer PO", fileUrl: null,
+      originalFilename: file.sourceFilename?.slice(0, 500) ?? null,
+      fileSize: file.sizeBytes, sizeBytes: file.sizeBytes, mimeType: file.mimeType,
+      role: "customer_po", customerPoCurrent: true, side: "na", isPrimary: false, customerVisible: false,
+    });
+    const linked = await args.conversionRepository.updateFile({
+      organizationId: args.organizationId, inboundRecordId: file.inboundRecordId, fileId: file.id,
+      patch: { createdOrderAttachmentId: attachment.id },
+    });
+    if (!linked) throw new InboundOrderTransitionError("Could not link the original Customer PO. Retry using the same inbound record.", 409);
+    return attachment;
   }
 
   private async materializeReviewedArchiveDocumentsForOrder(args: {

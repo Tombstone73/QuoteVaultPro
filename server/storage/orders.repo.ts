@@ -388,6 +388,7 @@ const ORDER_ATTACHMENT_SAFE_SELECT = {
     thumbKey: orderAttachments.thumbKey,
     previewKey: orderAttachments.previewKey,
     role: orderAttachments.role,
+    customerPoCurrent: orderAttachments.customerPoCurrent,
     side: orderAttachments.side,
     isPrimary: orderAttachments.isPrimary,
     thumbnailUrl: orderAttachments.thumbnailUrl,
@@ -3135,6 +3136,12 @@ export class OrdersRepository {
     }
 
     // Order attachments operations
+    async lockOrderForAttachmentRevision(organizationId: string, orderId: string): Promise<boolean> {
+        const [order] = await this.dbInstance.select({ id: orders.id }).from(orders)
+            .where(and(eq(orders.id, orderId), eq(orders.organizationId, organizationId))).for("update");
+        return Boolean(order);
+    }
+
     async getOrderAttachments(orderId: string): Promise<OrderAttachment[]> {
         const rows = await this.dbInstance
             .select(ORDER_ATTACHMENT_SAFE_SELECT)
@@ -3154,7 +3161,7 @@ export class OrdersRepository {
         return rows as any;
     }
 
-    async createOrderAttachment(attachment: InsertOrderAttachment): Promise<OrderAttachment> {
+    async createOrderAttachment(attachment: InsertOrderAttachment & { customerPoCurrent?: boolean }): Promise<OrderAttachment> {
         const role = String((attachment as any).role ?? "").toLowerCase();
         const attachmentValues = {
             ...attachment,
@@ -3184,7 +3191,7 @@ export class OrdersRepository {
         return newAttachment as any;
     }
 
-    async updateOrderAttachment(id: string, updates: UpdateOrderAttachment): Promise<OrderAttachment> {
+    async updateOrderAttachment(id: string, updates: UpdateOrderAttachment & { customerPoCurrent?: boolean }): Promise<OrderAttachment> {
         const [updated] = await this.dbInstance
             .update(orderAttachments)
             .set(updates)

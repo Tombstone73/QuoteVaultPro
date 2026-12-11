@@ -545,9 +545,18 @@ export const inboundOrderCombineSchema = z.object({
   confirmMultipleDrafts: z.boolean().optional().default(false),
 });
 
+export function inboundPurchaseOrderRevisionTargets<T extends {
+  role?: string | null;
+  orderLineItemId?: string | null;
+  customerPoCurrent?: boolean | null;
+}>(attachments: readonly T[]): T[] {
+  return attachments.filter(file => file.role === "customer_po" && !file.orderLineItemId && file.customerPoCurrent !== false);
+}
+
 export const inboundOrderAttachToOrderSchema = z.object({
   expectedEvidenceFingerprint: z.string().trim().min(1).max(100).optional().nullable(),
   orderId: z.string().trim().min(1),
+  replacesPurchaseOrderAttachmentId: z.string().trim().min(1).optional().nullable(),
   includeMessageHistory: z.boolean().optional().default(true),
   includeAttachments: z.boolean().optional().default(true),
   includeParsedNotes: z.boolean().optional().default(true),

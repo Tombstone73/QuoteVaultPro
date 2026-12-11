@@ -20,6 +20,7 @@ export type CanonicalOriginalFileInput = {
   sizeBytes?: number | null;
   fileSize?: number | null;
   role?: string | null;
+  customerPoCurrent?: boolean | null;
 };
 
 function normalizedText(value: unknown): string {
@@ -101,7 +102,9 @@ export function withOrderOriginalArtworkDisplayFilename<T extends Record<string,
     namingPolicy: FileUploadNamingPolicy;
   },
 ): T & { displayFilename: string; computedDisplayFilename: string } {
-  const displayFilename = buildOrderOriginalArtworkDisplayFilename({
+  const displayFilename = file.role === "customer_po"
+    ? file.originalFilename || file.fileName
+    : buildOrderOriginalArtworkDisplayFilename({
     originalFilename: file.originalFilename,
     fileName: file.fileName,
     orderNumber: params.orderNumber,
@@ -147,7 +150,10 @@ export function uniqueOrderViewerFilesByFileRecordId<T extends CanonicalOriginal
     if (!fileRecordId) return true;
     const role = normalizedLower(file.role);
     const purpose = ["proof", "reference", "customer_po", "setup", "output"].includes(role) ? role : "artwork";
-    const identity = `${fileRecordId}:${purpose}`;
+    // PO revisions are distinct Order relationships even when their bytes share a stored original.
+    const identity = purpose === "customer_po" && typeof file.customerPoCurrent === "boolean" && file.id
+      ? `purchase-order-attachment:${file.id}`
+      : `${fileRecordId}:${purpose}`;
     if (seen.has(identity)) return false;
     seen.add(identity);
     return true;

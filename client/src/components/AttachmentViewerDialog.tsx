@@ -33,6 +33,7 @@ export type AttachmentPage = {
 
 export type AttachmentData = {
   orderNumber?: string | number | null;
+  role?: string | null;
   id: string;
   fileName: string;
   fileUrl?: string;
@@ -654,16 +655,19 @@ export function AttachmentViewerDialog({
       onDownload(currentAttachment);
       return;
     }
+    const downloadName = currentAttachment.role === "customer_po"
+      ? currentAttachment.originalFilename || currentAttachment.fileName
+      : orderArtworkFilename(fileName, currentAttachment.orderNumber ?? orderNumber);
     if (currentAttachment.fileRecordId) {
       try {
-        await downloadArtwork(currentAttachment.fileRecordId, orderArtworkFilename(fileName, currentAttachment.orderNumber ?? orderNumber));
+        await downloadArtwork(currentAttachment.fileRecordId, downloadName);
       } catch (error) {
         toast({ title: "Download Failed", description: error instanceof Error ? error.message : "Could not download artwork.", variant: "destructive" });
       }
       return;
     }
     if (!downloadUrl) return;
-    void downloadFileFromUrl(downloadUrl, orderArtworkFilename(fileName, currentAttachment.orderNumber ?? orderNumber));
+    void downloadFileFromUrl(downloadUrl, downloadName);
   };
 
   const handleOpenPdf = () => {

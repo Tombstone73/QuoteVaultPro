@@ -86,6 +86,7 @@ import { useInboundReviewDraftState, type InboundReviewFormPatch } from "@/hooks
 import { cn } from "@/lib/utils";
 import {
   getManualInboundEvidence,
+  inboundPurchaseOrderRevisionTargets,
   type InboundOrderDetailResponse,
   type InboundOrderDraftPreviewResponse,
   type InboundOrderParsedDraft,
@@ -8583,6 +8584,7 @@ export default function InboundOrdersPage() {
   const [attachInboundRecordId, setAttachInboundRecordId] = useState<string | null>(null);
   const [attachOrderSearch, setAttachOrderSearch] = useState("");
   const [attachOrderId, setAttachOrderId] = useState<string | null>(null);
+  const [replacesPurchaseOrderAttachmentId, setReplacesPurchaseOrderAttachmentId] = useState<string | null>(null);
   const [attachIncludeMessageHistory, setAttachIncludeMessageHistory] = useState(true);
   const [attachIncludeAttachments, setAttachIncludeAttachments] = useState(true);
   const [attachIncludeParsedNotes, setAttachIncludeParsedNotes] = useState(true);
@@ -8785,6 +8787,23 @@ export default function InboundOrdersPage() {
     queryFn: () => readJson<any>(`/api/orders/${encodeURIComponent(attachOrderId ?? "")}`),
     enabled: Boolean(attachOrderId && attachInboundRecordId),
   });
+
+  const isPurchaseOrderRevision = Boolean(attachInboundRecordId && selectedRecord?.id === attachInboundRecordId
+    && selectedRecord.normalizedPayloadJson.purchaseOrderReviewPurpose === "revision");
+  const revisionAttachmentsQuery = useQuery({
+    queryKey: [`/api/orders/${attachOrderId}/attachments`],
+    queryFn: () => readJson<{ data: Array<{
+      id: string; fileName: string; originalFilename?: string | null; originalUrl?: string | null; createdAt: string;
+      role?: string | null; orderLineItemId?: string | null; customerPoCurrent?: boolean | null;
+    }> }>(`/api/orders/${encodeURIComponent(attachOrderId ?? "")}/attachments`),
+    enabled: isPurchaseOrderRevision && Boolean(attachOrderId),
+  });
+  const revisionTargets = inboundPurchaseOrderRevisionTargets(revisionAttachmentsQuery.data?.data ?? []);
+  const selectedRevisionTarget = replacesPurchaseOrderAttachmentId
+    ? revisionTargets.find(file => file.id === replacesPurchaseOrderAttachmentId)
+    : revisionTargets.length === 1 ? revisionTargets[0] : undefined;
+  const revisionReady = !isPurchaseOrderRevision || (revisionAttachmentsQuery.isSuccess
+    && (revisionTargets.length === 0 || Boolean(selectedRevisionTarget)));
 
   const draftPreviewQuery = useQuery({
     queryKey: ["/api/inbound-orders", selectedId, "draft-preview"],
@@ -9141,6 +9160,7 @@ export default function InboundOrdersPage() {
     mutationFn: (input: {
       inboundRecordId: string;
       orderId: string;
+      replacesPurchaseOrderAttachmentId?: string | null;
       includeMessageHistory: boolean;
       includeAttachments: boolean;
       includeParsedNotes: boolean;
@@ -9149,6 +9169,7 @@ export default function InboundOrdersPage() {
       artworkAssignments: Array<{ fileId: string; orderLineItemId: string | null; side: "front" | "back" | "na" }>;
     }) => postJson<InboundOrderAttachToOrderResponse>(`/api/inbound-orders/${encodeURIComponent(input.inboundRecordId)}/attach-to-order`, {
       orderId: input.orderId,
+      replacesPurchaseOrderAttachmentId: input.replacesPurchaseOrderAttachmentId,
       expectedEvidenceFingerprint: input.inboundRecordId === selectedRecord?.id ? selectedRecord.normalizedPayloadJson?.evidenceFingerprint : null,
       includeMessageHistory: input.includeMessageHistory,
       includeAttachments: input.includeAttachments,
@@ -9160,6 +9181,7 @@ export default function InboundOrdersPage() {
     onSuccess: async (response) => {
       await queryClient.invalidateQueries({ queryKey: ["/api/inbound-orders"] });
       await queryClient.invalidateQueries({ queryKey: ["/api/orders", response.data.orderId] });
+      await queryClient.invalidateQueries({ queryKey: [`/api/orders/${response.data.orderId}/attachments`] });
       setSelectedQueueRecordIds(new Set());
       setAttachInboundRecordId(null);
       toast({
@@ -9167,6 +9189,11 @@ export default function InboundOrdersPage() {
         description: `Attached to ${response.data.orderNumber ?? response.data.orderId}.`,
       });
       window.location.assign(buildOrderDetailReturnPath(`/orders/${response.data.orderId}`, `${window.location.pathname}${window.location.search}${window.location.hash}`));
+    },
+    onError: (_error, input) => {
+      if (input.replacesPurchaseOrderAttachmentId === undefined) return;
+      setReplacesPurchaseOrderAttachmentId(null);
+      void queryClient.invalidateQueries({ queryKey: [`/api/orders/${input.orderId}/attachments`] });
     },
   });
 
@@ -9858,6 +9885,8 @@ export default function InboundOrdersPage() {
     setAttachInboundRecordId(recordId);
     setAttachOrderSearch("");
     setAttachOrderId(null);
+    setReplacesPurchaseOrderAttachmentId(null);
+    attachInboundToOrderMutation.reset();
     setAttachIncludeMessageHistory(!revision);
     setAttachIncludeAttachments(true);
     setAttachIncludeParsedNotes(!revision);
@@ -9866,12 +9895,13 @@ export default function InboundOrdersPage() {
     setAttachArtworkAssignments({});
   };
   const submitAttachToExistingOrder = () => {
-    if (!attachInboundRecordId || !attachOrderId) return;
+    if (!attachInboundRecordId || !attachOrderId || !revisionReady) return;
     attachInboundToOrderMutation.mutate({
       inboundRecordId: attachInboundRecordId,
       orderId: attachOrderId,
+      ...(isPurchaseOrderRevision && { replacesPurchaseOrderAttachmentId: selectedRevisionTarget?.id ?? null }),
       includeMessageHistory: attachIncludeMessageHistory,
-      includeAttachments: attachIncludeAttachments,
+      includeAttachments: isPurchaseOrderRevision || attachIncludeAttachments,
       includeParsedNotes: attachIncludeParsedNotes,
       includeJunkAttachments: attachIncludeJunkAttachments,
       confirmCustomerMismatch: attachCustomerMismatchConfirmed,
@@ -10893,92 +10923,6 @@ export default function InboundOrdersPage() {
         onClose={() => setManualDialogOpen(false)}
         onCreate={(payload) => createManualMutation.mutateAsync(payload).then(() => undefined)}
       />
-      <Dialog open={Boolean(attachInboundRecordId)} onOpenChange={(open) => { if (!open) setAttachInboundRecordId(null); }}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>Attach inbound job to existing order</DialogTitle>
-            <DialogDescription>
-              This links the source record and selected files to an existing order. It does not create a quote or a new order.
-            </DialogDescription>
-          </DialogHeader>
-          {!attachInboundRecord ? (
-            <div className="py-6 text-sm text-muted-foreground">Loading inbound record details…</div>
-          ) : (
-            <div className="max-h-[65vh] space-y-4 overflow-y-auto py-2 pr-1">
-              <div className="rounded-md border bg-muted/30 p-3 text-sm">
-                <div className="font-medium">{getManualInboundEvidence(attachInboundRecord).subject || getRecordTitle(attachInboundRecord)}</div>
-                <div className="mt-1 text-muted-foreground">{getManualInboundEvidence(attachInboundRecord).senderEmail || "Unknown sender"} · {formatRelative(attachInboundRecord.receivedAt)}</div>
-              </div>
-              <label className="grid gap-1.5 text-sm font-medium">
-                Search active order
-                <Input value={attachOrderSearch} onChange={(event) => setAttachOrderSearch(event.target.value)} placeholder="Order number, customer, contact, job label, or PO number" />
-              </label>
-              <div className="max-h-44 space-y-1 overflow-y-auto rounded-md border p-2">
-                {attachOrderSearchQuery.isLoading ? <div className="p-2 text-sm text-muted-foreground">Searching orders…</div> : (attachOrderSearchQuery.data?.data ?? [])
-                  .filter((order) => order.status !== "cancelled")
-                  .map((order) => (
-                    <label key={order.id} className="flex cursor-pointer items-start gap-2 rounded p-2 hover:bg-muted">
-                      <input type="radio" name="attach-order" checked={attachOrderId === order.id} onChange={() => setAttachOrderId(order.id)} />
-                      <span className="min-w-0 text-sm">
-                        <span className="font-medium">{order.orderNumber || order.id}</span>
-                        <span className="ml-2 text-muted-foreground">{order.customer?.companyName || "No customer"}{order.label ? ` · ${order.label}` : ""}{order.poNumber ? ` · PO ${order.poNumber}` : ""}</span>
-                      </span>
-                    </label>
-                  ))}
-                {!attachOrderSearchQuery.isLoading && (attachOrderSearchQuery.data?.data ?? []).length === 0 && <div className="p-2 text-sm text-muted-foreground">No matching active orders.</div>}
-              </div>
-              {attachCustomerMismatch && (
-                <label className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
-                  <Checkbox checked={attachCustomerMismatchConfirmed} onCheckedChange={(checked) => setAttachCustomerMismatchConfirmed(checked === true)} />
-                  <span>The inbound record customer differs from the selected order customer. I confirmed this is the intended order.</span>
-                </label>
-              )}
-              <div className="rounded-md border p-3">
-                <div className="text-sm font-medium">Include</div>
-                <div className="mt-2 grid gap-2 text-sm sm:grid-cols-2">
-                  <label className="flex items-center gap-2"><Checkbox checked={attachIncludeMessageHistory} onCheckedChange={(checked) => setAttachIncludeMessageHistory(checked === true)} />Email/message history</label>
-                  <label className="flex items-center gap-2"><Checkbox checked={attachIncludeAttachments} onCheckedChange={(checked) => setAttachIncludeAttachments(checked === true)} />Attachments ({attachInboundFiles.length})</label>
-                  <label className="flex items-center gap-2"><Checkbox checked={attachIncludeParsedNotes} onCheckedChange={(checked) => setAttachIncludeParsedNotes(checked === true)} />Parsed notes</label>
-                  <label className="flex items-center gap-2"><Checkbox checked={attachIncludeJunkAttachments} onCheckedChange={(checked) => setAttachIncludeJunkAttachments(checked === true)} />Include junk/signature files</label>
-                </div>
-                <div className="mt-2 text-xs text-muted-foreground">
-                  Artwork {attachAttachmentCounts.ARTWORK ?? 0} · PO {attachAttachmentCounts.PO ?? 0} · Reference {attachAttachmentCounts.REFERENCE ?? 0} · Other {(attachAttachmentCounts.OTHER ?? 0) + (attachAttachmentCounts.IGNORE_INLINE ?? 0)}
-                </div>
-              </div>
-              {attachIncludeAttachments && attachArtworkFiles.length > 0 && (
-                <div className="rounded-md border p-3">
-                  <div className="text-sm font-medium">Artwork line item assignment</div>
-                  <div className="mt-1 text-xs text-muted-foreground">Optional. Unassigned artwork remains attached to the order without replacing any existing artwork.</div>
-                  <div className="mt-3 space-y-2">
-                    {attachArtworkFiles.map((file) => {
-                      const assignment = attachArtworkAssignments[file.id] ?? { orderLineItemId: null, side: "na" as const };
-                      return (
-                        <div key={file.id} className="grid gap-2 rounded border bg-muted/20 p-2 sm:grid-cols-[minmax(0,1fr)_minmax(160px,0.8fr)_100px]">
-                          <div className="truncate text-sm font-medium">{file.sourceFilename || "Artwork file"}</div>
-                          <select className="h-8 rounded-md border bg-background px-2 text-xs" value={assignment.orderLineItemId ?? ""} onChange={(event) => setAttachArtworkAssignments((current) => ({ ...current, [file.id]: { ...assignment, orderLineItemId: event.target.value || null } }))}>
-                            <option value="">Leave unassigned</option>
-                            {(attachSelectedOrder?.lineItems ?? []).map((lineItem: any) => <option key={lineItem.id} value={lineItem.id}>{lineItem.description || lineItem.product?.name || `Line item ${lineItem.id}`}</option>)}
-                          </select>
-                          <select className="h-8 rounded-md border bg-background px-2 text-xs" value={assignment.side} onChange={(event) => setAttachArtworkAssignments((current) => ({ ...current, [file.id]: { ...assignment, side: event.target.value as "front" | "back" | "na" } }))}>
-                            <option value="na">Unassigned side</option><option value="front">Front</option><option value="back">Back</option>
-                          </select>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-              {attachInboundToOrderMutation.error && <Alert variant="destructive"><AlertDescription>{(attachInboundToOrderMutation.error as Error).message}</AlertDescription></Alert>}
-            </div>
-          )}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setAttachInboundRecordId(null)} disabled={attachInboundToOrderMutation.isPending}>Cancel</Button>
-            <Button type="button" onClick={submitAttachToExistingOrder} disabled={!attachInboundRecord || !attachOrderId || attachInboundToOrderMutation.isPending || (attachCustomerMismatch && !attachCustomerMismatchConfirmed)}>
-              {attachInboundToOrderMutation.isPending ? "Attaching…" : "Attach to selected order"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
       <Dialog open={combineDialogOpen} onOpenChange={setCombineDialogOpen}>
         <DialogContent>
           <DialogHeader>
@@ -11035,6 +10979,120 @@ export default function InboundOrdersPage() {
       </Dialog>
         </>
       )}
+      <Dialog open={Boolean(attachInboundRecordId)} onOpenChange={(open) => { if (!open) setAttachInboundRecordId(null); }}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Attach inbound job to existing order</DialogTitle>
+            <DialogDescription>
+              This links the source record and selected files to an existing order. It does not create a quote or a new order.
+            </DialogDescription>
+          </DialogHeader>
+          {!attachInboundRecord ? (
+            <div className="py-6 text-sm text-muted-foreground">Loading inbound record details…</div>
+          ) : (
+            <div className="max-h-[65vh] space-y-4 overflow-y-auto py-2 pr-1">
+              <div className="rounded-md border bg-muted/30 p-3 text-sm">
+                <div className="font-medium">{getManualInboundEvidence(attachInboundRecord).subject || getRecordTitle(attachInboundRecord)}</div>
+                <div className="mt-1 text-muted-foreground">{getManualInboundEvidence(attachInboundRecord).senderEmail || "Unknown sender"} · {formatRelative(attachInboundRecord.receivedAt)}</div>
+              </div>
+              <label className="grid gap-1.5 text-sm font-medium">
+                Search active order
+                <Input value={attachOrderSearch} onChange={(event) => setAttachOrderSearch(event.target.value)} placeholder="Order number, customer, contact, job label, or PO number" />
+              </label>
+              <div className="max-h-44 space-y-1 overflow-y-auto rounded-md border p-2">
+                {attachOrderSearchQuery.isLoading ? <div className="p-2 text-sm text-muted-foreground">Searching orders…</div> : (attachOrderSearchQuery.data?.data ?? [])
+                  .filter((order) => order.status !== "cancelled")
+                  .map((order) => (
+                    <label key={order.id} className="flex cursor-pointer items-start gap-2 rounded p-2 hover:bg-muted">
+                      <input type="radio" name="attach-order" checked={attachOrderId === order.id} onChange={() => {
+                        setAttachOrderId(order.id);
+                        setReplacesPurchaseOrderAttachmentId(null);
+                      }} />
+                      <span className="min-w-0 text-sm">
+                        <span className="font-medium">{order.orderNumber || order.id}</span>
+                        <span className="ml-2 text-muted-foreground">{order.customer?.companyName || "No customer"}{order.label ? ` · ${order.label}` : ""}{order.poNumber ? ` · PO ${order.poNumber}` : ""}</span>
+                      </span>
+                    </label>
+                  ))}
+                {!attachOrderSearchQuery.isLoading && (attachOrderSearchQuery.data?.data ?? []).length === 0 && <div className="p-2 text-sm text-muted-foreground">No matching active orders.</div>}
+              </div>
+              {isPurchaseOrderRevision && attachOrderId && (
+                <div className="space-y-2 rounded-md border p-3 text-sm">
+                  {revisionAttachmentsQuery.isPending ? <p>Loading Customer POs…</p> : revisionAttachmentsQuery.isError ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p>Could not load the order's Customer POs.</p>
+                      <Button type="button" variant="outline" size="sm" onClick={() => void revisionAttachmentsQuery.refetch()}>Retry</Button>
+                    </div>
+                  ) : revisionTargets.length > 1 ? (
+                    <label className="grid gap-1.5 font-medium">
+                      Customer PO to replace
+                      <select className="h-8 rounded-md border bg-background px-2" value={selectedRevisionTarget?.id ?? ""} onChange={event => setReplacesPurchaseOrderAttachmentId(event.target.value || null)}>
+                        <option value="">Select a Customer PO</option>
+                        {revisionTargets.map(file => <option key={file.id} value={file.id}>{file.originalFilename || file.fileName} · {formatTimestamp(file.createdAt)}</option>)}
+                      </select>
+                    </label>
+                  ) : (
+                    <p>{selectedRevisionTarget
+                      ? `Replace ${selectedRevisionTarget.originalFilename || selectedRevisionTarget.fileName} · attached ${formatTimestamp(selectedRevisionTarget.createdAt)}`
+                      : "Save this file as the current Customer PO."}</p>
+                  )}
+                  {revisionTargets.length > 1 && selectedRevisionTarget?.originalUrl && (
+                    <a href={selectedRevisionTarget.originalUrl} target="_blank" rel="noreferrer" className="text-primary underline">Open selected original</a>
+                  )}
+                </div>
+              )}
+              {attachCustomerMismatch && (
+                <label className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+                  <Checkbox checked={attachCustomerMismatchConfirmed} onCheckedChange={(checked) => setAttachCustomerMismatchConfirmed(checked === true)} />
+                  <span>The inbound record customer differs from the selected order customer. I confirmed this is the intended order.</span>
+                </label>
+              )}
+              <div className="rounded-md border p-3">
+                <div className="text-sm font-medium">Include</div>
+                <div className="mt-2 grid gap-2 text-sm sm:grid-cols-2">
+                  <label className="flex items-center gap-2"><Checkbox checked={attachIncludeMessageHistory} onCheckedChange={(checked) => setAttachIncludeMessageHistory(checked === true)} />Email/message history</label>
+                  <label className="flex items-center gap-2"><Checkbox checked={isPurchaseOrderRevision || attachIncludeAttachments} disabled={isPurchaseOrderRevision} onCheckedChange={(checked) => setAttachIncludeAttachments(checked === true)} />Attachments ({attachInboundFiles.length})</label>
+                  <label className="flex items-center gap-2"><Checkbox checked={attachIncludeParsedNotes} onCheckedChange={(checked) => setAttachIncludeParsedNotes(checked === true)} />Parsed notes</label>
+                  <label className="flex items-center gap-2"><Checkbox checked={attachIncludeJunkAttachments} onCheckedChange={(checked) => setAttachIncludeJunkAttachments(checked === true)} />Include junk/signature files</label>
+                </div>
+                <div className="mt-2 text-xs text-muted-foreground">
+                  Artwork {attachAttachmentCounts.ARTWORK ?? 0} · PO {attachAttachmentCounts.PO ?? 0} · Reference {attachAttachmentCounts.REFERENCE ?? 0} · Other {(attachAttachmentCounts.OTHER ?? 0) + (attachAttachmentCounts.IGNORE_INLINE ?? 0)}
+                </div>
+              </div>
+              {attachIncludeAttachments && attachArtworkFiles.length > 0 && (
+                <div className="rounded-md border p-3">
+                  <div className="text-sm font-medium">Artwork line item assignment</div>
+                  <div className="mt-1 text-xs text-muted-foreground">Optional. Unassigned artwork remains attached to the order without replacing any existing artwork.</div>
+                  <div className="mt-3 space-y-2">
+                    {attachArtworkFiles.map((file) => {
+                      const assignment = attachArtworkAssignments[file.id] ?? { orderLineItemId: null, side: "na" as const };
+                      return (
+                        <div key={file.id} className="grid gap-2 rounded border bg-muted/20 p-2 sm:grid-cols-[minmax(0,1fr)_minmax(160px,0.8fr)_100px]">
+                          <div className="truncate text-sm font-medium">{file.sourceFilename || "Artwork file"}</div>
+                          <select className="h-8 rounded-md border bg-background px-2 text-xs" value={assignment.orderLineItemId ?? ""} onChange={(event) => setAttachArtworkAssignments((current) => ({ ...current, [file.id]: { ...assignment, orderLineItemId: event.target.value || null } }))}>
+                            <option value="">Leave unassigned</option>
+                            {(attachSelectedOrder?.lineItems ?? []).map((lineItem: any) => <option key={lineItem.id} value={lineItem.id}>{lineItem.description || lineItem.product?.name || `Line item ${lineItem.id}`}</option>)}
+                          </select>
+                          <select className="h-8 rounded-md border bg-background px-2 text-xs" value={assignment.side} onChange={(event) => setAttachArtworkAssignments((current) => ({ ...current, [file.id]: { ...assignment, side: event.target.value as "front" | "back" | "na" } }))}>
+                            <option value="na">Unassigned side</option><option value="front">Front</option><option value="back">Back</option>
+                          </select>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              {attachInboundToOrderMutation.error && <Alert variant="destructive"><AlertDescription>{(attachInboundToOrderMutation.error as Error).message}</AlertDescription></Alert>}
+            </div>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setAttachInboundRecordId(null)} disabled={attachInboundToOrderMutation.isPending}>Cancel</Button>
+            <Button type="button" onClick={submitAttachToExistingOrder} disabled={!attachInboundRecord || !attachOrderId || attachInboundToOrderMutation.isPending || !revisionReady || (attachCustomerMismatch && !attachCustomerMismatchConfirmed)}>
+              {attachInboundToOrderMutation.isPending ? "Attaching…" : "Attach to selected order"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <InboundIgnoreDialog request={ignoreRequest} busy={ignoreInboundOrderMutation.isPending || bulkQueueActionMutation.isPending} onClose={() => setIgnoreRequest(null)} onApply={note => {
         if (!ignoreRequest) return;
         if (ignoreRequest.bulk) bulkQueueActionMutation.mutate({ recordIds: ignoreRequest.recordIds, action: ignoreRequest.action, note });

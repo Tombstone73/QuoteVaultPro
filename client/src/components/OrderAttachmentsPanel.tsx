@@ -60,6 +60,8 @@ type OrderAttachment = {
   customerUploadArtworkSelectionType?: "artwork_side_intake" | null;
   customerUploadPrimaryCandidateSide?: "front" | "back" | "both" | null;
   orderLineItemId?: string | null;
+  role?: string | null;
+  customerPoCurrent?: boolean | null;
   side?: "front" | "back" | "both" | "na" | null;
   isPrimary?: boolean | null;
 };
@@ -326,7 +328,9 @@ export function OrderAttachmentsPanel({ orderId, orderNumber, locked = false, li
 // PACK B: Show thumbnail grid + "View All" button when attachments > 6
   const THUMBNAIL_GRID_LIMIT = 6;
   const showViewAll = attachments.length > 0;
-  const displayedAttachments = showViewAll ? attachments.slice(0, THUMBNAIL_GRID_LIMIT) : attachments;
+  const customerPurchaseOrders = attachments.filter(attachment => attachment.role === "customer_po" && !attachment.orderLineItemId)
+    .sort((a, b) => Number(b.customerPoCurrent === true) - Number(a.customerPoCurrent === true));
+  const displayedAttachments = attachments.filter(attachment => !customerPurchaseOrders.includes(attachment)).slice(0, THUMBNAIL_GRID_LIMIT);
 
   // PACK C: Download all as zip handler
   const handleDownloadAllZip = () => {
@@ -353,7 +357,7 @@ export function OrderAttachmentsPanel({ orderId, orderNumber, locked = false, li
     }
 
     const filename = (attachment as any).originalFilename || (attachment as any).fileName || "download";
-    void downloadFileFromUrl(downloadUrl, orderArtworkFilename(filename, orderNumber));
+    void downloadFileFromUrl(downloadUrl, attachment.role === "customer_po" ? filename : orderArtworkFilename(filename, orderNumber));
   };
 
   
@@ -516,6 +520,29 @@ export function OrderAttachmentsPanel({ orderId, orderNumber, locked = false, li
         <div className="text-xs text-titan-text-muted">Loading attachments...</div>
       ) : attachments.length > 0 ? (
         <div className="space-y-3">
+          {customerPurchaseOrders.length > 0 && (
+            <ul aria-label="Customer purchase orders" className="divide-y divide-border rounded-md border">
+              {customerPurchaseOrders.map(attachment => (
+                <li key={attachment.id} className="flex flex-wrap items-center gap-2 p-2">
+                  <FileText aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
+                  <div className="min-w-0 flex-1">
+                    <div className="break-words text-sm font-medium">{attachment.originalFilename || attachment.fileName}</div>
+                    <div className="text-xs text-muted-foreground">
+                      Customer PO{attachment.customerPoCurrent === true ? " · Current" : attachment.customerPoCurrent === false ? " · Superseded" : ""}
+                      {" · Attached "}{format(new Date(attachment.createdAt), "MMM d, yyyy h:mm a")}
+                    </div>
+                  </div>
+                  <Button type="button" size="sm" variant="outline" onClick={() => {
+                    setViewerAttachment(attachment);
+                    setViewerOpen(true);
+                  }}>Open</Button>
+                  <Button type="button" size="sm" variant="ghost" onClick={() => handleDownloadAttachment(attachment)}>
+                    <Download className="mr-1 h-3.5 w-3.5" />Download
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
           <div className="grid grid-cols-3 gap-2">
             {displayedAttachments.map((a) => {
                   const displayName = a.originalFilename || a.fileName;

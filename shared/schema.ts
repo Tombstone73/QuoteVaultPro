@@ -6624,6 +6624,7 @@ export const orderAttachments = pgTable("order_attachments", {
   portalDescription: text("portal_description"),
   portalVisibilityUpdatedAt: timestamp("portal_visibility_updated_at"),
   portalVisibilityUpdatedBy: varchar("portal_visibility_updated_by").references(() => users.id, { onDelete: 'set null' }),
+  customerPoCurrent: boolean("customer_po_current"),
   customerUploadReviewStatus: varchar("customer_upload_review_status", { length: 32 }),
   customerUploadReviewedByUserId: varchar("customer_upload_reviewed_by_user_id").references(() => users.id, { onDelete: 'set null' }),
   customerUploadReviewedAt: timestamp("customer_upload_reviewed_at"),
@@ -6668,6 +6669,7 @@ export const orderAttachments = pgTable("order_attachments", {
 export const insertOrderAttachmentSchema = createInsertSchema(orderAttachments).omit({
   id: true,
   createdAt: true,
+  customerPoCurrent: true,
 }).extend({
   role: z.enum(['artwork', 'proof', 'reference', 'customer_po', 'setup', 'output', 'other']).default('other'),
   side: z.enum(['front', 'back', 'both', 'na']).default('na'),
