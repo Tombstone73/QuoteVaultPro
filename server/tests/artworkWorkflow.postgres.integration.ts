@@ -336,6 +336,46 @@ test('an asset-only Reference promotes into one canonical artwork relationship a
   expect(await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.fileRecordId, source.fileRecordId!))).toHaveLength(1);
 });
 
+test('the ordinary artwork read and allocation save agree for a ten-piece front and back pair with references', async () => {
+  const f = await fixture(10);
+  const path = "/api/orders/" + f.order.id + "/line-items/" + f.line.id + "/files";
+  const roles = ["artwork", "artwork", "reference", "reference", "reference"] as const;
+  const attachments = [];
+  for (const [index, role] of Array.from(roles.entries())) {
+    const fileName = ["Offset front.pdf", "Offset back.pdf", "Cut.pdf", "Dieline.pdf", "Proof.pdf"][index];
+    const original = await upload(f, "original", fileName);
+    const quantity = index === 0 ? 10 : null;
+    await db.update(schema.lineItemArtwork).set({ side: "unknown", allocationQuantity: quantity, allocationGroupId: null })
+      .where(eq(schema.lineItemArtwork.fileRecordId, original.fileRecordId!));
+    const [attachment] = await db.insert(schema.orderAttachments).values({
+      orderId: f.order.id, orderLineItemId: f.line.id, fileRecordId: original.fileRecordId,
+      fileName, role, side: "na", productionQuantity: quantity, productionGroupId: null,
+    }).returning();
+    attachments.push(attachment);
+  }
+  const [front, back, ...references] = attachments;
+  await request(app).patch(path + "/" + front.id + "/artwork-side").send({ side: "front" }).expect(200);
+  await request(app).patch(path + "/" + back.id + "/artwork-side").send({ side: "back" }).expect(200);
+
+  const read = async () => (await request(app).get(path).expect(200)).body.data;
+  expect(await read()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: front.id, role: "artwork", side: "front", productionQuantity: 10, productionGroupId: null }),
+    expect.objectContaining({ id: back.id, role: "artwork", side: "back", productionQuantity: null, productionGroupId: null }),
+    ...references.map(reference => expect.objectContaining({ id: reference.id, role: "reference", side: "na", productionQuantity: null })),
+  ]));
+  const saveBack = (productionQuantity: number) => request(app).patch(path + "/" + back.id + "/artwork-allocation")
+    .send({ role: "artwork", productionQuantity, productionGroupId: null }).expect(200);
+  const mismatch = await saveBack(6);
+  expect(mismatch.body.allocation).toMatchObject({ allocatedTotal: 0, requiredQuantity: 10, valid: false });
+  const repaired = await saveBack(10);
+  expect(repaired.body.allocation).toMatchObject({ allocatedTotal: 10, requiredQuantity: 10, valid: true, issue: null,
+    groups: [{ quantity: 10, memberIds: [front.id, back.id] }] });
+  expect(await read()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: back.id, side: "back", productionQuantity: 10, productionGroupId: null }),
+    ...references.map(reference => expect.objectContaining({ id: reference.id, role: "reference", productionQuantity: null })),
+  ]));
+});
+
 test('active selected final blocks source demotion without changing classification', async () => {
   const f = await fixture(); const source = await upload(f, 'original'); const final = await upload(f, 'final');
   const [attachment] = await db.insert(schema.orderAttachments).values({

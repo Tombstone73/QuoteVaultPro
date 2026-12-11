@@ -3057,7 +3057,7 @@ export function registerPrepressQueueRoutes(
       .leftJoin(products, eq(products.id, orderLineItems.productId)).where(and(eq(orderLineItems.orderId, line.orderId), eq(orderLineItems.id, line.lineItemId))).limit(1);
     const route = gate.allowed ? await resolvePostPrepressProductionRoute({ executor: r, organizationId: org, productTypeId: product?.typeId, productTypeNameSnapshot: product?.name }) : null;
     const readiness = await loadPrepressArtworkSideReadiness(r, { organizationId: org, lineItemId: line.lineItemId });
-    const allocation = buildArtworkAllocationStatus({ lineQuantity: line.quantity, members: files.map(f => ({ id: f.fileId, role: 'final', productionQuantity: f.quantity, productionGroupId: f.group, fileName: f.fileName })) });
+    const allocation = buildArtworkAllocationStatus({ lineQuantity: line.quantity, members: files.map(f => ({ id: f.fileId, role: 'final', side: f.side, productionQuantity: f.quantity, productionGroupId: f.group, fileName: f.fileName })) });
     return { sessionId, status: session.status, line, files, route, artworkSidesReady: readiness?.complete ?? true, allocationReady: allocation.valid, nextState: gate.allowed ? 'ready_for_production' : 'awaiting_proof_approval' };
   }
   staffOperationsFor(app).register(defineStaffProtected({ id: 'prepress.completeSession', version: '1', description: 'Complete preparation with the current final files and route according to the proof gate.',

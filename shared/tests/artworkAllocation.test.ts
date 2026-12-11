@@ -14,6 +14,44 @@ describe("artwork allocation", () => {
     expect(result).toMatchObject({ allocatedTotal: 20, valid: true, issue: null });
   });
 
+  test("counts a single saved front/back pair once and excludes reference and inactive files", () => {
+    const result = buildArtworkAllocationStatus({ lineQuantity: 10, members: [
+      { id: "current-reference", role: "reference", side: "back", productionQuantity: 10 },
+      { id: "front", role: "artwork", side: "front", productionQuantity: 10, productionGroupId: null },
+      { id: "back", role: "artwork", side: "back", productionQuantity: 10, productionGroupId: null },
+      { id: "old-back", role: "artwork", side: "back", productionQuantity: 10, active: false },
+    ] });
+    expect(result).toMatchObject({ allocatedTotal: 10, valid: true, issue: null,
+      groups: [{ quantity: 10, memberIds: ["front", "back"] }] });
+  });
+
+  test("reports the missing back quantity even though the saved front quantity equals the line quantity", () => {
+    const result = buildArtworkAllocationStatus({ lineQuantity: 10, members: [
+      { id: "front", fileName: "Offset front.pdf", side: "front", productionQuantity: 10 },
+      { id: "back", fileName: "Offset back.pdf", side: "back", productionQuantity: null },
+    ] });
+    expect(result).toMatchObject({ allocatedTotal: 0, valid: false });
+    expect(result.issue).toContain("Set the production quantity for Offset back.pdf");
+  });
+
+  test("blocks a mismatched paired quantity even when the individual totals add up to the required quantity", () => {
+    const result = buildArtworkAllocationStatus({ lineQuantity: 10, members: [
+      { id: "front", fileName: "Offset front.pdf", side: "front", productionQuantity: 4 },
+      { id: "back", fileName: "Offset back.pdf", side: "back", productionQuantity: 6 },
+    ] });
+    expect(result).toMatchObject({ allocatedTotal: 0, valid: false });
+    expect(result.issue).toContain("Offset front.pdf and Offset back.pdf");
+  });
+
+  test("reports conflicting explicit groups for the selected pair even when their totals add up", () => {
+    const result = buildArtworkAllocationStatus({ lineQuantity: 10, members: [
+      { id: "front", fileName: "Offset front.pdf", side: "front", productionQuantity: 4, productionGroupId: "group-a" },
+      { id: "back", fileName: "Offset back.pdf", side: "back", productionQuantity: 6, productionGroupId: "group-b" },
+    ] });
+    expect(result).toMatchObject({ allocatedTotal: 0, valid: false });
+    expect(result.issue).toContain("Group Offset front.pdf and Offset back.pdf");
+  });
+
   test("does not double count front and back in one explicit production group", () => {
     const result = buildArtworkAllocationStatus({ lineQuantity: 20, members: [
       { id: "english-front", side: "front", productionGroupId: "english", productionQuantity: 12 },

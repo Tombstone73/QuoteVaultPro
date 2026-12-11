@@ -5,6 +5,7 @@
  */
 export type ArtworkAllocationMember = {
   id: string;
+  fileName?: string | null;
   role?: string | null;
   side?: string | null;
   productionQuantity?: number | null;
@@ -31,6 +32,7 @@ export type ArtworkOutputSet = {
   explicit: boolean;
   quantity: number | null;
   memberIds: string[];
+  problem?: { kind: "missing_quantity" | "quantity_mismatch" | "group_mismatch"; memberIds: string[] };
 };
 
 const productionRoles = new Set(["artwork", "output", "final"]);
@@ -41,22 +43,65 @@ function finiteInteger(value: unknown): number | null {
   return Number.isInteger(numeric) && numeric > 0 ? numeric : null;
 }
 
+export function isProductionArtworkAllocationMember(member: Pick<ArtworkAllocationMember, "active" | "role">): boolean {
+  return member.active !== false && productionRoles.has(String(member.role ?? "artwork").toLowerCase());
+}
+
 export function buildArtworkOutputSets(members: ArtworkAllocationMember[]): ArtworkOutputSet[] {
-  const grouped = new Map<string, ArtworkOutputSet>();
-  for (const member of members) {
-    if (member.active === false || !productionRoles.has(String(member.role ?? "artwork").toLowerCase())) continue;
-    const explicitId = member.productionGroupId?.trim() || null;
-    const id = explicitId ?? member.id;
-    const quantity = member.productionQuantity == null ? null : finiteInteger(member.productionQuantity);
-    const current = grouped.get(id);
-    if (!current) {
-      grouped.set(id, { id, explicit: Boolean(explicitId), quantity, memberIds: [member.id] });
-      continue;
+  const active = members.filter(isProductionArtworkAllocationMember);
+  const front = active.find(member => member.side === "front");
+  const back = active.find(member => member.side === "back");
+  const groupId = (member: ArtworkAllocationMember) => member.productionGroupId?.trim() || null;
+
+  // Two explicitly selected sides are one finished output. With more active
+  // files, require an explicit set to establish which layers belong together.
+  if (active.length === 2 && front && back && front.id !== back.id) {
+    const frontGroup = groupId(front);
+    if (frontGroup !== groupId(back)) {
+      const memberIds = [front.id, back.id];
+      return [{ id: front.id, explicit: false, quantity: null, memberIds, problem: { kind: "group_mismatch", memberIds } }];
     }
-    current.memberIds.push(member.id);
-    if (current.quantity !== quantity) current.quantity = null;
+    return [buildOutputSet(frontGroup ?? front.id, Boolean(frontGroup), [front, back])];
   }
-  return Array.from(grouped.values());
+
+  const grouped = new Map<string, { explicit: boolean; files: ArtworkAllocationMember[] }>();
+  for (const member of active) {
+    const explicitId = groupId(member);
+    const id = explicitId ?? member.id;
+    const current = grouped.get(id);
+    if (current) current.files.push(member);
+    else grouped.set(id, { explicit: Boolean(explicitId), files: [member] });
+  }
+  return Array.from(grouped, ([id, { explicit, files }]) => buildOutputSet(id, explicit, files));
+}
+
+function buildOutputSet(id: string, explicit: boolean, files: ArtworkAllocationMember[]): ArtworkOutputSet {
+  const memberIds = files.map(file => file.id);
+  const quantities = files.map(file => finiteInteger(file.productionQuantity));
+  const missing = memberIds.filter((_, index) => quantities[index] == null);
+  if (missing.length) return { id, explicit, quantity: null, memberIds, problem: { kind: "missing_quantity", memberIds: missing } };
+  const quantity = quantities[0];
+  if (quantities.some(value => value !== quantity)) {
+    return { id, explicit, quantity: null, memberIds, problem: { kind: "quantity_mismatch", memberIds } };
+  }
+  return { id, explicit, quantity, memberIds };
+}
+
+function artworkAllocationIssue(sets: ArtworkOutputSet[], members: ArtworkAllocationMember[]): string {
+  const byId = new Map(members.map(member => [member.id, member]));
+  const details = sets.flatMap(set => {
+    if (!set.problem) return [];
+    const names = set.problem.memberIds.map(id => {
+      const member = byId.get(id);
+      return member?.fileName?.trim() || (member?.side === "front" ? "Front artwork" : member?.side === "back" ? "Back artwork" : null);
+    });
+    if (names.some(name => !name)) return [];
+    const files = names.join(" and ");
+    if (set.problem.kind === "missing_quantity") return ["Set the production quantity for " + files + "."];
+    if (set.problem.kind === "group_mismatch") return ["Group " + files + " in the same Artwork Set."];
+    return ["Enter matching production quantities for " + files + "."];
+  });
+  return details.join(" ") || "Production artwork is present but one or more allocations are missing or inconsistent within an output group.";
 }
 
 export function buildArtworkAllocationStatus(args: {
@@ -73,7 +118,7 @@ export function buildArtworkAllocationStatus(args: {
   const hasMissing = outputSets.some((group) => group.quantity == null);
   const allocatedTotal = groups.reduce((sum, group) => sum + group.quantity, 0);
   let issue: string | null = null;
-  if (hasMissing) issue = "Production artwork is present but one or more allocations are missing or inconsistent within an output group.";
+  if (hasMissing) issue = artworkAllocationIssue(outputSets, args.members);
   else if (requiredQuantity == null) issue = "Line-item quantity must be a positive whole number before artwork allocation can be validated.";
   else if (allocatedTotal < requiredQuantity) issue = `Allocated ${allocatedTotal} of ${requiredQuantity}. Assign ${requiredQuantity - allocatedTotal} more before production.`;
   else if (allocatedTotal > requiredQuantity) issue = `Allocated ${allocatedTotal} of ${requiredQuantity}. Reduce artwork allocation before production.`;

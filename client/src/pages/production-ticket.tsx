@@ -241,6 +241,7 @@ export default function ProductionTicketPage() {
   const ticketArtworkSets = buildArtworkOutputSets(ticketArtwork.map((art) => ({
     id: art.id,
     role: "final",
+    side: art.side,
     productionQuantity: art.productionQuantity,
     productionGroupId: art.productionGroupId,
   }))).map((set) => ({

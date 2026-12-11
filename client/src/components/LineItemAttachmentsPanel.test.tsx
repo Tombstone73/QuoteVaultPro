@@ -432,7 +432,89 @@ describe("LineItemAttachmentsPanel artwork controls", () => {
     expect(sameArtwork).not.toContain("Back artwork not assigned");
   });
 
-  test("shows defaulted production allocation quantities and excludes proof rows from the summary", () => {
+  test.each([null, 10])("reflects the saved back quantity %s in the manager and collapsed warning", (backQuantity) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const filesPath = "/api/orders/order-1/line-items/line-1/files";
+    const file = { source: "attachment", mimeType: "application/pdf", createdAt: "2026-12-11T00:00:00.000Z", productionGroupId: null };
+    client.setQueryData([filesPath], [
+      { ...file, id: "front", fileName: "Offset front.pdf", role: "artwork", side: "front", productionQuantity: 10 },
+      { ...file, id: "back", fileName: "Offset back.pdf", role: "artwork", side: "back", productionQuantity: backQuantity },
+      ...["cut", "dieline", "original"].map(id => ({ ...file, id, fileName: id + ".pdf", role: "reference", side: "na", productionQuantity: null })),
+    ]);
+    const render = (defaultExpanded: boolean) => {
+      const wrapper = document.createElement("div");
+      wrapper.innerHTML = renderToStaticMarkup(<QueryClientProvider client={client}>
+        <LineItemAttachmentsPanel quoteId={null} parentType="order" orderId="order-1" lineItemId="line-1"
+          defaultExpanded={defaultExpanded} orderWorkspace doubleSided lineQuantity={10} />
+      </QueryClientProvider>);
+      return wrapper;
+    };
+    const expanded = render(true);
+    const collapsed = render(false);
+    const quantity = (name: string) => expanded.querySelector<HTMLInputElement>('input[aria-label="Production quantity for ' + name + '"]')?.value;
+    expect(quantity("Offset front.pdf")).toBe("10");
+    expect(quantity("Offset back.pdf")).toBe(backQuantity == null ? "" : "10");
+    expect(quantity("cut.pdf")).toBeUndefined();
+    expect(expanded.querySelector<HTMLSelectElement>('[data-testid="order-front-artwork-select"]')?.value).toBe("front");
+    expect(expanded.querySelector<HTMLSelectElement>('[data-testid="order-back-artwork-select"]')?.value).toBe("back");
+    if (backQuantity == null) {
+      expect(expanded.textContent).toContain("Assigned 0 of 10");
+      expect(expanded.textContent).toContain("Set the production quantity for Offset back.pdf");
+      expect(collapsed.textContent).toContain("Set the production quantity for Offset back.pdf");
+    } else {
+      expect(expanded.textContent).not.toContain("Assigned 20 of 10");
+      expect(expanded.textContent).not.toContain("Set the production quantity");
+      expect(collapsed.textContent).not.toContain("Artwork allocation needs attention");
+    }
+  });
+
+  test("an untouched blank quantity does not save a fallback, and saving the Back quantity clears the warning", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const filesPath = "/api/orders/order-1/line-items/line-1/files";
+    const front = { id: "front", fileName: "Offset front.pdf", role: "artwork", side: "front", productionQuantity: 10 };
+    let back = { id: "back", fileName: "Offset back.pdf", role: "artwork", side: "back", productionQuantity: null as number | null };
+    client.setQueryData([filesPath], [front, back]);
+    client.setQueryData(["/api/system/status"], { thumbnailsEnabled: true });
+    const save = jest.fn();
+    const beforeFetch = globalThis.fetch;
+    globalThis.fetch = jest.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith("/back/artwork-allocation")) {
+        const patch = JSON.parse(String(init?.body));
+        save(patch);
+        back = { ...back, productionQuantity: patch.productionQuantity };
+        return { ok: true, json: async () => ({ data: back }) };
+      }
+      return { ok: true, json: async () => ({ data: [front, back], assets: [] }) };
+    }) as unknown as typeof fetch;
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}>
+        <LineItemAttachmentsPanel quoteId={null} parentType="order" orderId="order-1" lineItemId="line-1"
+          defaultExpanded orderWorkspace doubleSided lineQuantity={10} />
+      </QueryClientProvider>));
+      const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Production quantity for Offset back.pdf"]')!;
+      expect(input().value).toBe("");
+      await act(async () => input().dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+      expect(save).not.toHaveBeenCalled();
+      await act(async () => {
+        input().value = "10";
+        input().dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      });
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(save).toHaveBeenCalledWith({ role: "artwork", productionQuantity: 10, productionGroupId: null });
+      expect(input().value).toBe("10");
+      expect(host.querySelector('[data-testid="artwork-allocation-summary"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      globalThis.fetch = beforeFetch;
+    }
+  });
+
+  test("shows saved production allocation quantities and excludes proof rows from the summary", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(["/api/orders/order-1/line-items/line-1/files"], [
       {
@@ -477,12 +559,12 @@ describe("LineItemAttachmentsPanel artwork controls", () => {
           orderId="order-1"
           lineItemId="line-1"
           defaultExpanded
-          lineQuantity={2}
+          lineQuantity={1}
         />
       </QueryClientProvider>,
     );
 
-    expect(html).not.toContain("Assigned 2 of 2");
+    expect(html).not.toContain("Assigned 1 of 1");
     expect(html).toContain('value="1"');
     expect(html).not.toContain("Assigned 3 of 2");
   });

@@ -26,7 +26,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Checkbox } from "@/components/ui/checkbox";
 import { assignOrderLineItemArtworkSide } from "@/lib/attachments/orderArtworkSideAssignment";
-import { buildArtworkAllocationStatus, buildArtworkOutputSets } from "@shared/artworkAllocation";
+import { buildArtworkAllocationStatus, buildArtworkOutputSets, isProductionArtworkAllocationMember } from "@shared/artworkAllocation";
 import { ArtworkPdfDimensions } from "@/components/artwork/ArtworkPdfDimensions";
 
 const LOCAL_ORIGINAL_NOT_PRESENT = "local_original_not_present";
@@ -88,6 +88,7 @@ type LineItemAttachment = {
   productionQuantity?: number | null;
   productionGroupId?: string | null;
   productionRole?: 'artwork' | 'reference' | null;
+  active?: boolean;
 };
 
 interface LineItemAttachmentsPanelProps {
@@ -295,39 +296,35 @@ export function LineItemAttachmentsPanel({
   });
 
   const fileCount = attachments.length + pendingOrderAttachments.length;
-  const isProductionAllocationRow = (file: LineItemAttachment) => {
-    const role = String(file.productionRole ?? file.role ?? "artwork").toLowerCase();
-    return role === "artwork" || role === "output" || role === "final";
-  };
-  const productionRows = attachments.filter(isProductionAllocationRow);
-  const allocationStatus = useMemo(() => buildArtworkAllocationStatus({
-    lineQuantity,
-    members: productionRows,
-  }), [lineQuantity, productionRows]);
-  const stagedAllocationStatus = useMemo(() => buildArtworkAllocationStatus({
-    lineQuantity,
-    members: pendingOrderAttachments.map((file) => ({
-      id: file.uploadId,
-      role: file.role ?? "artwork",
-      productionQuantity: file.productionQuantity ?? null,
-      productionGroupId: file.productionGroupId ?? null,
-    })),
-  }), [lineQuantity, pendingOrderAttachments]);
-  const artworkSets = useMemo(() => buildArtworkOutputSets(productionRows), [productionRows]);
-  const stagedArtworkSets = useMemo(() => buildArtworkOutputSets(pendingOrderAttachments.map((file) => ({
+  const artworkRole = (file: LineItemAttachment) => parentType === "quote"
+    ? file.productionRole ?? file.role : file.role ?? file.productionRole;
+  const productionRows = attachments.filter(file => isProductionArtworkAllocationMember({ role: artworkRole(file), active: file.active }));
+  const savedArtworkMembers = productionRows.map(file => ({
+    id: file.id,
+    fileName: file.displayFilename || getAttachmentDisplayName(file),
+    role: artworkRole(file),
+    active: file.active,
+    side: file.side,
+    productionQuantity: file.productionQuantity ?? null,
+    productionGroupId: file.productionGroupId ?? null,
+  }));
+  const stagedArtworkMembers = pendingOrderAttachments.map(file => ({
     id: file.uploadId,
+    fileName: file.fileName,
     role: file.role ?? "artwork",
     productionQuantity: file.productionQuantity ?? null,
     productionGroupId: file.productionGroupId ?? null,
-  }))), [pendingOrderAttachments]);
+  }));
+  const allocationStatus = buildArtworkAllocationStatus({ lineQuantity, members: savedArtworkMembers });
+  const stagedAllocationStatus = buildArtworkAllocationStatus({ lineQuantity, members: stagedArtworkMembers });
+  const artworkSets = buildArtworkOutputSets(savedArtworkMembers);
+  const stagedArtworkSets = buildArtworkOutputSets(stagedArtworkMembers);
   const displayedArtworkSets = parentType === "order" && orderId ? artworkSets : stagedArtworkSets;
-  const displayedArtworkMembers: Array<{ id: string; fileName: string; productionGroupId?: string | null }> = parentType === "order" && orderId
-    ? productionRows.map((file) => ({ id: file.id, fileName: file.displayFilename || getAttachmentDisplayName(file), productionGroupId: file.productionGroupId ?? null }))
-    : pendingOrderAttachments
-      .filter((file) => file.role !== "reference")
-      .map((file) => ({ id: file.uploadId, fileName: file.fileName, productionGroupId: file.productionGroupId ?? null }));
-  const hasComplexArtworkSets = displayedArtworkSets.some((set) => set.explicit || set.memberIds.length > 1);
-  const canCreateArtworkSet = displayedArtworkMembers.filter((member) => !member.productionGroupId?.trim()).length >= 2;
+  const displayedArtworkMembers = parentType === "order" && orderId
+    ? savedArtworkMembers : stagedArtworkMembers.filter(isProductionArtworkAllocationMember);
+  const regroupableIds = new Set(displayedArtworkSets.flatMap(set => set.problem?.kind === "group_mismatch" ? set.memberIds : []));
+  const hasComplexArtworkSets = displayedArtworkSets.some(set => set.explicit);
+  const canCreateArtworkSet = displayedArtworkMembers.filter(member => !member.productionGroupId?.trim() || regroupableIds.has(member.id)).length >= 2;
   const primaryProductionAttachment = productionRows[0] ?? null;
   const primaryAttachment = primaryProductionAttachment ?? attachments[0] ?? null;
   const primaryArtworkName = primaryAttachment
@@ -336,9 +333,7 @@ export function LineItemAttachmentsPanel({
   const primaryArtworkThumbnailUrl = primaryAttachment && !isEpsArtwork(primaryAttachment.fileName, primaryAttachment.mimeType)
     ? getThumbSrc(primaryAttachment)
     : null;
-  // Asset-only uploads are assignable too. The backend materializes their
-  // order_attachment link when the first explicit side is saved.
-  const artworkAttachments = attachments;
+  const artworkAttachments = productionRows;
   const frontArtwork = artworkAttachments.find((file) => file.side === 'front') ?? null;
   const backArtwork = artworkAttachments.find((file) => file.side === 'back') ?? null;
   const sharedArtwork = artworkAttachments.find((file) => file.side === 'both') ?? null;
@@ -398,8 +393,10 @@ export function LineItemAttachmentsPanel({
       ]);
       const refreshed = queryClient.getQueryData<LineItemAttachment[]>([filesApiPath]);
       const refreshedFile = refreshed?.find((item) => item.id === file.id || (!!file.fileRecordId && item.fileRecordId === file.fileRecordId));
-      if (!refreshedFile || (refreshedFile.role ?? refreshedFile.productionRole) !== patch.role) {
-        throw new Error('Artwork saved, but the refreshed view did not confirm the new classification. Please reload before continuing.');
+      if (!refreshedFile || artworkRole(refreshedFile) !== patch.role ||
+        (refreshedFile.productionQuantity ?? null) !== patch.productionQuantity ||
+        (refreshedFile.productionGroupId ?? null) !== (patch.productionGroupId ?? null)) {
+        throw new Error('Artwork saved, but the refreshed view did not confirm the saved allocation. Please reload before continuing.');
       }
       setArtworkRoleDrafts((drafts) => { const next = { ...drafts }; delete next[file.id]; return next; });
       setArtworkRoleStatuses((statuses) => ({ ...statuses, [file.id]: 'saved' }));
@@ -1105,7 +1102,7 @@ export function LineItemAttachmentsPanel({
               <div className="break-words text-sm font-semibold leading-snug [overflow-wrap:anywhere]">{primaryArtworkName}</div>
               <div className="text-xs text-muted-foreground">{primaryAttachment.fileName.split(".").pop()?.toUpperCase()}{primaryAttachment.fileSize ? ` · ${(primaryAttachment.fileSize / 1024 / 1024).toFixed(1)} MB` : ""}{fileCount > 1 ? ` · ${fileCount} files` : ""}</div>
               {fileCount === 1 ? <label className="grid min-w-0 grid-cols-1 gap-1 text-xs text-muted-foreground sm:grid-cols-[auto_minmax(0,1fr)] sm:items-center sm:gap-2">Role
-                <select className="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-sm text-foreground" aria-label={`Artwork role for ${primaryArtworkName}`} disabled={artworkRoleStatuses[primaryAttachment.id] === 'saving'} value={artworkRoleDrafts[primaryAttachment.id] ?? ((primaryAttachment.role ?? primaryAttachment.productionRole) === "reference" ? "reference" : "artwork")} onChange={(event) => void updateArtworkAllocation(primaryAttachment, { role: event.target.value as "artwork" | "reference", productionQuantity: event.target.value === "reference" ? null : primaryAttachment.productionQuantity ?? null, productionGroupId: event.target.value === "reference" ? null : primaryAttachment.productionGroupId ?? null })}>
+                <select className="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-sm text-foreground" aria-label={`Artwork role for ${primaryArtworkName}`} disabled={artworkRoleStatuses[primaryAttachment.id] === 'saving'} value={artworkRoleDrafts[primaryAttachment.id] ?? (artworkRole(primaryAttachment) === "reference" ? "reference" : "artwork")} onChange={(event) => void updateArtworkAllocation(primaryAttachment, { role: event.target.value as "artwork" | "reference", productionQuantity: event.target.value === "reference" ? null : primaryAttachment.productionQuantity ?? null, productionGroupId: event.target.value === "reference" ? null : primaryAttachment.productionGroupId ?? null })}>
                   <option value="artwork">Production</option><option value="reference">Reference</option>
                 </select>
                 {artworkRoleStatuses[primaryAttachment.id] && <span role="status" className="text-xs text-muted-foreground">{artworkRoleStatuses[primaryAttachment.id] === 'saving' ? 'Saving…' : artworkRoleStatuses[primaryAttachment.id] === 'saved' ? 'Saved' : 'Save failed — retry or restore selection'}</span>}
@@ -1203,9 +1200,7 @@ export function LineItemAttachmentsPanel({
             <div className="mt-2 text-xs" data-testid="artwork-allocation-summary" aria-live="polite">
               <div className="font-medium">Assigned {allocationStatus.allocatedTotal} of {allocationStatus.requiredQuantity}</div>
               <div className="text-muted-foreground">
-                {allocationStatus.allocatedTotal < allocationStatus.requiredQuantity
-                  ? `${allocationStatus.requiredQuantity - allocationStatus.allocatedTotal} pieces still need an artwork quantity`
-                  : allocationStatus.issue}
+                {allocationStatus.issue}
               </div>
             </div>
           )}
@@ -1218,22 +1213,14 @@ export function LineItemAttachmentsPanel({
               <div className="font-medium">Artwork Sets</div>
               <p className="mt-0.5 text-muted-foreground">Each set is one finished output. All files in a set are required layers; Qty is counted once per set.</p>
               <div className="mt-2 space-y-1.5">
-                {displayedArtworkSets.filter((set) => set.explicit || set.memberIds.length > 1).map((set, index) => {
+                {displayedArtworkSets.filter(set => set.explicit).map((set, index) => {
                   const members = set.memberIds.map((id) => displayedArtworkMembers.find((member) => member.id === id)).filter(Boolean) as Array<{ id: string; fileName: string }>;
                   const quantity = set.quantity ?? "";
                   const saveQuantity = (raw: string) => {
                     const nextQuantity = Number(raw);
                     if (!Number.isInteger(nextQuantity) || nextQuantity <= 0) return;
-                    if (orderId) {
-                      if (set.explicit) {
-                        void updateSavedArtworkSetQuantity(set.id, nextQuantity);
-                      } else {
-                        const file = productionRows.find((candidate) => candidate.id === set.memberIds[0]);
-                        if (file) void updateArtworkAllocation(file, { role: "artwork", productionQuantity: nextQuantity, productionGroupId: null });
-                      }
-                    } else {
-                      updateStagedArtworkSetQuantity(set.memberIds, nextQuantity, set.explicit ? set.id : null);
-                    }
+                    if (orderId) void updateSavedArtworkSetQuantity(set.id, nextQuantity);
+                    else updateStagedArtworkSetQuantity(set.memberIds, nextQuantity, set.id);
                   };
                   return (
                     <div key={set.id} className="flex flex-wrap items-center gap-2 rounded border border-border/60 bg-background/60 px-2 py-1.5">
@@ -1280,7 +1267,7 @@ export function LineItemAttachmentsPanel({
                   <Button type="button" size="sm" variant="outline" disabled={selectedArtworkIds.length < 2 || artworkSetPending} onClick={() => void createArtworkSetFromSelection()}>
                     Group selected as same finished output
                   </Button>
-                  <span className="text-[11px] text-muted-foreground">Select ungrouped files below, then give the set one finished-piece quantity.</span>
+                  <span className="text-[11px] text-muted-foreground">{regroupableIds.size ? "Select the front and back files below to put them in one set." : "Select ungrouped files below, then give the set one finished-piece quantity."}</span>
                 </div>
               )}
               </div>
@@ -1432,9 +1419,7 @@ export function LineItemAttachmentsPanel({
                   <div className="text-muted-foreground">
                     {stagedAllocationStatus.valid
                       ? "Remaining 0"
-                      : stagedAllocationStatus.allocatedTotal < stagedAllocationStatus.requiredQuantity
-                        ? `Remaining ${stagedAllocationStatus.requiredQuantity - stagedAllocationStatus.allocatedTotal}`
-                        : stagedAllocationStatus.issue}
+                      : stagedAllocationStatus.issue}
                   </div>
                 </div>
               )}
@@ -1592,7 +1577,7 @@ export function LineItemAttachmentsPanel({
                             className="h-7 rounded border bg-background px-1 text-[10px]"
                             aria-label={`Artwork role for ${fileName}`}
                             disabled={artworkRoleStatuses[file.id] === 'saving'}
-                            value={artworkRoleDrafts[file.id] ?? ((file.role ?? file.productionRole) === 'reference' ? 'reference' : 'artwork')}
+                            value={artworkRoleDrafts[file.id] ?? (artworkRole(file) === 'reference' ? 'reference' : 'artwork')}
                             onChange={(event) => void updateArtworkAllocation(file, {
                               role: event.target.value as 'artwork' | 'reference',
                               productionQuantity: event.target.value === 'reference' ? null : file.productionQuantity ?? null,
@@ -1604,30 +1589,25 @@ export function LineItemAttachmentsPanel({
                           </select>
                           {artworkRoleStatuses[file.id] && <span role="status" className="text-[10px] text-muted-foreground">{artworkRoleStatuses[file.id] === 'saving' ? 'Saving…' : artworkRoleStatuses[file.id] === 'saved' ? 'Saved' : 'Save failed — retry or restore selection'}</span>}
                           {artworkRoleStatuses[file.id] === 'failed' && <button type="button" className="text-[10px] underline" onClick={() => void updateArtworkAllocation(file, { role: artworkRoleDrafts[file.id] ?? 'artwork', productionQuantity: artworkRoleDrafts[file.id] === 'reference' ? null : file.productionQuantity ?? null, productionGroupId: artworkRoleDrafts[file.id] === 'reference' ? null : file.productionGroupId ?? null })}>Retry</button>}
-                          {(artworkRoleDrafts[file.id] ?? file.role ?? file.productionRole) !== 'reference' && (parentType === "order" ? (
+                          {(artworkRoleDrafts[file.id] ?? artworkRole(file) ?? 'artwork') !== 'reference' && (parentType === "order" ? (
                             !file.productionGroupId?.trim() ? (
                               <div className="flex items-center gap-1">
                                 <input
                                   className="h-7 w-14 rounded border bg-background px-1 text-[10px]"
                                   type="number" min="1" step="1" inputMode="numeric"
                                   aria-label={`Production quantity for ${fileName}`}
-                                  defaultValue={file.productionQuantity ?? lineQuantity ?? ''}
+                                  key={file.productionQuantity ?? "unassigned"}
+                                  defaultValue={file.productionQuantity ?? ''}
                                   placeholder="Qty"
                                   onBlur={(event) => {
                                     const value = event.currentTarget.value.trim();
-                                    void updateArtworkAllocation(file, { role: 'artwork', productionQuantity: value ? Number(value) : null, productionGroupId: null });
+                                    const quantity = value ? Number(value) : null;
+                                    if (quantity !== (file.productionQuantity ?? null)) {
+                                      void updateArtworkAllocation(file, { role: 'artwork', productionQuantity: quantity, productionGroupId: null });
+                                    }
                                   }}
                                 />
-                                {attachments.length > 1 && (
-                                  <label className="flex items-center gap-1 text-[10px] text-muted-foreground">
-                                    <Checkbox
-                                      checked={selectedArtworkIds.includes(file.id)}
-                                      onCheckedChange={(checked) => toggleArtworkSetSelection(file.id, checked === true)}
-                                      aria-label={`Select ${fileName} for an Artwork Set`}
-                                    />
-                                    Set
-                                  </label>
-                                )}
+
                               </div>
                             ) : <span className="text-[10px] text-muted-foreground">Set layer</span>
                           ) : (
@@ -1643,6 +1623,15 @@ export function LineItemAttachmentsPanel({
                               }}
                             />
                           ))}
+                          {parentType === "order" && canCreateArtworkSet && displayedArtworkMembers.some(member => member.id === file.id)
+                            && (!file.productionGroupId?.trim() || regroupableIds.has(file.id)) && (
+                            <label className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                              <Checkbox checked={selectedArtworkIds.includes(file.id)}
+                                onCheckedChange={checked => toggleArtworkSetSelection(file.id, checked === true)}
+                                aria-label={`Select ${fileName} for an Artwork Set`} />
+                              Set
+                            </label>
+                          )}
                         </div>
                       )}
                       <div className={cn("flex gap-0.5 shrink-0", orderWorkspace && "col-start-2")} >
