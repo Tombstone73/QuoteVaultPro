@@ -1,14 +1,20 @@
 export type NavigationGuardTarget = string | number;
 export type NavigationGuardFn = (targetPath: string) => string | boolean;
 
-export type NavigationGuardEntry = {
+export type DeparturePrompt = {
+  message: string;
+  stayLabel: string;
+  leaveLabel: string;
+  saveLabel: string;
+};
+export type NavigationGuardOptions = { save?: () => Promise<void>; departure?: DeparturePrompt };
+export type NavigationGuardScope = NavigationGuardOptions & { workspaceId?: string; isWorkspaceActive?: () => boolean };
+
+export type NavigationGuardEntry = NavigationGuardScope & {
   id: number;
   label: string;
   guard: NavigationGuardFn;
   shouldBlock: () => boolean;
-  workspaceId?: string;
-  isWorkspaceActive?: () => boolean;
-  save?: () => Promise<void>;
 };
 
 export type NavigationGuardEntryDiagnostic = {
@@ -70,7 +76,7 @@ export function createNavigationGuardRegistry() {
   const notifyGuardChanged = () => listeners.forEach(listener => listener());
   const subscribeGuards = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
 
-  function registerGuard(guard: NavigationGuardFn, shouldBlock: () => boolean, label = "anonymous", workspace?: { workspaceId?: string; isWorkspaceActive?: () => boolean; save?: () => Promise<void> }): () => void {
+  function registerGuard(guard: NavigationGuardFn, shouldBlock: () => boolean, label = "anonymous", workspace?: NavigationGuardScope): () => void {
     const entry: NavigationGuardEntry = {
       id: nextId,
       label,

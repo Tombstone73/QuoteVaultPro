@@ -1341,7 +1341,7 @@ export function ProductionSettings() {
           id="fulfillment-verification"
           title="Fulfillment Verification"
           summary={fulfillmentVerificationPolicy === "packing_completes_fulfillment" ? "Simple verified packing" : "Advanced separate packing"}
-          help="Both modes put eligible units in Box 1 for new single-order shipments. Advanced mode keeps separate verification and split allocation."
+          help="Choose verification, quantity defaults, and when a shipment is marked shipped."
         >
           <div className="space-y-2 rounded-titan-lg border border-titan-border-subtle p-4">
             <Label htmlFor="fulfillment-verification-policy">Fulfillment packing mode</Label>
@@ -1353,6 +1353,19 @@ export function ProductionSettings() {
               </SelectContent>
             </Select>
             <p className="text-titan-xs text-titan-text-muted">Additional boxes use the remaining eligible quantities. Saved manual allocations are preserved.</p>
+          </div>
+          <div className="space-y-3 rounded-titan-lg border border-titan-border-subtle p-4">
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" checked={preferences.fulfillment?.prefillPackageOne !== false} disabled={isOrgPreferencesLoading || isOrgPreferencesUpdating}
+                onChange={event => void updatePreferences({ ...preferences, fulfillment: { ...preferences.fulfillment, prefillPackageOne: event.target.checked } })} />
+              <span>Fill Package 1 with all available quantities when starting a shipment</span>
+            </label>
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" checked={preferences.fulfillment?.autoConfirmLabelPurchases === true} disabled={isOrgPreferencesLoading || isOrgPreferencesUpdating}
+                onChange={event => void updatePreferences({ ...preferences, fulfillment: { ...preferences.fulfillment, autoConfirmLabelPurchases: event.target.checked } })} />
+              <span>Mark packed shipments as shipped when a label is purchased</span>
+            </label>
+            <p className="text-titan-xs text-titan-text-muted">Applies to new live UPS purchases. For multiple boxes, confirm the label-to-box matches first. Carrier pickup is tracked separately.</p>
           </div>
         </ProductionSettingsSection>
 

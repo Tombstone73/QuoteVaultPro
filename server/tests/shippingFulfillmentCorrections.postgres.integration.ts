@@ -11,7 +11,7 @@ import type { FulfillmentProductionOverrideLine } from '@shared/fulfillmentProdu
 import { InventoryRepository } from '../storage/inventory.repo';
 import { FulfillmentDashboardRepo } from '../services/fulfillment/repository';
 const realConnection=await import('../services/ups/upsConnection');
-jest.unstable_mockModule('../services/ups/upsConnection',()=>({...realConnection,upsRateCredentials:async()=>({row:{mode:'live'},accountNumber:'SYNTHETIC',token:'synthetic-not-a-credential',baseUrl:'https://ups.invalid'})}));
+jest.unstable_mockModule('../services/ups/upsConnection',()=>({...realConnection,upsEnvironmentMode:()=> 'live',upsRateCredentials:async()=>({row:{mode:'live'},accountNumber:'SYNTHETIC',token:'synthetic-not-a-credential',baseUrl:'https://ups.invalid'})}));
 const { readShipmentUpsPayer } = await import('../services/ups/upsPayers');
 const realRates=await import('../services/ups/upsRates');
 // Only preflight carrier context is synthetic. The production override, UPS
@@ -33,10 +33,12 @@ const auth=(req:any,_res:any,next:any)=>{req.organizationId=req.headers['x-tenan
 const admin=(req:any,res:any,next:any)=>['admin','owner'].includes(req.orgRole)?next():res.status(403).json({message:'Admin or owner required'});
 beforeAll(async()=>{
  await db.insert(organizations).values([org,otherOrg].map(id=>({id,name:'Shipping workflow QA',slug:id,settings:{preferences:{proofing:{policy:'manual_requested_only' as const}}}})));
- await db.insert(users).values({id:actor,email:`${actor}@example.invalid`,role:'admin'});await db.insert(userOrganizations).values({userId:actor,organizationId:org,role:'admin'});
+ await db.insert(users).values({id:actor,email:`${actor}@example.invalid`,role:'admin'});await db.insert(userOrganizations).values([org, otherOrg].map(organizationId => ({userId:actor,organizationId,role:'admin' as const})));
  [{id:customer}]=await db.insert(customers).values({organizationId:org,companyName:'Synthetic fulfillment customer',creditLimit:'100000',creditLimitConfiguredAt:new Date()}).returning();
  [{id:product}]=await db.insert(products).values({organizationId:org,name:'QA physical product',description:'Isolated',requiresProductionJob:true,requiresProofApproval:false,isActive:true}).returning();
  await db.insert(stations).values(['roll','fulfillment','prepress'].map(key=>({id:randomUUID(),organizationId:org,key,name:key,active:true})));
+ await db.insert(orderStatusPills).values({ organizationId: org, key: 'complete', name: 'Complete',
+    stateScope: 'production_complete', lifecycleMapping: 'complete' }).onConflictDoNothing();
  await db.insert(productionStationSteps).values({organizationId:org,stationKey:'roll',key:'queued',label:'Queued',sortOrder:0,active:true,triggers:[{type:'on_complete_route',config:{stationKey:'fulfillment',stepKey:'fulfillment'}}]});
  await registerOrderRoutes(app,{isAuthenticated:auth,tenantContext:auth,isAdmin:admin,isAdminOrOwner:admin});registerFulfillmentRoutes(app,{isAuthenticated:auth,tenantContext:auth,requireOrgOwnerAdmin:admin});
 },120000);
@@ -865,27 +867,39 @@ test('override permissions, tenant boundaries and current canonical prerequisite
 });
 const gif=readFileSync('server/tests/fixtures/shipping-labels/portrait.gif');
 
-async function createRatedShipment(orderId: string) {
+async function createRatedShipment(orderId: string, packedQuantities?: number[]) {
   const [line] = await previewOverride(orderId);
   expect((await override(orderId, [overrideItem(line)])).status).toBe(200);
   const started = await startDraft(orderId);
   expect(started.status).toBe(200);
   const draft = started.body.data.shipment;
-  const [box] = await db.update(shipmentPackages).set({
-    upsPackagingType: '02', weightLbs: '1', dimLengthIn: '6', dimWidthIn: '4', dimHeightIn: '2',
-  }).where(eq(shipmentPackages.id, draft.packages[0].id)).returning();
+  const boxDetails = { upsPackagingType: '02' as const, weightLbs: '1', dimLengthIn: '6', dimWidthIn: '4', dimHeightIn: '2' };
+  const [box] = await db.update(shipmentPackages).set(boxDetails).where(eq(shipmentPackages.id, draft.packages[0].id)).returning();
+  const boxes = [box];
+  if (packedQuantities) {
+    for (let index = 1; index < packedQuantities.length; index += 1) {
+      const ordinal = index + 1;
+      const [extra] = await db.insert(shipmentPackages).values({ ...boxDetails, organizationId: org, shipmentId: draft.id,
+        ordinal, packageReference: draft.shipmentReference + '-P' + ordinal }).returning();
+      boxes.push(extra);
+    }
+    await db.delete(shipmentItems).where(eq(shipmentItems.shipmentId, draft.id));
+    const allocations = packedQuantities.flatMap((quantity, index) => quantity ? [{ organizationId: org, shipmentId: draft.id,
+      orderId, orderLineItemId: line.lineItemId, packageId: boxes[index].id, quantity }] : []);
+    if (allocations.length) await db.insert(shipmentItems).values(allocations);
+  }
   const [quote] = await db.insert(upsShipmentRateQuotes).values({
     organizationId: org, shipmentId: draft.id, environment: 'live',
     requestFingerprint: realRates.upsShippingFingerprint({
       origin: party, sender: party, destination: party, accountNumber: 'SYNTHETIC', shipDate: null,
       payer: await readShipmentUpsPayer(db, org, draft.id),
-      packages: [{ id: box.id, packagingType: '02', weightLbs: 1, lengthIn: 6, widthIn: 4, heightIn: 2 }],
+      packages: boxes.map(box => ({ id: box.id, packagingType: '02', weightLbs: 1, lengthIn: 6, widthIn: 4, heightIn: 2 })),
     }),
     rates: [{ optionId: '0', serviceCode: '03', serviceName: 'UPS Ground', currency: 'USD', total: '13.99',
       negotiated: true, estimatedArrival: null }],
     expiresAt: new Date(Date.now() + 60_000),
   }).returning();
-  return { shipmentId: draft.id as string, quote };
+  return { shipmentId: draft.id as string, quote, boxes };
 }
 
 async function newQuote(original: Awaited<ReturnType<typeof createRatedShipment>>['quote'], total = '13.99') {
@@ -900,13 +914,187 @@ async function newQuote(original: Awaited<ReturnType<typeof createRatedShipment>
 const buyLabel = (shipmentId: string, quoteId: string, customerCharge?: object) =>
   request(app).post(`/api/fulfillment/shipments/${shipmentId}/ups-labels/purchase`).send({ quoteId, optionId: '0', customerCharge });
 
-function mockedUpsLabel(tracking: string) {
+function mockedUpsLabel(tracking: string, trackingNumbers = [tracking]) {
   return Response.json({
     ShipmentResponse: { ShipmentResults: { ShipmentIdentificationNumber: tracking,
       ShipmentCharges: { TotalCharges: { MonetaryValue: '13.99', CurrencyCode: 'USD' } },
-      PackageResults: [{ TrackingNumber: tracking, ShippingLabel: { ImageFormat: { Code: 'GIF' }, GraphicImage: gif.toString('base64') } }] } },
+      PackageResults: trackingNumbers.map(number => ({ TrackingNumber: number, ShippingLabel: { ImageFormat: { Code: 'GIF' }, GraphicImage: gif.toString('base64') } })) } },
   });
 }
+
+const fakeTracking = () => '1ZQA' + randomUUID().replaceAll('-', '').slice(0, 14).toUpperCase();
+const staffTracking = (orderId: string) => request(app).get('/api/orders/' + orderId);
+const shipmentEvents = (shipmentId: string) => db.select().from(fulfillmentEvents)
+  .where(and(eq(fulfillmentEvents.organizationId, org), eq(fulfillmentEvents.entityId, shipmentId)));
+async function withLabelConfirmation(run: () => Promise<void>) {
+  const [original] = await db.select({ settings: organizations.settings }).from(organizations).where(eq(organizations.id, org));
+  await db.update(organizations).set({ settings: { ...original.settings, preferences: { ...original.settings?.preferences,
+    fulfillment: { autoConfirmLabelPurchases: true } } } }).where(eq(organizations.id, org));
+  try { await run(); }
+  finally { await db.update(organizations).set({ settings: original.settings }).where(eq(organizations.id, org)); }
+}
+
+test.each([10, 4])('live label confirmation dispatches exactly the packed %i from a ten-unit order', async quantity => {
+  await withLabelConfirmation(async () => {
+    const f = await fixture();
+    const { shipmentId, quote } = await createRatedShipment(f.order.id, [quantity]);
+    const tracking = fakeTracking();
+    const carrier = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(mockedUpsLabel(tracking));
+    try {
+      const post = () => buyLabel(shipmentId, quote.id);
+      const submitted = await Promise.all([post(), post()]);
+      const result = submitted.find(response => response.status === 201)!;
+      expect(result).toBeDefined();
+      expect(submitted.every(response => [201, 409].includes(response.status))).toBe(true);
+      expect(result.body.data).toMatchObject({ shipmentConfirmation: 'shipped', labels: [{ trackingNumber: tracking }] });
+      const retry = await buyLabel(shipmentId, quote.id);
+      expect(retry.status).toBe(201);
+      expect(retry.body.data).toMatchObject({ attemptId: result.body.data.attemptId, shipmentConfirmation: 'shipped' });
+      expect(carrier).toHaveBeenCalledTimes(1);
+      const detail = await readDraft(shipmentId);
+      expect(detail.body.data).toMatchObject({ status: 'SHIPPED', items: [{ quantity }], trackingPackages: [{ trackingNumber: tracking }] });
+      const order = await request(app).get('/api/fulfillment/orders/' + f.order.id);
+      expect(order.body.data).toMatchObject({ remainingQuantity: 10 - quantity, shippedQuantity: quantity });
+      const events = await shipmentEvents(shipmentId);
+      expect(events.filter(event => event.eventType === 'SHIPMENT_SHIPPED')).toMatchObject([{
+        actorUserId: actor, payloadJson: { confirmationSource: 'label_purchase', purchaseId: result.body.data.attemptId },
+      }]);
+      expect(events.filter(event => event.payloadJson?.action === 'ups_label_purchased')).toHaveLength(1);
+    } finally { carrier.mockRestore(); }
+  });
+});
+
+test('live multi-box label confirmation waits for complete packing before purchasing and verified label mapping before dispatch', async () => {
+  await withLabelConfirmation(async () => {
+    const empty = await fixture();
+    const invalid = await createRatedShipment(empty.order.id, [10, 0]);
+    const f = await fixture();
+    const { shipmentId, quote, boxes } = await createRatedShipment(f.order.id, [4, 6]);
+    const numbers = [fakeTracking(), fakeTracking()];
+    const carrier = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(mockedUpsLabel(numbers[0], numbers));
+    try {
+      const preflight = await buyLabel(invalid.shipmentId, invalid.quote.id);
+      expect(preflight.body.code).toBe('PACKAGE_TRACKING_REQUIRED');
+      expect(carrier).not.toHaveBeenCalled();
+      const purchase = await buyLabel(shipmentId, quote.id);
+      expect(purchase.status).toBe(201);
+      expect(purchase.body.data.shipmentConfirmation).toBe('mapping_required');
+      expect((await readDraft(shipmentId)).body.data.status).toBe('DRAFT');
+      const id = purchase.body.data.attemptId;
+      const history = await request(app).get('/api/fulfillment/shipments/' + shipmentId + '/ups-labels');
+      const labels = history.body.data.find((attempt: { id: string }) => attempt.id === id).labels;
+      const map = (assignments: object[]) => request(app).post('/api/fulfillment/shipments/' + shipmentId + '/ups-labels/' + id + '/map-packages')
+        .send({ assignments, operatorConfirmed: true });
+      const assignments = labels.map((label: { id: string }, index: number) => ({ labelId: label.id, packageId: boxes[index].id }));
+      expect((await map(assignments.slice(0, 1))).status).toBe(400);
+      expect((await readDraft(shipmentId)).body.data.status).toBe('DRAFT');
+      expect((await map(assignments)).status).toBe(200);
+      const detail = await readDraft(shipmentId);
+      expect(detail.body.data.status).toBe('SHIPPED');
+      expect(detail.body.data.trackingPackages.map((track: { trackingNumber: string }) => track.trackingNumber)).toEqual(numbers);
+      expect(carrier).toHaveBeenCalledTimes(1);
+    } finally { carrier.mockRestore(); }
+  });
+});
+
+test('paid label survives a failed shipment transition and recovery uses the saved label', async () => {
+  await withLabelConfirmation(async () => {
+    const f = await fixture();
+    const { shipmentId, quote } = await createRatedShipment(f.order.id);
+    const tracking = fakeTracking();
+    const carrier = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(mockedUpsLabel(tracking));
+    let failed: Awaited<ReturnType<typeof buyLabel>> | undefined;
+    try {
+      await pool.query("create function qa_block_auto_confirmation() returns trigger language plpgsql as $$ begin if NEW.id = '" + shipmentId +
+        "' and NEW.status = 'SHIPPED' then raise exception 'Synthetic dispatch storage failure'; end if; return NEW; end; $$");
+      await pool.query('create trigger qa_block_auto_confirmation before update on shipments for each row execute function qa_block_auto_confirmation()');
+      try {
+        failed = await buyLabel(shipmentId, quote.id);
+        expect(failed.status).toBe(201);
+        expect(failed.body.data.shipmentConfirmation).toBe('needs_confirmation');
+        expect((await readDraft(shipmentId)).body.data).toMatchObject({ status: 'DRAFT', trackingNumber: tracking });
+        expect((await staffTracking(f.order.id)).body.shipmentTracking).toMatchObject({ trackingPackages: [], staffShipments: [{
+          id: shipmentId, labelState: 'needs_confirmation', packedQuantity: 10, tracking: [{ number: tracking, source: 'purchased' }],
+        }] });
+        expect((await buyLabel(shipmentId, quote.id)).body.data.attemptId).toBe(failed.body.data.attemptId);
+      } finally {
+        await pool.query('drop trigger qa_block_auto_confirmation on shipments');
+        await pool.query('drop function qa_block_auto_confirmation()');
+      }
+      await request(app).post('/api/fulfillment/shipments/' + shipmentId + '/mark-shipped').expect(200);
+      expect((await readDraft(shipmentId)).body.data.status).toBe('SHIPPED');
+      await request(app).post('/api/fulfillment/shipments/' + shipmentId + '/mark-shipped').expect(400);
+      expect((await shipmentEvents(shipmentId)).filter(event => event.eventType === 'SHIPMENT_SHIPPED')).toHaveLength(1);
+      expect(carrier).toHaveBeenCalledTimes(1);
+    } finally { carrier.mockRestore(); }
+  });
+});
+
+test('a paid label is retained when staff permission changes before automatic shipment confirmation', async () => {
+  await withLabelConfirmation(async () => {
+    const f = await fixture();
+    const { shipmentId, quote } = await createRatedShipment(f.order.id);
+    const membership = and(eq(userOrganizations.userId, actor), eq(userOrganizations.organizationId, org));
+    const tracking = fakeTracking();
+    const carrier = jest.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+      await db.update(userOrganizations).set({ isActive: false }).where(membership);
+      return mockedUpsLabel(tracking);
+    });
+    try {
+      const purchase = await buyLabel(shipmentId, quote.id);
+      expect(purchase.body.data).toMatchObject({ shipmentConfirmation: 'needs_confirmation', labels: [{ trackingNumber: tracking }] });
+      const [draft] = await db.select().from(shipments).where(eq(shipments.id, shipmentId));
+      expect(draft).toMatchObject({ status: 'DRAFT', trackingNumber: tracking });
+      expect(carrier).toHaveBeenCalledTimes(1);
+    } finally {
+      carrier.mockRestore();
+      await db.update(userOrganizations).set({ isActive: true }).where(membership);
+    }
+  });
+});
+
+test('intentional Package 1 prefill respects other drafts and can be disabled per tenant', async () => {
+  const f = await fixture();
+  await createRatedShipment(f.order.id, [4]);
+  const second = await startDraft(f.order.id).expect(200);
+  expect(second.body.data.shipment).toMatchObject({ packages: [{ ordinal: 1 }], items: [{ quantity: 6 }] });
+  const other = await fixture();
+  const [original] = await db.select({ settings: organizations.settings }).from(organizations).where(eq(organizations.id, org));
+  await db.update(organizations).set({ settings: { ...original.settings, preferences: { ...original.settings?.preferences,
+    fulfillment: { prefillPackageOne: false } } } }).where(eq(organizations.id, org));
+  try {
+    const [line] = await previewOverride(other.order.id);
+    expect((await override(other.order.id, [overrideItem(line)])).status).toBe(200);
+    const draft = await startDraft(other.order.id).expect(200);
+    expect(draft.body.data.shipment).toMatchObject({ packages: [{ ordinal: 1 }], items: [] });
+    expect((await readDraft(draft.body.data.shipmentId)).body.data).toMatchObject({ canInitializeAllocations: false, items: [] });
+  } finally { await db.update(organizations).set({ settings: original.settings }).where(eq(organizations.id, org)); }
+});
+
+test('purchase rejection leaves the shipment open and preference-off purchases still need manual confirmation', async () => {
+  await withLabelConfirmation(async () => {
+    const f = await fixture();
+    const { shipmentId, quote } = await createRatedShipment(f.order.id);
+    const carrier = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({
+      response: { errors: [{ code: 'QA_ADDRESS', message: 'Destination postal code is invalid' }] },
+    }, { status: 400 }));
+    try {
+      expect((await buyLabel(shipmentId, quote.id)).body.code).toBe('UPS_PURCHASE_REJECTED');
+      expect((await readDraft(shipmentId)).body.data).toMatchObject({ status: 'DRAFT', trackingNumber: null });
+      expect((await shipmentEvents(shipmentId)).some(event => event.eventType === 'SHIPMENT_SHIPPED')).toBe(false);
+    } finally { carrier.mockRestore(); }
+  });
+  const f = await fixture();
+  const { shipmentId, quote } = await createRatedShipment(f.order.id);
+  const tracking = fakeTracking();
+  const carrier = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(mockedUpsLabel(tracking));
+  try {
+    expect((await buyLabel(shipmentId, quote.id)).body.data.shipmentConfirmation).toBe('manual');
+    expect((await readDraft(shipmentId)).body.data).toMatchObject({ status: 'DRAFT', trackingNumber: tracking });
+    await request(app).post('/api/fulfillment/shipments/' + shipmentId + '/mark-shipped').expect(200);
+    expect(carrier).toHaveBeenCalledTimes(1);
+  } finally { carrier.mockRestore(); }
+});
 
 test('a corrected order needs a charge decision for UPS labels and retains the billing checkpoint for dispatch', async () => {
   const { order, invoice, job } = await fixture();

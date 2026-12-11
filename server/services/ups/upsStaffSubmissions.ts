@@ -10,7 +10,8 @@ import { hasCurrentStaffMembership } from '../../operations/currentStaffMembersh
 import { upsSubmissionReceipt } from '../../operations/staffBatchReceipt';
 import { afterOperationalCommit } from '../operationalDependencyEvents';
 import { FulfillmentHttpError } from '../fulfillment/types';
-import { buyUpsLabel, voidUpsLabel } from './upsLabels';
+import { buyUpsLabel, upsPurchaseConfirmsShipment, voidUpsLabel } from './upsLabels';
+import { upsEnvironmentMode } from './upsConnection';
 
 type Operation = 'ups.purchaseLabel' | 'ups.voidLabel';
 
@@ -32,7 +33,9 @@ async function browserBinding(tx:StaffOperationTransaction,a:StaffOperationActor
   if(!ship)throw new FulfillmentHttpError(404,'Shipment not found.','NOT_FOUND');
   const {rows:orders}=await tx.execute(sql`select o.id,o.updated_at,o.shipping_cents,o.shipping_charge_decision from shipment_orders so join orders o on o.id=so.order_id and o.organization_id=so.organization_id where so.organization_id=${a.organizationId} and so.shipment_id=${input.shipmentId} order by o.id`);
   const {rows:fees}=await tx.execute(sql`select ups_shipping_handling_fee_cents from company_settings where organization_id=${a.organizationId}`);
-  return {accepted:false,revision:fingerprint([op,input,ship,orders,fees])};
+  const markShipped = await upsPurchaseConfirmsShipment(a.organizationId, upsEnvironmentMode(), tx);
+  // Preserve the binding for already queued manual purchases.
+  return {accepted:false,revision:fingerprint(markShipped ? [op,input,ship,orders,fees,markShipped] : [op,input,ship,orders,fees])};
 }
 
 export async function enqueueUpsSubmission(a:StaffOperationActor, operation:Operation, version:string, input:{shipmentId:string}, tx:StaffOperationTransaction) {
@@ -99,14 +102,14 @@ export async function deliverUpsSubmission(id:string, returnNative=false) {
     const bindAttempt=async(tx:StaffOperationTransaction,attemptId:string)=>{
       await tx.execute(sql`update ups_staff_submissions set purchase_id=${attemptId},updated_at=now() where id=${id} and state='claimed'`);
     };
-    if(op===purchase){const i=purchase.input.parse(row.reviewed_input);const bought=await buyUpsLabel(a.organizationId,i.shipmentId,i,a.userId,guard,bindAttempt);purchaseId=bought.attemptId;result=bought;}
+    if(op===purchase){const i=purchase.input.parse(row.reviewed_input);const bought=await buyUpsLabel(a.organizationId,i.shipmentId,i,a.userId,guard,bindAttempt,a);purchaseId=bought.attemptId;result=bought;}
     else {const i=voidLabel.input.parse(row.reviewed_input);purchaseId=i.purchaseId;result=await voidUpsLabel(a.organizationId,i.purchaseId,a.userId,guard,bindAttempt);}
     state='succeeded';
   }catch(error){
     failure=error;
     if(error instanceof StaffOperationError || (error instanceof FulfillmentHttpError && error.code && ['UPS_PURCHASE_REJECTED','UPS_VOID_REJECTED','UPS_RATE_STALE','UPS_PURCHASE_EXISTS','UPS_VOID_UNAVAILABLE'].includes(error.code)))state='blocked';
   }
-  await db.execute(sql`update ups_staff_submissions set state=${state},purchase_id=coalesce(purchase_id,${purchaseId}::uuid),updated_at=now() where id=${id} and state='claimed'`);
+  await db.execute(sql`update ups_staff_submissions set state=case when ${state} = 'uncertain' and purchase_id is null and operation = 'ups.purchaseLabel' then 'blocked' else ${state} end,purchase_id=coalesce(purchase_id,${purchaseId}::uuid),updated_at=now() where id=${id} and state='claimed'`);
   if(returnNative){if(failure)throw failure;return result;}
 }
 

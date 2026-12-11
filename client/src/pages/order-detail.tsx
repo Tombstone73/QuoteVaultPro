@@ -7,6 +7,9 @@ import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
 import { workspaceNumberTitle } from "@/features/workspaces/workspaceTitles";
 import { resolveDocumentDisplayNumber } from "@shared/documentNumbering";
 import { ShipmentTracking } from "@/components/orders/ShipmentTracking";
+import { ShipmentProgress } from "@/components/fulfillment/ShipmentProgress";
+import { preferredShipmentDraft } from "@shared/shipmentTracking";
+import { fulfillmentShipmentDetailHref } from "@shared/fulfillmentNavigation";
 import { OrderReconciliationDiagnostic } from '@/components/orders/OrderReconciliationDiagnostic';
 import { useWorkspaceDom, WorkspaceLink as Link, useWorkspaceLocation as useLocation, useWorkspaceNavigate as useNavigate, useWorkspaceParams as useParams, useWorkspaceSearchParams as useSearchParams } from "@/contexts/WorkspaceContext";
 import { dateOnlyDeadline, formatOrderDeadline, type OrderDeadline } from "@shared/orderDeadline";
@@ -2406,7 +2409,14 @@ export default function OrderDetail() {
               <h1 className="text-titan-xl font-semibold tracking-tight text-titan-text-primary">
                 {`Order ${titleText}`}
               </h1>
-              {order.shipmentTracking && <ShipmentTracking summary={order.shipmentTracking} compact showFulfillmentStatus />}
+              {order.shipmentTracking && (!preferredShipmentDraft(order.shipmentTracking.staffShipments ?? []) || order.shipmentTracking.trackingPackages.length > 0) && <ShipmentTracking summary={order.shipmentTracking} compact showFulfillmentStatus />}
+              {(() => {
+                const staffShipments = order.shipmentTracking?.staffShipments ?? [];
+                const shipment = preferredShipmentDraft(staffShipments) ?? staffShipments.filter(row => row.status === "SHIPPED")
+                  .sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""))[0];
+                if (!shipment) return null;
+                return <ShipmentProgress shipment={shipment} showPrint onOpen={() => guardedNavigate(fulfillmentShipmentDetailHref(shipment.id))} />;
+              })()}
             </div>
             <div className="flex items-center">
             {(order.state === 'closed' || order.status === 'operationally_complete') ? <OrderStatusBadge status={order.status} state={order.state} /> : <OrderStatusPillSelector
@@ -3213,7 +3223,7 @@ export default function OrderDetail() {
             <Card>
               <CardHeader className="px-4 py-3">
                 <div className="flex items-center justify-between">
-                  <div><CardTitle className="text-lg font-medium">Fulfillment</CardTitle>{order.shipmentTracking && <ShipmentTracking summary={order.shipmentTracking} compact showFulfillmentStatus />}</div>
+                  <div><CardTitle className="text-lg font-medium">Fulfillment</CardTitle>{order.shipmentTracking && (!preferredShipmentDraft(order.shipmentTracking.staffShipments ?? []) || order.shipmentTracking.trackingPackages.length > 0) && <ShipmentTracking summary={order.shipmentTracking} compact showFulfillmentStatus />}</div>
                   <div className="flex flex-wrap items-center justify-end gap-2">
                     <Select value={currentFulfillmentMethod} onValueChange={handleFulfillmentMethodChange} disabled={!canEditOrder}>
                       <SelectTrigger className="h-8 w-[140px]" aria-label="Fulfillment method">

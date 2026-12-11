@@ -238,6 +238,8 @@ export interface FulfillmentQueueFilters {
 
 export interface ShipmentDetail {
   canInitializeAllocations?: boolean;
+  autoConfirmLabelPurchases?: boolean;
+  labelState?: import("@shared/shipmentTracking").StaffShipmentProgress["labelState"];
   repackSourceId?: string | null;
   reversal?: { originalShipmentId: string; replacementShipmentId: string; reversedAt: string; reversedBy: string | null } | null;
   trackingPackages?: import('@shared/shipmentTracking').ShipmentTrackingPackage[];

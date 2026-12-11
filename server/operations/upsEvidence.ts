@@ -5,7 +5,7 @@ import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { db } from '../db';
 import { disconnectUps } from '../services/ups/upsConnection';
 import { parseUpsPayerInput, saveShipmentUpsPayer } from '../services/ups/upsPayers';
-import { verifyUpsPackageLabelMapping, retireUpsSampleLabel, reportExternalUpsCancellation, readUpsPackageLabel, readUpsLabelEvidence, readUpsLabelArchive } from '../services/ups/upsLabels';
+import { finishPurchasedShipment, verifyUpsPackageLabelMapping, retireUpsSampleLabel, reportExternalUpsCancellation, readUpsPackageLabel, readUpsLabelEvidence, readUpsLabelArchive } from '../services/ups/upsLabels';
 import { recordUpsCarrierAdjustment } from '../services/ups/upsProfitability';
 import { FulfillmentHttpError } from '../services/fulfillment/types';
 import { defineStaffProtected, defineStaffRead, type StaffOperationActor as Actor, type StaffOperationTransaction as Tx } from './index';
@@ -47,7 +47,11 @@ function captured<T>(id:string,method:'PATCH'|'POST',path:string,description:str
 }
 export const forms={
   payer:captured('ups.savePayer','PATCH','/api/fulfillment/shipments/:shipmentId/ups-payer','Save the privately captured transportation payer and expire current rates.',false,parseUpsPayerInput,i=>({payerMode:i.mode}),(a,s,_p,i,tx)=>saveShipmentUpsPayer(a.organizationId,s,a.userId,i,tx)),
-  mapping:captured('ups.mapPackages','POST',`${base}/map-packages`,'Apply the operator-confirmed physical box matches. Never infer matches from label order.',false,i=>assignments.parse(i),i=>({assignments:Array.from(i.assignments,({labelId,packageId})=>({labelId,packageId}))}),(a,s,p,i,tx)=>verifyUpsPackageLabelMapping(a.organizationId,s,p,a.userId,i.assignments,tx)),
+  mapping:captured('ups.mapPackages','POST',`${base}/map-packages`,'Apply the operator-confirmed physical box matches. Never infer matches from label order.',false,i=>assignments.parse(i),i=>({assignments:Array.from(i.assignments,({labelId,packageId})=>({labelId,packageId}))}),async (a,s,p,i,tx) => {
+    const mapping = await verifyUpsPackageLabelMapping(a.organizationId,s,p,a.userId,i.assignments,tx);
+    if (mapping.autoConfirmShipment) afterOperationalCommit(async () => { await finishPurchasedShipment(a, s, p); });
+    return mapping;
+  }),
   retire:captured('ups.retireSample','POST',`${base}/retire-sample`,'Retire a proven sample label locally. No UPS void or credit.',true,i=>retire.parse(i),i=>({hasEvidenceReference:!!i.evidenceReference}),(a,s,p,i,tx)=>retireUpsSampleLabel(a.organizationId,s,p,a.userId,i,tx)),
   cancellation:captured('ups.reportExternalCancellation','POST',`${base}/external-cancellation`,'Record operator-reported cancellation evidence. Does not void at UPS, reverse fulfillment, or issue a credit.',true,i=>cancel.parse(i),i=>({confirmedBoxes:i.confirmedTrackingNumbers?.length??0,hasReference:!!i.reference}),(a,s,p,i,tx)=>reportExternalUpsCancellation(a.organizationId,s,p,a.userId,i,tx)),
   adjustment:captured('ups.recordCarrierAdjustment','POST',`${base}/carrier-adjustments`,'Record evidenced carrier billing. Does not issue a refund or change the customer charge.',true,i=>adjustment.parse(i),i=>({kind:i.kind,amountCents:i.amountCents,currency:i.currency}),(a,_s,p,i,tx)=>recordUpsCarrierAdjustment({...i,organizationId:a.organizationId,purchaseId:p,actorUserId:a.userId},tx)),

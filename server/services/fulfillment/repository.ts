@@ -311,6 +311,14 @@ export function resolveFulfillmentUnreadyTransition(status: string | null | unde
   return { ok: false, code: 'INVALID_STATE' };
 }
 
+type ShipmentConfirmationOptions = {
+  clientRequestId?: string;
+  requireProductionComplete?: boolean;
+  expectedUpdatedAt?: string;
+  confirmingUpsPurchaseId?: string;
+};
+type PendingUpsLabels = { packageIds: string[]; externalPayer: boolean };
+
 export class ShipmentRepo {
   constructor(private readonly dbInstance: DbExecutor = db) {}
 
@@ -829,7 +837,7 @@ export class ShipmentRepo {
     return executor ? remove(executor) : this.dbInstance.transaction(tx => remove(tx as any));
   }
 
-  private async shippingPlan(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], orgId: string, shipmentId: string, lock: boolean, options: { clientRequestId?: string; requireProductionComplete?: boolean; expectedUpdatedAt?: string }) {
+  private async shippingPlan(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], orgId: string, shipmentId: string, lock: boolean, options: ShipmentConfirmationOptions, pendingUpsLabels?: PendingUpsLabels) {
       if (lock) await tx.execute(sql`
         SELECT ${shipments.id}
         FROM ${shipments}
@@ -865,6 +873,8 @@ export class ShipmentRepo {
       const [activeUpsLabel] = await tx.select({ id: upsLabelPurchases.id, environment: upsLabelPurchases.environment, providerShipmentId: upsLabelPurchases.providerShipmentId })
         .from(upsLabelPurchases).where(and(eq(upsLabelPurchases.organizationId, orgId),
           eq(upsLabelPurchases.shipmentId, shipmentId), eq(upsLabelPurchases.status, 'PURCHASED'))).limit(1);
+      if (options.confirmingUpsPurchaseId && activeUpsLabel?.id !== options.confirmingUpsPurchaseId)
+        throw new FulfillmentHttpError(409, 'The purchased label is no longer active for this shipment.', 'UPS_LABEL_NOT_DISPATCHABLE');
       if (activeUpsLabel && activeUpsLabel.environment !== 'live')
         return { ok: false as const, code: 'UPS_LABEL_NOT_DISPATCHABLE',
           message: 'A test or historically unverified UPS label cannot dispatch a real shipment. Obtain a verified live label.' };
@@ -901,7 +911,14 @@ export class ShipmentRepo {
           covered.add(label.packageId); seen.add(number); trackingEntries.push({ carrier: 'UPS', number }); return false;
         })) throw new FulfillmentHttpError(409, 'Resolve the UPS label and box mapping before marking this shipment shipped.', 'UPS_LABEL_NOT_DISPATCHABLE');
       }
-      if (manual.length || activeUpsLabel || shipment.repackSourceId) {
+      if (pendingUpsLabels) {
+        for (const id of pendingUpsLabels.packageIds) {
+          if (!packageIds.has(id) || covered.has(id)) throw new FulfillmentHttpError(409,
+            'The boxes that need UPS labels changed. Review the shipment again.', 'UPS_RATE_STALE');
+          covered.add(id);
+        }
+      }
+      if (manual.length || activeUpsLabel || pendingUpsLabels || shipment.repackSourceId) {
         if (covered.size !== packages.length || new Set(draftItems.map(item => item.packageId)).size !== packages.length) {
           throw new FulfillmentHttpError(409, 'Allocate units to every box and save its external tracking or active purchased label before shipping.',
             shipment.repackSourceId ? 'REPACK_LABELS_REQUIRED' : 'PACKAGE_TRACKING_REQUIRED');
@@ -928,7 +945,8 @@ export class ShipmentRepo {
       if (links.some(link => link.shippingMethod === 'pickup')) throw new FulfillmentHttpError(409, 'An Order is currently Pickup. Correct its fulfillment method before shipping.', 'FULFILLMENT_METHOD_MISMATCH');
       if (draftItems.some(item => !linkedOrderIds.includes(item.orderId))) throw new FulfillmentHttpError(409, 'A shipment allocation is not linked to this shipment.', 'INVALID_SHIPMENT_ITEM');
       if (!shipment.repackSourceId) await assertChangedOrderShippingBilled(tx, orgId, linkedOrderIds,
-        activeUpsLabel && manual.length === 0 ? activeUpsLabel.id : undefined);
+        activeUpsLabel && manual.length === 0 ? activeUpsLabel.id : undefined,
+        pendingUpsLabels?.externalPayer === true && manual.length === 0);
 
       const draftByLineItem = new Map<string, number>();
       for (const item of draftItems) {
@@ -982,6 +1000,18 @@ export class ShipmentRepo {
       return { ok: true as const, plan: { shipment, draftItems, draftByLineItem, eligibleLines, byId, shippingContext, now, finalShipDate, trackingProjection, trackingEntries, packages, linkedOrderIds } };
   }
 
+  async validateDispatchBeforeUpsPurchase(orgId: string, shipmentId: string, pendingLabels: PendingUpsLabels) {
+    const result = await this.shippingPlan(this.dbInstance as unknown as Parameters<Parameters<typeof db.transaction>[0]>[0],
+      orgId, shipmentId, false, {}, pendingLabels);
+    if (!result.ok) throw new FulfillmentHttpError(result.code === 'NOT_FOUND' ? 404 : 409, result.message, result.code);
+    if (!result.plan) throw new FulfillmentHttpError(409, 'Shipment already dispatched', 'INVALID_STATE');
+    const dashboard = new FulfillmentDashboardRepo(this.dbInstance);
+    for (const orderId of result.plan.linkedOrderIds) {
+      await dashboard.previewOperationalCompletion(orgId, orderId, result.plan.draftByLineItem);
+    }
+    await getShippingDocumentSource(orgId, shipmentId, this.dbInstance as typeof db, { captureForShipping: true });
+  }
+
   async previewDispatch(orgId: string, shipmentId: string) {
     const result = await this.shippingPlan(this.dbInstance as unknown as Parameters<Parameters<typeof db.transaction>[0]>[0], orgId, shipmentId, false, {});
     if (!result.ok) throw new FulfillmentHttpError(result.code === 'NOT_FOUND' ? 404 : 400, result.message, result.code);
@@ -996,7 +1026,7 @@ export class ShipmentRepo {
       billingAndClosureOrderIds: shipment.repackSourceId ? [] : linkedOrderIds };
   }
 
-  async markShipped(orgId: string, shipmentId: string, actorUserId?: string | null, options: { clientRequestId?: string; requireProductionComplete?: boolean; expectedUpdatedAt?: string } = {}) {
+  async markShipped(orgId: string, shipmentId: string, actorUserId?: string | null, options: ShipmentConfirmationOptions = {}) {
     const ship = () => withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
       const result = await this.shippingPlan(tx, orgId, shipmentId, true, options);
       if (!result.ok || !result.plan) return result;
@@ -1041,6 +1071,7 @@ export class ShipmentRepo {
         payloadJson: {
           itemCount: draftItems.length,
           ...(options.clientRequestId ? { clientRequestId: options.clientRequestId } : {}),
+          ...(options.confirmingUpsPurchaseId ? { confirmationSource: 'label_purchase', purchaseId: options.confirmingUpsPurchaseId } : {}),
         },
       });
 

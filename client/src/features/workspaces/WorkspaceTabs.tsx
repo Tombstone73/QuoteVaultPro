@@ -73,6 +73,7 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
   const historyOwners = useRef(new Map<string, string>());
   const initialRoute = useRef(true);
   const committedIndex = useRef<number | null>(null);
+  const departurePop = useRef<{ key: string; restoredKey: string; allowed: boolean; restored: boolean; resume: () => void } | null>(null);
   const storageKey = scope ? workspaceStorageKey(scope) : undefined;
   const write = useCallback((update: (previous: Entry[]) => Entry[]) => {
     const next = update(entriesRef.current);
@@ -97,9 +98,39 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
     const keepPage = existing && ownsPage(existing);
     const index = browserIndex(location);
 
+    // A departure dialog is asynchronous. Restore the current history entry
+    // before showing it, and replay the requested POP once if staff proceed.
+    const pendingPop = departurePop.current;
+    const approvedPop = pendingPop?.allowed && location.key === pendingPop.key;
+    if (approvedPop) departurePop.current = null;
+    if (pendingPop && location.key === pendingPop.restoredKey) {
+      pendingPop.restored = true;
+      if (pendingPop.allowed) pendingPop.resume();
+    }
+    if (staff && navigationType === "POP" && active && (existing?.id !== active.id || !keepPage) && !approvedPop
+      && guards?.hasDepartureGuard?.(active.id) && guards.requestExit && !departurePop.current) {
+      const previousIndex = committedIndex.current;
+      const delta = index !== null && previousIndex !== null && index !== previousIndex ? index - previousIndex : null;
+      const target = pathOf(location);
+      const targetState = location.state;
+      const departure = { key: location.key, restoredKey: active.route.location.key, allowed: false, restored: false,
+        resume: () => delta === null ? navigate(target, { replace: true, state: targetState }) : navigate(delta) };
+      departurePop.current = departure;
+      if (delta !== null) navigate(-delta);
+      else navigate(pathOf(active.route.location), { replace: true, state: historyState(active.route.location.state, active.id) });
+      void Promise.resolve(guards.requestExit(active.id, target)).then(allowed => {
+        if (departurePop.current !== departure) return;
+        if (!allowed) { departurePop.current = null; return; }
+        if (delta === null) { departurePop.current = null; departure.resume(); return; }
+        departure.allowed = true;
+        if (departure.restored) departure.resume();
+      });
+      return;
+    }
+
     // BrowserRouter receives POP after the browser moves. Keep the mounted
     // editor and return to its history entry if the user cancels the exit.
-    if (staff && navigationType === "POP" && existing && !keepPage && guards?.isGuardActive(existing.id)) {
+    if (staff && navigationType === "POP" && existing && !keepPage && !approvedPop && guards?.isGuardActive(existing.id)) {
       let allowed = false;
       guards.guardedNavigate(pathOf(location), undefined, existing.id, () => { allowed = true; });
       if (!allowed) {
@@ -156,6 +187,14 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
       if (allowed) proceed();
     } else void Promise.resolve(allowed).then(ok => { if (ok) proceed(); });
   }, [guards]);
+  const afterActiveDeparture = useCallback((proceed: () => void) => {
+    const active = entriesRef.current.find(entry => entry.id === activeRef.current);
+    if (active && guards?.hasDepartureGuard?.(active.id)) afterExit(active, proceed);
+    else proceed();
+  }, [afterExit, guards]);
+  const switchTab = useCallback((entry: Entry) => {
+    if (activeRef.current !== entry.id) afterActiveDeparture(() => activate(entry));
+  }, [activate, afterActiveDeparture]);
   const close = useCallback((entry: Entry) => {
     const proceed = () => {
       const before = entriesRef.current, index = before.findIndex(candidate => candidate.id === entry.id);
@@ -172,8 +211,9 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
     afterExit(entry, proceed);
   }, [afterExit, activate, landingPath, navigate, write]);
   const openNew = useCallback((family: "order" | "quote" | "navigation") => {
-    navigate(family === "navigation" ? landingPath ?? "/orders" : `/${family === "order" ? "orders" : "quotes"}/new`, { state: historyState(null, crypto.randomUUID()) });
-  }, [landingPath, navigate]);
+    afterActiveDeparture(() => navigate(family === "navigation" ? landingPath ?? "/orders" :
+      `/${family === "order" ? "orders" : "quotes"}/new`, { state: historyState(null, crypto.randomUUID()) }));
+  }, [afterActiveDeparture, landingPath, navigate]);
   const openLink = useCallback((path: To) => {
     const destination = resolvePath(path);
     const match = matchWorkspaceRoute(destination.pathname);
@@ -183,9 +223,9 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
       entry.id !== activeRef.current &&
       workspacePathname(entry.route.location.pathname) === workspacePathname(destination.pathname) &&
       entry.route.location.search === destination.search && entry.route.location.hash === destination.hash);
-    if (existing) activate(existing);
-    else navigate(path, { state: historyState(null, crypto.randomUUID()) });
-  }, [activate, navigate]);
+    if (existing) switchTab(existing);
+    else afterActiveDeparture(() => navigate(path, { state: historyState(null, crypto.randomUUID()) }));
+  }, [switchTab, navigate, afterActiveDeparture]);
   const navigateOwner = useCallback((entry: PageOwner, to: To | number, options?: NavigateOptions) => {
     const { id, pageKey } = entry;
     const currentOwner = () => entriesRef.current.find(candidate => candidate.id === id && candidate.pageKey === pageKey);
@@ -238,7 +278,7 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
     else if (staff || typeof to === "number" || isWorkspaceShellPath(resolvePath(to).pathname, scope?.kind)) navigateShell(to, options);
     else guards.guardedNavigate(to, options, workspaceId);
   } } : null, [guards, navigateShell, staff, scope?.kind]);
-  return <TabsContext.Provider value={{ entries, activeId, activate, close, openNew, navigateOwner, updateTitle }}>
+  return <TabsContext.Provider value={{ entries, activeId, activate: switchTab, close, openNew, navigateOwner, updateTitle }}>
     <NavigationGuardContext.Provider value={guardedNavigation}>
       {staff ? <WorkspaceNavigator navigate={navigateShell}>
         <WorkspaceLinkActions openInNewTab={openLink} navigate={navigateShell}>{children}</WorkspaceLinkActions>

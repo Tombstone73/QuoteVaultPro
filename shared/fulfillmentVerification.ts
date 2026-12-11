@@ -1,3 +1,11 @@
+export function fulfillmentShippingPreferences(settings: { preferences?: { fulfillment?: {
+  prefillPackageOne?: boolean;
+  autoConfirmLabelPurchases?: boolean;
+} } } | null | undefined) {
+  const packing = settings?.preferences?.fulfillment;
+  return { prefillPackageOne: packing?.prefillPackageOne !== false, autoConfirmLabelPurchases: packing?.autoConfirmLabelPurchases === true };
+}
+
 export type FulfillmentVerificationPolicy = 'strict_separate_verification' | 'packing_completes_fulfillment';
 export type FulfillmentPackingMode = 'simple_verified_packing' | 'advanced_separate_packing';
 

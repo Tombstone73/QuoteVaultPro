@@ -47,8 +47,39 @@ export function orderShippingProgressLabel(fulfillmentStatus: string | null | un
   return 'Not shipped';
 }
 
+export type StaffShipmentProgress = {
+  id: string;
+  shipmentReference: string | null;
+  status: string;
+  carrier: string | null;
+  serviceLevel: string | null;
+  updatedAt: string | null;
+  packageCount: number;
+  packedQuantity: number;
+  hasPackingWork?: boolean;
+  labelState: 'purchased' | 'mapping_required' | 'needs_confirmation' | null;
+  labelPrint?: { purchaseId: string; packageIds: string[] };
+  tracking: Array<{ number: string; source: 'purchased' | 'manual' | 'legacy' }>;
+};
+
+export function preferredShipmentDraft<T extends Pick<StaffShipmentProgress, 'id' | 'status' | 'updatedAt' | 'labelState' | 'packedQuantity' | 'hasPackingWork'>>(shipments: T[]): T | undefined {
+  const priority = (shipment: T) => shipment.labelState ? 2 : shipment.packedQuantity > 0 || shipment.hasPackingWork ? 1 : 0;
+  return shipments.filter(shipment => shipment.status === 'DRAFT').sort((a, b) =>
+    priority(b) - priority(a) || (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id))[0];
+}
+
+export function staffShipmentStatus(shipment: Pick<StaffShipmentProgress, 'status' | 'labelState' | 'packedQuantity' | 'hasPackingWork' | 'tracking'>) {
+  if (shipment.status !== 'DRAFT') return shipment.status === 'SHIPPED' ? 'Shipped' : shipment.status;
+  if (shipment.labelState === 'needs_confirmation') return 'Label purchased · Shipment needs confirmation';
+  if (shipment.labelState === 'mapping_required') return 'UPS labels purchased · Match labels to packages';
+  if (shipment.labelState === 'purchased') return 'UPS label purchased · Awaiting shipment confirmation';
+  if (shipment.tracking.some(track => track.source === 'manual')) return 'Manual tracking saved · Draft';
+  return shipment.packedQuantity > 0 ? 'Packed draft' : shipment.hasPackingWork ? 'Packing started' : 'Empty draft';
+}
+
 export type OrderShipmentTrackingSummary = {
   statusLabel: string;
   hasShipments: boolean;
+  staffShipments?: StaffShipmentProgress[];
   trackingPackages: ShipmentTrackingPackage[];
 };

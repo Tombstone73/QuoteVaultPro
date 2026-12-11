@@ -1,3 +1,6 @@
+import { useWorkspace } from "@/contexts/WorkspaceContext";
+import { ShipmentProgress } from "@/components/fulfillment/ShipmentProgress";
+import { staffShipmentStatus } from "@shared/shipmentTracking";
 import { FulfillmentProductionOverride } from "@/components/fulfillment/FulfillmentProductionOverride";
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
 import { workspaceNumberTitle } from "@/features/workspaces/workspaceTitles";
@@ -39,8 +42,9 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 
 /** The order is the operator workspace. Shipment and pickup rows are execution evidence. */
 export default function FulfillmentWorkspacePage() {
-  const { guardedNavigate: navigate } = useNavigationGuard();
+  const { guardedNavigate: navigate, requestExit } = useNavigationGuard();
   const location = useLocation();
+  const workspace = useWorkspace();
   const { toast } = useToast();
   const { orderId } = useParams<{ orderId: string }>();
   const detailQuery = useFulfillmentOrderDetailQuery(orderId);
@@ -80,11 +84,18 @@ export default function FulfillmentWorkspacePage() {
   if (loadState === "error") return <main className="space-y-3 p-8"><h1 className="text-lg font-semibold">Could not load fulfillment workspace</h1><p className="text-sm text-muted-foreground">{queryError?.message || "An unexpected error occurred."}</p><button className="rounded border px-3 py-2 text-sm font-semibold hover:bg-muted" onClick={() => void detailQuery.refetch()}><RefreshCw className="mr-1 inline h-4 w-4" />Retry</button></main>;
   if (!detail || !orderId) return null;
 
-  const workspaceMode = resolveFulfillmentWorkspaceMode(detail);
+  const shipmentProgress = detail.shipmentTracking?.staffShipments ?? [];
+  const workspaceMode = resolveFulfillmentWorkspaceMode({ ...detail, shipmentProgress });
   const isPickup = workspaceMode.mode === "pickup";
   const methodLabel = detail.fulfillmentMethod === "deliver" ? "Delivery" : isPickup ? "Pickup" : "Shipping";
   const singleDrafts = workspaceMode.historicalDrafts.filter(shipment => shipment.scope === "SINGLE_ORDER" && shipment.orderCount === 1);
-  const shipmentId = singleDrafts.find(shipment => shipment.id === createdShipmentId)?.id ?? workspaceMode.singleDraftShipmentId;
+  const requestedShipmentId = createdShipmentId ?? new URLSearchParams(location.search).get("shipment");
+  const shipmentId = detail.shipments.find(shipment => shipment.id === requestedShipmentId && shipment.scope === "SINGLE_ORDER"
+    && shipment.status !== "VOIDED")?.id ?? workspaceMode.singleDraftShipmentId;
+  const selectedProgress = shipmentProgress.find(shipment => shipment.id === shipmentId);
+  const selectShipment = async (id: string) => {
+    if (id !== shipmentId && (await requestExit?.(workspace?.id) ?? true)) setCreatedShipmentId(id);
+  };
   const shipmentHistory = detail.shipments.filter((shipment) => shipment.status !== "DRAFT");
   const pickupPending = recordPickupHandoff.isPending || createPickupTicket.isPending;
   const pickupTravelerLines = detail.lineItems.flatMap((item) => {
@@ -108,7 +119,7 @@ export default function FulfillmentWorkspacePage() {
     return Number.isFinite(parsed) ? Math.max(0, Math.min(max, parsed)) : 0;
   };
   const startShipment = async () => {
-    if (isPickup || detail.remainingQuantity <= 0) return;
+    if (isPickup || detail.remainingQuantity <= 0 || !(await requestExit?.(workspace?.id) ?? true)) return;
     try {
       const created = await createShipment.mutateAsync({ scope: "SINGLE_ORDER", orderIds: [orderId], primaryOrderId: orderId });
       setCreatedShipmentId(created.shipmentId);
@@ -200,20 +211,41 @@ export default function FulfillmentWorkspacePage() {
     }
   };
 
-  return <main className="mx-auto w-full max-w-5xl space-y-4 p-4 md:p-6 lg:p-8">
+  return <main className="mx-auto w-full space-y-4 p-4 md:p-6 lg:p-8">
     <header className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-4">
       <div className="flex gap-3"><button aria-label="Back to fulfillment" className="rounded p-2 hover:bg-muted" onClick={() => navigate(returnRoute ? toHref(returnRoute) : ROUTES.fulfillment.list, { state: orderRoute ? location.state?.orderReturnState : returnRoute ? location.state?.referrerState : undefined })}><ArrowLeft className="h-5 w-5" /></button><div>
         <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Fulfillment</p>
         <h1 className="text-2xl font-bold">Order #{detail.orderNumber}</h1>
-        {detail.shipmentTracking && <ShipmentTracking summary={detail.shipmentTracking} compact showFulfillmentStatus />}
+        {detail.shipmentTracking && (!selectedProgress || detail.shipmentTracking.trackingPackages.length > 0) && <ShipmentTracking summary={detail.shipmentTracking} compact showFulfillmentStatus />}
         {detail.dueDate && <p className="text-sm">Due: {formatOrderDeadline(detail.deadlineJson?.accepted,detail.dueDate)}</p>}
         <p className="text-sm text-muted-foreground">{detail.customer.name} · <span className="font-semibold">{methodLabel}</span>{isPickup ? "" : ` · ${detail.shipTo}`}</p>
       </div></div>
       <div className="flex flex-wrap items-center gap-2"><FulfillmentProductionOverride orderId={orderId} orderNumber={detail.orderNumber} canOverride={detail.permissions?.canConfirmPhysicalReadiness === true && detail.lineItems.some(item => item.production.productionRequired)} />{isPickup && detail.pickupTicket?.status === "READY_FOR_PICKUP" && <span className="rounded-full bg-muted px-3 py-2 text-xs font-semibold">Ready for Pickup</span>}<button type="button" className="rounded border px-3 py-2 text-sm font-semibold hover:bg-muted" onClick={() => { setNextMethod(detail.fulfillmentMethod || "ship"); setMethodChangeOpen(true); }}>Change Fulfillment Method</button><button className="rounded border px-3 py-2 text-sm font-semibold hover:bg-muted" onClick={() => openOrder()}><ExternalLink className="mr-1 inline h-4 w-4" />Open Order</button><button className="rounded border px-3 py-2 text-sm font-semibold hover:bg-muted" onClick={() => openOrder(true)}>View Order Timeline</button>
         {isPickup && detail.pickupTicket?.status !== "READY_FOR_PICKUP" && detail.remainingQuantity > 0 && <button disabled={markOrderReadyForPickup.isPending} className="rounded border px-3 py-2 text-sm font-semibold hover:bg-muted disabled:opacity-50" onClick={() => void markOrderReady()}>{markOrderReadyForPickup.isPending ? "Marking…" : "Mark Order Ready for Pickup"}</button>}
-        {!isPickup && <button disabled={createShipment.isPending || detail.remainingQuantity <= 0} className="rounded bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50" onClick={() => void startShipment()}><PackagePlus className="mr-1 inline h-4 w-4" />{createShipment.isPending ? "Starting…" : singleDrafts.length ? "Start another shipment" : "Start shipment"}</button>}
+        {!isPickup && <button disabled={createShipment.isPending || detail.remainingQuantity <= 0} className={singleDrafts.length ? "rounded border px-3 py-2 text-sm font-semibold hover:bg-muted disabled:opacity-50" : "rounded bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-50"} onClick={() => void startShipment()}><PackagePlus className="mr-1 inline h-4 w-4" />{createShipment.isPending ? "Starting…" : singleDrafts.length ? "Start another shipment" : "Start shipment"}</button>}
       </div>
     </header>
+
+    {!isPickup && <section className="space-y-3" aria-label="Shipment workspace">
+      {selectedProgress && <ShipmentProgress shipment={selectedProgress} />}
+      {singleDrafts.some(draft => draft.id !== shipmentId) && <div className="flex flex-wrap gap-2" aria-label="Other shipment drafts">
+        {singleDrafts.filter(draft => draft.id !== shipmentId).map(draft => {
+          const progress = shipmentProgress.find(row => row.id === draft.id);
+          return <button key={draft.id} type="button" className="rounded border px-3 py-2 text-sm font-semibold hover:bg-muted"
+            onClick={() => void selectShipment(draft.id)}>Open {draft.shipmentReference || "shipment"} · {progress ? staffShipmentStatus(progress) : "Draft"}</button>;
+        })}
+      </div>}
+      {shipmentId && <FulfillmentShipmentEditor key={shipmentId} shipmentId={shipmentId} embedded onMutationComplete={async () => {
+        setCreatedShipmentId(shipmentId);
+        await detailQuery.refetch();
+      }} />}
+      {!shipmentId && !singleDrafts.length && <div className="rounded-xl border bg-card p-4"><h2 className="font-bold"><Truck className="mr-2 inline h-4 w-4" />Shipping</h2><p className="mt-1 text-sm text-muted-foreground">Start a shipment to pack and ship eligible quantities.</p></div>}
+      {workspaceMode.combinedShipments.filter(shipment => shipment.status === "DRAFT").map(shipment =>
+        <div key={shipment.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card p-4">
+          <p className="font-semibold">{shipment.shipmentReference || "Combined shipment"} · Shared by {shipment.orderCount} orders</p>
+          <button type="button" className="rounded border px-3 py-2 text-sm font-semibold hover:bg-muted" onClick={() => openShipment(shipment.id)}>Open Combined Shipment</button>
+        </div>)}
+    </section>}
 
     {(!shipmentId || isPickup) && <section className="rounded-xl border bg-card" data-testid="fulfillment-line-items">
       <div className="border-b px-4 py-3"><h2 className="font-bold">Fulfillment line items</h2><p className="text-sm text-muted-foreground">Record what physically left. Production reports are informational only.</p></div>
@@ -241,19 +273,19 @@ export default function FulfillmentWorkspacePage() {
       {isPickup && detail.remainingQuantity > 0 && <div className="flex flex-wrap justify-end gap-2 border-t px-4 py-3"><button type="button" disabled={pickupPending || !pickupTravelerLines.length} className="rounded border px-4 py-2 text-sm font-semibold hover:bg-muted disabled:opacity-50" onClick={() => { setReprintTraveler(null); setPickupTravelerOpen(true); }}>Print Pickup Travelers</button><button type="button" disabled={pickupPending || !selectedPickupDate} className="rounded bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-50" onClick={() => void completePickup()}>{pickupPending ? "Completing…" : "Complete Pickup"}</button></div>}
     </section>}
 
-    {shipmentId && !isPickup && <section className="rounded-xl border bg-card p-4" data-testid="fulfillment-item-tags">
-      <h2 className="font-bold">Print Item Tags</h2>
+    {shipmentId && !isPickup && <details className="rounded-xl border bg-card p-4" data-testid="fulfillment-item-tags">
+      <summary className="cursor-pointer font-bold">Print Item Tags</summary>
       <p className="mt-1 text-sm text-muted-foreground">Labels are print-only and do not change shipment quantities.</p>
       <div className="mt-3 divide-y">{detail.lineItems.map(item => <div key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
         <span className="text-sm font-semibold">{item.productName || item.description || "Line item"} · Ordered {item.quantity ?? "unknown"}</span>
         <div className="flex gap-2">
           <PrintItemTagButton orderId={orderId} lineItemId={item.id} orderedQuantity={item.quantity} /></div>
       </div>)}</div>
-    </section>}
+    </details>}
 
     <PickupTravelerPrintDialog orderId={orderId} lines={pickupTravelerLines} open={pickupTravelerOpen} onOpenChange={setPickupTravelerOpen} reprint={reprintTraveler} onQueued={(id) => { setSelectedTravelerIds(ids => [...ids, id]); void detailQuery.refetch(); }} />
 
-    {!isPickup && <section className="space-y-3">{singleDrafts.length > 1 && <div className="rounded-xl border bg-card p-4"><h2 className="font-bold">Choose a saved draft shipment</h2><div className="mt-3 flex flex-wrap gap-2">{singleDrafts.map(shipment => <button key={shipment.id} type="button" aria-pressed={shipmentId === shipment.id} className="rounded border px-3 py-2 text-sm font-semibold hover:bg-muted aria-pressed:border-primary" onClick={() => setCreatedShipmentId(shipment.id)}>{shipment.shipmentReference || shipment.id}</button>)}</div></div>}{!shipmentId && !singleDrafts.length && <div className="rounded-xl border bg-card p-4"><h2 className="font-bold"><Truck className="mr-2 inline h-4 w-4" />Shipping</h2><p className="mt-1 text-sm text-muted-foreground">Start a shipment to record what physically leaves the shop.</p></div>}{shipmentId && <FulfillmentShipmentEditor key={shipmentId} shipmentId={shipmentId} embedded onMutationComplete={async () => { await detailQuery.refetch(); }} />}{workspaceMode.combinedShipments.filter((shipment) => shipment.status === "DRAFT").map((shipment) => <div key={shipment.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card p-4"><div><p className="font-semibold">Included in combined shipment {shipment.shipmentReference || shipment.id} · {shipment.status}</p><p className="text-sm text-muted-foreground">Shared by {shipment.orderCount} orders.</p></div><button className="rounded border px-3 py-2 text-sm font-semibold hover:bg-muted" onClick={() => openShipment(shipment.id)}>Open Combined Shipment</button></div>)}</section>}
+
 
     <details className="rounded-xl border bg-card p-4" data-testid="fulfillment-order-notes" open={fulfillmentNotes.length > 0 || !!note || undefined}><summary className="cursor-pointer font-bold">Order Notes{fulfillmentNotes.length ? ` (${fulfillmentNotes.length})` : ""}</summary><div className="mt-3 flex flex-col gap-2 sm:flex-row"><Textarea aria-label="Order note" value={note} maxLength={2000} className="min-h-20 flex-1" placeholder="Add an internal note for the fulfillment team" onChange={(event) => setNote(event.target.value)} /><button type="button" disabled={!note.trim() || addNote.isPending} className="h-fit rounded bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-50" onClick={() => void submitNote()}>{addNote.isPending ? "Adding…" : "Add note"}</button></div>{fulfillmentNotes.length > 0 ? <div className="mt-3 divide-y">{fulfillmentNotes.map((event) => <div key={event.id} className="py-3 text-sm"><p className="whitespace-pre-wrap break-words">{String(event.payloadJson?.note || "")}</p><p className="mt-1 text-xs text-muted-foreground">{event.actorName || "Staff"} · {new Date(event.createdAt).toLocaleString()}</p></div>)}</div> : <p className="mt-3 text-sm text-muted-foreground">No fulfillment notes yet.</p>}</details>
 

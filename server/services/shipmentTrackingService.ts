@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { db } from '../db';
 import { shipments, shipmentPackages, shipmentItems, shipmentOrders, orders, upsLabelPurchases, upsPackageLabels,
   upsAccountConnections, shipmentTrackingStates as states, shipmentTrackingEvents as history } from '@shared/schema';
-import { carrierTrackingStatuses, carrierTrackingUrl, normalizeTrackingNumber, trackingCarrier, type CarrierTrackingEvent, type ShipmentTrackingPackage, orderShippingProgressLabel, type OrderShipmentTrackingSummary } from '@shared/shipmentTracking';
+import { carrierTrackingStatuses, carrierTrackingUrl, normalizeTrackingNumber, trackingCarrier, type CarrierTrackingEvent, type ShipmentTrackingPackage, orderShippingProgressLabel, type OrderShipmentTrackingSummary, type StaffShipmentProgress } from '@shared/shipmentTracking';
 import { isUpsPlaceholderTracking } from './ups/upsLabelEnvironment';
 import { isWorkerEnabled } from '../workers/workerGates';
 
@@ -14,17 +14,19 @@ const iso = (value: Date | null) => value?.toISOString() ?? null;
 const key = (carrier: string, number: string) => `${trackingCarrier(carrier) ?? carrier}:${normalizeTrackingNumber(number)}`;
 
 /** Internal read: callers must first establish tenant/customer access. Never makes carrier requests. */
-export async function loadShipmentTrackingSources(organizationId: string, shipmentIds: string[], connection: Pick<Connection,'select'> = db) {
+export async function loadShipmentTrackingSources(organizationId: string, shipmentIds: string[], connection: Pick<Connection,'select'> = db, includeStaffProgress = false) {
   if (!shipmentIds.length) return [];
   const rows = await connection.select().from(shipments).where(and(eq(shipments.organizationId, organizationId), inArray(shipments.id, shipmentIds)));
   const [purchases, labels, packages, cached] = await Promise.all([
-    connection.select({ id: upsLabelPurchases.id, shipmentId: upsLabelPurchases.shipmentId, status: upsLabelPurchases.status, environment: upsLabelPurchases.environment })
+    connection.select({ id: upsLabelPurchases.id, shipmentId: upsLabelPurchases.shipmentId, status: upsLabelPurchases.status, environment: upsLabelPurchases.environment,
+      autoConfirm: includeStaffProgress ? sql<boolean>`coalesce(${upsLabelPurchases.providerEvidence}->>'autoConfirmShipment' = 'true', false)` : sql<boolean>`false` })
       .from(upsLabelPurchases).where(and(eq(upsLabelPurchases.organizationId, organizationId), inArray(upsLabelPurchases.shipmentId, shipmentIds))),
     connection.select({ purchaseId: upsPackageLabels.purchaseId, packageId: upsPackageLabels.packageId, trackingNumber: upsPackageLabels.trackingNumber })
       .from(upsPackageLabels).innerJoin(upsLabelPurchases, and(eq(upsLabelPurchases.id, upsPackageLabels.purchaseId), eq(upsLabelPurchases.organizationId, organizationId)))
       .where(and(eq(upsPackageLabels.organizationId, organizationId), inArray(upsLabelPurchases.shipmentId, shipmentIds))),
     connection.select({ id: shipmentPackages.id, shipmentId: shipmentPackages.shipmentId, packageReference: shipmentPackages.packageReference,
-      ordinal: shipmentPackages.ordinal, manualCarrier: shipmentPackages.manualTrackingCarrier, manualNumber: shipmentPackages.manualTrackingNumber }).from(shipmentPackages)
+      ordinal: shipmentPackages.ordinal, weight: shipmentPackages.weightLbs, length: shipmentPackages.dimLengthIn,
+      width: shipmentPackages.dimWidthIn, height: shipmentPackages.dimHeightIn, notes: shipmentPackages.notes, manualCarrier: shipmentPackages.manualTrackingCarrier, manualNumber: shipmentPackages.manualTrackingNumber }).from(shipmentPackages)
       .where(and(eq(shipmentPackages.organizationId, organizationId), inArray(shipmentPackages.shipmentId, shipmentIds))),
     connection.select().from(states).where(and(eq(states.organizationId, organizationId), inArray(states.shipmentId, shipmentIds))),
   ]);
@@ -61,13 +63,20 @@ export async function loadShipmentTrackingSources(organizationId: string, shipme
         lastCarrierUpdateAt: iso(state?.lastEventAt ?? null), lastCheckedAt: iso(state?.lastCheckedAt ?? null),
         estimatedDeliveryDate: state?.estimatedDeliveryDate ?? null, deliveredAt: iso(state?.deliveredAt ?? null), updatesUnavailable: !state?.lastEventAt || Boolean(state.errorCode) };
     });
-    return { ...row, trackingPackages };
+    const activePurchase = includeStaffProgress ? ownedPurchases.find(purchase => purchase.environment === 'live'
+      && (purchase.status === 'PURCHASED' && activeLabels.some(label => label.purchaseId === purchase.id)
+        || purchase.status === 'MAPPING_REQUIRED')) : undefined;
+    const labelState: StaffShipmentProgress['labelState'] = row.status !== 'DRAFT' || !activePurchase ? null :
+      activePurchase.status === 'MAPPING_REQUIRED' ? 'mapping_required' : activePurchase.autoConfirm ? 'needs_confirmation' : 'purchased';
+    return { ...row, trackingPackages, packageCount: boxes.length, labelState,
+      labelPurchaseId: activePurchase?.status === "PURCHASED" ? activePurchase.id : null, hasPackingWork: includeStaffProgress &&
+      boxes.some(box => box.manualNumber || box.notes?.trim() || [box.weight, box.length, box.width, box.height].some(value => Number(value) > 0)) };
   });
 }
 
 /** Batched portal projection; order IDs supplied by a client cannot grant access. */
-async function loadOrderShipments(organizationId: string, orderIds: string[], connection: Connection, customerId?: string) {
-  const result = new Map<string, Awaited<ReturnType<typeof loadShipmentTrackingSources>>>();
+async function loadOrderShipments(organizationId: string, orderIds: string[], connection: Connection, customerId?: string, includeStaffProgress = false) {
+  const result = new Map<string, Array<Awaited<ReturnType<typeof loadShipmentTrackingSources>>[number] & { packedQuantity: number }>>();
   if (!orderIds.length) return result;
   const linked = await connection.select({ shipmentId: shipments.id, orderId: orders.id }).from(shipments)
     .leftJoin(shipmentOrders, and(eq(shipmentOrders.shipmentId, shipments.id), eq(shipmentOrders.organizationId, organizationId)))
@@ -75,8 +84,8 @@ async function loadOrderShipments(organizationId: string, orderIds: string[], co
       or(eq(orders.id, shipments.orderId), eq(orders.id, shipments.primaryOrderId), eq(orders.id, shipmentOrders.orderId))))
     .where(eq(shipments.organizationId, organizationId));
   const ids = [...new Set(linked.map(row => row.shipmentId))];
-  const source = await loadShipmentTrackingSources(organizationId, ids, connection);
-  const items = ids.length ? await connection.select({ packageId: shipmentItems.packageId, orderId: shipmentItems.orderId }).from(shipmentItems)
+  const source = await loadShipmentTrackingSources(organizationId, ids, connection, includeStaffProgress);
+  const items = ids.length ? await connection.select({ shipmentId: shipmentItems.shipmentId, packageId: shipmentItems.packageId, orderId: shipmentItems.orderId, quantity: shipmentItems.quantity }).from(shipmentItems)
     .where(and(eq(shipmentItems.organizationId, organizationId), inArray(shipmentItems.shipmentId, ids))) : [];
   for (const link of linked) {
     const shipment = source.find(row => row.id === link.shipmentId); if (!shipment) continue;
@@ -84,7 +93,9 @@ async function loadOrderShipments(organizationId: string, orderIds: string[], co
     // Combined shipments disclose only this Order's mapped packages.
     const trackingPackages = shipment.trackingPackages.filter(pkg => !pkg.packageId || shipment.scope !== 'MULTI_ORDER' ||
       items.some(item => item.packageId === pkg.packageId && item.orderId === link.orderId));
-    list.push({ ...shipment, trackingPackages }); result.set(link.orderId, list);
+    const packedQuantity = includeStaffProgress ? items.reduce((sum, item) =>
+      item.shipmentId === shipment.id && item.orderId === link.orderId && item.packageId ? sum + item.quantity : sum, 0) : 0;
+    list.push({ ...shipment, trackingPackages, packedQuantity }); result.set(link.orderId, list);
   }
   return result;
 }
@@ -96,12 +107,12 @@ export async function loadPortalShipments(organizationId: string, customerId: st
 }
 
 /** One bounded set of batched reads for the visible page, with no provider calls or writes. */
-export async function loadOrderTrackingSummaries(organizationId: string, orderIds: string[], connection: Connection = db): Promise<Map<string, OrderShipmentTrackingSummary>> {
+export async function loadOrderTrackingSummaries(organizationId: string, orderIds: string[], connection: Connection = db, includeStaffProgress = false): Promise<Map<string, OrderShipmentTrackingSummary>> {
   const result = new Map<string, OrderShipmentTrackingSummary>();
   if (!orderIds.length) return result;
   const owned = await connection.select({ id: orders.id, fulfillmentStatus: orders.fulfillmentStatus, shippingMethod: orders.shippingMethod, trackingNumber: orders.trackingNumber })
     .from(orders).where(and(eq(orders.organizationId, organizationId), inArray(orders.id, [...new Set(orderIds)])));
-  const byOrder = await loadOrderShipments(organizationId, owned.map(order => order.id), connection);
+  const byOrder = await loadOrderShipments(organizationId, owned.map(order => order.id), connection, undefined, includeStaffProgress);
   for (const order of owned) {
     const source = byOrder.get(order.id) ?? [];
     const active = source.filter(row => activeShipment(row.status));
@@ -113,13 +124,23 @@ export async function loadOrderTrackingSummaries(organizationId: string, orderId
     const statusLabel = order.shippingMethod === 'pickup'
       ? order.fulfillmentStatus === 'delivered' ? 'Picked up' : order.fulfillmentStatus === 'partially_picked_up' ? 'Partially picked up' : order.fulfillmentStatus === 'packed' ? 'Ready for pickup' : 'Pickup'
       : orderShippingProgressLabel(order.fulfillmentStatus, active.some(row => row.status.toLowerCase() === 'shipped'));
-    result.set(order.id, { statusLabel, hasShipments: active.length > 0, trackingPackages });
+    const staffShipments: StaffShipmentProgress[] | undefined = includeStaffProgress
+      ? active.map(shipment => ({
+        id: shipment.id, shipmentReference: shipment.shipmentReference, status: shipment.status,
+        carrier: shipment.carrier, serviceLevel: shipment.serviceLevel, updatedAt: iso(shipment.updatedAt),
+        packageCount: shipment.packageCount, packedQuantity: shipment.packedQuantity, labelState: shipment.labelState, hasPackingWork: shipment.hasPackingWork,
+        ...(shipment.labelPurchaseId ? { labelPrint: { purchaseId: shipment.labelPurchaseId,
+          packageIds: shipment.trackingPackages.flatMap(track => track.source === 'purchased' && track.packageId ? [track.packageId] : []) } } : {}),
+        tracking: shipment.trackingPackages.flatMap(track => track.trackingNumber && track.source
+          ? [{ number: track.trackingNumber, source: track.source }] : []),
+      })) : undefined;
+    result.set(order.id, { statusLabel, hasShipments: active.length > 0, trackingPackages, ...(staffShipments ? { staffShipments } : {}) });
   }
   return result;
 }
 
-export async function projectOrderShipmentTracking<T extends { id: string }>(organizationId: string, rows: T[]): Promise<Array<T & { shipmentTracking: OrderShipmentTrackingSummary | null }>> {
-  const summaries = await loadOrderTrackingSummaries(organizationId, rows.map(row => row.id));
+export async function projectOrderShipmentTracking<T extends { id: string }>(organizationId: string, rows: T[], includeStaffProgress = false): Promise<Array<T & { shipmentTracking: OrderShipmentTrackingSummary | null }>> {
+  const summaries = await loadOrderTrackingSummaries(organizationId, rows.map(row => row.id), db, includeStaffProgress);
   return rows.map(row => ({ ...row, shipmentTracking: summaries.get(row.id) ?? null }));
 }
 

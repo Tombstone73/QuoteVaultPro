@@ -31,9 +31,9 @@ describe('fulfillment workspace execution mode', () => {
     expect(state.combinedShipments.map((shipment) => shipment.id)).toEqual(['combined']);
   });
 
-  test('multiple single-order drafts require explicit selection', () => {
+  test('multiple otherwise equal drafts have a stable selection', () => {
     const state = resolveFulfillmentWorkspaceMode({ fulfillmentType: 'SHIP', shipments: ['one', 'two'].map(id => ({ id, status: 'DRAFT', scope: 'SINGLE_ORDER', orderCount: 1 })) });
-    expect(state.singleDraftShipmentId).toBeNull();
+    expect(state.singleDraftShipmentId).toBe('one');
     expect(state.historicalDrafts.map(shipment => shipment.id)).toEqual(['one', 'two']);
   });
 

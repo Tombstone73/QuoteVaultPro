@@ -237,6 +237,8 @@ export const organizations = pgTable("organizations", {
         defaultProofDisclaimerText?: string;
       };
       fulfillment?: {
+        prefillPackageOne?: boolean;
+        autoConfirmLabelPurchases?: boolean;
         pickupRetentionDaysAfterPickedUp?: number;
         verificationPolicy?: 'strict_separate_verification' | 'packing_completes_fulfillment';
       };

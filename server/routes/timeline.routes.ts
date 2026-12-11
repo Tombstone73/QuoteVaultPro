@@ -640,7 +640,7 @@ export function registerTimelineRoutes(
           const shippedLedgerIds = new Set(ledger.filter((event) => event.eventType === 'SHIPMENT_SHIPPED').map((event) => event.entityId));
           const fulfillmentLabels: Record<string, string> = {
             SHIPMENT_CREATED: 'Shipment draft created', SHIPMENT_UPDATED: 'Shipment draft updated',
-            SHIPMENT_SHIPPED: 'Shipment shipped', SHIPMENT_VOIDED: 'Shipment draft voided',
+            SHIPMENT_SHIPPED: 'Shipment marked as shipped', SHIPMENT_VOIDED: 'Shipment draft voided',
             SHIPMENT_REVERSED: 'Shipment quantities reversed', PICKUP_HANDOFF_REVERSED: 'Pickup quantities reversed',
             PICKUP_HANDOFF_RECORDED: 'Pickup handoff recorded', PICKUP_PICKED_UP: 'Pickup completed',
             PICKUP_READY: 'Pickup marked ready', FULFILLMENT_ADMINISTRATIVELY_RESOLVED: 'Fulfillment administratively resolved',
@@ -657,7 +657,10 @@ export function registerTimelineRoutes(
               id: `fulfillment_event:${event.id}`, occurredAt: toIso(event.createdAt),
               actorName: await getActorName(event.actorUserId, null), actorUserId: event.actorUserId,
               entityType: 'fulfillment', eventType: event.eventType,
-              message: fulfillmentLabels[event.eventType] ?? event.eventType.toLowerCase().replace(/_/g, ' '),
+              message: event.eventType === 'SHIPMENT_UPDATED' && payload.action === 'ups_label_purchased' ? 'UPS label purchased'
+                : event.eventType === 'SHIPMENT_UPDATED' && payload.action === 'ups_package_labels_mapped' ? 'UPS labels matched to packages'
+                : event.eventType === 'SHIPMENT_UPDATED' && payload.action === 'manual_package_tracking_changed' ? 'Manual package tracking updated'
+                : fulfillmentLabels[event.eventType] ?? event.eventType.toLowerCase().replace(/_/g, ' '),
               metadata: { fulfillmentEntityType: event.entityType, fulfillmentEntityId: event.entityId, payload },
             });
           }
@@ -665,16 +668,16 @@ export function registerTimelineRoutes(
             const actorName = await getActorName(s.createdByUserId, null);
             const tracking = s.trackingNumber ? ` (${s.trackingNumber})` : '';
 
-            // Legacy shipped rows may predate ledger events; draft and void
-            // rows must never be synthesized as physical shipment history.
-            if (s.shippedAt && !shippedLedgerIds.has(s.id)) events.push({
+            // Retain legacy recorded shipment transitions, including a later reversal.
+            // A DRAFT timestamp alone does not establish that a shipment was confirmed.
+            if (s.shippedAt && ['SHIPPED', 'DELIVERED', 'VOIDED'].includes(s.status.toUpperCase()) && !shippedLedgerIds.has(s.id)) events.push({
               id: `shipment_shipped:${s.id}`,
               occurredAt: toIso(s.shippedAt),
               actorName,
               actorUserId: s.createdByUserId,
               entityType: 'shipment',
               eventType: 'shipped',
-              message: `Shipment shipped${s.carrier ? ` via ${s.carrier}` : ''}${tracking}`,
+              message: `Shipment marked as shipped${s.carrier ? ` via ${s.carrier}` : ''}${tracking}`,
               metadata: { shipmentId: s.id, orderId: s.orderId, carrier: s.carrier, trackingNumber: s.trackingNumber },
             });
 

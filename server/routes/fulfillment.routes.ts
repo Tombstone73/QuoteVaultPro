@@ -227,6 +227,7 @@ export function registerFulfillmentRoutes(
     }
   });
   const upsPurchaseBody = z.object({
+    markShipped: z.boolean().optional(),
     quoteId: z.string().uuid(), optionId: z.string().min(1).max(12),
     customerCharge: z.discriminatedUnion('source', [
       z.object({ source: z.literal('selected_rate'), expectedShippingCents: z.number().int().min(0).max(2_147_483_647).optional() }).strict(),
