@@ -19,7 +19,7 @@ afterEach(() => { jest.restoreAllMocks(); });
 const scope = { organizationId: "pdf-fixture-org", userId: "pdf-fixture-actor" };
 const conversationId = "pdf-fixture-conversation", attachmentId = "00000000-0000-4000-8000-000000000042";
 const config = (vision: boolean) => ({ enabled: true, feature: "assistant", mode: "printershero_managed", source: "printershero_managed_env", settings: null,
-  provider: vision ? "openai" : "openai_compatible", model: vision ? "gpt-4o-mini" : "deepseek-v4-flash",
+  provider: vision ? "openai" : "openai_compatible", model: vision ? "gpt-4o-mini" : "deepseek-v4-pro",
   endpoint: vision ? "https://api.openai.com/v1" : "https://api.deepseek.com/chat/completions", apiKey: "fixture-only" } as const);
 const text = "Invoice FIX-42 from Fixture Paper Company. Two cartons of sample paper total USD 100.00.";
 
@@ -37,7 +37,7 @@ test("native inspection reports a specific inaccessible-file limit without relea
   expect(observation.result).toBeUndefined();
 });
 
-test("DeepSeek-v4-flash rejects a direct native image request before HTTP", async () => {
+test("DeepSeek-v4-pro rejects a direct native image request before HTTP", async () => {
   const wire = jest.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected HTTP"));
   await expect(new OpenAiCompatibleBugReviewProvider().generateOperatorDecision({ orgId: scope.organizationId, feature: "assistant", providerConfig: config(false),
     system: "Inspect the fixture", user: "Read page one", promptVersion: "fixture", toolCatalog: [],

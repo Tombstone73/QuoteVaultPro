@@ -13,9 +13,9 @@ const unknown: AiProviderCapabilities = { descriptor: "unverified", functionTool
 // Validated compatibility descriptors. Aliases share mechanics; unknown names
 // never inherit vision or tools from a substring. No tenant config changes.
 const deepseekDescriptors: ReadonlyArray<{ aliases: readonly string[]; capabilities: AiProviderCapabilities }> = [
-  { aliases: ["deepseek-flash", "deepseek-v4-flash-vision-exp"], capabilities: { descriptor: "deepseek.flash.vision", functionTools: true, nativeWebSearch: false, responsesApi: true, vision: true, reasoning: "deepseek_toggle" } },
+  // DeepSeek routes both legacy Flash aliases to its current vision-capable Flash model.
+  { aliases: ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"], capabilities: { descriptor: "deepseek.flash.vision", functionTools: true, nativeWebSearch: false, responsesApi: true, vision: true, reasoning: "deepseek_toggle" } },
   { aliases: ["deepseek-v4-pro"], capabilities: { descriptor: "deepseek.v4.pro", functionTools: true, nativeWebSearch: true, responsesApi: true, vision: false, reasoning: "deepseek_toggle" } },
-  { aliases: ["deepseek-v4-flash"], capabilities: { descriptor: "deepseek.v4.flash.legacy", functionTools: true, nativeWebSearch: false, responsesApi: true, vision: false, reasoning: "deepseek_toggle" } },
   { aliases: ["deepseek-chat", "deepseek-reasoner"], capabilities: { descriptor: "deepseek.v3.legacy", functionTools: true, nativeWebSearch: false, responsesApi: false, vision: false, reasoning: "none" } },
 ];
 
