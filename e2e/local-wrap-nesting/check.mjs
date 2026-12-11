@@ -4,7 +4,8 @@ import { previewOrigin, startWrapPreview } from "./server.mjs";
 const server = await startWrapPreview();
 let browser;
 try {
-  browser = await chromium.launch({ channel: "chrome", headless: true, args: ["--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"] });
+  browser = await chromium.launch({ ...(process.env.WRAP_TEST_CHROMIUM
+    ? { executablePath: process.env.WRAP_TEST_CHROMIUM } : { channel: "chrome" }), headless: true, args: ["--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"] });
   for (const kind of ["quotes", "orders"]) {
     const page = await browser.newPage({ viewport: { width: kind === "quotes" ? 1300 : 580, height: 900 }, serviceWorkers: "block" });
     await page.route("**/*", route => new URL(route.request().url()).origin === previewOrigin ? route.continue() : route.abort());
@@ -25,6 +26,55 @@ try {
     await page.close();
     console.log("Verified " + kind + " line section, assumptions, two diagrams, selection and recalculation.");
   }
+  const wrapPage = await browser.newPage({ viewport: { width: 1150, height: 900 }, serviceWorkers: "block" });
+  await wrapPage.route("**/*", route => new URL(route.request().url()).origin === previewOrigin ? route.continue() : route.abort());
+  await wrapPage.goto(previewOrigin + "/orders/oversized");
+  await wrapPage.getByRole("button", { name: "Recalculate wrap footage" }).click();
+  const wrap = wrapPage.getByRole("dialog");
+  await wrap.getByLabel("Lead allowance per panel (in)").fill("0");
+  await wrap.getByLabel("Trail allowance per panel (in)").fill("0");
+  await wrap.getByLabel("Billing increment (in)").fill("12");
+  await wrap.getByLabel("Round billable footage").selectOption("run");
+  const calculate = wrap.getByRole("button", { name: "Calculate nest" });
+  await calculate.click();
+  await expect(wrap.getByText("9 of 12")).toBeVisible();
+  await expect(wrap.getByText("3.1, 6.1, 11.1 exceed the usable width", { exact: false })).toBeVisible();
+  await expect(wrap.getByText("Incomplete nest", { exact: true })).toHaveCount(2);
+  const before = await wrap.getByText("Occupied artwork length (partial)", { exact: true }).locator("..").locator("dd").innerText();
+
+  for (const line of [3, 6, 11]) {
+    await wrap.getByRole("button", { name: "Tile to fit line " + line }).click();
+    const editor = wrap.getByRole("group", { name: "Tile line " + line });
+    await expect(calculate).toBeDisabled();
+    await editor.getByLabel("Seam overlap (in)").fill("1");
+  }
+  const firstTileWidth = wrap.getByRole("group", { name: "Tile line 3" }).getByLabel("Tile 1 finished width (in)");
+  await firstTileWidth.fill("50");
+  await expect(wrap.getByText("Each printed tile, including overlap, must fit within the usable width.")).toBeVisible();
+  await expect(calculate).toBeDisabled();
+  await firstTileWidth.fill("40");
+  await expect(wrap.getByRole("group", { name: "Tile line 3" }).getByRole("cell", { name: "41", exact: true })).toBeVisible();
+  await calculate.click();
+  await expect(wrap.getByText("12 of 12")).toBeVisible();
+  await expect(wrap.getByText("Printed tiles placed").locator("..").locator("dd")).toHaveText("6");
+  const after = await wrap.getByText("Occupied artwork length", { exact: true }).locator("..").locator("dd").innerText();
+  const layout = wrap.getByRole("img", { name: /To-scale layout/ });
+  const firstTile = layout.locator("g").filter({ has: wrapPage.locator("title", { hasText: /^3\.1 T1\/2$/ }) }).locator("rect");
+  await expect(firstTile).toHaveAttribute("width", "41");
+  const withinRoll = async () => layout.locator("rect").evaluateAll(rects => rects.every(rect =>
+    Number(rect.getAttribute("x")) + Number(rect.getAttribute("width")) <= 50.000001));
+  expect(await withinRoll()).toBe(true);
+
+  await firstTileWidth.fill("47");
+  await expect(wrap.getByText("12 of 12")).toHaveCount(0);
+  await calculate.click();
+  await expect(wrap.getByText("12 of 12")).toBeVisible();
+  await expect(firstTile).toHaveAttribute("width", "48");
+  expect(await withinRoll()).toBe(true);
+  const edited = await wrap.getByText("Occupied artwork length", { exact: true }).locator("..").locator("dd").innerText();
+  console.log("Verified the order tiling workflow. Occupied footage " + before + " partial, " + after + " tiled, " + edited + " after seam edit.");
+  await wrapPage.close();
+
   const page = await browser.newPage({ serviceWorkers: "block" });
   await page.route("**/*", route => new URL(route.request().url()).origin === previewOrigin ? route.continue() : route.abort());
   await page.goto(previewOrigin + "/");
