@@ -194,7 +194,7 @@ test('ordinary New Chat sends screenshot pixels on demand and reopens the same o
       .onConflictDoUpdate({ target: s.organizationStorageProfiles.organizationId, set: { primaryProviderConfigId: local.id, intakeProviderConfigId: local.id } });
 
     operatorConfig = { ...scriptedConfig, mode: 'printershero_managed', source: 'printershero_managed_env',
-      provider: 'openai_compatible', endpoint: 'https://api.deepseek.com', apiKey: 'fixture', model: 'deepseek-flash' };
+      provider: 'openai_compatible', endpoint: 'https://api.deepseek.com', apiKey: 'fixture', model: 'deepseek-v4-flash' };
     const newDecision = () => new CleanAssistantOperatorDecisionProvider(org, undefined, { resolveProvider: async () => operatorConfig });
     let decision = newDecision();
     decide = input => decision.decide(input);
