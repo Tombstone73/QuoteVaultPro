@@ -1197,7 +1197,7 @@ export const ASSISTANT_MESSAGE_TOO_LONG_MESSAGE = `Assistant messages support up
 export const assistantImageAttachmentSchema = z.object({
   id: assistantSafeIdentifierSchema,
   fileName: z.string().min(1).max(255),
-  mimeType: z.enum(["image/jpeg", "image/png", "image/gif", "image/webp", "application/pdf", "text/csv", "text/tab-separated-values", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "text/plain"]),
+  mimeType: z.enum(["image/jpeg", "image/png", "image/gif", "image/webp", "image/tiff", "application/pdf", "text/csv", "text/tab-separated-values", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "text/plain"]),
   sizeBytes: z.number().int().positive().max(10 * 1024 * 1024),
 }).strict();
 export type AssistantImageAttachment = z.infer<typeof assistantImageAttachmentSchema>;

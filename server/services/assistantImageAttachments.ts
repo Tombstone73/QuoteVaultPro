@@ -4,6 +4,8 @@ import { ASSISTANT_ATTACHMENT_MAX_BYTES, ASSISTANT_ATTACHMENT_MAX_COUNT, assista
 import { and, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { aiConversations, aiMessageAttachments, fileRecords, storagePlacements } from "@shared/schema";
 import type { AssistantImageAttachment } from "@shared/assistantContracts";
+import { artworkRasterType } from "@shared/inboundPdfSizeAnalysis";
+import { analyzeRasterSize } from "./artwork/analyzeRasterSize";
 import { db } from "../db";
 import { storageApplicationService } from "./storage/StorageApplicationService";
 import { readArtworkFileForOrganization } from "./artwork/ArtworkFileAccessService";
@@ -100,9 +102,13 @@ export async function removeAssistantImage(scope: AssistantImageScope, id: strin
   if (!row) throw new AssistantImageError(404, "Pending file not found.");
 }
 
+function canSupplyVisualImage(mimeType: string): mimeType is ImageMime {
+  return mimeType === "image/jpeg" || mimeType === "image/png" || mimeType === "image/gif" || mimeType === "image/webp";
+}
+
 export async function loadAssistantProviderImages(scope: AssistantImageScope, ids: readonly string[]): Promise<AssistantProviderImage[]> {
   const rows = await getAssistantImageRows(scope, ids);
-  return Promise.all(rows.filter(row => row.mimeType.startsWith("image/")).map(row => readAssistantProviderImage(scope, row)));
+  return Promise.all(rows.filter(row => canSupplyVisualImage(row.mimeType)).map(row => readAssistantProviderImage(scope, row)));
 }
 
 async function readAssistantProviderImage(scope: AssistantImageScope, row: typeof aiMessageAttachments.$inferSelect): Promise<AssistantProviderImage> {
@@ -110,8 +116,12 @@ async function readAssistantProviderImage(scope: AssistantImageScope, row: typeo
     organizationId: scope.organizationId, fileRecordId: row.fileRecordId, variant: "original",
   });
   if (!file) throw new AssistantImageError(404, "The original image is unavailable in storage.");
-  if (file.buffer.length > ASSISTANT_IMAGE_MAX_BYTES) throw new AssistantImageError(413, "The original image exceeds the 5 MB visual inspection limit.");
-  return { mimeType: row.mimeType as ImageMime, dataUrl: `data:${row.mimeType};base64,${file.buffer.toString("base64")}` };
+  return providerImage(row.mimeType as ImageMime, file.buffer);
+}
+
+function providerImage(mimeType: ImageMime, buffer: Buffer): AssistantProviderImage {
+  if (buffer.length > ASSISTANT_IMAGE_MAX_BYTES) throw new AssistantImageError(413, "The original image exceeds the 5 MB visual inspection limit.");
+  return { mimeType, dataUrl: `data:${mimeType};base64,${buffer.toString("base64")}` };
 }
 
 /** File bytes remain in private storage. Extracted context is rebuilt from the
@@ -128,9 +138,9 @@ export async function loadAssistantProviderAttachmentContext(scope: AssistantIma
     }
     const file = await readArtworkFileForOrganization({ organizationId: scope.organizationId, fileRecordId: row.fileRecordId, variant: "original" });
     if (!file || file.buffer.length > ASSISTANT_ATTACHMENT_MAX_BYTES) throw new AssistantImageError(409, "An attached file is unavailable. Remove it or retry after storage recovers.");
-    if (row.mimeType.startsWith("image/")) {
+    if (canSupplyVisualImage(row.mimeType)) {
       if (file.buffer.length > ASSISTANT_IMAGE_MAX_BYTES) throw new AssistantImageError(409, "An attached image exceeds its size limit.");
-      images.push({ mimeType: row.mimeType as ImageMime, dataUrl: `data:${row.mimeType};base64,${file.buffer.toString("base64")}` });
+      images.push(providerImage(row.mimeType, file.buffer));
       continue;
     }
     const extracted = await extractAssistantAttachment(file.buffer, row.originalFilename);
@@ -162,8 +172,7 @@ async function extractAssistantOriginal(scope: AssistantImageScope, row: typeof 
   return extracted;
 }
 
-/** Select an inspection path after authorizing the attachment. Metadata reads
- * and unavailable vision need no access to the original bytes. */
+/** Select an inspection path after authorizing the attachment. Filename-only requests need no original bytes. */
 export async function readAssistantInspectionSource(scope: AssistantImageScope, id: string, options: {
   metadataOnly?: boolean; requestedPdfPages?: readonly number[]; vision: boolean;
 }) {
@@ -171,6 +180,18 @@ export async function readAssistantInspectionSource(scope: AssistantImageScope, 
   const attachment = assistantImageDto(row!);
   if (options.metadataOnly) return { kind: "metadata" as const, attachment };
   if (options.requestedPdfPages && attachment.mimeType !== "application/pdf") throw new AssistantImageError(400, "Page inspection requires a PDF.");
+  const rasterType = artworkRasterType(attachment.fileName);
+  if (rasterType && (attachment.mimeType === "image/jpeg" || attachment.mimeType === "image/tiff")) {
+    const file = await readArtworkFileForOrganization({
+      organizationId: scope.organizationId, fileRecordId: row!.fileRecordId, variant: "original",
+    });
+    if (!file || file.buffer.length > ASSISTANT_ATTACHMENT_MAX_BYTES) throw new AssistantImageError(404, "File is unavailable.");
+    const sizeAnalysis = await analyzeRasterSize(file.buffer, rasterType, scope.organizationId, id);
+    if (options.vision && canSupplyVisualImage(attachment.mimeType)) {
+      return { kind: "image" as const, attachment, sizeAnalysis, image: providerImage(attachment.mimeType, file.buffer) };
+    }
+    return { kind: "raster_metadata" as const, attachment, sizeAnalysis };
+  }
   if (attachment.mimeType.startsWith("image/")) {
     if (!options.vision) return { kind: "vision_unavailable" as const, attachment };
     return { kind: "image" as const, attachment, image: await readAssistantProviderImage(scope, row!) };

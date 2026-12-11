@@ -9,7 +9,7 @@ export type InboundPdfPageSize = {
   heightInches: number;
   rotation: number;
   boxes?: Partial<Record<"TrimBox" | "BleedBox" | "CropBox" | "MediaBox", { widthInches: number; heightInches: number }>>;
-  sourceBox: "TrimBox" | "CropBox" | "MediaBox";
+  sourceBox: "TrimBox" | "CropBox" | "MediaBox" | "ImageResolution";
 };
 
 /** Stored on inbound_order_files.metadata_json. Values are numeric so callers can format for their locale. */
@@ -29,6 +29,16 @@ export type InboundPdfSizeAnalysis = {
 export function isInboundPdfAttachment(file: { mimeType?: string | null; sourceFilename?: string | null }): boolean {
   return String(file.mimeType ?? "").toLowerCase().includes("pdf")
     || String(file.sourceFilename ?? "").toLowerCase().endsWith(".pdf");
+}
+
+export function artworkRasterType(filename: string | null | undefined): "JPEG" | "TIFF" | null {
+  if (/\.jpe?g$/i.test(filename ?? "")) return "JPEG";
+  if (/\.tiff?$/i.test(filename ?? "")) return "TIFF";
+  return null;
+}
+
+export function artworkMeasurementType(file: Parameters<typeof isInboundPdfAttachment>[0]) {
+  return artworkRasterType(file.sourceFilename) ?? (isInboundPdfAttachment(file) ? "PDF" : null);
 }
 
 export function inboundPdfFileIdentity(file: { fileRecordId?: string | null; checksum?: string | null; sizeBytes?: number | null }): string | null {

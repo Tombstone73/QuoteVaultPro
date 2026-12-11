@@ -33,7 +33,7 @@ function DocumentEvidence({url, image}: {url:string; image:AssistantImageAttachm
 }
 
 function AssistantSavedImage({ conversationId, image, onInspect }: { conversationId: string; image: AssistantImageAttachment; onInspect?: (attachmentId:string)=>void }) {
-  const isImage = image.mimeType.startsWith("image/");
+  const isImage = image.mimeType.startsWith("image/") && image.mimeType !== "image/tiff";
   const [objectUrl, setObjectUrl] = React.useState<string | null>(null);
   const [failed, setFailed] = React.useState(false);
   React.useEffect(() => {
@@ -93,7 +93,7 @@ export function AssistantComposerInputs({ value, onChange, disabled, images = []
   return <>
     {images.length ? <div className="mb-2 flex max-h-40 gap-2 overflow-x-auto" aria-label="Files to send">
       {images.map(image => <div key={image.key} className="relative w-36 shrink-0 rounded border p-1 text-xs">
-        {isAssistantImageFile(image.file) ? <img src={image.previewUrl} alt={image.file.name} className="h-16 w-full object-contain" /> : <div className="flex h-16 items-center justify-center"><FileText className="h-8 w-8" /></div>}
+        {isAssistantImageFile(image.file) && !/\.tiff?$/i.test(image.file.name) ? <img src={image.previewUrl} alt={image.file.name} className="h-16 w-full object-contain" /> : <div className="flex h-16 items-center justify-center"><FileText className="h-8 w-8" /></div>}
         <p className="truncate" title={image.file.name}>{image.file.name}</p>
         <p className="truncate text-muted-foreground" title={image.file.type || "File"}>{image.file.type || image.file.name.split(".").pop()?.toUpperCase()} · {(image.file.size / 1024).toFixed(1)} KB</p>
         <p role={image.error ? "alert" : "status"} className={image.error ? "text-destructive" : "text-muted-foreground"}>

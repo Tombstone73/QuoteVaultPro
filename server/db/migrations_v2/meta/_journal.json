@@ -1902,6 +1902,9 @@
     },
     {
       "idx":288,"version":"7","when":1798329600000,"tag":"0294_inbound_purchase_order_reviews","breakpoints":true
+    },
+    {
+      "idx":289,"version":"7","when":1798416000000,"tag":"0295_assistant_tiff_attachments","breakpoints":true
     }
   ]
 }

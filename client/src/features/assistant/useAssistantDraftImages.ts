@@ -2,12 +2,12 @@ import * as React from "react";
 import { apiUrl, resolveCanonicalApiRequestUrl } from "@/lib/apiConfig";
 import type { AssistantImageAttachment } from "@shared/assistantContracts";
 
-export const ASSISTANT_IMAGE_ACCEPT = "image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif,.pdf,.csv,.tsv,.xlsx,.docx,.txt";
+export const ASSISTANT_IMAGE_ACCEPT = "image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif,image/tiff,.tif,.tiff,.pdf,.csv,.tsv,.xlsx,.docx,.txt";
 export const ASSISTANT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 export const ASSISTANT_FILE_MAX_BYTES = 10 * 1024 * 1024;
 export const ASSISTANT_IMAGE_MAX_COUNT = 4;
-export const isAssistantImageFile = (file: Pick<File, "type" | "name">) => file.type.startsWith("image/") || /\.(jpe?g|png|gif|webp|heic|heif)$/i.test(file.name);
-const acceptedExtension = /\.(jpe?g|png|gif|webp|heic|heif|pdf|csv|tsv|xlsx|docx|txt)$/i;
+export const isAssistantImageFile = (file: Pick<File, "type" | "name">) => file.type.startsWith("image/") || /\.(jpe?g|png|gif|webp|heic|heif|tiff?)$/i.test(file.name);
+const acceptedExtension = /\.(jpe?g|png|gif|webp|heic|heif|tiff?|pdf|csv|tsv|xlsx|docx|txt)$/i;
 
 export type AssistantDraftImage = {
   key: string;

@@ -1390,6 +1390,62 @@ test('conversation artwork geometry measures image-only pages and enforces the a
   }finally{if(prior===undefined)delete process.env.FILE_STORAGE_ROOT;else process.env.FILE_STORAGE_ROOT=prior;await rm(root,{recursive:true,force:true});}
 });
 
+(process.env.PH_TEST_EXIFTOOL === "1" ? test : test.skip)('ordinary composer reads physical sizes from uploaded JPEG and TIFF originals, including a follow-up', async () => {
+  const url = await conversation();
+  const root = await mkdtemp(path.join(tmpdir(), "ph-raster-chat-"));
+  const priorRoot = process.env.FILE_STORAGE_ROOT;
+  process.env.FILE_STORAGE_ROOT = root;
+  try {
+    const [provider] = await db.insert(s.storageProviderConfigs).values({
+      organizationId: org, providerType: "local_filesystem", role: "canonical",
+      displayName: "Raster fixture", status: "validated", configJson: {},
+    }).returning();
+    await db.insert(s.organizationStorageProfiles).values({
+      organizationId: org, mode: "titan_managed", status: "active", primaryProviderConfigId: provider.id, intakeProviderConfigId: provider.id,
+    }).onConflictDoUpdate({ target: s.organizationStorageProfiles.organizationId, set: { primaryProviderConfigId: provider.id, intakeProviderConfigId: provider.id } });
+
+    const raster = () => sharp({ create: { width: 600, height: 900, channels: 3, background: "#abc" } });
+    const originals = [
+      { filename: "original.jpeg", contentType: "image/jpeg", bytes: await raster().jpeg().withMetadata({ density: 300 }).toBuffer(), width: 2, height: 3 },
+      { filename: "rotated.tiff", contentType: "image/tiff", bytes: await raster().withMetadata({ orientation: 6 }).tiff({ xres: 300 / 25.4, yres: 150 / 25.4, resolutionUnit: "inch" }).toBuffer(), width: 6, height: 2 },
+    ];
+    const attachmentIds: string[] = [];
+    for (const { filename, contentType, bytes } of originals) {
+      const upload = await request(app).post(url + "/attachments").set(signed()).attach("file", bytes, { filename, contentType }).expect(201);
+      expect(upload.body.data).toMatchObject({ fileName: filename, mimeType: contentType, sizeBytes: bytes.length });
+      attachmentIds.push(upload.body.data.id as string);
+    }
+
+    let previousAnalyses: unknown[] = [];
+    decide = async ({ activeAttachmentIds, observations }) => {
+      expect(activeAttachmentIds).toEqual(attachmentIds);
+      if (!observations.length) {
+        return { kind: "call_tools", calls: attachmentIds.map(attachmentId => ({
+          toolName: "application.dispatch", arguments: { operation: "attachments.inspect", arguments: { attachmentId } },
+        })) };
+      }
+      const analyses = observations.map((observation, index) => {
+        const original = originals[index];
+        expect(observation).toMatchObject({ status: "succeeded", result: { data: {
+          fileName: original.filename, visualInspectionPerformed: false,
+          sizeAnalysis: { status: "succeeded", effectiveWidthInches: original.width, effectiveHeightInches: original.height },
+        } } });
+        return (observation.result!.data as { sizeAnalysis: unknown }).sizeAnalysis;
+      });
+      if (previousAnalyses.length) expect(analyses).toEqual(previousAnalyses);
+      previousAnalyses = analyses;
+      return { kind: "complete", response: "The JPEG measures 2 × 3 inches and the oriented TIFF measures 6 × 2 inches." };
+    };
+    for (const [message, attachments] of [["What sizes are these originals?", attachmentIds], ["What was the TIFF size again?", []]] as const) {
+      const result = await request(app).post(url + "/turns").set(signed()).send({ context, message, attachmentIds: attachments, clientRequestId: randomUUID() }).expect(201);
+      expect(result.body.data.message.content).toContain("oriented TIFF measures 6 × 2 inches");
+    }
+  } finally {
+    if (priorRoot === undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT = priorRoot;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('ordinary material review retains the confirmation after cancellation and reports exactly what GO saves', async () => {
   const url = await conversation();
   const [vendor] = await db.insert(s.vendors).values({organizationId:org, name:'Fixture Film Supply'}).returning();

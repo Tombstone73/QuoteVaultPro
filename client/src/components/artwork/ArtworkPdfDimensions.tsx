@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-import { readInboundPdfSizeAnalysis } from "@shared/inboundPdfSizeAnalysis";
+import { artworkRasterType, readInboundPdfSizeAnalysis } from "@shared/inboundPdfSizeAnalysis";
 
 type Props = {
   source: { uploadId: string } | { fileRecordId: string };
@@ -39,11 +39,12 @@ export function ArtworkPdfDimensions({ source, filename, onApply, unavailableRea
     refetchOnWindowFocus: false,
   });
   const analysis = query.data;
+  const sizeLabel = artworkRasterType(filename) ? "image size" : "PDF size";
   const pages = analysis?.status === "succeeded" ? analysis.pages.filter(page => Number.isFinite(page.widthInches) && page.widthInches > 0 && Number.isFinite(page.heightInches) && page.heightInches > 0) : [];
   const selected = pages.find(page => selection?.identity === identity && page.pageNumber === selection.page) ?? pages[0];
   return <div className="mt-1 space-y-1 text-xs text-foreground" onClick={event => event.stopPropagation()}>
-    {query.isPending ? <p role="status">Detecting PDF size…</p> : !selected ? <p role="status">Dimensions unavailable.</p> : <>
-      <p>Detected PDF size: {selected.widthInches} × {selected.heightInches} inches{analysis?.uniformPageSize && pages.length > 1 ? ` · all ${pages.length} pages` : ""}</p>
+    {query.isPending ? <p role="status">Detecting {sizeLabel}…</p> : !selected ? <p role="status">Dimensions unavailable.</p> : <>
+      <p>Detected {sizeLabel}: {selected.widthInches} × {selected.heightInches} inches{analysis?.uniformPageSize && pages.length > 1 ? ` · all ${pages.length} pages` : ""}</p>
       {!analysis?.uniformPageSize && pages.length > 1 && <select
         aria-label={`PDF page dimensions for ${filename}`}
         className="h-7 max-w-full rounded border border-input bg-background px-1 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -51,7 +52,7 @@ export function ArtworkPdfDimensions({ source, filename, onApply, unavailableRea
         onChange={event => setSelection({ identity, page: Number(event.target.value) })}
       >{pages.map(page => <option key={page.pageNumber} value={page.pageNumber}>Page {page.pageNumber}: {page.widthInches} × {page.heightInches} inches</option>)}</select>}
       <div><Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={!onApply} onClick={() => onApply?.(selected.widthInches, selected.heightInches)}>Apply to Line Size</Button></div>
-      <p className="text-muted-foreground">PDF page size may include bleed or crop marks. Finished size changes only when applied.</p>
+      <p className="text-muted-foreground">{selected.sourceBox === "ImageResolution" ? "Image size comes from embedded resolution. " : "PDF page size may include bleed or crop marks. "}Finished size changes only when applied.</p>
       {!onApply && unavailableReason && <p className="text-muted-foreground">{unavailableReason}</p>}
     </>}
   </div>;

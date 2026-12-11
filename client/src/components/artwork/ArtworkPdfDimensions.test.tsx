@@ -7,13 +7,13 @@ import { ArtworkPdfDimensions } from "./ArtworkPdfDimensions";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 const pages = [{ pageNumber: 1, widthInches: 2.25, heightInches: 2 }, { pageNumber: 2, widthInches: 24, heightInches: 36 }];
-async function mount(analysis: unknown, onApply?: (w: number, h: number) => void) {
+async function mount(analysis: unknown, onApply?: (w: number, h: number) => void, filename = "test.pdf") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   global.fetch = jest.fn<typeof fetch>().mockResolvedValue({ ok: true, json: async () => ({ data: { analysis } }) } as Response);
   const host = document.createElement("div"); document.body.append(host);
   const root = createRoot(host);
   const render = async (uploadId = "upload-1") => {
-    await act(async () => { root.render(<QueryClientProvider client={client}><ArtworkPdfDimensions source={{ uploadId }} filename="test.pdf" onApply={onApply} unavailableReason="Configured product size is retained." /></QueryClientProvider>); });
+    await act(async () => { root.render(<QueryClientProvider client={client}><ArtworkPdfDimensions source={{ uploadId }} filename={filename} onApply={onApply} unavailableReason="Configured product size is retained." /></QueryClientProvider>); });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
   };
   await render();
@@ -26,6 +26,24 @@ test("decimal single page applies only on explicit click, with no automatic edit
     expect(view.host.textContent).toContain("2.25 × 2 inches"); expect(apply).not.toHaveBeenCalled();
     act(() => view.host.querySelector("button")!.click()); expect(apply).toHaveBeenCalledWith(2.25, 2);
     expect(fetch).toHaveBeenCalledWith("/api/artwork/pdf-size", expect.objectContaining({ credentials: "include", body: JSON.stringify({ uploadId: "upload-1" }) }));
+  } finally { view.close(); }
+});
+
+test("raster artwork uses the same apply action and leaving it alone keeps the line size", async () => {
+  const apply = jest.fn();
+  const analysis = { status: "succeeded", uniformPageSize: true, pages: [{ pageNumber: 1, widthInches: 6, heightInches: 2, sourceBox: "ImageResolution" }] };
+  const unattended = await mount(analysis, apply, "rotated.tif");
+  try {
+    expect(unattended.host.textContent).toContain("Detected image size: 6 × 2 inches");
+    expect(unattended.host.textContent).toContain("embedded resolution");
+  } finally { unattended.close(); }
+  expect(apply).not.toHaveBeenCalled();
+
+  const view = await mount(analysis, apply, "rotated.tif");
+  try {
+    act(() => view.host.querySelector("button")!.click());
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(apply).toHaveBeenCalledWith(6, 2);
   } finally { view.close(); }
 });
 

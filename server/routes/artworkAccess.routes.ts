@@ -53,7 +53,7 @@ export function registerArtworkAccessRoutes(app: Express, middleware: {
     const inspect = dependencies.inspectArtworkPdfSize ?? (await import("../services/artwork/ArtworkPdfSizeService")).inspectArtworkPdfSize;
     return inspect({ organizationId, userId, source });
   }
-  staffOperationsFor(app).register(defineStaffRead({ id: "artwork.pdfDimensions", description: "Measure PDF page boxes. For active chat documents use source.attachmentId. Staff-supplied finished dimensions can be priced independently.",
+  staffOperationsFor(app).register(defineStaffRead({ id: "artwork.pdfDimensions", description: "Measure PDF page boxes or physical JPEG/TIFF artwork size from embedded resolution. For active chat attachments use source.attachmentId. Staff-supplied finished dimensions can be priced independently.",
     transports: [{ method: "POST", path: "/api/artwork/pdf-size" }], input: z.object({ source: z.union([sourceSchema, z.object({ attachmentId: z.string().uuid() }).strict()]) }).strict(),
     available: () => true, authorize: () => {}, async read(actor, { source }) {
       if ("attachmentId" in source) {

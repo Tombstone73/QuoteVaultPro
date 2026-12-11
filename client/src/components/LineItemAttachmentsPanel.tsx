@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { useToast } from "@/hooks/use-toast";
 import { Paperclip, Upload, Download, X, Loader2, Image, FileText, File, ChevronDown, ChevronUp, Sparkles, Eye } from "lucide-react";
 import { cn, isValidHttpUrl } from "@/lib/utils";
+import { artworkMeasurementType } from "@shared/inboundPdfSizeAnalysis";
 import { getAttachmentDisplayName, isPdfAttachment, getPdfPageCount } from "@/lib/attachments";
 import { getAttachmentPollingInterval, isAttachmentSettled } from "@/lib/attachments/attachmentStatus";
 import { mergeQuoteLineItemRows } from "@/lib/attachments/quoteLineItemRows";
@@ -1334,7 +1335,7 @@ export function LineItemAttachmentsPanel({
                     <div className="text-[11px] text-muted-foreground">
                       {formatFileSize(file.sizeBytes)} · staged
                     </div>
-                    {showPdfDimensions && isPdfAttachment({ fileName: file.fileName, mimeType: file.mimeType }) && <ArtworkPdfDimensions key={file.uploadId} source={{ uploadId: file.uploadId }} filename={file.fileName} onApply={onApplyPdfDimensions} unavailableReason={pdfDimensionsUnavailableReason} />}
+                    {showPdfDimensions && artworkMeasurementType({ sourceFilename: file.fileName, mimeType: file.mimeType }) && <ArtworkPdfDimensions key={file.uploadId} source={{ uploadId: file.uploadId }} filename={file.fileName} onApply={onApplyPdfDimensions} unavailableReason={pdfDimensionsUnavailableReason} />}
                     {file.allocationSource === "automatic" && (
                       <div className="text-[11px] text-muted-foreground">Auto-filled from line quantity when unambiguous</div>
                     )}
@@ -1541,8 +1542,8 @@ export function LineItemAttachmentsPanel({
                             </span>
                           )}
                         </div>
-                        {showPdfDimensions && isPdf && (file.fileRecordId
-                          ? <ArtworkPdfDimensions key={file.fileRecordId} source={{ fileRecordId: file.fileRecordId }} filename={fileName} onApply={onApplyPdfDimensions} unavailableReason={pdfDimensionsUnavailableReason} />
+                        {showPdfDimensions && artworkMeasurementType({ sourceFilename: file.originalFilename || file.fileName, mimeType: file.mimeType }) && (file.fileRecordId
+                          ? <ArtworkPdfDimensions key={file.fileRecordId} source={{ fileRecordId: file.fileRecordId }} filename={file.originalFilename || file.fileName} onApply={onApplyPdfDimensions} unavailableReason={pdfDimensionsUnavailableReason} />
                           : <p className="mt-1 text-xs text-muted-foreground">Dimensions unavailable.</p>)}
                         {isPdf && pageCount !== null && (
                           <span className="text-[10px] text-muted-foreground">

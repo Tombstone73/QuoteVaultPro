@@ -24,7 +24,7 @@ const ZIP_MAX_EXPANDED_BYTES = 30 * 1024 * 1024;
 const ZIP_MAX_ENTRY_BYTES = 12 * 1024 * 1024;
 
 export type AssistantAttachmentMime =
-  | "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+  | "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/tiff"
   | "application/pdf" | "text/csv" | "text/tab-separated-values"
   | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
   | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -262,7 +262,7 @@ async function extractPdf(buffer: Buffer): Promise<AssistantExtractedFile> {
 export async function extractAssistantAttachment(buffer: Buffer, fileName: string): Promise<AssistantExtractedFile> {
   if (!buffer.length || buffer.length > ASSISTANT_ATTACHMENT_MAX_BYTES) failLimit("Choose a file up to 10 MB; images are limited to 5 MB.");
   const extension = extname(fileName).toLowerCase();
-  if ([".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif"].includes(extension)) {
+  if ([".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff"].includes(extension)) {
     const image = await normalizeAssistantImageSource({ fileName, buffer });
     return { mimeType: image.mimeType, text: "", tables: [], pageCount: null, scannedPageNumbers: [], warnings: [] };
   }
@@ -277,7 +277,7 @@ export async function extractAssistantAttachment(buffer: Buffer, fileName: strin
     const text = ensureCharacters(safeUtf8(buffer, "Text file"));
     return { mimeType: "text/plain", text, tables: [], pageCount: null, scannedPageNumbers: [], warnings: [] };
   }
-  throw new AssistantImageError(415, "Use PDF, CSV, TSV, XLSX, DOCX, TXT, JPG, PNG, GIF, WebP, or HEIC.");
+  throw new AssistantImageError(415, "Use PDF, CSV, TSV, XLSX, DOCX, TXT, JPG, PNG, GIF, WebP, TIFF, or HEIC.");
 }
 
 export async function normalizeAssistantAttachmentSource(source: { fileName: string; buffer: Buffer }) {

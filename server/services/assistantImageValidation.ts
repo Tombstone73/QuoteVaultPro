@@ -16,10 +16,10 @@ export async function normalizeAssistantImageSource(source: { fileName: string; 
     metadata = await sharp(source.buffer, { limitInputPixels: 40_000_000 }).metadata();
     await sharp(source.buffer, { limitInputPixels: 40_000_000 }).resize(1, 1).toBuffer();
   } catch {
-    throw new AssistantImageError(415, "This file is not a readable image. Use JPG, PNG, GIF, or WebP.");
+    throw new AssistantImageError(415, "This file is not a readable image. Use JPG, PNG, GIF, WebP, or TIFF.");
   }
   let buffer = source.buffer;
-  let mimeType = MIME_BY_FORMAT[metadata.format as keyof typeof MIME_BY_FORMAT];
+  let mimeType: ImageMime | "image/tiff" | undefined = metadata.format === "tiff" ? "image/tiff" : MIME_BY_FORMAT[metadata.format as keyof typeof MIME_BY_FORMAT];
   let fileName = source.fileName.replace(/[\\/\u0000-\u001f]/g, "_").slice(0, 240) || "image";
   if (metadata.format === "heif") {
     try {
@@ -31,7 +31,7 @@ export async function normalizeAssistantImageSource(source: { fileName: string; 
     }
   }
   if (!mimeType || buffer.length > ASSISTANT_IMAGE_MAX_BYTES) {
-    throw new AssistantImageError(415, "Use a JPG, PNG, GIF, or WebP image up to 5 MB.");
+    throw new AssistantImageError(415, "Use a JPG, PNG, GIF, WebP, or TIFF image up to 5 MB.");
   }
   return { buffer, mimeType, fileName };
 }
