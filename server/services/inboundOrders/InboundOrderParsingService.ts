@@ -643,8 +643,17 @@ export class InboundOrderParsingService {
   }
 
   async buildEvidenceBundle(organizationId: string, record: InboundOrderRecord, capturedFiles?: InboundOrderFile[], deadline?: InboundParseDeadline): Promise<InboundOrderEvidenceBundle> {
-    const files = capturedFiles ?? await this.repository.listFiles(organizationId, record.id);
+    const storedFiles = capturedFiles ?? await this.repository.listFiles(organizationId, record.id);
+    const primary = record.purchaseOrderSourceFileId
+      ? storedFiles.find(file => file.metadataJson.purchaseOrderReviewOriginalFileId === record.purchaseOrderSourceFileId) : null;
+    if (record.purchaseOrderSourceFileId && !primary) {
+      throw new InboundParseFailure("attachment_unavailable", "The selected PO document is unavailable. Review the source email before trying again.", "evidence_collection");
+    }
+    // Artwork stays available in the review picker, but cannot supply another
+    // attachment's lines or PO number to the selected document's parse.
+    const files = primary ? [primary] : storedFiles;
     const manualClassifications = await this.getManualAttachmentClassifications(organizationId, record.id);
+    if (primary) manualClassifications.set(`file:${primary.id}`, { classification: "PO" });
     const vision = files.some(file => /pdf/i.test(file.mimeType ?? "") || /\.pdf$/i.test(file.sourceFilename ?? ""))
       ? await this.resolveDocumentVision(organizationId).catch(() => false) : false;
     return this.evidenceService.buildEvidenceBundle({
@@ -843,7 +852,9 @@ export class InboundOrderParsingService {
         "Propose order.jobLabel from an explicit job name or the meaningful email subject. Keep it separate from the catalog product name. Read description-table rows and Stock/Material specifications, even when heuristic summary fields are null. Retain the literal material thickness/unit; never convert mil to mm by assumption. Preserve different front/back artwork instructions and finishing. For an approved price equation, retain its stated final total and rush component as source evidence, never a selling-price override.",
         "For order.jobLabel, prefer the literal project, campaign, or job name in the message or its documents. Leave it null when the only evidence is a bare PO number, generic subject, or product category; do not invent a job name.",
         "Think like a print CSR: flag missing size, quantity, artwork, material, and other decisions that block accurate order entry.",
-        "Treat purchase order attachments as highest-priority evidence, then other PDF/text attachment content, then email body, then subject.",
+        record.purchaseOrderSourceFileId
+          ? "This is a review of one selected customer PO. Use that document as the source for its PO number and all order lines. Use the email only for customer context and instructions that clearly apply to this PO. Never add another PO number, line, or quantity from the email."
+          : "Treat purchase order attachments as highest-priority evidence, then other PDF/text attachment content, then email body, then subject.",
         "Read supplied PDF page images together with text and form values. Form field names can be arbitrary or misleading: use page labels and geometry. Existing poSummary values are heuristic hints, not superior to the original document. Never interpret unit-price lot quantities as money or digits in a price as order quantity.",
         "Identify the ordering customer/PO issuer separately from the supplier/recipient, bill-to and ship-to. A pickup instruction in a ship-to company box is not a customer name. Use the sender and visible issuer evidence; leave ambiguous identities unresolved.",
         "Preserve the full requested product/job name, finished size, quantity, material/adhesive, print sides, cutting, packaging, fulfillment and in-hands deadline. Distinguish order date from in-hands date. Preserve EOD and other deadline instructions in notes. Explicit PO corrections to reference/artwork template quantities take precedence; do not split their instruction text into extra products.",
@@ -938,10 +949,13 @@ export class InboundOrderParsingService {
     const interpretedPo = draft.order.poNumber;
     const poIsIntakeText = interpretedPo && [evidence.reference, evidence.subject].some(value => value?.trim().toLowerCase() === interpretedPo.toLowerCase());
     const documentPo = evidenceBundle?.items.find(item => item.documentType === "purchase_order" && item.poSummary?.poNumber)?.poSummary?.poNumber;
-    const poNumber = (!poIsIntakeText ? interpretedPo : null) ?? documentPo ?? sourcePo;
+    const poNumber = record.purchaseOrderSourceFileId
+      ? documentPo ?? (!poIsIntakeText && interpretedPo !== sourcePo ? interpretedPo : null)
+      : (!poIsIntakeText ? interpretedPo : null) ?? documentPo ?? sourcePo;
     draft = { ...draft, order: { ...draft.order, poNumber } };
     const signatureRefined = this.removeSignatureOnlyLineItems(record, draft);
-    const evidenceRefined = evidenceBundle ? this.applyReconciledEvidence(this.applyAttachmentEvidencePriority(signatureRefined, evidenceBundle), evidenceBundle) : signatureRefined;
+    const attachmentRefined = evidenceBundle ? this.applyAttachmentEvidencePriority(signatureRefined, evidenceBundle) : signatureRefined;
+    const evidenceRefined = evidenceBundle && !record.purchaseOrderSourceFileId ? this.applyReconciledEvidence(attachmentRefined, evidenceBundle) : attachmentRefined;
     const hasPurchaseOrderDueDate = Boolean(
       evidenceBundle?.items.some((item) => item.documentType === "purchase_order" && item.poSummary?.dueDate),
     );
@@ -956,15 +970,15 @@ export class InboundOrderParsingService {
       order: { ...dateRefined.order, requestedDueDate: proposal.date, requestedDeadline: proposal,
         warnings: deadlineConflict ? [...dateRefined.order.warnings, warning("interpretation_evidence_disagreement", `Interpreted deadline ${proposal.date}; advisory PO summary ${sourceDate}. Review the original evidence. Neither value was overwritten.`, "warning", "order.requestedDueDate")] : dateRefined.order.warnings },
     } : dateRefined;
-    const quantityRefined = this.applyQuantityWordInference(record, deadlineRefined);
+    const quantityRefined = record.purchaseOrderSourceFileId ? deadlineRefined : this.applyQuantityWordInference(record, deadlineRefined);
     // Segment before field extraction.  Structured extraction is deliberately
     // candidate-scoped below; enriching a single AI line item from the entire
     // message was allowing a later banner (or artwork) to overwrite a sign.
     // A complete interpreted line is not a template for regex reconstruction.
     // Gap-filling segmentation remains available for incomplete legacy output.
     const hasInterpretedLines = draft.lineItems.length > 0 && draft.lineItems.every(line => line.productName && line.quantity && line.width && line.height);
-    const segmentedDraft = hasInterpretedLines ? quantityRefined : this.applyLineItemSegmentation(record, quantityRefined, evidenceBundle);
-    const structuredRefined = this.applyStructuredLineItemInference(record, segmentedDraft, evidenceBundle);
+    const segmentedDraft = hasInterpretedLines || record.purchaseOrderSourceFileId ? quantityRefined : this.applyLineItemSegmentation(record, quantityRefined, evidenceBundle);
+    const structuredRefined = record.purchaseOrderSourceFileId ? segmentedDraft : this.applyStructuredLineItemInference(record, segmentedDraft, evidenceBundle);
     const detectedDraft = this.applyMissingDecisionDetection(structuredRefined);
     const jobLabel = suggestInboundJobLabel(detectedDraft.order.jobLabel, getManualInboundEvidence(record).subject, detectedDraft.order.poNumber);
     const decisionsRefined = { ...detectedDraft, order: { ...detectedDraft.order, jobLabel, confidence: draft.order.confidence }, globalWarnings: [...detectedDraft.globalWarnings] };

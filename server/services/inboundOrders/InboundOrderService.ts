@@ -174,6 +174,7 @@ export type InboundQuoteActivityProjection = {
 };
 
 export type InboundOrderDetail = {
+  purchaseOrderReviews?: import("@shared/inboundOrdersApi").InboundPurchaseOrderReview[];
   record: InboundOrderRecordWithTrust;
   source: InboundOrderSource | null;
   lineItems: InboundOrderLineItem[];
@@ -2322,6 +2323,9 @@ export class InboundOrderService {
         : null,
     };
 
+    if (record.sourceType === "email" && typeof this.repository.listPurchaseOrderReviews === "function") {
+      detail.purchaseOrderReviews = await this.repository.listPurchaseOrderReviews(args.organizationId, record.purchaseOrderEmailId ?? record.id);
+    }
     const linkedOrderId = inboundLinkedOrderId(detail.record);
     if (linkedOrderId) {
       const order = await this.orderRepository.getOrderById(args.organizationId, linkedOrderId);
@@ -2329,6 +2333,10 @@ export class InboundOrderService {
         prepressLineItemId: order.lineItems?.find(line => ["ready_for_prepress", "in_prepress"].includes(line.workflowState ?? ""))?.id ?? null } : null;
     }
     return this.attachQuoteLinkage(args.organizationId, detail, synchronize);
+  }
+
+  async openPurchaseOrderReview(args: { organizationId: string; actorUserId: string; inboundRecordId: string; fileId: string; purpose: "order" | "revision" }) {
+    return this.repository.openPurchaseOrderReview({ ...args, emailId: args.inboundRecordId });
   }
 
   async createManualInboundOrder(args: ManualInboundOrderCreateInput & ManualInboundOrderCreateRequest): Promise<{
@@ -3360,6 +3368,12 @@ export class InboundOrderService {
     if (inboundLinkedOrderId(current.record)) {
       return this.convertInboundReviewDraftToOrder(args);
     }
+    if (current.record.normalizedPayloadJson.purchaseOrderReviewPurpose === "revision") {
+      throw new InboundEvidenceConflictError("This PO is being reviewed as a revision. Attach it to an existing Order.");
+    }
+    if (!current.record.purchaseOrderEmailId && current.purchaseOrderReviews?.length) {
+      throw new InboundEvidenceConflictError("Create orders from the individual PO reviews for this email.");
+    }
     if (args.draft.reviewedOrderJson.intent === 'quote') throw new InboundOrderTransitionError('This draft is a Quote request. Use Convert to Draft Quote, or deliberately change Prepare as to Order after confirming the customer is ordering.', 400);
 
     // A previous manual ready handoff can be reused only when no form values
@@ -4066,6 +4080,7 @@ export class InboundOrderService {
           inboundRecordId: args.inboundRecordId,
           actorUserId: args.actorUserId,
           snapshotId: latestSnapshot.id,
+          purchaseOrderNumber: payload.reviewedOrderJson.poNumber,
         });
 
         if (!claimed) return null;
@@ -4153,6 +4168,9 @@ export class InboundOrderService {
             inboundRecordId: args.inboundRecordId,
             inboundDraftId: args.inboundRecordId,
             sourceType: detail.record.sourceType,
+            ...(detail.record.purchaseOrderEmailId && {
+              inboundEmailId: detail.record.purchaseOrderEmailId, sourcePurchaseOrderFileId: detail.record.purchaseOrderSourceFileId,
+            }),
             sourceSubject: stringFromUnknown(getPathValue(detail.record.rawPayloadJson, "subject")),
             sourceReference: detail.record.externalReference ?? null,
             resultingOrderId: order.id,
@@ -4247,6 +4265,9 @@ export class InboundOrderService {
     }
 
     const { record, latestReviewSnapshot } = detail;
+    if (!record.createdQuoteId && (record.purchaseOrderEmailId || detail.purchaseOrderReviews?.length)) {
+      throw new InboundEvidenceConflictError("This email is being handled through individual PO reviews. Use the original Order for revisions.");
+    }
     const preview = await this.buildQuoteDraftPreview(detail);
     const reviewedPayload = latestReviewSnapshot ? this.reviewDraftPayloadFromSnapshot(latestReviewSnapshot) : null;
     const artworkStatus = reviewedPayload?.reviewedArtworkJson.status ?? null;
@@ -4648,6 +4669,7 @@ export class InboundOrderService {
       draft,
       files: args.files,
       reviewedLineItemsJson,
+      separatePurchaseOrder: Boolean(args.record.purchaseOrderSourceFileId),
     });
     const linkedLines = artworkLinkSuggestions.reviewedLineItemsJson;
     const filesById = new Map(args.files.map(file => [file.id, file]));
@@ -4748,6 +4770,7 @@ export class InboundOrderService {
     draft: InboundOrderParsedDraft;
     files: InboundOrderFile[];
     reviewedLineItemsJson: InboundOrderReviewDraftPayload["reviewedLineItemsJson"];
+    separatePurchaseOrder: boolean;
   }): {
     reviewedLineItemsJson: InboundOrderReviewDraftPayload["reviewedLineItemsJson"];
     unassignedAttachments: InboundOrderArtworkLink[];
@@ -4775,6 +4798,10 @@ export class InboundOrderService {
             ? baseLink.classificationReasons.join("; ")
             : "Attachment is not classified as artwork; staff review is required.",
         });
+        continue;
+      }
+      if (args.separatePurchaseOrder) {
+        unassignedAttachments.push({ ...baseLink, reason: "Assign this file only if it belongs to this PO." });
         continue;
       }
       const scores = reviewedLineItemsJson.map((lineItem, index) => ({

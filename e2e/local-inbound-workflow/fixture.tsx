@@ -153,7 +153,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   const method = init?.method?.toUpperCase() ?? 'GET';
   const payload = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
   if (!path.startsWith('/api/')) return originalFetch(input, init);
-  if (window.location.port === '4189' && (path === '/api/inbound-orders' || path.startsWith('/api/inbound-orders/'))) return originalFetch(input, init);
+  if ((window.location.port === '4189' || (window as any).__nativeInboundFixture) && (path === '/api/inbound-orders' || path.startsWith('/api/inbound-orders/'))) return originalFetch(input, init);
   const raw = (data:unknown) => new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});
   if ((window as any).__workspaceTabsFixture && /^\/api\/orders\/(existing-a|existing-b|qa-direct-order)$/.test(path) && method === 'GET') return raw({
     ...(path.endsWith('qa-direct-order') ? directOrderPayload : {}),

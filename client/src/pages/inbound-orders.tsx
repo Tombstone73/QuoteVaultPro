@@ -5691,6 +5691,10 @@ function CleanSourceDocuments({
   onOpenAttachment,
   onCloseInlineAttachment,
   onAttachToExistingOrder,
+  onSelectPurchaseOrderReview,
+  onStartPurchaseOrderReview,
+  onMarkPurchaseOrderSupporting,
+  isOpeningPurchaseOrderReview,
   onTrustAction,
   trustDisabled,
   isTrusting,
@@ -5724,6 +5728,10 @@ function CleanSourceDocuments({
   onOpenAttachment: (recordId: string, file: ClientInboundOrderFile) => void;
   onCloseInlineAttachment: () => void;
   onAttachToExistingOrder: (recordId: string) => void;
+  onSelectPurchaseOrderReview: (recordId: string) => void;
+  onStartPurchaseOrderReview: (fileId: string, purpose: "order" | "revision") => void;
+  onMarkPurchaseOrderSupporting: (fileId: string) => void;
+  isOpeningPurchaseOrderReview: boolean;
   onTrustAction: (record: ClientInboundOrderRecord, action: InboundRecordTrustAction) => void;
   trustDisabled: boolean;
   isTrusting: boolean;
@@ -5731,6 +5739,9 @@ function CleanSourceDocuments({
 }) {
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<Set<string>>(() => new Set());
   const [showAllEmailAttachments, setShowAllEmailAttachments] = useState(false);
+  const purchaseOrderReviews = detail?.purchaseOrderReviews ?? [];
+  const emailOrderId = selectedRecord && !selectedRecord.purchaseOrderEmailId ? inboundLinkedOrderId(detail?.record ?? selectedRecord) : null;
+  const orderHref = (id: string) => buildOrderDetailReturnPath(`/orders/${encodeURIComponent(id)}`, `${window.location.pathname}${window.location.search}`);
   useEffect(() => {
     setSelectedAttachmentIds(new Set());
     setShowAllEmailAttachments(false);
@@ -5753,7 +5764,7 @@ function CleanSourceDocuments({
   const visibleEmailAttachmentFiles = showAllEmailAttachments
     ? emailAttachmentFiles
     : emailAttachmentFiles.slice(0, 5);
-  const poFiles = files.filter(isLikelyPoEvidenceFile);
+  const poFiles = (detail?.files ?? []).filter(isLikelyPoEvidenceFile);
   const needsInitialParse = !reviewDraft;
   const parseLabel = parseError || parseCompletedWithoutDraft ? "Retry Parse" : needsInitialParse ? "Parse" : "Reparse";
   const artworkLinks = attachmentLinks.filter((link) => classificationForLink(link) === "ARTWORK");
@@ -5817,6 +5828,10 @@ function CleanSourceDocuments({
       <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-3 py-2">
         <div>
           <div className="text-[11px] font-bold uppercase tracking-[0.18em] text-foreground">Source Documents</div>
+          {record.purchaseOrderEmailId && <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+            <Button type="button" size="sm" variant="outline" onClick={() => onSelectPurchaseOrderReview(record.purchaseOrderEmailId!)}>Back to source email</Button>
+            <span>{record.sourceLabel}</span>
+          </div>}
           {reparseRecommended && (
             <div className="mt-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-200">Combined sources changed. Reparse recommended before conversion.</div>
           )}
@@ -5838,7 +5853,21 @@ function CleanSourceDocuments({
           </Button>
         </div>
       </div>
-      {record.sourceType === "email" && <div className="shrink-0 border-b border-border bg-card px-3 py-2 text-xs text-foreground" data-testid="clean-sender-trust-controls">
+      {!record.purchaseOrderEmailId && purchaseOrderReviews.length > 0 && <section aria-label="Orders and PO drafts for this email" className="max-h-40 shrink-0 overflow-auto border-b border-border bg-card px-3 py-2 text-xs">
+        <h3 className="mb-1 font-semibold">Orders and PO drafts</h3>
+        <ul className="space-y-1">
+          {emailOrderId && <li><a className="underline" href={orderHref(emailOrderId)}>Order {detail?.linkedOrder?.orderNumber ?? "link"}</a> · Email-level link</li>}
+          {purchaseOrderReviews.map(review => <li key={review.id} className="flex flex-wrap items-center gap-2">
+            <span>{review.filename ?? "PO attachment"}</span>
+            {review.orderId
+              ? <a className="font-semibold underline" href={orderHref(review.orderId)}>Order {review.orderNumber ?? "link"}{review.purpose === "revision" ? " · Revision" : ""}</a>
+              : review.purpose === "revision"
+                ? <Button type="button" size="sm" variant="outline" className="h-7" onClick={() => onAttachToExistingOrder(review.id)}>Resume revision</Button>
+                : <Button type="button" size="sm" variant="outline" className="h-7" onClick={() => onSelectPurchaseOrderReview(review.id)}>Resume draft</Button>}
+          </li>)}
+        </ul>
+      </section>}
+      {record.sourceType === "email" && !record.purchaseOrderEmailId && <div className="shrink-0 border-b border-border bg-card px-3 py-2 text-xs text-foreground" data-testid="clean-sender-trust-controls">
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className="text-foreground">{senderTrustLabels[record.senderTrustStatus ?? "unknown"] ?? "Unknown sender trust"}</Badge>
           {!isTrustedInboundRecord(record) && <Button type="button" size="sm" variant="outline" className="h-auto min-h-7 whitespace-normal px-2 text-xs" disabled={trustDisabled || !evidence.senderEmail} onClick={() => onTrustAction(record, "trust_sender")}>
@@ -5979,8 +6008,11 @@ function CleanSourceDocuments({
             />
             {poFiles.length === 0 ? (
               <div className="rounded border border-dashed border-border px-3 py-10 text-center text-sm text-foreground">No PO detected.</div>
-            ) : poFiles.map((file) => (
-              <CleanSelectableAttachment key={file.id} file={file} selected={selectedAttachmentIds.has(file.id)} onToggle={(selected) => toggleAttachmentSelected(file.id, selected)}>
+            ) : poFiles.map((file) => {
+              const review = purchaseOrderReviews.find(item => item.sourceFileId === file.id);
+              const link = linkForFile(file);
+              const supporting = classificationForLink(link) === "REFERENCE" && link.manualOverride;
+              return <CleanSelectableAttachment key={file.id} file={file} selected={selectedAttachmentIds.has(file.id)} onToggle={(selected) => toggleAttachmentSelected(file.id, selected)}>
                 <div
                   role="button"
                   tabIndex={0}
@@ -6001,8 +6033,15 @@ function CleanSourceDocuments({
                     <div className="mt-1 text-[11px] font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-200">Likely PO / Reference PDF</div>
                   )}
                 </div>
-              </CleanSelectableAttachment>
-            ))}
+                {record.sourceType === "email" && !record.purchaseOrderEmailId && !review && file.fileRecordId && file.inboundRecordId === record.id
+                  && ["available", "linked"].includes(file.status) && /\.(pdf|docx|txt|csv)$/i.test(file.sourceFilename ?? "") && <div className="mt-2 flex flex-wrap gap-2">
+                  {!supporting && <Button type="button" size="sm" title="Start a separate draft for review" onClick={() => onStartPurchaseOrderReview(file.id, "order")} disabled={isOpeningPurchaseOrderReview}>Create order from this PO</Button>}
+                  <Button type="button" size="sm" variant="outline" onClick={() => onStartPurchaseOrderReview(file.id, "revision")} disabled={isOpeningPurchaseOrderReview}>Attach as revision</Button>
+                  {!supporting && <Button type="button" size="sm" variant="outline" onClick={() => onMarkPurchaseOrderSupporting(file.id)} disabled={isBulkClassifying}>Use as supporting evidence</Button>}
+                </div>}
+                {supporting && <p className="text-xs text-muted-foreground">Supporting evidence for review or attachment to an existing Order.</p>}
+              </CleanSelectableAttachment>;
+            })}
             {poEvidenceItems.length > 0 && (
               <div className="mt-4 rounded border border-border bg-background p-3">
                 <div className="text-xs font-bold uppercase tracking-wide text-foreground">PO Extraction Summary</div>
@@ -7878,7 +7917,7 @@ function CleanOrderWorkstation({
         <div className="flex flex-wrap justify-end gap-2">
           <Button type="button" size="sm" variant="ghost" className="h-8 px-2 text-xs" onClick={onReject} disabled={rejectDisabled || isCleaningUp}>{isRejecting && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}Reject</Button>
           <Button type="button" size="sm" className="h-8 px-2 text-xs" onClick={() => { void onSave(form).catch(() => undefined); }} disabled={!dirty || isSaving}>{isSaving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}Save Draft</Button>
-          <Button type="button" size="sm" variant="outline" className="h-8 px-2 text-xs" onClick={() => { void onConvertQuote().catch(() => undefined); }} disabled={!canCreateDraftQuote || isConverting} title={quoteBlockers[0] ?? quoteWarnings[0] ?? "Create draft quote"}>
+          <Button type="button" size="sm" variant="outline" className="h-8 px-2 text-xs" onClick={() => { void onConvertQuote().catch(() => undefined); }} disabled={Boolean(selectedRecord.purchaseOrderEmailId) || !canCreateDraftQuote || isConverting} title={quoteBlockers[0] ?? quoteWarnings[0] ?? "Create draft quote"}>
             {isConverting && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
             Convert to Draft Quote
           </Button>
@@ -8883,6 +8922,34 @@ export default function InboundOrdersPage() {
     },
   });
 
+  const selectPurchaseOrderReview = (recordId: string) => {
+    setSelectedId(recordId);
+    setSourceDocumentTab("po");
+    const location = new URL(window.location.href);
+    location.searchParams.set("recordId", recordId);
+    window.history.replaceState(window.history.state, "", `${location.pathname}${location.search}${location.hash}`);
+  };
+  const openPurchaseOrderReviewMutation = useMutation({
+    mutationFn: ({ recordId, fileId, purpose }: { recordId: string; fileId: string; purpose: "order" | "revision" }) =>
+      postJson<{ success: true; data: { reviewId: string; orderId: string | null; purpose: "order" | "revision"; created: boolean } }>(
+        `/api/inbound-orders/${recordId}/purchase-order-reviews`, { fileId, purpose }),
+    onSuccess: ({ data }, { recordId }) => {
+      void queryClient.invalidateQueries({ queryKey: ["/api/inbound-orders", recordId], exact: true });
+      selectPurchaseOrderReview(data.reviewId);
+      if (data.purpose === "revision" && !data.orderId) {
+        openAttachToExistingOrder(data.reviewId, true);
+      } else if (data.created && !parseInFlightRef.current) {
+        keepCurrentDraftAfterParseRef.current = false;
+        parseInFlightRef.current = true;
+        setParseCompletedWithoutDraftRecordId(null);
+        setParseCompletedWithoutDraftMessage(null);
+        setParsingRecordId(data.reviewId);
+        parseMutation.mutate(data.reviewId);
+      }
+    },
+    onError: (error: Error) => toast({ title: "Could not open the PO review", description: error.message, variant: "destructive" }),
+  });
+
   const saveReviewDraftMutation = useMutation({
     mutationFn: ({ recordId, draft }: { recordId: string; draft: ReviewDraftFormState }) => (
       putJson<ClientInboundOrderReviewDraftResponse>(`/api/inbound-orders/${recordId}/review-draft`, { ...draft, expectedSnapshotId: localDraft.expectedSnapshotId(recordId) })
@@ -9348,6 +9415,11 @@ export default function InboundOrdersPage() {
         title: response.data.alreadyConverted ? "Order already exists" : "Order Created",
         description: `Order ${orderNumber} is durably linked and ready to open. Gmail synchronization is separate from Order creation.`,
       });
+      const emailId = response.data.inbound?.record.purchaseOrderEmailId;
+      if (emailId) {
+        selectPurchaseOrderReview(emailId);
+        return;
+      }
       // Keep durable confirmation in the workstation while the active queue
       // removes this resolved request. Reload opens the same canonical linkage.
       setSelectedId(recordId);
@@ -9411,6 +9483,7 @@ export default function InboundOrdersPage() {
   );
   const selectedRecordIsTerminal = Boolean(selectedRecord && !inboundIsPending(selectedRecord));
   const selectedRecordHasBusinessLink = Boolean(selectedRecord && (selectedRecord.createdQuoteId || inboundLinkedOrderId(selectedRecord)));
+  const emailUsesPurchaseOrderReviews = Boolean(selectedRecord && !selectedRecord.purchaseOrderEmailId && detailQuery.data?.data.purchaseOrderReviews?.length);
   const selectedReviewDraftHasUnsavedEdits = localDraft.dirty;
   const hasPendingInputs = Object.keys(localDraft.inputDrafts).length > 0;
   const saveActiveDraft = useCallback(async () => {
@@ -9780,14 +9853,14 @@ export default function InboundOrdersPage() {
       confirmMultipleDrafts: combineMultipleDraftsConfirmed,
     });
   };
-  const openAttachToExistingOrder = (recordId: string) => {
+  const openAttachToExistingOrder = (recordId: string, revision = false) => {
     setSelectedId(recordId);
     setAttachInboundRecordId(recordId);
     setAttachOrderSearch("");
     setAttachOrderId(null);
-    setAttachIncludeMessageHistory(true);
+    setAttachIncludeMessageHistory(!revision);
     setAttachIncludeAttachments(true);
-    setAttachIncludeParsedNotes(true);
+    setAttachIncludeParsedNotes(!revision);
     setAttachIncludeJunkAttachments(false);
     setAttachCustomerMismatchConfirmed(false);
     setAttachArtworkAssignments({});
@@ -9814,7 +9887,7 @@ export default function InboundOrdersPage() {
       });
       return;
     }
-    if (convertToOrderMutation.isPending) return;
+    if (convertToOrderMutation.isPending || emailUsesPurchaseOrderReviews) return;
     if (blockers.length > 0) {
       toast({
         title: "Draft order is not ready",
@@ -10163,8 +10236,8 @@ export default function InboundOrdersPage() {
               isLoading={detailQuery.isLoading}
               isParsing={isSelectedRecordParsing}
               isRescanning={isSelectedRecordRescanning}
-              parseDisabled={isParseInFlight || selectedRecordIsTerminal || selectedRecordHasBusinessLink}
-              rescanDisabled={emailReprocessMutation.isPending || selectedRecordIsTerminal || selectedRecordHasBusinessLink || selectedRecord?.sourceType !== "email"}
+              parseDisabled={isParseInFlight || selectedRecordIsTerminal || selectedRecordHasBusinessLink || emailUsesPurchaseOrderReviews || selectedRecord?.normalizedPayloadJson.purchaseOrderReviewPurpose === "revision"}
+              rescanDisabled={emailReprocessMutation.isPending || selectedRecordIsTerminal || selectedRecordHasBusinessLink || selectedRecord?.sourceType !== "email" || !!selectedRecord?.purchaseOrderEmailId}
               parseError={parseMutation.variables === selectedId ? parseMutation.error as Error | null : null}
               parseCompletedWithoutDraft={selectedId === parseCompletedWithoutDraftRecordId}
               parseCompletedWithoutDraftMessage={selectedId === parseCompletedWithoutDraftRecordId ? parseCompletedWithoutDraftMessage : null}
@@ -10194,7 +10267,15 @@ export default function InboundOrdersPage() {
                 setCleanInlineAttachmentSelection({ recordId, file });
               }}
               onCloseInlineAttachment={() => setCleanInlineAttachmentSelection(null)}
-              onAttachToExistingOrder={openAttachToExistingOrder}
+              onAttachToExistingOrder={recordId => openAttachToExistingOrder(recordId, recordId !== selectedId || selectedRecord?.normalizedPayloadJson.purchaseOrderReviewPurpose === "revision")}
+              onSelectPurchaseOrderReview={selectPurchaseOrderReview}
+              onStartPurchaseOrderReview={(fileId, purpose) => {
+                if (selectedId) openPurchaseOrderReviewMutation.mutate({ recordId: selectedId, fileId, purpose });
+              }}
+              onMarkPurchaseOrderSupporting={fileId => {
+                if (selectedId) bulkClassifyAttachmentsMutation.mutate({ recordId: selectedId, fileIds: [fileId], classification: "REFERENCE" });
+              }}
+              isOpeningPurchaseOrderReview={openPurchaseOrderReviewMutation.isPending || isParseInFlight}
             />
             <button
               type="button"
@@ -10221,7 +10302,17 @@ export default function InboundOrdersPage() {
             >
               <GripVertical className="h-4 w-4" />
             </button>
-            <CleanOrderWorkstation
+            {selectedRecord?.normalizedPayloadJson.purchaseOrderReviewPurpose === "revision" && !selectedRecordHasBusinessLink ? (
+              <section className="h-full bg-card p-4 text-card-foreground">
+                <h2 className="font-semibold">PO revision</h2>
+                <p className="mt-2 text-sm">Attach this document to an existing Order from Source Documents.</p>
+              </section>
+            ) : emailUsesPurchaseOrderReviews && !selectedRecordHasBusinessLink ? (
+              <section className="h-full bg-card p-4 text-card-foreground">
+                <h2 className="font-semibold">Review each PO separately</h2>
+                <p className="mt-2 text-sm">Open a draft or choose another PO in Source Documents. Use Attach to Order for revisions to an existing Order.</p>
+              </section>
+            ) : <CleanOrderWorkstation
               selectedRecord={selectedRecord}
               inputDrafts={localDraft.inputDrafts}
               setInputDraft={localDraft.setInputDraft}
@@ -10280,7 +10371,7 @@ export default function InboundOrdersPage() {
                 setSourceDocumentTab(file.role === "po" || isLikelyPoEvidenceFile(file) ? "po" : "artwork");
                 setCleanInlineAttachmentSelection({ recordId, file });
               }}
-            />
+            />}
           </section>
           <AttachmentClassificationDialog
             state={classificationDialog}

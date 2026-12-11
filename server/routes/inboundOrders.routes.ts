@@ -1096,6 +1096,20 @@ export function registerInboundOrderRoutes(
     }
   });
 
+  app.post("/api/inbound-orders/:id/purchase-order-reviews", isAuthenticated, tenantContext, async (req: any, res) => {
+    try {
+      if (!assertInternalUser(req, res)) return;
+      const data = await reviewWorkflows.openPurchaseOrder(staffActorFromRequest(req), { inboundRecordId: req.params.id, fileId: req.body?.fileId, purpose: req.body?.purpose });
+      return res.status(data.created ? 201 : 200).json({ success: true, data });
+    } catch (error) {
+      if (error instanceof z.ZodError) return res.status(400).json({ message: "Select a PO attachment." });
+      if (error instanceof InboundEvidenceConflictError) return res.status(error.statusCode).json({ message: error.message });
+      if (isMissingInboundSchemaError(error)) return sendInboundSchemaUnavailable(res);
+      console.error("Error opening inbound PO review:", error);
+      return res.status(500).json({ message: "Could not open the PO review." });
+    }
+  });
+
   app.post('/api/inbound-orders/:id/submissions/:submissionId/resume',isAuthenticated,tenantContext,async(req:any,res)=>{
     try{if(!assertInternalUser(req,res))return;const data=await write('inbound.resume_submission',req,{...req.body,inboundRecordId:req.params.id,submissionId:req.params.submissionId});return res.status(202).json({success:true,data});}
     catch(error){return res.status(error instanceof StaffOperationError?error.status:503).json({success:false,message:'Submission could not be resumed.'});}

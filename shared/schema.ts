@@ -10252,6 +10252,8 @@ export const inboundAttachmentClassificationRules = pgTable("inbound_attachment_
 export const inboundOrderRecords = pgTable("inbound_order_records", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   organizationId: varchar("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  purchaseOrderEmailId: varchar("purchase_order_email_id").references((): AnyPgColumn => inboundOrderRecords.id, { onDelete: "cascade" }),
+  purchaseOrderSourceFileId: varchar("purchase_order_source_file_id").references((): AnyPgColumn => inboundOrderFiles.id),
   sourceId: varchar("source_id").references(() => inboundOrderSources.id, { onDelete: "set null" }),
   sourceType: inboundOrderSourceTypeEnum("source_type").notNull().default("manual"),
   sourceLabel: varchar("source_label", { length: 255 }),
@@ -10292,6 +10294,8 @@ export const inboundOrderRecords = pgTable("inbound_order_records", {
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
+  uniqueIndex("inbound_po_review_source_uidx").on(table.organizationId, table.purchaseOrderEmailId, table.purchaseOrderSourceFileId).where(sql`${table.purchaseOrderEmailId} is not null`),
+  check("inbound_po_review_source_pair", sql`(${table.purchaseOrderEmailId} is null) = (${table.purchaseOrderSourceFileId} is null)`),
   index("inbound_order_records_org_status_received_idx").on(table.organizationId, table.status, table.receivedAt),
   index("inbound_order_records_org_source_type_received_idx").on(table.organizationId, table.sourceType, table.receivedAt),
   index("inbound_order_records_org_assigned_status_idx").on(table.organizationId, table.assignedToUserId, table.status),

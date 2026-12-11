@@ -3364,6 +3364,8 @@ export class InboundEmailIngestionService {
     const provisionalRecord = {
       id: "provisional_thread_record",
       organizationId,
+      purchaseOrderEmailId: null,
+      purchaseOrderSourceFileId: null,
       sourceId: source.id,
       sourceType: "email",
       sourceLabel,

@@ -19,6 +19,7 @@ import { OrdersRepository } from '../storage/orders.repo';
 import { QuotesRepository } from '../storage/quotes.repo';
 import express from 'express';
 import request from 'supertest';
+import { PDFDocument } from 'pdf-lib';
 import { registerInboundOrderRoutes } from '../routes/inboundOrders.routes';
 import { storageApplicationService } from '../services/storage/StorageApplicationService';
 import { inboundArchiveResolutionService } from '../services/inboundOrders/InboundArchiveResolutionService';
@@ -1719,3 +1720,163 @@ test('acceptance: PO classification API persists canonical tenant-scoped review 
  expect((await repo.listEvents(org,id)).filter(event=>event.eventType==='attachment.classification.updated')).toHaveLength(1);
  const foreign=await request(bulkApp('foreign',other)).post(url).send({classification:'ARTWORK'});expect(foreign.status).toBe(404);expect(await repo.getFile(org,id,file.id)).toEqual(saved);expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId,org))).toHaveLength(0);
 });
+
+test('separate PO attachments retain independent drafts, artwork, order links and retry safety', async () => {
+  const { customer, product, parsed, version, service } = await editablePersistenceFixture();
+  const [contact] = await db.insert(schema.customerContacts).values({ organizationId: org, firstName: 'Purchase', lastName: 'Contact',
+    email: 'buyer@example.invalid' }).returning();
+  await db.insert(schema.customerContactLinks).values({ organizationId: org, customerId: customer.id, contactId: contact.id });
+  await db.update(schema.inboundOrderRecords).set({ matchedCustomerId: customer.id, matchedContactId: contact.id,
+    rawPayloadJson: { subject: 'Two separate purchases', bodyText: 'Please prepare both for pickup. PO 99999 is an older order.', sender: { email: contact.email } } })
+    .where(eq(schema.inboundOrderRecords.id, id));
+  await configureArchiveTestStorage();
+  const scenarios = [
+    { po: '45101', name: 'North Graphic', quantity: 7, art: 'North-artwork.pdf' },
+    { po: '45102', name: 'South Graphic', quantity: 12, art: 'South-artwork.pdf' },
+  ];
+  async function storedPdf(filename: string, role: 'po' | 'artwork', contents: string) {
+    const pdf = await PDFDocument.create();
+    pdf.addPage().drawText(contents, { x: 40, y: 720, size: 13, lineHeight: 20 });
+    return (await storageApplicationService.finalizeUpload({ organizationId: org, createdByUserId: user,
+      resource: { organizationId: org, resourceType: 'inbound_order', resourceId: id },
+      source: { kind: 'buffer', buffer: Buffer.from(await pdf.save()), originalFilename: filename, mimeType: 'application/pdf' },
+      persistLink: async (tx, stored) => (await tx.insert(schema.inboundOrderFiles).values({ organizationId: org, inboundRecordId: id,
+        fileRecordId: stored.fileRecord.id, role, status: 'available', sourceFilename: filename, mimeType: 'application/pdf',
+        sizeBytes: stored.fileRecord.sizeBytes, checksum: stored.fileRecord.checksum }).returning())[0],
+    })).linkedRecord;
+  }
+  type StoredFile = Awaited<ReturnType<typeof storedPdf>>;
+  const files: Array<{ po: StoredFile; art: StoredFile }> = [];
+  for (const row of scenarios) {
+    files.push({ po: await storedPdf(`PO ${row.po}.pdf`, 'po', `Purchase Order Number: ${row.po}\nProduct: ${row.name}\nQuantity: ${row.quantity}\nSize: 24 x 18 in`),
+      art: await storedPdf(row.art, 'artwork', row.name) });
+  }
+  const modelCalls: string[][] = [];
+  const parser = new InboundOrderParsingService(repo, () => ({
+    generateJson: async ({ user: prompt }: {user: string}) => {
+      const evidence = scenarios.filter(row => prompt.includes(`Purchase Order Number: ${row.po}`));
+      modelCalls.push(evidence.map(row => row.po));
+      expect(evidence).toHaveLength(1);
+      expect(prompt).toContain('Please prepare both for pickup');
+      expect(prompt).not.toContain('artwork.pdf');
+      const [row] = evidence;
+      const result = { ...parsed, order: { ...parsed.order, poNumber: '99999', jobLabel: row.name, requestedPickup: true },
+        lineItems: [{ ...parsed.lineItems[0], productName: product.name, sourceText: row.name, proposedProductId: product.id,
+          quantity: row.quantity, width: 24, height: 18, dimensionsUnit: 'in', optionTexts: ['Single sided'] }] };
+      return { provider: 'fixture', model: 'selected-document', rawText: JSON.stringify(result), parsed: result, requestMetadata: {} };
+    },
+  }) as any, undefined, undefined, undefined, async () => false);
+  const competitor = randomUUID();
+  await db.insert(schema.users).values({ id: competitor, email: `${competitor}@example.invalid`, role: 'admin' });
+  function api(orgId = org, actorId = user, repository = repo) {
+    const app = express();
+    app.use(express.json());
+    registerInboundOrderRoutes(app, {
+      isAuthenticated: (req: any, _res: any, next: any) => { req.user = { id: actorId, role: 'admin' }; next(); },
+      tenantContext: (req: any, _res: any, next: any) => { req.organizationId = orgId; req.actorOrgRole = 'admin'; next(); },
+      assertInternalUser: () => true,
+      inboundOrderService: repository === repo ? service : new InboundOrderService(repository),
+      inboundOrderParsingService: parser, inboundOrdersRepository: repository,
+    });
+    return app;
+  }
+  const app = api(), second = api(org, competitor, other);
+  const base = '/api/inbound-orders';
+  const open = (server: typeof app, fileId: string) => request(server).post(`${base}/${id}/purchase-order-reviews`).send({ fileId });
+  expect((await open(api('foreign-org'), files[0].po.id)).status).toBe(409);
+  expect((await open(app, randomUUID())).status).toBe(409);
+  expect((await request(app).get(`${base}/${id}`)).body.data.purchaseOrderReviews).toEqual([]);
+  const browser = process.env.INBOUND_PO_BROWSER_VALIDATION === '1';
+  if (browser) {
+    const listener = app.listen(0, '127.0.0.1');
+    try {
+      await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
+      const address = listener.address();
+      if (!address || typeof address === 'string') throw new Error('Disposable browser backend did not start');
+      const child = spawn(process.execPath, ['e2e/local-inbound-workflow/verify-purchase-order-reviews.mjs', String(address.port), id],
+        { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let log = '';
+      child.stdout.on('data', chunk => { log += chunk; });
+      child.stderr.on('data', chunk => { log += chunk; });
+      await new Promise<void>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', code => code === 0 ? resolve() : reject(new Error(log)));
+      });
+      console.info(log.trim());
+    } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }
+  } else {
+    for (let i = 0; i < scenarios.length; i++) {
+      const [first, repeated] = await Promise.all([open(app, files[i].po.id), open(second, files[i].po.id)]);
+      expect([first.status, repeated.status].sort()).toEqual([200, 201]);
+      const reviewId = first.body.data.reviewId;
+      expect(repeated.body.data.reviewId).toBe(reviewId);
+      const url = `${base}/${reviewId}`;
+      const result = await request(app).post(url + '/parse').send({});
+      expect({ status: result.status, body: result.body }).toMatchObject({ status: 200, body: { success: true } });
+      const detail = (await request(app).get(url)).body.data;
+      expect(detail.files.filter((file: any) => file.role === 'po').map((file: any) => file.fileRecordId)).toEqual([files[i].po.fileRecordId]);
+      const reviewed = (await request(app).get(url + '/review-draft')).body.data;
+      expect(reviewed.reviewedCustomerJson).toMatchObject({ selectedCustomerId: customer.id, selectedContactId: contact.id });
+      expect(reviewed.reviewedOrderJson.poNumber).toBe(scenarios[i].po);
+      expect(reviewed.reviewedLineItemsJson).toMatchObject([{ quantity: scenarios[i].quantity, artworkLinks: [] }]);
+      const art = reviewed.reviewedArtworkJson.unassignedAttachments.find((file: any) => file.fileRecordId === files[i].art.fileRecordId);
+      const input = inboundOrderReviewDraftSaveSchema.parse({ ...reviewed, expectedSnapshotId: reviewed.snapshotId,
+        reviewedOrderJson: { ...reviewed.reviewedOrderJson, intent: 'order', fulfillmentType: 'pickup' },
+        reviewedLineItemsJson: reviewed.reviewedLineItemsJson.map((line: any) => ({ ...line, selectedProductId: product.id, pbv2TreeVersionId: version.id,
+          optionSelectionsJson: { schemaVersion: 2, selected: { sides: { choiceId: 'single', value: 'single' } } },
+          pricingReviewJson: { priceOverrideMode: 'override_unit_after_margin', priceOverrideValueCents: 125, priceOverrideSource: 'staff' },
+          artworkLinks: [{ ...art, source: 'staff_selected', productionQuantity: scenarios[i].quantity }] })),
+        reviewedArtworkJson: { ...reviewed.reviewedArtworkJson, status: 'supplied',
+          unassignedAttachments: reviewed.reviewedArtworkJson.unassignedAttachments.filter((file: any) => file.fileId !== art.fileId) },
+      });
+      const saved = await request(app).put(url + '/review-draft').send({ ...input, reviewNotes: `Independent edit ${i + 1}` }).expect(200);
+      expect((await request(second).get(url + '/review-draft').expect(200)).body.data.reviewNotes).toBe(`Independent edit ${i + 1}`);
+      const submit = (server: typeof app) => request(server).post(url + '/create-order').send({ ...input, expectedSnapshotId: saved.body.data.snapshotId });
+      const writes = await Promise.all([submit(app), submit(second)]);
+      expect(writes.map(write => ({ status: write.status, errors: write.body.errors, message: write.body.message }))).toEqual(
+        expect.arrayContaining([expect.objectContaining({ status: 200 })]),
+      );
+      expect((await submit(second).expect(200)).body.data.alreadyConverted).toBe(true);
+      const email = await request(app).get(`${base}/${id}`).expect(200);
+      expect(email.body.data.purchaseOrderReviews).toHaveLength(i + 1);
+      expect(email.body.data.record.createdOrderId).toBeNull();
+    }
+  }
+  expect(modelCalls).toEqual([['45101'], ['45102']]);
+  const linked = await repo.listPurchaseOrderReviews(org, id);
+  expect(linked).toHaveLength(2);
+  expect(new Set(linked.map(link => link.orderId)).size).toBe(2);
+  const persisted = await db.select().from(schema.orders).where(eq(schema.orders.organizationId, org));
+  expect(persisted).toHaveLength(2);
+  for (let i = 0; i < scenarios.length; i++) {
+    const source = linked.find(link => link.sourceFileId === files[i].po.id)!;
+    const order = await new OrdersRepository(secondDb as any).getOrderById(org, source.orderId!);
+    expect(order).toMatchObject({ customerId: customer.id, contactId: contact.id, poNumber: scenarios[i].po,
+      lineItems: [{ productId: product.id, quantity: scenarios[i].quantity }] });
+    const attachments = await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.orderId, order!.id));
+    const assigned = attachments.filter(attachment => attachment.orderLineItemId);
+    expect(assigned.map(attachment => attachment.fileRecordId)).toEqual([files[i].art.fileRecordId]);
+    expect((await open(second, files[i].po.id).expect(200)).body.data).toMatchObject({ reviewId: source.id, orderId: order!.id, created: false });
+  }
+  expect(await repo.listFiles(org, id)).toHaveLength(4);
+  expect((await record())?.createdOrderId).toBeNull();
+
+  const revision = await storedPdf('PO 45101 revision.pdf', 'po', 'Revised PO 45101');
+  await request(app).post(`${base}/${id}/files/classification/bulk`).send({ fileIds: [revision.id], classification: 'REFERENCE' }).expect(200);
+  await open(app, revision.id).expect(409);
+  const previous = linked.find(link => link.sourceFileId === files[0].po.id)!;
+  const revisionOpened = await request(app).post(`${base}/${id}/purchase-order-reviews`).send({ fileId: revision.id, purpose: 'revision' }).expect(201);
+  const revisionId = revisionOpened.body.data.reviewId;
+  expect((await repo.listFiles(org, revisionId)).map(file => file.fileRecordId)).toEqual([revision.fileRecordId]);
+  const revisionDetail = (await request(app).get(`${base}/${revisionId}`).expect(200)).body.data;
+  expect(revisionDetail.record.normalizedPayloadJson.evidenceFingerprint).toMatch(/^v1:/);
+  const attachment = await request(app).post(`${base}/${revisionId}/attach-to-order`).send({
+    orderId: previous.orderId, expectedEvidenceFingerprint: revisionDetail.record.normalizedPayloadJson.evidenceFingerprint,
+    includeMessageHistory: false, includeParsedNotes: false,
+  });
+  expect({ status: attachment.status, body: attachment.body }).toMatchObject({ status: 200, body: { success: true } });
+  expect(await repo.listPurchaseOrderReviews(org, id)).toContainEqual(expect.objectContaining({
+    sourceFileId: revision.id, orderId: previous.orderId, purpose: 'revision',
+  }));
+  expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId, org))).toHaveLength(2);
+}, 180_000);

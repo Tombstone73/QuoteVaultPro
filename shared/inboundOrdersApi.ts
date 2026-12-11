@@ -1013,8 +1013,18 @@ export type InboundQuoteActivityProjection = {
   lastSyncEventAt: Date | null;
 };
 
+export type InboundPurchaseOrderReview = {
+  id: string;
+  sourceFileId: string;
+  filename: string | null;
+  purpose: "order" | "revision";
+  orderId: string | null;
+  orderNumber: string | null;
+};
+
 export type InboundOrderDetail = {
   record: InboundOrderRecordWithTrust;
+  purchaseOrderReviews?: InboundPurchaseOrderReview[];
   source: InboundOrderSource | null;
   lineItems: InboundOrderLineItem[];
   files: InboundOrderFile[];

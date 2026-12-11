@@ -46,6 +46,7 @@ export function mountInboundReviewWorkflows(app:Express, native:InboundOrderServ
     return (actor:StaffOperationActor,input:z.input<S>)=>run(native,actor,schema.parse(input));
   }
   return {
+    openPurchaseOrder:workflow('open_purchase_order_review','/:id/purchase-order-reviews','Open an independent review for the explicitly selected PO attachment.',['Reuse or start one draft for this source attachment; no Order is created'],one.extend({fileId:id,purpose:z.enum(["order","revision"]).default("order")}),(s,a,i)=>s.openPurchaseOrderReview({...actorScope(a),...i})),
     quote:workflow('create_quote','/:id/create-quote-draft','Create a draft Quote from the saved inbound review.',['Create or reuse the linked Quote, preserve selected artwork and record provenance'],expected,(s,a,i)=>s.createQuoteDraftFromInbound({...actorScope(a),...i})),
     convert:workflow('convert_order','/:id/convert-to-order','Convert a ready review into a draft Order.',['Create or reuse the tenant Order, transfer reviewed files and apply production intake policy'],one,(s,a,i)=>s.convertInboundReviewDraftToOrder({...actorScope(a),...i})),
     create:workflow('create_order','/:id/create-order','Save the reviewed edits, check readiness, and create the linked draft Order.',['Save review, validate evidence and pricing, create or reuse canonical Order and transfer artwork'],draftInput,(s,a,i)=>s.createOrderFromReviewDraft({...actorScope(a),...i})),

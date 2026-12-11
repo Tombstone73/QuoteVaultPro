@@ -1899,6 +1899,9 @@
     },
     {
       "idx":287,"version":"7","when":1798243200000,"tag":"0293_organization_shop_instructions","breakpoints":true
+    },
+    {
+      "idx":288,"version":"7","when":1798329600000,"tag":"0294_inbound_purchase_order_reviews","breakpoints":true
     }
   ]
 }
