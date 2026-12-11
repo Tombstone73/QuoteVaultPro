@@ -30,7 +30,7 @@ class CanonicalQuoteOperations {
       // All Quote and child writers serialize through this row and its database-owned revision.
       const [existing] = await tx.select().from(quotes).where(and(eq(quotes.id, input.quoteId), eq(quotes.organizationId, input.organizationId))).for("update").limit(1);
       if (!existing) throw new CanonicalQuoteOperationError("QUOTE_NOT_FOUND", "Quote not found.");
-      if (isQuoteLocked(getEffectiveWorkflowState(existing.status, existing.validUntil, Boolean(existing.convertedToOrderId)))) {
+      if (existing.conversionManifest || isQuoteLocked(getEffectiveWorkflowState(existing.status, existing.validUntil, Boolean(existing.convertedToOrderId)))) {
         throw new CanonicalQuoteOperationError("QUOTE_NOT_EDITABLE", "This Quote is locked and cannot be edited.");
       }
       if (existing.revision !== input.expectedRevision) throw new CanonicalQuoteOperationError("QUOTE_STALE", "The quote changed after this proposal was prepared. Review the current Quote and try again.");

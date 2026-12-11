@@ -73,6 +73,7 @@ export default {
     '**/tests/orderArtifactJobs.postgres.integration.ts',
     '**/tests/orderNotesNative.postgres.integration.ts',
     '**/tests/quoteRoutingAndConversion.contract.test.ts',
+    '**/tests/quoteLineConversion.postgres.integration.ts',
     '**/tests/shipmentTracking.postgres.integration.ts',
     '**/tests/proofFileLifecycle.postgres.integration.ts',
     '**/tests/redoOrders.postgres.integration.ts',

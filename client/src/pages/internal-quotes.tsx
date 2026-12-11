@@ -38,7 +38,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
-import { ConvertQuoteToOrderDialog } from "@/components/convert-quote-to-order-dialog";
+import { ConvertQuoteToOrderDialog, type ConvertQuoteFormValues } from "@/components/convert-quote-to-order-dialog";
 import { QuoteListNote } from "@/components/quote-list-note";
 import { objectsUrlFromKey } from "@/lib/getThumbSrc";
 import {
@@ -1154,7 +1154,7 @@ export default function InternalQuotes() {
     setConvertDialogOpen(true);
   };
 
-  const handleConfirmConvert = async (values: { dueDate: string; promisedDate: string; priority: string; notes: string }) => {
+  const handleConfirmConvert = async (values: ConvertQuoteFormValues) => {
     if (!selectedQuoteId) return;
 
     const quote = quotesList.find((q) => q.id === selectedQuoteId);
@@ -1169,6 +1169,9 @@ export default function InternalQuotes() {
     try {
       const result = await convertToOrder.mutateAsync({
         quoteId: selectedQuoteId,
+        selectedLineIds: values.selectedLineIds,
+        expectedSourceFingerprint: values.expectedSourceFingerprint,
+        deadlineJson: values.deadlineJson,
         dueDate: values.dueDate || undefined,
         promisedDate: values.promisedDate || undefined,
         priority: values.priority,
@@ -1187,7 +1190,7 @@ export default function InternalQuotes() {
       toast({
         title: "Success",
         description: result?.data?.order?.orderNumber
-          ? `Quote ${quote?.quoteNumber} converted to order ${result.data.order.orderNumber}`
+          ? `Selected lines from quote ${quote?.quoteNumber} added to order ${result.data.order.orderNumber}`
           : `Quote ${quote?.quoteNumber} converted to order.`,
       });
 
@@ -1563,6 +1566,7 @@ export default function InternalQuotes() {
       </ContentLayout>
 
       <ConvertQuoteToOrderDialog
+        quoteId={selectedQuoteId}
         open={convertDialogOpen}
         onOpenChange={(open) => {
           setConvertDialogOpen(open);

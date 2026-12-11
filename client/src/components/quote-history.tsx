@@ -4,6 +4,7 @@ import { Link, useLocation } from "wouter";
 import { buildOrderDetailReturnPath } from "@/lib/listDetailNavigationContext";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { ConvertQuoteToOrderDialog, type ConvertQuoteFormValues } from "@/components/convert-quote-to-order-dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -50,8 +51,6 @@ export default function QuoteHistory() {
   const [convertDialogOpen, setConvertDialogOpen] = useState(false);
   const [selectedQuoteId, setSelectedQuoteId] = useState<string | null>(null);
   const [recipientEmail, setRecipientEmail] = useState("");
-  const [orderDueDate, setOrderDueDate] = useState("");
-  const [orderPriority, setOrderPriority] = useState<"normal" | "rush" | "low">("normal");
 
   const convertToOrder = useConvertQuoteToOrder();
 
@@ -126,20 +125,23 @@ export default function QuoteHistory() {
     setConvertDialogOpen(true);
   };
 
-  const handleConfirmConvert = async () => {
+  const handleConfirmConvert = async (values: ConvertQuoteFormValues) => {
     if (!selectedQuoteId) return;
     
     try {
       const result = await convertToOrder.mutateAsync({
         quoteId: selectedQuoteId,
-        dueDate: orderDueDate || undefined,
-        priority: orderPriority,
+        dueDate: values.dueDate || undefined,
+        promisedDate: values.promisedDate || undefined,
+        deadlineJson: values.deadlineJson,
+        notesInternal: values.notes || undefined,
+        priority: values.priority,
+        selectedLineIds: values.selectedLineIds,
+        expectedSourceFingerprint: values.expectedSourceFingerprint,
       });
       
       setConvertDialogOpen(false);
       setSelectedQuoteId(null);
-      setOrderDueDate("");
-      setOrderPriority("normal");
       
       const orderId = extractOrderIdFromConvertResult(result);
       if (orderId) navigate(buildOrderDetailReturnPath(`/orders/${orderId}`, `${window.location.pathname}${window.location.search}${window.location.hash}`));
@@ -423,62 +425,14 @@ export default function QuoteHistory() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={convertDialogOpen} onOpenChange={setConvertDialogOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Package className="w-5 h-5" />
-              Convert Quote to Order
-            </DialogTitle>
-            <DialogDescription>
-              Create a new order from this quote with optional scheduling information
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4 py-4">
-            <div className="space-y-2">
-              <Label htmlFor="orderDueDate">Due Date (Optional)</Label>
-              <Input
-                id="orderDueDate"
-                type="date"
-                value={orderDueDate}
-                onChange={(e) => setOrderDueDate(e.target.value)}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="orderPriority">Priority</Label>
-              <Select value={orderPriority} onValueChange={(value: any) => setOrderPriority(value)}>
-                <SelectTrigger id="orderPriority">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="rush">Rush</SelectItem>
-                  <SelectItem value="normal">Normal</SelectItem>
-                  <SelectItem value="low">Low</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setConvertDialogOpen(false);
-                setSelectedQuoteId(null);
-                setOrderDueDate("");
-                setOrderPriority("normal");
-              }}
-            >
-              Cancel
-            </Button>
-            <Button
-              onClick={handleConfirmConvert}
-              disabled={convertToOrder.isPending}
-            >
-              {convertToOrder.isPending ? "Converting..." : "Convert to Order"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ConvertQuoteToOrderDialog
+        open={convertDialogOpen}
+        quoteId={selectedQuoteId}
+        requestedDeadline={quotes?.find(quote => quote.id === selectedQuoteId)?.deadlineJson?.requested}
+        isLoading={convertToOrder.isPending}
+        onOpenChange={open => { setConvertDialogOpen(open); if (!open) setSelectedQuoteId(null); }}
+        onSubmit={handleConfirmConvert}
+      />
     </div>
   );
 }

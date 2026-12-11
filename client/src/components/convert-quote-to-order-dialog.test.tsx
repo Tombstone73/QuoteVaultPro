@@ -1,4 +1,5 @@
 import React, { act } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createRoot } from 'react-dom/client';
 import { expect, jest, test } from '@jest/globals';
 import { ConvertQuoteToOrderDialog } from './convert-quote-to-order-dialog';
@@ -12,7 +13,7 @@ test('Quote conversion preserves requested EOD but accepts it only after a delib
     const onSubmit = jest.fn();
     const requested = { ...dateOnlyDeadline('2026-11-10', 'November 10 EOD'), kind: 'eod' as const };
     try {
-        await act(async () => root.render(<ConvertQuoteToOrderDialog open onOpenChange={() => { }} onSubmit={onSubmit} requestedDeadline={requested}/>));
+        await act(async () => root.render(<QueryClientProvider client={new QueryClient()}><ConvertQuoteToOrderDialog open onOpenChange={() => { }} onSubmit={onSubmit} requestedDeadline={requested}/></QueryClientProvider>));
         const button = (label: string) => Array.from(document.querySelectorAll('button')).find(button => button.textContent === label)!;
         act(() => button('Create Order').click());
         expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ dueDate: '', deadlineJson: { requested, accepted: null } }));

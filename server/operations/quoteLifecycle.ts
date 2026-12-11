@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { auditLogs, inboundOrderRecords, organizations, quoteAttachmentPages, quoteAttachments, quoteLineItems, quoteListNotes, quotes, quoteWorkflowStates } from '@shared/schema';
-import { DB_TO_WORKFLOW, getTransitionBlockReason, isQuoteLocked, isValidTransition, transitionRequestSchema, workflowStateToDb } from '@shared/quoteWorkflow';
+import { DB_TO_WORKFLOW, getTransitionBlockReason, isValidTransition, transitionRequestSchema, workflowStateToDb } from '@shared/quoteWorkflow';
 import { db, hasQuoteAttachmentPagesTable } from '../db';
-import { cloneQuoteToDraft, getQuoteWorkflowState } from '../routes/helpers/quoteWorkflow.helpers';
+import { cloneQuoteToDraft, getQuoteWorkflowState, isQuoteLockedFn } from '../routes/helpers/quoteWorkflow.helpers';
 import { InboundOrdersRepository } from '../storage/inboundOrders.repo';
 import { QuotesRepository } from '../storage/quotes.repo';
 import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationActor as Actor, type StaffOperationTransaction as Tx } from './index';
@@ -65,7 +65,7 @@ async function deletionReferences(id:string,tx?:Tx){
   return affected;
 }
 export const deleteQuoteOperation=defineStaffProtected({id:'quotes.delete',version:'1',input:quoteTarget,description:'Delete an editable quote within native creator scope.',effects:['Remove the quote and dependent lines, notes, workflow and artwork references','Unlink related records and update the approval count'],transports:[{method:'DELETE',path:'/api/quotes/:id'}],available:()=>true,
-  async authorize(a,i,tx){const q=await lifecycleQuote(a,i.quoteId,tx);if(isQuoteLocked(getQuoteWorkflowState(q)))throw new StaffOperationError(409,'Quote is locked');},
+  async authorize(a,i,tx){const q=await lifecycleQuote(a,i.quoteId,tx);if(isQuoteLockedFn(q))throw new StaffOperationError(409,'Quote is locked');},
   async authorizeReceipt(a,_i,_tx,details){if(!internalQuoteRole(a.organizationRole)&&details.owner!==a.userId)throw new StaffOperationError(404,'Quote not found');},
   async preview(a,i,tx){const e=await copyEvidence(a,i.quoteId,true,tx),n=await note(a,i.quoteId,tx),inbound=await inboundQuoteEvidence(a,i.quoteId,tx);const workflow=await(tx??db).select().from(quoteWorkflowStates).where(eq(quoteWorkflowStates.quoteId,i.quoteId));const references=await deletionReferences(i.quoteId,tx);return {summary:`Delete quote ${e.q.quoteNumber}`,revision:digest([e.revision,n,workflow,inbound,references]),details:{...e.details,listLabel:n?.listLabel??null,linkedInbound:inbound,workflow:workflow.map(w=>w.status),dependentRecords:references.filter(r=>r.count).map(({table,count})=>({table,count}))}};},
   async execute(a,i,tx){await new QuotesRepository(tx).deleteQuote(a.organizationId,i.quoteId);return {success:true};},
@@ -75,6 +75,7 @@ const transitionInput=quoteTarget.merge(transitionRequestSchema).strict();
 async function transition(a:Actor,i:z.output<typeof transitionInput>,tx?:Tx){
   if(tx)await new InboundOrdersRepository(tx as unknown as typeof db).lockQuoteLinkage(a.organizationId);
   const q=await lifecycleQuote(a,i.quoteId,tx,true),from=getQuoteWorkflowState(q);
+  if(q.conversionManifest && !q.convertedToOrderId)throw new StaffOperationError(409,'Conversion has started. Convert remaining lines from the saved quote.');
   const orgQuery=(tx??db).select({settings:organizations.settings}).from(organizations).where(eq(organizations.id,a.organizationId));
   const [org]=await(tx?orgQuery.for('share'):orgQuery);
   const requireApproval=!!(org?.settings as any)?.preferences?.quotes?.requireApproval;

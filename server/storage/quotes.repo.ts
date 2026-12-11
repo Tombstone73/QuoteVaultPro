@@ -481,13 +481,7 @@ export class QuotesRepository {
                     select count(*)::int from ${quoteLineItems}
                     where ${quoteLineItems.quoteId} = ${quotes.id}
                 )`,
-                hasOrder: sql<boolean>`(
-                    ${quotes.convertedToOrderId} is not null OR exists (
-                        select 1 from ${orders}
-                        where ${orders.quoteId} = ${quotes.id}
-                          and ${orders.organizationId} = ${organizationId}
-                    )
-                )`,
+                hasOrder: quoteListWorkflow(organizationId).converted,
             })
             .from(quotes)
             .leftJoin(

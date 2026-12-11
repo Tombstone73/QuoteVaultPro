@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { planQuoteConversion, QuoteConversionSelectionError, readQuoteConversionSelection } from "./quoteConversionSelection";
 import { normalizeDeadlineFields } from "../services/orderDeadlineService";
 import { dateOnlyDeadline, type OrderDeadlineState } from "@shared/orderDeadline";
 import { InboundOrdersRepository } from "./inboundOrders.repo";
@@ -1677,6 +1679,7 @@ export class OrdersRepository {
         shippingInstructions?: string | null;
         trackingNumber?: string | null;
         shippingCents?: number | null;
+        quoteConversionSubtotalCents?: number;
         shippingChargeDecision?: 'unset' | 'manual' | 'free' | 'ups_rate' | 'legacy';
         /** Internal duplication adapter only; never spread untrusted route bodies here. */
         redo?: Pick<typeof orders.$inferInsert, "redoRootOrderId" | "redoSourceOrderId" | "redoReason" | "redoExplanation" | "redoDisposition" | "redoRequestKey" | "redoRequestFingerprint">;
@@ -1696,7 +1699,7 @@ export class OrdersRepository {
         }
         await this.validateOrderIdentity(organizationId, data.customerId ?? null, data.contactId ?? null);
         if (!data.lineItems || data.lineItems.length === 0) throw new Error('At least one line item required');
-        const subtotal = data.lineItems.reduce((sum, li: any) => {
+        const subtotal = data.quoteConversionSubtotalCents !== undefined ? data.quoteConversionSubtotalCents / 100 : data.lineItems.reduce((sum, li: any) => {
             const fallbackTotal = Number(li.totalPrice ?? li.linePrice ?? 0);
             const baseCalculatedTotalCents = Number.isFinite(Number(li?.pbv2SnapshotJson?.pricing?.totalCents))
                 ? Math.round(Number(li.pbv2SnapshotJson.pricing.totalCents))
@@ -1937,6 +1940,7 @@ export class OrdersRepository {
                 productProofApprovalMap.set(row.productId, Boolean(row.requiresProofApproval));
             }
 
+            const convertedLineIds = new Map(data.lineItems.filter(li => li.quoteLineItemId).map(li => [li.quoteLineItemId!, randomUUID()]));
             const lineItemsData = data.lineItems.map((li, index) => {
                 const designSnapshot = lineItemsWithSnapshots[index];
                 const totalRaw =
@@ -1990,7 +1994,9 @@ export class OrdersRepository {
                 return {
                     orderId: order.id,
                     redoSourceLineItemId: li.redoSourceLineItemId ?? null,
-                    quoteLineItemId: (li as any).quoteLineItemId || null,
+                    id: li.quoteLineItemId ? convertedLineIds.get(li.quoteLineItemId) : undefined,
+                    quoteLineItemId: li.quoteLineItemId || null,
+                    parentLineItemId: li.quoteLineItemId && li.parentLineItemId ? convertedLineIds.get(li.parentLineItemId) ?? null : null,
                     productId: li.productId,
                     productVariantId: (li as any).productVariantId || (li as any).variantId || null,
                     productType: (li as any).productType || 'wide_roll',
@@ -2324,6 +2330,8 @@ export class OrdersRepository {
         notesInternal?: string | null;
         poNumber?: string | null;
         productionIntakePolicy?: ProductionIntakePolicy;
+        selectedLineIds?: string[];
+        expectedSourceFingerprint?: string;
         customerId?: string | null;
         contactId?: string | null;
     }): Promise<OrderWithRelations> {
@@ -2346,14 +2354,16 @@ export class OrdersRepository {
         let quote = storedQuote;
         if (!quote) throw new Error('Quote not found');
         
-        // The quote row is the serialization point for conversion. A retry or a
-        // concurrent request observes the committed linkage and returns it.
-        if (quote.convertedToOrderId) {
-            const existingOrder = await this.getOrderById(organizationId, quote.convertedToOrderId);
-            if (!existingOrder || existingOrder.quoteId !== quote.id) {
-                throw new Error('Quote conversion linkage is invalid');
+        const selection = await readQuoteConversionSelection(this.dbInstance, quote);
+        const planned = planQuoteConversion(selection, options?.selectedLineIds, options?.expectedSourceFingerprint);
+        if (planned.reuse) {
+            const existingOrder = await this.getOrderById(organizationId, planned.reuse);
+            if (!existingOrder || (existingOrder.quoteId !== quote.id && !(selection.oldOrder?.id === planned.reuse && existingOrder.quoteId == null))) {
+                throw new QuoteConversionSelectionError("Quote conversion linkage is invalid or the linked order is unavailable.");
             }
-            await inboundRepository.markLinkedQuoteOrderConverted({ organizationId, quoteId, orderId: existingOrder.id, actorUserId: createdByUserId });
+            if (quote.convertedToOrderId === existingOrder.id && existingOrder.quoteId === quote.id) {
+                await inboundRepository.markLinkedQuoteOrderConverted({ organizationId, quoteId, orderId: existingOrder.id, actorUserId: createdByUserId });
+            }
             return existingOrder;
         }
 
@@ -2392,6 +2402,7 @@ export class OrdersRepository {
         }
         await this.validateOrderIdentity(organizationId, resolvedCustomerId, resolvedContactId);
         if (resolvedCustomerId !== quote.customerId || resolvedContactId !== quote.contactId) {
+            if (selection.batches.length || !planned.completes) throw new QuoteConversionSelectionError("Set the quote buyer before converting separate orders.");
             const [updatedQuote] = await this.dbInstance.update(quotes)
                 .set({ customerId: resolvedCustomerId, contactId: resolvedContactId })
                 .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, organizationId)))
@@ -2399,9 +2410,8 @@ export class OrdersRepository {
             quote = updatedQuote;
         }
         
-        const quoteLines = await this.dbInstance.select().from(quoteLineItems).where(eq(quoteLineItems.quoteId, quoteId));
-        const activeQuoteLines = quoteLines.filter((line) => line.status !== "canceled" && line.status !== "draft");
-        if (activeQuoteLines.length === 0) throw new Error('Quote has no active line items');
+        const activeQuoteLines = planned.lines;
+        const amounts = planned.amounts;
 
         const [customer] = quote.customerId
             ? await this.dbInstance
@@ -2541,8 +2551,9 @@ export class OrdersRepository {
                 childDisplayMode: (ql as any).childDisplayMode ?? "hidden",
                 parentPriceMode: (ql as any).parentPriceMode ?? "sum_children",
                 childCalculatedTotalCents: (ql as any).childCalculatedTotalCents ?? null,
-                // Resolved after insert because quote and order line IDs differ.
-                parentLineItemId: null,
+                // The order writer translates the source parent ID before inserting.
+                parentLineItemId: ql.parentLineItemId,
+                productionNotes: ql.productionNotes,
                 nestingConfigSnapshot: null,
                 requiresInventory: false,
                 materialId: null,
@@ -2562,7 +2573,7 @@ export class OrdersRepository {
             sourceQuoteNumber: quote.quoteNumber, // Immutable snapshot — survives quote deletion
             // Legacy Quotes retain their historical QT identity. A legacy
             // conversion receives a fresh Job Number at Order creation.
-            jobNumber: quote.jobNumber ?? null,
+            jobNumber: selection.batches.length ? null : quote.jobNumber ?? null,
             label: quote.label || null, // Copy jobLabel from quote
             poNumber: options?.poNumber ? String(options.poNumber) : null,
             status: 'new',
@@ -2584,16 +2595,17 @@ export class OrdersRepository {
             dueDate: options?.dueDate || (quote.deadlineJson ? null : quote.requestedDueDate ? new Date(quote.requestedDueDate) : null),
             promisedDate: options?.promisedDate || null,
             requestedDueDate: quote.requestedDueDate ? new Date(quote.requestedDueDate) : null,
-            discount: quote.discountAmount ? Number(quote.discountAmount) : 0,
+            discount: amounts ? amounts.discount / 100 : Number(quote.discountAmount ?? 0),
+            quoteConversionSubtotalCents: amounts?.subtotal ?? selection.preview.lines.reduce((subtotal, line) => subtotal + line.subtotalCents, 0),
             notesInternal: options?.notesInternal ? String(options.notesInternal) : null,
             createdByUserId,
             lineItems: orderLineItemsData,
             // Preserve a saved quote's tax snapshot, including intentional
             // zero-rate/exempt quotes, during conversion.
             taxRate: quote.taxRate != null ? parseFloat(quote.taxRate.toString()) : undefined,
-            taxAmount: quote.taxAmount != null ? parseFloat(quote.taxAmount) : undefined,
-            taxableSubtotal: quote.taxableSubtotal != null ? parseFloat(quote.taxableSubtotal) : undefined,
-            shippingCents: quote.shippingCents,
+            taxAmount: amounts ? amounts.tax / 100 : quote.taxAmount != null ? parseFloat(quote.taxAmount) : undefined,
+            taxableSubtotal: amounts ? amounts.taxableSubtotal / 100 : quote.taxableSubtotal != null ? parseFloat(quote.taxableSubtotal) : undefined,
+            shippingCents: amounts?.shipping ?? quote.shippingCents,
             productionIntakePolicy: options?.productionIntakePolicy,
             ...orderSnapshot,
         };
@@ -2607,26 +2619,6 @@ export class OrdersRepository {
         });
 
         const createdOrder = await this.createOrder(organizationId, orderData);
-
-        // Quote and order line IDs differ, so bundle edges are restored only
-        // after all order rows have been inserted.
-        const createdOrderLines = await this.dbInstance
-            .select({ id: orderLineItems.id, quoteLineItemId: orderLineItems.quoteLineItemId })
-            .from(orderLineItems)
-            .where(eq(orderLineItems.orderId, createdOrder.id));
-        const orderIdByQuoteLineId = new Map(createdOrderLines
-            .filter((line) => line.quoteLineItemId)
-            .map((line) => [String(line.quoteLineItemId), line.id]));
-        for (const quoteLine of activeQuoteLines) {
-            if ((quoteLine as any).lineItemRole !== "child" || !(quoteLine as any).parentLineItemId) continue;
-            const childOrderId = orderIdByQuoteLineId.get(String(quoteLine.id));
-            const parentOrderId = orderIdByQuoteLineId.get(String((quoteLine as any).parentLineItemId));
-            if (!childOrderId || !parentOrderId) throw new Error("Unable to preserve quote line item bundle during conversion");
-            await this.dbInstance
-                .update(orderLineItems)
-                .set({ parentLineItemId: parentOrderId, lineItemRole: "child" })
-                .where(eq(orderLineItems.id, childOrderId));
-        }
 
         const [quoteListNote] = await this.dbInstance
                 .select({ listLabel: quoteListNotes.listLabel })
@@ -2660,15 +2652,18 @@ export class OrdersRepository {
             orderLabel: createdOrder.label,
         });
 
-        // Update quote to link to the created order (marks it as converted)
-        await this.dbInstance
-            .update(quotes)
-            .set({ 
-                convertedToOrderId: createdOrder.id
-            })
-            .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)));
+        await this.dbInstance.update(quotes).set({
+            convertedToOrderId: planned.completes ? createdOrder.id : null,
+            conversionManifest: {
+                sourceFingerprint: selection.preview.sourceFingerprint,
+                batches: [...selection.batches, { orderId: createdOrder.id, orderNumber: createdOrder.displayNumber || createdOrder.orderNumber,
+                    lineIds: activeQuoteLines.map(line => line.id) }],
+            },
+        }).where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)));
 
-        await inboundRepository.markLinkedQuoteOrderConverted({ organizationId, quoteId, orderId: createdOrder.id, actorUserId: createdByUserId });
+        if (planned.completes) {
+            await inboundRepository.markLinkedQuoteOrderConverted({ organizationId, quoteId, orderId: createdOrder.id, actorUserId: createdByUserId });
+        }
 
         if (shouldApplyQuoteConversionProductionIntake(options?.productionIntakePolicy) && (createdOrder.lineItems?.length ?? 0) > 0) {
             for (const lineItem of createdOrder.lineItems || []) {
@@ -2883,9 +2878,10 @@ export class OrdersRepository {
                 entityType: 'quote',
                 entityId: quoteId,
                 entityName: quote.quoteNumber?.toString() || quoteId,
-                description: `Converted to Order #${createdOrder.orderNumber}`,
+                description: `Converted ${activeQuoteLines.length} quote line(s) to Order #${createdOrder.orderNumber}`,
                 oldValues: { converted: false },
-                newValues: { converted: true, orderId: createdOrder.id, orderNumber: createdOrder.orderNumber },
+                newValues: { converted: planned.completes, orderId: createdOrder.id, orderNumber: createdOrder.orderNumber,
+                    quoteLineIds: activeQuoteLines.map(line => line.id) },
             });
         }
 

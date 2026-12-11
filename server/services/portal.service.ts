@@ -17,7 +17,7 @@ import { hasEstablishedInvoiceDate, hasFirstApprovalInvoiceDateAnchor } from '@s
 import { invoiceDocumentDatePart } from '../lib/invoiceDocumentDate';
 
 import { canPortalPlaceOrder } from './portalStorefrontCheckout.policy';
-import { and, asc, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Request } from "express";
 import { z } from "zod";
 
@@ -4721,7 +4721,7 @@ async function lockPortalQuoteAction(tx: Pick<typeof db, "execute">, quoteId: st
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`portal_quote_action:${quoteId}`}))`);
 }
 
-async function getScopedPortalQuoteRecord(scope: PortalScope, quoteId: string): Promise<QuotePortalRow | null> {
+async function getScopedPortalQuoteRecord(scope: PortalScope, quoteId: string): Promise<(QuotePortalRow & Pick<typeof quotes.$inferSelect, 'conversionManifest'>) | null> {
   const [quote] = await db
     .select({
       id: quotes.id,
@@ -4744,6 +4744,7 @@ async function getScopedPortalQuoteRecord(scope: PortalScope, quoteId: string): 
       taxAmount: quotes.taxAmount,
       totalPrice: quotes.totalPrice,
       convertedToOrderId: quotes.convertedToOrderId,
+      conversionManifest: quotes.conversionManifest,
     })
     .from(quotes)
     .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, scope.organizationId), eq(quotes.customerId, scope.customerId)))
@@ -4786,7 +4787,9 @@ async function getConvertedOrderSummary(scope: PortalScope, quote: QuotePortalRo
         eq(orders.organizationId, scope.organizationId),
         eq(orders.customerId, scope.customerId),
       )
-    : and(eq(orders.quoteId, quote.id), eq(orders.organizationId, scope.organizationId), eq(orders.customerId, scope.customerId));
+    : and(eq(orders.quoteId, quote.id), eq(orders.organizationId, scope.organizationId), eq(orders.customerId, scope.customerId),
+        // An intentional partial conversion never implies approval of the remaining lines.
+        sql`not exists (select 1 from ${quotes} where ${quotes.id} = ${quote.id} and ${quotes.conversionManifest} is not null)`);
 
   const [order] = await db
     .select({
@@ -4810,7 +4813,7 @@ async function getConvertedOrderSummary(scope: PortalScope, quote: QuotePortalRo
     await db
       .update(quotes)
       .set({ convertedToOrderId: order.id })
-      .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId)));
+      .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId), isNull(quotes.conversionManifest), isNull(quotes.convertedToOrderId)));
   }
 
   return {
@@ -4844,7 +4847,8 @@ function assertPortalQuoteCanApprove(quote: QuotePortalRow, workflowState: Quote
   }
 }
 
-function assertPortalQuoteCanDeclineOrRevise(quote: QuotePortalRow, workflowState: QuoteWorkflowPortalRow | null) {
+function assertPortalQuoteCanDeclineOrRevise(quote: QuotePortalRow & { conversionManifest?: unknown }, workflowState: QuoteWorkflowPortalRow | null) {
+  if (quote.conversionManifest) throw new PortalAccessError(409, "Order creation has already started for this quote.");
   const displayStatus = mapPortalQuoteStatus({
     status: quote.status,
     validUntil: quote.validUntil,
@@ -5027,9 +5031,11 @@ export async function declinePortalQuote(req: Request, quoteId: string): Promise
 
     await withOperationalEventScope(async () => {
       const [updated] = await db.update(quotes).set({ status: "canceled" })
-        .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId), eq(quotes.customerId, scope.customerId)))
+        .where(and(eq(quotes.id, quote.id), eq(quotes.organizationId, scope.organizationId), eq(quotes.customerId, scope.customerId),
+          isNull(quotes.conversionManifest), isNull(quotes.convertedToOrderId)))
         .returning({ status: quotes.status });
-      if (updated) stageQuoteApprovalTransition({ organizationId: scope.organizationId, quoteId: quote.id,
+      if (!updated) throw new PortalAccessError(409, "Order creation has already started for this quote.");
+      stageQuoteApprovalTransition({ organizationId: scope.organizationId, quoteId: quote.id,
         previousStatus: quote.status, nextStatus: updated.status, origin: 'portal' });
     }, { origin: 'portal' });
     await upsertPortalQuoteWorkflowState(quote.id, {

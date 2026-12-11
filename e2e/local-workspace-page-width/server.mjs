@@ -9,7 +9,7 @@ export const origin = 'http://127.0.0.1:4206';
 const htmlRoutes = new Set(['/', '/orders', '/portal', '/vendors/qa-vendor', '/settings/appearance', '/settings/integrations/quickbooks-sync-queue', ...routes.map(({ pathname }) => pathname)]);
 const policy = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-export async function startFixture(fixtureOrigin = origin, entry = '/e2e/local-workspace-tabs/app-fixture.tsx') {
+export async function startFixture(fixtureOrigin = origin, entry = '/e2e/local-workspace-tabs/app-fixture.tsx', extraHtmlRoutes = []) {
   const server = await createServer({
     configFile: false,
     envFile: false,
@@ -32,7 +32,7 @@ export async function startFixture(fixtureOrigin = origin, entry = '/e2e/local-w
             }).end(JSON.stringify(response ?? { message: `No synthetic response for ${req.method} ${pathname}` }));
             return;
           }
-          if (htmlRoutes.has(pathname) && req.method === 'GET') {
+          if ((htmlRoutes.has(pathname) || extraHtmlRoutes.includes(pathname)) && req.method === 'GET') {
             res.setHeader('Content-Type', 'text/html');
             res.setHeader('Content-Security-Policy', policy);
             res.setHeader('Cache-Control', 'no-store');

@@ -49,7 +49,7 @@ export const getQuoteWorkflowState = (quote: any): QuoteWorkflowState => {
  */
 export const isQuoteLockedFn = (quote: any): boolean => {
   const state = getQuoteWorkflowState(quote);
-  return isQuoteLocked(state);
+  return Boolean(quote.conversionManifest) || isQuoteLocked(state);
 };
 
 /**
@@ -57,8 +57,9 @@ export const isQuoteLockedFn = (quote: any): boolean => {
  */
 export const assertQuoteEditable = (res: any, quote: any): boolean => {
   const state = getQuoteWorkflowState(quote);
-  if (isQuoteLocked(state)) {
-    const message = state === 'approved' ? APPROVED_LOCK_MESSAGE : CONVERTED_LOCK_MESSAGE;
+  if (isQuoteLockedFn(quote)) {
+    const message = quote.conversionManifest && !quote.convertedToOrderId ? 'Conversion has started. Convert remaining lines from the saved quote.'
+      : state === 'approved' ? APPROVED_LOCK_MESSAGE : CONVERTED_LOCK_MESSAGE;
     res.status(409).json({ error: message });
     return false;
   }

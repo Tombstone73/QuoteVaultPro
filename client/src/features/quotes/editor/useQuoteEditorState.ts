@@ -2248,11 +2248,13 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
 
     const convertToOrder = useConvertQuoteToOrder(quoteId);
 
-    const handleConvertToOrder = async (values: { dueDate: string; promisedDate: string; priority: string; notes: string; deadlineJson?: OrderDeadlineState | null }) => {
+    const handleConvertToOrder = async (values: import("@/components/convert-quote-to-order-dialog").ConvertQuoteFormValues) => {
         if (!convertToOrder || !quoteId) return;
         await convertToOrder.mutateAsync({
             dueDate: values.dueDate || undefined,
             deadlineJson: values.deadlineJson,
+            selectedLineIds: values.selectedLineIds,
+            expectedSourceFingerprint: values.expectedSourceFingerprint,
             promisedDate: values.promisedDate || undefined,
             priority: values.priority || undefined,
             notesInternal: values.notes || undefined,

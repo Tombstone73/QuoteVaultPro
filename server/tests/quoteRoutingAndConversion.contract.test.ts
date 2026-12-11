@@ -997,14 +997,14 @@ describe("quote routing persistence and conversion contract", () => {
     expect(orderRows).toEqual([{ id: first.id }]);
   });
 
-  test("a failure after Order insertion rolls back Order and Quote linkage", async () => {
+  test("an orphan bundle is rejected before writing an Order", async () => {
     const quote = await createMixedRoutingQuote(`Atomic rollback ${suffix}`);
     const sourceLines = await db.select().from(quoteLineItems).where(eq(quoteLineItems.quoteId, quote.id));
     expect(sourceLines.length).toBeGreaterThanOrEqual(2);
     await db.update(quoteLineItems).set({ status: "canceled", lineItemRole: "parent" }).where(eq(quoteLineItems.id, sourceLines[0].id));
     await db.update(quoteLineItems).set({ status: "active", lineItemRole: "child", parentLineItemId: sourceLines[0].id }).where(eq(quoteLineItems.id, sourceLines[1].id));
 
-    await expect(ordersRepo.convertQuoteToOrder(organizationId, quote.id, userId, { productionIntakePolicy: "deferred" })).rejects.toThrow("Unable to preserve quote line item bundle");
+    await expect(ordersRepo.convertQuoteToOrder(organizationId, quote.id, userId, { productionIntakePolicy: "deferred" })).rejects.toThrow("missing or invalid bundle relationship");
 
     const orderRows = await db.select({ id: orders.id }).from(orders).where(eq(orders.quoteId, quote.id));
     const [quoteAfter] = await db.select({ convertedToOrderId: quotes.convertedToOrderId }).from(quotes).where(eq(quotes.id, quote.id));

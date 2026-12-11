@@ -15,7 +15,7 @@ export async function persistQuoteLineOrder(database: typeof db, input: {
       input.userId ? eq(quotes.userId, input.userId) : undefined,
     )).for("update");
     if (!quote) throw Object.assign(new Error("Quote not found"), { statusCode: 404 });
-    if (isQuoteLocked(getEffectiveWorkflowState(quote.status as QuoteStatusDB, quote.validUntil, !!quote.convertedToOrderId))) {
+    if (quote.conversionManifest || isQuoteLocked(getEffectiveWorkflowState(quote.status as QuoteStatusDB, quote.validUntil, !!quote.convertedToOrderId))) {
       throw Object.assign(new Error("This Quote is locked and cannot be reordered."), { statusCode: 409 });
     }
     const lines = await tx.select().from(quoteLineItems).where(eq(quoteLineItems.quoteId, input.quoteId))

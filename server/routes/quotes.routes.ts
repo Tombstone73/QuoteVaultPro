@@ -9,7 +9,7 @@ import { defineStaffRead, defineStaffProtected, staffActorFromRequest, staffOper
 import { boundedStaffDocument } from '../operations/boundedStaffDocument';
 import { buildOrderCreationFingerprint } from './helpers/orderCreationIdempotency.helpers';
 import { createHash } from 'node:crypto';
-import { getEffectiveWorkflowState,isQuoteLocked } from '@shared/quoteWorkflow';
+import { getEffectiveWorkflowState } from '@shared/quoteWorkflow';
 import { quoteListOperation, quoteListQuery, adminQuotes, adminQuoteCsv, quoteCsv, quotePdf, projectQuoteRow, internalQuoteRole, quoteTarget } from "../operations/quotes";
 import { quoteDecision, quoteWorkflowRead } from "../operations/quoteWorkflow";
 import { quoteDraftOperations } from "../operations/quoteDrafts";
@@ -86,6 +86,7 @@ import {
 import {
   getQuoteWorkflowState,
   assertQuoteEditable,
+  isQuoteLockedFn,
   assertValidTransition,
   getOrgPreferences,
   cloneQuoteToDraft,
@@ -1428,7 +1429,7 @@ export function registerQuoteRoutes(
     description:'Save quote editor fields and lines. Rename editable line headings together using form.expectedRevision, header:{}, lines.update:[{id,data:{customTitle}}]. Read quotes.inspect_editor for IDs, descriptions and headings.',effects:['Update quote header, configured lines, totals, tags and edit audit'],
     async authorize(a,i,tx){const query=(tx??db).select().from(quotes).where(and(eq(quotes.id,i.quoteId),eq(quotes.organizationId,a.organizationId))).limit(1);
       const [q]=await(tx?query.for('update'):query);if(!q)throw new CanonicalQuoteOperationError('QUOTE_NOT_FOUND','Quote not found.');
-      if(isQuoteLocked(getQuoteWorkflowState(q)))throw new CanonicalQuoteOperationError('QUOTE_NOT_EDITABLE','This Quote is locked and cannot be edited.');
+      if(isQuoteLockedFn(q))throw new CanonicalQuoteOperationError('QUOTE_NOT_EDITABLE','This Quote is locked and cannot be edited.');
       if(q.revision!==i.form.expectedRevision)throw new CanonicalQuoteOperationError('QUOTE_STALE','The quote changed. Reload before saving.');},
     async authorizeReceipt(a,i,tx){const [q]=await(tx??db).select({id:quotes.id}).from(quotes).where(and(eq(quotes.organizationId,a.organizationId),eq(quotes.id,i.quoteId)));if(!q)throw new StaffOperationError(404,'Quote not found');},
     async preview(a,i,tx){ const ex=tx??db;
@@ -1575,7 +1576,7 @@ export function registerQuoteRoutes(
         Object.keys(body).every((key) => key === "visibleInCustomerPortal" || key === "expectedRevision") &&
         visibleInCustomerPortal !== undefined;
 
-      if(!isVisibilityOnlyUpdate&&isQuoteLocked(getQuoteWorkflowState(existing)))throw new StaffOperationError(409,'Quote is locked');
+      if(!isVisibilityOnlyUpdate&&isQuoteLockedFn(existing))throw new StaffOperationError(409,'Quote is locked');
 
       // If status is being changed, validate the transition
       if (status !== undefined && status !== existing.status) {
@@ -2312,7 +2313,7 @@ export function registerQuoteRoutes(
     const query=(tx??db).select().from(quotes).where(and(eq(quotes.organizationId,a.organizationId),eq(quotes.id,id),tenantWide||internalQuoteRole(a.organizationRole)?undefined:eq(quotes.userId,a.userId))).limit(1);
     const [q]=await(tx?query.for('update'):query);
     if(!q)throw new StaffOperationError(404,'Quote not found');
-    if(isQuoteLocked(getQuoteWorkflowState(q)))throw new StaffOperationError(409,'Quote is locked');
+    if(isQuoteLockedFn(q))throw new StaffOperationError(409,'Quote is locked');
     return q;
   }
   async function lineSnapshot(a:ReturnType<typeof quoteRequestActor>,i:{quoteId:string;lineItemId?:string},tx?:StaffOperationTransaction,tenantWide=false){
