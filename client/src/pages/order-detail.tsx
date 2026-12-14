@@ -2971,7 +2971,7 @@ export default function OrderDetail() {
 
                 </div>
 
-                <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-x-4 gap-y-3">
+                <div className="order-detail-dates grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-x-4 gap-y-3">
                   {order.createdAt ? (
                     <div className="min-w-0 space-y-1">
                       <div className="text-sm font-medium text-muted-foreground">Order Date</div>
