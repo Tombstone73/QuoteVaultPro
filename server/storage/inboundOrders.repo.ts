@@ -13,6 +13,7 @@ import { hasOperationalEventScope, withOperationalEventScope, type OperationalEv
 import { stageInboundQueueTransition } from '../services/inboundQueueOperationalDependencies';
 
 import { db } from "../db";
+import { loadOrderIdentifierPolicy } from "../services/orders/orderIntakePolicy";
 import {
   customerContactLinks,
   customerContacts,
@@ -354,6 +355,10 @@ export type ResolveInboundDecisionFlagInput = {
 
 export class InboundOrdersRepository {
   constructor(private readonly dbInstance = db) {}
+
+  getOrderIdentifierPolicy(organizationId: string) {
+    return loadOrderIdentifierPolicy(organizationId, this.dbInstance);
+  }
 
   classificationTransaction<T>(run:(repo:InboundOrdersRepository)=>Promise<T>):Promise<T> {
     return this.badgeTransaction(tx => run(new InboundOrdersRepository(tx as unknown as typeof db)));

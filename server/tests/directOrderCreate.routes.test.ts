@@ -193,7 +193,7 @@ test("empty lines, Quote lineage and invalid staged allocations keep their exist
 
 test.each([undefined, null, '', ' \t\n ', 42])('rejects invalid submitted Job Label %p before creating an Order', async (label) => {
   const result = await post().send({ ...input(), label }).expect(400);
-  expect(result.body).toEqual({ success: false, code: 'ORDER_JOB_LABEL_REQUIRED', message: 'Job Label is required.' });
+  expect(result.body).toEqual({ success: false, code: 'ORDER_IDENTIFIER_REQUIRED', message: 'Enter a Job Label or customer PO.' });
   expect(createOrder).not.toHaveBeenCalled();
   expect(trace).toEqual([]);
 });

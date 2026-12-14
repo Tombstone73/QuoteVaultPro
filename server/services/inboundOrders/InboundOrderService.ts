@@ -31,7 +31,8 @@ import {
   isInboundEvidenceDecision,
   isInboundOptionsDecision,
 } from "@shared/inboundOrderReadiness";
-import { normalizeOrderJobLabel, ORDER_JOB_LABEL_REQUIRED_MESSAGE } from '@shared/orderJobLabel';
+import { normalizeOrderJobLabel } from '@shared/orderJobLabel';
+import { checkOrderIdentifiers } from '@shared/orderIntakePolicy';
 import { suggestInboundJobLabel } from './inboundJobLabelSuggestion';
 import { inboundIsPending, inboundLinkedOrderId } from "@shared/inboundAccountability";
 import { inboundEmailMessageManifest } from '@shared/inboundEmailMessageManifest';
@@ -5923,7 +5924,7 @@ export class InboundOrderService {
       updatedByUserId: stringFromUnknown(getPathValue(snapshot.payloadJson, "metadata.updatedByUserId")) ?? snapshot.createdByUserId ?? null,
       createdAt: formatInboundDate(snapshot.createdAt),
       updatedAt: formatInboundDate(snapshot.createdAt),
-      validationErrors: [...this.validateReviewDraftReady(payload), ...(evidenceReviewRequired ? [INBOUND_EVIDENCE_REVIEW_REQUIRED] : [])],
+      validationErrors: [...validateInboundReviewDraft(payload, undefined, await this.repository.getOrderIdentifierPolicy(record.organizationId)), ...(evidenceReviewRequired ? [INBOUND_EVIDENCE_REVIEW_REQUIRED] : [])],
       readinessScore,
       interpretationConfidence: {
         product: readinessScore.product,
@@ -6041,7 +6042,9 @@ export class InboundOrderService {
       errors.push("Reviewed draft must be marked ready to convert.");
     }
     if (normalizedPayload.reviewedOrderJson.intent === 'quote') errors.push('This is a Quote request. Create a Draft Quote, or deliberately change Prepare as to Order before Order conversion.');
-    if (!normalizeOrderJobLabel(normalizedPayload.reviewedOrderJson.jobLabel)) errors.push(ORDER_JOB_LABEL_REQUIRED_MESSAGE);
+    const { jobLabel, poNumber } = normalizedPayload.reviewedOrderJson;
+    const { issue } = checkOrderIdentifiers(await this.repository.getOrderIdentifierPolicy(record.organizationId), { label: jobLabel, poNumber });
+    if (issue) errors.push(issue.message);
 
     const selectedCustomerId = normalizedPayload.reviewedCustomerJson.selectedCustomerId;
     const selectedContactId = normalizedPayload.reviewedCustomerJson.selectedContactId;
@@ -6570,16 +6573,12 @@ export class InboundOrderService {
     return snapshot;
   }
 
-  private validateReviewDraftReady(draft: InboundOrderReviewDraftPayload | InboundOrderReviewDraftDto): string[] {
-    return validateInboundReviewDraft(draft);
-  }
-
   private async validateReviewDraftReadyForMarkReady(
     organizationId: string,
     draft: InboundOrderReviewDraftPayload | InboundOrderReviewDraftDto,
   ): Promise<string[]> {
     const configurations = await this.reviewDraftProductConfigurations(organizationId, draft);
-    const errors = validateInboundReviewDraft(draft, configurations);
+    const errors = validateInboundReviewDraft(draft, configurations, await this.repository.getOrderIdentifierPolicy(organizationId));
     const pbv2Errors = await this.validateRequiredPbv2Selections(organizationId, draft, configurations);
     const decisionErrors: string[] = [];
     for (const decision of draft.missingDecisionsJson) {

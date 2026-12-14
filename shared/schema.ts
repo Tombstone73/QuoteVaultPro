@@ -1,4 +1,6 @@
 import { orderDeadlineStateSchema, type OrderDeadlineState } from "./orderDeadline";
+import type { OrderIdentifierPolicy } from "./orderIntakePolicy";
+import type { OrderSaveRoutingMode } from "./orderSaveRouting";
 import { purchasePaymentTerms, purchasePaymentMethods, purchaseQuantity, purchaseUnitCost, purchaseDate,
   purchaseChargeAmount, purchaseOtherChargesSchema, purchaseAllocationSchema,
   type ActualPurchaseCost, type PurchaseAllocation, type PurchaseOtherCharge } from "./purchaseOrderWorkflow";
@@ -230,6 +232,8 @@ export const organizations = pgTable("organizations", {
       };
       orders?: {
         billingReadyPolicy?: 'all_line_items_done' | 'manual' | 'none';
+        identifierPolicy?: OrderIdentifierPolicy;
+        saveRoutingMode?: OrderSaveRoutingMode;
       };
       proofing?: {
         proofApprovalLockEnabled?: boolean;

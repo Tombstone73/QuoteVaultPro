@@ -253,7 +253,8 @@ import { normalizeOrderSaveRoutingMode } from '@shared/orderSaveRouting';
 import { enqueueOrderCreateEffects, planOrderCreateEffects, drainOrderCreateEffects, recoverPendingOrderEffects, type CreateScope } from '../services/orders/orderCreateEffects';
 import { readChatOrderArtwork, type ReviewedChatArtwork } from '../services/orders/chatOrderArtwork';
 import { canonicalOrderOperations } from "../services/orders/canonicalOrderOperations";
-import { OrderJobLabelRequiredError, requireOrderJobLabel } from '../services/orders/requireOrderJobLabel';
+import { loadOrderIdentifierPolicy, OrderIdentifierRequiredError, requireOrderIdentifiers } from '../services/orders/orderIntakePolicy';
+import { orderIdentifierPolicyFromSettings } from '@shared/orderIntakePolicy';
 import { runDirectOrderCreateFollowUp, type OrderWithFollowUp } from "../services/orders/directOrderCreateFollowUp";
 import {
     markStaffOrderCreateFollowUpVerified,
@@ -2292,6 +2293,15 @@ export async function registerOrderRoutes(
         }
     });
 
+    app.get('/api/orders/intake-policy', isAuthenticated, tenantContext, async (req, res) => {
+        try {
+            const actor = staffActorFromRequest(req);
+            res.set('Cache-Control', 'private, no-store').json({ identifierPolicy: await loadOrderIdentifierPolicy(actor.organizationId) });
+        } catch (error) {
+            res.status(error instanceof StaffOperationError ? error.status : 500).json({ message: 'Could not load order intake policy.' });
+        }
+    });
+
     app.get("/api/orders/:id", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             const organizationId = getRequestOrganizationId(req);
@@ -2733,7 +2743,6 @@ export async function registerOrderRoutes(
                 }
             }
 
-            orderFields.label = requireOrderJobLabel(orderFields.label);
             const resolvedIdentity = await resolveOrderCustomerContactIds({
                 organizationId,
                 customerId: orderFields.customerId,
@@ -2754,6 +2763,7 @@ export async function registerOrderRoutes(
                 throw Object.assign(new Error("Organization not found"), { statusCode: 500 });
             }
 
+            const identifiers = requireOrderIdentifiers(orderIdentifierPolicyFromSettings(org.settings), orderFields);
             if(orderFields.taxOverrideMode === 'exempt' && !hasAdminOrOwnerOperationalRole(organizationRole))
                 throw new StaffOperationError(403,'Order tax treatment requires an owner or administrator.');
             const orgTaxSettings = getOrganizationTaxSettings(org);
@@ -2886,6 +2896,7 @@ export async function registerOrderRoutes(
             // Create order with line items and tax totals
             const creation = { organizationId, actorUserId: userId, actorOrgRole: organizationRole, creditOverride: creditOverride === true, creditOverrideReason: creditOverrideReason ?? null, upsPayer, payload: {
                 ...orderFields,
+                ...identifiers,
                 dueDate: sanitizeDateField(orderFields.dueDate),
                 promisedDate: sanitizeDateField(orderFields.promisedDate),
                 requestedDueDate: sanitizeDateField(orderFields.requestedDueDate),
@@ -2938,13 +2949,12 @@ export async function registerOrderRoutes(
     }
     app.locals.recoverPendingOrderCreateEffects=()=>recoverPendingOrderEffects(async scope=>{await dispatchOrderEffects(scope);});
     const prepareConfiguredEntry = async (actor:StaffOperationActor,input:z.infer<typeof orderEntryInput>) => {
-        const label = requireOrderJobLabel(input.header.label);
         const priced = await pricedOrderEntry(actor.organizationId,actor.userId,input,actor.sourceContext);
         await reconcileCustomerPrices(actor,input,priced);
         const prepared = await prepareDirectOrderEntry(actor.organizationId,actor.userId,actor.organizationRole??'',{...input.header,lineItems:priced.lines.map(l=>l.native)});
         if(prepared.invalid) throw new StaffOperationError(400,prepared.invalid.message);
         const route = (input.routeAfterSave ?? normalizeOrderSaveRoutingMode((prepared.org.settings as any)?.preferences?.orders?.saveRoutingMode)) === 'route_eligible';
-        const details = { customer:priced.customer??null,contact:priced.contact??null,header:{...input.header,label},...(input.printedTotalCents!=null && {printedTotalCents:input.printedTotalCents,acceptedHeaderDifference:input.acceptHeaderDifference===true}),route,lines:priced.lines.map((l,i)=>({...l.detail,requiresProofApproval:prepared.lineItemsWithTax[i].requiresProofApproval})),tax:prepared.totalsResult.taxAmount,total:prepared.totalsResult.total };
+        const details = { customer:priced.customer??null,contact:priced.contact??null,header:{...input.header,label:prepared.creation.payload.label,...(input.header.poNumber !== undefined && {poNumber:prepared.creation.payload.poNumber})},...(input.printedTotalCents!=null && {printedTotalCents:input.printedTotalCents,acceptedHeaderDifference:input.acceptHeaderDifference===true}),route,lines:priced.lines.map((l,i)=>({...l.detail,requiresProofApproval:prepared.lineItemsWithTax[i].requiresProofApproval})),tax:prepared.totalsResult.taxAmount,total:prepared.totalsResult.total };
         const chatArtwork = new Map(priced.lines.flatMap(line => line.chatArtwork.map(file => [file.id, file.source] as const)));
         return {prepared,details,route,chatArtwork};
     };
@@ -2966,7 +2976,7 @@ export async function registerOrderRoutes(
         return order;
     }
     const entryKey=(actor:StaffOperationActor,input:z.infer<typeof orderEntryInput>)=>JSON.stringify([actor.organizationId,actor.userId,input]);
-    const configuredCreate = defineStaffProtected({id:'orders.createConfigured',description:'Direct sales order from a chat-uploaded customer PO or staff instructions. No inbound record required. Supply a nonblank Job Label (header.label); a PO is optional. Supply poLine for each customer PO line. Compare discrepancies with orders.compareCustomerPrices before GO. Assign active New Chat artwork by attachment ID on each intended line.',version:'1',input:orderEntryInput,
+    const configuredCreate = defineStaffProtected({id:'orders.createConfigured',description:'Direct sales order from a chat-uploaded customer PO or staff instructions. No inbound record required. Use orders.checkEntryFields for tenant-specific Job Label (header.label) and customer PO (header.poNumber) requirements. Use supplied identifiers only. Supply poLine when entering lines from a customer PO document or reviewing customer-stated prices. Compare discrepancies with orders.compareCustomerPrices before GO. Assign active New Chat artwork by attachment ID on each intended line.',version:'1',input:orderEntryInput,
         inputGuidance: { 'lines[].uploads': 'Use attachmentId for an active file in this conversation. Assign each file to its intended line explicitly. Use uploadId only for a finalized staff order upload. Omit uploads when proceeding without artwork.' },
         choices:actor=>({choiceReads:[compareCustomerPrices.id,investigateOrderEntry.id,orderEntryChoices.id,...(actor.permissions.includes('assistant.orders.create')?[previousOrderEntry.id]:[])]}),
         transports:[{method:'POST',path:'/api/orders'}],available:()=>true,authorize:()=>{},effects:['Create one numbered commercial order with its priced lines and audits','Queue initial proof reconciliation, staged artwork promotion, and the reviewed routing choice'],
@@ -3059,7 +3069,7 @@ export async function registerOrderRoutes(
                 return sendDirectOrderCreateResult(res, order, unverifiedOrderFollowUp);
             }
         } catch (error) {
-            if (error instanceof OrderJobLabelRequiredError) return res.status(error.status).json({success:false,code:error.code,message:error.message});
+            if (error instanceof OrderIdentifierRequiredError) return res.status(error.status).json({success:false,code:error.code,message:error.message});
             if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
             if (error instanceof FulfillmentHttpError) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
             if (error instanceof CustomerCreditPolicyError) {

@@ -14,14 +14,18 @@ function draft() {
     missingDecisionsJson: ['product', 'quantity', 'dimensions'].map(field => ({ field: `lineItems.0.${field}`, label: `${field} missing`, reason: 'Historical AI observation', severity: 'blocking' })) });
 }
 describe('canonical working-draft readiness', () => {
-  test('an Order needs a Job Label but not a PO; incomplete drafts and Quote readiness remain valid', () => {
+  test('either order identifier can satisfy default readiness; quotes do not require either', () => {
     const current = draft();
     expect(inboundReviewDraftProblems(current)).toEqual([]);
     current.reviewedOrderJson.jobLabel = ' \t\n ';
     const incomplete = inboundOrderReviewDraftPayloadSchema.parse(current);
     expect(incomplete.reviewedOrderJson.jobLabel).toBe('');
-    expect(inboundReviewDraftProblems(incomplete)).toEqual([{ label: 'Job Label is required.', target: 'jobLabel', lineIndex: null, fieldPath: 'reviewedOrderJson.jobLabel' }]);
+    expect(inboundReviewDraftProblems(incomplete)).toEqual([{ label: 'Enter a Job Label or customer PO.', target: 'jobLabel', lineIndex: null, fieldPath: 'reviewedOrderJson.jobLabel' }]);
     expect(inboundReviewDraftProblems(incomplete, undefined, 'quote')).toEqual([]);
+    incomplete.reviewedOrderJson.poNumber = 'PO-123';
+    expect(inboundReviewDraftProblems(incomplete)).toEqual([]);
+    expect(inboundReviewDraftProblems(incomplete, undefined, 'order', 'label_required')).toMatchObject([{ target: 'jobLabel' }]);
+    expect(inboundReviewDraftProblems(current, undefined, 'order', 'po_required')).toMatchObject([{ target: 'po', fieldPath: 'reviewedOrderJson.poNumber' }]);
   });
   test('three-sticker corrections resolve parsed-field aliases, due date and shipping without acknowledging history', () => {
     const current = draft();

@@ -1,6 +1,8 @@
 import { chromium } from '@playwright/test';
 
-export const fixtureOrigin = 'http://127.0.0.1:4187';
+const port = Number(process.env.INBOUND_QA_PORT ?? 4187);
+if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid loopback fixture port');
+export const fixtureOrigin = 'http://127.0.0.1:' + port;
 
 export async function openLoopbackBrowser() {
   const browser = await chromium.launch({

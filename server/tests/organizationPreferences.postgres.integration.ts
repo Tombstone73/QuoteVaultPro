@@ -16,6 +16,49 @@ import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
 
 const local=safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
 if(!local || local!==process.env.DATABASE_URL || new URL(local).hostname!=='127.0.0.1') throw Error('Disposable loopback DB required');
+
+test('Order Intake preferences preserve routing and belong to the selected tenant', async () => {
+  const first = randomUUID(), second = randomUUID(), admin = randomUUID(), member = randomUUID();
+  const orderSettings = { saveRoutingMode: 'route_eligible', billingReadyPolicy: 'manual' } as const;
+  await db.insert(organizations).values([
+    { id: first, slug: first, name: 'First intake fixture', settings: { preferences: { orders: orderSettings } } },
+    { id: second, slug: second, name: 'Second intake fixture' },
+  ]);
+  await db.insert(users).values([admin, member].map(id => ({ id, email: `${id}@example.invalid` })));
+  await db.insert(userOrganizations).values([
+    { organizationId: first, userId: admin, role: 'admin', isDefault: true },
+    { organizationId: second, userId: admin, role: 'admin' },
+    { organizationId: first, userId: member, role: 'member', isDefault: true },
+  ]);
+  const app = express();
+  app.use(express.json());
+  const auth: express.RequestHandler = (req, _res, next) => { Object.assign(req, { user: { id: req.get('X-Actor') ?? admin } }); next(); };
+  const guard: express.RequestHandler = (req, res, next) => ['owner', 'admin'].includes(req.orgRole ?? '') ? next() : void res.sendStatus(403);
+  registerOrganizationRoutes(app, { isAuthenticated: auth, tenantContext, requireOrgOwnerAdmin: guard });
+  const path = '/api/organization/preferences';
+  await request(app).patch(path + '/order-intake').set('X-Actor', member).send({ identifierPolicy: 'po_required' }).expect(403);
+  await request(app).patch(path + '/order-intake').send({}).expect(400);
+  if (process.env.PH_ORDER_INTAKE_BROWSER === '1') {
+    const server = app.listen(0, '127.0.0.1');
+    try {
+      await new Promise<void>((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+      const { port } = server.address() as import('node:net').AddressInfo;
+      const { execFile } = await import('node:child_process');
+      const { promisify } = await import('node:util');
+      const { stdout } = await promisify(execFile)(process.execPath, [
+        'e2e/local-workspace-page-width/verify-order-intake-settings.mjs', String(port), admin, first, second,
+      ], { timeout: 150000 });
+      console.log(stdout.trim());
+    } finally { server.close(); }
+  } else {
+    await request(app).patch(path + '/order-intake').send({ identifierPolicy: 'po_required' }).expect(200);
+  }
+  const saved = await request(app).get(path).set('x-organization-id', first).expect(200);
+  const other = await request(app).get(path).set('x-organization-id', second).expect(200);
+  expect(saved.body.orders).toEqual({ ...orderSettings, identifierPolicy: 'po_required' });
+  expect(other.body.orders?.identifierPolicy).toBeUndefined();
+}, 175000);
+
 test('owner/admin preference DTO, private capture, stale, rollback and one committed refresh',async()=>{
   const org=randomUUID(), admin=randomUUID(), owner=randomUUID(), member=randomUUID(), secret='private fixture marker';
   await db.insert(organizations).values({id:org,slug:org,name:'Fixture',settings:{unrelated:secret,preferences:{enableFilePrefixTools:true,legacy:secret}} as any});

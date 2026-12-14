@@ -19,7 +19,9 @@ import { db } from "../../db";
 import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { storage } from "../../storage";
 import { canonicalOrderOperations } from "../orders/canonicalOrderOperations";
-import { normalizeOrderJobLabel, ORDER_JOB_LABEL_REQUIRED, ORDER_JOB_LABEL_REQUIRED_MESSAGE } from '@shared/orderJobLabel';
+import { normalizeOrderJobLabel } from '@shared/orderJobLabel';
+import { checkOrderIdentifiers } from '@shared/orderIntakePolicy';
+import { loadOrderIdentifierPolicy } from '../orders/orderIntakePolicy';
 import { calculateQuoteOrderTotals, getOrganizationTaxSettings } from "../../quoteOrderPricing";
 import { resolveProductMeasurement } from "@shared/productMeasurementMode";
 import { priceLineItem } from "../pricing/PricingService";
@@ -146,7 +148,10 @@ export class OrderIntakeService {
       customerPoTotalCents: request.customerPoTotalCents === undefined ? previous?.customerPoTotalCents : request.customerPoTotalCents };
     const missing: string[] = [];
     const optionQuestions: Array<{ line: DirectLine; groups: AssistantOrderOptionGroup[] }> = [];
-    if (!normalizeOrderJobLabel(header.label)) missing.push(ORDER_JOB_LABEL_REQUIRED_MESSAGE);
+    const { issue } = checkOrderIdentifiers(await loadOrderIdentifierPolicy(input.organizationId), {
+      label: header.label, poNumber: header.poNumber ?? intake.purchaseOrder?.poNumber,
+    });
+    if (issue) missing.push(issue.message);
     if (!intake.customerId && !intake.contactId) missing.push("Select the customer or contact.");
     if (!wanted.length) missing.push("Add at least one Order line.");
     for (let index = 0; index < wanted.length; index++) {
@@ -443,7 +448,10 @@ export class OrderIntakeService {
       if (input.expectedProposalFingerprint && input.expectedProposalFingerprint !== proposalFingerprint) return { valid: false, code: "ORDER_PROPOSAL_STALE", summary: "The order changed. Review a fresh update preview." };
       return { valid: true, proposal: { orderIntakeSessionId: session.id, proposalFingerprint, kind: intake.kind, orderId: intake.orderId, customerName: null, totalCents: Math.round(Number((order as any).total) * 100), lines: [], warnings: [], downstreamActionsExcluded: ["production_job_creation", "production_scheduling", "inventory_reservation", "fulfillment_creation", "payment_processing"], summary: `Update due date on order ${intake.orderNumber} to ${intake.dueDate.slice(0, 10)}.` } };
     }
-    if (!normalizeOrderJobLabel(intake.header?.label)) return { valid: false, code: ORDER_JOB_LABEL_REQUIRED, summary: ORDER_JOB_LABEL_REQUIRED_MESSAGE };
+    const { issue } = checkOrderIdentifiers(await loadOrderIdentifierPolicy(input.organizationId), {
+      label: intake.header?.label, poNumber: intake.header?.poNumber ?? intake.purchaseOrder?.poNumber,
+    });
+    if (issue) return { valid: false, code: issue.code, summary: issue.message };
     if (intake.purchaseOrder) {
       if (!intake.preparationLines && intake.lines.length !== intake.purchaseOrder.requestedLines?.length && intake.purchaseOrder.requestedLines) return { valid: false, code: "ORDER_INTAKE_INCOMPLETE", summary: "Resolve all requested PO lines before GO." };
       if (intake.purchaseOrder.optionConflict) return { valid: false, code: "ORDER_OPTION_CONTRADICTORY", summary: intake.purchaseOrder.optionConflict };

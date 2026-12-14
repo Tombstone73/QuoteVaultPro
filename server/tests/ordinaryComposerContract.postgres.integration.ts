@@ -1088,24 +1088,25 @@ test('existing chat prepares a newly attached confirmation after a rejected argu
   }
 });
 
-test('composer contract: current product choices drive a real configured order', async () => {
+test('composer contract: current product choices drive a PO-only configured order', async () => {
   const [customer] = await db.insert(s.customers).values({ organizationId: org, companyName: 'Order buyer', creditLimit: '100000', creditLimitConfiguredAt: new Date() }).returning();
   const [product] = await db.insert(s.products).values({ organizationId: org, name: 'Contract sign', description: 'Fixture', measurementMode: 'quantity_only', pricingProfileKey: 'qty_only', pricingMode: 'quantity', isTaxable: false, requiresProductionJob: false }).returning();
   const [version] = await db.insert(s.pbv2TreeVersions).values({ organizationId: org, productId: product.id, status: 'ACTIVE', schemaVersion: 2, treeJson: { schemaVersion: 2, rootNodeIds: ['sides'], nodes: { sides: { id: 'sides', label: 'Sides', kind: 'question', input: { type: 'select', required: true, selectionKey: 'sides' }, choices: [{ id: 'double', value: 'double', label: 'Double' }] } }, meta: { pricingV2: { base: { perPieceCents: 400 } } } } }).returning();
   await db.update(s.products).set({ pbv2ActiveTreeVersionId: version.id }).where(eq(s.products.id, product.id));
-  const label = `Contract ${randomUUID()}`;
+  const poNumber = `PO-${randomUUID()}`;
   decide = async ({ observations }) => {
     if (!observations.length) return dispatch('orders.entryChoices', { productId: product.id });
     const choices = observations[0].result?.data as { productId: string; treeVersionId: string; groups: { selectionKey: string; choices: {label: string; value: string}[] }[] };
     expect(choices.treeVersionId).toBe(version.id);
     const group = choices.groups[0];
-    return dispatch('orders.createConfigured', { requestId: randomUUID(), header: { customerId: customer.id, label }, routeAfterSave: 'save_only', lines: [{ productId: choices.productId, quantity: 2, selections: [{ key: group.selectionKey, value: group.choices.find(c => c.label === 'Double')!.value }] }] });
+    return dispatch('orders.createConfigured', { requestId: randomUUID(), header: { customerId: customer.id, poNumber }, routeAfterSave: 'save_only', lines: [{ productId: choices.productId, quantity: 2, selections: [{ key: group.selectionKey, value: group.choices.find(c => c.label === 'Double')!.value }] }] });
   };
-  const review = await reviewed(await conversation(), `Prepare two double-sided ${product.name} for ${customer.companyName}.`, 'orders.createConfigured');
-  const rows = () => db.select().from(s.orders).where(and(eq(s.orders.organizationId, org), eq(s.orders.label, label)));
+  const review = await reviewed(await conversation(), `Prepare two double-sided ${product.name} for ${customer.companyName} under customer PO ${poNumber}.`, 'orders.createConfigured');
+  expect(review.preparedReview.details.header).toMatchObject({ poNumber, label: null });
+  const rows = () => db.select().from(s.orders).where(and(eq(s.orders.organizationId, org), eq(s.orders.poNumber, poNumber)));
   expect(await rows()).toHaveLength(0);
   await review.confirm().set(signed()).expect(200); await review.confirm().set(signed()).expect(200);
-  const orders = await rows(); expect(orders).toHaveLength(1); expect(orders[0].customerId).toBe(customer.id); expect(Number(orders[0].total)).toBe(8);
+  const orders = await rows(); expect(orders).toHaveLength(1); expect(orders[0]).toMatchObject({ customerId: customer.id, label: null, poNumber }); expect(Number(orders[0].total)).toBe(8);
   expect(await db.select().from(s.orderLineItems).where(eq(s.orderLineItems.orderId, orders[0].id))).toMatchObject([{ productId: product.id, pbv2TreeVersionId: version.id, quantity: 2, optionSelectionsJson: { selected: { sides: { value: 'double' } } } }]);
   review.assertReload();
 });

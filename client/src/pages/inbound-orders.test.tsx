@@ -31,6 +31,7 @@ jest.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
 }));
 
 import InboundOrdersPage, { operatorSafeParseErrorMessage, sanitizeEmailHtml } from "./inbound-orders";
+jest.mock("@/hooks/useOrderIdentifierPolicy", () => ({ useOrderIdentifierPolicy: () => "label_or_po" }));
 jest.mock("@/components/inbound/InboundEmailProcessingStatus", () => ({ InboundEmailProcessingStatus: () => null }));
 import { apiFetch, apiRequest } from "@/lib/queryClient";
 
@@ -7717,7 +7718,7 @@ test("Review order focuses the workstation and Next Issue focuses the blank Job 
   window.localStorage.setItem("titanos.inboundOrders.reviewMode", "operational");
   const parsed = parsedDraft();
   const review = reviewDraft(parsed);
-  setupParsedInboundReview({ parsed, review: { ...review, reviewedOrderJson: { ...review.reviewedOrderJson, jobLabel: null } } });
+  setupParsedInboundReview({ parsed, review: { ...review, reviewedOrderJson: { ...review.reviewedOrderJson, jobLabel: null, poNumber: null } } });
   renderPage();
   const button = (name: string) => Array.from(container.querySelectorAll("button")).find(candidate => candidate.textContent?.trim() === name)!;
   await waitForCondition(() => Boolean(button("Review order")), "review entry");
@@ -7729,7 +7730,7 @@ test("Review order focuses the workstation and Next Issue focuses the blank Job 
   const originalCount = count();
   expect(label.value).toBe("");
   expect(label.getAttribute("aria-invalid")).toBe("true");
-  expect(document.getElementById(label.getAttribute("aria-describedby")!)?.textContent).toBe("Job Label is required.");
+  expect(document.getElementById(label.getAttribute("aria-describedby")!)?.textContent).toBe("Enter a Job Label or customer PO.");
   expect(container.textContent).not.toContain("Use suggested job label: Need banners");
   act(() => Simulate.click(button("Next Issue")));
   await waitForCondition(() => document.activeElement === label, "blank label focused");

@@ -267,6 +267,52 @@ test('configured order saved review -> GO -> replay and native staff entry use t
   expect((await byLabel(input.header.label))[0].state).toBe('open');
 },120000);
 
+
+test('staff order intake applies all three policies to both identifier fields', async () => {
+  const [previous] = await db.select().from(schema.organizations).where(eq(schema.organizations.id, org));
+  const inputs = [
+    { label: ' \t ', poNumber: ' \n ' },
+    { label: '  Label only  ', poNumber: null },
+    { label: null, poNumber: '  PO only  ' },
+    { label: '  Both fields  ', poNumber: '  PO with label  ' },
+  ];
+  const cases = [
+    [null, [false, true, true, true], 'ORDER_IDENTIFIER_REQUIRED', 'header.label'],
+    ['label_required', [false, true, false, true], 'ORDER_JOB_LABEL_REQUIRED', 'header.label'],
+    ['po_required', [false, false, true, true], 'ORDER_CUSTOMER_PO_REQUIRED', 'header.poNumber'],
+  ] as const;
+  try {
+    for (const [mode, accepted, errorCode, path] of cases) {
+      await db.update(schema.organizations).set({ settings: {
+        preferences: { proofing: { policy: 'manual_requested_only' }, orders: mode ? { identifierPolicy: mode } : {} },
+      } }).where(eq(schema.organizations.id, org));
+      const policy = await request(app).get('/api/orders/intake-policy').expect(200);
+      expect(policy.body.identifierPolicy).toBe(mode ?? 'label_or_po');
+      for (const [index, header] of Array.from(inputs.entries())) {
+        const fields = await request(app).post('/api/orders/check-entry-fields').send({ header: { customerId: buyer, ...header } }).expect(200);
+        expect(fields.body.identifierPolicy).toBe(mode ?? 'label_or_po');
+        const issues = fields.body.issues.filter((issue: { path: string }) => ['header.label', 'header.poNumber'].includes(issue.path));
+
+        const id = randomUUID();
+        const response = await request(app).post('/api/orders').set('Idempotency-Key', id)
+          .send({ ...fixture(id), ...header });
+        if (accepted[index]) {
+          expect(response.status).toBe(200);
+          const [saved] = await db.select().from(schema.orders).where(eq(schema.orders.id, response.body.data.order.id));
+          expect(saved).toMatchObject({ label: header.label?.trim() || null, poNumber: header.poNumber?.trim() || null });
+          expect(issues).toEqual([]);
+        } else {
+          expect(response.status).toBe(400);
+          expect(response.body.code).toBe(errorCode);
+          expect(issues).toEqual([{ path, message: response.body.message }]);
+        }
+      }
+    }
+  } finally {
+    await db.update(schema.organizations).set({ settings: previous.settings }).where(eq(schema.organizations.id, org));
+  }
+});
+
 test("line headings survive direct creation, rename and reload without changing the issued invoice", async () => {
   const input = fixture("Named Stickers");
   const titles = ["Raccoon stickers", "Jar labels"];
