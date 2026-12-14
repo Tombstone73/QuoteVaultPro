@@ -3,6 +3,7 @@
  */
 
 export type QuoteLineItemDraft = {
+    plannedPrinter?: import("@shared/orderLinePrinter").PlannedLinePrinter | null;
   duplicateSourceLineItemId?: string;
   tempId?: string;
   id?: string;

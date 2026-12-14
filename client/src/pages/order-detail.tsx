@@ -118,6 +118,7 @@ import { isOrderCommerciallyEditable } from "@shared/orderCommercialEditability"
 import { ROUTES } from "@/config/routes";
 import { downloadAuthenticatedPdf, openAuthenticatedPdfForPrint, openAuthenticatedPdfPreview } from "@/lib/authenticatedPdfPreview";
 import { apiFetch } from "@/lib/queryClient";
+import { LineCreateIntentStore } from "@/lib/lineCreateIntent";
 import { submitReviewedEmail } from '@/lib/reviewedEmail';
 import { hasEnteredShipToAddress, resolveCustomerShipTo } from "@/lib/customerShipTo";
 import { ORDER_SHIP_TO_FIELDS, normalizedOrderShipTo, saveAndVerifyOrderShipTo, type OrderShipToField } from "@shared/orderShipTo";
@@ -647,6 +648,27 @@ export default function OrderDetail() {
     },
     onError: (error: Error) => {
       toast({ title: "Unable to duplicate order", description: error.message, variant: "destructive" });
+    },
+  });
+  const quoteCopyIntents = useRef(new LineCreateIntentStore());
+  const duplicateAsQuoteMutation = useMutation({
+    mutationFn: () => quoteCopyIntents.current.run(orderId!, {}, async (payload, key) => {
+      const response = await apiFetch("/api/orders/" + encodeURIComponent(orderId!) + "/duplicate-as-quote", {
+        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+        body: JSON.stringify(payload),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.data?.id) {
+        throw Object.assign(new Error(result?.message || "Could not create a quote from this order."), { status: response.status });
+      }
+      return result.data as { id: string; quoteNumber: string | null };
+    }),
+    onSuccess: ({ id, quoteNumber }) => {
+      toast({ title: quoteNumber ? "Draft quote " + quoteNumber + " created" : "Draft quote created" });
+      navigate(ROUTES.quotes.edit(id));
+    },
+    onError: (error: Error) => {
+      toast({ title: "Could not duplicate as quote", description: error.message, variant: "destructive" });
     },
   });
   const cancellationEligibilityQuery = useOrderCancellationEligibility(orderId);
@@ -2490,6 +2512,9 @@ export default function OrderDetail() {
               isCancelingOrder={cancelOrderMutation.isPending}
               canDuplicateOrder={Boolean(activeOrganization) && isAdminOrOwner}
               isDuplicatingOrder={duplicateOrderMutation.isPending}
+              canDuplicateAsQuote={Boolean(activeOrganization) && ["owner", "admin", "manager", "employee"].includes(role ?? "")}
+              isDuplicatingAsQuote={duplicateAsQuoteMutation.isPending}
+              onDuplicateAsQuote={() => duplicateAsQuoteMutation.mutate()}
               hasDirtyLineItem={hasDirtyLineItem}
               cancelOrderUnavailableReason={cancelOrderUnavailableReason}
               onSaveOrder={handleSaveOrder}

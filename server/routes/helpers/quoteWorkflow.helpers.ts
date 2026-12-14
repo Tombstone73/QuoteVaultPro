@@ -237,6 +237,7 @@ export const cloneQuoteToDraft = async (args: {
         specsJson: li.specsJson,
         description: li.description,
         productionNotes: li.productionNotes,
+        plannedPrinter: li.plannedPrinter,
         pbv2TreeVersionId: li.pbv2TreeVersionId,
         pbv2SnapshotJson: li.pbv2SnapshotJson,
         optionSelectionsJson: li.optionSelectionsJson,
@@ -309,6 +310,7 @@ export const cloneQuoteToDraft = async (args: {
           productionQuantity: att.productionQuantity ?? null,
           productionGroupId: att.productionGroupId ?? null,
           productionRole: att.productionRole ?? "artwork",
+          side: att.side,
 
           thumbnailRelativePath: att.thumbnailRelativePath,
           thumbnailGeneratedAt: att.thumbnailGeneratedAt,

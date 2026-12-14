@@ -33,6 +33,7 @@ import { getProductWorkflowDefaults } from "@shared/productWorkflowIntent";
 import { hydrateLineItemEditPricingState } from "@shared/lineItemPriceOverrides";
 import { applyQuoteLineSequence } from "./quoteLineSequence";
 import { getEffectiveWorkflowState, isQuoteLocked } from "@shared/quoteWorkflow";
+import { getBillableBundleRoots } from "@shared/billableBundleLines";
 import { calculateEditorCommercialTotals, percentForMonetaryDiscount } from "./editorCommercialTotals";
 
 type QuoteEditorRouteParams = {
@@ -71,6 +72,7 @@ function mapQuoteApiLineItemToDraft(item: any, idx: number): QuoteLineItemDraft 
     return {
         id: item.id,
         parentLineItemId: item.parentLineItemId ?? null,
+        plannedPrinter: item.plannedPrinter ?? null,
         lineItemRole: item.lineItemRole ?? "standalone",
         productId: item.productId,
         productName: item.productName,
@@ -646,7 +648,7 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
 
     const commercialLines = useMemo(() => (contactOnlyOrder
         ? activeLineItems.filter((item) => !!item.productId)
-        : activeLineItems).map((item) => {
+        : getBillableBundleRoots(activeLineItems)).map((item) => {
             // Explicit unit/total overrides win over the calculated base.
             const itemCents = hydrateLineItemEditPricingState(item).effectiveTotalCents;
             if (!Number.isFinite(itemCents)) {
@@ -829,7 +831,8 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
         
         // Load quote-level tax overrides if present
         setQuoteTaxExempt((q as any).quoteTaxExempt ?? null);
-        setQuoteTaxRateOverride((q as any).quoteTaxRateOverride != null ? Number((q as any).quoteTaxRateOverride) : null);
+        const savedTaxRateOverride = q.quoteTaxRateOverride ?? (q.sourceOrderId ? q.taxRate : null);
+        setQuoteTaxRateOverride(savedTaxRateOverride == null ? null : Number(savedTaxRateOverride));
         visibilityTouchedRef.current = false;
         setVisibleInCustomerPortalState((q as any).visibleInCustomerPortal === true);
 
@@ -866,7 +869,7 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
             orderInternalNotes: "",
             tags: hydratedTags,
             quoteTaxExempt: (quote as any).quoteTaxExempt ?? null,
-            quoteTaxRateOverride: (quote as any).quoteTaxRateOverride != null ? Number((quote as any).quoteTaxRateOverride) : null,
+            quoteTaxRateOverride: savedTaxRateOverride == null ? null : Number(savedTaxRateOverride),
             visibleInCustomerPortal: (quote as any).visibleInCustomerPortal === true,
             deadlineJson: (quote as any).deadlineJson ?? null,
             requestedDueDate: (() => {

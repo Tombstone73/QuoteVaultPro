@@ -206,6 +206,8 @@ import { cancelOrder, OrderCancellationError } from "../services/orderCancellati
 import { createRedoOrderSchema, redoOrderValidationMessages, redoOrderPreviewSchema } from "@shared/orderRedo";
 import { OrderDuplicationError } from "../services/orderDuplicationService";
 import { createReplacement, deleteCommercialOrder, duplicateCommercialOrder, nativeCopyActor, previewReplacement } from '../operations/orderCopyDeletion';
+import { orderQuoteCopy } from '../operations/orderQuoteCopy';
+import { canDuplicateOrderAsQuote } from '../services/orderQuoteCopyService';
 import { reconcileOrderAutoClose, reconcileOrderAutoCloseFailSoft } from "../services/orderAutoCloseService";
 import { assessOrderOperationalCompletion } from "../services/orderCompletionPolicy";
 import { cancelOrderRequestSchema } from "@shared/orderCancellation";
@@ -5660,6 +5662,7 @@ export async function registerOrderRoutes(
     staffOps.register(createReplacement);
     staffOps.register(deleteCommercialOrder);
     staffOps.register(duplicateCommercialOrder);
+    staffOps.register(orderQuoteCopy);
     staffOps.register(previewReplacement);
     const executeOrderCopyOrDeletion = (id:string, req:any, input:Record<string,unknown>) => {
         const actor = nativeCopyActor(staffActorFromRequest(req), [req.user.firstName,req.user.lastName].filter(Boolean).join(' ') || req.user.email || null);
@@ -5695,6 +5698,24 @@ export async function registerOrderRoutes(
             if (error instanceof OrderDuplicationError) return res.status(error.code === "ORDER_NOT_FOUND" ? 404 : ["STALE_SOURCE", "REDO_KEY_CONFLICT", "REDO_REVIEW_STALE"].includes(error.code) ? 409 : 400).json({ message: error.message, code: error.code });
             console.error("[Create Redo Order]", error);
             return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : "Unable to create replacement order." });
+        }
+    });
+
+    app.post("/api/orders/:id/duplicate-as-quote", isAuthenticated, tenantContext, async (req: any, res) => {
+        try {
+            const actor = staffActorFromRequest(req);
+            if (!canDuplicateOrderAsQuote(actor)) return res.status(403).json({ message: "You do not have permission to create quotes." });
+            const input = { orderId: req.params.id, idempotencyKey: req.get("Idempotency-Key") };
+            if (!orderQuoteCopy.input.safeParse(input).success) return res.status(400).json({ message: "A quote copy request key is required." });
+            const result = await withOperationalEventScope(
+                () => db.transaction(tx => staffOps.execute(orderQuoteCopy.id, actor, input, tx)), { origin: "staff" },
+            ) as { id: string; quoteNumber: string | null; replayed: boolean };
+            return res.status(result.replayed ? 200 : 201).json({ success: true, data: result });
+        } catch (error) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
+            if (error instanceof OrderDuplicationError && error.code === "ORDER_NOT_FOUND") return res.status(404).json({ message: "Order not found." });
+            console.error("[Duplicate Order as Quote]", error);
+            return res.status(500).json({ message: "Could not create a quote from this order." });
         }
     });
 

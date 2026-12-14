@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { auditLogs, quotes, type QuoteLineItem } from "@shared/schema";
 import { db } from "../../db";
 import { storage } from "../../storage";
-import { QuotesRepository } from "../../storage/quotes.repo";
+import { QuotesRepository, type OrderQuoteCopyContext } from "../../storage/quotes.repo";
 import { resolveOrderCustomerContactIds } from "../orderCustomerResolutionService";
 import { getEffectiveWorkflowState, isQuoteLocked } from "@shared/quoteWorkflow";
 
@@ -43,15 +43,15 @@ class CanonicalQuoteOperations {
     return input.transaction ? apply(input.transaction) : db.transaction(apply);
   }
 
-  async normalizeOwnerIdentity(input: { organizationId: string; customerId?: string | null; contactId?: string | null }) {
+  async normalizeOwnerIdentity(input: { organizationId: string; customerId?: string | null; contactId?: string | null; preserveExplicitCustomerClear?: boolean }) {
     return resolveOrderCustomerContactIds(input);
   }
 
-  async createDraft(input: { organizationId: string; actorUserId: string; payload: CreateQuotePayload; auditDescription?: string; transaction?: QuoteTransaction; onProofOverride?: (line: QuoteLineItem) => void }) {
-    const identity = await this.normalizeOwnerIdentity({ organizationId: input.organizationId, customerId: input.payload.customerId, contactId: input.payload.contactId });
+  async createDraft(input: { organizationId: string; actorUserId: string; payload: CreateQuotePayload; auditDescription?: string; auditMetadata?: Record<string, unknown>; transaction?: QuoteTransaction; onProofOverride?: (line: QuoteLineItem) => void; orderCopy?: OrderQuoteCopyContext }) {
+    const identity = await this.normalizeOwnerIdentity({ organizationId: input.organizationId, customerId: input.payload.customerId, contactId: input.payload.contactId, preserveExplicitCustomerClear: Boolean(input.orderCopy) });
     const create = async (tx: QuoteTransaction) => {
-      const quote = await new QuotesRepository(tx).createQuote(input.organizationId, { ...input.payload, userId: input.actorUserId, customerId: identity.customerId, contactId: identity.contactId, status: "draft" }, input.onProofOverride);
-      await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "CREATE", entityType: "quote", entityId: quote.id, entityName: quote.displayNumber || quote.quoteNumber?.toString() || quote.id, description: input.auditDescription ?? `Created draft quote ${quote.displayNumber || quote.quoteNumber}.` });
+      const quote = await new QuotesRepository(tx).createQuote(input.organizationId, { ...input.payload, userId: input.actorUserId, customerId: identity.customerId, contactId: identity.contactId, status: "draft" }, input.onProofOverride, input.orderCopy);
+      await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "CREATE", entityType: "quote", entityId: quote.id, entityName: quote.displayNumber || quote.quoteNumber?.toString() || quote.id, description: input.auditDescription ?? `Created draft quote ${quote.displayNumber || quote.quoteNumber}.`, newValues: input.auditMetadata });
       return quote;
     };
     return input.transaction ? create(input.transaction) : db.transaction(create);

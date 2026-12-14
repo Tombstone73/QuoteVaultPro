@@ -2510,6 +2510,7 @@ export class OrdersRepository {
 
             const lineItemData: CreateOrderLineItemInput = {
                 quoteLineItemId: ql.id,
+                plannedPrinter: storedQuoteLine.plannedPrinter,
                 productId: ql.productId,
                 productVariantId: ql.variantId,
                 productType: ql.productType,
@@ -2794,10 +2795,10 @@ export class OrdersRepository {
                         const orderLineItemId = lineItemMap.get(qa.quoteLineItemId);
                         if (!orderLineItemId) continue;
 
-                        const assignmentSide = qa.fileRecordId
+                        const assignmentSide = qa.side ?? (qa.fileRecordId
                             ? artworkSideByOrderLineItemAndFileRecord.get(`${orderLineItemId}:${qa.fileRecordId}`) ?? "unassigned"
-                            : "unassigned";
-                        const attachmentSides = assignmentSide === "both"
+                            : "unassigned");
+                        const attachmentSides = qa.side ? [qa.side] : assignmentSide === "both"
                             ? ["front", "back"] as const
                             : assignmentSide === "front" || assignmentSide === "back"
                                 ? [assignmentSide]

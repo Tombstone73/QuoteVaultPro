@@ -10,6 +10,7 @@ export type QuoteAggregateLineItem = {
   pbv2SnapshotJson?: unknown;
   overridePriceCents?: unknown;
   effectiveTotalCents?: unknown;
+  id?: string | null;
   parentLineItemId?: string | null;
   lineItemRole?: string | null;
 };
