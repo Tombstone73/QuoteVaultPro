@@ -766,7 +766,7 @@ export async function listProductionRuns(input: {
     .innerJoin(orders, and(eq(orderLineItems.orderId, orders.id), eq(orders.organizationId, input.organizationId)))
     .leftJoin(customers, and(eq(orders.customerId, customers.id), eq(customers.organizationId, input.organizationId)))
     .where(and(eq(productionRunMembers.organizationId, input.organizationId), inArray(productionRunMembers.productionRunId, runIds)))
-    .orderBy(asc(orders.orderNumber), asc(orderLineItems.sortOrder), asc(orderLineItems.createdAt));
+    .orderBy(asc(orders.orderNumber), asc(orderLineItems.sortOrder), asc(orderLineItems.createdAt), asc(productionRunMembers.id));
 
   const completedByJob = new Map<string, number>();
   const memberJobIds = Array.from(new Set(memberRows.map(({ member }) => member.productionJobId)));

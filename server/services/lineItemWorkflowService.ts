@@ -11,7 +11,6 @@ import { routeLineItemToProduction } from "./productionRoutingService";
 import { resolvePostPrepressProductionRoute } from "./productionRoutingResolver";
 import { syncParentOrderForOperationalChildren } from "./orderWorkflowSyncService";
 import { resolveLineItemProofReleaseGate } from "./proofGateService";
-import { readPrepressProductionDestinationOverride } from "@shared/productionStations";
 import { hasOperationalEventScope } from './operationalDependencyEvents';
 import { stageLineWorkflowOperationalDependencies } from './lineWorkflowOperationalDependencies';
 
@@ -299,26 +298,13 @@ async function resolveOwnershipRouteForState(tx: any, lineItem: LoadedLineItem, 
   }
 
   if (toState === "ready_for_production" || toState === "in_production") {
-    const route = await resolvePostPrepressProductionRoute({
+    return resolvePostPrepressProductionRoute({
       executor: tx,
       organizationId: lineItem.organizationId,
       productTypeId: lineItem.productTypeId,
       productTypeNameSnapshot: lineItem.productType,
+      specsJson: lineItem.specsJson,
     });
-    const destinationOverride = readPrepressProductionDestinationOverride(lineItem.specsJson);
-    if (destinationOverride?.selectedStationKey) {
-      return {
-        stationKey: destinationOverride.selectedStationKey,
-        stepKey: "queued",
-        reason: "prepress_destination_override",
-      };
-    }
-
-    return {
-      stationKey: route.stationKey,
-      stepKey: route.stepKey,
-      reason: route.reason,
-    };
   }
 
   return null;

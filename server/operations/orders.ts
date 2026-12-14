@@ -93,13 +93,15 @@ export function orderListContract(read: (organizationId: string, input: z.infer<
 }
 
 import { projectStaffOrder } from '../services/orders/projectStaffOrder';
+import { getOrderLinePrinterViews } from '../services/orderLinePrinterService';
 import {buildOrderReadinessLights,orderActionNeededLines} from '@shared/orderReadinessLights';
 export { projectStaffOrder };
 
 export const orderDetail = defineStaffRead({ ...staff, id: 'orders.detail', description: 'Read order detail, current billing eligibility, credit holds and shipment tracking.',
   pureReadFields:{orderId:'uuid',view:['summary','readiness']},
   transports: [{ method: 'GET', path: '/api/orders/:id' }], input: target.extend({view:z.enum(['summary','readiness']).optional()}),
-  async read({ organizationId }, { orderId,view }) {
+  async read(actor, { orderId,view }) {
+    const { organizationId } = actor;
     const order = await storage.getOrderById(organizationId, orderId);
     if (!order) throw new StaffOperationError(404, 'Order not found');
     const orderNumber=order.displayNumber??order.orderNumber;
@@ -113,7 +115,11 @@ export const orderDetail = defineStaffRead({ ...staff, id: 'orders.detail', desc
     const billing = await readOrderBillingDecision({ organizationId, orderId });
     const detail = { ...order, billingStatus: billing?.target ?? order.billingStatus };
     if(view==='summary')return {id:order.id,orderNumber,state:order.state,statusPillValue:order.statusPillValue,customerId:order.customerId,dueDate:order.dueDate,billingStatus:detail.billingStatus,total:order.total,sourceLink};
-    return projectStaffOrder((await projectOrderShipmentTracking(organizationId, await projectOrderCreditHolds(organizationId, [detail]), true))[0]);
+    const printers = await getOrderLinePrinterViews(actor, orderId);
+    const withPrinters = { ...detail, lineItems: detail.lineItems.map(line => ({
+      ...line, printerAssignment: printers.get(line.id) ?? null,
+    })) };
+    return projectStaffOrder((await projectOrderShipmentTracking(organizationId, await projectOrderCreditHolds(organizationId, [withPrinters]), true))[0]);
   },
   sourceLinks:(data,i)=>i.view?[(data as {sourceLink:{entityId:string;label:string;href:string}}).sourceLink]:[],
 });

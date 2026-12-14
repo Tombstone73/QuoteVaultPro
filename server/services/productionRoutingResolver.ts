@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import { organizations, productTypes } from "@shared/schema";
-import { normalizeProductionStationKey } from "@shared/productionStations";
+import { normalizeProductionStationKey, readPrepressProductionDestinationOverride } from "@shared/productionStations";
 import { db } from "../db";
 
 export type InitialProductionRoute = {
@@ -112,11 +112,19 @@ function buildNonPrepressRoute(productType?: ProductTypeRoutingSnapshot): Initia
   };
 }
 
+export function resolveLineProductionDestination(productType: ProductTypeRoutingSnapshot, specsJson: unknown): InitialProductionRoute {
+  const override = readPrepressProductionDestinationOverride(specsJson);
+  return override?.selectedStationKey
+    ? { stationKey: override.selectedStationKey, stepKey: DEFAULT_ROUTE_STEP_KEY, reason: "prepress_destination_override" }
+    : buildNonPrepressRoute(productType);
+}
+
 export async function resolvePostPrepressProductionRoute(args: {
   executor?: Pick<typeof db, "select" | "execute">;
   organizationId: string;
   productTypeId?: string | null;
   productTypeNameSnapshot?: string | null;
+  specsJson?: unknown;
 }): Promise<InitialProductionRoute> {
   const { organizationId, productTypeId, productTypeNameSnapshot } = args;
 
@@ -132,11 +140,11 @@ export async function resolvePostPrepressProductionRoute(args: {
         .limit(1)
     : [];
 
-  const route = buildNonPrepressRoute({
+  const route = resolveLineProductionDestination({
     defaultStationKey: productType?.defaultStationKey,
     defaultStepKey: productType?.defaultStepKey,
     name: productType?.name || productTypeNameSnapshot,
-  });
+  }, args.specsJson);
 
   return {
     ...route,

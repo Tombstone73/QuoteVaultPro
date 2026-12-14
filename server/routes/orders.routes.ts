@@ -103,6 +103,7 @@ import { attachOriginal, attachOrderLink, linkOrderOriginal, scopedOrderKey } fr
 import { removeOrderArtifact } from '../operations/orderArtifactRemoval';
 import { unlinkOrderAsset, unlinkOrderLineAsset } from '../operations/orderAssetUnlink';
 import { artworkSummary, orderArchive, attachJobFile, detachJobFile, jobFileList } from '../operations/orderArtifactJobs';
+import { canAssignOrderLinePrinter, reviewOrderLinePrinter, saveOrderLinePrinterPlan } from '../services/orderLinePrinterService';
 import { registerCurrentOrderStatus, orderDetail, orderDeadline, orderCancellationEligibility, orderDesignBilling, orderListNote, setOrderListNote, projectStaffOrder, orderListInput, orderListContract, orderDiagnostic, reorderOrderLines, orderUpsPayer, voidOrderComponent, editOrderMetadata } from '../operations/orders';
 import { getInitialWorkflowState, transitionLineItemWorkflowState } from "../services/lineItemWorkflowService";
 import { hasSavedLineProductChange, hasSavedLineRoutingChange, savedLineRequirementConflict } from "@shared/savedLineRouting";
@@ -2292,6 +2293,65 @@ export async function registerOrderRoutes(
             if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
             console.error("Error fetching order:", error);
             res.status(500).json({ message: "Failed to fetch order" });
+        }
+    });
+
+    const printerTarget = z.object({
+        orderId: z.string().min(1).max(128),
+        lineItemId: z.string().min(1).max(128),
+        stationKey: z.enum(["roll", "flatbed"]),
+        printerName: z.string().trim().min(1).max(120),
+    }).strict();
+    const linePrinter = defineStaffProtected({
+        id: "orders.lines.assign_printer",
+        version: "1",
+        description: "Set a production printer for one saved order line.",
+        input: printerTarget,
+        transports: [{ method: "PATCH", path: "/api/orders/:orderId/line-items/:lineItemId/printer-assignment" }],
+        available: canAssignOrderLinePrinter,
+        async authorize(actor, input, tx) {
+            const [line] = await (tx ?? db).select({ id: orderLineItems.id }).from(orderLineItems)
+                .innerJoin(orders, and(eq(orders.id, orderLineItems.orderId), eq(orders.organizationId, actor.organizationId)))
+                .where(and(eq(orderLineItems.orderId, input.orderId), eq(orderLineItems.id, input.lineItemId)));
+            if (!line) throw new StaffOperationError(404, "Order line not found.");
+        },
+        effects: ["Save the planned printer or reassign its single independent active production job. Job status and routing stay unchanged."],
+        async preview(actor, input, tx) {
+            const { line, activeJob, view } = await reviewOrderLinePrinter(tx, actor, input);
+            const details = { ...input, currentPrinter: view?.printerName, updatedAt: line.updatedAt, activeJob };
+            return { summary: "Assign " + input.printerName + " to this order line", details, revision: workflowRevision(details) };
+        },
+        async execute(actor, input, tx) {
+            const { line, activeJob } = await reviewOrderLinePrinter(tx, actor, input);
+            if (activeJob) {
+                await staffOps.execute("production.jobs.assign_printer", actor, {
+                    jobId: activeJob.id, assignedPrinterName: input.printerName, assignedPrinterId: null,
+                }, tx);
+            } else {
+                await saveOrderLinePrinterPlan(tx, actor, line, {
+                    stationKey: input.stationKey, printerName: input.printerName, printerId: null,
+                });
+            }
+            return { jobId: activeJob?.id ?? null };
+        },
+    });
+    staffOps.register(linePrinter);
+    app.patch("/api/orders/:orderId/line-items/:lineItemId/printer-assignment", isAuthenticated, tenantContext, async (req, res) => {
+        try {
+            const actor = staffActorFromRequest(req);
+            if (!canAssignOrderLinePrinter(actor)) return res.status(403).json({ message: "You do not have permission to assign printers." });
+            const parsed = printerTarget.safeParse({ ...req.body, ...req.params });
+            if (!parsed.success) return res.status(400).json({ message: "Choose a printer for this order line's production station." });
+            const result = await withOperationalEventScope(
+                () => db.transaction(tx => staffOps.execute(linePrinter.id, actor, parsed.data, tx)), { origin: "staff" },
+            );
+            return res.json(result);
+        } catch (error: any) {
+            if (error instanceof StaffOperationError || error?.statusCode === 404) {
+                return res.status(error instanceof StaffOperationError ? error.status : 404).json({ message: error.message });
+            }
+            console.error("[OrderLinePrinter] Could not save printer", error);
+            return res.status(500).json({ message: "Could not save the printer assignment." });
         }
     });
 

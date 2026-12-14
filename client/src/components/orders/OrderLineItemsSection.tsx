@@ -37,7 +37,8 @@ import {
 import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, useSortable, sortableKeyboardCoordinates, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import type { OrderLineItem, Product, ProductOptionItem } from "@shared/schema";
+import type { OrderLineItem as StoredOrderLineItem, Product, ProductOptionItem } from "@shared/schema";
+import type { OrderLinePrinterView } from "@shared/orderLinePrinter";
 import type { OptionSelection } from "@/features/quotes/editor/types";
 import { ProductOptionsPanel } from "@/features/quotes/editor/components/ProductOptionsPanel";
 import { ProductOptionsPanelV2, type ProductOptionsPanelV2RenderStats } from "@/features/quotes/editor/components/ProductOptionsPanelV2";
@@ -46,6 +47,7 @@ import { validateOptionTreeV2 } from "@shared/optionTreeV2";
 import { resolveRuntimeVisibility } from "@shared/optionTreeV2Runtime";
 import { getPbv2Tree, isPbv2Product, isPbv2QuestionNode, normalizePbv2Tree, summarizePbv2Tree } from "@/lib/pbv2Utils";
 import { cn } from "@/lib/utils";
+import { OrderLinePrinterSelect } from "@/components/orders/OrderLinePrinterSelect";
 import { apiFetch, apiRequest } from "@/lib/queryClient";
 import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
 import { ReturnUpstreamDialog } from "@/components/production/ReturnUpstreamDialog";
@@ -518,6 +520,8 @@ const DESIGN_BRIEF_STATUS_LABELS: Record<LineItemDesignBriefStatus, string> = {
 
 // Lets Radix focus restoration and expansion reflow finish before the fallback scroll/focus pass.
 const LAYOUT_STABILIZATION_DELAY_MS = 80;
+
+type OrderLineItem = StoredOrderLineItem & { printerAssignment?: OrderLinePrinterView | null };
 
 type OrderLineItemWithPbv2Runtime = OrderLineItem & {
   pbv2ActiveTreeVersionId?: string | null;
@@ -3628,6 +3632,8 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
                                   key: `${itemKey}-chip-${index}`,
                                 }))}
                                 overflowCount={overflowCount}
+                                printerSlot={!isExpanded && item.printerAssignment ? <OrderLinePrinterSelect
+                                  orderId={orderId} lineItemId={item.id} lineNumber={lineNumber} assignment={item.printerAssignment} /> : undefined}
                                 summaryFooter={
                                   <div className="flex flex-wrap items-center gap-2 text-[11px]">
                                     <Badge variant={workflowBadgeVariant(operationalBadgeState)} className="h-5 px-1.5 text-[11px] font-medium">

@@ -1,3 +1,4 @@
+import { normalizeProductionStationKey } from "@shared/productionStations";
 import crypto from "crypto";
 import { z } from "zod";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
@@ -113,6 +114,12 @@ export const getProductionConfigForOrganization = async (organizationId: string,
     printerOptionsByStation,
   };
 };
+
+export function resolvePrinterOptionsForStation(config: Awaited<ReturnType<typeof getProductionConfigForOrganization>>, stationKey: unknown): string[] {
+  const key = normalizeProductionStationKey(stationKey) ?? String(stationKey ?? "").trim().toLowerCase();
+  const configured = config.printerOptionsByStation[key];
+  return getProductionMachineOptions(key, Array.isArray(configured) ? configured : undefined);
+}
 
 export const loadProductionLineItemStatusRulesForOrganization = async (organizationId: string) => {
   const rows = await db

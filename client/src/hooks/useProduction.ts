@@ -1889,8 +1889,9 @@ export function useAssignProductionPrinter(jobId: string) {
       if (!res.ok) throw new Error(json.error || "Failed to save printer assignment");
       return json.data;
     },
-    onSuccess: () => {
+    onSuccess: (updatedJob) => {
       invalidateProduction(qc, jobId);
+      if (updatedJob?.orderId) qc.invalidateQueries({ queryKey: ["orders", "detail", updatedJob.orderId] });
       toast({ title: "Printer / Machine saved" });
     },
     onError: (e: Error) => {

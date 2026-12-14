@@ -70,6 +70,7 @@ export type LineItemCardProps = {
   optionChips?: Array<{ text: string; key: string }>;
   overflowCount?: number;
   summaryFooter?: ReactNode;
+  printerSlot?: ReactNode;
   relationshipActionsSlot?: ReactNode;
   containerClassName?: string;
 
@@ -264,6 +265,7 @@ export function LineItemCard({
   optionChips = [],
   overflowCount = 0,
   summaryFooter,
+  printerSlot,
   relationshipActionsSlot,
   containerClassName,
   thumbnail,
@@ -1077,15 +1079,18 @@ export function LineItemCard({
             )}
           </div>
 
-          {/* Right Zone: Price + Expand Icon */}
+          {/* Right Zone: Printer, price and expand */}
           <div className={cn("flex items-center gap-2 shrink-0", compactExpandedLayout ? "justify-start md:justify-end" : "justify-end", compactExpandedLayout && showDragHandle && "col-start-2 md:col-start-auto")}>
-            <div className="text-right tabular-nums">
+            {printerSlot && <div className="w-36 min-w-0 shrink" onClick={stopLineItemActionPropagation} onPointerDown={stopLineItemActionPropagation}>
+              {printerSlot}
+            </div>}
+            <div className="shrink-0 text-right tabular-nums">
               <div className="font-mono text-sm font-semibold">{totalLabel}</div>
               <div className="text-[10px] text-muted-foreground">{unitPriceLabel}</div>
             </div>
             <button
               type="button"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               aria-expanded={isExpanded}
               aria-controls={contentId ? fieldId(contentId) : undefined}
               aria-label={isExpanded ? "Collapse line item" : "Expand line item"}
