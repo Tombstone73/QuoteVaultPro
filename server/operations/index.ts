@@ -94,7 +94,7 @@ type Read<S extends Schema> = Policy<S> & {
   /** Optional narrower advertised input for this transport. Runtime input stays authoritative. */
   dispatchInput?(actor: StaffOperationActor): Schema;
   /** Optional narrower projection for release outside the native UI (e.g. raw audit payloads). */
-  projectForDispatch?(actor: StaffOperationActor, data: unknown): unknown;
+  projectForDispatch?(actor: StaffOperationActor, data: unknown, input: z.output<S>): unknown;
   evidence?: ReadEvidencePolicy;
   pureReadFields?: PureReadFields;
   /** This read must not release a result to chat unless it can be reauthorized. */
@@ -226,7 +226,7 @@ export class StaffOperationRegistry {
       const read=op;
       op={...read,evidence:pureReadEvidence(read.pureReadFields!,async(a,args)=>{
         const data=await this.read(read.id,a,args);
-        return read.projectForDispatch ? read.projectForDispatch(a,data) : data;
+        return read.projectForDispatch ? read.projectForDispatch(a,data,args) : data;
       })};
     }
     if (op.kind === 'read' && op.requiresHistory && !op.evidence) throw new Error(`Missing history policy for ${op.id}`);
@@ -407,7 +407,7 @@ export class StaffOperationRegistry {
     }
     const input=await this.authorizedInput(op,actor,raw);
     const native=await op.read(actor,input);
-    const data=op.projectForDispatch ? op.projectForDispatch(actor,native) : native;
+    const data=op.projectForDispatch ? op.projectForDispatch(actor,native,input) : native;
     let receipt:ReadReceipt|null=null;
     if (captureReceipt && op?.kind==='read' && op.evidence) try {
       const projection=readProjectionSchema.parse(op.evidence.capture(data,input,actor)), version=op.evidence.version;

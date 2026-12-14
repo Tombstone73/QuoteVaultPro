@@ -281,7 +281,11 @@ function providerEvidence(data: unknown, remaining = 32_000): unknown {
   if (data == null) return null;
   const budget = Math.min(remaining, 32_000);
   if (JSON.stringify(data).length <= budget) return data;
-  const omitted = { evidenceOmitted: true, reason: "Result exceeds the operator evidence budget. Request a narrower page or projection before drawing conclusions." };
+  const omitted = { evidenceOmitted: true, reason: "Some result details exceed the operator evidence budget." } as { evidenceOmitted: boolean; reason: string; nextRead?: unknown };
+  if (typeof data === "object" && !Array.isArray(data) && "evidenceRecovery" in data &&
+      data.evidenceRecovery && JSON.stringify(data.evidenceRecovery).length <= 350) {
+    omitted.nextRead = data.evidenceRecovery;
+  }
   if (typeof data !== "object" || Array.isArray(data) || budget < 2048) return omitted;
   // Keep whole fields and whole array entries. Counts are returned sample sizes, never population totals.
   const fields = Object.entries(data);

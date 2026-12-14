@@ -580,7 +580,7 @@ test('ordinary chat discovers ranked order schemas and reopens a scoped answer f
         expect((observations[2].result?.data as {items:{id:string;total:string}[]}).items.map(r=>[r.id,Number(r.total)])).toEqual([[orders[0].id,999],[orders[1].id,888]]);
         return dispatch('orders.lineItems',{orderId:orders[50].id});
       default:
-        expect((observations[3].result?.data as {totalPrice:string}[]).map(r=>Number(r.totalPrice))).toEqual([100]);
+        expect((observations[3].result?.data as {items:{totalPrice:string}[]}).items.map(r=>Number(r.totalPrice))).toEqual([100]);
         return {kind:'complete',response:'The top two by billable Work Value each have $100.00. Stored order totals rank differently.'};
     }
   };
@@ -1845,3 +1845,127 @@ test('Shop Instructions reach fresh ordinary turns after creation, edit and disa
   await request(app).post(path).set(signed()).send({ id, revision: updated.body.data[0].revision, title, instruction: revised, enabled: false }).expect(200);
   await fresh(null);
 });
+
+
+test('configured-line New Chat reads both identical rows and prepares only the missing configured copy', async () => {
+  const [buyer] = await db.insert(s.customers).values({ organizationId: org, companyName: 'Configured trace buyer',
+    creditLimit:'100000', creditLimitConfiguredAt:new Date() }).returning();
+  const [product] = await db.insert(s.products).values({ organizationId: org, name: 'Configured trace fixture',
+    description: 'Fixture', isTaxable:false, requiresProductionJob:false }).returning();
+  const [tree] = await db.insert(s.pbv2TreeVersions).values({ organizationId: org, productId: product.id,
+    status:'ACTIVE', schemaVersion:2, treeJson:{schemaVersion:2,rootNodeIds:['sides'],
+      nodes:{sides:{id:'sides',label:'Sides',kind:'question',input:{type:'select',required:true,selectionKey:'sides'},
+        choices:[{id:'single',value:'single',label:'Single'},{id:'double',value:'double',label:'Double'}]}},
+      meta:{pricingV2:{base:{perSqftCents:200}}}},
+  }).returning();
+  await db.update(s.products).set({pbv2ActiveTreeVersionId:tree.id}).where(eq(s.products.id,product.id));
+  const [order] = await db.insert(s.orders).values({ organizationId: org, customerId:buyer.id, createdByUserId: actor,
+    orderNumber:'21197-FIXTURE',label:'Configured-line fixture',subtotal:'18.40',total:'18.40' }).returning();
+  const [first,second] = await db.insert(s.orderLineItems).values([0,1].map(sortOrder => ({
+    orderId: order.id, productId: product.id, description: 'Existing panel', sortOrder, quantity: 2,
+    width:'24', height:'18', unitPrice:'4.60', totalPrice:'9.20', pbv2TreeVersionId:tree.id,
+    optionSelectionsJson: { ...(sortOrder && {schemaVersion:2}), selected: { sides: {value:'double'} } },
+    specsJson: { priceOverride:{mode:'override_total_after_margin',valueCents:920,baseCalculatedTotalCents:1200},
+      optionAudit: Array.from({length:25},(_,n)=>({id:'option-'+n, visible:true, label:'X'.repeat(80)})) },
+    pbv2SnapshotJson: { selections: {sides:{value:'double'}}, treeJson: { nodes: Object.fromEntries(
+      Array.from({length:60},(_,n)=>['node-'+n,{id:'node-'+n,label:'X'.repeat(190), help:'Y'.repeat(110)}])),
+    }, pricing: {totalCents:1200} },
+    overridePriceCents:920, overrideReason:'Prior approved line price',
+  }))).returning();
+  const list = await request(app).get('/api/orders/'+order.id+'/line-items').set(signed()).expect(200);
+  expect(JSON.stringify(list.body).length).toBeGreaterThan(32_000);
+  expect(list.body).toMatchObject([{id:first.id,pbv2SnapshotJson:expect.any(Object)},{id:second.id,pbv2SnapshotJson:expect.any(Object)}]);
+  const byOrder=()=>db.select().from(s.orderLineItems).where(eq(s.orderLineItems.orderId,order.id));
+  const native=staffOperationsFor(app);
+  const staff={organizationId:org,userId:actor,organizationRole:'admin' as const,permissions:['assistant.internal_staff']};
+  const payload={line:{orderId:order.id,productId:product.id,description:'New configured panel',quantity:2,width:24,height:18,pbv2ExplicitSelections:{sides:{value:'double'}}}};
+  const plain=await native.preview('orders.createLine',staff,payload);
+  expect(plain.preview.details.price).toMatchObject({effectiveTotalCents:1200});
+  await expect(native.readForDispatch('orders.lineItem',{...staff,organizationId:other},{lineItemId:first.id})).rejects.toMatchObject({status:404});
+  await expect(native.preview('orders.createLine',{...staff,organizationId:other},{copy:{orderId:order.id,sourceLineItemId:first.id}}))
+    .rejects.toMatchObject({status:404});
+  await expect(native.preview('orders.createLine',staff,{copy:{orderId:order.id,sourceLineItemId:randomUUID()}}))
+    .rejects.toMatchObject({status:404});
+  const goal='This order needs two Existing panel lines at 24 × 18, plus one Missing panel at 30 × 18. Keep both existing lines and prepare only the missing one using their configuration.';
+  const prior = operatorConfig;
+  operatorConfig={...scriptedConfig, mode:'printershero_managed',source:'printershero_managed_env',
+    provider:'openai_compatible',endpoint:'https://api.deepseek.com',apiKey:'fixture',model:'deepseek-v4-flash'};
+  const provider=new CleanAssistantOperatorDecisionProvider(org,undefined,{resolveProvider:async()=>operatorConfig});
+  decide=input=>provider.decide(input);
+  const selectedIds: string[]=[];
+  const providerSizes: number[]=[];
+  let step=0;
+  const wire=jest.spyOn(globalThis,'fetch').mockImplementation(async (endpoint,init)=>{
+    expect(String(endpoint)).toBe('https://api.deepseek.com/responses');
+    const body=JSON.parse(String(init?.body));
+    const cursor=step++;
+    const observe=(call:number)=> {
+      const result=body.input.find((item:{type:string;call_id?:string})=>item.type==='function_call_output'&&item.call_id==='line-fixture-'+call);
+      providerSizes.push(result.output.length);
+      return JSON.parse(result.output);
+    };
+    let call;
+    if(cursor===0){
+      expect(JSON.parse(body.input.at(-1).content)).toMatchObject({goal,nativeOperations:expect.arrayContaining([
+        expect.objectContaining({id:'orders.lineItems'}),expect.objectContaining({id:'orders.createLine'}),
+      ])});
+      call=dispatch('orders.lineItems',{orderId:order.id,limit:1});
+    }else if(cursor===1){
+      const {data}=observe(0);
+      expect(data).toMatchObject({total:2,nextOffset:1,items:[{id:first.id,position:1,label:'Existing panel'}]});
+      selectedIds.push(data.items[0].id);
+      call=dispatch('orders.lineItems',{orderId:order.id,offset:data.nextOffset,limit:1});
+    }else if(cursor===2){
+      const {data}=observe(1);
+      expect(data).toMatchObject({total:2,nextOffset:null,items:[{id:second.id,position:2,label:'Existing panel'}]});
+      selectedIds.push(data.items[0].id);
+      call=dispatch('orders.lineItem',{lineItemId:selectedIds[0]});
+    }else if(cursor===3){
+      const {data}=observe(2);
+      expect(data).toMatchObject({width:'24.00',height:'18.00',quantity:2,price:{overrideMode:'override_total_after_margin',
+        overrideValueCents:920},selected:[{key:'sides',value:'double'}]});
+      call=dispatch('orders.lineItem',{lineItemId:selectedIds[1]});
+    }else if(cursor===4){
+      expect(observe(3).data.selected).toEqual([{key:'sides',value:'double'}]);
+      call=dispatch('orders.createLine',{line:{orderId:order.id,quantity:2,width:30,height:18}});
+    }else{
+      expect(observe(4)).toMatchObject({status:'rejected',inputIssues:expect.arrayContaining([expect.objectContaining({path:'line.productId'})])});
+      expect(step).toBe(6);
+      call=dispatch('orders.createLine',{copy:{orderId:order.id,sourceLineItemId:selectedIds[0],description:'Missing panel',width:30}});
+    }
+    const fn=body.tools.find((tool:{description?:string})=>tool.description?.startsWith('application.dispatch:'));
+    return Response.json({status:'completed',output:[{type:'function_call',call_id:'line-fixture-'+cursor,name:fn.name,
+      arguments:JSON.stringify(call.calls[0].arguments)}]});
+  });
+  try {
+    if(process.env.PH_CONFIGURED_LINE_BROWSER==='1'){
+      const listener=app.listen(0,'127.0.0.1');
+      try {
+        await new Promise<void>((resolve,reject)=>{listener.once('listening',resolve);listener.once('error',reject);});
+        const port=(listener.address() as import('node:net').AddressInfo).port;
+        const {execFile}=await import('node:child_process');
+        const {promisify}=await import('node:util');
+        const {stdout}=await promisify(execFile)(process.execPath,[
+          'e2e/local-workspace-page-width/verify-chat-configured-lines.mjs',String(port),order.id,actor,org,goal,
+        ],{timeout:170000});
+        console.log(stdout.trim());
+      }finally{listener.close();}
+    }else{
+      const review=await reviewed(await conversation(),goal,'orders.createLine');
+      review.assertReload();
+      expect(review.preparedReview).toMatchObject({details:{description:'Missing panel',sourceLineItemId:first.id,
+        price:{effectiveTotalCents:920,baseCalculatedTotalCents:1500},physicalDimensions:{widthIn:30,heightIn:18}}});
+      expect(await byOrder()).toHaveLength(2);
+      await review.confirm().set(signed()).expect(200);
+      await review.confirm().set(signed()).expect(200);
+    }
+    expect(selectedIds).toEqual([first.id,second.id]);
+    expect(Math.max(...providerSizes)).toBeLessThan(4000);
+    console.log('CONFIGURED_LINE_PROVIDER_OUTPUT_CHARS',providerSizes);
+    const rows=await byOrder();
+    expect(rows).toHaveLength(3);
+    expect(rows.find(row=>row.id!==first.id&&row.id!==second.id)).toMatchObject({productId:product.id,description:'Missing panel',
+      width:'30.00',height:'18.00',quantity:2,totalPrice:'9.20',optionSelectionsJson:{selected:{sides:{value:'double'}}}});
+    expect(Number((await db.select().from(s.orders).where(eq(s.orders.id,order.id)))[0].total)).toBe(27.6);
+  }finally{wire.mockRestore();operatorConfig=prior;}
+},210000);

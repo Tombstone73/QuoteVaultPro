@@ -119,10 +119,10 @@ test('an unexpected native preparation failure gives no invented input explanati
     const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
     const result=await gateway.execute({toolName:'application.dispatch',arguments:{operation:'fixture.prepare_po_failure',arguments:{}},
       context:{...context,actor:{...context.actor,organizationRole:'admin'}}});
-    expect(result).toMatchObject({status:'failed',warning:expect.stringContaining('server error')});
+    expect(result).toMatchObject({status:'failed', failureCode:'native_server_error',warning:expect.stringContaining('Support reference: turn')});
     expect(result.warning).not.toContain('inputs');
     expect(logged).toHaveBeenCalledWith('[AI_OPERATOR_NATIVE_PREVIEW_FAILED]',
-      {operation:'fixture.prepare_po_failure',correlationId:'turn',errorName:'Error',errorCode:'PREVIEW_FAILED'});
+      {operation:'fixture.prepare_po_failure',correlationId:'turn',stage:'preview',errorName:'Error',errorCode:'PREVIEW_FAILED'});
     expect(JSON.stringify(logged.mock.calls)).not.toContain('private source detail');
   } finally { logged.mockRestore(); }
 });
