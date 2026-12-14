@@ -58,6 +58,25 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
     return {title, fields, lines, technical, unlinkedLines, effects,
       summary: title + '. The editable pencil heading is a separate field.'};
   }
+  if (operation === 'orders.createLine') {
+    const price = record(details.price), dims = record(details.physicalDimensions), financials = record(details.currentFinancials);
+    const order = text(financials?.number), product = text(details.productName);
+    const total = amount(Number(price?.effectiveTotalCents) / 100);
+    title = 'Add order line' + (order ? ' to #' + order : '');
+    fields.push(row('Product', product), row('Quantity', text(details.quantity)), row('Extended price', total));
+    if (details.description && text(details.description) !== product) fields.push(row('Line', text(details.description)));
+    if (Number(dims?.widthIn) > 0 && Number(dims?.heightIn) > 0) {
+      fields.push(row('Finished size', text(dims?.widthIn) + ' × ' + text(dims?.heightIn) + ' in'));
+    }
+    if (price?.hasPriceOverride) fields.push(row('Pricing', details.sourceLineItemId ? 'Saved manual override' : 'Manual override'));
+    for (const [key, entry] of Object.entries(record(details.selectedOptions) ?? {}).slice(0, 12)) {
+      const chosen = record(entry);
+      const label = readable(chosen?.label) || readable(chosen?.value);
+      if (label) fields.push(row(humanize(key), label.slice(0, 120)));
+    }
+    return {title, fields, lines, technical, unlinkedLines, effects,
+      summary: 'Ready to add one line for ' + product + ' at ' + total + (order ? ' to order #' + order : '') + '.'};
+  }
   if (operation === 'orders.createConfigured') {
     const header=record(details.header), customer=text(record(details.customer)?.name) || 'Selected customer or contact';
     const po=text(header?.poNumber);

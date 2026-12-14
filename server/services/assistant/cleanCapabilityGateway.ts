@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { AssistantToolExecutionAudit } from './orchestration';
 import type { AssistantOperatorToolExecutor, AssistantOperatorTrustedContext } from './operatorRuntime';
@@ -98,6 +99,7 @@ export function createCleanCapabilityGateway(options: {
       if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;
       if (staff && typeof args.operation === 'string' && staff.kindOf(args.operation)) {
         const id = args.operation;
+        let stage: "inspect" | "read" | "preview" | "review_card" = toolName === "application.inspect" ? "inspect" : "read";
         try {
           if (toolName === 'application.inspect') {
             if (!inspect.safeParse(args).success) return rejected;
@@ -121,17 +123,21 @@ export function createCleanCapabilityGateway(options: {
                 provenance: { sourceLinks: links ?? [], freshness: { capturedAt: new Date().toISOString() } } } };
             return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data } };
           }
+          stage = "preview";
           const preview = await staff.preview(id, actor, parsed.data.arguments);
+          stage = "review_card";
           const card = makeNativeOperationCard(id, preview);
           return { toolName: id, status: 'succeeded', presentation: { cards: [card] } };
          } catch (err) {
            if (err instanceof StaffOperationUnavailable) return rejected;
-          if (err instanceof StaffInputValidationError) return { toolName: id, status: 'rejected', warning: err.message,
+          if (err instanceof StaffInputValidationError) return { toolName: id, status: 'rejected', warning: err.message, failureCategory: 'argument_validation',
             validationIssuePaths: err.issues.map(issue => issue.path), validationIssueCodes: err.issues.map(issue => issue.code), inputIssues: err.issues };
           if (err instanceof StaffOperationError) return {toolName: id, status: err.status === 403 ? 'permission_denied' : 'rejected', warning: err.message};
           const errorCode = typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string' && /^[A-Z0-9_]{1,80}$/.test(err.code) ? err.code : null;
-          console.error('[AI_OPERATOR_NATIVE_PREVIEW_FAILED]', {operation:id, correlationId:context.correlationId, errorName:err instanceof Error ? err.name : typeof err, errorCode});
-          return {toolName: id, status: 'failed', warning: 'PrintersHero could not complete this operation because of a server error. The cause is not available in this result.'};
+          const reference = /^[A-Za-z0-9_-]{1,100}$/.test(context.correlationId) ? context.correlationId : randomUUID();
+          console.error('[AI_OPERATOR_NATIVE_PREVIEW_FAILED]', {operation:id, correlationId:reference, stage, errorName:err instanceof Error ? err.name : typeof err, errorCode});
+          return {toolName: id, status: 'failed', failureCode: 'native_server_error',
+            warning: 'PrintersHero could not complete this operation because of a server error. Support reference: ' + reference + '.'};
         }
       }
       return rejected;

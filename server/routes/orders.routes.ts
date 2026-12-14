@@ -95,7 +95,10 @@ import { ensureCustomerForUser } from "../db/syncUsersToCustomers";
 import { registerManualFulfillmentStatus } from '../services/fulfillment/orderStaffActions';
 import { existingTenantContext, portalContext, tenantContext, getPortalCustomer } from "../tenantContext";
 import { recomputeOrderBillingStatus } from "../services/orderBillingService";
-import { staffOperationsFor, staffActorFromRequest, StaffOperationError } from '../operations';
+import { staffOperationsFor, staffActorFromRequest, StaffInputValidationError, StaffOperationError } from '../operations';
+import { projectOrderLineConfiguration, projectOrderLinePage } from '../operations/orderConfiguredLineProjection';
+import { buildOrderLineItemDuplicatePayload } from '@shared/orderLineItemDuplicatePayload';
+import { resolveSavedLineItemOptionSelections } from '@shared/lineItemOptionSelections';
 import { quoteConversion, quoteConversionPreview, legacyQuoteConversion } from '../operations/quoteConversion';
 import { fingerprint as artifactFingerprint, pureReadEvidence, scopedReadEvidence } from '../operations/readEvidence';
 import { updateOrderArtifact, updateOrderVisibility } from '../operations/orderArtifactMetadata';
@@ -215,7 +218,7 @@ import { isCanceledOrder } from "@shared/operationalState";
 import { isLineItemCommerciallyEditable, isOrderCommerciallyEditable } from "@shared/orderCommercialEditability";
 import { hasAdminOrOwnerOperationalRole, hasOwnerOnlyAdminToolsRole } from "@shared/roleAccess";
 import { assertValidParentLink } from "../services/lineItemParentLinking";
-import { parentBundlePricingUpdate } from "../services/lineItemBundles";
+import { isCommerciallyRemovedLine, parentBundlePricingUpdate } from "../services/lineItemBundles";
 import { storageApplicationService } from "../services/storage/StorageApplicationService";
 import { canonicalFileReadResolver } from "../services/storage/CanonicalFileReadResolver";
 import { deleteStoredObjectKeysIfUnreferenced } from "../services/storage/storageReferenceGuard";
@@ -7351,9 +7354,10 @@ export async function registerOrderRoutes(
                 components: byLineItemId.get(String(li.id)) ?? [],
             }));
     }
-    const orderLineList=defineStaffRead({...orderLineReadScope,id:'orders.lineItems',description:'Read the ordered staff line list with effective prices, active product versions and accepted components.',input:z.object({orderId:z.string().uuid()}).strict(),transports:[{method:'GET',path:'/api/orders/:orderId/line-items'}],requiresHistory:true,
+    const orderLineList=defineStaffRead({...orderLineReadScope,id:'orders.lineItems',description:'List saved order lines in their displayed order, including identical copies as separate IDs. Continue at nextOffset; inspect a line with orders.lineItem.',input:z.object({orderId:z.string().uuid(),offset:z.number().int().nonnegative().optional(),limit:z.number().int().min(1).max(12).optional()}).strict(),transports:[{method:'GET',path:'/api/orders/:orderId/line-items'}],requiresHistory:true,
+        projectForDispatch:(_actor, data, {orderId,offset=0,limit=12})=>projectOrderLinePage(data as (typeof orderLineItems.$inferSelect)[],orderId,offset,limit),
         evidence:scopedReadEvidence(pureReadEvidence({orderId:'uuid'},(a,i)=>readStaffOrderLines(a,{orderId:String(i.orderId)})),
-            (result,input)=>[z.object({orderId:z.string().uuid()}).parse(input).orderId,...z.array(z.object({id:z.string().uuid()})).parse(result).map(row=>row.id)],
+            (result,input)=>[z.object({orderId:z.string().uuid()}).parse(input).orderId,...z.object({items:z.array(z.object({id:z.string().uuid()}))}).parse(result).items.map(row=>row.id)],
             async (a,ids)=>{
                 const [orderId,...lineIds]=ids;
                 const [parent]=await db.select({id:orders.id}).from(orders).where(and(eq(orders.organizationId,a.organizationId),eq(orders.id,orderId)));
@@ -7371,7 +7375,10 @@ export async function registerOrderRoutes(
         }
     });
 
-    const orderLineDetail=defineStaffRead({...orderLineReadScope,id:'orders.lineItem',description:'Read a single order line with effective pricing, current product version and accepted components.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/order-line-items/:id'}],async read({organizationId},{lineItemId}){
+    const orderLineDetail=defineStaffRead({...orderLineReadScope,id:'orders.lineItem',description:'Inspect a saved order line: dimensions, quantity, saved option values and price override. Continue at nextOptionOffset. To copy this configuration, call orders.createLine with copy.sourceLineItemId.',input:z.object({lineItemId:z.string().min(1),optionOffset:z.number().int().nonnegative().optional()}).strict(),transports:[{method:'GET',path:'/api/order-line-items/:id'}],
+        projectForDispatch:(_actor,data,{optionOffset=0})=>projectOrderLineConfiguration(data as typeof orderLineItems.$inferSelect,optionOffset),
+        sourceLinks:(data)=>{const {orderId}=data as {orderId:string};return [{entityId:orderId,label:'Order line configuration',href:'/orders/'+encodeURIComponent(orderId)}];},
+        async read({organizationId},{lineItemId}){
             const [li] = await db
                 .select({ line:orderLineItems })
                 .from(orderLineItems)
@@ -7413,12 +7420,58 @@ export async function registerOrderRoutes(
 
     app.put('/api/orders/:orderId/line-items/:lineItemId/design-brief', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.designBriefReplace, 200, 'Design brief saved'));
 
-    const createLineInput=z.object({line:boundedStaffDocument(z.record(z.unknown()))}).strict();
+    const createLineInput=z.object({
+        line:boundedStaffDocument(z.record(z.unknown())).optional(),
+        copy:z.object({orderId:z.string().uuid(),sourceLineItemId:z.string().uuid(),
+            description:z.string().trim().min(1).max(500).optional(),quantity:z.number().int().positive().optional(),
+            width:z.number().positive().optional(),height:z.number().positive().optional(),
+        }).strict().optional(),
+    }).strict().superRefine((input,ctx)=>{
+        if (Boolean(input.line) === Boolean(input.copy)) ctx.addIssue({code:'custom',message:'Supply one line or copy.',
+            params:{staffInputGuidance:'Use line for a new configuration or copy to reuse a saved line on this order.'}});
+    });
+    type CreateLineInput=z.infer<typeof createLineInput>;
+    const createLinePayloadSchema=insertOrderLineItemSchema.extend({unitPrice:z.unknown().optional(),totalPrice:z.unknown().optional()});
+
+    async function prepareReviewedCreateLine(actor:StaffOperationActor,input:CreateLineInput,tx?:StaffOperationTransaction){
+        try { return await prepareCreateLine(actor,input,tx); }
+        catch(error){
+            const code=typeof error==='object' && error && 'code' in error ? error.code : null;
+            if (code==='PBV2_OPTION_RULE_VALIDATION_FAILED' || code==='PBV2_PRICING_MATRIX_ERROR') {
+                throw new StaffOperationError(422,'Pricing could not use this combination of options. Inspect orders.entryChoices for the current required selections and valid values.');
+            }
+            if (code==='PRODUCT_PRICE_NOT_CONFIGURED' || code==='PBV2_DEFINITION_VALIDATION_FAILED' || code==='PBV2_E_SCHEMA_VERSION_MISMATCH') {
+                throw new StaffOperationError(422,'This product needs an active, valid pricing configuration before a line can be prepared.');
+            }
+            throw error;
+        }
+    }
+
+    async function prepareCreateLine(actor:StaffOperationActor,input:CreateLineInput,tx?:StaffOperationTransaction){
+        if (!input.copy) return prepareOrderLine(actor,input.line!,tx);
+        const {orderId,sourceLineItemId,...overrides}=input.copy;
+        const sourceQuery=(tx??db).select({line:orderLineItems}).from(orderLineItems)
+            .innerJoin(orders,eq(orders.id,orderLineItems.orderId))
+            .where(and(eq(orders.organizationId,actor.organizationId),eq(orders.id,orderId),eq(orderLineItems.id,sourceLineItemId)))
+            .limit(1);
+        const [row]=await (tx ? sourceQuery.for('update',{of:orderLineItems}) : sourceQuery);
+        if (!row) throw new StaffOperationError(404,'The source line could not be found on this order.');
+        if (isCommerciallyRemovedLine(row.line) || row.line.lineItemRole === 'parent') {
+            throw new StaffOperationError(422,'Choose an active configured line. A cancelled line or bundle wrapper cannot be copied as a single line.');
+        }
+        const body={...buildOrderLineItemDuplicatePayload(enrichLineItemWithEffectivePricing(row.line)),...overrides};
+        return prepareOrderLine(actor,body,tx,{line:row.line,input:input.copy});
+    }
     // jsonb may reorder keys between proposal and GO. Bind business values, not insertion order.
     const linePlanRevision=(value:unknown)=>createHash('sha256').update(JSON.stringify(value,(_key,v)=>v && typeof v==='object' && !Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v)).digest('hex');
-    async function prepareOrderLine(actor:StaffOperationActor,body:Record<string,unknown>,transaction?:StaffOperationTransaction){
+    async function prepareOrderLine(actor:StaffOperationActor,body:Record<string,unknown>,transaction?:StaffOperationTransaction,
+        copy?:{line:typeof orderLineItems.$inferSelect;input:NonNullable<CreateLineInput['copy']>}){
             const {organizationId,userId}=actor,runner=transaction??db;
-            const parsed = insertOrderLineItemSchema.parse(body);
+            const validation=createLinePayloadSchema.safeParse(body);
+            if (!validation.success) throw new StaffInputValidationError(new z.ZodError(validation.error.issues.map(issue=>({
+                ...issue,path:['line',...issue.path],
+            }))));
+            const parsed=validation.data;
             
             // Server-authoritative: ignore any client-supplied pbv2 or price fields
             const {
@@ -7491,7 +7544,14 @@ export async function registerOrderRoutes(
             const { priceLineItem, loadPricingTreeForProduct } = await import("../services/pricing/PricingService");
             const productForMeasurement = await storage.getProductById(organizationId, String(lineItemData.productId));
             if (!productForMeasurement) throw new StaffOperationError(404,'Product not found');
+            if (copy && !productForMeasurement.pbv2ActiveTreeVersionId && !productForMeasurement.pricingProfileConfig) {
+                throw new StaffOperationError(422,'The source product has no active pricing configuration. Choose a product with active PBV2 pricing.');
+            }
             const productTree = await loadPricingTreeForProduct(organizationId, productForMeasurement);
+            const savedSelections=copy && resolveSavedLineItemOptionSelections(copy.line,productTree.treeJson,{includeDefaults:false}).selected;
+            if (savedSelections && Object.keys(savedSelections).length < Object.keys(pbv2ExplicitSelections ?? {}).length) {
+                throw new StaffOperationError(422,'The source line has saved options that are unavailable in the current product configuration. Inspect the line and current product choices before adding it.');
+            }
             const { pricingDimensions, physicalDimensions } = resolveProductMeasurement(
                 productForMeasurement, productTree.treeJson, lineItemData.width, lineItemData.height,
             );
@@ -7508,9 +7568,15 @@ export async function registerOrderRoutes(
                 quantity: Number(lineItemData.quantity),
                 widthIn: pricingDimensions.widthIn,
                 heightIn: pricingDimensions.heightIn,
-                pbv2ExplicitSelections: pbv2ExplicitSelections || lineItemData.optionSelectionsJson?.selected || {},
+                pbv2ExplicitSelections: savedSelections || pbv2ExplicitSelections || lineItemData.optionSelectionsJson?.selected || {},
                 pbv2TreeVersionIdOverride: productTree.id,
             });
+            if (savedSelections) {
+                const applied=pricingResult.pbv2SnapshotJson.selections ?? {};
+                const changed=Object.entries(savedSelections).filter(([key,entry])=>
+                    linePlanRevision(entry.value ?? null)!==linePlanRevision(applied[key]?.value ?? null));
+                if (changed.length) throw new StaffOperationError(422,'Current pricing could not apply these saved options: '+changed.map(([key])=>key.slice(0,80)).slice(0,5).join(', ')+'. Inspect the current product choices before adding the line.');
+            }
 
             // Structured logging for PBV2 pricing persistence
             console.log(`[PBV2_PRICE_PERSIST] orderId=${lineItemData.orderId} treeVersionId=${pricingResult.pbv2TreeVersionId} totalCents=${pricingResult.lineTotalCents} pricedAt=${new Date().toISOString()}`);
@@ -7573,7 +7639,8 @@ export async function registerOrderRoutes(
             // successful add/delete visible only after reopening the Order.
             const [ptRow]=await runner.select({sendToProductionDefault:productTypes.sendToProductionDefault}).from(products).innerJoin(productTypes,eq(products.productTypeId,productTypes.id)).where(and(eq(products.organizationId,organizationId),eq(products.id,lineItemData.productId))).limit(1);
             const schedule=shouldAutoScheduleCreatedOrderLineItem({duplicateSourceLineItemId,isServiceFee:routing.isServiceFee,sendToProductionDefault:ptRow?.sendToProductionDefault===true,workflowState:routing.workflowState});
-            const details={orderId:order.id,productId:productForMeasurement.id,productName:productForMeasurement.name,description:lineItemData.description,quantity:lineItemData.quantity,physicalDimensions,treeVersion:productTree.id,price:effectivePricing,routing,design:persistedDesignSnapshot,autoSchedule:schedule,request:body};
+            const details={orderId:order.id,productId:productForMeasurement.id,productName:productForMeasurement.name,description:lineItemData.description,quantity:lineItemData.quantity,physicalDimensions,treeVersion:productTree.id,price:effectivePricing,routing,design:persistedDesignSnapshot,autoSchedule:schedule,request:copy?.input ?? body,...(copy && {sourceLineItemId:copy.line.id,
+                sourceRevision:linePlanRevision([copy.line.updatedAt,body,savedSelections]), selectedOptions:savedSelections})};
             return {details,async apply(tx:StaffOperationTransaction){
               if (duplicateSourceLineItemId) {
                 const siblings = await tx.select({ id: orderLineItems.id, sortOrder: orderLineItems.sortOrder })
@@ -7693,15 +7760,23 @@ export async function registerOrderRoutes(
         }};
     }
     const preparedLines=new WeakMap<StaffOperationTransaction,{key:string;plan:Awaited<ReturnType<typeof prepareOrderLine>>}>();
-    const createLine=defineStaffProtected({id:'orders.createLine',version:'1',description:'Add or duplicate a configured order line with authoritative server pricing.',input:createLineInput,available:workflowAdmin,authorize:async(a,i,tx)=>{await scopedOrder(a.organizationId,String(i.line.orderId),tx);},transports:[{method:'POST',path:'/api/order-line-items'}],effects:['Add the reviewed line with its pricing and design snapshots, update its parent bundle, recompute order and editable invoice totals and billing readiness, and audit a proof override. After commit, schedule eligible production and synchronize proof.'],
-        async preview(a,i,tx){const p=await prepareOrderLine(a,i.line,tx);if(tx)preparedLines.set(tx,{key:workflowRevision([a.organizationId,a.userId,i]),plan:p});const existing=await financialChangeFacts(a.organizationId,p.details.orderId,tx,lines=>lines);const details={...p.details,currentFinancials:existing};return {summary:`Add ${p.details.quantity} x ${p.details.productName}`,details,revision:linePlanRevision(details)};},
-        async execute(a,i,tx){const cache=preparedLines.get(tx);preparedLines.delete(tx);const plan=cache?.key===workflowRevision([a.organizationId,a.userId,i])?cache.plan:await prepareOrderLine(a,i.line,tx);return enrichLineItemWithEffectivePricing(await plan.apply(tx));},
+    const createLine=defineStaffProtected({id:'orders.createLine',version:'1',description:'Prepare one additional configured line for GO. Use copy with a saved source line ID to reuse its options and override; PH prices the new line.',input:createLineInput,available:workflowAdmin,
+        inputGuidance:{line:'For a new configuration, provide orderId, productId, description, quantity, dimensions for measured products, and pbv2ExplicitSelections as returned by product configuration. PH calculates unitPrice and totalPrice.',copy:'Supply orderId and sourceLineItemId from orders.lineItems. Omit other fields to make another copy. Optional quantity, width, height or description change only that field.'},
+        authorize:async(a,i,tx)=>{
+            const target=z.object({orderId:z.string().min(1)}).safeParse(i.copy ?? i.line);
+            if(!target.success) throw new StaffInputValidationError(new z.ZodError(target.error.issues.map(issue=>({...issue,path:['line',...issue.path]}))));
+            await scopedOrder(a.organizationId,target.data.orderId,tx);
+        },transports:[{method:'POST',path:'/api/order-line-items'}],effects:['Add the reviewed line with its pricing and design snapshots, update its parent bundle, recompute order and editable invoice totals and billing readiness, and audit a proof override. After commit, schedule eligible production and synchronize proof.'],
+        async preview(a,i,tx){const p=await prepareReviewedCreateLine(a,i,tx);if(tx)preparedLines.set(tx,{key:workflowRevision([a.organizationId,a.userId,i]),plan:p});const existing=await financialChangeFacts(a.organizationId,p.details.orderId,tx,lines=>lines);const details={...p.details,currentFinancials:existing};return {summary:`Add ${p.details.quantity} x ${p.details.productName}`,details,revision:linePlanRevision(details)};},
+        async execute(a,i,tx){const cache=preparedLines.get(tx);preparedLines.delete(tx);const plan=cache?.key===workflowRevision([a.organizationId,a.userId,i])?cache.plan:await prepareCreateLine(a,i,tx);return enrichLineItemWithEffectivePricing(await plan.apply(tx));},
     });
     staffOps.register(createLine);
     app.post("/api/order-line-items", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
         try {const a=staffActorFromRequest(req);if(!workflowAdmin(a))throw new StaffOperationError(403,'Administrator or owner required');await scopedOrder(a.organizationId,String(req.body?.orderId));const scope=prepareLineCreateRequest({organizationId:a.organizationId,actorUserId:a.userId,documentType:'order',documentId:req.body.orderId},req.header('Idempotency-Key'),req.body);
             const result=await withOperationalEventScope(()=>runLineCreateRequest(scope,async tx=>await staffOps.execute(createLine.id,a,{line:req.body},tx) as {id:string}));res.json(enrichLineItemWithEffectivePricing(result.line as any));
         } catch (error) {
+            if(error instanceof StaffInputValidationError) return res.status(400).json({message:error.issues.map(issue=>
+                issue.path.replace(/^line\./,'')+': '+(issue.reason ?? 'Enter a valid value.')).join(' '),issues:error.issues});
             if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message,code:'code' in error?error.code:undefined});
             if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
             if ((error as any)?.code === 'PBV2_FORMULA_ERROR') {

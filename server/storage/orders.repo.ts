@@ -3010,6 +3010,7 @@ export class OrdersRepository {
             requiresProofApproval: requiresProofApprovalSafe,
             requiresPrepress: lineItem.requiresPrepress ?? true,
             specsJson: specsJsonWithPricing ?? undefined,
+            optionSelectionsJson: lineItem.optionSelectionsJson ?? null,
             selectedOptions,
             nestingConfigSnapshot,
             materialId: lineItem.materialId ?? null,
