@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, expect, jest, test } from "@jest/globals";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
@@ -35,9 +37,12 @@ const middleware = {
     next();
   },
   tenantContext: (req: express.Request, _res: express.Response, next: express.NextFunction) => {
-    Object.assign(req, { organizationId: req.header("x-other-tenant") ? otherOrg : org, orgRole: 'member' }); next();
+    Object.assign(req, { organizationId: req.header("x-other-tenant") ? otherOrg : org, orgRole: req.header("x-staff") === "admin" ? "admin" : "member" }); next();
   },
-  requireOrgOwnerAdmin: (_req: express.Request, _res: express.Response, next: express.NextFunction) => next(),
+  requireOrgOwnerAdmin: (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.header("x-staff") !== "admin") return res.sendStatus(403);
+    next();
+  },
   assertInternalUser: (req: express.Request, res: express.Response) => {
     if ((req.user as { role?: string })?.role === "customer") { res.sendStatus(403); return false; }
     return true;
@@ -214,3 +219,77 @@ test('saved GO queues once, rejects changed quantity and never follows a queue r
   await remap(queue);
   await api.get(agentPath(queued[0].id) + '/document').auth(token, {type: 'bearer'}).expect(409);
 });
+
+test("a Traveler profile is visible with recovery guidance but cannot queue fixed-size labels until configured", async () => {
+  await db.update(localBridgeAgents).set({ agentVersion: "1.0.34", knownWindowsQueues: [queue], lastSeenAt: new Date(), connectionHealth: health() })
+    .where(eq(localBridgeAgents.id, agent));
+  await db.update(printerProfiles).set({ windowsQueueName: queue, supportedDocuments: ["traveler"], productionLabelWidthMm: null, productionLabelHeightMm: null })
+    .where(eq(printerProfiles.id, printProfile));
+  const standard = () => api.get("/api/direct-print/item-tag-destinations").set("x-staff", "employee");
+  const read = (staff = "employee") => api.get(endpoint).set("x-staff", staff);
+  const media = { productionLabelWidthMm: 80, productionLabelHeightMm: 50 };
+  const changeProfile = (staff: string, profile: object) => api.patch("/api/printer-profiles/" + printProfile).set("x-staff", staff).send(profile);
+
+  expect((await standard()).body.data).toEqual([expect.objectContaining({ id: printProfile, available: true })]);
+  const disabled = await read();
+  expect(disabled.body.data.canEditPrinterProfiles).toBe(false);
+  expect(disabled.body.data.destinations).toEqual([expect.objectContaining({
+    id: printProfile, needsProfileSetup: true, unavailableReason: "Production Item Labels is disabled for this profile.",
+  })]);
+  expect((await read("admin")).body.data.canEditPrinterProfiles).toBe(true);
+  await preview().expect(409);
+  await send("a".repeat(64)).expect(409);
+  await changeProfile("employee", { supportedDocuments: ["traveler", "production_item_label"], ...media }).expect(403);
+  await changeProfile("admin", { supportedDocuments: ["traveler", "production_item_label"] }).expect(400);
+
+  await changeProfile("admin", { supportedDocuments: ["traveler", "production_item_label"], ...media }).expect(200);
+  expect((await read()).body.data.destinations[0]).toMatchObject({ id: printProfile, needsProfileSetup: false, unavailableReason: null });
+  expect((await standard()).body.data[0]).toMatchObject({ id: printProfile, available: true });
+  await preview().expect(200);
+
+  await db.update(localBridgeAgents).set({ knownWindowsQueues: ["Different queue"] }).where(eq(localBridgeAgents.id, agent));
+  expect((await read()).body.data.destinations[0]).toMatchObject({
+    needsProfileSetup: false, unavailableReason: "Select a Windows queue reported by the paired agent.",
+  });
+  await preview().expect(409);
+});
+
+if (process.env.PH_ITEM_TAG_BROWSER === "1") {
+  test("Fulfillment recovers and prints all four formats to the same saved queue", async () => {
+    const { registerFulfillmentRoutes } = await import("../routes/fulfillment.routes");
+    registerFulfillmentRoutes(app, middleware);
+    await db.update(localBridgeAgents).set({ agentVersion: "1.0.34", knownWindowsQueues: [queue], lastSeenAt: new Date(), connectionHealth: health() })
+      .where(eq(localBridgeAgents.id, agent));
+    await db.update(printerProfiles).set({ windowsQueueName: queue, supportedDocuments: ["traveler"], productionLabelWidthMm: null, productionLabelHeightMm: null })
+      .where(eq(printerProfiles.id, printProfile));
+    await db.update(orderLineItems).set({ quantity: 50 }).where(eq(orderLineItems.id, lineId));
+    const readOrder = () => api.get("/api/fulfillment/orders/" + orderId).set("x-staff", "admin").expect(200);
+    const before = (await readOrder()).body.data.lineItems;
+    const existingJobs = (await db.select().from(directPrintJobs).where(eq(directPrintJobs.orderId, orderId))).map(job => job.id);
+    const server = app.listen(0, "127.0.0.1");
+    try {
+      if (!server.listening) await new Promise<void>((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Disposable server did not start");
+      const result = await promisify(execFile)(process.execPath, [
+        "e2e/local-workspace-page-width/verify-item-tag-print-recovery.mjs", String(address.port), orderId, lineId, actor, org, printProfile,
+      ], { timeout: 190_000, windowsHide: true });
+      console.log(result.stdout);
+    } finally {
+      await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+    }
+    const jobs = (await db.select().from(directPrintJobs).where(eq(directPrintJobs.orderId, orderId))).filter(job => !existingJobs.includes(job.id));
+    expect(jobs).toHaveLength(4);
+    expect(jobs.map(job => job.documentType).sort()).toEqual(["item_tag", "production_item_label", "production_item_label", "production_item_label"]);
+    for (const job of jobs) {
+      const claimed = await api.post(agentPath(job.id) + "/claim").auth(token, { type: "bearer" }).send({}).expect(200);
+      expect(claimed.body.data).toMatchObject({ queueName: queue, copies: 1, documentType: job.documentType === "item_tag" ? "traveler" : job.documentType });
+      expect(job.destinationId).toBe(printProfile);
+      if (job.documentType === "production_item_label" && (job.printContext as { mode: string }).mode === "batches") {
+        const document = await api.get(agentPath(job.id) + "/document").auth(token, { type: "bearer" }).expect(200);
+        expect(document.body.data.document.labels).toHaveLength(5);
+      }
+    }
+    expect((await readOrder()).body.data.lineItems).toEqual(before);
+  }, 210_000);
+}

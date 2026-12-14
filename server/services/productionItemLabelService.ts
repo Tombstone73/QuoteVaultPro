@@ -12,6 +12,7 @@ import { db } from "../db";
 import { isAgentVersionAtLeast, MINIMUM_PRODUCTION_LABEL_AGENT_VERSION } from "../lib/directPrintAgentCapabilities";
 import { buildOrderCreationFingerprint } from "../routes/helpers/orderCreationIdempotency.helpers";
 import { getOrderTravelerSource } from "./orderTravelerSourceService";
+import { itemTagPrinterProfile, productionItemLabelProfile } from "./itemTagPrinterProfiles";
 import { canAgentServeQueue } from "./printAgentQueueMapping";
 import { scheduleDirectPrintWake } from "./scheduleDirectPrintWake";
 import { StaffOperationError, type StaffOperationTransaction } from "../operations";
@@ -26,7 +27,9 @@ function availableProfile(profile: typeof printerProfiles.$inferSelect, agent: t
   const media = productionLabelMediaSchema.safeParse({
     widthMm: Number(profile.productionLabelWidthMm), heightMm: Number(profile.productionLabelHeightMm),
   });
-  const unavailableReason = !media.success ? "Set the production label width and height in Printer Settings."
+  const labelsEnabled = profile.supportedDocuments.includes(documentType);
+  const unavailableReason = !labelsEnabled ? "Production Item Labels is disabled for this profile."
+    : !media.success ? "Set the production label width and height in Printer Settings."
     : !agent || agent.status !== "active" ? "Pair an active Print Agent to this profile."
     : !isAgentVersionAtLeast(agent.agentVersion, MINIMUM_PRODUCTION_LABEL_AGENT_VERSION)
       ? "Install Print Agent " + MINIMUM_PRODUCTION_LABEL_AGENT_VERSION + " or newer."
@@ -35,6 +38,7 @@ function availableProfile(profile: typeof printerProfiles.$inferSelect, agent: t
   const destination: ProductionLabelDestination = {
     id: profile.id, name: profile.displayName, queueName: profile.windowsQueueName,
     media: media.success ? media.data : null, isDefault: profile.isDefault, unavailableReason,
+    needsProfileSetup: !labelsEnabled || !media.success,
   };
   return destination;
 }
@@ -43,7 +47,7 @@ async function loadProfiles(organizationId: string, id?: string, store: Store = 
   return store.select({ profile: printerProfiles, agent: localBridgeAgents }).from(printerProfiles)
     .leftJoin(localBridgeAgents, and(eq(localBridgeAgents.id, printerProfiles.printAgentId), eq(localBridgeAgents.organizationId, organizationId)))
     .where(and(eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.isActive, true),
-      sql`${printerProfiles.supportedDocuments} ? 'production_item_label'`, id ? eq(printerProfiles.id, id) : undefined));
+      id ? productionItemLabelProfile : itemTagPrinterProfile, id ? eq(printerProfiles.id, id) : undefined));
 }
 
 export async function listProductionLabelDestinations(organizationId: string) {

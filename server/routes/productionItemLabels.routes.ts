@@ -1,6 +1,7 @@
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
 import { productionLabelConfirmationThreshold, productionLabelPreviewRequestSchema, productionLabelPrintRequestSchema } from "@shared/productionItemLabels";
+import { hasAdminOrOwnerOperationalRole } from "@shared/roleAccess";
 import { db } from "../db";
 import { defineStaffRead, defineStaffProtected, staffActorFromRequest, staffOperationsFor, StaffOperationError } from "../operations";
 import { withOperationalEventScope } from "../services/operationalDependencyEvents";
@@ -25,8 +26,9 @@ export function registerProductionItemLabelRoutes(app: Express, middleware: {
   const policy = { available: () => true, authorize: () => {} }; // All authenticated tenant staff, as on the native dialog.
   const readId = 'printing.item_labels.destinations', previewId = 'printing.item_labels.preview', printId = 'printing.item_labels.queue';
   operations.register(defineStaffRead({ ...policy, id: readId, description: 'Read saved order lines and production label printers.',
-    transports: [{ method: 'GET', path }], input: z.object(order).strict(), read: async ({ organizationId }, { orderId }) => ({
+    transports: [{ method: 'GET', path }], input: z.object(order).strict(), read: async ({ organizationId, organizationRole }, { orderId }) => ({
       source: await loadProductionLabelSource(organizationId, orderId), destinations: await listProductionLabelDestinations(organizationId),
+      canEditPrinterProfiles: hasAdminOrOwnerOperationalRole(organizationRole ?? ""),
     }) }));
   operations.register(defineStaffRead({ ...policy, id: previewId, description: 'Preview production labels and obtain the fingerprint for a print request. Does not print.',
     transports: [{ method: 'POST', path: path + '/preview' }], input: productionLabelPreviewRequestSchema.extend(order),

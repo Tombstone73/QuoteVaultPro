@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type MutableRefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -30,7 +30,7 @@ type Preview = {
   previewFingerprint: string;
   destination: ProductionLabelDestination | null;
 };
-type PrintJob = { id: string; status: string; labelCount: number; fingerprint: string; startedAt: number; requestKey: string };
+type PrintJob = { id: string; status: string; labelCount: number; fingerprint: string; startedAt: number };
 type JobStatus = { id: string; status: string; lastError: string | null };
 const isPositiveInteger = (value: number) => Number.isSafeInteger(value) && value > 0;
 const selectStyle = "block h-9 w-full rounded-md border border-input bg-background px-2 text-sm";
@@ -70,19 +70,24 @@ function NumberSelection({ draft, mode, count, update }: {
   </div>;
 }
 
-export function ProductionItemLabelOptions({ orderId, lineItemId, scope, mode, onCancel }: {
-  orderId: string; lineItemId: string; scope: ItemTagScope; mode: Mode; onCancel: () => void;
+export function ProductionItemLabelOptions({ orderId, lineItemId, scope, mode, active, printerId, onPrinterChange, attempts, onSubmissionChange, onCancel }: {
+  orderId: string; lineItemId: string; scope: ItemTagScope; mode: Mode; active: boolean;
+  printerId?: string;
+  onPrinterChange: (id: string) => void;
+  attempts: MutableRefObject<Map<string, string>>;
+  onSubmissionChange: (submitting: boolean) => void;
+  onCancel: () => void;
 }) {
   const path = "/api/orders/" + encodeURIComponent(orderId) + "/production-item-labels";
   const { user } = useAuth();
-  const data = useQuery<{ source: ProductionLabelSource; destinations: ProductionLabelDestination[] }>({
+  const data = useQuery<{ source: ProductionLabelSource; destinations: ProductionLabelDestination[]; canEditPrinterProfiles: boolean }>({
     queryKey: ["production-item-labels", user?.lastActiveOrgId, user?.id, orderId], queryFn: ({ signal }) => labelApi(path, { signal }),
-    refetchOnMount: "always", retry: false,
+    enabled: active, refetchOnMount: "always", refetchOnWindowFocus: false, retry: false,
   });
   const [drafts, setDrafts] = useState<Record<string, LineDraft>>({});
   const [fields, setFields] = useState({ orderNumber: true, lineNumber: true, description: true, dimensions: true });
   const [partialQuantity, setPartialQuantity] = useState("");
-  const [chosenDestination, setChosenDestination] = useState<string>();
+  const [useBrowser, setUseBrowser] = useState(false);
   const [browserWidth, setBrowserWidth] = useState(String(defaultProductionLabelMedia.widthMm));
   const [browserHeight, setBrowserHeight] = useState(String(defaultProductionLabelMedia.heightMm));
   const [preview, setPreview] = useState<{ key: string; value: Preview }>();
@@ -95,15 +100,14 @@ export function ProductionItemLabelOptions({ orderId, lineItemId, scope, mode, o
   const frame = useRef<HTMLIFrameElement>(null);
   const previewRequest = useRef(0);
   const inFlight = useRef(false);
-  const attempts = useRef(new Map<string, string>());
 
   const source = data.data?.source;
   const destinations = data.data?.destinations ?? [];
-  const available = destinations.filter(item => !item.unavailableReason);
+  const available = data.isError ? [] : destinations.filter(item => !item.unavailableReason);
   const preferredId = user?.id && user.lastActiveOrgId
     ? readPersistedTravelerPrinterPreferences(user.id, user.lastActiveOrgId, undefined, "production-item-label").defaultDestinationId : null;
-  const defaultPrinter = available.find(item => item.id === preferredId) ?? available.find(item => item.isDefault) ?? available[0];
-  const destinationId = chosenDestination ?? defaultPrinter?.id ?? "browser";
+  const defaultPrinter = available.find(item => item.id === (printerId ?? preferredId)) ?? available.find(item => item.isDefault) ?? available[0];
+  const destinationId = useBrowser ? "browser" : defaultPrinter?.id ?? "browser";
   const destination = destinations.find(item => item.id === destinationId);
   const selected = source?.lines.filter(item => scope === "order" || item.id === lineItemId) ?? [];
   const draftKey = (id: string) => mode + ":" + id;
@@ -126,12 +130,12 @@ export function ProductionItemLabelOptions({ orderId, lineItemId, scope, mode, o
       ? { type: "browser", media: { widthMm: Number(browserWidth), heightMm: Number(browserHeight) } }
       : { type: "printer", id: destinationId },
   });
-  const requestKey = request.success ? JSON.stringify(request.data) : "";
+  const requestKey = request.success ? JSON.stringify([request.data, destination?.queueName, destination?.media]) : "";
   const activePreview = preview?.key === requestKey ? preview?.value : undefined;
   const previewHtml = activePreview ? renderProductionItemLabelsHtml(activePreview.document) : "";
   const requiresConfirmation = Boolean(activePreview && activePreview.summary.labelCount > productionLabelConfirmationThreshold);
   const status = useQuery<JobStatus>({
-    queryKey: ["production-item-label-print-status", user?.lastActiveOrgId, job?.id], enabled: Boolean(job), retry: false,
+    queryKey: ["production-item-label-print-status", user?.lastActiveOrgId, job?.id], enabled: active && Boolean(job), retry: false,
     queryFn: async ({ signal }) => {
       const rows = await labelApi<JobStatus[]>("/api/direct-print/jobs/status?ids=" + encodeURIComponent(job!.id), { signal });
       if (!rows[0] || rows[0].id !== job!.id) throw new Error("Print status is unavailable.");
@@ -149,13 +153,24 @@ export function ProductionItemLabelOptions({ orderId, lineItemId, scope, mode, o
     setDrafts(current => ({ ...current, [key]: { ...(current[key] ?? newLineDraft(quantity)), ...change } }));
   }
 
-  async function showPreview() {
-    if (!request.success || previewing || submitting) return;
+  function clearPreview() {
     const generation = ++previewRequest.current;
-    setError("");
     setPreview(undefined);
     setFrameReady(false);
     setConfirmedLargeJob(false);
+    return generation;
+  }
+
+  function refreshPrinters() {
+    clearPreview();
+    setError("");
+    void data.refetch();
+  }
+
+  async function showPreview() {
+    if (!active || !request.success || data.isFetching || previewing || submitting) return;
+    const generation = clearPreview();
+    setError("");
     setPreviewing(true);
     try {
       const result = await labelApi<Preview>(path + "/preview", {
@@ -182,7 +197,7 @@ export function ProductionItemLabelOptions({ orderId, lineItemId, scope, mode, o
   }
 
   async function print() {
-    if (!activePreview || !request.success || !frameReady || inFlight.current || pendingJob ||
+    if (!active || !activePreview || !request.success || !frameReady || data.isFetching || inFlight.current || pendingJob ||
         (requiresConfirmation && !confirmedLargeJob)) return;
     setError("");
     const document = frame.current?.contentDocument;
@@ -197,18 +212,20 @@ export function ProductionItemLabelOptions({ orderId, lineItemId, scope, mode, o
         return;
       }
       const fingerprint = activePreview.previewFingerprint;
-      const lastAttempt = attempts.current.get(fingerprint);
-      const idempotencyKey = lastAttempt && (!sameJob || job?.requestKey !== lastAttempt) ? lastAttempt : crypto.randomUUID();
-      attempts.current.set(fingerprint, idempotencyKey);
+      const intent = JSON.stringify(["production-item-label", user?.lastActiveOrgId, user?.id, orderId, fingerprint]);
+      const idempotencyKey = attempts.current.get(intent) ?? crypto.randomUUID();
+      attempts.current.set(intent, idempotencyKey);
       inFlight.current = true;
       setSubmitting(true);
+      onSubmissionChange(true);
       const input: ProductionLabelPreviewRequest = request.data;
-      const response = await labelApi<Omit<PrintJob, "fingerprint" | "startedAt" | "requestKey">>(path + "/print", {
+      const response = await labelApi<Omit<PrintJob, "fingerprint" | "startedAt">>(path + "/print", {
         method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
         body: JSON.stringify({ options: input.options, destinationId: activePreview.destination.id, previewFingerprint: fingerprint,
           confirmedLargeJob, requestKey: idempotencyKey }),
       });
-      setJob({ ...response, fingerprint, requestKey: idempotencyKey, startedAt: Date.now() });
+      attempts.current.delete(intent);
+      setJob({ ...response, fingerprint, startedAt: Date.now() });
       if (response.status !== "failed" && user?.id && user.lastActiveOrgId) {
         persistTravelerPrinterPreferences(user.id, user.lastActiveOrgId,
           { version: 1, defaultDestinationId: activePreview.destination.id }, undefined, "production-item-label");
@@ -218,6 +235,7 @@ export function ProductionItemLabelOptions({ orderId, lineItemId, scope, mode, o
     } finally {
       inFlight.current = false;
       setSubmitting(false);
+      onSubmissionChange(false);
     }
   }
 
@@ -274,19 +292,28 @@ export function ProductionItemLabelOptions({ orderId, lineItemId, scope, mode, o
         })}
         <label className="block space-y-1 text-sm font-medium">Print Method
           <select className={selectStyle} value={destinationId === "browser" ? "browser" : "printer"}
-            onChange={event => setChosenDestination(event.target.value === "browser" ? "browser" : defaultPrinter?.id)}>
+            onChange={event => setUseBrowser(event.target.value === "browser")}>
             <option value="printer" disabled={!defaultPrinter}>PrintersHero Printer</option>
             <option value="browser">Browser Print</option>
           </select>
         </label>
         {destinationId !== "browser" && <label className="block space-y-1 text-sm font-medium">Printer destination
-          <select className={selectStyle} aria-label="Printer destination" value={destinationId} onChange={event => setChosenDestination(event.target.value)}>
+          <select className={selectStyle} aria-label="Printer destination" value={destinationId} onChange={event => onPrinterChange(event.target.value)}>
             {destinations.map(item => <option key={item.id} value={item.id} disabled={Boolean(item.unavailableReason)}>{item.name}{item.unavailableReason ? " (unavailable)" : ""}</option>)}
           </select>
         </label>}
         {!defaultPrinter && <p className="text-xs text-muted-foreground">No compatible production label printer is available. You can use Browser Print with matching media.</p>}
         {destinations.filter(item => item.unavailableReason).map(item =>
-          <p key={item.id} className="text-xs text-muted-foreground">{item.name} · {item.unavailableReason}</p>)}
+          <p key={item.id} className="text-sm text-muted-foreground">
+            {item.name} · {item.unavailableReason}
+            {item.needsProfileSetup && data.data?.canEditPrinterProfiles && <>
+              {" "}<a className="underline" href={"/settings/printers?edit=" + encodeURIComponent(item.id)}
+                target="_blank" rel="noopener noreferrer">Edit {item.name} profile</a>
+            </>}
+          </p>)}
+        <Button type="button" variant="outline" size="sm" disabled={data.isFetching} onClick={refreshPrinters}>
+          {data.isFetching ? "Checking printers…" : "Refresh printers"}
+        </Button>
         {destinationId === "browser" ? <div className="grid grid-cols-2 gap-2">
           <label className="space-y-1 text-sm">Label width (mm)<Input type="number" min="40" max="120" step="0.01" value={browserWidth} onChange={event => setBrowserWidth(event.target.value)} /></label>
           <label className="space-y-1 text-sm">Label height (mm)<Input type="number" min="20" max="160" step="0.01" value={browserHeight} onChange={event => setBrowserHeight(event.target.value)} /></label>
@@ -309,9 +336,9 @@ export function ProductionItemLabelOptions({ orderId, lineItemId, scope, mode, o
     </div>}
     <div className="flex flex-wrap justify-end gap-2">
       <Button type="button" variant="outline" onClick={onCancel} disabled={submitting}>Cancel</Button>
-      <Button type="button" variant="outline" disabled={!request.success || previewing || submitting || Boolean(destination?.unavailableReason)}
+      <Button type="button" variant="outline" disabled={!request.success || data.isFetching || previewing || submitting}
         onClick={() => void showPreview()}>{previewing ? "Preparing preview…" : "Preview"}</Button>
-      <Button type="button" disabled={!activePreview || !frameReady || submitting || pendingJob || (requiresConfirmation && !confirmedLargeJob)}
+      <Button type="button" disabled={!activePreview || !frameReady || data.isFetching || submitting || pendingJob || (requiresConfirmation && !confirmedLargeJob)}
         onClick={() => void print()}>
         {submitting ? "Submitting…" : sameJob && currentJobStatus === "failed" ? "Retry Print" :
           sameJob && currentJobStatus === "submitted" ? "Reprint selected labels" : destinationId === "browser" ? "Browser Print" : "Print"}

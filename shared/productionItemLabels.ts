@@ -64,7 +64,7 @@ export type ProductionLabelDocument = z.infer<typeof productionLabelDocumentSche
 export type ProductionLabelMedia = z.infer<typeof productionLabelMediaSchema>;
 export type ProductionLabelPreviewRequest = z.infer<typeof productionLabelPreviewRequestSchema>;
 export type ProductionLabelSource = { orderNumber: string; lines: { id: string; number: number; description: string; dimensions: string | null; quantity: number }[] };
-export type ProductionLabelDestination = { id: string; name: string; queueName: string | null; media: ProductionLabelMedia | null; isDefault: boolean; unavailableReason: string | null };
+export type ProductionLabelDestination = { id: string; name: string; queueName: string | null; media: ProductionLabelMedia | null; isDefault: boolean; unavailableReason: string | null; needsProfileSetup?: boolean };
 
 export function productionLabelSource(source: OrderTravelerSource): ProductionLabelSource {
   return {
