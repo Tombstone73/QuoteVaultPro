@@ -5,8 +5,8 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { apiRequest } from "@/lib/queryClient";
-import { suggestWrapTilePlan, wrapAssumptionsSchema, wrapLineFit, wrapPieceLabel, wrapPreviewPath, wrapTileGeometry,
-  type WrapAssumptions, type WrapLine, type WrapPreview, type WrapPreviewInput, type WrapTilePlan } from "@shared/wrapNesting";
+import { suggestWrapTilePlan, wrapAssumptionsSchema, wrapLineAllowsRotation, wrapLineFit, wrapPieceLabel, wrapPreviewPath, wrapTileGeometry,
+  type WrapAssumptions, type WrapLine, type WrapPreview, type WrapPreviewInput, type WrapRotationOverride, type WrapTilePlan } from "@shared/wrapNesting";
 
 const fields = [
   ["physicalWidthIn", "Physical width (in)"],
@@ -204,9 +204,10 @@ function PanelDiagram({ panel, number, width, lead }: { panel: NestPanel; number
   </figure>;
 }
 
-const rotationMessages: Record<NonNullable<WrapLine["rotationLock"]> | "off" | "insufficient", string> = {
-  off: "Rotation is off. Turn on Allow 90° rotation to try the other orientation.",
-  explicit: "The saved line choice keeps the artwork orientation.",
+const rotationMessages: Record<NonNullable<WrapLine["rotationLock"]> | "off" | "keep" | "insufficient", string> = {
+  off: "Rotation is off for this line. Allow 90° rotation to try the other orientation.",
+  keep: "This line is set to Keep roll direction.",
+  explicit: "The saved line preference keeps the artwork orientation by default.",
   unverified: "The saved line has rotation off and its reason is unknown. The preview kept its saved orientation.",
   insufficient: "Neither orientation fits the current width and length limits.",
 };
@@ -241,8 +242,9 @@ function NestDiagram({ result, assumptions, lines }: { result: NestResult; assum
           const [piece] = pieces;
           if (!piece) return null;
           const line = lineById.get(id);
-          // Older preview responses reported the lock without its provenance.
-          const rotation = line?.rotationLocked ? line.rotationLock ?? "unverified" : assumptions.allowRotation ? "insufficient" : "off";
+          const rotation = line && wrapLineAllowsRotation(line, assumptions.allowRotation) ? "insufficient"
+            : line?.rotationOverride === "keep" ? "keep"
+            : line?.rotationLocked ? line.rotationLock ?? "unverified" : "off";
           return <li key={id}>
             <span className="font-medium">{pieces.map(wrapPieceLabel).join(", ")}</span>
             {line && " · " + format(line.widthIn) + " × " + format(line.heightIn) + " in"}
@@ -263,12 +265,13 @@ function NestDiagram({ result, assumptions, lines }: { result: NestResult; assum
 export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "kind" | "recordId">) {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
+  const [rotationOverrides, setRotationOverrides] = useState<Record<string, WrapRotationOverride>>({});
   const [tileDrafts, setTileDrafts] = useState<Record<string, TileDraft>>({});
   const [sharedOverlapIn, setSharedOverlapIn] = useState<number | null>(null);
   const [settings, setSettings] = useState<WrapAssumptions>({});
   const [snapshot, setSnapshot] = useState<WrapPreview>();
   const mutation = useMutation({
-    mutationFn: async (params: Pick<WrapPreviewInput, "lineIds" | "assumptions" | "tilePlans">) => {
+    mutationFn: async (params: Pick<WrapPreviewInput, "lineIds" | "assumptions" | "tilePlans" | "rotationOverrides">) => {
       const response = await apiRequest("POST", wrapPreviewPath, { kind, recordId, ...params });
       const body: { data: WrapPreview } = await response.json();
       return body.data;
@@ -284,7 +287,9 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
   });
   const validation = wrapAssumptionsSchema.safeParse(settings);
   const sizedSettings = validation.success && settings.usableWidthIn != null ? { ...settings, usableWidthIn: settings.usableWidthIn } : null;
-  const tilingOptions = (snapshot?.lines ?? []).filter(line => selected.includes(line.id)).map(line => {
+  const selectedLines = (snapshot?.lines ?? []).filter(line => selected.includes(line.id));
+  const previewLines = selectedLines.map(line => ({ ...line, rotationOverride: rotationOverrides[line.id] }));
+  const tilingOptions = previewLines.map(line => {
     const fit = sizedSettings ? wrapLineFit(line, sizedSettings) : undefined;
     const draft = tileDrafts[line.id];
     const resolved = draft && sizedSettings && fit?.kind === "tile" ? resolveTileDraft(line, sizedSettings, draft, sharedOverlapIn) : undefined;
@@ -298,6 +303,7 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
     setOpen(next);
     if (next) {
       setSelected([]);
+      setRotationOverrides({});
       setTileDrafts({});
       setSharedOverlapIn(null);
       setSnapshot(undefined);
@@ -362,15 +368,36 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
                   }} />
                   <span>{line.number}. {line.label} · {line.quantity} × {format(line.widthIn)} × {format(line.heightIn)} in
                     <span className="block text-xs text-muted-foreground">
-                      {line.film?.label ?? "Film unknown"} · {laminateLabel(line.laminate)}{line.rotationLocked && (line.rotationLock === "explicit" ? " · Orientation locked" : " · Saved rotation off (reason unknown)")}
+                      {line.film?.label ?? "Film unknown"} · {laminateLabel(line.laminate)}{line.rotationLocked && (line.rotationLock === "explicit" ? " · Saved preference keeps roll direction" : " · Saved rotation off (reason unknown)")}
                     </span>
                   </span>
                 </label>
-                {option?.fit?.kind === "tile" && <div className="flex items-center gap-2">
-                  <span className="text-xs text-muted-foreground">{format(sizedSettings!.usableWidthIn)} in usable width</span>
-                  {!draft && <Button variant="outline" size="sm" aria-label={"Tile to fit line " + line.number}
-                    onClick={() => changeTiling({})}>Tile to fit</Button>}
-                </div>}
+                <div className="flex flex-wrap items-center gap-2">
+                  {snapshot.supportsLineRotationOverrides && <label className="flex items-center gap-2 text-xs">
+                    Rotation
+                    <select className="h-8 max-w-full rounded-md border bg-background px-2 text-xs"
+                      aria-label={"Rotation for line " + line.number} disabled={!option}
+                      value={rotationOverrides[line.id] ?? "default"} onChange={event => {
+                        const value = event.target.value;
+                        setRotationOverrides(old => {
+                          const next = { ...old };
+                          if (value === "allow" || value === "keep") next[line.id] = value;
+                          else delete next[line.id];
+                          return next;
+                        });
+                        clearResult();
+                      }}>
+                      <option value="default">Use default · rotation {wrapLineAllowsRotation(line, settings.allowRotation) ? "allowed" : "off"}</option>
+                      <option value="allow">Allow 90° rotation</option>
+                      <option value="keep">Keep roll direction</option>
+                    </select>
+                  </label>}
+                  {option?.fit?.kind === "tile" && <>
+                    <span className="text-xs text-muted-foreground">{format(sizedSettings!.usableWidthIn)} in usable width</span>
+                    {!draft && <Button variant="outline" size="sm" aria-label={"Tile to fit line " + line.number}
+                      onClick={() => changeTiling({})}>Tile to fit</Button>}
+                  </>}
+                </div>
               </div>
               {option?.fit?.kind === "length" && <p className="text-xs text-destructive">
                 Exceeds the maximum panel length after allowances in every allowed orientation.
@@ -403,20 +430,23 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
             <input type="checkbox" checked={settings.allowRotation ?? false} onChange={event => {
               setSettings(old => ({ ...old, allowRotation: event.target.checked }));
               clearResult();
-            }} /> Allow 90° rotation on unlocked lines
+            }} /> Allow 90° rotation for lines using their default
           </label>
         </fieldset>
         {!validation.success && <p role="alert" className="text-sm text-destructive">Check the preview assumptions. Usable width must be positive and cannot exceed physical width.</p>}
         <div className="flex items-center gap-3">
           <Button disabled={!selected.length || !validation.success || invalidTiles || settings.usableWidthIn == null || mutation.isPending} onClick={() => {
             clearResult();
-            mutation.mutate({ lineIds: selected, assumptions: settings, ...(tilePlans.length ? { tilePlans } : {}) });
+            const overrides = Object.entries(rotationOverrides).flatMap(([lineId, rotation]) =>
+              selected.includes(lineId) ? [{ lineId, rotation }] : []);
+            mutation.mutate({ lineIds: selected, assumptions: settings, ...(tilePlans.length ? { tilePlans } : {}),
+              ...(overrides.length ? { rotationOverrides: overrides } : {}) });
           }}>Calculate nest</Button>
           {settings.usableWidthIn == null && <span className="text-sm text-muted-foreground">Enter the usable print width.</span>}
         </div>
         {snapshot.result && <>
           <p className="text-sm">{format(snapshot.assumptions.usableWidthIn!)} in usable · labels show line, copy{snapshot.result.placedTiles > 0 ? ", and tile sequence" : ""}.</p>
-          <NestDiagram result={snapshot.result} assumptions={snapshot.assumptions} lines={snapshot.lines} />
+          <NestDiagram result={snapshot.result} assumptions={snapshot.assumptions} lines={previewLines} />
         </>}
       </>)}
     </DialogContent>

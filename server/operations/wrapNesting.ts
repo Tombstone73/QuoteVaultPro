@@ -68,6 +68,13 @@ async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Pro
     : "Order " + (record.displayNumber ?? record.orderNumber);
   const requestedIds = new Set(input.lineIds);
   if (input.lineIds && requestedIds.size !== input.lineIds.length) throw new StaffOperationError(400, "Select each line once.");
+  const rotationOverrides = new Map(input.rotationOverrides?.map(({ lineId, rotation }) => [lineId, rotation]));
+  if (rotationOverrides.size !== (input.rotationOverrides?.length ?? 0)) {
+    throw new StaffOperationError(400, "Supply one rotation override per selected line.");
+  }
+  if (Array.from(rotationOverrides.keys()).some(id => !requestedIds.has(id))) {
+    throw new StaffOperationError(400, "Apply rotation overrides only to selected lines.");
+  }
   const projected = record.lineItems.flatMap((line, index) => {
     const widthIn = positive(line.width), heightIn = positive(line.height);
     if (line.product?.organizationId !== organizationId || line.product.isService ||
@@ -125,9 +132,10 @@ async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Pro
     throw new StaffOperationError(400, "Select the lines and enter the usable width before tiling.");
   }
   try {
+    const previewLines = lines.map(line => ({ ...line, rotationOverride: rotationOverrides.get(line.id) }));
     const result = input.lineIds && assumptions.usableWidthIn != null
-      ? calculateWrapNest(lines, { ...assumptions, usableWidthIn: assumptions.usableWidthIn }, input.tilePlans) : null;
-    return { label: title, href, lines, assumptions, result };
+      ? calculateWrapNest(previewLines, { ...assumptions, usableWidthIn: assumptions.usableWidthIn }, input.tilePlans) : null;
+    return { label: title, href, lines, assumptions, supportsLineRotationOverrides: true, result };
   } catch (error) {
     if (error instanceof WrapTilePlanError) throw new StaffOperationError(400, error.message);
     throw error;
@@ -136,7 +144,7 @@ async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Pro
 
 export const wrapNestingOperation = defineStaffRead({
   id: opId,
-  description: "Preview shared roll nesting and footage for saved sized quote or order lines. First omit lineIds to see eligible lines and saved assumptions. Use the stated preview width, spacing, rotation, panel limits and allowances. Optional tilePlans split oversized lines into finished widths before nesting, with seam overlap added to all but the last tile. If spacing is omitted the geometry uses zero; missing lead/trail or billing policy leaves those totals unknown. Read-only; never applies pricing.",
+  description: "Preview shared roll nesting and footage for saved sized quote or order lines. First omit lineIds to see eligible lines and saved assumptions. Use the stated preview width, spacing, rotation, panel limits and allowances. Optional rotationOverrides let selected line IDs allow rotation or keep the entered orientation for this preview. Optional tilePlans split oversized lines into finished widths before nesting, with seam overlap added to all but the last tile. If spacing is omitted the geometry uses zero; missing lead/trail or billing policy leaves those totals unknown. Read-only; never applies pricing.",
   transports: [{ method: "POST", path: wrapPreviewPath }],
   input: wrapPreviewInput, available: () => true, authorize: () => {},
   read: preview,

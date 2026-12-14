@@ -28,6 +28,8 @@ const wrapTilePlanSchema = z.object({
   finishedWidthsIn: z.array(dimension).min(1).max(MAX_TILES_PER_COPY - 1),
 }).strict();
 export type WrapTilePlan = z.infer<typeof wrapTilePlanSchema>;
+const wrapRotationOverride = z.enum(["allow", "keep"]);
+export type WrapRotationOverride = z.infer<typeof wrapRotationOverride>;
 export const wrapPreviewPath = "/api/wrap-nesting/preview";
 export const wrapPreviewInput = z.object({
   kind: z.enum(["quote", "order"]),
@@ -35,6 +37,7 @@ export const wrapPreviewInput = z.object({
   lineIds: z.array(z.string().uuid()).min(1).max(100).optional(),
   assumptions: wrapAssumptionsSchema.optional(),
   tilePlans: z.array(wrapTilePlanSchema).max(100).optional(),
+  rotationOverrides: z.array(z.object({ lineId: z.string().uuid(), rotation: wrapRotationOverride }).strict()).max(100).optional(),
 }).strict();
 export type WrapPreviewInput = z.infer<typeof wrapPreviewInput>;
 
@@ -49,6 +52,7 @@ export type WrapLine = {
   laminate: { id: string; label: string } | "none" | null;
   rotationLocked: boolean;
   rotationLock?: "explicit" | "unverified";
+  rotationOverride?: WrapRotationOverride;
 };
 
 type PlacementSize = { w: number; h: number; rotated: boolean };
@@ -66,10 +70,15 @@ export function wrapPieceLabel(piece: Pick<WrapPlacement, "number" | "copy" | "t
   return piece.number + "." + piece.copy + (piece.tile ? " T" + piece.tile.index + "/" + piece.tile.count : "");
 }
 
+export function wrapLineAllowsRotation(line: WrapLine, allowDefault = false) {
+  if (line.rotationOverride != null) return line.rotationOverride === "allow";
+  return allowDefault && !line.rotationLocked;
+}
+
 function lineOrientations(line: WrapLine, allow: boolean) {
-  const { widthIn: w, heightIn: h, rotationLocked } = line;
+  const { widthIn: w, heightIn: h } = line;
   const options = [{ w, h, rotated: false }];
-  if (allow && !rotationLocked && w !== h) options.push({ w: h, h: w, rotated: true });
+  if (wrapLineAllowsRotation(line, allow) && w !== h) options.push({ w: h, h: w, rotated: true });
   return options;
 }
 
@@ -353,5 +362,6 @@ export type WrapPreview = {
   href: string;
   lines: WrapLine[];
   assumptions: WrapAssumptions;
+  supportsLineRotationOverrides?: true;
   result: ReturnType<typeof calculateWrapNest> | null;
 };
