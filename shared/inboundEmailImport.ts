@@ -8,5 +8,39 @@ export const INBOUND_IMPORT_MAX_ATTEMPTS = 3;
 export type InboundEmailImportView = {
   workKind: 'message' | 'discovery';
   id: string; mailboxId: string; inboundRecordId: string | null; status: InboundEmailImportStatus;
+  linkedRequest?: InboundImportLinkedRequest | null;
   attempts: number; nextAttemptAt: string; errorCode: string | null; message: string | null; canRetry: boolean;
+};
+
+export type InboundImportLinkedRequest = {
+  id: string;
+  subject: string | null;
+  sender: string | null;
+  messageIdentified: boolean;
+  disposition: import('./inboundAccountability').InboundQueueBucket;
+};
+export const inboundImportDispositionLabels: Record<InboundImportLinkedRequest['disposition'], string> = {
+  needs_review: 'Needs review', waiting: 'Waiting', ready: 'Ready', converted: 'Completed',
+  rejected: 'Rejected', ignored: 'Ignored', deleted: 'Removed from queue',
+};
+
+export type InboundMailboxMessage = {
+  messageId: string;
+  threadId: string | null;
+  subject: string | null;
+  sender: string | null;
+  receivedAt: string | null;
+};
+
+export type InboundMailboxLookup = {
+  mailboxId: string;
+  sender?: string;
+  subject?: string;
+  since: string;
+  through: string;
+  pageToken?: string;
+};
+export type InboundMailboxLookupResult = {
+  messages: Array<InboundMailboxMessage & { job: InboundEmailImportView | null; request: InboundImportLinkedRequest | null }>;
+  nextPageToken: string | null;
 };

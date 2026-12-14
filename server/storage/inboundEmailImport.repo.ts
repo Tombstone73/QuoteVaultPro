@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db';
-import { inboundEmailImportJobs as jobs, inboundEmailMailboxes as mailboxes, inboundOrderEvents, organizations, userOrganizations, users, type InboundEmailMailbox } from '@shared/schema';
-import { INBOUND_IMPORT_LEASE_MS, INBOUND_IMPORT_MAX_ATTEMPTS, type InboundEmailImportView } from '@shared/inboundEmailImport';
+import { inboundEmailImportJobs as jobs, inboundEmailMailboxes as mailboxes, inboundOrderEvents, inboundOrderRecords as records, organizations, userOrganizations, users, type InboundEmailMailbox } from '@shared/schema';
+import { INBOUND_IMPORT_LEASE_MS, INBOUND_IMPORT_MAX_ATTEMPTS, type InboundEmailImportView, type InboundImportLinkedRequest } from '@shared/inboundEmailImport';
 import { resolveInboundEmailIntakeSettingsFromPreferences } from '@shared/inboundEmailIntakeSettings';
 import { inboundEmailRetryDelayMs } from '@shared/inboundEmailProcessing';
 import { isWorkerEnabled } from '../workers/workerGates';
 import { InboundEvidenceConflictError } from '../services/inboundOrders/inboundEmailEvidenceFingerprint';
 import { reconcileDismissedImportJobs } from '../services/inboundOrders/inboundEmailImportDisposition';
+
+import { inboundQueueBucketSql } from '../services/inboundOrders/inboundQueuePolicy';
+import { inboundEmailMessageManifest } from '@shared/inboundEmailMessageManifest';
 
 export type InboundImportJob = typeof jobs.$inferSelect;
 export const importOrganizations = () => [...new Set((process.env.INBOUND_EMAIL_IMPORT_ORGANIZATION_IDS ?? '').split(',').map(value => value.trim()).filter(value => value && value !== '*'))];
@@ -115,12 +118,12 @@ export class InboundEmailImportRepository {
   }
   /** One active import per mailbox. Row locking serializes different seeds in
    * the same thread without holding locks across Gmail or storage calls. */
-  async claim(scope: { organizationId?: string; mailboxId?: string; jobId?:string; messageId?: string; workKind?: 'message' | 'discovery'; automatic?: boolean } = {}): Promise<InboundImportJob | null> {
+  async claim(scope: { organizationId?: string; mailboxId?: string; jobId?:string; messageId?: string; actorUserId?: string; workKind?: 'message' | 'discovery'; automatic?: boolean } = {}): Promise<InboundImportJob | null> {
     const permitted = scope.automatic ? importOrganizations() : scope.organizationId ? [scope.organizationId] : [];
     if (!permitted.length || (scope.automatic && !isInboundImportRecoveryEnabled())) return null;
     // Reconcile before mailbox/job locks: evidence writers take the tenant
     // evidence lock first. This also fences stale jobs before any provider call.
-    for (const organizationId of permitted) await this.reconcileDismissed(organizationId);
+    for (const organizationId of permitted) await this.reconcileDismissed(organizationId, scope.actorUserId ? scope.jobId : undefined);
     return this.database.transaction(async tx => {
       const candidates = await tx.select({ mailbox: mailboxes, settings: organizations.settings }).from(mailboxes)
         .innerJoin(organizations, eq(organizations.id, mailboxes.organizationId)).where(and(
@@ -147,7 +150,8 @@ export class InboundEmailImportRepository {
           sql`((${jobs.status} in ('waiting','retrying') and ${jobs.nextAttemptAt} <= now()) or (${jobs.status} = 'importing' and ${jobs.claimExpiresAt} <= now()))`,
         )).orderBy(asc(jobs.createdAt), asc(jobs.id)).for('update', { skipLocked: true }).limit(1);
         if (!job) continue;
-        const [claimed] = await tx.update(jobs).set({ status: 'importing', attempts: job.attempts + 1, claimToken: randomUUID(),
+        const [claimed] = await tx.update(jobs).set({ status: 'importing', attempts: job.attempts + 1,
+          ...(scope.actorUserId ? { actorUserId: scope.actorUserId } : {}), claimToken: randomUUID(),
           claimExpiresAt: sql`now() + ${INBOUND_IMPORT_LEASE_MS} * interval '1 millisecond'`, updatedAt: new Date() }).where(eq(jobs.id, job.id)).returning();
         return claimed;
       }
@@ -166,8 +170,8 @@ export class InboundEmailImportRepository {
       message: permanent ? 'Provider access or message is unavailable. Resolve access/source availability, then retry.' : 'Import could not complete. Evidence and provider identity are retained; retry is bounded to three attempts.',
       nextAttemptAt: sql`now() + ${inboundEmailRetryDelayMs(job.attempts)} * interval '1 millisecond'`, updatedAt: new Date() }).where(this.owned(job)).returning();
   }
-  async reconcileDismissed(organizationId: string) {
-    return this.database.transaction(tx => reconcileDismissedImportJobs(tx, organizationId));
+  async reconcileDismissed(organizationId: string, jobId?: string) {
+    return this.database.transaction(tx => reconcileDismissedImportJobs(tx, organizationId, undefined, jobId));
   }
   async list(organizationId: string, includeHistory = false): Promise<InboundEmailImportView[]> {
     await this.reconcileDismissed(organizationId);
@@ -178,10 +182,59 @@ export class InboundEmailImportRepository {
       sql`${jobs.status} not in ('complete','skipped')`)).orderBy(asc(jobs.createdAt)).limit(100);
     if (includeHistory) rows.push(...await this.database.select().from(jobs).where(and(eq(jobs.organizationId, organizationId),
       inArray(jobs.status, ['complete', 'skipped']))).orderBy(desc(jobs.updatedAt), desc(jobs.id)).limit(100));
-    return rows.map(job => ({ id: job.id, workKind:job.workKind, mailboxId: job.mailboxId, inboundRecordId: job.inboundRecordId, status: job.status,
+    return this.describeJobs(organizationId, rows);
+  }
+
+  async describeJobs(organizationId: string, rows: InboundImportJob[]): Promise<InboundEmailImportView[]> {
+    const linked = await this.linkedRecords(organizationId, rows.flatMap(job => job.inboundRecordId ? [job.inboundRecordId] : []));
+    const byId = new Map(linked.map(record => [record.id, record]));
+    return rows.map(job => ({ linkedRequest: describeLinkedRequest(byId.get(job.inboundRecordId ?? ''), job.providerMessageId), id: job.id, workKind:job.workKind, mailboxId: job.mailboxId, inboundRecordId: job.inboundRecordId, status: job.status,
       attempts: job.attempts, nextAttemptAt: job.nextAttemptAt.toISOString(), errorCode: job.errorCode, message: job.message,
       canRetry: ['failed','needs_attention'].includes(job.status) }));
   }
+  async findJob(organizationId: string, id: string) {
+    const [job] = await this.database.select().from(jobs)
+      .where(and(eq(jobs.organizationId, organizationId), eq(jobs.id, id))).limit(1);
+    return job ?? null;
+  }
+
+  async findMessageJobs(mailbox: InboundEmailMailbox, messageIds: string[]) {
+    if (!messageIds.length) return [];
+    return this.database.select().from(jobs).where(and(eq(jobs.organizationId, mailbox.organizationId),
+      eq(jobs.mailboxId, mailbox.id), eq(jobs.provider, mailbox.provider), eq(jobs.workKind, 'message'),
+      eq(jobs.providerAccount, mailbox.emailAddress.trim().toLowerCase()), inArray(jobs.providerMessageId, messageIds)));
+  }
+
+  async findRetainedMessages(mailbox: InboundEmailMailbox, messageIds: string[]) {
+    if (!messageIds.length) return new Map<string, InboundImportLinkedRequest>();
+    const candidates = await this.database.select(linkedColumns()).from(records).where(and(
+      eq(records.organizationId, mailbox.organizationId), eq(records.sourceType, 'email'), isNull(records.purchaseOrderEmailId),
+      sql`${records.rawPayloadJson}#>>'{mailbox,id}' = ${mailbox.id}`,
+      or(inArray(records.sourceMessageId, messageIds), ...messageIds.map(id =>
+        sql`(${records.rawPayloadJson}->>'messageId' = ${id}
+          or ${records.rawPayloadJson}#>'{thread,messages}' @> ${JSON.stringify([{ messageId: id }])}::jsonb
+          or ${records.rawPayloadJson}#>'{thread,messages}' @> ${JSON.stringify([{ id }])}::jsonb)`)),
+    )).orderBy(desc(records.updatedAt), asc(records.id));
+    const results = new Map<string, InboundImportLinkedRequest>();
+    for (const record of candidates) {
+      const manifest = inboundEmailMessageManifest(record);
+      if (manifest?.providerAccount !== mailbox.emailAddress.trim().toLowerCase()) continue;
+      for (const id of messageIds) {
+        if (manifest.messageIds.includes(id) && !results.has(id)) {
+          const request = describeLinkedRequest(record, id);
+          if (request) results.set(id, request);
+        }
+      }
+    }
+    return results;
+  }
+
+  private async linkedRecords(organizationId: string, ids: string[]) {
+    if (!ids.length) return [];
+    return this.database.select(linkedColumns()).from(records).where(and(
+      eq(records.organizationId, organizationId), inArray(records.id, Array.from(new Set(ids)))));
+  }
+
   async retry(organizationId: string, id: string, actorUserId: string) {
     const retried = await this.database.transaction(tx => this.retryInTransaction(tx, organizationId, id, actorUserId));
     // Commit safe reconciliation even when a stale browser asks to retry a dismissed job.
@@ -197,4 +250,33 @@ export class InboundEmailImportRepository {
       actorType:'user',actorUserId,eventType:'email.import_retry',message:'Staff queued a bounded import retry. Business disposition and staff edits are unchanged.',metadataJson:{importJobId:id}});
     return true;
   }
+}
+
+function linkedColumns() {
+  return {
+    id: records.id,
+    sourceType: records.sourceType,
+    sourceMessageId: records.sourceMessageId,
+    disposition: inboundQueueBucketSql(),
+    rawPayloadJson: records.rawPayloadJson,
+  };
+}
+
+function describeLinkedRequest(
+  record: { id: string; sourceMessageId: string | null; disposition: InboundImportLinkedRequest['disposition']; rawPayloadJson: Record<string, unknown> } | undefined,
+  messageId: string,
+): InboundImportLinkedRequest | null {
+  if (!record) return null;
+  const raw = record.rawPayloadJson as {
+    messageId?: string; subject?: string; sender?: {name?: string; email?: string};
+    thread?: { messages?: Array<{messageId?: string; id?: string; subject?: string; senderName?: string; senderEmail?: string}> };
+  };
+  const messages = raw.thread?.messages;
+  const message = Array.isArray(messages) ? messages.find(item => (item?.messageId ?? item?.id) === messageId) : undefined;
+  return {
+    id: record.id, disposition: record.disposition,
+    subject: message ? message.subject ?? null : raw.subject ?? null,
+    sender: message ? message.senderEmail ?? message.senderName ?? null : raw.sender?.email ?? raw.sender?.name ?? null,
+    messageIdentified: Boolean(message || (raw.messageId ?? record.sourceMessageId) === messageId),
+  };
 }

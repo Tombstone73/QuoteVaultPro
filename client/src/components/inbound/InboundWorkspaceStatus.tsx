@@ -6,13 +6,15 @@ import { useAutomaticPolling } from '@/hooks/useAutomaticPolling';
 import { InboundEmailImportStatus } from './InboundEmailImportStatus';
 import { InboundGmailAcknowledgementStatus } from './InboundGmailAcknowledgementStatus';
 import { InboundEmailProcessingStatus } from './InboundEmailProcessingStatus';
-import type { InboundEmailImportView } from '@shared/inboundEmailImport';
+import type { InboundEmailImportView, InboundImportLinkedRequest } from '@shared/inboundEmailImport';
 import type { GmailAcknowledgementView } from '@shared/inboundGmailAcknowledgement';
 import type { InboundEmailProcessingView } from '@shared/inboundEmailProcessing';
 
-export function InboundWorkspaceStatus({ recordId, onOpenRecord, importEnabled = true }: {
+export function InboundWorkspaceStatus({ recordId, onOpenRecord, onOpenRecoveryRecord, pullPaused, importEnabled = true }: {
   recordId: string | null;
   onOpenRecord: (recordId: string) => void;
+  onOpenRecoveryRecord?: (request: InboundImportLinkedRequest) => void;
+  pullPaused?: boolean;
   importEnabled?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -54,7 +56,7 @@ export function InboundWorkspaceStatus({ recordId, onOpenRecord, importEnabled =
       <span className="font-medium">Inbox status</span><span className="min-w-0 truncate text-xs text-muted-foreground" role="status">{summary}</span>
     </button>
     <div hidden={!expanded} className="max-h-[50vh] overflow-auto border-t border-border px-2 pb-2">
-      {importEnabled && <InboundEmailImportStatus onOpenRecord={onOpenRecord} />}
+      {importEnabled && <InboundEmailImportStatus onOpenRecord={onOpenRecord} onOpenRecoveryRecord={onOpenRecoveryRecord} pullPaused={pullPaused} />}
       <InboundGmailAcknowledgementStatus onOpenRecord={onOpenRecord} />
       {recordId && <InboundEmailProcessingStatus key={recordId} recordId={recordId} />}
     </div>

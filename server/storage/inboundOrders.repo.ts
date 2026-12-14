@@ -2945,7 +2945,9 @@ export class InboundOrdersRepository {
         throw new Error("Failed to create inbound order event");
       }
 
-      if (staffDismissal) await reconcileDismissedImportJobs(tx, args.organizationId, args.inboundRecordId);
+      if (staffDismissal || (args.event.actorType === 'user' && args.event.eventType === 'review.reopen')) {
+        await reconcileDismissedImportJobs(tx, args.organizationId, args.inboundRecordId);
+      }
       return { record: persistedRecord, event };
     }, args.automaticProcessing ? 'worker' : 'staff');
   }

@@ -7158,6 +7158,7 @@ export class InboundOrderService {
 
     return {
       status: reopenedStatus,
+      archivedAt: null,
       reviewOutcome: "reopened",
       requiresHumanDecision: true,
       reviewRequiredReason: note ?? "Reopened for review",
