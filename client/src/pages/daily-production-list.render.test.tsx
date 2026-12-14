@@ -2,6 +2,8 @@
 import React from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { TextDecoder, TextEncoder } from "util";
 
 Object.assign(globalThis, { TextEncoder, TextDecoder });
@@ -13,6 +15,10 @@ jest.mock("@/lib/queryClient", () => ({
   apiRequest: (...args: unknown[]) => apiRequest(...args),
   apiFetchBlob: (...args: unknown[]) => apiFetchBlob(...args),
 }));
+
+jest.mock("@/hooks/useActiveOrganizationRole", () => ({ useActiveOrganizationRole: () => ({ activeOrgId: "fixture" }) }));
+jest.mock("@/hooks/useOrders", () => ({}));
+jest.mock("@/components/OrderStatusPillSelector", () => ({ OrderStatusPillSelector: () => null }));
 
 const { MemoryRouter } = require("react-router-dom");
 const DailyProductionListPage = require("./daily-production-list").default;
@@ -30,7 +36,21 @@ const report = {
 describe("Daily Production List renderer", () => {
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
+  let queryClient: QueryClient;
+
+  async function renderReport() {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider><MemoryRouter><DailyProductionListPage /></MemoryRouter></TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  }
+
   beforeEach(() => {
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
     container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container);
     apiRequest.mockResolvedValue({ json: async () => ({ success: true, data: report }) });
     apiFetchBlob.mockResolvedValue(new Blob(["%PDF-fixture"], { type: "application/pdf" }));
@@ -38,10 +58,10 @@ describe("Daily Production List renderer", () => {
     Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: jest.fn() });
     window.open = jest.fn(() => ({ location: { replace: jest.fn() }, close: jest.fn() })) as any;
   });
-  afterEach(() => { act(() => root.unmount()); container.remove(); jest.clearAllMocks(); });
+  afterEach(() => { act(() => root.unmount()); queryClient.clear(); container.remove(); jest.clearAllMocks(); });
 
   test("renders the operational report, urgency, and generated-PDF action", async () => {
-    await act(async () => { root.render(<MemoryRouter><DailyProductionListPage /></MemoryRouter>); });
+    await renderReport();
     expect(container.textContent).toContain("OPEN PRODUCTION REPORT");
     expect(container.textContent).toContain("DUE TODAY");
     expect(container.textContent).toContain("Unclassified");
@@ -53,7 +73,7 @@ describe("Daily Production List renderer", () => {
   });
 
   test("uses four isolated report tabs, direct links, and physical checkoffs", async () => {
-    await act(async () => { root.render(<MemoryRouter><DailyProductionListPage /></MemoryRouter>); });
+    await renderReport();
     expect(container.querySelector("thead")?.textContent).toContain("Roll / Flatbed");
     expect(container.querySelector("thead th[aria-label='Check off']")).toBeTruthy();
     expect(container.querySelectorAll(".daily-production-checkoff")).toHaveLength(1);
@@ -76,7 +96,7 @@ describe("Daily Production List renderer", () => {
   });
 
   test("requests a PDF for each selected department view", async () => {
-    await act(async () => { root.render(<MemoryRouter><DailyProductionListPage /></MemoryRouter>); });
+    await renderReport();
     const print = () => Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.includes("Print"));
     for (const [label, view] of [["Overview", "overview"], ["Roll Printing", "roll"], ["Flatbed Printing", "flatbed"], ["Fulfillment", "fulfillment"]] as const) {
       const tab = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === label);
@@ -96,7 +116,7 @@ describe("Daily Production List renderer", () => {
 
   test("renders a configured status pill on a populated Flatbed view", async () => {
     apiRequest.mockResolvedValue({ json: async () => ({ data: { ...report, flatbed: report.roll } }) });
-    await act(async () => { root.render(<MemoryRouter><DailyProductionListPage /></MemoryRouter>); });
+    await renderReport();
     const tab = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Flatbed Printing");
     await act(async () => { tab?.click(); });
     expect(container.querySelector("tbody")?.textContent).toContain("Press Running");
@@ -109,7 +129,7 @@ describe("Daily Production List renderer", () => {
       ...report,
       diagnostics: { ...report.diagnostics, completedOrdersWithOutstandingProduction: 1, completedOrderConflictIds: ["1"] },
     } }) });
-    await act(async () => { root.render(<MemoryRouter><DailyProductionListPage /></MemoryRouter>); });
+    await renderReport();
     expect(container.querySelector("[role='alert']")?.textContent).toContain("1 operationally complete Order has unresolved production obligations");
     expect(container.querySelector("tbody")?.textContent).toContain("Press Running");
     expect(container.querySelector("tbody")?.textContent).toContain("Production conflict");

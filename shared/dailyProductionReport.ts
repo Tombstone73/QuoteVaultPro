@@ -19,6 +19,11 @@ export type DailyProductionReportRow = {
   destination: DailyProductionDestination;
   fulfillment: DailyProductionFulfillment;
   orderStatus: { label: string; color: string };
+  // Native status-selector state. Older report responses remain display-only.
+  orderState?: string | null;
+  status?: string | null;
+  statusPillId?: string | null;
+  statusPillValue?: string | null;
 };
 
 export type DailyProductionReport = {

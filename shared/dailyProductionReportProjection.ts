@@ -14,6 +14,7 @@ type OrderStatusSource = {
   statusPillColor?: string | null;
   statusPillValue?: string | null;
   status?: string | null;
+  state?: string | null;
 };
 
 export function projectDailyProductionOrderStatus(row: OrderStatusSource): DailyProductionReportRow["orderStatus"] {
@@ -28,6 +29,16 @@ export function projectDailyProductionOrderStatus(row: OrderStatusSource): Daily
     : normalized === "new" ? "New"
     : String(value ?? "").trim() || "Unknown";
   return { label, color: row.statusPillId ? row.statusPillColor || "#3b82f6" : "#3b82f6" };
+}
+
+function projectOrderStatusFields(row: OrderStatusSource) {
+  return {
+    orderStatus: projectDailyProductionOrderStatus(row),
+    orderState: row.state,
+    status: row.status,
+    statusPillId: row.statusPillId,
+    statusPillValue: row.statusPillValue,
+  };
 }
 
 export type DailyProductionReportSourceRow = OrderStatusSource & {
@@ -157,7 +168,7 @@ export function buildDailyProductionReport(input: {
         poNumber: row.poNumber?.trim() || null,
         dueDate: orderBusinessDatePart(row.dueDate),
         fulfillment: normalizeFulfillment(row.shippingMethod),
-        orderStatus: projectDailyProductionOrderStatus(row),
+        ...projectOrderStatusFields(row),
         lines: new Map(),
       };
       ordersById.set(row.orderId, order);
@@ -234,6 +245,10 @@ export function buildDailyProductionReport(input: {
       destination: destinationFor(orderStations, hasUnclassified),
       fulfillment: order.fulfillment,
       orderStatus: order.orderStatus,
+      orderState: order.orderState,
+      status: order.status,
+      statusPillId: order.statusPillId,
+      statusPillValue: order.statusPillValue,
     };
 
     if (base.fulfillment === "Unknown") nonstandardFulfillmentOrders += 1;
@@ -259,7 +274,7 @@ export function buildDailyProductionReport(input: {
       quantity,
       destination: "none",
       fulfillment: normalizeFulfillment(row.shippingMethod),
-      orderStatus: projectDailyProductionOrderStatus(row),
+      ...projectOrderStatusFields(row),
     });
   }
   return {

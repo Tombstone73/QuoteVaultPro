@@ -64,7 +64,9 @@ export function registerDailyProductionReportRoutes(
 
   app.get("/api/reports/daily-production", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      return res.json({ success: true, data: await operations.read(productionReport.id, staffActorFromRequest(req), {}) });
+      const actor = staffActorFromRequest(req);
+      const data = await operations.read(productionReport.id, actor, {});
+      return res.json({ success: true, data, canEditOrderFields: actor.permissions.includes('assistant.orders.update_editable') });
     } catch (error) {
       console.error("[DailyProductionReport] Failed to build report:", error);
       return res.status(500).json({ success: false, error: "Failed to build the Daily Production List" });
