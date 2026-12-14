@@ -32,6 +32,7 @@ const middleware = {
   },
   tenantContext: (req: any, _res: any, next: any) => {
     req.organizationId = req.header("x-foreign") ? ids.foreign : ids.org;
+    req.orgRole = "member";
     next();
   },
   isAdminOrOwner: (_req: any, res: any) => res.sendStatus(403),
@@ -112,7 +113,8 @@ test("a duplicate request queues once and can be claimed once, while whole-order
   expect(concurrent[1].body.data.id).toBe(id);
   expect(await db.select().from(directPrintJobs).where(eq(directPrintJobs.requestKey, input.requestKey)))
     .toEqual([expect.objectContaining({ documentType: "item_tag" })]);
-  expect(wake.mock.calls.length - started).toBe(1);
+  // A still-queued retry may re-signal the same durable job. The claim remains exclusive.
+  expect(wake.mock.calls.slice(started)).toContainEqual([hash(tokens.live)]);
   expect((await post({ ...input, selection: { scope: "line", lineItemId: lineId, includeThumbnails: false } })).status).toBe(409);
   const base = jobPath(id);
   expect((await get("/api/local-bridge/direct-print/jobs")).body.data)
@@ -126,7 +128,9 @@ test("a duplicate request queues once and can be claimed once, while whole-order
   expect((await get(base + "/traveler")).status).toBe(404);
   expect((await get(base + "/item-tag")).body.data).toMatchObject({ jobId: id, source: { orderId }, itemTag: { selection: { scope: "order" } } });
   expect((await request(app).post(base + "/submitted").auth(tokens.live, { type: "bearer" }).send({})).status).toBe(200);
+  const wakesAfterSubmission = wake.mock.calls.length;
   expect((await post(input)).body.data).toMatchObject({ id, status: "submitted", duplicate: true });
+  expect(wake.mock.calls).toHaveLength(wakesAfterSubmission);
   expect((await db.select().from(orders).where(eq(orders.id, orderId)))[0]).toEqual(before);
   expect(await db.select().from(productionJobs).where(eq(productionJobs.orderId, orderId))).toEqual([]);
   expect(await db.select().from(fulfillmentEvents).where(eq(fulfillmentEvents.organizationId, ids.org))).toEqual([]);

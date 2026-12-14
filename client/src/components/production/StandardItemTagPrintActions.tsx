@@ -34,10 +34,12 @@ async function printApi<T>(path: string, init?: RequestInit) {
   }
 }
 
-export function StandardItemTagPrintActions({ orderId, selection, attempts, onBrowserPrint, onClose, onSubmissionChange }: {
+export function StandardItemTagPrintActions({ orderId, selection, attempts, printerId, onPrinterChange, onBrowserPrint, onClose, onSubmissionChange }: {
   orderId: string;
   selection: ItemTagDirectPrintRequest["selection"] | null;
   attempts: MutableRefObject<Map<string, string>>;
+  printerId?: string;
+  onPrinterChange: (id: string) => void;
   onBrowserPrint: () => void;
   onClose: () => void;
   onSubmissionChange: (submitting: boolean) => void;
@@ -45,7 +47,6 @@ export function StandardItemTagPrintActions({ orderId, selection, attempts, onBr
   const { user } = useAuth();
   const orgId = user?.lastActiveOrgId;
   const [method, setMethod] = useState<PrintMethod>();
-  const [destinationId, setDestinationId] = useState("");
   const inFlight = useRef(false);
   const accepted = useRef(false);
   const [submitting, setSubmitting] = useState(false);
@@ -58,9 +59,9 @@ export function StandardItemTagPrintActions({ orderId, selection, attempts, onBr
   const destinations = query.isError || query.isFetching ? [] : query.data ?? [];
   const preferred = user?.id && orgId
     ? readPersistedTravelerPrinterPreferences(user.id, orgId, undefined, "item-tag").defaultDestinationId : null;
-  const defaultId = resolveTravelerPrinterDestinationId(destinations, preferred);
-  const effectiveMethod = defaultId ? method ?? "printer" : "browser";
-  const selected = destinations.find(printer => printer.id === (destinationId || defaultId));
+  const selectedId = resolveTravelerPrinterDestinationId(destinations, printerId ?? preferred);
+  const effectiveMethod = selectedId ? method ?? "printer" : "browser";
+  const selected = destinations.find(printer => printer.id === selectedId);
   const statusQuery = useQuery({
     queryKey: ["item-tag-print-status", orgId, job?.id], enabled: Boolean(job), retry: false,
     queryFn: async ({ signal }) => {
@@ -112,12 +113,12 @@ export function StandardItemTagPrintActions({ orderId, selection, attempts, onBr
     <fieldset disabled={submitting || Boolean(job)} className="space-y-3">
       <label className="block space-y-1 text-sm font-medium">Print Method
         <select className={selectStyle} value={effectiveMethod} onChange={event => setMethod(event.target.value === "printer" ? "printer" : "browser")}>
-          <option value="printer" disabled={!defaultId}>PrintersHero Printer</option>
+          <option value="printer" disabled={!selectedId}>PrintersHero Printer</option>
           <option value="browser">Browser Print</option>
         </select>
       </label>
       {effectiveMethod === "printer" && <label className="block space-y-1 text-sm font-medium">Printer
-        <select className={selectStyle} value={selected?.id ?? ""} onChange={event => setDestinationId(event.target.value)}>
+        <select className={selectStyle} value={selected?.id ?? ""} onChange={event => onPrinterChange(event.target.value)}>
           <option value="" disabled>Select a printer</option>
           {destinations.map(printer => <option key={printer.id} value={printer.id} disabled={!printer.available}>
             {[printer.displayName, printer.location, printer.agentName, printer.available ? null : "Unavailable"].filter(Boolean).join(" · ")}
@@ -126,11 +127,11 @@ export function StandardItemTagPrintActions({ orderId, selection, attempts, onBr
         {selected?.queueName && <span className="block text-xs text-muted-foreground">Windows queue {selected.queueName}</span>}
       </label>}
       {query.isFetching && <p role="status" className="text-sm text-muted-foreground">Checking configured printers…</p>}
-      {!query.isFetching && (!defaultId || error || destinations.some(printer => !printer.available)) && <div className="space-y-1 text-sm text-muted-foreground">
+      {!query.isFetching && (!selectedId || error || destinations.some(printer => !printer.available)) && <div className="space-y-1 text-sm text-muted-foreground">
         {query.isError ? <p role="alert">{query.error.message} Browser Print is available.</p>
           : !destinations.length ? <p>No active 80 mm Traveler printer is configured. Use Browser Print or ask an administrator to check Settings → Printers.</p>
           : <>
-            {!defaultId && <p>No configured printer is currently available. Use Browser Print or refresh printers.</p>}
+            {!selectedId && <p>No configured printer is currently available. Use Browser Print or refresh printers.</p>}
             {destinations.filter(printer => !printer.available).map(printer => <p key={printer.id}>{printer.displayName} · {printer.unavailableReason}</p>)}
           </>}
         <Button type="button" variant="outline" size="sm" onClick={() => void query.refetch()}>Refresh printers</Button>

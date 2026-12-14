@@ -255,7 +255,16 @@ export function registerPrinterProfileRoutes(
     try {
       if (!assertDirectPrintStaff(req,res)) return;
       const requestKey = printRequestKey(req);
-      const job = await withOperationalEventScope(() => db.transaction(tx => operations.execute('printing.item_tag.queue', staffActorFromRequest(req), { ...req.body, orderId:req.params.orderId, requestKey }, tx), { isolationLevel:'repeatable read' })) as {duplicate:boolean};
+      const actor = staffActorFromRequest(req);
+      const input = { ...req.body, orderId: req.params.orderId, requestKey };
+      const submit = () => withOperationalEventScope(() => db.transaction(
+        tx => operations.execute('printing.item_tag.queue', actor, input, tx), { isolationLevel: 'repeatable read' },
+      )) as Promise<{ duplicate: boolean }>;
+      const job = await submit().catch(error => {
+        // A concurrent insert of the same key can abort this snapshot. Read the receipt in a new transaction.
+        if ((error.code ?? error.cause?.code) !== '40001') throw error;
+        return submit();
+      });
       return res.status(job.duplicate ? 200 : 202).json({success:true,data:job});
     } catch(error) { return sendError(res,error,'Could not submit print job'); }
   });

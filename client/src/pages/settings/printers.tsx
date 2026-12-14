@@ -33,7 +33,7 @@ import {
   readPrinterProfileJson,
 } from "@/hooks/usePrinterProfiles";
 import { Edit, Plus, Printer, Star } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { ProductionEquipmentOverview } from "@/components/production/ProductionEquipmentOverview";
 
 function formatDate(value?: string | null) {
@@ -51,7 +51,18 @@ export default function PrinterSettingsPage() {
   const setDefaultMutation = useSetDefaultPrinterProfile();
   const deactivateMutation = useDeactivatePrinterProfile();
   const [showPrintHistory, setShowPrintHistory] = useState(false);
-  const [editing, setEditing] = useState<PrinterProfile | null>(null);
+  const [editingProfile, setEditing] = useState<PrinterProfile | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedProfileId = searchParams.get("edit");
+  const editing = editingProfile ?? profiles.find(profile => profile.id === requestedProfileId) ?? null;
+  function closeEditor() {
+    setEditing(null);
+    if (requestedProfileId) {
+      const remaining = new URLSearchParams(searchParams);
+      remaining.delete("edit");
+      setSearchParams(remaining, { replace: true });
+    }
+  }
   const [showAdd, setShowAdd] = useState(false);
   const [testPendingId, setTestPendingId] = useState<string | null>(null);
   const [testJob, setTestJob] = useState<{ profileId: string; jobId: string; agentLastSeenAt: string | null } | null>(null);
@@ -78,6 +89,8 @@ export default function PrinterSettingsPage() {
   return (
     <div className="space-y-6">
       <ProductionEquipmentOverview />
+      {requestedProfileId && !isLoading && !editing &&
+        <p role="alert" className="text-sm text-destructive">This printer profile is unavailable. Choose a profile from the list.</p>}
       <section aria-label="Print Bridge recovery" className="rounded border bg-card p-3 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-sm font-semibold">Print Bridge</h2><PrintBridgeRecovery /></div>
         {(agents.data ?? []).map(agent => <div key={agent.id}><p className="text-sm">{agent.machineLabel || agent.name}</p><PrintBridgeConnection status={agent.status} connectionHealth={agent.connectionHealth} /></div>)}
@@ -191,13 +204,13 @@ export default function PrinterSettingsPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={Boolean(editing)} onOpenChange={(open) => !open && setEditing(null)}>
+      <Dialog open={Boolean(editing)} onOpenChange={open => { if (!open) closeEditor(); }}>
         <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Edit Printer Profile</DialogTitle>
             <DialogDescription>Update the printer profile label, type, default, or active state.</DialogDescription>
           </DialogHeader>
-          <PrinterProfileForm profile={editing} onSaved={() => setEditing(null)} onCancel={() => setEditing(null)} />
+          <PrinterProfileForm profile={editing} onSaved={closeEditor} onCancel={closeEditor} />
         </DialogContent>
       </Dialog>
     </div>

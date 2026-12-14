@@ -22,6 +22,8 @@ export function ItemTagPrintDialog({ orderId, lineItemId, orderedQuantity, open,
 }) {
   const [scope, setScope] = useState<ItemTagScope>("line");
   const [mode, setMode] = useState<Mode>("standard");
+  const [lastLabelMode, setLastLabelMode] = useState<ProductionLabelOptions["mode"]>();
+  const [printerId, setPrinterId] = useState<string>();
   const [quantity, setQuantity] = useState("");
   const [includeThumbnails, setIncludeThumbnails] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -30,6 +32,8 @@ export function ItemTagPrintDialog({ orderId, lineItemId, orderedQuantity, open,
     if (!open) return;
     setScope("line");
     setMode("standard");
+    setLastLabelMode(undefined);
+    setPrinterId(undefined);
     setQuantity("");
     setIncludeThumbnails(false);
   }, [open, lineItemId]);
@@ -54,7 +58,11 @@ export function ItemTagPrintDialog({ orderId, lineItemId, orderedQuantity, open,
       <fieldset disabled={submitting} className="space-y-4">
         <label className="block space-y-1 text-sm font-medium">Label type
           <select className="block h-9 w-full rounded-md border border-input bg-background px-2 text-sm" aria-label="Label type"
-            value={mode} onChange={event => setMode(event.target.value as Mode)}>
+            value={mode} onChange={event => {
+              const next = event.target.value as Mode;
+              setMode(next);
+              if (next !== "standard") setLastLabelMode(next);
+            }}>
             {Object.entries(labelModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
@@ -68,10 +76,14 @@ export function ItemTagPrintDialog({ orderId, lineItemId, orderedQuantity, open,
         </div>}
         {mode === "standard" && scope !== "order" && <label className="flex items-center gap-2 text-sm"><Checkbox checked={includeThumbnails} onCheckedChange={value => setIncludeThumbnails(value === true)} />Include Artwork Thumbnails</label>}
       </fieldset>
-      {mode === "standard"
-        ? open && <StandardItemTagPrintActions orderId={orderId} selection={selection} attempts={attempts}
-            onBrowserPrint={print} onClose={() => onOpenChange(false)} onSubmissionChange={setSubmitting} />
-        : open && <ProductionItemLabelOptions orderId={orderId} lineItemId={lineItemId} scope={scope} mode={mode} onCancel={() => onOpenChange(false)} />}
+      {open && mode === "standard" && <StandardItemTagPrintActions orderId={orderId} selection={selection} attempts={attempts}
+        printerId={printerId} onPrinterChange={setPrinterId}
+        onBrowserPrint={print} onClose={() => onOpenChange(false)} onSubmissionChange={setSubmitting} />}
+      {open && lastLabelMode && <div hidden={mode === "standard"}>
+        <ProductionItemLabelOptions orderId={orderId} lineItemId={lineItemId} scope={scope} mode={lastLabelMode}
+          active={mode !== "standard"} printerId={printerId} onPrinterChange={setPrinterId}
+          attempts={attempts} onSubmissionChange={setSubmitting} onCancel={() => onOpenChange(false)} />
+      </div>}
     </DialogContent>
   </Dialog>;
 }

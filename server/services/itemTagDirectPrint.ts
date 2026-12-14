@@ -2,11 +2,12 @@ import { printAgentRecentlyAvailable } from './printAgentPresence';
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { directPrintJobs, localBridgeAgents, orders, printerProfiles } from "@shared/schema";
 import {
-  itemTagPrintContextSchema, itemTagReceiptWidthMm,
+  itemTagPrintContextSchema,
   type ItemTagDestination, type ItemTagDirectPrintRequest, type ItemTagPrintContext,
 } from "@shared/itemTagDirectPrint";
 import { effectiveOrderFulfillmentMethod } from "@shared/orderFulfillmentMethod";
 import { db } from "../db";
+import { itemTagPrinterProfile, travelerItemTagProfile } from "./itemTagPrinterProfiles";
 import { canAgentServeQueue } from "./printAgentQueueMapping";
 import { getOrderTravelerSource } from "./orderTravelerSourceService";
 import { lineItemArtworkReadResolver, resolveProductionArtworkReferences } from "./artwork/LineItemArtworkReadResolver";
@@ -20,6 +21,7 @@ function destinationRows(organizationId: string, destinationId?: string) {
   return db.select({
     id: printerProfiles.id, displayName: printerProfiles.displayName, location: printerProfiles.location,
     isDefault: printerProfiles.isDefault, queueName: printerProfiles.windowsQueueName,
+    travelerCompatible: sql<boolean>`(${travelerItemTagProfile})`,
     trailingFeedMm: printerProfiles.trailingFeedMm, agentId: localBridgeAgents.id,
     agentName: localBridgeAgents.name, agentStatus: localBridgeAgents.status, lastSeenAt: localBridgeAgents.lastSeenAt,
     configuredTravelerPrinterName: localBridgeAgents.configuredTravelerPrinterName,
@@ -28,9 +30,7 @@ function destinationRows(organizationId: string, destinationId?: string) {
   }).from(printerProfiles).leftJoin(localBridgeAgents, and(eq(localBridgeAgents.id, printerProfiles.printAgentId),
     eq(localBridgeAgents.organizationId, organizationId))).where(and(
     eq(printerProfiles.organizationId, organizationId), eq(printerProfiles.isActive, true),
-    eq(printerProfiles.printerType, "production_ticket"),
-    eq(printerProfiles.receiptWidthMm, String(itemTagReceiptWidthMm)),
-    sql`${printerProfiles.supportedDocuments} ? 'traveler'`,
+    destinationId ? travelerItemTagProfile : itemTagPrinterProfile,
     destinationId ? eq(printerProfiles.id, destinationId) : undefined,
   )).orderBy(desc(printerProfiles.isDefault), asc(printerProfiles.displayName));
 }
@@ -38,8 +38,10 @@ function destinationRows(organizationId: string, destinationId?: string) {
 type DestinationRow = Awaited<ReturnType<typeof destinationRows>>[number];
 
 function describeDestination(row: DestinationRow, now = Date.now()): ItemTagDestination {
-  const unavailableReason = !row.agentId || row.agentStatus !== "active"
-    ? "Pair this printer with an active Print Agent in Settings → Printers."
+  const unavailableReason = !row.travelerCompatible
+    ? "Standard Item Tag requires an 80 mm production ticket profile with Traveler enabled."
+    : !row.agentId || row.agentStatus !== "active"
+      ? "Pair this printer with an active Print Agent in Settings → Printers."
     : !canAgentServeQueue(row, row.queueName)
       ? "The paired Print Agent does not report this Windows printer queue."
       : !printAgentRecentlyAvailable(row, now)

@@ -8,14 +8,16 @@ import { withOperationalEventScope } from '../services/operationalDependencyEven
 const jobs: any[] = [];
 const agent = {id: 'agent', status: 'active', agentVersion: '1.0.32', knownWindowsQueues: ['A','B'],
   connectionHealth: {state: 'connected', reportedAt: new Date().toISOString()}};
-const profile = {id: 'printer', displayName: 'Shop', windowsQueueName: 'A', productionLabelWidthMm: 80, productionLabelHeightMm: 50};
+const profile = {id: 'printer', displayName: 'Shop', windowsQueueName: 'A', supportedDocuments: ['production_item_label'],
+  productionLabelWidthMm: 80, productionLabelHeightMm: 50 as number | null};
 const order = {state: 'open', status: 'new', updatedAt: '2026-01-01 01:00:00.123456'};
 const line = {orderLineItemId: 'line', description: 'Poster', quantity: 4};
 const store = {
   transaction: (work: (tx: unknown) => Promise<unknown>) => work(store),
   select: () => ({from: (table: unknown) => {
     if (table === printerProfiles) return {leftJoin: () => ({where: () => [{profile, agent}]})};
-    const rows = table === orders ? [order] : table === directPrintJobs ? jobs : table === localBridgeAgents ? [{tokenHash:'synthetic'}] : null;
+    if (table === localBridgeAgents) return {where: () => [{tokenHash:'synthetic'}]};
+    const rows = table === orders ? [order] : table === directPrintJobs ? jobs : null;
     if (!rows) throw new Error('Unexpected table');
     return {where: () => ({limit: () => rows})};
   }}),
@@ -23,7 +25,7 @@ const store = {
     jobs.push({...job, id: 'job', status:'queued'}); return jobs;
   }})})}; },
 };
-const wake = jest.fn(async () => {});
+const wake = jest.fn(async () => ({published:true, attempts:1}));
 jest.unstable_mockModule('../db', () => ({db: store}));
 jest.unstable_mockModule('../services/printAgentWake', () => ({publishPrintAgentWake: wake}));
 jest.unstable_mockModule('../services/orderTravelerSourceService', () => ({getOrderTravelerSource: async (org: string) => org === 'org' ? {orderNumber:'42', lineItems:[line]} : null}));
@@ -37,6 +39,14 @@ test('read, review, frozen writer, replay and bridge validation without a printe
   const read = 'printing.item_labels.destinations', preview = 'printing.item_labels.preview', print = 'printing.item_labels.queue';
   const target = {orderId:'order'};
   expect(await registry.read(read, actor, target)).toMatchObject({source:{orderNumber:'42'}, destinations:[{queueName:'A'}]});
+  profile.productionLabelHeightMm = null;
+  try {
+    expect(await registry.read(read, actor, target)).toMatchObject({
+      destinations: [{ name: "Shop", media: null, needsProfileSetup: true, unavailableReason: "Set the production label width and height in Printer Settings." }],
+    });
+  } finally {
+    profile.productionLabelHeightMm = 50;
+  }
   await expect(registry.read(read, {...actor,organizationRole:'customer'}, target)).rejects.toMatchObject({status:403});
   await expect(registry.read(read, {...actor,organizationId:'other'}, target)).rejects.toMatchObject({status:404});
   const options = {mode:'description',scope:'line',lines:[{lineItemId:'line'}],fields:{orderNumber:true,lineNumber:true,description:true,dimensions:false}};
