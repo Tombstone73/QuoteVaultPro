@@ -171,6 +171,8 @@ export function validateCanonicalPricingMatrixReplacement(treeJson: Record<strin
   const sanitized = sanitizePbv2PricingMatrix({ ...clone(treeJson), pricingMatrix: candidate });
   if (sanitized.changed || !(sanitized.tree as Record<string, unknown>).pricingMatrix) throw new CanonicalProductPricingError("PBV2_MATRIX_INVALID", "The replacement matrix contains dimensions, choices, or rows that are not valid for this PBV2 DRAFT.");
   const choiceValues = inputChoiceValues(treeJson, candidate.dimensions); if (choiceValues.size !== candidate.dimensions.length) throw new CanonicalProductPricingError("PBV2_MATRIX_DIMENSIONS_UNRESOLVABLE", "Every pricing matrix dimension must be an INPUT with explicit PBV2 choices.");
+  const combinationCount=candidate.dimensions.reduce((count,dimension)=>count*(choiceValues.get(dimension)?.length??0),1);
+  if (combinationCount > 10_000) throw new CanonicalProductPricingError("PBV2_MATRIX_CELLS_MISSING", "A pricing matrix can have at most 10,000 option combinations.");
   const expected = new Set<string>(); const combinations = candidate.dimensions.reduce<unknown[][]>((all, dimension) => all.flatMap((prefix) => (choiceValues.get(dimension) ?? []).map((value) => [...prefix, value])), [[]]);
   for (const values of combinations) expected.add(combinationKey(candidate.dimensions, Object.fromEntries(candidate.dimensions.map((dimension, index) => [dimension, values[index]]))));
   const seen = new Set<string>();

@@ -25,6 +25,7 @@ export class CleanAssistantOperatorRuntime {
     let safeWorkingSummary = input.initialWorkingSummary ?? null;
     const operationCatalog = await this.gateway.initialCatalog?.(trustedContext) ?? [];
     const preparations = new Set(operationCatalog.filter(op=>op.kind==='preparation').map(op=>op.id));
+    const readOperationIds = new Set(operationCatalog.filter(op=>op.kind==='read').map(op=>op.id));
     const rejectedPreparations: {args:Record<string,unknown>; observation:Omit<AssistantOperatorObservation,'step'>}[] = [];
     const finish = (status: AssistantOperatorRunResult["status"], response: string, missingInformation: string[] = []): AssistantOperatorRunResult =>
       ({ status, response, missingInformation, observations, safeWorkingSummary, diagnostics });
@@ -58,7 +59,7 @@ export class CleanAssistantOperatorRuntime {
           readOnly: trustedContext.readOnly,
           shopInstructions: input.shopInstructions,
           trustedObservations: trustedContext.task?.trustedObservations?.slice(-12),
-          operationCatalog: step === 1 ? operationCatalog : undefined,
+          operationCatalog: step === 1 ? operationCatalog : undefined, readOperationIds,
           toolCatalog, observations: released.slice(), safeWorkingSummary,
           onTerminalFailure: failure => { diagnostics.decisionFailure = failure; },
         });
@@ -79,7 +80,15 @@ export class CleanAssistantOperatorRuntime {
       if (decision.kind === "fail") {
         diagnostics.terminalFailure = "operator_fail_decision";
         diagnostics.providerDecisionShape = decision.providerDecisionShape;
-        return finish("failed", decision.response);
+        if (diagnostics.decisionFailure?.kind !== "truncated_output") return finish("failed", decision.response);
+        const checks = observations.flatMap(observation => {
+          if (observation.toolName !== "products.preview_draft_pricing" || observation.status !== "succeeded") return [];
+          const data = observation.result?.data as {cases?:{label:string;totalCents:number}[]; totalPrice?:number} | undefined;
+          if (data?.cases) return data.cases.map(item => item.label + " $" + (item.totalCents/100).toFixed(2));
+          return data?.totalPrice != null ? ["Pricing preview $" + data.totalPrice.toFixed(2)] : [];
+        }).slice(0,20);
+        return finish("failed",decision.response + (checks.length ? " Completed calculator checks: "+checks.join("; ")+".":"") +
+          " Remaining checks and any unprepared review are still pending. Support reference: " + trustedContext.correlationId + ".");
       }
       safeWorkingSummary = decision.workingSummary ?? safeWorkingSummary;
       if (decision.kind === "complete") {

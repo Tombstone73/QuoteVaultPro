@@ -42,6 +42,8 @@ export interface AiProviderResponse {
   requestMetadata: Record<string, unknown>;
   /** Set only after decoding a native, non-executable clarification call. */
   operatorClarification?: true;
+  /** Only explicitly completed, offered read calls were salvaged from a cutoff. */
+  recoveredCompletedReads?: true;
   /** Ephemeral protocol-native continuation for a single live Operator runtime.
    * Never persist, log, or return this field to a client. */
   operatorContinuation?: {
@@ -56,6 +58,7 @@ export interface AiProviderOperatorRequest extends AiProviderRequest {
   toolCatalog: ReadonlyArray<{ name: string; description: string; inputSchema?: Record<string, unknown> }>;
   /** Safe, in-memory sequence number for one bounded Operator turn. */
   operatorRequestSequence?: number;
+  completedReadOperationIds?: ReadonlySet<string>;
   /** Call/output pairs retained only for this live Operator turn. History is never
    * persisted and may include provider reasoning needed for continuation. */
   responseContinuation?: readonly unknown[];

@@ -42,8 +42,12 @@ export class StaffOperationUnavailable extends StaffOperationError {
 
 export class StaffInputValidationError extends StaffOperationError {
   readonly issues: { path: string; code: string; reason?: string }[];
-  constructor(error: z.ZodError) {
-    super(400, 'The submitted fields do not match the operation contract.');
+  constructor(error: z.ZodError | StaffInputValidationError['issues'], message = 'The submitted fields do not match the operation contract.') {
+    super(400, message);
+    if (Array.isArray(error)) {
+      this.issues = error.slice(0, 30).map(issue => ({ path: issue.path.slice(0, 256), code: issue.code, reason: issue.reason?.slice(0, 256) }));
+      return;
+    }
     this.issues = error.issues.slice(0, 30).map(issue => {
       // Zod messages may contain the rejected value. Only expose structural
       // metadata and explicitly marked, schema-authored guidance.

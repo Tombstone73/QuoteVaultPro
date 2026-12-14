@@ -69,11 +69,17 @@ function publishRepository(transaction?: PublishTransaction): PublishRepository 
       if (input.product.pbv2ActiveTreeVersionId && input.product.pbv2ActiveTreeVersionId !== input.tree.id) {
         await tx.update(pbv2TreeVersions).set({ status: "DEPRECATED", updatedAt: now, updatedByUserId: input.actorUserId }).where(and(eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.id, input.product.pbv2ActiveTreeVersionId), eq(pbv2TreeVersions.status, "ACTIVE")));
       }
-      const nextTreeJson = { ...input.treeJson, schemaVersion: 2, status: "ACTIVE" };
+      const nextTreeJson: Record<string,unknown> = { ...input.treeJson, schemaVersion: 2, status: "ACTIVE" };
+      const meta=nextTreeJson.meta as Record<string,unknown>|undefined;
+      const manualFormula=meta?.applyManualFormulaOnPublish===true && typeof meta.pricingFormula==='string' ? meta.pricingFormula : undefined;
+      if (manualFormula !== undefined && meta) {
+        const {applyManualFormulaOnPublish: _staged, ...publishedMeta}=meta;
+        nextTreeJson.meta=publishedMeta;
+      }
       const [tree] = await tx.update(pbv2TreeVersions).set({ status: "ACTIVE", publishedAt: now, updatedAt: now, updatedByUserId: input.actorUserId, treeJson: nextTreeJson }).where(and(eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.id, input.tree.id), eq(pbv2TreeVersions.productId, input.product.id), eq(pbv2TreeVersions.status, "DRAFT"), sql`${pbv2TreeVersions.updatedAt} = ${input.tree.exactStamp}`)).returning();
       if (!tree) throw new PublishStoreStaleError();
       const pointerCondition = input.product.pbv2ActiveTreeVersionId ? eq(products.pbv2ActiveTreeVersionId, input.product.pbv2ActiveTreeVersionId) : isNull(products.pbv2ActiveTreeVersionId);
-      const [product] = await tx.update(products).set({ pbv2ActiveTreeVersionId: tree.id, optionTreeJson: nextTreeJson, ...(input.activateProduct ? { isActive: true } : {}), updatedAt: now }).where(and(eq(products.organizationId, input.organizationId), eq(products.id, input.product.id), sql`${products.updatedAt} = ${input.product.exactStamp}`, pointerCondition)).returning();
+      const [product] = await tx.update(products).set({ pbv2ActiveTreeVersionId: tree.id, optionTreeJson: nextTreeJson, ...(manualFormula !== undefined && {pricingFormula:manualFormula}), ...(input.activateProduct ? { isActive: true } : {}), updatedAt: now }).where(and(eq(products.organizationId, input.organizationId), eq(products.id, input.product.id), sql`${products.updatedAt} = ${input.product.exactStamp}`, pointerCondition)).returning();
       if (!product) throw new PublishStoreStaleError();
       await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, entityType: "product", entityId: product.id, actionType: "product_configuration_published", description: `Published PBV2 configuration ${tree.id} for Product ${product.name}.`, oldValues: { activeTreeVersionId: input.product.pbv2ActiveTreeVersionId, draftTreeVersionId: input.tree.id, draftStatus: input.tree.status }, newValues: { activeTreeVersionId: tree.id, treeStatus: tree.status, operationReference: "products.publish_configuration.v1", reference: input.reference } });
       if (input.activateProduct && !input.product.isActive) await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, entityType: "product", entityId: product.id, actionType: "product_lifecycle_updated", description: "Product activated after its confirmed PBV2 configuration was published.", oldValues: { isActive: false }, newValues: { isActive: true, operationReference: "products.update_lifecycle.v1", reference: input.reference } });
@@ -108,6 +114,12 @@ export function validateCanonicalProductPublishTarget(target: CanonicalProductPu
   const formulaFindings: Finding[] = target.product.pricingEngine === "formulaLibrary" && (!target.product.pricingFormulaId || !target.pricingFormula?.isActive)
     ? [{ code: "PBV2_E_FORMULA_LIBRARY_REFERENCE_MISSING", severity: "ERROR", message: "Formula Library pricing requires an active Formula Library entry in this organization.", path: "product.pricingFormulaId" } as Finding]
     : [];
+  const stagedMeta=treeJson.meta as Record<string,unknown>|undefined;
+  if (stagedMeta?.applyManualFormulaOnPublish===true &&
+      (target.product.pricingEngine!=='pricingFormula' || typeof stagedMeta.pricingFormula!=='string' || !stagedMeta.pricingFormula.trim())) {
+    formulaFindings.push({code:"PBV2_E_STAGED_MANUAL_FORMULA_UNAVAILABLE",severity:"ERROR",
+      message:"The draft requires Manual Formula pricing. Review the product's current formula source before publishing.",path:"tree.meta.pricingFormula"});
+  }
   const findings = mergeFindings(schemaFindings, base.findings, publish.findings, materialFindings, formulaFindings);
   return { treeJson, findings, warnings: findings.filter((item) => item.severity === "WARNING"), errors: findings.filter((item) => item.severity === "ERROR") };
 }
@@ -132,7 +144,8 @@ export class CanonicalProductPublishOperations {
     const validation = this.validate(target);
     if (validation.errors.length) throw new CanonicalProductPublishError("PBV2_PUBLISH_INVALID", validation.errors[0]?.message ?? "PBV2 publish validation failed.", validation.findings);
     const expectedProductUpdatedAt = iso(target.product.updatedAt); const expectedTreeUpdatedAt = iso(target.tree.updatedAt);
-    return { productId: target.product.id, productName: target.product.name, treeVersionId: target.tree.id, expectedProductUpdatedAt, expectedTreeUpdatedAt, alreadyPublished, warnings: validation.warnings, operationReference: "products.publish_configuration.v1" as const, fingerprint: fingerprint({ organizationId: input.organizationId, productId: target.product.id, treeVersionId: target.tree.id, expectedProductUpdatedAt, expectedTreeUpdatedAt, activeTreeVersionId: target.product.pbv2ActiveTreeVersionId, treeStatus: target.tree.status, warnings: validation.warnings.map((item) => ({ code: item.code, path: item.path })) }) };
+    const meta=target.tree.treeJson.meta;
+    return { ...(meta?.applyManualFormulaOnPublish===true && {manualFormula:meta.pricingFormula}), productId: target.product.id, productName: target.product.name, treeVersionId: target.tree.id, expectedProductUpdatedAt, expectedTreeUpdatedAt, alreadyPublished, warnings: validation.warnings, operationReference: "products.publish_configuration.v1" as const, fingerprint: fingerprint({ organizationId: input.organizationId, productId: target.product.id, treeVersionId: target.tree.id, expectedProductUpdatedAt, expectedTreeUpdatedAt, activeTreeVersionId: target.product.pbv2ActiveTreeVersionId, treeStatus: target.tree.status, warnings: validation.warnings.map((item) => ({ code: item.code, path: item.path })) }) };
   }
 
   async execute(input: { organizationId: string; actorUserId: string; productId?: string; treeVersionId: string; expectedProductUpdatedAt: string; expectedTreeUpdatedAt: string; confirmWarnings?: boolean; activateProduct?: boolean; auditContext?: { source: "product_editor" | "assistant_go"; reference?: string } }) {

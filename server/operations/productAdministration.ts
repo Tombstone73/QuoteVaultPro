@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { buildPbv2PricingReference } from '../../scripts/pbv2-pricing-reference.mjs';
+import { getRuntimeBuildFingerprint } from '../lib/runtimeEnvironment';
 import type { Express } from 'express';
 import { z } from 'zod';
 import { insertProductDesignConfigSchema } from '@shared/schema';
@@ -30,6 +33,18 @@ export function registerProductAdministration(app: Express, list: (org: string, 
   registry.register(defineStaffRead({ ...admin, id:'products.preview_storefront_enablement', description:'Count active products that storefront enablement would affect without changing them.', transports:[{method:'GET',path:'/api/admin/products/storefront-enable-preview'}],input:empty,read:actor=>previewStorefrontEnablement(actor.organizationId) }));
   registry.register(defineStaffRead({ ...staff,id:'pricing.preview_variables',description:'List variables available in PBV2 pricing preview.',transports:[{method:'GET',path:'/api/pbv2/pricing-preview/variables'}],input:empty,read:async()=>getPbv2PricingVariableDefinitions() }));
   registry.register(defineStaffRead({ ...staff,id:'pricing.preview_reference',description:'Inspect the supported PBV2 pricing formula variables and functions.',transports:[{method:'GET',path:'/api/pbv2/pricing-preview/reference'}],input:empty,read:async()=>({supportedVariables:getPbv2PricingVariableDefinitions(),supportedFunctions:PBV2_PRICING_FUNCTIONS}) }));
+
+  registry.register(defineStaffRead({ ...admin, id:'pricing.implementation_reference',
+    description:'Read short approved implementation and test excerpts for PBV2 matrix rates or pricing preview. Includes revision and excerpt provenance.',
+    transports:[{method:'GET',path:'/api/pbv2/pricing-preview/implementation-reference'}], input:z.object({topic:z.enum(['matrix','preview'])}).strict(),
+    read:(_actor,{topic})=>{
+      const {gitSha}=getRuntimeBuildFingerprint();
+      const reference=process.env.NODE_ENV==='production'
+        ? JSON.parse(readFileSync('dist/pbv2-pricing-reference.json','utf8'))
+        : buildPbv2PricingReference();
+      return {topic,revision:gitSha,source:gitSha?'running_build':'local_source_snapshot',excerpts:reference[topic]};
+    },
+  }));
 
   registry.register(defineStaffRead({ ...staff,id:'products.design_config',description:'Inspect design workflow configuration for a catalog product.',transports:[{method:'GET',path:'/api/products/:id/design-config'}],input:target,read:async(actor,{productId})=>{
     await product(actor.organizationId,productId);return configs.getByProductId(actor.organizationId,productId);

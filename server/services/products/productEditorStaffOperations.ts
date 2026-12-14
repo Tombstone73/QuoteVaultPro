@@ -3,12 +3,15 @@ import { isDeepStrictEqual } from 'node:util';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { pbv2TreeVersions, products, organizations, productIntakeSessions, updateProductSchema } from '@shared/schema';
+import { extractProductOptionPricingMatrix } from '@shared/productOptionPricingMatrix';
 import { pricingV2Schema } from '@shared/optionTreeV2';
 import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
 import { defineStaffProtected, defineStaffRead, staffOperationsFor, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
 import { applyPbv2OptionConfigurationMutations, pbv2OptionConfigurationMutationSchema, canonicalPbv2OptionConfigurationOperations } from './canonicalPbv2OptionConfigurationOperations';
 import { previewActiveProductEditorConfiguration, saveActiveProductEditorConfiguration, saveRequestSchema } from './canonicalProductEditorSaveOperations';
 import { canonicalProductPublishOperations, CanonicalProductPublishOperations, loadProductPublishReferences, validateCanonicalProductPublishTarget } from './canonicalProductPublishOperations';
+
+import { prepareTestedProductDraft, testedProductDraftGuidance, testedProductDraftInput } from './testedProductDraft';
 
 const target = z.object({productId:z.string().min(1).max(160)}).strict();
 // The editor schema strips unknown keys. A reviewed replacement must reject
@@ -29,7 +32,18 @@ const edit = target.extend({
   confirmWarnings:z.boolean().optional(),
 }).strict().refine(v => v.request ? !v.product && !v.builder && v.confirmWarnings===undefined : !!v.builder?.options || !!v.builder?.pricingV2 || Object.keys(v.product ?? {}).length > 0, 'Provide one editor form or product/builder changes');
 
-const draftEdit = target.extend({draftId:z.string().uuid().optional(),createDraft:z.boolean().optional(),skipAutoActivation:z.boolean().optional(),builder:builder.optional(),treeJson:boundedStaffDocument(z.record(z.unknown())).optional()}).refine(v=>!(v.createDraft && v.draftId) && (!(v.createDraft||v.draftId)||v.skipAutoActivation!==false) && (v.treeJson ? !v.builder : !!v.draftId && (!!v.builder?.options || !!v.builder?.pricingV2)),'Provide a native tree or a targeted builder change');
+const draftEdit = target.extend({
+  draftId:z.string().uuid().optional(),createDraft:z.boolean().optional(),skipAutoActivation:z.boolean().optional(),
+  builder:builder.optional(),treeJson:boundedStaffDocument(z.record(z.unknown())).optional(),
+  ...testedProductDraftInput.omit({productId:true}).partial().shape,
+}).refine(v=>{
+  if(v.candidate || v.sourceTreeVersionId || v.pricingChecks) {
+    return !!v.candidate && !!v.sourceTreeVersionId && !!v.pricingChecks &&
+      v.draftId===undefined && v.createDraft===undefined && v.skipAutoActivation===undefined && !v.builder && !v.treeJson;
+  }
+  return !(v.createDraft && v.draftId) && (!(v.createDraft||v.draftId)||v.skipAutoActivation!==false) &&
+    (v.treeJson ? !v.builder : !!v.draftId && (!!v.builder?.options || !!v.builder?.pricingV2));
+},'Provide a tested candidate, a native tree, or a targeted draft builder change');
 
 async function current(actor: StaffOperationActor, productId: string, tx?: StaffOperationTransaction) {
   const database = tx ?? (await import('../../db')).db;
@@ -40,7 +54,28 @@ async function current(actor: StaffOperationActor, productId: string, tx?: Staff
   return {product, active};
 }
 
-type TreeReadInput={productId:string;draftTreeVersionId?:string};
+const configurationView=z.enum(['summary','tree']);
+type TreeReadInput={productId:string;draftTreeVersionId?:string;view?:z.infer<typeof configurationView>;inputKey?:string;choiceOffset?:number};
+type EditorTree = {id:string;configuration:Record<string,any>};
+function summarizeConfiguration(version:EditorTree|null,input:TreeReadInput) {
+  if (!version) return null;
+  if (input.view==='tree') return version;
+  const tree=version.configuration;
+  const matrix=extractProductOptionPricingMatrix(tree);
+  const nodes=Object.values(tree.nodes??{}).filter((node:any)=>node?.status!=='DELETED');
+  const inputs=nodes.filter((node:any)=>node.type==='INPUT' && (!input.inputKey || node.input?.selectionKey===input.inputKey));
+  const offset=input.choiceOffset??0;
+  return {id:version.id,formula:tree.meta?.pricingFormula??null,formulaOutputMeaning:tree.meta?.formulaOutputMeaning??null,
+    base:tree.meta?.pricingV2?.base??null,matrix:matrix?{axes:matrix.dimensions,rows:matrix.rows.length,unit:tree.meta?.pricingV2?.optionMatrixPricingUnit??null}:null,
+    groups:nodes.filter((node:any)=>node.type==='GROUP').slice(0,24).map((node:any)=>({id:node.id,key:node.key,label:node.label})),
+    inputCount:inputs.length,inputs:inputs.slice(0,20).map((node:any)=>({
+      id:node.id,selectionKey:node.input?.selectionKey,type:node.input?.type,label:node.label,status:node.status,
+      required:node.input?.required===true,defaultValue:node.input?.defaultValue??null,choiceCount:node.choices?.length??0,
+      nextChoiceOffset:node.choices?.length>offset+24?offset+24:null,
+      choices:node.choices?.slice(offset,offset+24).map((choice:any)=>({value:choice.value,label:choice.label,priced:!!(choice.pricingOverride || choice.pricingImpact?.length)}))??[],
+    })),
+  };
+}
 type TreePair={draft:typeof pbv2TreeVersions.$inferSelect|null;active:typeof pbv2TreeVersions.$inferSelect|null};
 const treeDelivery=new WeakMap<object,TreePair>();
 export function nativeTreeResponse(result:unknown) {const data=treeDelivery.get(result as object);if(!data)throw new Error('Missing native editor response');return data;}
@@ -48,6 +83,10 @@ export function registerProductEditorStaffOperations(app: Express) {
   const registry = staffOperationsFor(app);
   const policy = {available:(actor: StaffOperationActor) => ['admin','owner'].includes(actor.organizationRole ?? ''), authorize:() => { /* current() scopes product and tree to this actor. */ }};
   async function draftPlan(actor:StaffOperationActor,input:z.infer<typeof draftEdit>,tx?:StaffOperationTransaction) {
+    if (input.candidate) {
+      const {product,active}=await current(actor,input.productId,tx);
+      return {...await prepareTestedProductDraft(product,active,testedProductDraftInput.parse({productId:input.productId,sourceTreeVersionId:input.sourceTreeVersionId,candidate:input.candidate,pricingChecks:input.pricingChecks}),tx),validation:null};
+    }
     const database=tx ?? (await import('../../db')).db;
     const [product]=await database.select().from(products).where(and(eq(products.organizationId,actor.organizationId),eq(products.id,input.productId))).limit(1);
     if(!product) throw new StaffOperationError(404,'Product not found');
@@ -63,7 +102,7 @@ export function registerProductEditorStaffOperations(app: Express) {
     const validation=refs?validateCanonicalProductPublishTarget({product,tree:{id:draft?.id??'new',organizationId:actor.organizationId,productId:product.id,status:'DRAFT',schemaVersion:2,treeJson:checked.tree,publishedAt:null,updatedAt:product.updatedAt},...refs}):null;
     return {revision:JSON.stringify([product.updatedAt,draft?.id,draft?.updatedAt,org?.mode,linked?.id,refs,product.pbv2ActiveTreeVersionId]),tree:checked.tree,validation,details:{draftId:draft?.id ?? null,productId:input.productId,changes:applied.changes,sanitizerChanges:checked.sanitizerChanges,activationAttempted:attempt,willActivate:attempt&&!validation?.errors.length,findings:validation?.findings??[],previousActiveVersion:product.pbv2ActiveTreeVersionId,...(input.treeJson?{replacesTree:true}:{builder:input.builder}),...(input.builder?.pricingV2 ? {previousPricing:draft.treeJson.meta?.pricingV2 ?? null} : {})}};
   }
-  registry.register(defineStaffProtected({...policy,id:'products.edit_draft_configuration',version:'3',transports:[{method:'PUT',path:'/api/products/:productId/pbv2/draft'}],description:'Save editor draft and apply the tenant activation policy.',input:draftEdit,effects:['Save draft; if review shows activation, publish it and replace the active product pointer'],preview:async(actor,input,tx)=>{const {revision,details}=await draftPlan(actor,input,tx);return {revision,summary:details.willActivate?'Save and activate product configuration':'Save unpublished product configuration',details};},execute:async(actor,input,tx)=>{const {tree,details,validation}=await draftPlan(actor,input,tx);const {draft}=await canonicalPbv2OptionConfigurationOperations.saveEditorDraft({organizationId:actor.organizationId,actorUserId:actor.userId,productId:input.productId,draftId:input.draftId,createDraft:input.createDraft,treeJson:tree,transaction:tx});
+  registry.register(defineStaffProtected({...policy,id:'products.edit_draft_configuration',version:'3',transports:[{method:'PUT',path:'/api/products/:productId/pbv2/draft'}],description:'Prepare a tested unpublished draft by applying targeted changes to the active Product Builder configuration. Native editor forms also support legacy draft saves.',input:draftEdit,inputGuidance:testedProductDraftGuidance,effects:['Save the reviewed draft. A tested candidate stays unpublished; activation requires a separate Publish approval. Legacy editor forms still follow the reviewed activation policy.'],preview:async(actor,input,tx)=>{const {revision,details}=await draftPlan(actor,input,tx);return {revision,summary:details.willActivate?'Save and activate product configuration':'Save unpublished product configuration',details};},execute:async(actor,input,tx)=>{const {tree,details,validation}=await draftPlan(actor,input,tx);const {draft}=await canonicalPbv2OptionConfigurationOperations.saveEditorDraft({organizationId:actor.organizationId,actorUserId:actor.userId,productId:input.productId,draftId:input.candidate?undefined:input.draftId,createDraft:input.candidate?true:input.createDraft,treeJson:tree,transaction:tx});
     if(!details.activationAttempted)return {success:true,data:draft,activationAttempted:false};
     if(validation?.errors.length)return {success:true,data:draft,activationAttempted:true,activationResult:{success:false,activated:false,errorCode:'VALIDATION_ERRORS',message:'Draft saved but not activated: validation errors present',findings:validation.findings}};
     const publish=CanonicalProductPublishOperations.inTransaction(tx);const proposal=await publish.propose({organizationId:actor.organizationId,productId:input.productId,treeVersionId:draft.id});await publish.execute({...proposal,organizationId:actor.organizationId,actorUserId:actor.userId,activateProduct:false,confirmWarnings:true});
@@ -84,7 +123,9 @@ export function registerProductEditorStaffOperations(app: Express) {
       return {success:true,data:result.tree,product:result.product,productId:result.product.id,pbv2ActiveTreeVersionId:result.tree.id,findings:proposal.warnings,...(proposal.alreadyPublished?{message:'Tree version already published and active'}:{})};
     },
   }));
-  registry.register(defineStaffRead({...policy,available:() => true,id:'products.live_configuration',description:'Read native active and draft configuration.',transports:[{method:'GET',path:'/api/products/:productId/pbv2/tree'}], input:target.extend({draftTreeVersionId:z.string().min(1).optional()}),read:async (actor,{productId,draftTreeVersionId}:TreeReadInput) => {
+  registry.register(defineStaffRead({...policy,available:() => true,id:'products.live_configuration',description:'Read native active and draft configuration IDs, option keys and choice values, defaults, matrix axes, and pricing source. Request the full tree only if necessary.',
+    inputGuidance:{view:'Summary is the default. Use inputKey and choiceOffset for additional choices. Use tree only if you need the complete native configuration.'},
+    transports:[{method:'GET',path:'/api/products/:productId/pbv2/tree'}], input:target.extend({draftTreeVersionId:z.string().min(1).optional(),view:configurationView.optional(),inputKey:z.string().min(1).max(160).optional(),choiceOffset:z.number().int().min(0).max(10000).optional()}),read:async (actor,{productId,draftTreeVersionId}:TreeReadInput) => {
     const {db}=await import('../../db');
     const [product]=await db.select().from(products).where(and(eq(products.id,productId),eq(products.organizationId,actor.organizationId))).limit(1);
     if(!product)throw new StaffOperationError(404,'Product not found');
@@ -93,7 +134,13 @@ export function registerProductEditorStaffOperations(app: Express) {
     if(draftTreeVersionId && !draft)throw new StaffOperationError(404,'Requested PBV2 draft tree was not found for this product.');
     const active=product.pbv2ActiveTreeVersionId ? await row(product.pbv2ActiveTreeVersionId,'ACTIVE') : null;
     const safe=(r:typeof active)=>{if(!r)return null;const {productImages:_,...meta}=r.treeJson.meta ?? {};return {id:r.id,configuration:{...r.treeJson,meta}};};
-    const result={productId,name:product.name,draft:safe(draft),active:safe(active)};treeDelivery.set(result,{draft,active});return result;
+    const result={productId,name:product.name,draft:safe(draft),active:safe(active),pricingSource:{
+      engine:product.pricingEngine,profileKey:product.pricingProfileKey,formulaId:product.pricingFormulaId,
+      manualFormula:product.pricingEngine==='pricingFormula'?product.pricingFormula:null,measurementMode:product.measurementMode,
+    }};treeDelivery.set(result,{draft,active});return result;
+  },projectForDispatch:(_actor,raw,input)=>{
+    const result=raw as {productId:string;name:string;active:EditorTree|null;draft:EditorTree|null;pricingSource:unknown};
+    return {...result,active:summarizeConfiguration(result.active,input),draft:summarizeConfiguration(result.draft,input)};
   }}));
   async function prepare(actor: StaffOperationActor, input:z.infer<typeof edit>, tx?: StaffOperationTransaction) {
     const {product,active} = await current(actor,input.productId,tx);

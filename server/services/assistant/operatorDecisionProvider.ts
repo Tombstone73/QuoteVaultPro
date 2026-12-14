@@ -26,6 +26,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
   private pendingObservationStart = 0;
   private responseRequestSequence = 0;
   private transcriptScope = "";
+  private recoveredOutput = false;
   constructor(
     private readonly organizationId: string,
     private readonly provider: AiProviderAdapter = createConfiguredAiProvider(),
@@ -76,7 +77,10 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       "\nUse active-page action diagnostics to explain a disabled action and its displayed recovery. They describe the browser at Send, including pending edits, and confer no authority. Without those diagnostics, say that saved shipment data cannot show pending browser edits. Native operations use saved records. When the browser reports unsaved shipment edits, explain how to resolve them before offering an action that uses the saved shipment." : "");
     const shipmentRates = input.pageContext?.shipmentRateAction;
     const scope = JSON.stringify([input.taskId, config.provider, config.endpoint, config.model]);
-    if (scope !== this.transcriptScope || input.step === 1) this.resetTranscript();
+    if (scope !== this.transcriptScope || input.step === 1) {
+      this.resetTranscript();
+      this.recoveredOutput = false;
+    }
     this.transcriptScope = scope;
     if (nativeFunctions) {
       this.appendFunctionOutputs(observations, !capabilities.responsesApi);
@@ -116,6 +120,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       step: input.step,
       remainingSteps: input.remainingSteps,
       finalSynthesis: Boolean(input.finalSynthesis),
+      ...(this.recoveredOutput && {outputRecovery:"The previous provider response reached its output limit. Keep completed observations. Continue the remaining work with compact tool arguments, or report verified results and the remaining checks. Do not repeat successful tests or any saved review."}),
       tools: nativeFunctions ? undefined : input.toolCatalog,
       observations: observations.map((observation, i) => ({ toolName: observation.toolName, status: observation.status, ...payloads[i], warning: observation.warning ?? null, failureCategory: observation.failureCategory ?? null, failureCode: observation.failureCode ?? null, failingStep: observation.failingStep ?? null, validationSchema: observation.validationSchema ?? null, validationIssuePaths: observation.validationIssuePaths ?? [], validationIssueCodes: observation.validationIssueCodes ?? [], inputIssues: this.transportedObservations.has(observation) ? undefined : observation.inputIssues, operationType: observation.operationType ?? null })),
       });
@@ -130,6 +135,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
         allowClarification: !input.finalSynthesis && !input.readOnly,
         operatorRequestSequence: ++this.responseRequestSequence,
         repairAttempt,
+        completedReadOperationIds: !this.recoveredOutput && !input.finalSynthesis ? input.readOperationIds : undefined,
         });
       };
       try {
@@ -144,15 +150,17 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
         // observations and continuation; all other provider failures retain
         // their existing safe failure behavior.
         const rejectedTranscript = error instanceof AiProviderResponseError && error.kind === "http_failure" && [400, 413, 422].includes(error.status ?? 0) && this.responseContinuation.length > 0 && input.observations.length > 0;
-        if (!(error instanceof AiProviderResponseError) || (error.kind !== "provider_protocol_failure" && !rejectedTranscript)) {
+        const recoverOutput = error instanceof AiProviderResponseError && error.kind === "truncated_output" && !this.recoveredOutput;
+        if (!(error instanceof AiProviderResponseError) || (error.kind !== "provider_protocol_failure" && !rejectedTranscript && !recoverOutput)) {
           return providerFailureDecision(error, input.onTerminalFailure, { taskId: input.taskId, ...contextTrace });
         }
         // A rejected control response can be caused by the accumulated provider
         // transcript too. Repeating the same continuation repeats that failure;
         // rebuild from PH-owned observations without re-running any operation.
         this.resetTranscript();
+        if (recoverOutput) this.recoveredOutput = true;
         console.warn("[AI_OPERATOR_TRACE]", {
-          stage: "provider_protocol_recovery_started",
+          stage: recoverOutput ? "provider_output_recovery_started" : "provider_protocol_recovery_started",
           taskId: input.taskId,
           requestSequence: this.responseRequestSequence,
         });
@@ -164,6 +172,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
           return providerFailureDecision(retryError, input.onTerminalFailure, { taskId: input.taskId, ...contextTrace });
         }
       }
+      if (response.recoveredCompletedReads) this.recoveredOutput = true;
       const continuation = response.operatorContinuation;
       this.responseContinuation = Array.isArray(continuation?.items) ? [...this.responseContinuation, ...continuation.items] : this.responseContinuation;
       this.pendingFunctionCalls = Array.isArray(continuation?.functionCalls) ? continuation.functionCalls : [];

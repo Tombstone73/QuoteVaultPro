@@ -26,6 +26,8 @@ export const pbv2OptionConfigurationMutationSchema = z.discriminatedUnion("kind"
   z.object({ kind: z.literal("update_group"), group: referenceSchema, changes: z.object({ label: referenceSchema.optional(), description: z.string().max(10_000).optional(), required: z.boolean().optional(), multiSelect: z.boolean().optional(), visibilityRules: z.array(visibilityRuleSchema).max(20).nullable().optional() }).strict().refine((value) => Object.keys(value).length > 0, "Group changes are required") }).strict(),
   z.object({ kind: z.literal("add_input"), group: referenceSchema, input: z.object({ selectionKey: referenceSchema.regex(/^[A-Za-z][A-Za-z0-9_-]*$/), label: referenceSchema, description: z.string().max(10_000).optional(), type: inputTypeSchema, required: z.boolean().optional(), defaultValue: defaultValueSchema.optional(), choices: z.array(choiceSchema).max(100).optional(), visibilityRules: z.array(visibilityRuleSchema).max(20).optional() }).strict() }).strict(),
   z.object({ kind: z.literal("update_input"), input: referenceSchema, changes: z.object({ label: referenceSchema.optional(), description: z.string().max(10_000).optional(), type: inputTypeSchema.optional(), required: z.boolean().optional(), defaultValue: defaultValueSchema.optional(), visibilityRules: z.array(visibilityRuleSchema).max(20).nullable().optional() }).strict().refine((value) => Object.keys(value).length > 0, "Input changes are required") }).strict(),
+  z.object({ kind: z.literal("remove_input"), input: referenceSchema }).strict(),
+  z.object({ kind: z.literal("clear_input_pricing"), input: referenceSchema }).strict(),
   z.object({ kind: z.literal("set_default"), input: referenceSchema, choice: referenceSchema.nullable() }).strict(),
   z.object({ kind: z.literal("add_choice"), input: referenceSchema, choice: choiceSchema }).strict(),
   /** Business-level priced choice. The canonical tree supplies the existing
@@ -215,6 +217,25 @@ export function applyPbv2OptionConfigurationMutations(treeValue: unknown, rawMut
       changes.push({ field: `Input ${mutation.input.label}`, before: "(missing)", after: `${mutation.input.type} created` }); continue;
     }
     const input = uniqueNode(tree, mutation.input, "INPUT"); const label = input.label ?? mutation.input;
+    if (mutation.kind === "remove_input") {
+      input.status = "DELETED";
+      tree.rootNodeIds = (tree.rootNodeIds ?? []).filter((id: string) => id !== input.id);
+      tree.edges = tree.edges.filter((edge: any) => edge.fromNodeId !== input.id && edge.toNodeId !== input.id);
+      change(changes, label, "included", "removed");
+      continue;
+    }
+    if (mutation.kind === "clear_input_pricing") {
+      // Matrix cells can replace existing selling impacts. Consumption,
+      // visibility, weight and all other saved choice properties stay intact.
+      let count = 0;
+      for (const priced of [input, ...(input.choices ?? [])]) {
+        if (priced.pricingOverride || priced.pricingImpact?.length) count++;
+        delete priced.pricingOverride;
+        delete priced.pricingImpact;
+      }
+      if (count) change(changes, label + " separate charges", "configured", "cleared");
+      continue;
+    }
     if (mutation.kind === "update_choice_selling_rate") {
       const choice = uniqueChoice(input, mutation.choice);
       const before = readChoiceAreaSellingRate(choice);

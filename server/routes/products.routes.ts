@@ -667,6 +667,17 @@ export function registerProductRoutes(
     }
   });
 
+  app.get("/api/pbv2/pricing-preview/implementation-reference", isAuthenticated, tenantContext, async (req, res) => {
+    try {
+      const data=await nativeProducts.read('pricing.implementation_reference',staffActorFromRequest(req),{topic:req.query.topic});
+      res.setHeader('Cache-Control','private, no-store');
+      return res.json({success:true,data});
+    } catch(error) {
+      if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
+      return res.status(503).json({success:false,message:'The approved pricing reference is unavailable for this build.'});
+    }
+  });
+
   app.get("/api/pbv2/pricing-preview", isAuthenticated, tenantContext, async (_req: any, res) => {
     return res.status(405).json({
       message: "Method Not Allowed",
