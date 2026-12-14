@@ -526,6 +526,10 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
         if (name === "SyntaxError") throw new AiProviderResponseError({ kind: "malformed_response_json", message: "Native Operator response was not valid JSON." });
         throw error;
       }
+      const tokenCount=(value:unknown)=>typeof value==='number' && Number.isSafeInteger(value) && value>=0 ? value : undefined;
+      attempt.inputTokens=tokenCount(body?.usage?.input_tokens ?? body?.usage?.prompt_tokens);
+      attempt.outputTokens=tokenCount(body?.usage?.output_tokens ?? body?.usage?.completion_tokens);
+      attempt.reasoningTokens=tokenCount(body?.usage?.output_tokens_details?.reasoning_tokens ?? body?.usage?.completion_tokens_details?.reasoning_tokens);
       if (chat) {
         const choice = body?.choices?.[0];
         attempt.reason = diagnosticEnum(choice?.finish_reason, ["stop", "length", "content_filter", "tool_calls", "function_call"]);
@@ -537,11 +541,16 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
         return result;
       }
       const providerRequestId = null;
-      const output = Array.isArray(body?.output) ? body.output : [];
+      const receivedOutput = Array.isArray(body?.output) ? body.output : [];
       const responseStatus = diagnosticEnum(body?.status, RESPONSE_STATUSES);
       const incompleteReason = body?.incomplete_details?.reason == null ? null : diagnosticEnum(body.incomplete_details.reason, ["max_output_tokens", "content_filter"]);
-      const outputItemTypes = output.slice(0, 32).map((item: any) => diagnosticEnum(item?.type, RESPONSE_ITEM_TYPES));
-      const outputItemStatuses = output.slice(0, 32).map((item: any) => diagnosticEnum(item?.status, RESPONSE_STATUSES));
+      const outputItemTypes = receivedOutput.slice(0, 32).map((item: any) => diagnosticEnum(item?.type, RESPONSE_ITEM_TYPES));
+      const outputItemStatuses = receivedOutput.slice(0, 32).map((item: any) => diagnosticEnum(item?.status, RESPONSE_STATUSES));
+      const cutoffReads = responseStatus === "incomplete" && incompleteReason === "max_output_tokens" && body?.error == null && request.completedReadOperationIds
+        ? completedOperatorReads(receivedOutput,providerFunctionNames,request.completedReadOperationIds)
+        : [];
+      const recoveredCompletedReads = cutoffReads.length > 0;
+      const output = recoveredCompletedReads ? cutoffReads : receivedOutput;
       Object.assign(attempt, { responseStatus, reason: incompleteReason, outputItemTypes, outputItemStatuses });
       const functionCallItems = output.filter((item: any) => item?.type === "function_call");
       const functionCalls: Array<{ name: string; arguments?: unknown; call_id?: unknown }> = functionCallItems.filter((item: { name?: unknown; arguments?: unknown; call_id?: unknown }): item is { name: string; arguments?: unknown; call_id?: unknown } =>
@@ -559,8 +568,9 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
       // Remove it only when a non-empty, control-free terminal payload remains;
       // incomplete or unknown control text stays on the safe-rejection path.
       const normalizedTerminalText = normalizeDeepSeekTerminalText(finalText);
-      const incompleteEnvelope = responseStatus !== "completed" || body?.incomplete_details != null || body?.error != null || !Array.isArray(body?.output)
-        || output.some((item: any) => !item || typeof item !== "object" || ("status" in item && item.status !== "completed"));
+      const incompleteEnvelope = !recoveredCompletedReads && (responseStatus !== "completed" || body?.incomplete_details != null ||
+        body?.error != null || !Array.isArray(body?.output) ||
+        output.some((item: any) => !item || typeof item !== "object" || ("status" in item && item.status !== "completed")));
       const invalidFunctionCalls = functionCallItems.length !== functionCalls.length || functionCalls.length > ASSISTANT_OPERATOR_MAX_TOOL_CALLS_PER_DECISION
         || decodedFunctionCalls.some(call => !call.argumentDecodeSucceeded)
         || functionCalls.some(call => !validCallId(call.call_id))
@@ -611,6 +621,7 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
       if (!rawText.trim()) throw new AiProviderResponseError({ kind: "empty_response", status: response.status, provider: config.provider, model: config.model, providerRequestId, message: "DeepSeek Responses did not include a usable function call, web-search continuation, or final answer.", responseMetadata });
       const result: AiProviderResponse = {
         rawText,
+        ...(recoveredCompletedReads && {recoveredCompletedReads: true}),
         provider: config.provider,
         model: config.model,
         requestMetadata: {
@@ -673,6 +684,23 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
 
 function validCallId(id: unknown): id is string {
   return typeof id === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(id);
+}
+
+
+// The envelope is incomplete. Only an explicitly completed read item is
+// independently eligible. Even valid-looking JSON in an incomplete item is ignored.
+function completedOperatorReads(output: any[], names: ReadonlyMap<string,string>, reads: ReadonlySet<string>) {
+  const calls=output.filter(item=>item?.type==="function_call");
+  if (calls.length>ASSISTANT_OPERATOR_MAX_TOOL_CALLS_PER_DECISION) return [];
+  return calls.filter(item=>{
+    if (item.status!=="completed" || !validCallId(item.call_id) ||
+      calls.filter(other=>other.call_id===item.call_id).length!==1) return false;
+    const name=names.get(item.name);
+    const decoded=decodeDeepSeekFunctionArguments(item.arguments);
+    if (!name || !decoded.argumentDecodeSucceeded) return false;
+    if (name==="application.inspect" || name==="application.discover") return true;
+    return name==="application.dispatch" && typeof decoded.arguments.operation==="string" && reads.has(decoded.arguments.operation);
+  });
 }
 
 function parseNativeChat(body: any, names: Map<string, string>, model: string, sequence?: number, allowClarification?: boolean): AiProviderResponse {

@@ -20,6 +20,7 @@ export function nativeAttempt(input: {
     requestBodyBytes: Buffer.byteLength(input.body), inputBytes: messageBytes + (continuationBytes ? continuationBytes - 1 : 0), messageBytes,
     schemaBytes: input.tools.length ? jsonBytes(input.tools) : 0, continuationBytes,
     continuationCount: input.continuation.length, maxOutputTokens: input.maxOutputTokens, timeoutMs: input.timeoutMs,
+    inputTokens: undefined as number|undefined, outputTokens: undefined as number|undefined, reasoningTokens: undefined as number|undefined,
     elapsedMs: 0, httpStatus: null as number | null, responseStatus: null as string | null, reason: null as string | null,
     outputItemTypes: [] as string[], outputItemStatuses: [] as string[], outcome: "success" as AiProviderFailureKind | "success" | "timeout" | "cancelled",
   };

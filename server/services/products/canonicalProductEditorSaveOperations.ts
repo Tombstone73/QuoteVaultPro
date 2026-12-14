@@ -87,6 +87,13 @@ async function prepareEditorSave(tx: Pick<typeof ProductDatabase, 'select'>, inp
     for (const [key, value] of Object.entries(request.product)) {
       prepared[key] = value === "" && key !== "name" && key !== "description" ? null : value;
     }
+    if (request.treeJson.meta?.applyManualFormulaOnPublish === true) {
+      const formula = 'pricingFormula' in prepared ? prepared.pricingFormula : request.treeJson.meta.pricingFormula;
+      if ((prepared.pricingEngine ?? current.pricingEngine) !== "pricingFormula" || typeof formula !== "string" || !formula.trim()) {
+        throw new CanonicalProductEditorSaveError("PRODUCT_SAVE_INVALID", "This draft requires a Manual Formula. Review the formula and source before applying it.");
+      }
+      prepared.pricingFormula = formula.trim();
+    }
     if ("variantLabel" in prepared && prepared.variantLabel === null) prepared.variantLabel = "Variant";
     const [knownTypes] = await Promise.all([
       tx.select({ id: productTypes.id }).from(productTypes).where(eq(productTypes.organizationId, input.organizationId)),
@@ -128,6 +135,10 @@ async function prepareEditorSave(tx: Pick<typeof ProductDatabase, 'select'>, inp
     // be reviewed in the editor; it cannot ride along with an ordinary Save.
     const candidate = structuredClone(request.treeJson);
     candidate.status = "DRAFT";
+    if (candidate.meta?.applyManualFormulaOnPublish === true) {
+      delete candidate.meta.applyManualFormulaOnPublish;
+      candidate.meta.pricingFormula = prepared.pricingFormula;
+    }
     if (stable(candidate.meta?.productImages) !== stable((active.treeJson as any)?.meta?.productImages)) {
       throw new CanonicalProductEditorSaveError("PRODUCT_SAVE_INVALID", "Product images must be saved through the Image Manager.");
     }

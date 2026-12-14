@@ -254,6 +254,7 @@ export type OptionTreeV2 = {
     baseWeightOz?: number;
     pricingProfileKey?: string;
     pricingFormula?: string;
+    applyManualFormulaOnPublish?: boolean;
     formulaOutputMeaning?: "billable" | "final_price" | "generic";
     outputMeaning?: "billable" | "final_price" | "generic";
     formulaVariables?: Record<string, number | boolean>;
@@ -597,7 +598,7 @@ export const pricingV2TierSchema: z.ZodType<PricingV2Tier> = z.object({
   minimumChargeCents: z.number().finite().min(0).optional(),
 });
 
-export const pricingV2BaseSchema: z.ZodType<PricingV2Base> = z.object({
+export const pricingV2BaseSchema = z.object({
   perSqftCents: z.number().finite().min(0).nullable().optional(),
   perPieceCents: z.number().finite().min(0).nullable().optional(),
   minimumChargeCents: z.number().finite().min(0).nullable().optional(),
@@ -752,6 +753,7 @@ export const optionTreeV2Schema: z.ZodType<OptionTreeV2> = z.object({
       baseWeightOz: z.number().optional(),
       pricingProfileKey: z.string().optional(),
       pricingFormula: z.string().optional(),
+      applyManualFormulaOnPublish: z.boolean().optional(),
       formulaOutputMeaning: z.enum(["billable", "final_price", "generic"]).optional(),
       outputMeaning: z.enum(["billable", "final_price", "generic"]).optional(),
       formulaVariables: z.record(z.union([z.number(), z.boolean()])).optional(),

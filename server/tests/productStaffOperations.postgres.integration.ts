@@ -17,6 +17,7 @@ import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
 import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
+import { originalFormula, originalVinylConfiguration, vinylChange, allMatrixChecks } from './helpers/productPricingCandidateFixture';
 import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
 
 const url = safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
@@ -426,3 +427,75 @@ test('ready wizard session creates the reviewed inactive product and configured 
   expect(JSON.stringify(versions[0].treeJson.nodes)).toContain('Corners');
   expect(await registry.read('product_intake.draft_review',actor,args)).toMatchObject({product:{id:rows[0].id},pbv2Tree:{id:versions[0].id,status:'DRAFT'}});
 });
+
+test('tested unpublished drafts share the production calculator, bind all cells, and leave the live product unchanged until publication',async()=>{
+  const {organizationId,userId,app,actor,registry,gateway}=await staffFixture();
+  const [material]=await db.insert(materials).values({organizationId,name:'Synthetic vinyl',sku:'SYNTHETIC-VINYL',type:'roll',costPerUnit:'1',materialForm:'roll',inventoryUnit:'square_foot',consumptionUnit:'square_foot'}).returning();
+  const [product]=await db.insert(products).values({organizationId,name:'Synthetic cut vinyl',description:'Calculator fixture',
+    pricingEngine:'pricingFormula',pricingFormula:originalFormula,primaryMaterialId:material.id,measurementMode:'dimensions_required',pricingProfileKey:'default'}).returning();
+  const tree=originalVinylConfiguration(material.id);
+  const [version]=await db.insert(pbv2TreeVersions).values({organizationId,productId:product.id,status:'ACTIVE',treeJson:tree,schemaVersion:2}).returning();
+  await db.update(products).set({pbv2ActiveTreeVersionId:version.id}).where(eq(products.id,product.id));
+  await db.update(organizations).set({pbv2ActivationMode:'auto_on_save'}).where(eq(organizations.id,organizationId));
+  const caseArgs={productId:product.id,treeVersionId:version.id,cases:[{label:'Unchanged control',width:12,height:12,quantity:1}]};
+  const price=await registry.readForDispatch('products.preview_draft_pricing',actor,caseArgs);
+  expect(price.data).toMatchObject({cases:[{label:'Unchanged control',totalCents:660}]});
+  const browserForm={treeJson:tree,width:12,height:12,quantity:1,formulaSourceMode:'manual',pricingFormulaOverride:originalFormula};
+  const normal=await request(app).post('/api/pbv2/pricing-preview').send(browserForm).expect(200);
+  expect(normal.body.data.totalPrice).toBe(6.60);
+  const invalid=await registry.readForDispatch('products.preview_draft_pricing',{...actor,sourceContext:{conversationId:randomUUID(),activeAttachmentIds:[]}},
+    {formJson:JSON.stringify({...browserForm,treeJson:{...tree,schemaVersion:'bad'}})}).catch(error=>error);
+  expect(invalid).toMatchObject({status:400,issues:expect.any(Array)});
+
+  const input=vinylChange(product.id,version.id);
+  await expect(registry.preview('products.edit_draft_configuration',{...actor,organizationRole:'member'},input)).rejects.toMatchObject({status:404});
+  const wrong={...input,pricingChecks:[{...input.pricingChecks[0],expectedTotalCents:999}]};
+  await expect(registry.preview('products.edit_draft_configuration',actor,wrong)).rejects.toMatchObject({
+    issues:[expect.objectContaining({path:'pricingChecks[0].expectedTotalCents',code:'price_mismatch'})],
+  });
+  const added=await registry.preview('products.edit_draft_configuration',actor,{...input,pricingChecks:allMatrixChecks()});
+  expect(added.preview.details.pricingChecks).toMatchObject(allMatrixChecks().map(c=>({totalCents:c.expectedTotalCents,matches:true})));
+  const obsolete=await dispatchNativeGoFixture(app,gateway,actor,'products.edit_draft_configuration',input);
+  await db.update(products).set({updatedAt:new Date('2026-01-01T17:00:00Z')}).where(eq(products.id,product.id));
+  await obsolete.go().expect(409);
+  const pending=await dispatchNativeGoFixture(app,gateway,actor,'products.edit_draft_configuration',input);
+  const rows=()=>db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,product.id));
+  const live=async()=>(await db.select().from(products).where(eq(products.id,product.id)))[0];
+  expect(await rows()).toHaveLength(1);
+  expect((await live()).pricingFormula).toBe(originalFormula);
+  await pending.go().expect(200);
+  await pending.go().expect(200);
+  const draft=(await rows()).find(row=>row.status==='DRAFT')!;
+  expect(await rows()).toHaveLength(2);
+  expect(draft.treeJson.nodes.vinyl.choices[0].inventoryConsumption).toEqual([{materialId:material.id,quantityBasis:'area_sqft',multiplier:1}]);
+  expect(draft.treeJson.nodes.laminate.status).toBe('DELETED');
+  expect(draft.treeJson.nodes.contour.status).toBe('DELETED');
+  expect((await live()).pbv2ActiveTreeVersionId).toBe(version.id);
+  expect((await live()).pricingFormula).toBe(originalFormula);
+  const preview=await registry.readForDispatch('products.preview_draft_pricing',actor,{...caseArgs,treeVersionId:draft.id,cases:input.pricingChecks});
+  expect((preview.data as {cases:{totalCents:number}[]}).cases.map(c=>c.totalCents)).toEqual(input.pricingChecks.map(c=>c.expectedTotalCents));
+
+  const publishArgs={treeVersionId:draft.id,confirmWarnings:true};
+  try { await registry.preview('products.publish_configuration',actor,publishArgs); }
+  catch(error) {
+    const failure=error as {findings?:unknown;message?:string};
+    throw new Error("Disposable publication validation: "+failure.message+" "+JSON.stringify(failure.findings));
+  }
+  const publish=await dispatchNativeGoFixture(app,gateway,actor,'products.publish_configuration',publishArgs);
+  await publish.go().expect(200);
+  expect((await live()).pricingFormula).toBe(input.candidate.manualFormula?.expression);
+  expect((await live()).pbv2ActiveTreeVersionId).toBe(draft.id);
+  const priced=await registry.readForDispatch('products.get_pricing',actor,{productId:product.id,width:12,height:24,quantity:5,
+    expectedTreeVersionId:draft.id,optionSelectionsJson:{vinyl:{value:'silver'},finishing:{value:'yes'},width_roll:{value:'30'}}});
+  expect(priced.data).toMatchObject({linePrice:42.90});
+  const oldArgs={formJson:JSON.stringify(browserForm)};
+  const bytes=(input:unknown)=>Buffer.byteLength(JSON.stringify(input));
+  const oldCandidateBytes=input.pricingChecks.reduce((total,check)=>total+bytes({formJson:JSON.stringify({
+    ...browserForm,treeJson:draft.treeJson,width:check.width,height:check.height,quantity:check.quantity,
+    optionSelectionsJson:check.selections,pricingFormulaOverride:draft.treeJson.meta?.pricingFormula,
+  })}),0);
+  const oldRepeatedBytes=bytes(oldArgs)+oldCandidateBytes+bytes({productId:product.id,treeJson:draft.treeJson});
+  const newBytes=Buffer.byteLength(JSON.stringify(caseArgs))+Buffer.byteLength(JSON.stringify(input));
+  console.log('PRODUCT_PRICING_ARGUMENT_BYTES', {oldRepeatedBytes,newBytes,oldControlBytes:Buffer.byteLength(JSON.stringify(oldArgs)),newControlBytes:Buffer.byteLength(JSON.stringify(caseArgs))});
+  expect(newBytes).toBeLessThan(oldRepeatedBytes);
+},40000);

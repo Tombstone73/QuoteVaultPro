@@ -38,6 +38,7 @@ import { AssistantService } from '../services/assistant/assistantService';
 import { CleanAssistantOperatorDecisionProvider } from '../services/assistant/operatorDecisionProvider';
 import type { ResolvedAiProvider } from '../services/ai/aiProviderResolver';
 import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
+import { originalFormula,originalVinylConfiguration,vinylChange } from './helpers/productPricingCandidateFixture';
 import { DrizzleAssistantRepository } from '../storage/assistant.repo';
 import { tenantContext } from '../tenantContext';
 
@@ -1968,4 +1969,137 @@ test('configured-line New Chat reads both identical rows and prepares only the m
       width:'30.00',height:'18.00',quantity:2,totalPrice:'9.20',optionSelectionsJson:{selected:{sides:{value:'double'}}}});
     expect(Number((await db.select().from(s.orders).where(eq(s.orders.id,order.id)))[0].total)).toBe(27.6);
   }finally{wire.mockRestore();operatorConfig=prior;}
+},210000);
+
+
+test('ordinary Product Builder chat recovers native calculator evidence and prepares one checked draft',async()=>{
+  const registry=staffOperationsFor(app);
+  if(!registry.kindOf('products.live_configuration')){
+    const {registerProductRoutes}=await import('../routes/products.routes');
+    registerProductRoutes(app,{...guards,requireOrgOwnerAdmin:manager});
+  }
+  const [material]=await db.insert(s.materials).values({organizationId:org,name:'Synthetic roll stock',sku:'CHAT-FIXTURE-VINYL',type:'roll',costPerUnit:'1',materialForm:'roll',inventoryUnit:'square_foot',consumptionUnit:'square_foot'}).returning();
+  const [product,otherProduct]=await db.insert(s.products).values(['Cut Vinyl QA','Unrelated sign fixture'].map(name=>({
+    organizationId:org,name,description:'Synthetic fixture',pricingEngine:'pricingFormula' as const,pricingFormula:name==='Cut Vinyl QA'?originalFormula:'4.25*q',
+    primaryMaterialId:material.id,measurementMode:'dimensions_required' as const,pricingProfileKey:'default',
+  }))).returning();
+  const [active,otherTree]=await db.insert(s.pbv2TreeVersions).values([product,otherProduct].map(p=>({
+    organizationId:org,productId:p.id,status:'ACTIVE' as const,schemaVersion:2,treeJson:p.id===product.id ? originalVinylConfiguration(material.id) : {
+      schemaVersion:2,status:'ACTIVE',nodes:{},edges:[],rootNodeIds:[],meta:{pricingFormula:'4.25*q',formulaOutputMeaning:'final_price',
+        pricingV2:{base:{perSqftCents:425}}},
+    },
+  }))).returning();
+  await db.update(s.products).set({pbv2ActiveTreeVersionId:active.id}).where(eq(s.products.id,product.id));
+  await db.update(s.products).set({pbv2ActiveTreeVersionId:otherTree.id}).where(eq(s.products.id,otherProduct.id));
+  const goal="Update Cut Vinyl QA so the six regular colors are $3 per billable square foot and Silver Grey Metallic Orafol 090 is $4. Keep vinyl consumption, remove Laminate and separate Contour Cutting, and make Weeding and Taping default Yes at $0.29 per billable square foot. Allow optional 24 or 30 inch rolls at the same price. Remove the old quarter-inch allowance. Use min(ceil(w/12)*ceil(h*q/12), ceil(h/12)*ceil(w*q/12)) and a $10 minimum after finishing. Check the old $6.60 default plus the new prices, then prepare one unpublished review.";
+  const old=operatorConfig;
+  operatorConfig={...scriptedConfig,mode:'printershero_managed',source:'printershero_managed_env',
+    provider:'openai_compatible',model:'deepseek-v4-flash',endpoint:'https://api.deepseek.com/v1',apiKey:'synthetic-key'};
+  const adapter=new CleanAssistantOperatorDecisionProvider(org,undefined,{resolveProvider:async()=>operatorConfig});
+  decide=input=>adapter.decide(input);
+  const candidate=vinylChange(product.id,active.id);
+  const readPrice=(id:string,treeVersionId:string,label:string,quantity=1)=>({productId:id,treeVersionId,cases:[{label,width:12,height:12,quantity}]});
+  let phase:'partial'|'after-reads'|'bounded'='partial';
+  let step=0;
+  const sendWire=jest.spyOn(globalThis,'fetch').mockImplementation(async(endpoint,init)=>{
+    expect(String(endpoint)).toBe('https://api.deepseek.com/responses');
+    const body=JSON.parse(String(init?.body));
+    const wireInput=JSON.parse(body.input.filter((item:any)=>item.role==='user').at(-1).content);
+    const call=(id:string,name:string,args:object,status='completed')=>({
+      type:'function_call',status,call_id:id,name:body.tools.find((tool:any)=>tool.description?.startsWith(name+':'))?.name,arguments:JSON.stringify(args),
+    });
+    const native=(id:string,operation:string,args:object,status='completed')=>call(id,'application.dispatch',{operation,arguments:args},status);
+    const success=(...output:object[])=>Response.json({status:'completed',output});
+    const cutoff=(...output:object[])=>Response.json({status:'incomplete',incomplete_details:{reason:'max_output_tokens'},output});
+    const result=(id:string)=>JSON.parse(body.input.find((item:any)=>item.type==='function_call_output'&&item.call_id===id).output);
+    const cursor=step++;
+    if(phase==='partial'){
+      switch(cursor){
+        case 0:
+          expect(wireInput.goal).toBe(goal);
+          expect(wireInput.nativeOperations.map((op:any)=>op.id)).toEqual(expect.arrayContaining(['products.live_configuration','products.edit_draft_configuration','pricing.implementation_reference']));
+          return success(native('catalog','products.list_catalog',{}));
+        case 1:
+          expect(result('catalog').data).toEqual(expect.arrayContaining([expect.objectContaining({id:product.id,name:product.name})]));
+          return success(call('inspect','application.inspect',{operation:'products.edit_draft_configuration'}));
+        case 2:
+          expect(result('inspect').data.inputGuidance['candidate.pricingMatrix']).toContain('Native dimensions');
+          return success(native('reference','pricing.implementation_reference',{topic:'matrix'}));
+        case 3:
+          expect(result('reference').data.excerpts.some((entry:any)=>entry.path.includes('.test.ts')&&entry.excerpt.includes('expect('))).toBe(true);
+          return success(native('tree','products.live_configuration',{productId:product.id}));
+        case 4:
+          expect(result('tree').data.active).toMatchObject({id:active.id,inputs:expect.arrayContaining([expect.objectContaining({selectionKey:'vinyl'})])});
+          expect(result('tree').data.active).not.toHaveProperty('configuration');
+          return cutoff(native('control','products.preview_draft_pricing',readPrice(product.id,active.id,'Old default')),
+            native('ignored-review','products.edit_draft_configuration',candidate),
+            {...native('partial-call','products.preview_draft_pricing',{},'incomplete'),arguments:'{"operation":"products.preview_'});
+        default:
+          expect(cursor).toBe(5);
+          expect(wireInput.outputRecovery).toMatch(/Keep completed observations/);
+          expect(result('control').data.cases[0].totalCents).toBe(660);
+          expect(body.input.some((item:any)=>['partial-call','ignored-review'].includes(item.call_id))).toBe(false);
+          return success(native('review','products.edit_draft_configuration',candidate));
+      }
+    }
+    if(cursor===0) return success(native('existing','products.preview_draft_pricing',readPrice(otherProduct.id,otherTree.id,'Other default')));
+    if(cursor===1){
+      expect(result('existing').data.cases[0].totalCents).toBe(425);
+      return success(native('next','products.preview_draft_pricing',readPrice(otherProduct.id,otherTree.id,'Other two signs',2)));
+    }
+    if(cursor===2){
+      expect(result('next').data.cases[0].totalCents).toBe(850);
+      return cutoff({...native('unfinished','products.live_configuration',{productId:otherProduct.id},'incomplete'),arguments:'{"operation":'});
+    }
+    expect(cursor).toBe(3);
+    expect(wireInput.outputRecovery).toMatch(/remaining work/);
+    expect(wireInput.observations).toEqual(expect.arrayContaining([
+      expect.objectContaining({result:expect.objectContaining({cases:[expect.objectContaining({label:'Other default',totalCents:425})]})}),
+      expect.objectContaining({result:expect.objectContaining({cases:[expect.objectContaining({label:'Other two signs',totalCents:850})]})}),
+    ]));
+    expect(body.input.some((item:any)=>item.type==='function_call'||item.type==='function_call_output')).toBe(false);
+    if(phase==='bounded') return cutoff({...native('again','products.live_configuration',{},'incomplete'),arguments:'{'});
+    return success({type:'message',status:'completed',content:[{type:'output_text',text:'The two saved sign prices were $4.25 and $8.50.'}]});
+  });
+  try {
+    const drafts=()=>db.select().from(s.pbv2TreeVersions).where(and(eq(s.pbv2TreeVersions.productId,product.id),eq(s.pbv2TreeVersions.status,'DRAFT')));
+    if(process.env.PH_PRODUCT_DRAFT_BROWSER==='1'){
+      const listener=app.listen(0,'127.0.0.1');
+      try {
+        await new Promise<void>((resolve,reject)=>{listener.once('listening',resolve);listener.once('error',reject);});
+        const {port}=listener.address() as import('node:net').AddressInfo;
+        const {execFile}=await import('node:child_process');
+        const {promisify}=await import('node:util');
+        const {stdout}=await promisify(execFile)(process.execPath,[
+          'e2e/local-workspace-page-width/verify-chat-product-draft.mjs',String(port),actor,org,goal,
+        ],{timeout:170000});
+        console.log(stdout.trim());
+      }finally{listener.close();}
+    }else{
+      const review=await reviewed(await conversation(),goal,'products.edit_draft_configuration');
+      review.assertReload();
+      expect(review.preparedReview.details.pricingChecks.map((c:{totalCents:number})=>c.totalCents)).toEqual([1000,1000,1200,1316,1600,1716,3000,4290,4290]);
+      expect(await drafts()).toHaveLength(0);
+      await review.confirm().set(signed()).expect(200);
+      await review.confirm().set(signed()).expect(200);
+    }
+    expect(step).toBe(6);
+    expect(await drafts()).toHaveLength(1);
+    expect((await db.select().from(s.products).where(eq(s.products.id,product.id)))[0]).toMatchObject({
+      isActive:true,pbv2ActiveTreeVersionId:active.id,pricingFormula:originalFormula,
+    });
+    for(const flow of ['after-reads','bounded'] as const){
+      phase=flow;step=0;
+      const url=await conversation();
+      const turn=await request(app).post(url+'/turns').set(signed()).send({
+        context,message:'Verify two prices for the unrelated sign fixture.',clientRequestId:randomUUID(),
+      }).expect(201);
+      expect(step).toBe(4);
+      expect(turn.body.data.message.content).toMatch(flow==='bounded'?/Other default \$4\.25; Other two signs \$8\.50/:/The two saved sign prices were \$4\.25 and \$8\.50/);
+      const saved=await request(app).get(url).set(signed()).expect(200);
+      expect(saved.body.data.messages.at(-1).content).toBe(turn.body.data.message.content);
+      const executions=await db.select().from(s.aiToolExecutions).where(eq(s.aiToolExecutions.turnId,turn.body.data.turnId));
+      expect(executions.map(e=>e.toolName)).toEqual(['products.preview_draft_pricing','products.preview_draft_pricing']);
+    }
+  } finally {sendWire.mockRestore();operatorConfig=old;}
 },210000);

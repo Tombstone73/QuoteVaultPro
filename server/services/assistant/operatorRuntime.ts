@@ -191,6 +191,7 @@ export interface AssistantOperatorDecisionProvider {
     readOnly?: boolean;
     shopInstructions?: readonly ShopInstructionPromptEntry[];
     operationCatalog?: readonly { id:string; kind:'read'|'preparation'; description:string; input:string }[];
+    readOperationIds?: ReadonlySet<string>;
     priorReplyUnavailable?: boolean;
     activeAttachmentIds?: readonly string[];
     pageContext?: AssistantContextEnvelope;

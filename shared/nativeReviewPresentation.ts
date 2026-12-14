@@ -33,6 +33,32 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
   }) : [];
   let title = readable(preview?.summary) || humanize(operation);
   let summary = title.replace(/[.!?]$/, '');
+  if (operation === 'products.edit_draft_configuration' && Array.isArray(details.pricingChecks)) {
+    title = 'Save unpublished product configuration';
+    fields.push(row('Product',text(details.productName)),row('Calculator checks',text(details.pricingChecks.length)));
+    if (details.minimumChargeCents != null) fields.push(row('Minimum charge',amount(Number(details.minimumChargeCents)/100)));
+    const matrix=record(details.matrix);
+    if (matrix) fields.push(row('Pricing matrix',text(matrix.rows)+' cells'));
+    const formula=record(details.formula);
+    if (formula) fields.push(row('Manual formula',text(formula.expression)));
+    for (const change of Array.isArray(details.changes)?details.changes:[]) {
+      const item=record(change);
+      if (item) fields.push(row(text(item.field),text(item.after)));
+    }
+    for (const raw of details.pricingChecks) {
+      const item=record(raw);
+      if (!item) continue;
+      const inputs=Object.entries(record(item.selections)??{}).map(([key,value])=>humanize(key)+': '+(value===null?'blank':Array.isArray(value)?value.join(', '):text(value)||String(value)));
+      const size=item.width!=null&&item.height!=null ? text(item.width)+' × '+text(item.height)+' in · ' : '';
+      lines.push({name:text(item.label),fields:[
+        row('Configuration',size+'Qty '+text(item.quantity)+(inputs.length?' · '+inputs.join(', '):'')),
+        row('Calculator total',amount(Number(item.totalCents)/100)),
+      ]});
+    }
+    return {title,fields,lines,linesLabel:'Verified pricing checks',technical,unlinkedLines,
+      effects:['Save a separate draft. The active product stays as it is. Publication requires a separate approval.'],
+      summary:title+' for '+text(details.productName)+'. PH checked '+text(lines.length)+' prices.'};
+  }
   if (operation === 'quotes.editor_form' && Array.isArray(details.headings) && details.headings.length) {
     for (const item of details.headings) {
       const line = record(item);

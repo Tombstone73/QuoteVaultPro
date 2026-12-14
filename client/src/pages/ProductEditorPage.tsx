@@ -1092,12 +1092,16 @@ const ProductEditorPage = () => {
     if (pricingEngine === "pricingFormula") return "manual";
     return "profile";
   }, [pricingEngine]);
+  const draftMeta = (pbv2State?.treeJson as {meta?:{applyManualFormulaOnPublish?:boolean;pricingFormula?:string}} | null)?.meta;
+  const stagedPreviewFormula = requestedDraftTreeVersionId && pbv2State?.draftId === requestedDraftTreeVersionId &&
+    draftMeta?.applyManualFormulaOnPublish && !form.formState.dirtyFields.pricingFormula ? draftMeta.pricingFormula : null;
   const effectivePreviewFormula = useMemo(() => {
     if (formulaSourceMode !== "manual") return null;
+    if (stagedPreviewFormula) return stagedPreviewFormula;
     return typeof previewPricingFormula === "string" && previewPricingFormula.trim()
       ? previewPricingFormula
       : null;
-  }, [formulaSourceMode, previewPricingFormula]);
+  }, [formulaSourceMode, previewPricingFormula, stagedPreviewFormula]);
 
   const hasInvalidOptionTreeJson = Boolean((form.formState.errors as any)?.optionTreeJson);
 
@@ -1394,7 +1398,7 @@ const ProductEditorPage = () => {
             treeJson={pbv2State?.treeJson ?? form.getValues('optionTreeJson') ?? null}
             pricingV2Override={treeMeta.pricingV2}
             pricingFormulaOverride={effectivePreviewFormula}
-            manualFormulaText={typeof previewPricingFormula === "string" ? previewPricingFormula : null}
+            manualFormulaText={effectivePreviewFormula ?? (typeof previewPricingFormula === "string" ? previewPricingFormula : null)}
             pricingFormulaId={previewPricingFormulaId || null}
             formulaSourceMode={formulaSourceMode}
             pricingProfileKey={form.watch("pricingProfileKey") || null}
