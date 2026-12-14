@@ -76,6 +76,7 @@ function resolveQuotePreferencesFromOrgPreferences(preferences: unknown, organiz
   };
 }
 
+import { ORDER_IDENTIFIER_POLICIES } from '@shared/orderIntakePolicy';
 import { defineStaffProtected, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationTransaction } from '../operations';
 
 export function registerOrganizationRoutes(
@@ -272,6 +273,22 @@ export function registerOrganizationRoutes(
       if(error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Error updating organization preferences:", error);
       res.status(500).json({ message: "Failed to update preferences" });
+    }
+  });
+
+  const orderIntakePreference = z.object({ identifierPolicy: z.enum(ORDER_IDENTIFIER_POLICIES) }).strict();
+  app.patch('/api/organization/preferences/order-intake', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req, res) => {
+    const update = orderIntakePreference.safeParse(req.body);
+    if (!update.success) return res.status(400).json({ message: 'Select a valid order identifier requirement.' });
+    try {
+      const actor = staffActorFromRequest(req);
+      const result = await withOperationalEventScope(() => db.transaction(tx =>
+        organizationOps.execute(preferenceOps.update.id, actor, { changes: { orders: update.data } }, tx)));
+      res.json(nativePreferenceResult(result as object));
+    } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
+      console.error("Error updating order intake preferences:", error);
+      res.status(500).json({ message: "Failed to update order intake preferences." });
     }
   });
 

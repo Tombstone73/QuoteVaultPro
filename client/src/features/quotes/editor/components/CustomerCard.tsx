@@ -1,4 +1,5 @@
 import { OrderJobLabelField } from "./OrderDetailsFields";
+import type { OrderIdentifierIssue, OrderIdentifierPolicy } from "@shared/orderIntakePolicy";
 import { formatOrderDeadline, type OrderDeadlineState } from "@shared/orderDeadline";
 import { forwardRef, useImperativeHandle, useRef, useState, type ReactNode } from "react";
 import { WorkspaceLink as Link } from "@/contexts/WorkspaceContext";
@@ -29,7 +30,8 @@ type CustomerCardProps = {
     selectedContact?: ContactPickerContact | null;
     contacts: any[];
     jobLabel: string;
-    jobLabelError?: string;
+    identifierPolicy?: OrderIdentifierPolicy;
+    identifierIssue?: OrderIdentifierIssue | null;
     deadlineJson?: OrderDeadlineState | null;
     onDeadlineChange?: (value: OrderDeadlineState | null) => void;
     requestedDueDate: string; // YYYY-MM-DD
@@ -73,7 +75,8 @@ export const CustomerCard = forwardRef<CustomerSelectRef, CustomerCardProps>(({
     selectedContact: selectedContactFromPicker = null,
     contacts,
     jobLabel,
-    jobLabelError,
+    identifierPolicy = "label_or_po",
+    identifierIssue,
     requestedDueDate, deadlineJson, onDeadlineChange,
     poNumber = "",
     promisedDate = "",
@@ -263,10 +266,14 @@ export const CustomerCard = forwardRef<CustomerSelectRef, CustomerCardProps>(({
                         onContactResolved={onContactResolved}
                     />
                     <OrderEntryDetails fields={<>
-                            <OrderPoField id="order-po-number" value={poNumber} onChange={value => onPoNumberChange?.(value)} readOnly={readOnly} />
+                            <OrderPoField id="order-po-number" value={poNumber} onChange={value => onPoNumberChange?.(value)} readOnly={readOnly}
+                                inputProps={{ required: !readOnly && identifierPolicy === "po_required", "aria-invalid": identifierIssue?.field === "poNumber", "aria-describedby": identifierIssue?.field === "poNumber" ? fieldId("order-po-error") : undefined }}
+                                footer={identifierIssue?.field === "poNumber" && <p role="alert" id={fieldId("order-po-error")} className="text-xs text-destructive">{identifierIssue.message}</p>} />
                             <OrderJobLabelField id="order-job-label" value={jobLabel} onChange={onJobLabelChange} readOnly={readOnly}
-                                inputProps={{ required: !readOnly, "aria-invalid": Boolean(jobLabelError), "aria-describedby": jobLabelError ? fieldId("order-job-label-error") : undefined }}
-                                footer={jobLabelError && <p role="alert" id={fieldId("order-job-label-error")} className="text-xs text-destructive">{jobLabelError}</p>} />
+                                inputProps={{ required: !readOnly && identifierPolicy === "label_required", "aria-invalid": identifierIssue?.field === "label", "aria-describedby": identifierIssue?.field === "label" || (!readOnly && identifierPolicy === "label_or_po") ? fieldId("order-label-help") : undefined }}
+                                footer={identifierIssue?.field === "label"
+                                    ? <p role="alert" id={fieldId("order-label-help")} className="text-xs text-destructive">{identifierIssue.message}</p>
+                                    : !readOnly && identifierPolicy === "label_or_po" && <p id={fieldId("order-label-help")} className="text-xs text-muted-foreground">Enter a Job Label or customer PO.</p>} />
                             <OrderDueDateField id="order-due-date" value={requestedDueDate} onChange={onRequestedDueDateChange} readOnly={readOnly} deadline={deadlineJson?.accepted} onDeadlineChange={onDeadlineChange ? value=>onDeadlineChange({requested:deadlineJson?.requested??null,accepted:value}) : undefined} />
                             <div className="min-w-0 space-y-1.5">
                                 <label htmlFor={fieldId("order-promised-date")} className="text-sm font-medium">Promised date</label>

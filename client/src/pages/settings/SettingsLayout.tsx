@@ -7,6 +7,7 @@ import { Page } from "@/components/titan/Page";
 import { useAuth } from "@/hooks/useAuth";
 import { useTheme } from "@/hooks/useTheme";
 import { useOrgPreferences, type OrgPreferences } from "@/hooks/useOrgPreferences";
+import { normalizeOrderIdentifierPolicy, ORDER_IDENTIFIER_POLICIES, ORDER_IDENTIFIER_POLICY_LABELS } from "@shared/orderIntakePolicy";
 import { BILLING_INVOICE_TRIGGER_POLICIES, type BillingInvoiceTriggerPolicy } from "@shared/billingInvoicePolicy";
 import { DEFAULT_INVOICE_SEND_AUTOMATION_PREFERENCES, type InvoiceDueDateOnCustomerSend } from "@shared/invoiceSendAutomation";
 import { DEFAULT_QUICKBOOKS_PREFERENCES } from "@shared/quickBooksPreferences";
@@ -952,6 +953,8 @@ export function ProductionSettings() {
   const {
     preferences,
     updatePreferences,
+    updateOrderIdentifierPolicy,
+    isUpdatingOrderIdentifierPolicy,
     isLoading: isOrgPreferencesLoading,
     isUpdating: isOrgPreferencesUpdating,
   } = useOrgPreferences();
@@ -1150,6 +1153,7 @@ export function ProductionSettings() {
   const proofApprovalLockEnabled = preferences.proofing?.proofApprovalLockEnabled ?? false;
   const proofingPolicy = preferences.proofing?.policy ?? "automatic";
   const orderSaveRoutingMode = preferences.orders?.saveRoutingMode ?? "save_only";
+  const orderIdentifierPolicy = normalizeOrderIdentifierPolicy(preferences.orders?.identifierPolicy);
   const fulfillmentVerificationPolicy = preferences.fulfillment?.verificationPolicy ?? "packing_completes_fulfillment";
 
   const handlePrepressDefaultToggle = async (enabled: boolean) => {
@@ -1319,13 +1323,25 @@ export function ProductionSettings() {
         </ProductionSettingsSection>
 
         <ProductionSettingsSection
-          title="Order Save Routing"
-          summary={orderSaveRoutingMode === "route_eligible" ? "Save and route eligible line items" : orderSaveRoutingMode === "ask_each_time" ? "Ask on every new order" : "Save only"}
-          help="Controls the default shown on new orders. Routing always checks artwork, proof, Prepress, ownership, and tenant rules after the order is saved."
+          id="order-intake"
+          title="Order Intake"
+          summary={ORDER_IDENTIFIER_POLICY_LABELS[orderIdentifierPolicy]}
+          help="Choose what staff must provide for new orders and what happens after saving."
         >
           <div className="space-y-2 rounded-titan-lg border border-titan-border-subtle p-4">
+            <Label htmlFor="order-identifier-policy">Required order identifier</Label>
+            <Select value={orderIdentifierPolicy} onValueChange={value => updateOrderIdentifierPolicy(normalizeOrderIdentifierPolicy(value))}
+              disabled={isOrgPreferencesLoading || isOrgPreferencesUpdating || isUpdatingOrderIdentifierPolicy}>
+              <SelectTrigger id="order-identifier-policy"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {ORDER_IDENTIFIER_POLICIES.map(value => <SelectItem key={value} value={value}>{ORDER_IDENTIFIER_POLICY_LABELS[value]}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <p className="text-titan-xs text-titan-text-muted">In either-field mode, one identifier is enough and staff can enter both.</p>
+          </div>
+          <div className="space-y-2 rounded-titan-lg border border-titan-border-subtle p-4">
             <Label htmlFor="order-save-routing-mode">After saving a new order</Label>
-            <Select value={orderSaveRoutingMode} onValueChange={(value) => void handleOrderSaveRoutingModeChange(value as "save_only" | "route_eligible" | "ask_each_time")} disabled={isOrgPreferencesLoading || isOrgPreferencesUpdating}>
+            <Select value={orderSaveRoutingMode} onValueChange={(value) => void handleOrderSaveRoutingModeChange(value as "save_only" | "route_eligible" | "ask_each_time")} disabled={isOrgPreferencesLoading || isOrgPreferencesUpdating || isUpdatingOrderIdentifierPolicy}>
               <SelectTrigger id="order-save-routing-mode"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="save_only">Save only</SelectItem>

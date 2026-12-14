@@ -38,6 +38,8 @@ import { ROUTES } from "@/config/routes";
 import { useUserPreferences } from "@/hooks/useUserPreferences";
 import { useAuth } from "@/hooks/useAuth";
 import { useOrgPreferences } from "@/hooks/useOrgPreferences";
+import { useOrderIdentifierPolicy } from "@/hooks/useOrderIdentifierPolicy";
+import { checkOrderIdentifiers } from "@shared/orderIntakePolicy";
 import { useToast } from "@/hooks/use-toast";
 import { ApiRequestError, apiFetch, apiRequest, queryClient } from "@/lib/queryClient";
 import type { QuoteEmailRequest, QuoteEmailResult } from "@shared/documentEmailRecipients";
@@ -107,6 +109,8 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
     const preferredCarrier = normalizeShippingCarrier(shippingCarrier);
     const [upsPayer, setUpsPayer] = useState<UpsTransportationPayerInput>({ mode: "company" });
     const state = useQuoteEditorState({ contactOnlyOrder: createTarget === "order" });
+    const identifierPolicy = useOrderIdentifierPolicy(createTarget === "order");
+    const { issue: identifierIssue } = checkOrderIdentifiers(identifierPolicy, { label: state.jobLabel, poNumber: state.orderPoNumber });
     const workspaceQuote = state.quote as { displayNumber?: string | null; numberCore?: number | null; quoteNumber?: string | number } | undefined;
     useWorkspaceTitle(state.isNewQuote || createTarget === "order" ? undefined : workspaceNumberTitle("Quote", workspaceQuote && resolveDocumentDisplayNumber({
         displayNumber: workspaceQuote.displayNumber, numberCore: workspaceQuote.numberCore, legacyNumber: workspaceQuote.quoteNumber,
@@ -140,7 +144,7 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
         setDraftShipToData({});
     }, [state.quoteId]);
     const [createOrderSubmitting, setCreateOrderSubmitting] = useState(false);
-    const [showOrderJobLabelError, setShowOrderJobLabelError] = useState(false);
+    const [showOrderIdentifierError, setShowOrderIdentifierError] = useState(false);
     const workspaceFieldId = useWorkspaceFieldId();
     const [recoveringOrderCreate, setRecoveringOrderCreate] = useState(false);
     const [orderRouteAfterSave, setOrderRouteAfterSave] = useState<"save_only" | "route_eligible" | null>(null);
@@ -984,9 +988,9 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
     const handleCreateOrder = async () => {
         const guard = createOrderSubmitGuardRef.current;
         const recovering = !!guard.submission;
-        if (!recovering && !state.jobLabel.trim()) {
-            setShowOrderJobLabelError(true);
-            document.getElementById(workspaceFieldId("order-job-label"))?.focus();
+        if (!recovering && identifierIssue) {
+            setShowOrderIdentifierError(true);
+            document.getElementById(workspaceFieldId(identifierIssue.field === "label" ? "order-job-label" : "order-po-number"))?.focus();
             return;
         }
         const carrier = state.deliveryMethod === "ship" ? preferredCarrier : null;
@@ -1289,7 +1293,8 @@ export function QuoteEditorPage({ mode = "edit", createTarget = "quote" }: Quote
             detailInternalNotes={isQuoteDetail ? <details className="group rounded-md border border-border/60 bg-muted/20" data-testid="quote-internal-notes"><summary className="cursor-pointer px-3 py-2 text-sm font-medium">Internal Notes{state.quoteNotes.trim() ? ` · ${state.quoteNotes.trim().slice(0, 60)}` : ""}</summary><div className="border-t border-border/50 p-3"><Textarea id={workspace.fieldId("quote-job-notes")} placeholder="Visible to internal staff only" value={state.quoteNotes} onChange={e => state.handlers.setQuoteNotes(e.target.value)} readOnly={readOnly} rows={3} className="min-h-[80px]" /></div></details> : undefined}
             detailFulfillmentControl={isQuoteDetail ? <Select value={state.deliveryMethod} onValueChange={value => saveFulfillmentMethod(value as "pickup" | "ship" | "deliver")} disabled={readOnly}><SelectTrigger className="h-9 min-w-0" aria-label="Quote fulfillment method"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="pickup">Pickup</SelectItem><SelectItem value="ship">Ship</SelectItem><SelectItem value="deliver">Deliver</SelectItem></SelectContent></Select> : undefined}
             jobLabel={state.jobLabel}
-            jobLabelError={createTarget === "order" && showOrderJobLabelError && !state.jobLabel.trim() ? "Enter a Job Label before creating the order." : undefined}
+            identifierPolicy={identifierPolicy}
+            identifierIssue={createTarget === "order" && showOrderIdentifierError ? identifierIssue : null}
             requestedDueDate={state.requestedDueDate}
             deadlineJson={state.deadlineJson}
             onDeadlineChange={state.handlers.setDeadlineJson}

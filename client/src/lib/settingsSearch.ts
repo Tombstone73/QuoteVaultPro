@@ -107,6 +107,16 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     keywords: ["tax", "sales tax", "tax rate", "taxable", "exempt"],
   },
   {
+    id: "order-intake",
+    kind: "setting",
+    label: "Order Intake",
+    category: "Production & Operations",
+    description: "Set whether new orders require a Job Label or customer PO, and how orders route after saving.",
+    route: "/settings/production",
+    anchor: "order-intake",
+    keywords: ["job label", "customer PO", "PO required", "order save routing"],
+  },
+  {
     id: "proofing-policy",
     kind: "setting",
     label: "Proofing Policy",

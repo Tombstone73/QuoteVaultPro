@@ -110,6 +110,7 @@ beforeEach(() => {
 
 describe("persisted PO corrections (mock repositories, no actual orders)", () => {
   it('keeps an incomplete draft without producing a confirmable Order when Job Label is blank', async () => {
+    tables.get("organizations")![0].settings = { preferences: { orders: { identifierPolicy: 'label_required' } } };
     const input = request();
     input.lines[0].options = 'Prints 4/4';
     const result = await service.prepareFromPurchaseOrder({ ...input, label: ' \t ' });

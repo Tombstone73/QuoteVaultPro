@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { organizations } from '@shared/schema';
+import { ORDER_IDENTIFIER_POLICIES } from '@shared/orderIntakePolicy';
 import { BILLING_INVOICE_TRIGGER_POLICIES } from '@shared/billingInvoicePolicy';
 import { INVOICE_DUE_DATE_ON_CUSTOMER_SEND } from '@shared/invoiceSendAutomation';
 import { inboundEmailIntakeSettingsPatchSchema } from '@shared/inboundEmailIntakeSettings';
@@ -19,7 +20,7 @@ const fields = group({
   prepressDefaultEnabled:b, basic:group({attachQuotePdfByDefault:b, attachOrderPdfByDefault:b}),
   quotes:group({requireApproval:b, savedQuotesVisibleInPortalByDefault:b}),
   orders:group({requireDueDateForProduction:b, requireBillingAddressForProduction:b, requireShippingAddressForProduction:b, allowCompletedOrderEdits:b,
-    requireAllLineItemsDoneToComplete:b, requireLineItemsDoneToComplete:b, saveRoutingMode:z.enum(['save_only','route_eligible','ask_each_time'])}),
+    requireAllLineItemsDoneToComplete:b, requireLineItemsDoneToComplete:b, identifierPolicy:z.enum(ORDER_IDENTIFIER_POLICIES), saveRoutingMode:z.enum(['save_only','route_eligible','ask_each_time'])}),
   fileUploadNaming:group({fileUploadJobPrefixMode:z.enum(['none','numeric_only','full_job_number']),prepressFileLabelMode:z.enum(['optional','required'])}),
   production:group({materialsOverrideMode:z.enum(['prepress_only','prepress_and_production']),documentNumberDisplayMode:z.enum(['full','number_only'])}),
   proofing:group({proofApprovalLockEnabled:b,policy:z.enum(['automatic','manual_requested_only'])}),

@@ -304,6 +304,7 @@ function makeRepository(record = inboundRecord(), latestAttempt = parseAttempt()
     senderEmailMatchesCustomerContact: jest.fn(async () => false),
     senderDomainMatchesCustomerDomain: jest.fn(async () => false),
     getLatestParseAttempt: jest.fn(async () => currentAttempt),
+    getOrderIdentifierPolicy: jest.fn(async () => 'label_or_po' as const),
     listParseAttempts: jest.fn(async () => [currentAttempt, latestAttempt]),
     setLatestParseAttempt: (attempt: any) => {
       currentAttempt = attempt;
@@ -3437,8 +3438,8 @@ describe("InboundOrderService editable review draft", () => {
     const current = await service.getReviewDraft(identity);
     await expect(service.createOrderFromReviewDraft({ ...identity, draft: {
       ...current, status: 'draft', expectedSnapshotId: current.snapshotId,
-      reviewedOrderJson: { ...current.reviewedOrderJson, jobLabel: ' \t ' },
-    } })).rejects.toMatchObject({ errors: ['Job Label is required.'], reviewDraft: { status: 'draft' } });
+      reviewedOrderJson: { ...current.reviewedOrderJson, jobLabel: ' \t ', poNumber: null },
+    } })).rejects.toMatchObject({ errors: ['Enter a Job Label or customer PO.'], reviewDraft: { status: 'draft' } });
     expect(orderRepo.createOrder).not.toHaveBeenCalled();
     expect(getRecord().createdOrderId).toBeNull();
     expect((await service.getReviewDraft(identity)).reviewedOrderJson.jobLabel).toBe('');

@@ -76,6 +76,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { DocumentMetaCard } from "@/components/DocumentMetaCard";
 import { ProductOptionsPanelV2 } from "@/features/quotes/editor/components/ProductOptionsPanelV2";
+import { useOrderIdentifierPolicy } from "@/hooks/useOrderIdentifierPolicy";
 import { useInboundEmailIntakeSettings, usePullLatestInboundEmails } from "@/hooks/useInboundEmailIntakeSettings";
 import { useToast } from "@/hooks/use-toast";
 import { formatFileSize } from "@/lib/fileUtils";
@@ -7176,6 +7177,7 @@ function CleanOrderWorkstation({
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const emailReviewSettings = useInboundEmailIntakeSettings();
+  const identifierPolicy = useOrderIdentifierPolicy(Boolean(selectedRecord));
   const [productSearch, setProductSearch] = useState("");
   const [customerDialogOpen, setCustomerDialogOpen] = useState(false);
   const [newCompanyName, setNewCompanyName] = useState("");
@@ -7418,7 +7420,7 @@ function CleanOrderWorkstation({
   const reviewIssues = projectInboundReviewIssues(workingDraft, reviewInterpretation);
   const currentDraft = applyInboundReviewProjection(workingDraft, reviewInterpretation);
   const quotePurpose = form.reviewedOrderJson.intent === 'quote';
-  const orderProblems = inboundReviewDraftProblems(currentDraft, resolvedProductMeasurements, "order");
+  const orderProblems = inboundReviewDraftProblems(currentDraft, resolvedProductMeasurements, "order", identifierPolicy);
   const quoteReadinessProblems = inboundReviewDraftProblems(currentDraft, resolvedProductMeasurements, "quote");
   const currentProblems = quotePurpose ? quoteReadinessProblems : orderProblems;
   const productProblems = form.reviewedLineItemsJson.flatMap((line, index) => inboundProductConfigurationProblems(line, resolvedProductMeasurements[index], index));
@@ -7801,8 +7803,8 @@ function CleanOrderWorkstation({
           data-clean-resolution-target="po"
           data-highlighted={activeTarget === "po" ? "true" : "false"}
           >
-             <OrderPoField id="inbound-po-ref" label="PO Ref" value={form.reviewedOrderJson.poNumber ?? ""} onChange={(value) => updateOrder({ poNumber: textInputValueToNull(value) })} inputProps={{ "data-testid": "clean-po-field", "data-highlighted": activeTarget === "po" ? "true" : "false" } as React.InputHTMLAttributes<HTMLInputElement>} footer={poSource ? <CleanSourceChip target="po" source={poSource} onFocusTarget={onFocusTarget} /> : null} />
-             <CleanFieldIssues issues={fieldIssues("po")} />
+             <OrderPoField id="inbound-po-ref" label="PO Ref" value={form.reviewedOrderJson.poNumber ?? ""} onChange={(value) => updateOrder({ poNumber: textInputValueToNull(value) })} inputProps={{ required: !quotePurpose && identifierPolicy === "po_required", "aria-invalid": Boolean(fieldIssues("po").length), "aria-describedby": fieldIssues("po").length ? "inbound-po-issue" : undefined, "data-testid": "clean-po-field", "data-highlighted": activeTarget === "po" ? "true" : "false" } as React.InputHTMLAttributes<HTMLInputElement>} footer={poSource ? <CleanSourceChip target="po" source={poSource} onFocusTarget={onFocusTarget} /> : null} />
+             <CleanFieldIssues issues={fieldIssues("po")} id="inbound-po-issue" />
           </div>
           <div
             className={cn("rounded transition-shadow", cleanHighlightClass("dueDate", activeTarget))}
@@ -7822,9 +7824,10 @@ function CleanOrderWorkstation({
            </div>
            <div data-clean-resolution-target="jobLabel">
              <OrderJobLabelField id="inbound-job-label" value={form.reviewedOrderJson.jobLabel ?? ""} onChange={value => updateOrder({ jobLabel: textInputValueToNull(value) })}
-               inputProps={{ required: !quotePurpose, "aria-invalid": Boolean(jobLabelIssues.length), "aria-describedby": jobLabelIssues.length ? "inbound-job-label-issue" : undefined }}
+               inputProps={{ required: !quotePurpose && identifierPolicy === "label_required", "aria-invalid": Boolean(jobLabelIssues.length), "aria-describedby": jobLabelIssues.length ? "inbound-job-label-issue" : !quotePurpose && identifierPolicy === "label_or_po" ? "inbound-order-identifier-hint" : undefined }}
                footer={<>
                  <CleanFieldIssues issues={jobLabelIssues} id="inbound-job-label-issue" />
+                 {!quotePurpose && identifierPolicy === "label_or_po" && !jobLabelIssues.length && <p id="inbound-order-identifier-hint" className="text-xs text-muted-foreground">Enter a Job Label or customer PO.</p>}
                  {!form.reviewedOrderJson.jobLabel?.trim() && suggestedJobLabel && <Button type="button" variant="link" size="sm" className="h-auto max-w-full whitespace-normal px-0 py-0 text-left text-xs" onClick={() => updateOrder({jobLabel:suggestedJobLabel})}>Use suggested job label: {suggestedJobLabel}</Button>}
                </>} />
            </div>

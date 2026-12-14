@@ -17,7 +17,7 @@ type SharedFieldProps = {
 export function OrderJobLabelField({ id, value, onChange, readOnly = false, footer, inputProps }: SharedFieldProps) {
   const fieldId = useWorkspaceFieldId();
   return <div className="min-w-0 space-y-1.5">
-    <label htmlFor={fieldId(id)} className="text-sm font-medium">Job Label</label>
+    <label htmlFor={fieldId(id)} className="text-sm font-medium">Job Label{inputProps?.required && <span aria-hidden="true"> *</span>}</label>
     <Input {...inputProps} id={fieldId(id)} value={value} onChange={event => onChange(event.target.value)} placeholder="Job name or reference" readOnly={readOnly} maxLength={255} className="h-9 min-w-0" />
     {footer}
   </div>;
@@ -27,7 +27,7 @@ export function OrderPoField({ id, value, onChange, readOnly = false, footer, in
   const fieldId = useWorkspaceFieldId();
   id = fieldId(id);
   return <div className="min-w-0 space-y-1.5">
-    <label htmlFor={id} className="text-sm font-medium">{label}</label>
+    <label htmlFor={id} className="text-sm font-medium">{label}{inputProps?.required && <span aria-hidden="true"> *</span>}</label>
     <Input {...inputProps} id={id} value={value} onChange={(event) => onChange(event.target.value)} placeholder="Customer PO" readOnly={readOnly} className="h-9 min-w-0" />
     {footer}
   </div>;

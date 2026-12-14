@@ -16,7 +16,8 @@ import { defineStaffRead, StaffOperationError,type StaffOperationActor } from '.
 import { readNativeReview, nativeReviewAction } from '../services/assistant/execution/nativeOperationReview';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { summarizeCatalogCalculation } from '../services/pricing/catalogCalculation';
-import { normalizeOrderJobLabel, ORDER_JOB_LABEL_REQUIRED_MESSAGE } from '@shared/orderJobLabel';
+import { checkOrderIdentifiers } from '@shared/orderIntakePolicy';
+import { loadOrderIdentifierPolicy } from '../services/orders/orderIntakePolicy';
 import { readChatOrderArtwork, type ReviewedChatArtwork } from '../services/orders/chatOrderArtwork';
 
 const money = z.number().int().min(0).max(100_000_000);
@@ -64,7 +65,9 @@ const draftInput=z.object({header:entryHeader.optional(),lines:z.array(draftLine
 export const investigateOrderEntry=defineStaffRead({id:'orders.checkEntryFields',description:'Check incomplete order-entry fields. Returns missing or invalid field paths and visible configured choices; does not persist or price an order. Use orders.createConfigured for the final review.',input:draftInput,available:()=>true,authorize:()=>{},transports:[{method:'POST',path:'/api/orders/check-entry-fields'}],
   async read(actor,{header,lines}){
     const issues:{path:string;message:string}[]=[],choices:{index:number;groups:Awaited<ReturnType<typeof entryChoices>>['groups']}[]=[];
-    if(!normalizeOrderJobLabel(header?.label))issues.push({path:'header.label',message:ORDER_JOB_LABEL_REQUIRED_MESSAGE});
+    const identifierPolicy = await loadOrderIdentifierPolicy(actor.organizationId);
+    const { issue } = checkOrderIdentifiers(identifierPolicy, header);
+    if (issue) issues.push({ path: 'header.' + issue.field, message: issue.message });
     if(!header?.customerId&&!header?.contactId)issues.push({path:'header.customerId',message:'Select a customer or contact.'});
     if(header?.customerId){const [row]=await db.select({id:customers.id}).from(customers).where(and(eq(customers.organizationId,actor.organizationId),eq(customers.id,header.customerId))).limit(1);if(!row)issues.push({path:'header.customerId',message:'Customer is unavailable.'});}
     if(header?.contactId){const [row]=await db.select({customerId:customerContacts.customerId}).from(customerContacts).where(and(eq(customerContacts.organizationId,actor.organizationId),eq(customerContacts.id,header.contactId))).limit(1);if(!row||(header.customerId&&row.customerId!==header.customerId))issues.push({path:'header.contactId',message:'Contact is unavailable for this customer.'});}
@@ -77,7 +80,7 @@ export const investigateOrderEntry=defineStaffRead({id:'orders.checkEntryFields'
         const size=resolveProductMeasurement(product,tree,line.width??null,line.height??null);if(size.requiresEnteredDimensions){if(!line.width)issues.push({path:`${path}.width`,message:'Supply finished width in inches.'});if(!line.height)issues.push({path:`${path}.height`,message:'Supply finished height in inches.'});}
       }catch(e){if(!(e instanceof StaffOperationError))throw e;issues.push({path:`${path}.${e.status===404?'productId':'selections'}`,message:e.message});}
     }
-    return {issues,choices,next:issues.length?'Collect the missing fields.':'Request a fresh orders.createConfigured review; prices, artwork and policy are checked there.'};
+    return {identifierPolicy,issues,choices,next:issues.length?'Collect the missing fields.':'Request a fresh orders.createConfigured review; prices, artwork and policy are checked there.'};
   }});
 
 // Persisted conversations may predate the native review format. Do not execute, mutate,
@@ -381,10 +384,17 @@ async function disclosedComparisons(actor:StaffOperationActor,input:Entry) {
 
 export async function reconcileCustomerPrices(actor:StaffOperationActor,input:Entry,priced:Priced) {
   const chat=actor.sourceContext;
-  if(!input.header.poNumber && !input.lines.some(l=>l.poLine || l.resolution) && input.printedTotalCents==null) return;
-  if(!input.lines.every(line=>line.poLine) && (chat || input.lines.some(l=>l.poLine||l.resolution) || input.printedTotalCents!=null))
-    throw new StaffOperationError(400,'Use orders.compareCustomerPrices with each original PO line and its stated price. Record null only for an unpriced line.');
+  const hasPriceEvidence = input.printedTotalCents != null || input.lines.some(line => line.poLine || line.resolution);
+  if (!input.header.poNumber?.trim() && !hasPriceEvidence) return;
+
   const {latest,lastPrinted}=await disclosedComparisons(actor,input);
+  // A customer PO can be an identifier supplied by staff. Preserve review of
+  // actual PO documents and previously compared lines in the same conversation.
+  const artworkIds = new Set(input.lines.flatMap(line => (line.uploads ?? []).flatMap(file => 'attachmentId' in file ? [file.attachmentId] : [])));
+  const hasUnassignedDocument = Boolean(input.header.poNumber?.trim() && chat?.activeAttachmentIds.some(id => !artworkIds.has(id)));
+  if (!hasPriceEvidence && !latest.size && lastPrinted == null && !hasUnassignedDocument) return;
+  if (!input.lines.every(line => line.poLine))
+    throw new StaffOperationError(400,'Use orders.compareCustomerPrices with each original PO line and its stated price. Record null only for an unpriced line.');
   if(lastPrinted!=null && input.printedTotalCents!==lastPrinted) throw new StaffOperationError(409,'Keep the printed PO header total in the review.');
   const seen=new Set<number>();
   for(let index=0;index<priced.lines.length;index++) {

@@ -299,7 +299,7 @@ test('stored ZIP inspection and batch import preserve provenance, reject stale e
   expect((await repo.listEvents(org, id)).filter((event) => event.eventType === 'archive.extracted_file_uploaded')).toHaveLength(2);
 });
 
-test('reviewed ZIP evidence converts a fixed-size quantity line once and routes it to Prepress', async () => {
+test('reviewed ZIP evidence converts a PO-only fixed-size quantity line once and routes it to Prepress', async () => {
   await configureArchiveTestStorage();
   await db.insert(schema.stations).values({ id: randomUUID(), organizationId: org, key: 'prepress',
     name: 'Prepress', sort: 0, active: true });
@@ -355,7 +355,7 @@ test('reviewed ZIP evidence converts a fixed-size quantity line once and routes 
     status: 'draft' as const,
     reviewedCustomerJson: { ...initialized.reviewedCustomerJson, selectedCustomerId: customer.id,
       selectedCustomerSource: 'staff_selected' as const, unresolvedCustomer: false },
-    reviewedOrderJson: { ...initialized.reviewedOrderJson, intent: 'order' as const, fulfillmentType: 'pickup' as const },
+    reviewedOrderJson: { ...initialized.reviewedOrderJson, intent: 'order' as const, fulfillmentType: 'pickup' as const, jobLabel: null, poNumber: '  PO-123  ' },
     reviewedLineItemsJson: initialized.reviewedLineItemsJson.map((line) => ({ ...line, selectedProductId: product.id,
       selectedProductSource: 'staff_selected' as const, productUnresolved: false, quantity: 20, width: null, height: null,
       pbv2TreeVersionId: version.id, pricingReviewJson: { priceOverrideMode: 'override_total_after_margin' as const,
@@ -366,8 +366,10 @@ test('reviewed ZIP evidence converts a fixed-size quantity line once and routes 
     warningsJson: initialized.warningsJson, unsupportedRequestsJson: initialized.unsupportedRequestsJson,
     reviewNotes: 'Synthetic QA conversion',
   });
-  const result = await service.createOrderFromReviewDraft({ ...identity(), actorUserId: user, draft: readyInput });
+  const converted = await request(app).post(`/api/inbound-orders/${id}/create-order`).send(readyInput).expect(200);
+  const result = converted.body.data;
   const order = await new OrdersRepository(db).getOrderById(org, result.orderId);
+  expect(order).toMatchObject({ label: null, poNumber: 'PO-123' });
   expect(order?.lineItems).toHaveLength(1);
   expect(order?.lineItems[0]).toMatchObject({ productId: product.id, quantity: 20,
     workflowState: 'ready_for_prepress', requiresPrepress: true });
@@ -1487,8 +1489,9 @@ test('a ready draft reopens, persists the corrected Job Label, and rejects a sta
   expect(Number(readback?.lineItems[0].totalPrice)).toBe(165);
   expect(Number(readback?.lineItems[0].width)).toBe(24); expect(Number(readback?.lineItems[0].height)).toBe(18);
 
-  // Simulate an Order persisted before the create-time Job Label requirement.
-  await db.update(schema.orders).set({ label: null }).where(and(eq(schema.orders.organizationId, org), eq(schema.orders.id, orderId)));
+  // Older Orders can still be edited after the tenant tightens its intake rule.
+  await db.update(schema.organizations).set({ settings: { preferences: { orders: { identifierPolicy: 'po_required' } } } }).where(eq(schema.organizations.id, org));
+  await db.update(schema.orders).set({ label: null, poNumber: null }).where(and(eq(schema.orders.organizationId, org), eq(schema.orders.id, orderId)));
   expect(await orders.getOrderById(org, orderId)).toMatchObject({ id: orderId, label: null, priority: 'normal' });
   const { canonicalOrderOperations } = await import('../services/orders/canonicalOrderOperations');
   const updated = await canonicalOrderOperations.updateEditableHeader({

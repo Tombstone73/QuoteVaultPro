@@ -3,7 +3,8 @@ import { inboundAttachmentRoleToClassification } from "./inboundAttachmentClassi
 import { resolveProductionSides } from "./productionHydration";
 import { hasUsableInboundLinePrice } from "./inboundOrderPricing";
 import { getMissingInboundPbv2RequiredOptions } from "./inboundOrderPbv2Options";
-import { normalizeOrderJobLabel, ORDER_JOB_LABEL_REQUIRED_MESSAGE } from "./orderJobLabel";
+import { normalizeOrderJobLabel } from "./orderJobLabel";
+import { checkOrderIdentifiers, DEFAULT_ORDER_IDENTIFIER_POLICY, type OrderIdentifierPolicy } from "./orderIntakePolicy";
 type Draft = InboundOrderReviewDraftPayload | InboundOrderReviewDraftDto;
 type Decision = Draft["missingDecisionsJson"][number];
 export type InboundProductConfiguration = InboundOrderProductOptionsResponse["data"];
@@ -32,7 +33,7 @@ export function isInboundOptionsDecision(decision: Pick<Decision, "field" | "lab
   return inboundDecisionTarget(decision) === "product-options"
     && /required|missing|not selected|unselected|incomplete/i.test(`${decision.field} ${decision.label} ${decision.reason}`);
 }
-export type InboundReadinessTarget = "jobLabel" | "customer" | "product" | "quantity" | "dimensions" | "artwork" | "dueDate" | "fulfillment" | "pricing" | "product-options" | "review";
+export type InboundReadinessTarget = "jobLabel" | "po" | "customer" | "product" | "quantity" | "dimensions" | "artwork" | "dueDate" | "fulfillment" | "pricing" | "product-options" | "review";
 export type InboundReadinessProblem = { label: string; target: InboundReadinessTarget; lineIndex: number | null; fieldPath?: string };
 function inboundDecisionReadinessTarget(decision: Pick<Decision, "field" | "label" | "reason">): InboundReadinessTarget {
   if (isInboundEvidenceDecision(decision)) return "review";
@@ -186,12 +187,15 @@ export function artworkIsRequiredForOrder(payload: InboundOrderReviewDraftPayloa
     && payload.reviewedArtworkJson.status !== "not_required";
 }
 
-export function inboundReviewDraftProblems(draft: Draft, configurations?: readonly (InboundProductConfiguration | null)[], purpose: 'order' | 'quote' = 'order'): InboundReadinessProblem[] {
+export function inboundReviewDraftProblems(draft: Draft, configurations?: readonly (InboundProductConfiguration | null)[], purpose: 'order' | 'quote' = 'order', policy: OrderIdentifierPolicy = DEFAULT_ORDER_IDENTIFIER_POLICY): InboundReadinessProblem[] {
   const errors: InboundReadinessProblem[] = [];
   const add = (label: string, target: InboundReadinessTarget, lineIndex: number | null = null, fieldPath?: string) => errors.push({ label, target, lineIndex, ...(fieldPath ? { fieldPath } : {}) });
   if (purpose === 'order' && draft.reviewedOrderJson.intent === 'quote') add('This is a Quote request. Create a Draft Quote, or deliberately change Prepare as to Order after confirming the customer is ordering.', 'review');
-  if (purpose === 'order' && draft.reviewedOrderJson.intent !== 'quote' && !normalizeOrderJobLabel(draft.reviewedOrderJson.jobLabel)) {
-    add(ORDER_JOB_LABEL_REQUIRED_MESSAGE, 'jobLabel', null, 'reviewedOrderJson.jobLabel');
+  if (purpose === 'order' && draft.reviewedOrderJson.intent !== 'quote') {
+    const { jobLabel, poNumber } = draft.reviewedOrderJson;
+    const { issue } = checkOrderIdentifiers(policy, { label: jobLabel, poNumber });
+    if (issue) add(issue.message, issue.field === 'poNumber' ? 'po' : 'jobLabel', null,
+      issue.field === 'poNumber' ? 'reviewedOrderJson.poNumber' : 'reviewedOrderJson.jobLabel');
   }
   const customer = draft.reviewedCustomerJson;
   if (!customer.selectedCustomerId && customer.selectedCustomerSource !== "staff_selected" && (customer.buyerMatch?.candidates.length ?? 0) > 1) {
@@ -267,8 +271,8 @@ export function inboundReviewDraftProblems(draft: Draft, configurations?: readon
   return errors;
 }
 
-export function validateInboundReviewDraft(draft: Draft, configurations?: readonly (InboundProductConfiguration | null)[]): string[] {
-  return Array.from(new Set(inboundReviewDraftProblems(draft, configurations).map(problem => problem.label)));
+export function validateInboundReviewDraft(draft: Draft, configurations?: readonly (InboundProductConfiguration | null)[], policy?: OrderIdentifierPolicy): string[] {
+  return Array.from(new Set(inboundReviewDraftProblems(draft, configurations, 'order', policy).map(problem => problem.label)));
 }
 
 

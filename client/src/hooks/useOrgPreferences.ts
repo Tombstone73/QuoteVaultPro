@@ -9,6 +9,9 @@ import type { QuickBooksSyncPolicy } from "@shared/quickBooksPreferences";
 import type { ProductionDocumentNumberDisplayMode } from "@shared/documentNumbering";
 import type { BillingInvoiceTriggerPolicy } from "@shared/billingInvoicePolicy";
 import type { InboundEmailIntakeSettings } from "@shared/inboundEmailIntakeSettings";
+import type { OrderIdentifierPolicy } from "@shared/orderIntakePolicy";
+import { orderIntakePolicyKey } from "./useOrderIdentifierPolicy";
+import { apiFetch } from "@/lib/queryClient";
 import type { InvoiceSendAutomationPreferences } from "@shared/invoiceSendAutomation";
 
 export interface OrgPreferences {
@@ -42,6 +45,7 @@ export interface OrgPreferences {
     allowCompletedOrderEdits?: boolean;
     requireAllLineItemsDoneToComplete?: boolean;
     requireLineItemsDoneToComplete?: boolean;
+    identifierPolicy?: OrderIdentifierPolicy;
     saveRoutingMode?: "save_only" | "route_eligible" | "ask_each_time";
   };
   inventoryPolicy?: {
@@ -205,8 +209,29 @@ export function useOrgPreferences() {
     onError: (error: Error) => toast({ title: "Failed to update File Prefix Tools", description: error.message, variant: "destructive" }),
   });
 
+  const orderIdentifierMutation = useMutation({
+    mutationFn: async (identifierPolicy: OrderIdentifierPolicy) => {
+      const response = await apiFetch("/api/organization/preferences/order-intake", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifierPolicy }),
+      });
+      if (!response.ok) throw new Error("Could not update the order identifier requirement.");
+    },
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["/api/organization/preferences"] }),
+        queryClient.invalidateQueries({ queryKey: [orderIntakePolicyKey] }),
+      ]);
+      toast({ title: "Order intake updated" });
+    },
+    onError: (error: Error) => toast({ title: "Failed to update order intake", description: error.message, variant: "destructive" }),
+  });
+
   return {
     preferences: preferences || {},
+    updateOrderIdentifierPolicy: orderIdentifierMutation.mutate,
+    isUpdatingOrderIdentifierPolicy: orderIdentifierMutation.isPending,
     isLoading,
     updatePreferences: mutation.mutateAsync,
     isUpdating: mutation.isPending,

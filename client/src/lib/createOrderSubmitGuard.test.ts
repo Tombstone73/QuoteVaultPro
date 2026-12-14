@@ -66,6 +66,8 @@ describe("create order submit guard", () => {
     expect(beginCreateOrderSubmit(state, () => "edited-new-attempt")).toBe("edited-new-attempt");
     expect(isDefiniteFirstOrderRejection(409, "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD")).toBe(false);
     expect(isDefiniteFirstOrderRejection(400, "ORDER_JOB_LABEL_REQUIRED")).toBe(true);
+    expect(isDefiniteFirstOrderRejection(400, "ORDER_IDENTIFIER_REQUIRED")).toBe(true);
+    expect(isDefiniteFirstOrderRejection(400, "ORDER_CUSTOMER_PO_REQUIRED")).toBe(true);
     expect(isDefiniteFirstOrderRejection(409, "ORDER_CREATE_RESULT_REMOVED")).toBe(false);
     expect(isDefiniteFirstOrderRejection(500, "ORDER_CREATE_FAILED")).toBe(false);
   });
