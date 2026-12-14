@@ -100,6 +100,7 @@ export async function getDailyProductionReport(organizationId: string): Promise<
         dueDate: orders.dueDate,
         shippingMethod: orders.shippingMethod,
         status: orders.status,
+        state: orders.state,
         statusPillId: orders.statusPillId,
         statusPillValue: orders.statusPillValue,
         statusPillName: orderStatusPills.name,

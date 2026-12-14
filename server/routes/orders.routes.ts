@@ -5,7 +5,7 @@ import { lockOrderProductionOverrideLines, productionOverrideRetryError, product
 import { FulfillmentService } from "../services/fulfillment/service";
 import { projectOrderShipmentTracking } from "../services/shipmentTrackingService";
 import { OrderDeadlineValidationError } from "../services/orderDeadlineService";
-import { orderDeadlineStateSchema } from "@shared/orderDeadline";
+import { dateOnlyDeadline, deadlineCalendarDate, orderDeadlineSchema, orderDeadlineStateSchema } from "@shared/orderDeadline";
 import { canonicalPrepressOperations } from "../services/canonicalPrepressOperations";
 import { orderWorkflowVersions, orderWorkflowStatuses, orderWorkflowTransitions } from '@shared/schema';
 import { workflowStatusPillMappings } from '@shared/schema';
@@ -3055,6 +3055,18 @@ export async function registerOrderRoutes(
             const userId = getUserId(req.user);
             if (!userId) return res.status(401).json({ message: "User not authenticated" });
             const userRole = String(req.actorOrgRole ?? req.orgRole ?? '').toLowerCase();
+            const acceptedDeadline = Object.hasOwn(req.body, "acceptedDeadline")
+                ? orderDeadlineSchema.nullable().parse(req.body.acceptedDeadline)
+                : undefined;
+            if (acceptedDeadline !== undefined) {
+                if (Object.keys(req.body).length !== 1) {
+                    return res.status(400).json({ message: "Save the production due date separately from other order fields." });
+                }
+                if (!staffActorFromRequest(req).permissions.includes('assistant.orders.update_editable')) {
+                    return res.status(403).json({ message: "You do not have permission to edit order dates." });
+                }
+                delete req.body.acceptedDeadline;
+            }
 
             const rawUpsPayer = req.body.upsPayer;
             delete req.body.upsPayer;
@@ -3219,7 +3231,7 @@ export async function registerOrderRoutes(
 
             // Get old values for audit
             updateStage = "load_audit_baseline";
-            const oldOrder = await storage.getOrderById(organizationId, req.params.id);
+            let oldOrder = await storage.getOrderById(organizationId, req.params.id);
 
             // Determine if we need to refresh snapshots
             const customerChanged = req.body.customerId !== undefined && req.body.customerId !== oldOrder?.customerId;
@@ -3257,7 +3269,7 @@ export async function registerOrderRoutes(
             delete req.body.creditOverride;
             delete req.body.creditOverrideReason;
             updateStage = "update_editable_header";
-            const order = await canonicalOrderOperations.updateEditableHeader({
+            const header = {
                 organizationId,
                 actorUserId: userId,
                 actorOrgRole: userRole,
@@ -3266,10 +3278,23 @@ export async function registerOrderRoutes(
                 orderId: req.params.id,
                 upsPayer,
                 allowNonNew: true, // route already enforces its terminal-edit policy
-                changes: {
-                ...mergeOrderHeaderWithCustomerSnapshot(updateDataWithCustomer, snapshotData),
-                },
-            });
+                changes: mergeOrderHeaderWithCustomerSnapshot(updateDataWithCustomer, snapshotData),
+            };
+            const order = acceptedDeadline === undefined
+                ? await canonicalOrderOperations.updateEditableHeader(header)
+                : await withOperationalEventScope(() => db.transaction(async tx => {
+                    // Preserve the currently saved request, including legacy dates, under the same lock as the write.
+                    const [saved] = await tx.select({
+                        deadlineJson: orders.deadlineJson, requestedDueDate: orders.requestedDueDate, dueDate: orders.dueDate,
+                    }).from(orders).where(and(eq(orders.id, header.orderId), eq(orders.organizationId, organizationId))).for('update');
+                    if (!saved) throw new StaffOperationError(404, 'Order not found');
+                    const legacyRequested = deadlineCalendarDate(saved.requestedDueDate);
+                    const requested = saved.deadlineJson?.requested ?? (legacyRequested ? dateOnlyDeadline(legacyRequested) : null);
+                    if (oldOrder) oldOrder = { ...oldOrder, dueDate: saved.dueDate };
+                    return canonicalOrderOperations.updateEditableHeader({
+                        ...header, changes: { deadlineJson: { requested, accepted: acceptedDeadline } },
+                    }, tx);
+                }), { origin: 'staff' });
 
             // If per-order billing policy changed, recompute readiness and return refreshed order.
             if (req.body.billingReadyPolicy !== undefined) {

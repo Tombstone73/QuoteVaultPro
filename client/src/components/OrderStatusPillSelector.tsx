@@ -11,7 +11,7 @@ import type { OrderState } from '@/hooks/useOrderState';
 import { Loader2 } from 'lucide-react';
 import { buildOrderStatusPillChoices, resolveOrderStatusPillId } from '@/lib/orderStatusPills';
 import { cn } from '@/lib/utils';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { isManualOrderComplete } from '@shared/openOrderBadgePolicy';
 
 interface OrderStatusPillSelectorProps {
@@ -23,6 +23,9 @@ interface OrderStatusPillSelectorProps {
   displayLabel?: string | null;
   className?: string;
   compactCompletionWarning?: boolean;
+  onSaved?: () => void;
+  ariaLabel?: string;
+  fallback?: ReactNode;
 }
 
 export function OrderStatusPillSelector({
@@ -34,6 +37,9 @@ export function OrderStatusPillSelector({
   displayLabel,
   className = '',
   compactCompletionWarning = false,
+  onSaved,
+  ariaLabel = "Order status",
+  fallback,
 }: OrderStatusPillSelectorProps) {
   const { data: pills, isLoading } = useOrderStatusPills();
   const assignPill = useAssignOrderStatusPill(orderId);
@@ -75,6 +81,7 @@ export function OrderStatusPillSelector({
     );
   }
 
+  if (fallback !== undefined && !pills?.length) return <>{fallback}</>;
   if (displayLabel && (isLoading || !pills?.length)) return <OrderStatusBadge status={displayLabel} className={className} />;
 
   if (isLoading) {
@@ -102,6 +109,7 @@ export function OrderStatusPillSelector({
             setPendingSelection((current) => current?.pillId === value
               ? { ...current, pillId: confirmedPillId, confirmed: true }
               : current);
+            onSaved?.();
           },
           onError: () => {
             setPendingSelection((current) => current?.pillId === value ? null : current);
@@ -110,7 +118,7 @@ export function OrderStatusPillSelector({
       }}
       disabled={disabled || assignPill.isPending}
     >
-      <SelectTrigger className={cn('w-[200px]', className)} aria-label="Order status">
+      <SelectTrigger className={cn('w-[200px]', className)} aria-label={ariaLabel}>
         <SelectValue placeholder="Select status">
           {displayLabel ? <OrderStatusBadge status={displayLabel} /> : displayedPill && (
             <div className="flex items-center gap-2">

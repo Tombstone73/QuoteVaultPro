@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, expect, test } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
+import express from 'express';
+import supertest from 'supertest';
 import { db, pool } from '../db';
 import { organizations, users, customers, products, orders } from '@shared/schema';
 import { dateOnlyDeadline, type OrderDeadline, type OrderDeadlineState } from '@shared/orderDeadline';
@@ -82,3 +84,50 @@ test('PostgreSQL forbids a fake timestamp for EOD', async () => {
     await expect(db.execute(sql `update orders set deadline_json=${JSON.stringify(state({ ...request('eod'), instant: '2026-11-11T04:59:59Z' }))}::jsonb where id=${created.id}`)).rejects.toThrow();
     expect((await db.select().from(orders).where(eq(orders.id, created.id)))[0].deadlineJson).toEqual(created.deadlineJson);
 });
+
+test('the report deadline edit saves only the accepted due date through the native order route', async () => {
+    const created = await create(state(request('eod'), false));
+    await repo.updateOrder(org, created.id, { promisedDate: '2026-12-21' });
+    const baseline = await repo.getOrderById(org, created.id);
+    const app = express();
+    app.use(express.json());
+    const fixtureIdentity: express.RequestHandler = (req, _res, next) => {
+        Object.assign(req, {
+            organizationId: req.get('x-other-tenant') ? 'unrelated-tenant' : org,
+            orgRole: req.get('x-view-only') ? 'member' : 'manager',
+            user: { id: actor },
+        });
+        next();
+    };
+    const { registerOrderRoutes } = await import('../routes/orders.routes');
+    const { registerDailyProductionReportRoutes } = await import('../routes/dailyProductionReport.routes');
+    const guards = { isAuthenticated: fixtureIdentity, tenantContext: fixtureIdentity };
+    await registerOrderRoutes(app, { ...guards, isAdmin: fixtureIdentity, isAdminOrOwner: fixtureIdentity });
+    registerDailyProductionReportRoutes(app, guards);
+    const api = supertest(app);
+    const url = '/api/orders/' + created.id;
+    const acceptedDeadline = dateOnlyDeadline('2026-12-18');
+
+    expect((await api.get('/api/reports/daily-production').expect(200)).body.canEditOrderFields).toBe(true);
+    expect((await api.get('/api/reports/daily-production').set('x-view-only', '1').expect(200)).body.canEditOrderFields).toBe(false);
+    await api.patch(url).set('x-view-only', '1').send({ acceptedDeadline }).expect(403);
+    await api.patch(url).set('x-other-tenant', '1').send({ acceptedDeadline }).expect(404);
+    await api.patch(url).send({ acceptedDeadline, promisedDate: '2026-12-19' }).expect(400);
+    expect((await repo.getOrderById(org, created.id))?.dueDate).toBeNull();
+
+    const advancedRequest = dateOnlyDeadline('2026-12-20', 'Revised customer request');
+    await repo.updateOrder(org, created.id, { deadlineJson: { requested: advancedRequest, accepted: null } });
+    const savedRequest = (await repo.getOrderById(org, created.id))?.deadlineJson?.requested;
+    await api.patch(url).send({ acceptedDeadline }).expect(200);
+    const saved = await repo.getOrderById(org, created.id);
+    expect(saved?.dueDate?.slice(0, 10)).toBe('2026-12-18');
+    expect(saved?.deadlineJson).toMatchObject({ requested: savedRequest, accepted: { date: '2026-12-18' } });
+    expect(saved?.requestedDueDate?.slice(0, 10)).toBe('2026-12-20');
+    expect(saved?.promisedDate).toBe(baseline?.promisedDate);
+
+    await api.patch(url).send({ acceptedDeadline: null }).expect(200);
+    const cleared = await repo.getOrderById(org, created.id);
+    expect(cleared?.dueDate).toBeNull();
+    expect(cleared?.deadlineJson).toEqual({ requested: saved?.deadlineJson?.requested, accepted: null });
+    expect(cleared?.promisedDate).toBe(baseline?.promisedDate);
+}, 120_000);
