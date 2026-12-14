@@ -33,8 +33,8 @@ const linesFor = (kind: "quote" | "order", oversized = false): WrapLine[] =>
     laminate: oversized ? { id: "gloss", label: "Gloss" } : laminate,
     rotationLocked: oversized,
   }));
-// Representative six-copy case, plus two comparison lines that testers select separately.
-const rotationLines: WrapLine[] = [[49,60],[49,55],[49,62],[55,16],[49,51.5],[49,51],[55,16],[55,55]]
+// Representative six-copy case, plus comparison lines that testers select separately.
+const rotationLines: WrapLine[] = [[49,60],[49,55],[49,62],[55,16],[49,51.5],[49,51],[55,16],[55,55],[55,18]]
   .map(([widthIn,heightIn], index) => ({
     id: "21024000-0000-4000-8000-4" + String(index + 1).padStart(11, "0"),
     number: index + 1, label: "Wrap " + (index + 1), quantity: 1, widthIn, heightIn,
@@ -55,9 +55,12 @@ window.fetch = async (input, init) => {
       .filter(line => !parsed.lineIds || parsed.lineIds.includes(line.id));
     const settings = { ...base, ...(oversized || rotation ? { spacingIn: rotation ? null : 0.25, maxPanelLengthIn: null, allowRotation: false } : {}),
       ...parsed.assumptions };
+    const overrides = new Map(parsed.rotationOverrides?.map(({ lineId, rotation }) => [lineId, rotation]));
+    const previewLines = lines.map(line => ({ ...line, rotationOverride: overrides.get(line.id) }));
     const result = parsed.lineIds && settings.usableWidthIn != null
-      ? calculateWrapNest(lines, { ...settings, usableWidthIn: settings.usableWidthIn }, parsed.tilePlans) : null;
-    return Response.json({ success: true, data: { label: (parsed.kind === "quote" ? "Quote" : "Order") + " #21224 synthetic", lines, assumptions: settings, result } });
+      ? calculateWrapNest(previewLines, { ...settings, usableWidthIn: settings.usableWidthIn }, parsed.tilePlans) : null;
+    return Response.json({ success: true, data: { label: (parsed.kind === "quote" ? "Quote" : "Order") + " #21224 synthetic",
+      lines, assumptions: settings, result, supportsLineRotationOverrides: true } });
   }
   if (url.pathname === "/api/ai/shop-instructions") {
     if (init?.method === "POST") {

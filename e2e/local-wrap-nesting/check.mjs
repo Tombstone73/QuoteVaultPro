@@ -103,20 +103,26 @@ try {
   await rotationPage.getByRole("button", { name: "Recalculate wrap footage" }).click();
   const rotationDialog = rotationPage.getByRole("dialog");
   const rotationLine = number => rotationDialog.getByRole("checkbox", { name: new RegExp("^" + number + "\\. Wrap ") });
-  const rotationToggle = rotationDialog.getByLabel("Allow 90° rotation on unlocked lines");
+  const rotationToggle = rotationDialog.getByLabel("Allow 90° rotation for lines using their default");
+  const rotationChoice = number => rotationDialog.getByRole("combobox", { name: "Rotation for line " + number });
+  const defaultRotation = number => rotationChoice(number).getByRole("option", { name: /^Use default/ });
   const rotationNest = rotationDialog.getByRole("button", { name: "Calculate nest" });
   const skippedRotation = rotationDialog.getByRole("list", { name: "Skipped copies" });
 
   await rotationLine(7).uncheck();
   await rotationLine(8).uncheck();
+  await rotationLine(9).uncheck();
   await expect(rotationToggle).not.toBeChecked();
+  await expect(defaultRotation(4)).toHaveText("Use default · rotation off");
+  await expect(rotationChoice(9)).toBeDisabled();
   await rotationNest.click();
   await expect(rotationDialog.getByText("5 of 6")).toBeVisible();
   await expect(rotationDialog.getByText("23.292 ft (279.5 in)")).toBeVisible();
-  await expect(skippedRotation).toContainText("4.1 · 55 × 16 in on 50 in usable media. Rotation is off.");
+  await expect(skippedRotation).toContainText("4.1 · 55 × 16 in on 50 in usable media. Rotation is off for this line.");
   await expect(rotationDialog.getByRole("button", { name: "Tile to fit line 4" })).toBeVisible();
 
-  await rotationToggle.check();
+  await rotationChoice(4).selectOption({ label: "Allow 90° rotation" });
+  await expect(rotationToggle).not.toBeChecked();
   await expect(rotationDialog.getByRole("button", { name: "Tile to fit line 4" })).toHaveCount(0);
   await rotationNest.click();
   await expect(rotationDialog.getByText("6 of 6")).toBeVisible();
@@ -125,14 +131,42 @@ try {
   await rotationDialog.getByText("Inspect pieces (6)", { exact: true }).press("Enter");
   await expect(rotationDialog.getByRole("button", { name: "Line 4, copy 1 · 16 × 55 in · rotated 90°" })).toBeVisible();
 
-  for (const line of [1, 2, 3, 4, 5, 6]) await rotationLine(line).uncheck();
+  await rotationToggle.check();
+  await rotationLine(9).check();
+  await rotationChoice(4).selectOption({ label: "Keep roll direction" });
+  await expect(defaultRotation(4)).toHaveText("Use default · rotation allowed");
+  await expect(rotationDialog.getByRole("button", { name: "Tile to fit line 4" })).toBeVisible();
+  await rotationNest.click();
+  await expect(rotationDialog.getByText("6 of 7")).toBeVisible();
+  await expect(skippedRotation).toContainText("4.1 · 55 × 16 in on 50 in usable media. This line is set to Keep roll direction.");
+  await rotationDialog.getByText("Inspect pieces (6)", { exact: true }).press("Enter");
+  await expect(rotationDialog.getByRole("button", { name: "Line 9, copy 1 · 18 × 55 in · rotated 90°" })).toBeVisible();
+
+  await rotationChoice(4).selectOption("default");
+  await expect(rotationDialog.getByRole("button", { name: "Tile to fit line 4" })).toHaveCount(0);
+  await rotationNest.click();
+  await expect(rotationDialog.getByText("7 of 7")).toBeVisible();
+  await expect(skippedRotation).toHaveCount(0);
+
+  for (const line of [1, 2, 3, 4, 5, 6, 9]) await rotationLine(line).uncheck();
   await rotationLine(7).check();
   await rotationLine(8).check();
   await rotationNest.click();
-  await expect(skippedRotation).toContainText("7.1 · 55 × 16 in on 50 in usable media. The saved line choice keeps the artwork orientation.");
+  await expect(skippedRotation).toContainText("7.1 · 55 × 16 in on 50 in usable media. The saved line preference keeps the artwork orientation by default.");
+  await expect(defaultRotation(7)).toHaveText("Use default · rotation off");
   await expect(skippedRotation).toContainText("8.1 · 55 × 55 in on 50 in usable media. Neither orientation fits");
   await expect(rotationDialog.getByRole("button", { name: "Tile to fit line 8" })).toBeVisible();
-  console.log("Six-copy fixture: rotation off 5/6, 279.5 in; on 6/6, 334.5 in, no tiles. Preserved explicit lock and tiling for a 55 × 55 in piece.");
+  await rotationChoice(7).selectOption("allow");
+  await rotationNest.click();
+  await expect(rotationDialog.getByText("1 of 2")).toBeVisible();
+  await expect(skippedRotation.getByRole("listitem")).toHaveCount(1);
+  await expect(skippedRotation).toContainText("8.1");
+
+  await rotationDialog.press("Escape");
+  await rotationPage.getByRole("button", { name: "Recalculate wrap footage" }).click();
+  await expect(rotationChoice(7)).toHaveValue("default");
+  await expect(rotationToggle).not.toBeChecked();
+  console.log("Six-copy fixture: rotation off 5/6, 279.5 in; per-line Allow 6/6, 334.5 in, no tiles. Keep fixed line 4 while line 9 turned; Use default restored 7/7. Saved preferences returned after reopening.");
   await rotationPage.close();
 
   const bulkPage = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: "block" });
@@ -154,7 +188,7 @@ try {
   await bulk.getByLabel("Trail allowance per panel (in)").fill("2");
   await bulk.getByLabel("Billing increment (in)").fill("12");
   await bulk.getByLabel("Round billable footage").selectOption("run");
-  await expect(bulk.getByLabel("Allow 90° rotation on unlocked lines")).not.toBeChecked();
+  await expect(bulk.getByLabel("Allow 90° rotation for lines using their default")).not.toBeChecked();
   await expect(tileAll).toBeDisabled();
   await expect(shared.getByText("3 selected oversized lines")).toBeVisible();
   await sharedOverlap.fill("1");
@@ -257,6 +291,8 @@ try {
   await editor(3).getByRole("button", { name: "Keep this overlap" }).click();
   await expect(editor(3).getByRole("button", { name: "Use shared overlap" })).toBeVisible();
   await seam(3).fill("50");
+  await bulk.getByRole("combobox", { name: "Rotation for line 3" }).selectOption("allow");
+  await expect(seam(3)).toHaveValue("50");
   await sharedOverlap.fill("2");
   await expect(bulk.getByText("12 of 12")).toHaveCount(0);
   await expect(overlap(3)).toHaveValue("0");

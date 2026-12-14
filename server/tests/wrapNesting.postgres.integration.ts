@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import * as schema from "@shared/schema";
-import { wrapPreviewPath, type WrapPreview } from "@shared/wrapNesting";
+import { wrapPreviewPath, type WrapPreview, type WrapPreviewInput } from "@shared/wrapNesting";
 import { db, pool } from "../db";
 import { staffOperationsFor } from "../operations";
 import { registerWrapNestingRoutes } from "../operations/wrapNesting";
@@ -121,7 +121,7 @@ test("saved quote, saved order and ordinary chat use one native wrap preview", a
   expect(unchanged).toMatchObject({ width: "73.00", height: "59.00", quantity: 2, totalPrice: "25.00" });
 });
 
-test("saved pricing defaults can turn in the preview while explicit and unverified orientation locks are preserved", async () => {
+test("per-line rotation overrides respect selection and leave saved defaults and preferences intact", async () => {
   const [buyer] = await db.insert(schema.customers).values({ organizationId: org, companyName: "Rotation fixture" }).returning();
   const [product] = await db.insert(schema.products).values({ organizationId: org, name: "Rotation fixture",
     description: "Roll", materialType: "roll", pricingProfileConfig: { allowRotation: false } }).returning();
@@ -140,9 +140,9 @@ test("saved pricing defaults can turn in the preview while explicit and unverifi
     pbv2SnapshotJson: pricing ? { pbv2PricingSnapshot: pricing } : null,
   }))).returning();
   const input = { kind: "order", recordId: order.id };
-  async function preview(allowRotation?: boolean): Promise<WrapPreview> {
+  async function preview(allowRotation?: boolean, rotationOverrides?: WrapPreviewInput["rotationOverrides"]): Promise<WrapPreview> {
     const response = await request(app).post(wrapPreviewPath).set(headers()).send({
-      ...input, lineIds: lines.map(line => line.id), assumptions: { usableWidthIn: 50, allowRotation },
+      ...input, lineIds: lines.map(line => line.id), assumptions: { usableWidthIn: 50, allowRotation }, rotationOverrides,
     }).expect(200);
     return response.body.data;
   }
@@ -160,6 +160,26 @@ test("saved pricing defaults can turn in the preview while explicit and unverifi
     { lineId: lines[2].id, reason: "width" },
     { lineId: lines[3].id, reason: "width" },
   ]);
+  expect(off.supportsLineRotationOverrides).toBe(true);
+  const lineAllow = await preview(false, [lines[0], lines[2], lines[3]].map(line => ({ lineId: line.id, rotation: "allow" })));
+  expect(lineAllow.result?.runs.flatMap(run => run.panels.flatMap(panel => panel.placements))
+    .map(piece => [piece.lineId, piece.w, piece.h, piece.rotated])).toEqual(
+      [lines[0], lines[2], lines[3]].map(line => [line.id, 16, 55, true]),
+    );
+  const lineKeep = await preview(true, [{ lineId: lines[0].id, rotation: "keep" }]);
+  expect(lineKeep.result?.runs.flatMap(run => run.unplaced)).toMatchObject([
+    { lineId: lines[0].id }, { lineId: lines[2].id }, { lineId: lines[3].id },
+  ]);
+  expect((await preview()).result?.placedCopies).toBe(0);
+  expect(lineKeep.lines).toEqual(off.lines);
+
+  await request(app).post(wrapPreviewPath).set(headers()).send({
+    ...input, lineIds: [lines[0].id], rotationOverrides: [{ lineId: lines[1].id, rotation: "keep" }],
+  }).expect(400);
+  await request(app).post(wrapPreviewPath).set(headers()).send({
+    ...input, lineIds: [lines[0].id],
+    rotationOverrides: [{ lineId: lines[0].id, rotation: "allow" }, { lineId: lines[0].id, rotation: "keep" }],
+  }).expect(400);
 });
 
 test("mixed saved laminate formats share a run, while different or missing materials stay separate", async () => {

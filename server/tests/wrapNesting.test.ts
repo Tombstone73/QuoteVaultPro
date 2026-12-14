@@ -110,6 +110,9 @@ test("orientation constraints apply to the entire graphic and panel length remai
   expect(result.placedCopies).toBe(1);
   expect(result.runs[0].panels.flatMap(panel => panel.placements).every(tile => tile.rotated && tile.h === 85)).toBe(true);
   expect(() => calculateWrapNest([{ ...line, rotationLocked: true }], settings, [plan])).toThrow(/orientation is unavailable/);
+  const override = calculateWrapNest([{ ...line, rotationOverride: "allow" }], { ...settings, allowRotation: false }, [plan]);
+  expect(override.runs[0].panels).toEqual(result.runs[0].panels);
+  expect(() => calculateWrapNest([{ ...line, rotationOverride: "keep" }], settings, [plan])).toThrow(/orientation is unavailable/);
   const tooShort = { ...settings, maxPanelLengthIn: 73, leadIn: 1 };
   expect(calculateWrapNest([line], tooShort).runs[0].unplaced[0].reason).toBe("length");
   expect(() => calculateWrapNest([line], tooShort, [plan])).toThrow(/maximum panel length/);
