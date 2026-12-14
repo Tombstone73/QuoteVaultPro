@@ -2946,76 +2946,91 @@ export default function OrderDetail() {
 
                 </div>
 
-                <div className="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-x-4 gap-y-3">
                   {order.createdAt ? (
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="text-sm font-medium text-muted-foreground whitespace-nowrap">Order Date</span>
-                      <span className="text-sm whitespace-nowrap">{formatOrderDate(order.createdAt, DATE_DISPLAY_STYLE === "short" ? "short" : "numeric")}</span>
+                    <div className="min-w-0 space-y-1">
+                      <div className="text-sm font-medium text-muted-foreground">Order Date</div>
+                      <div className="flex min-h-8 items-center text-sm">{formatOrderDate(order.createdAt, DATE_DISPLAY_STYLE === "short" ? "short" : "numeric")}</div>
                     </div>
                   ) : null}
-                  <div className="flex min-w-0 items-center gap-2">
-                    <label className="text-sm font-medium text-muted-foreground whitespace-nowrap">Due Date</label>
+                  <div role="group" aria-label="Due Date" className="min-w-0 space-y-1">
                     {editingDueDate ? (
-                      <div className="flex items-center gap-2 shrink-0">
-                        <OrderDueDateField id="order-detail-deadline" value={tempDueDate} onChange={setTempDueDate} deadline={tempDeadline} onDeadlineChange={setTempDeadline} />
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={handleDueDateSave}>
-                          <Check className="h-4 w-4" />
-                        </Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={handleDueDateCancel}>
-                          <X className="h-4 w-4" />
-                        </Button>
-                      </div>
-                    ) : (
-                      <div className="inline-flex items-center gap-2 shrink-0">
-                        <div className="text-sm whitespace-nowrap">{order.deadlineJson?.accepted ? formatOrderDeadline(order.deadlineJson.accepted) : formatOrderDate(order.dueDate, DATE_DISPLAY_STYLE === "short" ? "short" : "numeric")}</div>
-                        {order.deadlineJson?.requested && !order.deadlineJson.accepted && <span className="text-xs text-muted-foreground">Requested: {formatOrderDeadline(order.deadlineJson.requested)} (not accepted)</span>}
-                        {canEditSafeOrderMetadata && (
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            className="h-6 w-6 text-muted-foreground hover:text-foreground"
-                            onClick={handleDueDateEdit}
-                            title="Edit Due Date"
-                          >
-                            <Calendar className="h-3 w-3" />
+                      <>
+                        <OrderDueDateField id="order-detail-deadline" label="Due Date" value={tempDueDate} onChange={setTempDueDate} deadline={tempDeadline} onDeadlineChange={setTempDeadline} />
+                        <div className="flex items-center gap-2">
+                          <Button size="icon" variant="ghost" className="h-8 w-8" onClick={handleDueDateSave} aria-label="Apply Due Date">
+                            <Check className="h-4 w-4" />
                           </Button>
-                        )}
-                      </div>
+                          <Button size="icon" variant="ghost" className="h-8 w-8" onClick={handleDueDateCancel} aria-label="Cancel Due Date edit">
+                            <X className="h-4 w-4" />
+                          </Button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="text-sm font-medium text-muted-foreground">Due Date</div>
+                        <div className="flex min-h-8 items-center gap-2">
+                          <span className="min-w-0 break-words text-sm">{order.deadlineJson?.accepted ? formatOrderDeadline(order.deadlineJson.accepted) : formatOrderDate(order.dueDate, DATE_DISPLAY_STYLE === "short" ? "short" : "numeric")}</span>
+                          {canEditSafeOrderMetadata && (
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+                              onClick={handleDueDateEdit}
+                              aria-label="Edit Due Date"
+                              title="Edit Due Date"
+                            >
+                              <Calendar className="h-3 w-3" />
+                            </Button>
+                          )}
+                        </div>
+                      </>
+                    )}
+                    {order.deadlineJson?.requested && !order.deadlineJson.accepted && (
+                      <p className="break-words text-xs text-muted-foreground">Requested: {formatOrderDeadline(order.deadlineJson.requested)} (not accepted)</p>
                     )}
                   </div>
 
-                  <div className="flex min-w-0 items-center gap-2">
-                    <label className="text-sm font-medium text-muted-foreground whitespace-nowrap">Promised Date</label>
+                  <div role="group" aria-label="Promised Date" className="min-w-0 space-y-1">
                     {editingPromisedDate ? (
-                      <div className="flex items-center gap-2 shrink-0">
-                        <Input
-                          type="date"
-                          value={tempPromisedDate}
-                          onChange={(e) => setTempPromisedDate(e.target.value)}
-                          className="h-8 w-auto"
-                        />
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={handlePromisedDateSave}>
-                          <Check className="h-4 w-4" />
-                        </Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={handlePromisedDateCancel}>
-                          <X className="h-4 w-4" />
-                        </Button>
-                      </div>
-                    ) : (
-                      <div className="inline-flex items-center gap-2 shrink-0">
-                        <div className="text-sm whitespace-nowrap">{formatOrderDate(order.promisedDate, DATE_DISPLAY_STYLE === "short" ? "short" : "numeric")}</div>
-                        {canEditSafeOrderMetadata && (
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            className="h-6 w-6 text-muted-foreground hover:text-foreground"
-                            onClick={handlePromisedDateEdit}
-                            title="Edit Promised Date"
-                          >
-                            <Calendar className="h-3 w-3" />
+                      <>
+                        <label className="block space-y-1.5 text-sm font-medium">
+                          <span>Promised Date</span>
+                          <Input
+                            type="date"
+                            value={tempPromisedDate}
+                            onChange={(e) => setTempPromisedDate(e.target.value)}
+                            className="h-8 min-w-0"
+                          />
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <Button size="icon" variant="ghost" className="h-8 w-8" onClick={handlePromisedDateSave} aria-label="Apply Promised Date">
+                            <Check className="h-4 w-4" />
                           </Button>
-                        )}
-                      </div>
+                          <Button size="icon" variant="ghost" className="h-8 w-8" onClick={handlePromisedDateCancel} aria-label="Cancel Promised Date edit">
+                            <X className="h-4 w-4" />
+                          </Button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="text-sm font-medium text-muted-foreground">Promised Date</div>
+                        <div className="flex min-h-8 items-center gap-2">
+                          <span className="min-w-0 break-words text-sm">{formatOrderDate(order.promisedDate, DATE_DISPLAY_STYLE === "short" ? "short" : "numeric")}</span>
+                          {canEditSafeOrderMetadata && (
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+                              onClick={handlePromisedDateEdit}
+                              aria-label="Edit Promised Date"
+                              title="Edit Promised Date"
+                            >
+                              <Calendar className="h-3 w-3" />
+                            </Button>
+                          )}
+                        </div>
+                      </>
                     )}
                   </div>
                 </div>
