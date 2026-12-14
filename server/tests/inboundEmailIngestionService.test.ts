@@ -918,3 +918,26 @@ describe("Gmail MIME attachment extraction", () => {
     }));
   });
 });
+
+test("bounded Gmail lookup reads individual message headers and preserves the page token", async () => {
+  const getProfile = jest.fn(async () => ({ data: { emailAddress: "orders@example.com" } }));
+  const list = jest.fn(async () => ({ data: { messages: [{ id: "reply-2", threadId: "prior-thread" }], nextPageToken: "page-3" } }));
+  const get = jest.fn(async () => ({ data: {
+    id: "reply-2", threadId: "prior-thread", internalDate: String(Date.parse("2026-12-10T12:00:00Z")),
+    payload: { headers: [{ name: "Subject", value: "Re: missing order" }, { name: "From", value: "buyer@example.com" }] },
+  } }));
+  const adapter = new GmailInboundEmailAdapter();
+  (adapter as any).buildGmailClient = () => ({ users: { getProfile, messages: { list, get } } });
+  const result = await adapter.searchMessages(mailbox({ settingsJson: { labelIds: ["INBOX"] } }), {
+    mailboxId: "mailbox_1", sender: "buyer@example.com", subject: "missing order", since: "2026-12-10", through: "2026-12-10", pageToken: "page-2",
+  });
+  expect(result).toEqual({ messages: [{ messageId: "reply-2", threadId: "prior-thread", subject: "Re: missing order",
+    sender: "buyer@example.com", receivedAt: "2026-12-10T12:00:00.000Z" }], nextPageToken: "page-3" });
+  expect(list).toHaveBeenCalledWith({ userId: "me", maxResults: 20, pageToken: "page-2",
+    q: 'after:1796860799 before:1796947200 from:"buyer@example.com" subject:"missing order"' });
+  expect(get).toHaveBeenCalledWith({ userId: "me", id: "reply-2", format: "metadata", metadataHeaders: ["From", "Subject", "Date"] });
+  getProfile.mockResolvedValueOnce({ data: { emailAddress: "wrong@example.com" } });
+  await expect(adapter.searchMessages(mailbox(), { mailboxId: "mailbox_1", since: "2026-12-10", through: "2026-12-10" }))
+    .rejects.toMatchObject({ status: 409 });
+  expect(list).toHaveBeenCalledTimes(1);
+});

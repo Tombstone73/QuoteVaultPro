@@ -80,6 +80,7 @@ import { useInboundEmailIntakeSettings, usePullLatestInboundEmails } from "@/hoo
 import { useToast } from "@/hooks/use-toast";
 import { formatFileSize } from "@/lib/fileUtils";
 import { apiFetch } from "@/lib/queryClient";
+import type { InboundImportLinkedRequest } from '@shared/inboundEmailImport';
 import { InboundWorkspaceStatus } from "@/components/inbound/InboundWorkspaceStatus";
 import { InboundIgnoreDialog, type InboundIgnoreRequest } from "@/components/inbound/InboundIgnoreDialog";
 import { useInboundReviewDraftState, type InboundReviewFormPatch } from "@/hooks/useInboundReviewDraftState";
@@ -8655,8 +8656,11 @@ export default function InboundOrdersPage() {
   const [attachCustomerMismatchConfirmed, setAttachCustomerMismatchConfirmed] = useState(false);
   const [attachArtworkAssignments, setAttachArtworkAssignments] = useState<Record<string, { orderLineItemId: string | null; side: "front" | "back" | "na" }>>({});
   const [queueFilters, setQueueFilters] = useState<QueueFilters>(() => linkedRecordId
-    ? { ...defaultQueueFilters, statusGroup: "converted", unconvertedOnly: false, search: linkedRecordId }
+    ? { ...defaultQueueFilters,
+        ...(new URLSearchParams(window.location.search).get("queue") === "active" ? {} : { statusGroup: "converted" as const, unconvertedOnly: false }),
+        search: linkedRecordId }
     : defaultQueueFilters);
+  const [recoverySelection, setRecoverySelection] = useState<InboundImportLinkedRequest | null>(null);
   const [queueSearchText, setQueueSearchText] = useState(linkedRecordId ?? defaultQueueFilters.search);
   const [manualDialogOpen, setManualDialogOpen] = useState(false);
   const [parsingRecordId, setParsingRecordId] = useState<string | null>(null);
@@ -8720,6 +8724,39 @@ export default function InboundOrdersPage() {
 
   const records = listQuery.data?.data ?? [];
   const queueSummary = listQuery.data?.summary ?? null;
+
+  function openRecoveryRecord(request: InboundImportLinkedRequest) {
+    setSelectedId(request.id);
+    setRecoverySelection(request);
+    if (!inboundIsPending({ status: "", accountabilityBucket: request.disposition })) return;
+    const location = new URL(window.location.href);
+    location.searchParams.set("recordId", request.id);
+    location.searchParams.set("queue", "active");
+    window.history.replaceState(window.history.state, "", location);
+  }
+
+  useEffect(() => {
+    const location = new URL(window.location.href);
+    if (location.searchParams.get("queue") !== "active" || location.searchParams.get("recordId") === selectedId) return;
+    location.searchParams.delete("recordId");
+    location.searchParams.delete("queue");
+    window.history.replaceState(window.history.state, "", location);
+  }, [selectedId]);
+
+  const recoveryRecordHidden = recoverySelection?.id === selectedId
+    && inboundIsPending({ status: "", accountabilityBucket: recoverySelection.disposition })
+    && listQuery.isSuccess && !listQuery.isFetching && !records.some(record => record.id === selectedId);
+  const recoveryStatusFilter = {
+    active: "Active", all: "All", needs_review: "Needs Review", waiting: "Waiting",
+    ready: "Ready", converted: "Completed", rejected: "Rejected", ignored: "Ignored", deleted: "Deleted",
+  }[queueFilters.statusGroup];
+  const recoveryQueueFilters = [
+    queueFilters.statusGroup !== "active" ? recoveryStatusFilter : null,
+    queueFilters.search ? `Search “${queueFilters.search}”` : null,
+    queueFilters.sourceType !== "all" ? `Source: ${queueFilters.sourceType}` : null,
+    queueFilters.trustFilter !== "all" ? `Trust: ${queueFilters.trustFilter.replaceAll("_", " ")}` : null,
+    queueFilters.hasWarnings ? "Issue" : null,
+  ].filter(Boolean).join(", ");
 
   useEffect(() => {
     const appliedSearch = queueSearchText.trim();
@@ -10222,7 +10259,19 @@ export default function InboundOrdersPage() {
             </Button>
           </div>
         </div>
-        <InboundWorkspaceStatus importEnabled={!inboundEmailFeatureDisabled} recordId={selectedRecord?.sourceType === "email" && !selectedRecord.createdOrderId && !selectedRecord.createdQuoteId && !inboundEmailFeatureDisabled ? selectedRecord.id : null} onOpenRecord={setSelectedId} />
+        <InboundWorkspaceStatus importEnabled={!inboundEmailFeatureDisabled} recordId={selectedRecord?.sourceType === "email" && !selectedRecord.createdOrderId && !selectedRecord.createdQuoteId && !inboundEmailFeatureDisabled ? selectedRecord.id : null} onOpenRecord={setSelectedId} pullPaused={inboundEmailPullPaused} onOpenRecoveryRecord={openRecoveryRecord} />
+        {recoveryRecordHidden && <Alert className="mt-2">
+          <AlertDescription className="flex flex-wrap items-center gap-2">
+            <span>{recoveryQueueFilters
+              ? `This request is active but isn’t in the current queue results (${recoveryQueueFilters}).`
+              : "This request is active but is outside the displayed queue page."}</span>
+            <Button type="button" size="sm" variant="outline" onClick={() => {
+              if (!recoverySelection) return;
+              setQueueSearchText(recoverySelection.id);
+              applyQueueFilters({ ...defaultQueueFilters, search: recoverySelection.id });
+            }}>Show in active queue</Button>
+          </AlertDescription>
+        </Alert>}
       {parsingRecordId && <div role="status" className="my-2 flex shrink-0 items-center gap-3 rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground">
         <span>Parsing available source evidence (up to 2 minutes). Existing staff edits are retained.</span>
         <Button type="button" variant="outline" size="sm" onClick={() => parseControllerRef.current?.abort()}>Cancel Parse</Button>

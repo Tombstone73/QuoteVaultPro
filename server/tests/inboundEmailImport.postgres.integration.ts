@@ -1064,3 +1064,112 @@ test.each([
   }
   expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId, org))).toHaveLength(0);
 }, 145000);
+
+test('selected Gmail recovery with workers paused preserves an existing two-PO thread and handles a second lookup page', async () => {
+  process.env.WORKER_INBOUND_EMAIL_IMPORTS_ENABLED = 'false';
+  await db.insert(schema.userOrganizations).values({ organizationId: org, userId: user, role: 'member' });
+  const first = { ...message, threadId: 'two-po-thread', subject: 'Two entered POs', attachments: [attachment('a'), attachment('b')] };
+  const old = { ...message, messageId: 'old-removed', threadId: 'old-thread', subject: 'Removed request', receivedAt: new Date(Date.now() - 1000) };
+  const retainedReply = { ...old, messageId: 'old-waiting-reply', subject: 'Re: Removed request', receivedAt: new Date() };
+  const newReply = { ...first, messageId: 'new-two-po-reply', subject: 'Status of my two entered POs?', attachments: [], receivedAt: new Date(Date.now() + 1000) };
+  const missed = { ...old, messageId: 'second-page-missed', threadId: 'missed-thread', subject: 'Missing order email', attachments: [attachment('missed')] };
+  const messages = [first, old, retainedReply, newReply, missed];
+  const getMessage = jest.fn(async (_mailbox: schema.InboundEmailMailbox, id: string) => messages.find(entry => entry.messageId === id)!);
+  const toMetadata = (entry: InboundEmailProviderMessage) => ({
+    messageId: entry.messageId, threadId: entry.threadId, subject: entry.subject, sender: entry.senderEmail, receivedAt: entry.receivedAt?.toISOString() ?? null,
+  });
+  let available = [first, old];
+  const searchMessages = jest.fn<NonNullable<InboundEmailProviderAdapter['searchMessages']>>(async (_mailbox, input) => ({
+    messages: (input.pageToken ? [missed] : [first, newReply, retainedReply]).map(toMetadata),
+    nextPageToken: input.pageToken ? null : 'next-page',
+  }));
+  const ingestion = service(provider({
+    getMessage, searchMessages,
+    getThreadMessages: async (_mailbox, threadId) => available.filter(entry => entry.threadId === threadId),
+    downloadAttachment: async (_mailbox, _message, file) => ({ buffer: Buffer.from(file.filename ?? ''), mimeType: 'application/pdf', sizeBytes: file.filename?.length ?? 0 }),
+  }));
+  for (const entry of available) await ingestion.recoverMailboxMessage(org, user, mailbox.id, entry.messageId);
+  const [parent, removed] = await Promise.all([records.listRecords(org, { search: first.subject, limit: 5, offset: 0 }), records.listRecords(org, { search: old.subject, limit: 5, offset: 0 })]).then(results => results.map(rows => rows[0]));
+  expect(parent?.id).toBeTruthy();
+  expect(removed?.id).toBeTruthy();
+  const files = await db.select().from(schema.inboundOrderFiles).where(eq(schema.inboundOrderFiles.inboundRecordId, parent.id));
+  expect(files).toHaveLength(2);
+  for (const [index, file] of Array.from(files.entries())) {
+    await db.update(schema.inboundOrderFiles).set({ role: 'po', metadataJson: { ...file.metadataJson, attachmentClassification: { classification: 'PO' } } })
+      .where(eq(schema.inboundOrderFiles.id, file.id));
+    const [order] = await db.insert(schema.orders).values({ organizationId: org, orderNumber: `RECOVERY-${index + 1}`, createdByUserId: user }).returning();
+    await db.insert(schema.inboundOrderRecords).values({ organizationId: org, sourceType: 'email', status: 'submitted',
+      purchaseOrderEmailId: parent.id, purchaseOrderSourceFileId: file.id, createdOrderId: order.id });
+  }
+  const orderService = new InboundOrderService(records);
+  await records.updateRecordWithEvent({ organizationId: org, inboundRecordId: removed.id,
+    expectedEvidenceFingerprint: (await records.getEvidenceState(org, removed.id)).fingerprint,
+    patch: { status: 'terminal', reviewOutcome: 'deleted', archivedAt: new Date() },
+    event: { actorType: 'user', actorUserId: user, eventType: 'review.queue_deleted' },
+  });
+  await imports.discover(mailbox, user, [{ messageId: retainedReply.messageId, threadId: retainedReply.threadId }]);
+  const [queued] = await imports.findMessageJobs(mailbox, [retainedReply.messageId]);
+  await db.update(schema.inboundEmailImportJobs).set({ status: 'failed', inboundRecordId: removed.id, errorCode: 'FIXTURE_FAILURE' })
+    .where(eq(schema.inboundEmailImportJobs.id, queued.id));
+  await imports.retry(org, queued.id, user);
+  expect(await records.getRecord(org, parent.id)).toMatchObject({ accountabilityBucket: 'converted', documentOrderCount: 2 });
+  expect(await records.getRecord(org, removed.id)).toMatchObject({ accountabilityBucket: 'deleted' });
+  available = messages;
+
+  const app = express();
+  app.use(express.json());
+  const authenticate: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, { organizationId: org, orgRole: 'member', user: { id: user, accountType: 'INTERNAL_USER' } }); next();
+  };
+  registerInboundOrderRoutes(app, { isAuthenticated: authenticate, tenantContext: authenticate, assertInternalUser: () => true,
+    inboundOrdersRepository: records, inboundOrderService: orderService, inboundEmailIngestionService: ingestion,
+    inboundEmailImportRepository: imports });
+  const base = '/api/inbound-orders';
+  const lookup = `${base}/email/mailbox-lookup`;
+  const dates = { since: '2026-12-01', through: '2026-12-30' };
+  const found = await request(app).get(lookup).query({ mailboxId: mailbox.id, ...dates }).expect(200);
+  expect(found.body.data.messages).toEqual([
+    expect.objectContaining({ messageId: first.messageId, request: expect.objectContaining({ disposition: 'converted' }) }),
+    expect.objectContaining({ messageId: newReply.messageId, job: null, request: null }),
+    expect.objectContaining({ messageId: retainedReply.messageId, job: expect.objectContaining({ status: 'waiting' }), request: expect.objectContaining({ disposition: 'deleted', messageIdentified: false }) }),
+  ]);
+  expect((await request(app).get(`${base}/email-imports`).expect(200)).body.data).toMatchObject({ enabled: false, jobs: [
+    expect.objectContaining({ id: queued.id, linkedRequest: expect.objectContaining({ subject: old.subject, sender: old.senderEmail, disposition: 'deleted' }) }),
+  ] });
+  const recover = (entry: InboundEmailProviderMessage) => request(app).post(`${lookup}/import`).send({ mailboxId: mailbox.id, messageId: entry.messageId });
+
+  if (process.env.INBOUND_RECOVERY_BROWSER === '1') {
+    const listener = app.listen(0, '127.0.0.1');
+    try {
+      await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
+      const address = listener.address();
+      if (!address || typeof address === 'string') throw new Error('Expected a loopback API.');
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(process.execPath, ['e2e/local-inbound-workflow/verify-email-recovery.mjs', String(address.port), removed.id, parent.id], {
+          stdio: 'inherit', windowsHide: true, timeout: 115_000,
+        });
+        child.once('error', reject);
+        child.once('exit', code => code === 0 ? resolve() : reject(new Error(`Recovery browser test exited ${code}`)));
+      });
+    } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }
+  } else {
+    expect((await request(app).get(lookup).query({ mailboxId: mailbox.id, ...dates, pageToken: 'next-page' }).expect(200)).body.data.messages)
+      .toMatchObject([{ messageId: missed.messageId, job: null, request: null }]);
+    await request(app).post(`${base}/${removed.id}/reopen`).send({}).expect(200);
+    await request(app).post(`${base}/email-imports/${queued.id}/process`).send({}).expect(200);
+    await recover(missed).expect(200);
+    await recover(newReply).expect(200);
+  }
+  await Promise.all([recover(missed).expect(200), recover(missed).expect(200), recover(newReply).expect(200)]);
+  expect(getMessage.mock.calls.filter(([, id]) => id === missed.messageId)).toHaveLength(1);
+  expect(getMessage.mock.calls.filter(([, id]) => id === newReply.messageId)).toHaveLength(1);
+  expect((await records.getRecord(org, removed.id))?.archivedAt).toBeNull();
+  expect(await records.getRecord(org, parent.id)).toMatchObject({ accountabilityBucket: 'needs_review', documentOrderCount: 2, pendingPurchaseOrders: [] });
+  expect((await inbound()).filter(row => !row.purchaseOrderEmailId)).toHaveLength(3);
+  expect(await db.select().from(schema.inboundOrderFiles).where(eq(schema.inboundOrderFiles.organizationId, org))).toHaveLength(3);
+  expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId, org))).toHaveLength(2);
+
+  await db.update(schema.organizations).set({ settings: { preferences: { inboundEmail: { inboundEmailPullPaused: true } } } as typeof schema.organizations.$inferSelect['settings'] }).where(eq(schema.organizations.id, org));
+  await request(app).post(`${lookup}/import`).send({ mailboxId: mailbox.id, messageId: 'tenant-paused' }).expect(409)
+    .expect(res => expect(res.body.message).toContain('Inbound Email Intake in Settings'));
+}, 150_000);

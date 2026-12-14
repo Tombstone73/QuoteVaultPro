@@ -20,7 +20,7 @@ import { inboundEmailProcessingRepository } from "../storage/inboundEmailProcess
 import { InboundEvidenceConflictError } from "../services/inboundOrders/inboundEmailEvidenceFingerprint";
 import fsPromises from "fs/promises";
 import path from "path";
-import type { Express } from "express";
+import type { Express, Response } from "express";
 import { google } from "googleapis";
 import { z } from "zod";
 import busboy from "busboy";
@@ -69,6 +69,7 @@ import { inboundEmailIntakeSettingsService } from "../services/inboundEmailIntak
 import {
   InboundEmailIngestionError,
   inboundEmailIngestionService,
+  InboundMailboxRecoveryError,
 } from "../services/inboundEmailIngestionService";
 import { inboundEmailMailboxSettingsService } from "../services/inboundEmailMailboxSettingsService";
 import { canonicalFileReadResolver } from "../services/storage/CanonicalFileReadResolver";
@@ -214,6 +215,24 @@ const customerMatchSchema = z.object({
 });
 
 const inboundCustomerCreateSchema = inboundCustomerCreateFields;
+
+const recoveryId = z.string().min(1).max(255);
+const recoveryDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}, "Enter a valid date.");
+const mailboxLookupSchema = z.object({
+  mailboxId: recoveryId,
+  sender: z.string().trim().min(1).max(254).regex(/^[^"\\{}\r\n]+$/, "Enter a sender name or email address.").optional(),
+  subject: z.string().trim().min(1).max(160).regex(/^[^"\\{}\r\n]+$/, "Enter a subject without quotation marks.").optional(),
+  since: recoveryDate,
+  through: recoveryDate,
+  pageToken: z.string().min(1).max(2048).optional(),
+}).strict().refine(input => {
+  const span = Date.parse(input.through) - Date.parse(input.since);
+  return span >= 0 && span < 90 * 86400_000;
+}, "Choose a date range of up to 90 days.");
+const mailboxMessageSchema = z.object({ mailboxId: recoveryId, messageId: z.string().regex(/^[a-zA-Z0-9_-]{1,255}$/) }).strict();
 
 const inboundEmailPullLatestSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional(),
@@ -378,6 +397,49 @@ export function registerInboundOrderRoutes(
     } catch (error) {
       res.status(error instanceof StaffOperationError?error.status:error instanceof InboundEvidenceConflictError ? 409 : 503).json({ message: 'Import retry could not be queued. Refresh its state before trying again.' });
     }
+  });
+
+  function sendRecoveryError(res: Response, error: unknown) {
+    if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
+    if (error instanceof InboundMailboxRecoveryError) return res.status(error.status).json({ message: error.message });
+    const providerError = error as { response?: { status?: number }; status?: number; code?: number } | undefined;
+    const status = Number(providerError?.response?.status ?? providerError?.status ?? providerError?.code);
+    if (status === 401 || status === 403) {
+      return res.status(409).json({ message: "Gmail did not authorize mailbox lookup. Check the connection in Settings → Email." });
+    }
+    if (status === 400) return res.status(400).json({ message: "Gmail could not use this search or page. Start a new search." });
+    return res.status(503).json({ message: "Mailbox recovery is unavailable. Reload to check the saved import state before retrying." });
+  }
+
+  app.get('/api/inbound-orders/email/mailbox-lookup', isAuthenticated, tenantContext, async (req: any, res) => {
+    if (!assertInternalUser(req, res)) return;
+    const organizationId = getRequestOrganizationId(req);
+    if (!organizationId) return res.status(401).json({ message: "Missing organization context" });
+    try {
+      const data = Object.keys(req.query).length
+        ? await emailIngestionService.lookupMailboxMessages(organizationId, mailboxLookupSchema.parse(req.query))
+        : await emailIngestionService.listRecoveryMailboxes(organizationId);
+      res.json({ success: true, data });
+    } catch (error) { sendRecoveryError(res, error); }
+  });
+  app.post('/api/inbound-orders/email/mailbox-lookup/import', isAuthenticated, tenantContext, async (req: any, res) => {
+    if (!assertInternalUser(req, res)) return;
+    const organizationId = getRequestOrganizationId(req), actorUserId = getUserId(req.user);
+    if (!organizationId || !actorUserId) return res.status(401).json({ message: "Missing tenant or staff identity" });
+    try {
+      const { mailboxId, messageId } = mailboxMessageSchema.parse(req.body);
+      const data = await emailIngestionService.recoverMailboxMessage(organizationId, actorUserId, mailboxId, messageId);
+      res.json({ success: true, data });
+    } catch (error) { sendRecoveryError(res, error); }
+  });
+  app.post('/api/inbound-orders/email-imports/:jobId/process', isAuthenticated, tenantContext, async (req: any, res) => {
+    if (!assertInternalUser(req, res)) return;
+    const organizationId = getRequestOrganizationId(req), actorUserId = getUserId(req.user);
+    if (!organizationId || !actorUserId) return res.status(401).json({ message: "Missing tenant or staff identity" });
+    try {
+      const data = await emailIngestionService.processSelectedImport(organizationId, actorUserId, recoveryId.parse(req.params.jobId));
+      res.json({ success: true, data });
+    } catch (error) { sendRecoveryError(res, error); }
   });
 
   app.get("/api/inbound-orders/email-settings", isAuthenticated, tenantContext, async (req: any, res) => {

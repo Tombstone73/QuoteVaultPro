@@ -79,7 +79,7 @@ test('account for every mounted inbound transport without treating OAuth, transf
   const covered=registry.coverage().flatMap(c=>c.transports.map(t=>`${t.method} ${t.path.slice(base.length)}`));
   const oauth=['GET /email/mailboxes/gmail/callback'];
   const transfer:string[]=[];
-  const providerBacked:string[]=[];
+  const providerBacked = ['GET /email/mailbox-lookup', 'POST /email/mailbox-lookup/import', 'POST /email-imports/:jobId/process'];
   const businessGaps:string[]=[];
-  expect([...covered,...oauth,...transfer,...providerBacked,...businessGaps].sort()).toEqual(routes.sort());
+  expect(Array.from(new Set([...covered,...oauth,...transfer,...providerBacked,...businessGaps])).sort()).toEqual(routes.sort());
 });

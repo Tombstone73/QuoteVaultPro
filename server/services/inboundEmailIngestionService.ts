@@ -7,8 +7,9 @@ import { stageInboundQueueTransition } from './inboundQueueOperationalDependenci
 import { fingerprintInboundEmailEvidence } from "./inboundOrders/inboundEmailEvidenceFingerprint";
 import { InboundEmailImportRepository, isInboundImportRecoveryEnabled, type InboundImportJob } from "../storage/inboundEmailImport.repo";
 import { inboundImportContext, assertInboundImportClaim, bindInboundImportRecord, unavailableInboundImportFiles } from "./inboundOrders/inboundEmailImportContext";
-import { INBOUND_IMPORT_LEASE_MS } from "@shared/inboundEmailImport";
+import { INBOUND_IMPORT_LEASE_MS, type InboundMailboxLookup, type InboundMailboxLookupResult, type InboundMailboxMessage } from "@shared/inboundEmailImport";
 import { InboundEvidenceConflictError } from "./inboundOrders/inboundEmailEvidenceFingerprint";
+import { InboundEmailIntakeSettingsService } from "./inboundEmailIntakeSettingsService";
 import { resolveInboundEmailIntakeSettingsFromPreferences } from "@shared/inboundEmailIntakeSettings";
 import {
   inboundEmailMailboxes,
@@ -564,6 +565,7 @@ export interface InboundEmailProviderAdapter {
   listRecentMessages(mailbox: InboundEmailMailbox, limit: number,
     onDiscovered?: (identities: Array<{ messageId: string; threadId: string | null }>, nextPageToken?: string) => Promise<void>,
     discovery?: NonNullable<InboundImportJob['discoveryJson']>): Promise<InboundEmailProviderMessage[]>;
+  searchMessages?(mailbox: InboundEmailMailbox, input: InboundMailboxLookup): Promise<{messages: InboundMailboxMessage[]; nextPageToken: string | null}>;
   getLastListDiagnostics?(): InboundEmailListDiagnostics | null;
   getMessage?(mailbox: InboundEmailMailbox, messageId: string): Promise<InboundEmailProviderMessage>;
   getThreadMessages?(mailbox: InboundEmailMailbox, threadId: string): Promise<InboundEmailProviderMessage[]>;
@@ -1458,6 +1460,34 @@ export class GmailInboundEmailAdapter implements InboundEmailProviderAdapter {
     return inboundGmailClient(mailbox).gmail;
   }
 
+  async searchMessages(mailbox: InboundEmailMailbox, input: InboundMailboxLookup) {
+    const gmail = this.buildGmailClient(mailbox);
+    const profile = await gmail.users.getProfile({ userId: "me" });
+    if (profile.data.emailAddress?.trim().toLowerCase() !== mailbox.emailAddress.trim().toLowerCase()) {
+      throw new InboundMailboxRecoveryError(409, "The connected Gmail account differs from this mailbox. Reconnect it in Settings → Email.");
+    }
+    const start = Date.parse(input.since) / 1000;
+    const end = Date.parse(input.through) / 1000 + 86400;
+    const terms = [`after:${start - 1}`, `before:${end}`];
+    if (input.sender) terms.push(`from:"${input.sender}"`);
+    if (input.subject) terms.push(`subject:"${input.subject}"`);
+    const listed = await gmail.users.messages.list({
+      userId: "me", q: terms.join(" "), maxResults: 20, pageToken: input.pageToken,
+    });
+    const summaries = (listed.data.messages ?? []).filter(item => item.id).slice(0, 20);
+    const messages = await Promise.all(summaries.map(async item => {
+      const detail = await gmail.users.messages.get({
+        userId: "me", id: item.id!, format: "metadata", metadataHeaders: ["From", "Subject", "Date"],
+      });
+      const message = this.toProviderMessage(detail.data);
+      return {
+        messageId: message.messageId, threadId: message.threadId, subject: message.subject,
+        sender: message.senderEmail ?? message.senderName, receivedAt: message.receivedAt?.toISOString() ?? null,
+      };
+    }));
+    return { messages, nextPageToken: listed.data.nextPageToken ?? null };
+  }
+
   getLastListDiagnostics(): InboundEmailListDiagnostics | null {
     return this.lastListDiagnostics;
   }
@@ -1614,6 +1644,10 @@ export class GmailInboundEmailAdapter implements InboundEmailProviderAdapter {
   }
 }
 
+export class InboundMailboxRecoveryError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
 export class InboundEmailIngestionService {
   private recoveryRunning = false;
   private readonly staffPullTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1626,6 +1660,85 @@ export class InboundEmailIngestionService {
     private readonly storageService: StorageApplicationService = storageApplicationService,
     imports?: InboundEmailImportRepository,
   ) { this.imports = imports ?? new InboundEmailImportRepository(dbInstance); }
+
+  async listRecoveryMailboxes(organizationId: string) {
+    return this.dbInstance.select({ id: inboundEmailMailboxes.id, address: inboundEmailMailboxes.emailAddress })
+      .from(inboundEmailMailboxes).where(and(eq(inboundEmailMailboxes.organizationId, organizationId),
+        eq(inboundEmailMailboxes.enabled, true), eq(inboundEmailMailboxes.provider, "gmail")))
+      .orderBy(inboundEmailMailboxes.emailAddress);
+  }
+
+  private async getRecoveryMailbox(organizationId: string, mailboxId: string) {
+    const [mailbox] = await this.dbInstance.select().from(inboundEmailMailboxes)
+      .where(and(eq(inboundEmailMailboxes.organizationId, organizationId), eq(inboundEmailMailboxes.id, mailboxId),
+        eq(inboundEmailMailboxes.enabled, true), eq(inboundEmailMailboxes.provider, "gmail"))).limit(1);
+    if (!mailbox) throw new InboundMailboxRecoveryError(404, "This Gmail mailbox is unavailable. Check Inbound Email Mailboxes in Settings → Email.");
+    return mailbox;
+  }
+
+  async lookupMailboxMessages(organizationId: string, input: InboundMailboxLookup): Promise<InboundMailboxLookupResult> {
+    const mailbox = await this.getRecoveryMailbox(organizationId, input.mailboxId);
+    const adapter = this.adapterByProvider[mailbox.provider];
+    if (!adapter?.searchMessages) throw new InboundMailboxRecoveryError(503, "Mailbox lookup is unavailable for this connection.");
+    const page = await adapter.searchMessages(mailbox, input);
+    const ids = page.messages.map(message => message.messageId);
+    const jobs = await this.imports.findMessageJobs(mailbox, ids);
+    const [views, retained] = await Promise.all([
+      this.imports.describeJobs(organizationId, jobs),
+      this.imports.findRetainedMessages(mailbox, ids.filter(id => !jobs.some(job => job.providerMessageId === id && job.inboundRecordId))),
+    ]);
+    const byJobId = new Map(views.map(view => [view.id, view]));
+    const byMessageId = new Map(jobs.map(job => [job.providerMessageId, byJobId.get(job.id)]));
+    return {
+      nextPageToken: page.nextPageToken,
+      messages: page.messages.map(message => {
+        const job = byMessageId.get(message.messageId) ?? null;
+        return { ...message, job, request: job?.linkedRequest ?? retained.get(message.messageId) ?? null };
+      }),
+    };
+  }
+
+  private async requireManualRecovery(organizationId: string) {
+    const guard = await new InboundEmailIntakeSettingsService(this.dbInstance).getPullGuard(organizationId);
+    if (!guard.allowed) throw new InboundMailboxRecoveryError(409, `${guard.message} Ask an admin to update Inbound Email Intake in Settings → Email.`);
+  }
+
+  async recoverMailboxMessage(organizationId: string, actorUserId: string, mailboxId: string, messageId: string) {
+    const mailbox = await this.getRecoveryMailbox(organizationId, mailboxId);
+    const [existing] = await this.imports.findMessageJobs(mailbox, [messageId]);
+    if (existing) return this.processSelectedImport(organizationId, actorUserId, existing.id);
+    const retained = (await this.imports.findRetainedMessages(mailbox, [messageId])).get(messageId);
+    if (retained) return { job: null, request: retained };
+    await this.requireManualRecovery(organizationId);
+    await this.imports.discover(mailbox, actorUserId, [{ messageId, threadId: null }]);
+    const [job] = await this.imports.findMessageJobs(mailbox, [messageId]);
+    if (!job) throw new InboundMailboxRecoveryError(409, "The mailbox connection changed. Check Inbound Email Mailboxes in Settings → Email.");
+    return this.processSelectedImport(organizationId, actorUserId, job.id);
+  }
+
+  async processSelectedImport(organizationId: string, actorUserId: string, jobId: string) {
+    const job = await this.imports.findJob(organizationId, jobId);
+    if (!job) throw new InboundMailboxRecoveryError(404, "This import job is no longer available.");
+    if (job.workKind !== "message") throw new InboundMailboxRecoveryError(409, "Use Pull Latest Emails to run mailbox discovery.");
+    const mailbox = await this.getRecoveryMailbox(organizationId, job.mailboxId);
+    if (job.provider !== mailbox.provider || job.providerAccount !== mailbox.emailAddress.trim().toLowerCase()) {
+      throw new InboundMailboxRecoveryError(409, "The mailbox account changed after discovery. Check Inbound Email Mailboxes in Settings → Email.");
+    }
+
+    if (job.status !== "complete" && job.status !== "skipped") {
+      await this.requireManualRecovery(organizationId);
+      if (job.status === "failed" || job.status === "needs_attention") {
+        // The existing retry reconciles audited dismissals and resets the bounded attempt count.
+        // A second staff click can race this reset. The claim below still has one owner.
+        await this.dbInstance.transaction(tx => this.imports.retryInTransaction(tx, organizationId, job.id, actorUserId));
+      }
+      const claimed = await this.imports.claim({ organizationId, mailboxId: mailbox.id, jobId, actorUserId });
+      if (claimed) await this.resumeImport(claimed, undefined, true);
+    }
+    const current = await this.imports.findJob(organizationId, jobId);
+    const [view] = await this.imports.describeJobs(organizationId, current ? [current] : []);
+    return { job: view ?? null, request: view?.linkedRequest ?? null };
+  }
 
   private badgeTransaction<T>(work: (tx: any) => Promise<T>): Promise<T> {
     const run = () => (this.dbInstance.transaction as any)(work) as Promise<T>;
@@ -1765,7 +1878,7 @@ export class InboundEmailIngestionService {
     });
   }
 
-  private async resumeImport(job: InboundImportJob, listedMessage?: InboundEmailProviderMessage): Promise<InboundEmailProcessMessageResult | null> {
+  private async resumeImport(job: InboundImportJob, listedMessage?: InboundEmailProviderMessage, staffRecovery = false): Promise<InboundEmailProcessMessageResult | null> {
     const heartbeat = setInterval(() => { void this.imports.heartbeat(job).catch(() => false); }, Math.floor(INBOUND_IMPORT_LEASE_MS / 3));
     heartbeat.unref?.();
     try {
@@ -1775,7 +1888,7 @@ export class InboundEmailIngestionService {
         if (!mailbox || !job.actorUserId) throw Object.assign(new Error('Import source/account unavailable'), { status: 403 });
         if (mailbox.emailAddress.trim().toLowerCase() !== job.providerAccount) throw Object.assign(new Error('Import account changed'), { status: 403 });
         const staffPull=job.discoveryJson?.staffPull || (job.workKind==='message'&&(await this.dbInstance.select({id:inboundEmailImportJobs.id}).from(inboundEmailImportJobs).where(and(eq(inboundEmailImportJobs.organizationId,job.organizationId),eq(inboundEmailImportJobs.mailboxId,job.mailboxId),sql`${inboundEmailImportJobs.discoveryJson}->'staffPull'->'messageJobs' @> ${JSON.stringify([job.id])}::jsonb and ${inboundEmailImportJobs.discoveryJson}->'staffPull'->'result' is null`)).limit(1))[0]);
-        if(staffPull){const [member]=await this.dbInstance.select({id:users.id}).from(userOrganizations).innerJoin(users,eq(users.id,userOrganizations.userId)).innerJoin(organizations,eq(organizations.id,userOrganizations.organizationId)).where(and(eq(userOrganizations.organizationId,job.organizationId),eq(userOrganizations.userId,job.actorUserId),eq(userOrganizations.isActive,true),eq(users.accountType,'INTERNAL_USER'),eq(organizations.deleteState,'active'),eq(organizations.isArchived,false)));if(!member)throw Object.assign(new Error('Staff pull authority changed'),{status:403});}
+        if(staffPull || staffRecovery){const [member]=await this.dbInstance.select({id:users.id}).from(userOrganizations).innerJoin(users,eq(users.id,userOrganizations.userId)).innerJoin(organizations,eq(organizations.id,userOrganizations.organizationId)).where(and(eq(userOrganizations.organizationId,job.organizationId),eq(userOrganizations.userId,job.actorUserId),eq(userOrganizations.isActive,true),eq(users.accountType,'INTERNAL_USER'),eq(organizations.deleteState,'active'),eq(organizations.isArchived,false)));if(!member)throw Object.assign(new Error('Staff pull authority changed'),{status:403});}
         const [organization] = await this.dbInstance.select({ settings: organizations.settings }).from(organizations).where(eq(organizations.id, job.organizationId)).limit(1);
         const preferences = (organization?.settings as any)?.preferences;
         const settings = resolveInboundEmailIntakeSettingsFromPreferences(preferences);
