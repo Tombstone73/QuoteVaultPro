@@ -17,6 +17,7 @@ import { readNativeReview, nativeReviewAction } from '../services/assistant/exec
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { summarizeCatalogCalculation } from '../services/pricing/catalogCalculation';
 import { normalizeOrderJobLabel, ORDER_JOB_LABEL_REQUIRED_MESSAGE } from '@shared/orderJobLabel';
+import { readChatOrderArtwork, type ReviewedChatArtwork } from '../services/orders/chatOrderArtwork';
 
 const money = z.number().int().min(0).max(100_000_000);
 const poLine = z.object({
@@ -29,7 +30,19 @@ const decision = z.object({ basis:z.enum(['customer','catalog']), comparison:z.s
 const id = z.string().min(1).max(128);
 const selections = z.array(z.object({key:id,value:z.string().min(1).max(256)}).strict()).max(100);
 const config = z.object({productId:id, selections:selections.optional()}).strict();
-const upload = z.object({uploadId:z.string().uuid(),role:z.enum(['artwork','reference']),productionQuantity:z.number().int().positive().nullable(),productionGroupId:z.string().max(128).nullable()}).strict();
+const artworkAssignment = z.object({
+  role: z.enum(['artwork', 'reference']),
+  productionQuantity: z.number().int().positive().nullable(),
+  productionGroupId: z.string().max(128).nullable(),
+}).strict();
+const upload = z.union([
+  artworkAssignment.extend({ uploadId: z.string().uuid() }),
+  artworkAssignment.partial().extend({ attachmentId: z.string().uuid().describe('ID of an active New Chat attachment assigned to this line.') }),
+]);
+type EntryArtwork = {
+  uploadId: string; role: 'artwork' | 'reference'; productionQuantity: number | null; productionGroupId: string | null;
+  name: string; size: number; checksum: string; chatSource?: ReviewedChatArtwork;
+};
 const entryDate=z.string().max(40).refine(v=>Number.isFinite(Date.parse(v)),'Invalid order date').nullable().optional();
 const entryHeader=orderPreparationHeaderSchema.pick({customerId:true,contactId:true,label:true,poNumber:true,priority:true,notesInternal:true,shippingMethod:true,shippingMode:true,shippingInstructions:true}).extend({
   taxOverrideMode:z.enum(["auto","exempt"]).optional(), dueDate:entryDate,promisedDate:entryDate,requestedDueDate:entryDate,productionDueDate:entryDate,deadlineJson:boundedStaffDocument(orderDeadlineStateSchema).nullable().optional(),
@@ -209,25 +222,42 @@ export const orderEntryChoices = defineStaffRead({id:'orders.entryChoices',descr
     return entryChoices(organizationId,input);
   }});
 
-export async function pricedOrderEntry(organizationId:string,userId:string,input:z.infer<typeof orderEntryInput>) {
+export async function pricedOrderEntry(organizationId:string,userId:string,input:z.infer<typeof orderEntryInput>, sourceContext?: StaffOperationActor['sourceContext']) {
   const {customerId,contactId}=input.header;
   if (!customerId && !contactId) throw new StaffOperationError(400,'Select a customer or contact.');
   const [customer]=customerId ? await db.select({id:customers.id,name:customers.companyName}).from(customers).where(and(eq(customers.organizationId,organizationId),eq(customers.id,customerId))) : [];
   const [contact]=contactId ? await db.select({id:customerContacts.id,customerId:customerContacts.customerId,first:customerContacts.firstName,last:customerContacts.lastName}).from(customerContacts).where(and(eq(customerContacts.organizationId,organizationId),eq(customerContacts.id,contactId))) : [];
   if ((customerId&&!customer)||(contactId&&!contact)||(customer&&contact&&contact.customerId!==customer.id)) throw new StaffOperationError(404,'Customer or contact not available for this order.');
   const seen=new Set<string>();
-  const lines=await Promise.all(input.lines.map(async line=>{
+  const lines=await Promise.all(input.lines.map(async (line, index)=>{
     const {product,tree,selected,groups}=await configuration(organizationId,line);
     if(groups.some(g=>!line.selections?.some(s=>s.key===g.selectionKey))) throw new StaffOperationError(400,'Select each visible product option before review.');
     const size=resolveProductMeasurement(product,tree,line.width??null,line.height??null);
     const priced=await priceLineItem({organizationId,productId:product.id,quantity:line.quantity,...size.pricingDimensions,pbv2ExplicitSelections:Object.fromEntries(Object.entries(selected.selected).map(([k,v])=>[k,v.value])),pbv2TreeVersionIdOverride:product.pbv2ActiveTreeVersionId!});
-    const files=[];
-    for (const upload of line.uploads??[]) {
-      if(seen.has(upload.uploadId)) throw new StaffOperationError(400,'An upload can be linked only once.');seen.add(upload.uploadId);
-      const {loadUploadSessionMeta}=await import('../services/chunkedUploads');
-      const meta=await loadUploadSessionMeta(upload.uploadId).catch(()=>null);
-      if (!meta || meta.organizationId!==organizationId || meta.createdByUserId!==userId || meta.purpose!=='order-attachment' || meta.orderId || meta.linkedAt || meta.status!=='finalized' || !meta.checksum || new Date(meta.expiresAt).getTime()<=Date.now()) throw new StaffOperationError(404,'Finalized artwork for this actor was not found.');
-      files.push({...upload,name:meta.originalFilename,size:meta.sizeBytes,checksum:meta.checksum});
+    const files: EntryArtwork[] = [];
+    for (const upload of line.uploads ?? []) {
+      const sourceId = 'attachmentId' in upload ? upload.attachmentId : upload.uploadId;
+      if (seen.has(sourceId)) throw new StaffOperationError(400, 'An upload can be linked only once. Check line ' + (index + 1) + '.');
+      seen.add(sourceId);
+      if ('attachmentId' in upload) {
+        if (!sourceContext?.activeAttachmentIds.includes(sourceId)) {
+          throw new StaffOperationError(404, 'Line ' + (index + 1) + ': attachment ' + sourceId + ' is unavailable in this chat.');
+        }
+        const role = upload.role ?? 'artwork';
+        const file = await readChatOrderArtwork({ organizationId, userId, conversationId: sourceContext.conversationId }, sourceId, index + 1, role);
+        files.push({ uploadId: sourceId, role, productionQuantity: upload.productionQuantity ?? null,
+          productionGroupId: upload.productionGroupId ?? null, name: file.filename, size: file.buffer.length,
+          checksum: fingerprint([file.source.fileRecordId, file.source.sha256]), chatSource: file.source });
+      } else {
+        const { loadUploadSessionMeta } = await import('../services/chunkedUploads');
+        const meta = await loadUploadSessionMeta(upload.uploadId).catch(() => null);
+        if (!meta || meta.organizationId !== organizationId || meta.createdByUserId !== userId ||
+            meta.purpose !== 'order-attachment' || meta.orderId || meta.linkedAt || meta.status !== 'finalized' ||
+            !meta.checksum || new Date(meta.expiresAt).getTime() <= Date.now()) {
+          throw new StaffOperationError(404, 'Finalized artwork for this actor was not found.');
+        }
+        files.push({ ...upload, name: meta.originalFilename, size: meta.sizeBytes, checksum: meta.checksum });
+      }
     }
     const cents=priced.lineTotalCents;
     const source=line.poLine;
@@ -245,8 +275,15 @@ export async function pricedOrderEntry(organizationId:string,userId:string,input
     // Only an exact match to an already saved v1 revision can reuse that review.
     const legacyRevision = source ? fingerprint([input.header.customerId,input.header.contactId,input.header.poNumber,source,product.id,
       priced.pbv2TreeVersionId,line.quantity,size.physicalDimensions,options,calculation,cents]) : null;
-    return {legacyRevision,comparison,detail:{productId:product.id,name:product.name,version:priced.pbv2TreeVersionId,description:line.description??product.name,quantity:line.quantity,dimensions:size.physicalDimensions,selections:line.selections??{},totalCents:cents,files,...(comparison && {comparison})},
-      native:{productId:product.id,description:line.description??product.name,quantity:line.quantity,width:size.physicalDimensions.widthIn,height:size.physicalDimensions.heightIn,unitPrice:cents/100/line.quantity,totalPrice:cents/100,selectedOptions:priced.pbv2SnapshotJson.selectedOptions,optionSelectionsJson:selected,pbv2SnapshotJson:priced.pbv2SnapshotJson,pbv2TreeVersionId:priced.pbv2TreeVersionId,pendingOrderAttachmentUploadIds:files.map(f=>f.uploadId),pendingOrderArtworkAllocations:files.map(f=>({...f,allocationSource:'manual'}))}};
+    const reviewedFiles = files.map(({ chatSource, uploadId, ...file }) => chatSource ? { ...file, attachmentId: uploadId } : { uploadId, ...file });
+    const chatArtwork = files.flatMap(file => file.chatSource ? [{ id: file.uploadId, source: file.chatSource }] : []);
+    return {legacyRevision,comparison,chatArtwork,detail:{productId:product.id,name:product.name,version:priced.pbv2TreeVersionId,description:line.description??product.name,quantity:line.quantity,dimensions:size.physicalDimensions,selections:line.selections??{},totalCents:cents,files:reviewedFiles,...(comparison && {comparison})},
+      native:{productId:product.id,description:line.description??product.name,quantity:line.quantity,width:size.physicalDimensions.widthIn,height:size.physicalDimensions.heightIn,unitPrice:cents/100/line.quantity,totalPrice:cents/100,selectedOptions:priced.pbv2SnapshotJson.selectedOptions,optionSelectionsJson:selected,pbv2SnapshotJson:priced.pbv2SnapshotJson,pbv2TreeVersionId:priced.pbv2TreeVersionId,
+        pendingOrderAttachmentUploadIds:files.map(f=>f.uploadId),
+        pendingOrderArtworkAllocations:files.map(({ uploadId, role, productionQuantity, productionGroupId, chatSource }) => ({
+          uploadId, role, productionQuantity, productionGroupId,
+          allocationSource: chatSource && productionQuantity == null && productionGroupId == null ? 'automatic' : 'manual',
+        }))}};
   }));
   return {customer,contact,lines};
 }

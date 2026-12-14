@@ -121,7 +121,14 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
       const facts=[row('Quantity',text(line.quantity)),row('Extended price',amount(Number(line.totalCents)/100))];
       if(dims?.widthIn && dims.heightIn) facts.push(row('Finished size',text(dims.widthIn)+' × '+text(dims.heightIn)+' in'));
       if(source?.width && source.height) facts.push(row('Printed PO size',text(source.width)+' × '+text(source.height)+' in'));
-      lines.push({name:text(line.name),fields:facts});
+      for (const rawFile of Array.isArray(line.files) ? line.files : []) {
+        const file = record(rawFile);
+        const name = text(file?.name);
+        if (name) facts.push(row(file?.role === 'reference' ? 'Reference' : 'Artwork', name));
+      }
+      const description = text(line.description), product = text(line.name);
+      if (description && description !== product) facts.unshift(row('Line description', description));
+      lines.push({name:product,fields:facts});
     }
     return {title,fields,lines,linesLabel:'Order lines',technical,effects,unlinkedLines,summary:'Prepared for review: '+title+' · '+amount(details.total)+'. '+text(preview?.summary)};
   }

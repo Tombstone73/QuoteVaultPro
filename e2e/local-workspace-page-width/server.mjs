@@ -9,7 +9,7 @@ export const origin = 'http://127.0.0.1:4206';
 const htmlRoutes = new Set(['/', '/orders', '/portal', '/vendors/qa-vendor', '/settings/appearance', '/settings/integrations/quickbooks-sync-queue', ...routes.map(({ pathname }) => pathname)]);
 const policy = "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-export async function startFixture(fixtureOrigin = origin, entry = '/e2e/local-workspace-tabs/app-fixture.tsx', extraHtmlRoutes = []) {
+export async function startFixture(fixtureOrigin = origin, entry = '/e2e/local-workspace-tabs/app-fixture.tsx', extraHtmlRoutes = [], forwardApi) {
   const server = await createServer({
     configFile: false,
     envFile: false,
@@ -25,6 +25,7 @@ export async function startFixture(fixtureOrigin = origin, entry = '/e2e/local-w
             return;
           }
           if (pathname.startsWith('/api/')) {
+            if (forwardApi?.(req, res, url)) return;
             const portal = req.headers.cookie?.includes('workspace-width-profile=portal');
             const response = req.method === 'GET' ? responses(pathname, portal) : undefined;
             res.writeHead(req.method !== 'GET' ? 405 : response === undefined ? 404 : 200, {

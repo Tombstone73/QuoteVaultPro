@@ -1111,6 +1111,189 @@ test('composer contract: current product choices drive a real configured order',
   review.assertReload();
 });
 
+
+test('ordinary New Chat assigns existing PDFs to configured lines by attachment ID', async () => {
+  const [customer] = await db.insert(s.customers).values({
+    organizationId: org, companyName: 'Artwork fixture buyer', creditLimit: '100000', creditLimitConfiguredAt: new Date(),
+  }).returning();
+  const [product] = await db.insert(s.products).values({
+    organizationId: org, name: 'Fixture panel', description: 'Panel', measurementMode: 'quantity_only',
+    pricingProfileKey: 'qty_only', pricingMode: 'quantity', isTaxable: false, requiresProductionJob: false,
+  }).returning();
+  const [version] = await db.insert(s.pbv2TreeVersions).values({
+    organizationId: org, productId: product.id, status: 'ACTIVE', schemaVersion: 2, treeJson: {
+      schemaVersion: 2, rootNodeIds: ['sides'], nodes: { sides: { id: 'sides', label: 'Sides', kind: 'question',
+        input: { type: 'select', required: true, selectionKey: 'sides' }, choices: [{ id: 'double', value: 'double', label: 'Double' }] } },
+      meta: { pricingV2: { base: { perPieceCents: 400 } } },
+    },
+  }).returning();
+  await db.update(s.products).set({ pbv2ActiveTreeVersionId: version.id }).where(eq(s.products.id, product.id));
+
+  const label = `Chat artwork ${randomUUID()}`;
+  const root = await mkdtemp(path.join(tmpdir(), 'ph-chat-order-artwork-'));
+  const priorRoot = process.env.FILE_STORAGE_ROOT;
+  process.env.FILE_STORAGE_ROOT = root;
+  const uploadOrder = [1, 2, 3, 4];
+  const lineOrder = [3, 1, 4, 2];
+  const filenames = (panel: number) => `Panel-${panel}.pdf`;
+  const description = (panel: number) => `Print panel ${panel}`;
+  const originals = new Map<number, Buffer>();
+  const attachmentIds = new Map<number, string>();
+  const inspect = 'Inspect these four PDFs.';
+  const prepare = 'Prepare the order for the fixture buyer. Use double-sided finishing and quantities 3, 1, 4, and 2, in panel order 3, 1, 4, 2.';
+  const rows = () => db.select().from(s.orders).where(and(eq(s.orders.organizationId, org), eq(s.orders.label, label)));
+  const entry = (panels: number[], useArtwork = true) => dispatch('orders.createConfigured', {
+    requestId: randomUUID(), header: { customerId: customer.id, label: useArtwork ? label : label + ' without files' },
+    routeAfterSave: 'save_only', lines: panels.map(panel => ({
+      productId: product.id, description: description(panel), quantity: panel, selections: [{ key: 'sides', value: 'double' }],
+      ...(useArtwork && { uploads: [{ attachmentId: attachmentIds.get(panel) }] }),
+    })),
+  });
+  try {
+    const [provider] = await db.insert(s.storageProviderConfigs).values({
+      organizationId: org, providerType: 'local_filesystem', role: 'canonical',
+      displayName: 'Artwork fixture', status: 'validated', configJson: {},
+    }).returning();
+    await db.insert(s.organizationStorageProfiles).values({
+      organizationId: org, mode: 'titan_managed', status: 'active', primaryProviderConfigId: provider.id, intakeProviderConfigId: provider.id,
+    }).onConflictDoUpdate({ target: s.organizationStorageProfiles.organizationId, set: { primaryProviderConfigId: provider.id, intakeProviderConfigId: provider.id } });
+    for (const panel of uploadOrder) {
+      const document = await PDFDocument.create();
+      document.addPage([72 * (10 + panel), 72 * 18]);
+      const bytes = Buffer.from(await document.save());
+      originals.set(panel, bytes);
+      await writeFile(path.join(root, filenames(panel)), bytes);
+    }
+
+    decide = async ({ goal, activeAttachmentIds, observations }) => {
+      if (goal === inspect) {
+        const ids = activeAttachmentIds ?? [];
+        expect(ids).toHaveLength(4);
+        if (!observations.length) {
+          return { kind: 'call_tools', calls: ids.map(attachmentId => ({
+            toolName: 'application.dispatch', arguments: { operation: 'attachments.inspect', arguments: { attachmentId } },
+          })) };
+        }
+        if (observations.length === 4) {
+          for (const [index, observation] of Array.from(observations.entries())) {
+            expect(observation.status).toBe('succeeded');
+            const data = observation.result?.data as { fileName: string };
+            const panel = uploadOrder.find(number => filenames(number) === data?.fileName);
+            expect(panel).toBeDefined();
+            attachmentIds.set(panel!, ids[index]);
+          }
+          return { kind: 'call_tools', calls: ids.map(attachmentId => ({
+            toolName: 'application.dispatch', arguments: { operation: 'artwork.pdfDimensions', arguments: { source: { attachmentId } } },
+          })) };
+        }
+        for (const [panel, id] of Array.from(attachmentIds)) {
+          expect(observations[4 + ids.indexOf(id)]).toMatchObject({ status: 'succeeded', result: { data: {
+            pageCount: 1, pages: [expect.objectContaining({ widthInches: 10 + panel, heightInches: 18 })],
+          } } });
+        }
+        return { kind: 'complete', response: 'Inspected four panels.' };
+      }
+      expect(goal).toBe(prepare);
+      expect(new Set(activeAttachmentIds)).toEqual(new Set(attachmentIds.values()));
+      if (observations.length) throw new Error('Expected protected review. Received: ' + JSON.stringify(observations));
+      return entry(lineOrder);
+    };
+
+    if (process.env.PH_CHAT_ORDER_ARTWORK_BROWSER === '1') {
+      const listener = app.listen(0, '127.0.0.1');
+      try {
+        await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
+        const { port } = listener.address() as import('node:net').AddressInfo;
+        const { execFile } = await import('node:child_process');
+        const { promisify } = await import('node:util');
+        const { stdout } = await promisify(execFile)(process.execPath, [
+          'e2e/local-workspace-page-width/verify-chat-order-artwork.mjs', String(port), actor, org, root, label, inspect, prepare,
+        ], { timeout: 175000 });
+        console.log(stdout.trim());
+      } finally { listener.close(); }
+    } else {
+      const url = await conversation();
+      const ids = [];
+      for (const panel of uploadOrder) {
+        const uploaded = await request(app).post(url + '/attachments').set(signed())
+          .attach('file', originals.get(panel)!, { filename: filenames(panel), contentType: 'application/pdf' }).expect(201);
+        ids.push(uploaded.body.data.id);
+      }
+      const inspected = await request(app).post(url + '/turns').set(signed()).send({
+        context, message: inspect, attachmentIds: ids, clientRequestId: randomUUID(),
+      }).expect(201);
+      expect(inspected.body.data.message.content).toContain('Inspected four panels.');
+      const review = await reviewed(url, prepare, 'orders.createConfigured');
+      review.assertReload();
+      expect(review.preparedReview.details.lines.map((line: { files: { name: string }[] }) => line.files.map(file => file.name)))
+        .toEqual(lineOrder.map(panel => [filenames(panel)]));
+      expect(await rows()).toHaveLength(0);
+      await review.confirm().set(signed()).expect(200);
+      await review.confirm().set(signed()).expect(200);
+    }
+
+    const saved = await rows();
+    expect(saved).toHaveLength(1);
+    const [order] = saved;
+    const lines = await db.select().from(s.orderLineItems).where(eq(s.orderLineItems.orderId, order.id));
+    const files = await db.select().from(s.orderAttachments).where(eq(s.orderAttachments.orderId, order.id));
+    const artwork = await db.select().from(s.lineItemArtwork).where(eq(s.lineItemArtwork.orderId, order.id));
+    expect(lines).toHaveLength(4);
+    expect(files).toHaveLength(4);
+    expect(artwork).toHaveLength(4);
+    expect(new Set(files.map(file => file.fileRecordId)).size).toBe(4);
+    for (const panel of lineOrder) {
+      const line = lines.find(item => item.description === description(panel));
+      expect(line).toMatchObject({ quantity: panel, optionSelectionsJson: { selected: { sides: { value: 'double' } } } });
+      const file = files.find(item => item.orderLineItemId === line?.id);
+      expect(file).toMatchObject({ originalFilename: filenames(panel) });
+      expect(artwork.find(item => item.lineItemId === line?.id)).toMatchObject({ fileRecordId: file?.fileRecordId, allocationQuantity: panel });
+      const original = await request(app).get(`/api/artwork/file-records/${file?.fileRecordId}/content?variant=original`).set(signed())
+        .buffer(true).parse((response, done) => {
+          const chunks: Buffer[] = [];
+          response.on('data', chunk => chunks.push(Buffer.from(chunk)));
+          response.on('end', () => done(null, Buffer.concat(chunks)));
+        }).expect(200);
+      expect(original.body).toEqual(originals.get(panel));
+    }
+
+    const anotherChat = await conversation();
+    decide = async ({ observations }) => {
+      if (!observations.length) return entry([1]);
+      expect(observations[0].status).not.toBe('succeeded');
+      expect(JSON.stringify(observations[0])).toContain(`Line 1: attachment ${attachmentIds.get(1)} is unavailable in this chat.`);
+      return { kind: 'complete', response: 'The attachment is unavailable in this chat.' };
+    };
+    const denied = await request(app).post(anotherChat + '/turns').set(signed()).send({
+      context, message: 'Use the attachment from the other chat.', clientRequestId: randomUUID(),
+    }).expect(201);
+    expect(denied.body.data.message.content).toContain('unavailable in this chat');
+    expect(denied.body.data.message.structuredCards).not.toContainEqual(expect.objectContaining({ kind: 'action_proposal' }));
+    expect(await rows()).toHaveLength(1);
+
+    const uploaded = await request(app).post(anotherChat + '/attachments').set(signed())
+      .attach('file', originals.get(1)!, { filename: filenames(1), contentType: 'application/pdf' }).expect(201);
+    const staleId = uploaded.body.data.id;
+    attachmentIds.set(1, staleId);
+    decide = async () => entry([1]);
+    const stale = await reviewed(anotherChat, 'Prepare one panel with this attached artwork.', 'orders.createConfigured', [staleId]);
+    const [source] = await db.select().from(s.aiMessageAttachments).where(eq(s.aiMessageAttachments.id, staleId));
+    await db.update(s.fileRecords).set({ lifecycleState: 'deleted' }).where(eq(s.fileRecords.id, source.fileRecordId));
+    await stale.confirm().set(signed()).expect(409);
+    expect(await rows()).toHaveLength(1);
+
+    decide = async () => entry([1], false);
+    const withoutFiles = await reviewed(anotherChat, 'Prepare the line. I will add the artwork later.', 'orders.createConfigured');
+    expect(withoutFiles.preparedReview.details.lines[0].files).toEqual([]);
+    await withoutFiles.confirm().set(signed()).expect(200);
+    const [without] = await db.select().from(s.orders).where(and(eq(s.orders.organizationId, org), eq(s.orders.label, label + ' without files')));
+    expect(await db.select().from(s.orderAttachments).where(eq(s.orderAttachments.orderId, without.id))).toEqual([]);
+  } finally {
+    if (priorRoot === undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT = priorRoot;
+    await rm(root, { recursive: true, force: true });
+  }
+}, 200000);
+
 test('composer contract: a ready intake creates one inactive product with its reviewed option tree', async () => {
   registerCatalogMigrationLabRoutes(app, { ...guards, assertInternalUser: req => req.user?.id === actor, productIntakeAiProvider: null });
   const name = `Contract banner ${randomUUID()}`, secret = `private-source-${randomUUID()}`;
