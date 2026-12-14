@@ -32,7 +32,6 @@ import {
   users,
 } from "@shared/schema";
 import { ACTIVE_PRODUCTION_RUN_STATUSES } from "@shared/productionRunLifecycle";
-import { getProductionMachineOptions } from "@shared/productionMachineOptions";
 
 import { db } from "../db";
 import { hasOperationalEventScope, recordOperationalDependency } from '../services/operationalDependencyEvents';
@@ -42,6 +41,7 @@ import {
   appendEvent,
   consumeReservedMaterialsForLineItem,
   getProductionConfigForOrganization,
+  resolvePrinterOptionsForStation,
   getTimerStateForJob,
   productionStatusSchema,
   productionViewKeySchema,
@@ -875,12 +875,6 @@ function mapFulfillmentLabel(shippingMethod: string | null | undefined): string 
     default:
       return null;
   }
-}
-
-function resolvePrinterOptionsForStation(config: any, stationKey: unknown): string[] {
-  const key = normalizeProductionStationKey(String(stationKey ?? "")) ?? String(stationKey ?? "").trim().toLowerCase();
-  const configured = config?.printerOptionsByStation?.[key];
-  return getProductionMachineOptions(key, Array.isArray(configured) ? configured : undefined);
 }
 
 function resolveLaminationFromOptionRows(rows: ProductionDisplayOptionRow[]): { label: string; source: "option" | "none" } {

@@ -1,3 +1,4 @@
+import { plannedPrinterForStation, type PlannedLinePrinter } from "@shared/orderLinePrinter";
 import { assertProductionCredit } from "./orderCreditHoldService";
 import { assertPhysicalProductionProofGate } from "./proofGateService";
 /**
@@ -271,14 +272,16 @@ export async function routeLineItemToProduction(args: RouteLineItemArgs): Promis
 
     // A bypassed physical line cannot acquire a fresh production owner through
     // direct routing after the scheduler has excluded it.
+    let plannedPrinter: PlannedLinePrinter | null | undefined;
     if (stationKey !== FULFILLMENT_STATION_KEY) {
-      const [line] = await runner.select({ productionBypassed: orderLineItems.productionBypassed })
+      const [line] = await runner.select({ productionBypassed: orderLineItems.productionBypassed, plannedPrinter: orderLineItems.plannedPrinter })
         .from(orderLineItems).where(and(eq(orderLineItems.id, lineItemId), eq(orderLineItems.orderId, orderId)))
         .for("update").limit(1);
       if (!line) throw Object.assign(new Error("Production line item not found."), { statusCode: 404, code: "PRODUCTION_LINE_NOT_FOUND" });
       if (line.productionBypassed) throw Object.assign(new Error("Production was bypassed for this line. Restore or reconcile the bypass before routing work."), {
         statusCode: 409, code: "PRODUCTION_BYPASSED",
       });
+      plannedPrinter = plannedPrinterForStation(line.plannedPrinter, stationKey, stepKey);
     }
 
     await assertProductionCredit(runner, { organizationId, orderId, stationKey, stepKey });
@@ -484,7 +487,9 @@ export async function routeLineItemToProduction(args: RouteLineItemArgs): Promis
           station_key,
           step_key,
           status,
-          total_seconds
+          total_seconds,
+          assigned_printer_id,
+          assigned_printer_name
         )
         values (
           ${organizationId},
@@ -494,7 +499,9 @@ export async function routeLineItemToProduction(args: RouteLineItemArgs): Promis
           ${stationKey},
           ${stepKey},
           ${"queued"},
-          ${0}
+          ${0},
+          ${plannedPrinter?.printerId ?? null},
+          ${plannedPrinter?.printerName ?? null}
         )
         returning id, station_key as "stationKey", step_key as "stepKey", status
       `);

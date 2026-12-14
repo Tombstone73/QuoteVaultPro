@@ -8,6 +8,7 @@ import { parentBundlePricingUpdate } from "./lineItemBundles";
 import { calculateAuthoritativeOrderTax, recalculateEditableOrderFinancialsInTransaction } from "./orders/orderTaxCalculationService";
 import { resolvePersistedLineItemPricing, getPersistedBaseCalculatedTotalCents, mergePricingIntoSpecsJson } from "../lib/lineItemPricingPersistence";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { loadDuplicatePrinterChoices } from "./orderLinePrinterService";
 
 import {
   auditLogs,
@@ -76,6 +77,7 @@ async function prepareDuplication(tx: OrderTransaction, input: RedoAdapterInput,
       const groupId = redoSourceGroupId(line, allSourceLines);
       sourceGroups.set(groupId, [...(sourceGroups.get(groupId) ?? []), line]);
     }
+    const printerChoices = redo ? null : await loadDuplicatePrinterChoices(tx, input.organizationId, sourceOrder.id, sourceLines);
     const lineItems: CreateOrderLineItemInput[] = sourceLines.map((line, index) => {
       const quantity = redo ? redo.lines.find(item => item.sourceLineItemId === line.id)!.quantity : line.quantity;
       const partial = !!redo && quantity !== line.quantity;
@@ -101,6 +103,7 @@ async function prepareDuplication(tx: OrderTransaction, input: RedoAdapterInput,
         : line.nestingConfigSnapshot;
       return ({
       productId: line.productId,
+      plannedPrinter: printerChoices?.get(line.id) ?? null,
       productVariantId: line.productVariantId,
       productType: line.productType,
       description: line.description,
@@ -205,9 +208,10 @@ export async function reviewOrderCopy(tx: OrderTransaction, input: RedoAdapterIn
   const pricing = redo ? (await prepareRedoCommercials(tx,input,redo,prepared)).preview : null;
   const details = {orderId:sourceOrder.id, orderNumber:sourceOrder.orderNumber, state:sourceOrder.state, status:sourceOrder.status,
     customerId:sourceOrder.customerId, contactId:sourceOrder.contactId, sourceTotal:sourceOrder.total,
-    lines:sourceLines.map((l,i) => ({id:l.id, description:l.description, role:prepared.lineItems[i].lineItemRole, sourceParentId:l.parentLineItemId, quantity:prepared.lineItems[i].quantity,sourceLineTotal:l.totalPrice})),
+    lines:sourceLines.map((l,i) => ({id:l.id, description:l.description, role:prepared.lineItems[i].lineItemRole, sourceParentId:l.parentLineItemId, quantity:prepared.lineItems[i].quantity,sourceLineTotal:l.totalPrice,
+      ...(!redo && { plannedPrinter: prepared.lineItems[i].plannedPrinter ?? null })})),
     artwork:reusableArtwork.map(a => ({id:a.id,lineItemId:a.lineItemId,fileRecordId:a.fileRecordId,attachmentId:sourceAttachments.find(f=>f.orderLineItemId===a.lineItemId && f.fileRecordId===a.fileRecordId)?.id ?? null})), pricing};
-  return {details, summary:`${redo?'Replace selected lines from':'Duplicate'} order ${sourceOrder.orderNumber}`, revision:createHash('sha256').update(JSON.stringify([sourceOrder,sourceLines,reusableArtwork,sourceAttachments,pricing])).digest('hex')};
+  return {details, summary:`${redo?'Replace selected lines from':'Duplicate'} order ${sourceOrder.orderNumber}`, revision:createHash('sha256').update(JSON.stringify([sourceOrder,sourceLines,reusableArtwork,sourceAttachments,pricing, ...(!redo ? [details.lines] : [])])).digest('hex')};
 }
 
 export async function previewRedoOrder(input: RedoAdapterInput & { details: RedoOrderDetails }) {

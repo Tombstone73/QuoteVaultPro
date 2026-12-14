@@ -42,6 +42,7 @@ export default {
     '**/tests/developerPortalImpersonation.postgres.integration.ts',
     '**/tests/orderTravelerActiveLines.postgres.integration.ts',
     '**/tests/productionCancellationIntegrity.postgres.integration.ts',
+    '**/tests/orderLinePrinter.postgres.integration.ts',
     '**/tests/inboundReviewCorrections.postgres.integration.ts',
     '**/tests/quickBooksPaymentMethods.postgres.integration.ts',
     '**/tests/quickBooksInvoicePreviewPagination.postgres.integration.ts',

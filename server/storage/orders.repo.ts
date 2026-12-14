@@ -398,7 +398,7 @@ const ORDER_ATTACHMENT_SAFE_SELECT = {
     updatedAt: orderAttachments.updatedAt,
 } as const;
 
-export type CreateOrderLineItemInput = Omit<InsertOrderLineItem, 'orderId' | 'optionSelectionsJson' | 'requiresDesign' | 'requiresProofApproval' | 'status' | 'workflowState' | 'designStatus' | 'width' | 'height' | 'sqft' | 'unitPrice' | 'totalPrice' | 'flatFeeAmountSnapshot' | 'hourlyRateSnapshot' | 'overageRateSnapshot' | 'internalLaborRateSnapshot' | 'taxAmount'> &
+export type CreateOrderLineItemInput = { plannedPrinter?: typeof orderLineItems.$inferSelect.plannedPrinter } & Omit<InsertOrderLineItem, 'orderId' | 'optionSelectionsJson' | 'requiresDesign' | 'requiresProofApproval' | 'status' | 'workflowState' | 'designStatus' | 'width' | 'height' | 'sqft' | 'unitPrice' | 'totalPrice' | 'flatFeeAmountSnapshot' | 'hourlyRateSnapshot' | 'overageRateSnapshot' | 'internalLaborRateSnapshot' | 'taxAmount'> &
     Partial<Pick<InsertOrderLineItem, 'status' | 'workflowState' | 'designStatus'>> & {
     width?: number | string | null;
     height?: number | string | null;
@@ -2023,6 +2023,7 @@ export class OrdersRepository {
                     requiresProofApproval: requiresProofApprovalSafe,
                     requiresPrepress: requiresPrepressSafe,
                     productionNotes: (li as any).productionNotes ?? null,
+                    plannedPrinter: li.plannedPrinter ?? null,
                     specsJson: specsJsonWithPricing,
                     selectedOptions: selectedOptionsSafe,
                     optionSelectionsJson: (li as any).optionSelectionsJson ?? null,

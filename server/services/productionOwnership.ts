@@ -16,7 +16,9 @@ import { assertPhysicalProductionProofGate } from "./proofGateService";
  */
 
 import { and, eq, notInArray, desc, sql, inArray } from "drizzle-orm";
-import { productionJobs } from "@shared/schema";
+import { orderLineItems, productionJobs } from "@shared/schema";
+import { plannedPrinterForStation } from "@shared/orderLinePrinter";
+import { normalizeProductionStationKey } from "@shared/productionStations";
 import {
   TERMINAL_PRODUCTION_STATUSES,
   isOperationallyActiveProductionJob,
@@ -419,13 +421,20 @@ export async function transitionToStation(
     status: string;
   };
 
+  const [line] = normalizeProductionStationKey(args.targetStationKey)
+    ? await tx.select({ plannedPrinter: orderLineItems.plannedPrinter }).from(orderLineItems)
+        .where(and(eq(orderLineItems.id, args.lineItemId), eq(orderLineItems.orderId, args.orderId)))
+    : [];
+  const plannedPrinter = plannedPrinterForStation(line?.plannedPrinter, args.targetStationKey, args.targetStepKey);
   const insertResult = await tx.execute(sql`
       INSERT INTO production_jobs (
         organization_id, order_id, line_item_id, station_id,
-        station_key, step_key, status, total_seconds, started_at, completed_at, updated_at
+        station_key, step_key, status, total_seconds, started_at, completed_at, updated_at,
+        assigned_printer_id, assigned_printer_name
       ) VALUES (
         ${args.organizationId}, ${args.orderId}, ${args.lineItemId}, ${stationId},
-        ${args.targetStationKey}, ${args.targetStepKey}, ${"queued"}, ${0}, ${null}, ${null}, ${now}
+        ${args.targetStationKey}, ${args.targetStepKey}, ${"queued"}, ${0}, ${null}, ${null}, ${now},
+        ${plannedPrinter?.printerId ?? null}, ${plannedPrinter?.printerName ?? null}
       )
       ON CONFLICT (organization_id, line_item_id, station_id)
       WHERE station_id IS NOT NULL
@@ -437,6 +446,12 @@ export async function transitionToStation(
         total_seconds = EXCLUDED.total_seconds,
         started_at = EXCLUDED.started_at,
         completed_at = EXCLUDED.completed_at,
+        assigned_printer_id = CASE
+          WHEN production_jobs.assigned_printer_id IS NULL AND production_jobs.assigned_printer_name IS NULL
+          THEN EXCLUDED.assigned_printer_id ELSE production_jobs.assigned_printer_id END,
+        assigned_printer_name = CASE
+          WHEN production_jobs.assigned_printer_id IS NULL AND production_jobs.assigned_printer_name IS NULL
+          THEN EXCLUDED.assigned_printer_name ELSE production_jobs.assigned_printer_name END,
         updated_at = EXCLUDED.updated_at
       WHERE lower(coalesce(production_jobs.status, '')) IN (${sql.join(
         TERMINAL_JOB_STATUSES.map((status) => sql`${status}`),

@@ -4237,6 +4237,7 @@ export const orderLineItems = pgTable("order_line_items", {
   overrideReason: text("override_reason"),
   // Line item production notes (migration 0040)
   productionNotes: text("production_notes"),
+  plannedPrinter: jsonb("planned_printer").$type<import("./orderLinePrinter").PlannedLinePrinter>(),
   // Explicit operational override for non-produced sales (blank media, hardware,
   // raw materials, etc.). This never represents production completion.
   productionBypassed: boolean("production_bypassed").notNull().default(false),
@@ -4437,6 +4438,7 @@ export const orderLineItemComponents = pgTable("order_line_item_components", {
 ]);
 
 export const insertOrderLineItemSchema = createInsertSchema(orderLineItems).omit({
+  plannedPrinter: true,
   id: true,
   createdAt: true,
   updatedAt: true,

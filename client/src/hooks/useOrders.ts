@@ -175,6 +175,7 @@ export type Order = {
 };
 
 export type OrderLineItem = {
+  printerAssignment?: import("@shared/orderLinePrinter").OrderLinePrinterView | null;
   id: string;
   orderId: string;
   quoteLineItemId: string | null;
