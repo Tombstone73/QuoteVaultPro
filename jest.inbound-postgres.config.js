@@ -43,6 +43,7 @@ export default {
     '**/tests/orderTravelerActiveLines.postgres.integration.ts',
     '**/tests/productionCancellationIntegrity.postgres.integration.ts',
     '**/tests/orderLinePrinter.postgres.integration.ts',
+    '**/tests/orderLineSparseEdit.postgres.integration.ts',
     '**/tests/orderQuoteCopy.postgres.integration.ts',
     '**/tests/inboundReviewCorrections.postgres.integration.ts',
     '**/tests/quickBooksPaymentMethods.postgres.integration.ts',

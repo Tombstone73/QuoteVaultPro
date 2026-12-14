@@ -63,7 +63,6 @@ import { toAttachmentViewerAttachments } from "@/lib/attachmentViewer";
 import { OrderLineItemArtworkPreview } from "@/components/orders/OrderLineItemArtworkPreview";
 import { resolveOrdersArtworkViewerIndex, type OrdersArtworkViewerTarget } from "@/lib/ordersArtworkViewer";
 import { deriveLineItemPricingDisplay, deriveVisibleLineItemPriceDisplay } from "@/components/orders/lineItemPricingDisplay";
-import { buildQuoteCalculatePayload } from "@/components/orders/quoteCalculatePayload";
 import { filterAndPrioritizeProductsForMaterial } from "@/components/orders/productSuggestionPriority";
 import { injectDerivedMaterialOptionIntoProductOptions } from "@shared/productOptionUi";
 import { useToast } from "@/hooks/use-toast";
@@ -144,10 +143,11 @@ import {
   buildProductReplacementDraft,
   buildOrderLineItemDuplicatePayload,
   buildSavedSnapshotAfterLineItemSave,
+  buildOrderLinePricingChanges,
+  stableStringify,
   changedWorkflowRequirements,
   hydrateExpandedOrderLineItemOptionState,
   hydratePersistedArtworkSideIntent,
-  mergeArtworkSideIntentIntoSpecs,
   hasOrderLineItemDraftChanges,
   reconcileLineItemListSafely,
   normalizeVariantId,
@@ -343,16 +343,6 @@ function useDebouncedEffect(effect: () => void, deps: any[], delayMs: number) {
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
-}
-
-function stableStringify(value: unknown): string {
-  if (value === null || value === undefined) return "";
-  if (typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
-
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
-  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(obj[key])}`).join(",")}}`;
 }
 
 function workflowBadgeVariant(state: string | undefined): "default" | "secondary" | "outline" | "destructive" {
@@ -621,7 +611,6 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
   function OrderLineItemsSection({
   orderNumber,
   orderId,
-  customerId,
   readOnly,
   commercialPricingEditable = false,
   lineItems,
@@ -1515,7 +1504,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     },
   });
 
-  // PBV2 snapshot from /calculate response (contains treeJson, visibleNodeIds, selections)
+  // Saved pricing details or the compact preview used for price and media fit.
   const [pbv2SnapshotJson, setPbv2SnapshotJson] = useState<any>(null);
 
   // Render PBV2 controls from the product's active tree, not pricing snapshots/results.
@@ -2279,6 +2268,21 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     savedSnapshotVersion,
   ]);
 
+  const getDraftPricingChanges = (saved: OrderLineItemSavedSnapshot) => buildOrderLinePricingChanges(saved, {
+    productId: currentDraftProductId,
+    productVariantId: currentDraftProductVariantId,
+    width: widthNum,
+    height: heightNum,
+    quantity: qtyNum,
+    optionSelections,
+    optionSelectionsV2: optionSelectionsV2.selected ?? {},
+  }, {
+    dimensionsRequired: dimsRequired,
+    pbv2: isPbv2Mode,
+    optionsEdited: Boolean(expandedItem && userEditedOptionsByLineItemId[expandedItem.id]),
+    legacySelectedOptions: isPbv2Mode ? [] : buildSelectedOptionsArray(expandedProductOptions, optionSelections, widthNum, heightNum, qtyNum),
+  });
+
   // Debounced live-preview price calculation for the expanded line item.
   //
   // The debounce is keyed ONLY on primitives — the `calcKey` string plus a few
@@ -2337,17 +2341,10 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       }
 
       const saved = savedSnapshotRef.current[expandedItem.id];
-      const pricingInputsMatchSaved =
-        Boolean(saved) &&
-        currentDraftProductId === saved!.productId &&
-        normalizeVariantId(currentDraftProductVariantId) === normalizeVariantId(saved!.productVariantId) &&
-        pbv2TreeVersionId === saved!.pbv2TreeVersionId &&
-        Math.abs(widthNum - saved!.width) <= 0.01 &&
-        Math.abs(heightNum - saved!.height) <= 0.01 &&
-        qtyNum === saved!.quantity &&
-        (isPbv2Mode
-          ? stableStringify(optionSelectionsV2?.selected || {}) === stableStringify(saved!.optionSelectionsV2 || {})
-          : JSON.stringify(optionSelections || {}) === JSON.stringify(saved!.optionSelections || {}));
+      const expectedUpdatedAt = workflowEditVersionRef.current[expandedItem.id];
+      if (!saved || !expectedUpdatedAt) return;
+      const changes = getDraftPricingChanges(saved);
+      const pricingInputsMatchSaved = Object.keys(changes).length === 0;
 
       if (pricingInputsMatchSaved && !pendingPriceOverrideById[expandedItem.id]) {
         const persistedPricing = hydrateLineItemEditPricingState(expandedItem);
@@ -2377,18 +2374,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       const requestFingerprint = calcKey;
       const requestedBecauseOfUserChange = true;
 
-      // Payload is always built from current DRAFT state (qty/dims/options).
-      const payload = buildQuoteCalculatePayload({
-        productId: currentDraftProductId,
-        variantId: currentDraftProductVariantId,
-        widthNum,
-        heightNum,
-        qtyNum,
-        isPbv2Mode,
-        optionSelectionsV2Selected: optionSelectionsV2.selected || {},
-        optionSelectionsV1: optionSelections,
-        customerId,
-      });
+      const payload = { expectedUpdatedAt, ...changes };
 
       setIsCalculating(true);
       setCalcError(null);
@@ -2396,15 +2382,13 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
         seq,
         payloadQuantity: qtyNum,
         payloadSelections:
-          (payload.optionSelectionsJson as Record<string, unknown>) ??
-          (payload.selectedOptions as Record<string, unknown>) ??
-          {},
+          ('optionSelectionsJson' in changes ? changes.optionSelectionsJson?.selected : undefined) ?? {},
         responseTotal: null,
         status: "pending",
         at: new Date().toISOString(),
       });
 
-      apiRequest("POST", "/api/quotes/calculate", payload)
+      apiRequest("POST", `/api/order-line-items/${expandedItem.id}/pricing-preview`, payload)
         .then((r) => r.json())
         .then((data) => {
           const gate = shouldApplyOrderLineItemPreviewResult({
@@ -2444,7 +2428,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
             prev && prev.seq === seq ? { ...prev, responseTotal: price, status: "ok" } : prev,
           );
 
-          // Store PBV2 snapshot from response (contains treeJson, visibleNodeIds, selections)
+          // Only pricing details are used from the preview.
           if (data?.pbv2SnapshotJson) {
             setPbv2SnapshotJson(data.pbv2SnapshotJson);
           }
@@ -2518,7 +2502,6 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       isPbv2Mode,
       optionsV2Valid,
       expandedSkipsPrintOptionValidation,
-      customerId,
       pbv2TreeVersionId,
       widthNum,
       heightNum,
@@ -2537,19 +2520,22 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     opts?: { silent?: boolean },
   ): Promise<{ saved: boolean; error?: string }> => {
     if (!expandedItem) return { saved: true };
-    if (isPbv2Mode && !optionsV2Valid && !expandedSkipsPrintOptionValidation) {
-      const message = "Complete required product options before saving.";
-      setCalcError(message);
-      return { saved: false, error: message };
-    }
     const itemId = expandedItem.id;
     const lineItemMutation = opts?.silent ? updateLineItemSilent : updateLineItem;
     let correctionPayload: any = null;
 
     const pendingCommercialPricing = pendingPriceOverrideById[itemId];
-    const physicalPricingDriversDirty = pricingDirtyByUserRef.current[itemId] === true;
     const commercialPriceOverrideDirty = commercialPriceOverrideDirtyRef.current[itemId] === true;
     const savedForCommercialSave = savedSnapshotRef.current[itemId];
+    const expectedUpdatedAt = workflowEditVersionRef.current[itemId];
+    if (!savedForCommercialSave || !expectedUpdatedAt) return { saved: false, error: "Refresh the Order to confirm the current line version before saving." };
+    const pricingChanges = getDraftPricingChanges(savedForCommercialSave);
+    const physicalPricingDriversDirty = Object.keys(pricingChanges).length > 0;
+    if (physicalPricingDriversDirty && isPbv2Mode && !optionsV2Valid && !expandedSkipsPrintOptionValidation) {
+      const message = "Complete required product options before saving.";
+      setCalcError(message);
+      return { saved: false, error: message };
+    }
     const safeMetadataChanged = Boolean(savedForCommercialSave && (
       (notes || "") !== (savedForCommercialSave.notes || "")
       || (notesDraftById[itemId] ?? "") !== (savedForCommercialSave.productionNotes || "")
@@ -2579,50 +2565,28 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     setRoutingSaveError(null);
 
     try {
-      const persistedPricing = hydrateLineItemEditPricingState(expandedItem);
-      const pendingPricing = pendingPriceOverrideById[itemId];
-      const pricingForSave = pendingPricing ?? (
-        persistedPricing.hasPriceOverride && persistedPricing.priceOverrideMode
-          ? applyLineItemEditPriceOverride({
-              baseCalculatedTotalCents: persistedPricing.baseCalculatedTotalCents,
-              quantity: qtyNum,
-              mode: persistedPricing.priceOverrideMode,
-              valueCents: persistedPricing.priceOverrideValueCents,
-              valuePercent: persistedPricing.priceOverrideValuePercent,
-            })
-          : null
-      );
-      const totalPrice = pricingForSave
-        ? pricingForSave.effectiveTotalCents / 100
-        : Number.isFinite(computedTotal)
-          ? (computedTotal as number)
-          : persistedPricing.persistedEffectiveTotalCents / 100;
-      const unitPrice = qtyNum > 0 ? totalPrice / qtyNum : 0;
+      const currentNotes = notes || "";
       const productionNotesDraft = notesDraftById[itemId] ?? "";
-      const productChanged =
-        currentDraftProductId !== String(expandedItem.productId || "") ||
-        normalizeVariantId(currentDraftProductVariantId) !== normalizeVariantId(expandedItem.productVariantId);
-
-      const selectedOptionsArray = buildSelectedOptionsArray(expandedProductOptions, optionSelections, widthNum, heightNum, qtyNum);
-      const replacementInitialDraft = productChanged ? initialDraftDebugByLineItemId[itemId] : null;
+      const productChanged = pricingChanges.productId !== undefined;
       const artworkRemoval = artworkRemovalByLineItemId[itemId];
-      const baseSpecsJson = productChanged
-        ? {}
-        : removeArtworkFileReferencesFromSpecs({
-            specsJson: expandedItem.specsJson || {},
-            fileIds: artworkRemoval?.fileIds ?? [],
-            removedSide: artworkRemoval?.removedBothSide ? "both" : null,
-          });
-      const nextSpecsJson = mergeArtworkSideIntentIntoSpecs({
-        ...baseSpecsJson,
-        notes: notes || "",
-        lineItemNotes: {
-          ...(productChanged ? {} : (((expandedItem.specsJson as any)?.lineItemNotes as any) || {})),
-          descLong: productionNotesDraft,
-        },
-        selectedOptions: selectedOptionsArray,
-        ...(replacementInitialDraft
-          ? {
+      const savedBrief = designBriefSnapshotRef.current[itemId] ?? EMPTY_DESIGN_BRIEF_DRAFT;
+      const designBriefChanged = stableStringify(savedBrief) !== stableStringify(designBriefDraft);
+      const pendingPricing = pendingPriceOverrideById[itemId];
+      const totalPrice = pendingPricing ? pendingPricing.effectiveTotalCents / 100
+        : (computedTotal ?? savedForCommercialSave.totalPrice);
+
+      // Replacement and attachment cleanup already have an explicit specs contract.
+      // Ordinary description, production notes and artwork-side edits only send
+      // the fields owned by these controls.
+      const replacementInitialDraft = productChanged ? initialDraftDebugByLineItemId[itemId] : null;
+      const specsJson = productChanged || artworkRemoval?.fileIds.length
+        ? {
+            ...(productChanged ? {} : removeArtworkFileReferencesFromSpecs({
+              specsJson: expandedItem.specsJson,
+              fileIds: artworkRemoval?.fileIds ?? [],
+              removedSide: artworkRemoval?.removedBothSide ? "both" : null,
+            })),
+            ...(replacementInitialDraft && {
               initialDraft: {
                 requiresDesign: replacementInitialDraft.requiresDesign,
                 requiresPrepress: replacementInitialDraft.requiresPrepress,
@@ -2632,71 +2596,34 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
                 optionSelectionsJson: replacementInitialDraft.optionSelectionsJson,
                 renderedOptionLabels: replacementInitialDraft.sortedOptionLabels,
               },
-            }
-          : {}),
-      }, useSameArtworkBothSides);
-
-      const savedPricingDrivers = savedSnapshotRef.current[itemId];
-      const pricingDriversChangedForSave = Boolean(
-        savedPricingDrivers && (
-          currentDraftProductId !== savedPricingDrivers.productId ||
-          normalizeVariantId(currentDraftProductVariantId) !== normalizeVariantId(savedPricingDrivers.productVariantId) ||
-          Math.abs(widthNum - savedPricingDrivers.width) > 0.01 ||
-          Math.abs(heightNum - savedPricingDrivers.height) > 0.01 ||
-          qtyNum !== savedPricingDrivers.quantity ||
-          (
-            isPbv2Mode
-              ? stableStringify(optionSelectionsV2?.selected || {}) !== stableStringify(savedPricingDrivers.optionSelectionsV2 || {})
-              : JSON.stringify(optionSelections || {}) !== JSON.stringify(savedPricingDrivers.optionSelections || {})
-          )
-        )
-      );
-      const isPbv2 = Boolean(effectivePbv2Tree || pbv2SnapshotJson?.treeJson);
-      const v2Patch = isPbv2
-        ? { 
-            optionSelectionsJson: optionSelectionsV2,
-            // Store PBV2 preview snapshots only when the user changed pricing
-            // drivers. Override-only saves must preserve the persisted base.
-            ...(pricingDriversChangedForSave ? { pbv2SnapshotJson: pbv2SnapshotJson || undefined } : {}),
+            }),
           }
-        : {
-            optionSelectionsJson: null,
-            pbv2SnapshotJson: null,
-            pbv2TreeVersionId: null,
-          };
+        : undefined;
 
-      if (!workflowEditVersionRef.current[itemId]) {
-        throw new OrderLineItemApiError("Cannot confirm the line version. Refresh the Order before saving workflow requirements.", "ROUTING_VERSION_REQUIRED");
-      }
-      correctionPayload = {
-          expectedUpdatedAt: workflowEditVersionRef.current[itemId],
-          productId: currentDraftProductId,
-          productVariantId: currentDraftProductVariantId,
-          width: dimsRequired ? widthNum : null,
-          height: dimsRequired ? heightNum : null,
-          quantity: qtyNum,
-          description: notes || "",
-          ...changedWorkflowRequirements(
-            { requiresDesign: requiresDesignInput, requiresPrepress: requiresPrepressInput, requiresProofApproval: requiresProofApprovalInput },
-            savedForCommercialSave,
-            Boolean(savedForCommercialSave && currentDraftProductId !== savedForCommercialSave.productId),
-          ),
-          unitPrice: unitPrice.toFixed(2),
-          totalPrice: totalPrice.toFixed(2),
-          ...(pricingForSave
-            ? {
-                priceOverrideMode: pricingForSave.hasPriceOverride ? pricingForSave.priceOverrideMode : null,
-                priceOverrideValueCents: pricingForSave.hasPriceOverride ? pricingForSave.priceOverrideValueCents : null,
-                priceOverrideValuePercent: pricingForSave.hasPriceOverride ? pricingForSave.priceOverrideValuePercent : null,
-                overridePriceCents: pricingForSave.hasPriceOverride ? pricingForSave.effectiveTotalCents : null,
-                overrideReason: null,
-              }
-            : {}),
-          selectedOptions: selectedOptionsArray,
-          specsJson: nextSpecsJson,
-          ...(v2Patch as any),
+      const changes = {
+        ...pricingChanges,
+        ...(currentNotes !== savedForCommercialSave.notes && { description: currentNotes }),
+        ...((productChanged || productionNotesDraft !== savedForCommercialSave.productionNotes) && { productionNotes: productionNotesDraft }),
+        ...((productChanged || useSameArtworkBothSides !== savedForCommercialSave.useSameArtworkBothSides) && { useSameArtworkBothSides }),
+        ...changedWorkflowRequirements(
+          { requiresDesign: requiresDesignInput, requiresPrepress: requiresPrepressInput, requiresProofApproval: requiresProofApprovalInput },
+          savedForCommercialSave,
+          productChanged,
+        ),
+        ...(pendingPricing && commercialPriceOverrideDirty && {
+          priceOverrideMode: pendingPricing.priceOverrideMode,
+          ...(pendingPricing.hasPriceOverride && {
+            ...(pendingPricing.priceOverrideValueCents !== null && { priceOverrideValueCents: pendingPricing.priceOverrideValueCents }),
+            ...(pendingPricing.priceOverrideValuePercent !== null && { priceOverrideValuePercent: pendingPricing.priceOverrideValuePercent }),
+          }),
+        }),
+        ...(specsJson !== undefined && { specsJson }),
       };
-      const savedLineItem = await lineItemMutation.mutateAsync({ id: itemId, data: correctionPayload });
+      correctionPayload = { expectedUpdatedAt, ...changes };
+      const savedLineItem = Object.keys(changes).length
+        ? await lineItemMutation.mutateAsync({ id: itemId, data: correctionPayload, editor: true })
+        : expandedItem;
+      setPbv2SnapshotJson(getPbv2SnapshotFromLineItem(savedLineItem));
       if (typeof (savedLineItem as any)?.updatedAt === "string") workflowEditVersionRef.current[itemId] = (savedLineItem as any).updatedAt;
       if (savedForCommercialSave && requiresProofApprovalInput && shouldWarnAfterProofRequirementSave({
         previousRequiresProof: savedForCommercialSave.requiresProofApproval,
@@ -2728,10 +2655,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       onDraftLineItemPricingChange?.(itemId, null);
       resetPricingDirtyByUser(itemId);
 
-      const shouldPersistDesignBrief = Boolean(designBriefQuery.data?.id)
-        || Boolean(designBriefQuery.data?.effectiveRequiresDesign)
-        || hasAnyDesignBriefText(designBriefDraft);
-      if (shouldPersistDesignBrief) {
+      if (designBriefChanged) {
         await saveDesignBrief.mutateAsync({
           lineItemId: itemId,
           data: designBriefDraft,
@@ -2788,10 +2712,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       setTimeout(() => setSavedItemId(null), 2000);
       setTimeout(() => setDesignBriefSavedAt(null), 2000);
 
-      if (onAfterLineItemsChange) {
-        await onAfterLineItemsChange();
-      }
-      await queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "line-item-previews"] });
+      if (designBriefChanged && onAfterLineItemsChange) await onAfterLineItemsChange();
       return { saved: true };
     } catch (error: any) {
       // Keep the aggregate Totals panel server-authoritative after any
@@ -2867,14 +2788,25 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     const lineItemId = String(item.id);
     setSavingItemId(lineItemId);
     try {
-      await updateLineItemCommercialPricing.mutateAsync({
+      const expectedUpdatedAt = workflowEditVersionRef.current[lineItemId] ?? item.updatedAt;
+      if (typeof expectedUpdatedAt !== "string") throw new Error("Refresh the Order to confirm the current line version before saving.");
+      const saved = await updateLineItemCommercialPricing.mutateAsync({
         id: lineItemId,
+        editor: true,
         data: {
+          expectedUpdatedAt,
           priceOverrideMode: pricing.hasPriceOverride ? pricing.priceOverrideMode : null,
-          priceOverrideValueCents: pricing.hasPriceOverride ? pricing.priceOverrideValueCents : null,
-          priceOverrideValuePercent: pricing.hasPriceOverride ? pricing.priceOverrideValuePercent : null,
+          ...(pricing.hasPriceOverride && {
+            ...(pricing.priceOverrideValueCents !== null && { priceOverrideValueCents: pricing.priceOverrideValueCents }),
+            ...(pricing.priceOverrideValuePercent !== null && { priceOverrideValuePercent: pricing.priceOverrideValuePercent }),
+          }),
         },
       });
+      if (saved?.updatedAt) workflowEditVersionRef.current[lineItemId] = saved.updatedAt;
+      if (expandedItem?.id === lineItemId) {
+        setComputedTotal(Number(saved.totalPrice));
+        setComputedTotalQty(saved.quantity);
+      }
       setPendingPriceOverrideById((prev) => {
         if (!prev[lineItemId]) return prev;
         const next = { ...prev };
@@ -2883,7 +2815,6 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       });
       onDraftLineItemPricingChange?.(lineItemId, null);
       resetPricingDirtyByUser(lineItemId);
-      if (onAfterLineItemsChange) await onAfterLineItemsChange();
     } finally {
       setSavingItemId(null);
     }
@@ -3783,7 +3714,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
                                         const lineItemId = String(item.id);
                                         // A unit-price edit is always the canonical after-margin unit override.
                                         // It deliberately reuses the normal override payload/audit path.
-                                        markPricingDirtyByUser(lineItemId, "unit_price_override");
+                                        markPricingDirtyByUser(lineItemId, "price_override_unit");
                                         setPriceOverrideModeById((prev) => ({ ...prev, [lineItemId]: "override_unit_after_margin" }));
                                         setEditingPriceFieldById((prev) => ({ ...prev, [lineItemId]: "unit" }));
                                         setPriceEditTextById((prev) => ({ ...prev, [lineItemId]: unitPriceEditorValue.toFixed(2) }));
@@ -3820,7 +3751,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
                                           mode,
                                           valueCents: nextCents,
                                         });
-                                        markPricingDirtyByUser(lineItemId, "unit_price_override_value");
+                                        markPricingDirtyByUser(lineItemId, "price_override_unit_value");
                                         if (commercialPricingOnly) {
                                           setEditingPriceItemId((prev) => (prev === lineItemId ? null : prev));
                                           void saveCommercialPricing(item, nextPricing);

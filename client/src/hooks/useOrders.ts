@@ -71,12 +71,12 @@ export function isNonWorkflowOrderHeaderPatch(patch: Record<string, unknown>): b
   return Object.keys(patch).every((field) => NON_WORKFLOW_ORDER_HEADER_FIELDS.has(field));
 }
 
-export function invalidateOrderOperationalQueries(queryClient: QueryClient, orderId?: string) {
+export function invalidateOrderOperationalQueries(queryClient: QueryClient, orderId?: string, options?: { detailAlreadyRefreshed?: boolean }) {
   if (orderId) {
     // List Close Job actions subscribe to this canonical preview separately
     // from the Order detail/list projections.
     queryClient.invalidateQueries({ queryKey: ["orders", orderId, "historical-fulfillment-reconciliation"] });
-    queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId) });
+    if (!options?.detailAlreadyRefreshed) queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId) });
     queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(orderId) });
     queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId] });
     queryClient.invalidateQueries({ queryKey: [`/api/orders/${orderId}/attachments`] });
@@ -408,6 +408,9 @@ export type OrderWithRelations = Order & {
   proofCounts?: OrderProofCounts;
   proofLineItemId?: string | null;
   lineItems: (OrderLineItem & {
+    pbv2SnapshotJson?: Record<string, unknown> | null;
+    pbv2TreeVersionId?: string | null;
+    pricedAt?: string | null;
     product: any;
     productVariant?: any;
     lineNumber?: number;
@@ -973,6 +976,32 @@ export function useConvertQuoteToOrder(quoteId?: string | null) {
   });
 }
 
+async function readEditedOrder(queryClient: QueryClient, orderId: string, compact: boolean) {
+  const key = orderDetailQueryKey(orderId);
+  if (compact) await queryClient.cancelQueries({ queryKey: key, exact: true });
+  const response = await apiFetch('/api/orders/' + orderId + (compact ? '?view=line-editor' : ''), { credentials: 'include', cache: 'no-store' });
+  if (!response.ok) throw new Error('Order readback failed');
+  const order: OrderWithRelations = await response.json();
+  if (compact) {
+    const previous = queryClient.getQueryData<OrderWithRelations>(key);
+    const previousById = new Map(previous?.lineItems.map(line => [line.id, line]));
+    order.lineItems = order.lineItems.map(line => {
+      const cached = previousById.get(line.id);
+      if (!cached?.pbv2SnapshotJson || !line.pbv2SnapshotJson || cached.productId !== line.productId) return line;
+      // A compact readback includes the latest pricing and selections but omits
+      // the versioned tree. Reuse a cached tree only for its exact saved version.
+      const snapshot = line.pbv2SnapshotJson as Record<string, unknown>;
+      const cachedSnapshot = cached.pbv2SnapshotJson as Record<string, unknown>;
+      const version = line.pbv2TreeVersionId ?? snapshot.treeVersionId;
+      const cachedVersion = cached.pbv2TreeVersionId ?? cachedSnapshot.treeVersionId;
+      if (version ? version !== cachedVersion : String(line.pricedAt) !== String(cached.pricedAt)) return line;
+      return { ...line, pbv2SnapshotJson: { ...snapshot, treeJson: cachedSnapshot.treeJson } };
+    });
+    queryClient.setQueryData(key, order);
+  }
+  return order;
+}
+
 export function useUpdateOrderLineItem(
   orderId: string,
   options?: {
@@ -984,7 +1013,7 @@ export function useUpdateOrderLineItem(
   const shouldToast = options?.toast !== false;
 
   return useMutation({
-    mutationFn: async ({ id, data }: { id: string; data: any }) => {
+    mutationFn: async ({ id, data, editor = false }: { id: string; data: any; editor?: boolean }) => {
       const coerceOptionalNumber = (value: unknown) => {
         if (value === null) return null;
         if (value === undefined || value === "") return undefined;
@@ -1001,10 +1030,7 @@ export function useUpdateOrderLineItem(
         sqft: coerceOptionalNumber(data.sqft),
       };
 
-      console.log("useUpdateOrderLineItem - Input data:", data);
-      console.log("useUpdateOrderLineItem - Payload to API:", payload);
-
-      const response = await apiFetch(`/api/order-line-items/${id}`, {
+      const response = await apiFetch(`/api/order-line-items/${id}${editor ? "?view=line-editor" : ""}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -1017,7 +1043,7 @@ export function useUpdateOrderLineItem(
       const fields = ['requiresDesign', 'requiresPrepress', 'requiresProofApproval'] as const;
       const requested = fields.filter(field => typeof data[field] === 'boolean');
       const productSave = data.productId !== undefined;
-      if (!requested.length && !productSave) return updatedLineItem;
+      if (!editor && !requested.length && !productSave) return updatedLineItem;
       const labels = { requiresDesign: 'Design', requiresPrepress: 'Prepress', requiresProofApproval: 'Proof approval' };
       const failed = (line: any) => requested.filter(field => line?.[field] !== data[field]);
       const productMismatch = (line: any) => productSave && (
@@ -1032,9 +1058,7 @@ export function useUpdateOrderLineItem(
       if (productMismatch(updatedLineItem)) throw new OrderLineItemApiError('Saved line did not confirm the selected product, quantity, or exact total. Review the line before retrying.', 'LINE_SAVE_UNCONFIRMED');
       let order: any;
       try {
-        const readback = await apiFetch('/api/orders/' + orderId, { credentials: 'include', cache: 'no-store' });
-        if (!readback.ok) throw new Error('Readback failed');
-        order = await readback.json();
+        order = await readEditedOrder(queryClient, orderId, editor);
       } catch {
         throw new OrderLineItemApiError('The line was saved but its Order readback could not be confirmed. Refresh before retrying.', 'ROUTING_SAVE_UNCONFIRMED');
       }
@@ -1054,8 +1078,8 @@ export function useUpdateOrderLineItem(
       }
       return persisted;
     },
-    onSuccess: (updatedLineItem) => {
-      invalidateOrderOperationalQueries(queryClient, orderId);
+    onSuccess: (_updatedLineItem, { editor }) => {
+      invalidateOrderOperationalQueries(queryClient, orderId, { detailAlreadyRefreshed: editor });
       
       if (shouldToast) {
         toast({
@@ -1089,28 +1113,37 @@ export function useUpdateOrderLineItemCommercialPricing(orderId: string) {
     mutationFn: async ({
       id,
       data,
+      editor = false,
     }: {
       id: string;
+      editor?: boolean;
       data: {
+        expectedUpdatedAt?: string;
         priceOverrideMode: string | null;
         priceOverrideValueCents?: number | null;
         priceOverrideValuePercent?: number | null;
       };
     }) => {
-      const response = await apiFetch(`/api/order-line-items/${id}/commercial-pricing`, {
+      const response = await apiFetch(`/api/order-line-items/${id}/commercial-pricing${editor ? "?view=line-editor" : ""}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(data),
         credentials: "include",
       });
-      if (!response.ok) {
-        const error = await response.json().catch(() => null);
-        throw new Error(error?.message || "Failed to correct line item pricing");
+      if (!response.ok) throw await parseOrderLineItemApiError(response, "Failed to correct line item pricing");
+      const result = await response.json();
+      if (!editor) return result;
+      try {
+        const order = await readEditedOrder(queryClient, orderId, true);
+        const line = order.lineItems.find(item => item.id === id);
+        if (line) return line;
+      } catch {
+        // The operation committed before the optional browser projection.
       }
-      return response.json();
+      throw new OrderLineItemApiError("The price was saved but readback could not be confirmed. Refresh before retrying.", "LINE_SAVE_UNCONFIRMED");
     },
-    onSuccess: () => {
-      invalidateOrderOperationalQueries(queryClient, orderId);
+    onSuccess: (_result, { editor }) => {
+      invalidateOrderOperationalQueries(queryClient, orderId, { detailAlreadyRefreshed: editor });
       toast({ title: "Pricing corrected", description: "The Order and its live Invoice were recalculated." });
     },
     onError: (error: Error) => {

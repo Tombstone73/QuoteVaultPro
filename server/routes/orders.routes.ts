@@ -99,6 +99,7 @@ import { staffOperationsFor, staffActorFromRequest, StaffInputValidationError, S
 import { projectOrderLineConfiguration, projectOrderLinePage } from '../operations/orderConfiguredLineProjection';
 import { buildOrderLineItemDuplicatePayload } from '@shared/orderLineItemDuplicatePayload';
 import { resolveSavedLineItemOptionSelections } from '@shared/lineItemOptionSelections';
+import { mergeArtworkSideIntentIntoSpecs } from '@shared/artworkSideAssignment';
 import { quoteConversion, quoteConversionPreview, legacyQuoteConversion } from '../operations/quoteConversion';
 import { fingerprint as artifactFingerprint, pureReadEvidence, scopedReadEvidence } from '../operations/readEvidence';
 import { updateOrderArtifact, updateOrderVisibility } from '../operations/orderArtifactMetadata';
@@ -173,6 +174,7 @@ import {
     mergePricingIntoSpecsJson,
     resolvePersistedLineItemPricing,
     enrichLineItemWithEffectivePricing,
+    projectOrderLineEditSnapshot,
     getPersistedBaseCalculatedTotalCents,
     haveLineItemPricingDriversChanged,
 } from "../lib/lineItemPricingPersistence";
@@ -2293,7 +2295,13 @@ export async function registerOrderRoutes(
         try {
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-            res.json(await staffOps.read(orderDetail.id, staffActorFromRequest(req), { orderId: req.params.id, ...(['readiness','summary'].includes(req.query.view) && {view:req.query.view}) }));
+            const detail = await staffOps.read(orderDetail.id, staffActorFromRequest(req), { orderId: req.params.id, ...(['readiness','summary'].includes(req.query.view) && {view:req.query.view}) });
+            if (req.query.view === 'line-editor' && detail && typeof detail === 'object' && 'lineItems' in detail && Array.isArray(detail.lineItems)) {
+                return res.json({ ...detail, lineItems: detail.lineItems.map(line => ({
+                    ...line, pbv2SnapshotJson: projectOrderLineEditSnapshot(line.pbv2SnapshotJson),
+                })) });
+            }
+            res.json(detail);
         } catch (error) {
             if (error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
             console.error("Error fetching order:", error);
@@ -8031,7 +8039,20 @@ export async function registerOrderRoutes(
     // Commercial corrections deliberately use a narrow endpoint. The normal
     // line-item editor submits a broad product/routing payload, so reusing it
     // after production completion would risk rewriting operational history.
+    function projectLineEditorSave(saved: ReturnType<typeof enrichLineItemWithEffectivePricing>) {
+            const { id, orderId, updatedAt, pricedAt, productId, productVariantId, quantity, width, height, totalPrice, unitPrice,
+                overridePriceCents, priceOverrideMode, priceOverrideValueCents, priceOverrideValuePercent, baseCalculatedTotalCents,
+                pbv2TreeVersionId, optionSelectionsJson, workflowState, requiresDesign, requiresPrepress, requiresProofApproval,
+                prepressReturnWorkflow, withdrawalWorkflow, finalArtworkSynchronization } = saved;
+            return { id, orderId, updatedAt, pricedAt, productId, productVariantId, quantity, width, height, totalPrice, unitPrice,
+                overridePriceCents, priceOverrideMode, priceOverrideValueCents, priceOverrideValuePercent, baseCalculatedTotalCents,
+                pbv2TreeVersionId, optionSelectionsJson, workflowState, requiresDesign, requiresPrepress, requiresProofApproval,
+                prepressReturnWorkflow, withdrawalWorkflow, finalArtworkSynchronization,
+                mediaFit: saved.pbv2SnapshotJson?.pbv2PricingSnapshot?.mediaFit ?? null };
+    }
+
     const commercialLineFields = z.object({
+                expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
                 priceOverrideMode: z.enum([
                     "override_total_after_margin",
                     "override_unit_after_margin",
@@ -8065,6 +8086,9 @@ export async function registerOrderRoutes(
             }
 
             const oldLineItem = ownership.line;
+            if (payload.expectedUpdatedAt && oldLineItem.updatedAt.getTime() !== new Date(payload.expectedUpdatedAt).getTime()) {
+                throw Object.assign(new StaffOperationError(409, 'Line changed. Refresh before saving.'), { code: 'ROUTING_STALE_STATE' });
+            }
             if (!isLineItemCommerciallyEditable(oldLineItem)) {
                 throw Object.assign(new StaffOperationError(409,'Cannot correct pricing on a cancelled or voided line item.'),{code:'LINE_ITEM_COMMERCIAL_EDIT_LOCKED'});
             }
@@ -8150,11 +8174,22 @@ export async function registerOrderRoutes(
                 },
             });
 
+            if (payload.expectedUpdatedAt) {
+                const [current] = await tx.update(orderLineItems).set({
+                    updatedAt: new Date(Math.max(Date.now(), oldLineItem.updatedAt.getTime() + 1)),
+                }).where(eq(orderLineItems.id, lineItemId)).returning();
+                return enrichLineItemWithEffectivePricing(current);
+            }
             return enrichLineItemWithEffectivePricing(lineItem as any);
         }});
     staffOps.register(correctCommercialLine);
     app.patch('/api/order-line-items/:id/commercial-pricing',isAuthenticated,tenantContext,requireOrderLineItemAdminOrOwner,async(req:any,res)=>{
-        try{const actor=staffActorFromRequest(req);const fields=commercialLineFields.parse(req.body??{});return res.json(await withOperationalEventScope(()=>db.transaction(tx=>staffOps.execute(correctCommercialLine.id,actor,{...fields,lineItemId:req.params.id},tx))));
+        try {
+            const actor = staffActorFromRequest(req);
+            const fields = commercialLineFields.parse(req.body ?? {});
+            const saved = await withOperationalEventScope(() => db.transaction(tx =>
+                staffOps.execute(correctCommercialLine.id, actor, { ...fields, lineItemId: req.params.id }, tx)));
+            return res.json(req.query.view === 'line-editor' ? projectLineEditorSave(saved as ReturnType<typeof enrichLineItemWithEffectivePricing>) : saved);
         } catch (error) {
             if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message,code:(error as any).code});
             if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
@@ -8296,8 +8331,10 @@ export async function registerOrderRoutes(
             }).strict();
     async function recordCompletedLine(tx:StaffOperationTransaction,actor:StaffOperationActor,lineItemId:string,correction:z.infer<typeof recordCorrectionFields>,preview?: (facts:Record<string,unknown>)=>void){
             const {organizationId,userId}=actor;
-            const parsed = updateOrderLineItemSchema.parse({ ...correction.data, id: lineItemId });
+            const parsed = lineEditorInput.parse({ ...correction.data, id: lineItemId });
             const {
+                productionNotes,
+                useSameArtworkBothSides,
                 id: _ignoredId,
                 expectedUpdatedAt: _ignoredExpectedUpdatedAt,
                 status: _ignoredStatus,
@@ -8314,6 +8351,7 @@ export async function registerOrderRoutes(
                 await savedLineRevision(organizationId,lineItemId,tx);
                 const [line] = await tx.select().from(orderLineItems).where(eq(orderLineItems.id, lineItemId)).limit(1);
                 if (!line) throw Object.assign(new Error("Order line item not found"), { statusCode: 404 });
+                mergeLineEditorNotes(updateData, line.specsJson, productionNotes, useSameArtworkBothSides);
                 const [order] = await tx.select().from(orders).where(and(
                     eq(orders.id, line.orderId),
                     eq(orders.organizationId, organizationId),
@@ -8361,8 +8399,9 @@ export async function registerOrderRoutes(
                 updateData.width = physicalDimensions.widthIn;
                 updateData.height = physicalDimensions.heightIn;
                 const effectiveSelections = pbv2ExplicitSelections
-                    || updateData.optionSelectionsJson?.selected
-                    || (productChanged ? {} : (line.optionSelectionsJson?.selected || {}));
+                    ?? updateData.optionSelectionsJson?.selected
+                    ?? (productChanged ? {} : line.optionSelectionsJson?.selected
+                        ?? resolveSavedLineItemOptionSelections(line, productTree.treeJson, { includeDefaults: false }).selected);
                 const pricingResult = await priceLineItem({
                     organizationId,
                     productId: pricingProductId,
@@ -8472,18 +8511,43 @@ export async function registerOrderRoutes(
         }
     });
 
+    const lineEditorInput = updateOrderLineItemSchema.extend({
+        productionNotes: z.string().optional(),
+        useSameArtworkBothSides: z.boolean().optional(),
+    });
+    const linePricingPreviewInput = lineEditorInput.pick({
+        expectedUpdatedAt: true, productId: true, productVariantId: true,
+        width: true, height: true, quantity: true, optionSelectionsJson: true, selectedOptions: true,
+    }).strict();
+
+    function mergeLineEditorNotes(
+        update: Record<string, any>,
+        savedSpecs: Record<string, unknown> | null,
+        productionNotes: string | undefined,
+        useSameArtworkBothSides: boolean | undefined,
+    ) {
+        if (update.description === undefined && productionNotes === undefined && useSameArtworkBothSides === undefined) return;
+        const specs = { ...(update.specsJson === undefined ? savedSpecs : update.specsJson) };
+        if (update.description !== undefined) specs.notes = update.description;
+        if (productionNotes !== undefined) specs.lineItemNotes = { ...specs.lineItemNotes, descLong: productionNotes };
+        update.specsJson = useSameArtworkBothSides === undefined ? specs : mergeArtworkSideIntentIntoSpecs(specs, useSameArtworkBothSides);
+    }
+
     async function prepareLineEdit(organizationId:string,userId:string,lineItemId:string,body:Record<string,any>,executor?:StaffOperationTransaction){
             const runner=executor??db;
-            const parsed = updateOrderLineItemSchema.parse({ ...body,id:lineItemId });
-            const { pbv2ExplicitSelections, pbv2Env, expectedUpdatedAt, customTitle, ...lineItemData } = parsed as any;
+            const parsed = lineEditorInput.parse({ ...body,id:lineItemId });
+            const { pbv2ExplicitSelections, pbv2Env, expectedUpdatedAt, customTitle, productionNotes, useSameArtworkBothSides, ...lineItemData } = parsed as any;
             const {
                 id,
                 workflowState: _ignoredWorkflowState,
                 ...updateData
             } = lineItemData;
 
-            void pbv2ExplicitSelections;
             void pbv2Env;
+            // A browser preview is never an authoritative snapshot or a change of pricing inputs.
+            delete updateData.pbv2SnapshotJson;
+            delete updateData.pbv2TreeVersionId;
+            delete updateData.pricedAt;
 
             const query = runner
                 .select({
@@ -8511,6 +8575,10 @@ export async function registerOrderRoutes(
                 String(oldLineItem.productId),
                 updateData.productId === undefined ? undefined : String(updateData.productId),
             );
+            if (productIdChanged && updateData.productVariantId === undefined) updateData.productVariantId = null;
+            const configurationReplaced = productIdChanged
+                || (updateData.productVariantId !== undefined && (updateData.productVariantId ?? null) !== oldLineItem.productVariantId);
+            mergeLineEditorNotes(updateData, oldLineItem.specsJson, productionNotes, useSameArtworkBothSides);
             const oldLineItemWorkflowState = String((oldLineItem as any).workflowState || "new").trim().toLowerCase();
             if (LINE_ITEM_EDIT_LOCKED_STATES.has(oldLineItemStatus) || LINE_ITEM_EDIT_LOCKED_STATES.has(oldLineItemWorkflowState)) {
                 throw Object.assign(new StaffOperationError(409,'Cancelled or voided line items are locked for editing.'),{code:'LINE_ITEM_EDIT_LOCKED'});
@@ -8669,25 +8737,6 @@ export async function registerOrderRoutes(
                 });
             }
 
-            if (!pricingFieldsChanged) {
-                const incomingSnapshotTotalCents = Number((updateData as any)?.pbv2SnapshotJson?.pricing?.totalCents);
-                const persistedBaseCalculatedTotalCents = getPersistedBaseCalculatedTotalCents(oldLineItem as any);
-                if (
-                    Number.isFinite(incomingSnapshotTotalCents) &&
-                    Math.round(incomingSnapshotTotalCents) !== persistedBaseCalculatedTotalCents &&
-                    process.env.NODE_ENV === "development"
-                ) {
-                    console.warn("[ORDER_LINE_ITEM_UPDATE] Ignoring client PBV2 preview base because pricing drivers are unchanged", {
-                        lineItemId,
-                        incomingSnapshotTotalCents: Math.round(incomingSnapshotTotalCents),
-                        persistedBaseCalculatedTotalCents,
-                    });
-                }
-                delete (updateData as any).pbv2TreeVersionId;
-                delete (updateData as any).pbv2SnapshotJson;
-                delete (updateData as any).pricedAt;
-            }
-
             if (!pricingFieldsChanged && !overrideFieldsChanged) {
                 delete (updateData as any).unitPrice;
                 delete (updateData as any).totalPrice;
@@ -8698,21 +8747,23 @@ export async function registerOrderRoutes(
             if (pricingFieldsChanged) {
                 // Reprice using PricingService
                 const { priceLineItem, loadPricingTreeForProduct } = await import("../services/pricing/PricingService");
-                const productChangedForPricing =
-                    updateData.productId !== undefined &&
-                    String(updateData.productId) !== String(oldLineItem.productId);
-                const effectivePbv2Selections =
-                    pbv2ExplicitSelections ||
-                    updateData.optionSelectionsJson?.selected ||
-                    (productChangedForPricing ? {} : ((oldLineItem as any).optionSelectionsJson?.selected || {}));
                 const pricingProductId = String(updateData.productId ?? oldLineItem.productId);
                 const productForMeasurement = await storage.getProductById(organizationId, pricingProductId);
                 if (!productForMeasurement) throw new StaffOperationError(404,'Product not found');
                 const productTree = await loadPricingTreeForProduct(organizationId, productForMeasurement);
+                const explicitOptions = pbv2ExplicitSelections !== undefined || updateData.selectedOptions !== undefined || updateData.optionSelectionsJson !== undefined;
+                const effectivePbv2Selections = pbv2ExplicitSelections ?? updateData.optionSelectionsJson?.selected
+                    ?? (updateData.selectedOptions !== undefined || updateData.optionSelectionsJson != null
+                        ? resolveSavedLineItemOptionSelections({ optionSelectionsJson: updateData.optionSelectionsJson, selectedOptions: updateData.selectedOptions },
+                            productTree.treeJson, { includeDefaults: false }).selected
+                        : configurationReplaced || updateData.optionSelectionsJson === null
+                            ? {}
+                            : oldLineItem.optionSelectionsJson?.selected
+                                ?? resolveSavedLineItemOptionSelections(oldLineItem, productTree.treeJson, { includeDefaults: false }).selected);
                 const { pricingDimensions, physicalDimensions } = resolveProductMeasurement(
                     productForMeasurement, productTree.treeJson,
-                    updateData.width !== undefined ? updateData.width : productChangedForPricing ? undefined : oldLineItem.width,
-                    updateData.height !== undefined ? updateData.height : productChangedForPricing ? undefined : oldLineItem.height,
+                    updateData.width !== undefined ? updateData.width : productIdChanged ? undefined : oldLineItem.width,
+                    updateData.height !== undefined ? updateData.height : productIdChanged ? undefined : oldLineItem.height,
                 );
                 if (!Number.isFinite(pricingDimensions.widthIn) || pricingDimensions.widthIn <= 0 || !Number.isFinite(pricingDimensions.heightIn) || pricingDimensions.heightIn <= 0) {
                     throw new StaffOperationError(400,'width and height must be positive for this product');
@@ -8746,6 +8797,17 @@ export async function registerOrderRoutes(
                     };
                 }
                 updateData.selectedOptions = pricingResult.pbv2SnapshotJson.selectedOptions || [];
+                if (configurationReplaced || explicitOptions) {
+                    // Historical specs are fallback evidence for old lines. Once
+                    // selections are submitted, old fallbacks cannot restore a clear.
+                    const specs = { ...(updateData.specsJson ?? oldLineItem.specsJson ?? {}) };
+                    if ('selectedOptions' in specs) specs.selectedOptions = updateData.selectedOptions;
+                    if (specs.initialDraft && typeof specs.initialDraft === 'object') {
+                        const { optionSelectionsJson: _oldSelections, ...rest } = specs.initialDraft;
+                        specs.initialDraft = rest;
+                    }
+                    updateData.specsJson = specs;
+                }
                 updateData.pricedAt = new Date();
                 latestBaseCalculatedTotalCents = pricingResult.lineTotalCents;
             }
@@ -9204,9 +9266,38 @@ export async function registerOrderRoutes(
             if(tx)cachedEdit.set(tx,{key:JSON.stringify(input),plan});return {summary:`Edit ${line.description} on order ${details.orderNumber}`,details,revision:createHash('sha256').update(JSON.stringify([details,line.updatedAt])).digest('hex')};},
         async execute(actor,input,tx){const pin=cachedEdit.get(tx);cachedEdit.delete(tx);const plan=pin?.key===JSON.stringify(input)?pin.plan:await prepareLineEdit(actor.organizationId,actor.userId,input.lineItemId,input.changes,tx);const line=await writeLineEdit(tx,plan,actor.email??null);afterOperationalCommit(async()=>{await finishLineEdit(plan,line,actor.email??null);});return {orderId:line.orderId,lineItemId:line.id,quantity:line.quantity,width:line.width,height:line.height,total:line.totalPrice};}});
     staffOps.register(editSavedLine);
+
+    app.post("/api/order-line-items/:id/pricing-preview", isAuthenticated, tenantContext, requireOrderLineItemAdminOrOwner, async (req: any, res) => {
+        try {
+            const actor = staffActorFromRequest(req);
+            const input = linePricingPreviewInput.parse(req.body);
+            const { oldLineItem, updateData } = await prepareLineEdit(actor.organizationId, actor.userId, req.params.id, input);
+            const snapshot = projectOrderLineEditSnapshot(updateData.pbv2SnapshotJson ?? oldLineItem.pbv2SnapshotJson);
+            const details = snapshot?.pbv2PricingSnapshot;
+            return res.json({
+                linePrice: Number(updateData.totalPrice ?? oldLineItem.totalPrice),
+                pbv2SnapshotJson: snapshot && {
+                    pricing: snapshot.pricing,
+                    pbv2PricingSnapshot: details && { baseRateUsed: details.baseRateUsed, mediaFit: details.mediaFit, formulaDebug: details.formulaDebug },
+                },
+            });
+        } catch (error) {
+            if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message, code: (error as any).code });
+            const problem = error as { statusCode?: number; code?: string; message?: string; details?: unknown[] };
+            if (problem.statusCode || problem.code?.startsWith('PBV2_')) {
+                return res.status(problem.statusCode ?? 422).json({ message: problem.message, code: problem.code, details: problem.details });
+            }
+            return res.status(500).json({ message: "Failed to calculate line pricing." });
+        }
+    });
+
     app.patch("/api/order-line-items/:id",isAuthenticated,tenantContext,requireOrderLineItemAdminOrOwner,async(req:any,res)=>{
         try{const actor=staffActorFromRequest(req),name=[req.user.firstName,req.user.lastName].filter(Boolean).join(' ')||actor.email||null;
-            const {plan,line}=await withOperationalEventScope(()=>db.transaction(async tx=>{const plan=await prepareLineEdit(actor.organizationId,actor.userId,req.params.id,req.body,tx);return {plan,line:await writeLineEdit(tx,plan,name)};}));res.json(await finishLineEdit(plan,line,name));
+            const {plan,line}=await withOperationalEventScope(()=>db.transaction(async tx=>{const plan=await prepareLineEdit(actor.organizationId,actor.userId,req.params.id,req.body,tx);return {plan,line:await writeLineEdit(tx,plan,name)};}));
+            const saved = await finishLineEdit(plan, line, name);
+            if (req.query.view !== 'line-editor') return res.json(saved);
+            return res.json(projectLineEditorSave(saved));
         } catch (error) {
             if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message,code:(error as any).code});
             if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
