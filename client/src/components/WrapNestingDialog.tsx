@@ -1,5 +1,5 @@
 import { useMutation } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -20,7 +20,7 @@ const format = (value: number) => Number(value.toFixed(3)).toLocaleString();
 const footage = (value: number | null) => value == null ? "Unspecified" : format(value / 12) + " ft";
 const laminateLabel = (value: WrapPreview["lines"][number]["laminate"]) => value === "none" ? "No laminate" : value?.label ?? "Laminate unknown";
 
-type TileDraft = { overlapIn: number | null; edited?: { rotated: boolean; finishedWidthsIn: (number | null)[] } };
+type TileDraft = { overlapOverrideIn?: number | null; edited?: { rotated: boolean; finishedWidthsIn: (number | null)[] } };
 type SizedAssumptions = Parameters<typeof wrapLineFit>[1];
 
 type ResolvedTileDraft = {
@@ -31,24 +31,34 @@ type ResolvedTileDraft = {
   plan?: WrapTilePlan;
 };
 
-function resolveTileDraft(line: WrapLine, settings: SizedAssumptions, draft: TileDraft): ResolvedTileDraft {
-  if (draft.overlapIn == null) return { error: "Enter seam overlap. Use 0 for a butt seam." };
-  if (draft.overlapIn < 0 || draft.overlapIn >= settings.usableWidthIn) {
-    return { error: "Seam overlap must be zero or greater and less than the usable width." };
+function effectiveOverlap(draft: TileDraft, sharedOverlapIn: number | null) {
+  return draft.overlapOverrideIn === undefined ? sharedOverlapIn : draft.overlapOverrideIn;
+}
+
+function validOverlap(overlapIn: number | null, usableWidthIn: number): overlapIn is number {
+  return overlapIn != null && Number.isFinite(overlapIn) && overlapIn >= 0 && overlapIn < usableWidthIn;
+}
+
+function resolveTileDraft(line: WrapLine, settings: SizedAssumptions, draft: TileDraft, sharedOverlapIn: number | null): ResolvedTileDraft {
+  const overlapIn = effectiveOverlap(draft, sharedOverlapIn);
+  const split = draft.edited ?? (validOverlap(overlapIn, settings.usableWidthIn) ? suggestWrapTilePlan(line, settings, overlapIn) : undefined);
+  const widths = split?.finishedWidthsIn;
+  const rotated = split?.rotated;
+  if (!validOverlap(overlapIn, settings.usableWidthIn)) {
+    return { widths, rotated, error: overlapIn == null ? "Enter seam overlap. Use 0 for a butt seam."
+      : "Seam overlap must be zero or greater and less than the usable width." };
   }
-  const suggested = suggestWrapTilePlan(line, settings, draft.overlapIn);
-  if (!suggested) return { error: "A split could not be suggested with this overlap and usable width." };
-  const widths = draft.edited?.finishedWidthsIn ?? suggested.finishedWidthsIn;
-  const rotated = draft.edited?.rotated ?? suggested.rotated;
-  if (widths.some(width => width == null)) return { widths, rotated, error: "Enter each editable finished width." };
-  const plan: WrapTilePlan = { ...suggested, rotated, finishedWidthsIn: widths.map(width => width!) };
+  if (!split) return { error: "A split could not be suggested with this overlap and usable width." };
+  if (split.finishedWidthsIn.some(width => width == null)) return { widths, rotated, error: "Enter each editable finished width." };
+  const plan: WrapTilePlan = { lineId: line.id, overlapIn, rotated: split.rotated, finishedWidthsIn: split.finishedWidthsIn.map(width => width!) };
   const geometry = wrapTileGeometry(line, settings, plan);
   return { widths, rotated, ...geometry, plan: geometry.tiles ? plan : undefined };
 }
 
-function TileEditor({ line, draft, change, resolved }: {
+function TileEditor({ line, draft, change, resolved, sharedOverlapIn }: {
   line: WrapLine;
   draft: TileDraft;
+  sharedOverlapIn: number | null;
   change: (draft?: TileDraft) => void;
   resolved: ResolvedTileDraft;
 }) {
@@ -57,10 +67,15 @@ function TileEditor({ line, draft, change, resolved }: {
     <div className="flex flex-wrap items-end gap-2">
       <label className="space-y-1 text-xs">
         <span>Seam overlap (in)</span>
-        <Input type="number" min="0" step="any" value={draft.overlapIn ?? ""} placeholder="Enter overlap"
-          onChange={event => change({ ...draft, overlapIn: event.target.value === "" ? null : Number(event.target.value) })} />
+        <Input type="number" min="0" step="any" value={effectiveOverlap(draft, sharedOverlapIn) ?? ""} placeholder="Enter overlap"
+          onChange={event => change({ ...draft, overlapOverrideIn: event.target.value === "" ? null : Number(event.target.value) })} />
       </label>
-      {draft.edited && <Button size="sm" variant="outline" onClick={() => change({ overlapIn: draft.overlapIn })}>Reset suggested widths</Button>}
+      {draft.overlapOverrideIn === undefined ? <>
+        <span className="self-center pt-3 text-xs text-muted-foreground">Uses shared overlap</span>
+        {sharedOverlapIn != null && <Button size="sm" variant="ghost"
+          onClick={() => change({ ...draft, overlapOverrideIn: sharedOverlapIn })}>Keep this overlap</Button>}
+      </> : <Button size="sm" variant="ghost" onClick={() => change({ ...draft, overlapOverrideIn: undefined })}>Use shared overlap</Button>}
+      {draft.edited && <Button size="sm" variant="outline" onClick={() => change({ ...draft, edited: undefined })}>Reset suggested widths</Button>}
       <Button size="sm" variant="outline" onClick={() => change()}>Remove tiling</Button>
     </div>
     {resolved.widths && <div className="space-y-2">
@@ -86,8 +101,69 @@ function TileEditor({ line, draft, change, resolved }: {
         </tbody>
       </table>
     </div>}
-    {resolved.error && <p className="text-xs text-destructive">{resolved.error}</p>}
+    {resolved.error && <p role="alert" className="text-xs text-destructive">{resolved.error}</p>}
   </fieldset>;
+}
+
+type NestResult = NonNullable<WrapPreview["result"]>;
+type NestPanel = NestResult["runs"][number]["panels"][number];
+
+function PanelDiagram({ panel, number, width, lead }: { panel: NestPanel; number: number; width: number; lead: number }) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const illustration = useRef<SVGSVGElement>(null);
+  const [inspected, setInspected] = useState<string>();
+  const height = panel.occupiedIn + panel.knownAllowanceIn;
+  const long = height > width * 3;
+  const previewWidth = long ? 360 : Math.min(5 * width, 400, 440 * width / height);
+
+  const diagram = <svg ref={illustration}
+    role="img" aria-label={"To-scale layout for panel " + number + ", roll direction downward"}
+    viewBox={[0, 0, width, height].join(" ")} width={width} height={height}
+    className="block h-auto w-full bg-muted text-foreground">
+    {panel.placements.map(piece => {
+      const label = wrapPieceLabel(piece);
+      const active = inspected === label;
+      const fontSize = Math.min(width * 0.055, piece.w / (label.length * 0.62), piece.h * 0.58);
+      return <g key={label}>
+        <title>{label}{piece.rotated ? " · rotated 90°" : ""}</title>
+        <rect x={piece.x} y={piece.y + lead} width={piece.w} height={piece.h}
+          fill={active ? "hsl(var(--primary) / .45)" : "hsl(var(--primary) / .23)"}
+          stroke={active ? "hsl(var(--primary))" : "currentColor"} strokeWidth={active ? 2 : 0.75} vectorEffect="non-scaling-stroke" />
+        {fontSize >= width * 0.038 && <text textAnchor="middle" dominantBaseline="middle" fontSize={fontSize}
+          x={piece.x + piece.w / 2} y={piece.y + lead + piece.h / 2} fill="currentColor">{label}</text>}
+      </g>;
+    })}
+  </svg>;
+
+  return <figure className="max-w-full space-y-1" style={{ width: previewWidth }}>
+    <figcaption className="text-xs">Panel {number} · {format(panel.occupiedIn)} in occupied{panel.productionIn != null ? " · " + format(panel.productionIn) + " in production" : ""} · {panel.placements.length} {panel.placements.some(piece => piece.tile) ? "printed pieces" : "copies"}</figcaption>
+    <details className="text-xs">
+      <summary className="cursor-pointer rounded-sm underline">Inspect pieces ({panel.placements.length})</summary>
+      <ul className="my-1 max-h-44 space-y-1 overflow-y-auto">
+        {panel.placements.map(piece => {
+          const label = wrapPieceLabel(piece);
+          const name = "Line " + piece.number + ", copy " + piece.copy + (piece.tile ? ", tile " + piece.tile.index + " of " + piece.tile.count : "");
+          return <li key={label}>
+            <button type="button" aria-pressed={inspected === label} className="w-full rounded-sm px-1 py-1 text-left hover:bg-muted aria-pressed:bg-muted"
+              onClick={() => {
+                setInspected(label);
+                if (viewport.current && illustration.current) {
+                  const scale = illustration.current.getBoundingClientRect().height / height;
+                  viewport.current.scrollTop = (piece.y + lead) * scale - viewport.current.clientHeight / 5;
+                }
+              }}>
+              <span className="font-medium">{name}</span> · {format(piece.w)} × {format(piece.h)} in
+              {piece.rotated && " · rotated 90°"}
+            </button>
+          </li>;
+        })}
+      </ul>
+    </details>
+    {long ? <div ref={viewport} role="region" aria-label={"Scroll panel " + number + " layout"} tabIndex={0}
+      className="max-h-[min(55dvh,32rem)] overflow-y-auto overscroll-y-contain border focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring">
+      {diagram}
+    </div> : <div className="border">{diagram}</div>}
+  </figure>;
 }
 
 function NestDiagram({ result, assumptions }: { result: NonNullable<WrapPreview["result"]>; assumptions: WrapAssumptions }) {
@@ -122,26 +198,8 @@ function NestDiagram({ result, assumptions }: { result: NonNullable<WrapPreview[
         </p>;
       })}
       <div className="flex flex-wrap items-start gap-4">
-        {run.panels.map((panel, index) => {
-          const lead = assumptions.leadIn ?? 0;
-          const height = panel.occupiedIn + panel.knownAllowanceIn;
-          const units = Math.min(5, 400 / width, 440 / height);
-          return <figure key={index} className="space-y-1">
-            <figcaption className="text-xs">Panel {index + 1} · {format(panel.occupiedIn)} in occupied{panel.productionIn != null ? " · " + format(panel.productionIn) + " in production" : ""} · {panel.placements.length} {panel.placements.some(piece => piece.tile) ? "printed pieces" : "copies"}</figcaption>
-            <svg
-              role="img" aria-label={"To-scale layout for panel " + (index + 1) + ", roll direction downward"}
-              viewBox={["0", "0", width, height].join(" ")} width={width * units} height={height * units}
-              className="max-w-full border bg-muted text-foreground"
-            >
-              {panel.placements.map(piece => <g key={piece.lineId + ":" + wrapPieceLabel(piece)}>
-                <rect x={piece.x} y={piece.y + lead} width={piece.w} height={piece.h} fill="hsl(var(--primary) / .23)" stroke="currentColor" strokeWidth={0.12} />
-                <title>{wrapPieceLabel(piece)}{piece.rotated ? " · rotated 90°" : ""}</title>
-                {Math.min(piece.w, piece.h) >= 2 && <text textAnchor="middle" dominantBaseline="middle" fontSize={Math.min(2.2, piece.w / (piece.tile ? 7 : 3.7), piece.h / 1.6)}
-                  x={piece.x + piece.w / 2} y={piece.y + lead + piece.h / 2} fill="currentColor">{wrapPieceLabel(piece)}</text>}
-              </g>)}
-            </svg>
-          </figure>;
-        })}
+        {run.panels.map((panel, index) => <PanelDiagram key={index} panel={panel} number={index + 1}
+          width={width} lead={assumptions.leadIn ?? 0} />)}
       </div>
     </section>)}
   </div>;
@@ -151,6 +209,7 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [tileDrafts, setTileDrafts] = useState<Record<string, TileDraft>>({});
+  const [sharedOverlapIn, setSharedOverlapIn] = useState<number | null>(null);
   const [settings, setSettings] = useState<WrapAssumptions>({});
   const [snapshot, setSnapshot] = useState<WrapPreview>();
   const mutation = useMutation({
@@ -173,9 +232,10 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
   const tilingOptions = (snapshot?.lines ?? []).filter(line => selected.includes(line.id)).map(line => {
     const fit = sizedSettings ? wrapLineFit(line, sizedSettings) : undefined;
     const draft = tileDrafts[line.id];
-    const resolved = draft && sizedSettings && fit?.kind === "tile" ? resolveTileDraft(line, sizedSettings, draft) : undefined;
+    const resolved = draft && sizedSettings && fit?.kind === "tile" ? resolveTileDraft(line, sizedSettings, draft, sharedOverlapIn) : undefined;
     return { id: line.id, fit, resolved };
   });
+  const oversizedOptions = tilingOptions.filter(({ fit }) => fit?.kind === "tile");
   const tilePlans = tilingOptions.flatMap(({ resolved }) => resolved?.plan ? [resolved.plan] : []);
   const invalidTiles = tilingOptions.some(({ resolved }) => resolved?.error);
   const clearResult = () => setSnapshot(prev => prev ? { ...prev, result: null } : prev);
@@ -184,12 +244,13 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
     if (next) {
       setSelected([]);
       setTileDrafts({});
+      setSharedOverlapIn(null);
       setSnapshot(undefined);
       mutation.mutate({});
     }
   }}>
     <DialogTrigger asChild><Button variant="outline" size="sm">Recalculate wrap footage</Button></DialogTrigger>
-    <DialogContent className="max-h-[90dvh] max-w-4xl overflow-y-auto">
+    <DialogContent className="max-h-[90dvh] max-w-4xl grid-cols-1 overflow-y-auto">
       <DialogHeader>
         <DialogTitle>Recalculate wrap footage</DialogTitle>
         <DialogDescription>{snapshot ? snapshot.label + ". " : ""}Preview from saved line dimensions and quantities. Save any line edits before recalculating. Pricing stays as saved.</DialogDescription>
@@ -199,6 +260,32 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
       {snapshot && (snapshot.lines.length === 0 ? <p>No saved, sized roll lines are available.</p> : <>
         <fieldset disabled={mutation.isPending} className="space-y-2">
           <legend className="text-sm font-semibold">Lines to nest</legend>
+          {sizedSettings && oversizedOptions.length > 0 && <fieldset className="rounded-md border p-3 text-sm">
+            <legend className="px-1 font-medium">Shared tiling</legend>
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="space-y-1 text-xs">
+                <span>Seam overlap (in)</span>
+                <Input type="number" min="0" step="any" className="w-40" value={sharedOverlapIn ?? ""} placeholder="0 for butt seam"
+                  onChange={event => {
+                    setSharedOverlapIn(event.target.value === "" ? null : Number(event.target.value));
+                    clearResult();
+                  }} />
+              </label>
+              <Button variant="outline" size="sm" disabled={!validOverlap(sharedOverlapIn, sizedSettings.usableWidthIn)} onClick={() => {
+                setTileDrafts(old => {
+                  const next = { ...old };
+                  for (const { id } of oversizedOptions) next[id] ??= {};
+                  return next;
+                });
+                clearResult();
+              }}>Tile all oversized</Button>
+              <span className="self-center pt-3 text-xs text-muted-foreground">
+                {oversizedOptions.length} selected oversized {oversizedOptions.length === 1 ? "line" : "lines"}
+              </span>
+            </div>
+            {sharedOverlapIn != null && !validOverlap(sharedOverlapIn, sizedSettings.usableWidthIn) &&
+              <p role="alert" className="mt-2 text-xs text-destructive">Seam overlap must be zero or greater and less than the usable width.</p>}
+          </fieldset>}
           {snapshot.lines.map(line => {
             const option = tilingOptions.find(candidate => candidate.id === line.id);
             const draft = tileDrafts[line.id];
@@ -227,13 +314,13 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
                 {option?.fit?.kind === "tile" && <div className="flex items-center gap-2">
                   <span className="text-xs text-muted-foreground">{format(sizedSettings!.usableWidthIn)} in usable width</span>
                   {!draft && <Button variant="outline" size="sm" aria-label={"Tile to fit line " + line.number}
-                    onClick={() => changeTiling({ overlapIn: null })}>Tile to fit</Button>}
+                    onClick={() => changeTiling({})}>Tile to fit</Button>}
                 </div>}
               </div>
               {option?.fit?.kind === "length" && <p className="text-xs text-destructive">
                 Exceeds the maximum panel length after allowances in every allowed orientation.
               </p>}
-              {draft && option?.resolved && <TileEditor line={line} draft={draft} change={changeTiling} resolved={option.resolved} />}
+              {draft && option?.resolved && <TileEditor line={line} draft={draft} change={changeTiling} resolved={option.resolved} sharedOverlapIn={sharedOverlapIn} />}
             </div>;
           })}
         </fieldset>
