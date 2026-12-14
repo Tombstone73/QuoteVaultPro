@@ -121,6 +121,47 @@ test("saved quote, saved order and ordinary chat use one native wrap preview", a
   expect(unchanged).toMatchObject({ width: "73.00", height: "59.00", quantity: 2, totalPrice: "25.00" });
 });
 
+test("saved pricing defaults can turn in the preview while explicit and unverified orientation locks are preserved", async () => {
+  const [buyer] = await db.insert(schema.customers).values({ organizationId: org, companyName: "Rotation fixture" }).returning();
+  const [product] = await db.insert(schema.products).values({ organizationId: org, name: "Rotation fixture",
+    description: "Roll", materialType: "roll", pricingProfileConfig: { allowRotation: false } }).returning();
+  const [order] = await db.insert(schema.orders).values({ organizationId: org, createdByUserId: staff, customerId: buyer.id,
+    orderNumber: "QA-ROTATION", total: "0" }).returning();
+  const settings = [
+    { formulaVariables: { allow_rotation: 0 }, formulaVariableSources: { allow_rotation: "default.allow_rotation=false" } },
+    { formulaVariables: { allow_rotation: false }, formulaVariableSources: { allow_rotation: "product.pricingProfileConfig.allowRotation" } },
+    { formulaVariables: { allow_rotation: false }, formulaVariableSources: { allow_rotation: "pbv2.choice:direction" }, rawSelections: { direction: "no" } },
+    { formulaVariables: { allow_rotation: 0 } },
+    null,
+  ];
+  const lines = await db.insert(schema.orderLineItems).values(settings.map((pricing, index) => ({
+    orderId: order.id, productId: product.id, productType: "wide_roll", description: "Shape " + index,
+    unitPrice: "0", totalPrice: "0", width: "55", height: "16", quantity: 1, sortOrder: index,
+    pbv2SnapshotJson: pricing ? { pbv2PricingSnapshot: pricing } : null,
+  }))).returning();
+  const input = { kind: "order", recordId: order.id };
+  async function preview(allowRotation?: boolean): Promise<WrapPreview> {
+    const response = await request(app).post(wrapPreviewPath).set(headers()).send({
+      ...input, lineIds: lines.map(line => line.id), assumptions: { usableWidthIn: 50, allowRotation },
+    }).expect(200);
+    return response.body.data;
+  }
+  const off = await preview();
+  expect(off.assumptions.allowRotation).toBe(false);
+  expect(off.result?.placedCopies).toBe(0);
+  expect(off.lines.map(line => line.rotationLock)).toEqual([undefined, undefined, "explicit", "unverified", undefined]);
+  const on = await preview(true);
+  expect(on.assumptions.allowRotation).toBe(true);
+  expect(on.lines.map(line => line.rotationLocked)).toEqual([false, false, true, true, false]);
+  expect(on.result?.placedCopies).toBe(3);
+  expect(on.result?.runs.flatMap(run => run.panels.flatMap(panel => panel.placements)).map(piece => [piece.w, piece.h, piece.rotated]))
+    .toEqual([[16,55,true],[16,55,true],[16,55,true]]);
+  expect(on.result?.runs.flatMap(run => run.unplaced)).toMatchObject([
+    { lineId: lines[2].id, reason: "width" },
+    { lineId: lines[3].id, reason: "width" },
+  ]);
+});
+
 test("mixed saved laminate formats share a run, while different or missing materials stay separate", async () => {
   const [buyer] = await db.insert(schema.customers).values({ organizationId: org, companyName: "Laminate fixture" }).returning();
   const [film, otherFilm] = await db.insert(schema.materials).values(["Same", "Different"].map(name => ({

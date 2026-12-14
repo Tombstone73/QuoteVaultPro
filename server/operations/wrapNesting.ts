@@ -6,6 +6,7 @@ import { calculateWrapNest, MAX_WRAP_COPIES, WrapTilePlanError, wrapPieceLabel, 
 import { resolveSavedLineItemOptions, type ResolvedSavedLineItemOption } from "@shared/lineItemOptionSelections";
 import { normalizePbv2Tree } from "@shared/pbv2OrderEntryRuntime";
 import { deriveRollPrintableWidth } from "@shared/pbv2/rollMediaLayout";
+import { getProductAllowRotation, parseProductPricingBoolean } from "@shared/pbv2/productPricingRotation";
 import { db } from "../db";
 import { storage } from "../storage";
 import { defineStaffRead, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationActor } from "./index";
@@ -18,10 +19,21 @@ const positive = (value: unknown) => {
   const n = (typeof value === "string" || typeof value === "number") ? Number(value) : NaN;
   return n > 0 && n <= 12000 ? n : null;
 };
-function rotation(value: unknown) {
-  if (value === true || /^(1|true|yes|y|on)$/i.test(String(value))) return true;
-  if (value === false || /^(0|false|no|n|off)$/i.test(String(value))) return false;
-  return undefined;
+function savedRotation(line: SavedLine): { preferred: boolean | null; lock?: WrapLine["rotationLock"] } {
+  const pricing = line.pbv2SnapshotJson?.pbv2PricingSnapshot;
+  const saved = parseProductPricingBoolean(pricing?.formulaVariables?.allow_rotation)
+    ?? parseProductPricingBoolean(pricing?.rollLayout?.allowRotation);
+  const preferred = saved ?? getProductAllowRotation(line.product.pricingProfileConfig);
+  if (saved !== false) return { preferred };
+
+  const source = pricing?.formulaVariableSources?.allow_rotation ?? "";
+  if (source === "default.allow_rotation=false" || source.startsWith("product.pricingProfileConfig.") ||
+      source === "formula_library.config.variables") return { preferred };
+
+  // Effective PBV2 selections may include defaults. Only the saved line choice proves a lock.
+  const choice = source.startsWith("pbv2.choice:") ? source.slice("pbv2.choice:".length) : null;
+  if (choice && Object.prototype.hasOwnProperty.call(pricing?.rawSelections ?? {}, choice)) return { preferred, lock: "explicit" };
+  return { preferred, lock: "unverified" };
 }
 
 function savedLaminate(line: SavedLine): WrapLine["laminate"] {
@@ -68,7 +80,7 @@ async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Pro
       (line.materialUsages.length === 1 ? line.materialUsages[0].materialId : null) ?? line.product.primaryMaterialId;
     return [{ line, widthIn, heightIn, number: index + 1, filmId: typeof filmId === "string" && filmId ? filmId : null, roll,
       printableWidthIn: positive(roll?.printableWidthIn) ?? positive(raw?.formulaVariables?.printable_width),
-      rotation: rotation(raw?.formulaVariables?.allow_rotation ?? roll?.allowRotation ?? line.product.pricingProfileConfig?.allowRotation) }];
+      rotation: savedRotation(line) }];
   });
   if (Array.from(requestedIds).some(id => !projected.some(row => row.line.id === id))) {
     throw new StaffOperationError(404, "One or more selected lines are no longer available as sized roll pieces.");
@@ -82,7 +94,7 @@ async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Pro
     const film = filmId ? byMaterial.get(filmId) : undefined;
     return { id: line.id, number, label: ("productName" in line ? line.productName : line.description).slice(0, 160),
       widthIn, heightIn, quantity: line.quantity, film: film ? { id: film.id, label: film.label } : null,
-      laminate: savedLaminate(line), rotationLocked: rotation === false };
+      laminate: savedLaminate(line), rotationLocked: rotation.lock != null, rotationLock: rotation.lock };
   });
   function common<T>(values: T[]) {
     return values.length > 0 && values.every(value => value === values[0]) ? values[0] : null;
@@ -97,7 +109,7 @@ async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Pro
   const assumptions: WrapAssumptions = {
     physicalWidthIn: common(media.map(row => row.physicalWidthIn)),
     usableWidthIn: common(media.map(row => row.usableWidthIn)),
-    allowRotation: common(rows.map(row => row.rotation ?? null)) === true,
+    allowRotation: common(rows.map(row => row.rotation.preferred)) === true,
     ...input.assumptions,
   };
   // PBV2's piece, registration, and billing values are per-line formula inputs.
