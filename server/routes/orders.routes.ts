@@ -251,6 +251,7 @@ import { defineStaffProtected, type StaffOperationActor, type StaffOperationTran
 import { afterOperationalCommit } from '../services/operationalDependencyEvents';
 import { normalizeOrderSaveRoutingMode } from '@shared/orderSaveRouting';
 import { enqueueOrderCreateEffects, planOrderCreateEffects, drainOrderCreateEffects, recoverPendingOrderEffects, type CreateScope } from '../services/orders/orderCreateEffects';
+import { readChatOrderArtwork, type ReviewedChatArtwork } from '../services/orders/chatOrderArtwork';
 import { canonicalOrderOperations } from "../services/orders/canonicalOrderOperations";
 import { OrderJobLabelRequiredError, requireOrderJobLabel } from '../services/orders/requireOrderJobLabel';
 import { runDirectOrderCreateFollowUp, type OrderWithFollowUp } from "../services/orders/directOrderCreateFollowUp";
@@ -2913,7 +2914,24 @@ export async function registerOrderRoutes(
         const [user]=await db.select({first:users.firstName,last:users.lastName,email:users.email}).from(users).where(eq(users.id,scope.actorUserId)).limit(1);
         const actorName=[user?.first,user?.last].filter(Boolean).join(' ')||user?.email||scope.actorUserId;
         return drainOrderCreateEffects(scope,actorName,{
-            async promote(_scope,step,checkpointLink){await persistOrderAttachment({organizationId:scope.organizationId,orderId:saved.id,orderNumber:saved.orderNumber,orderLineItemId:step.lineId,userId:scope.actorUserId,userName:actorName,requestedTarget:step.storageTarget,role:step.upload.role,productionQuantity:step.upload.productionQuantity,productionGroupId:step.upload.productionGroupId,side:'na',isPrimary:false,checkpointLink,source:{kind:'upload-session',uploadId:step.upload.uploadId,expectedPurpose:'order-attachment',expectedParentId:saved.id}});},
+            async promote(_scope, step, checkpointLink) {
+                const { upload } = step;
+                let source: Parameters<typeof persistOrderAttachment>[0]['source'] = {
+                    kind: 'upload-session', uploadId: upload.uploadId, expectedPurpose: 'order-attachment', expectedParentId: saved.id,
+                };
+                if (upload.chatSource) {
+                    const original = await readChatOrderArtwork({
+                        organizationId: scope.organizationId, userId: scope.actorUserId, conversationId: upload.chatSource.conversationId,
+                    }, upload.uploadId, step.lineIndex + 1, upload.role, upload.chatSource);
+                    source = { kind: 'buffer', buffer: original.buffer, originalFilename: original.filename, mimeType: original.mimeType };
+                }
+                await persistOrderAttachment({
+                    organizationId: scope.organizationId, orderId: saved.id, orderNumber: saved.orderNumber, orderLineItemId: step.lineId,
+                    userId: scope.actorUserId, userName: actorName, requestedTarget: step.storageTarget, role: upload.role,
+                    productionQuantity: upload.productionQuantity, productionGroupId: upload.productionGroupId, side: 'na', isPrimary: false,
+                    checkpointLink, source,
+                });
+            },
             async finish(_scope,step,id){const [attachment]=await db.select().from(orderAttachments).where(and(eq(orderAttachments.orderId,saved.id),eq(orderAttachments.orderLineItemId,step.lineId),eq(orderAttachments.id,id))).limit(1);
                 if(!attachment) throw new Error('Attachment not found');await kickoffOrderPdfThumbnailProcessing({organizationId:scope.organizationId,attachment,logLabel:'DirectOrderPendingArtwork'});await createOriginalLineItemFileFromOrderAttachment({organizationId:scope.organizationId,orderId:saved.id,lineItemId:step.lineId,attachment,userId:scope.actorUserId});}
         });
@@ -2921,16 +2939,18 @@ export async function registerOrderRoutes(
     app.locals.recoverPendingOrderCreateEffects=()=>recoverPendingOrderEffects(async scope=>{await dispatchOrderEffects(scope);});
     const prepareConfiguredEntry = async (actor:StaffOperationActor,input:z.infer<typeof orderEntryInput>) => {
         const label = requireOrderJobLabel(input.header.label);
-        const priced = await pricedOrderEntry(actor.organizationId,actor.userId,input);
+        const priced = await pricedOrderEntry(actor.organizationId,actor.userId,input,actor.sourceContext);
         await reconcileCustomerPrices(actor,input,priced);
         const prepared = await prepareDirectOrderEntry(actor.organizationId,actor.userId,actor.organizationRole??'',{...input.header,lineItems:priced.lines.map(l=>l.native)});
         if(prepared.invalid) throw new StaffOperationError(400,prepared.invalid.message);
         const route = (input.routeAfterSave ?? normalizeOrderSaveRoutingMode((prepared.org.settings as any)?.preferences?.orders?.saveRoutingMode)) === 'route_eligible';
         const details = { customer:priced.customer??null,contact:priced.contact??null,header:{...input.header,label},...(input.printedTotalCents!=null && {printedTotalCents:input.printedTotalCents,acceptedHeaderDifference:input.acceptHeaderDifference===true}),route,lines:priced.lines.map((l,i)=>({...l.detail,requiresProofApproval:prepared.lineItemsWithTax[i].requiresProofApproval})),tax:prepared.totalsResult.taxAmount,total:prepared.totalsResult.total };
-        return {prepared,details,route};
+        const chatArtwork = new Map(priced.lines.flatMap(line => line.chatArtwork.map(file => [file.id, file.source] as const)));
+        return {prepared,details,route,chatArtwork};
     };
     const pricedEntries = new WeakMap<StaffOperationTransaction,{key:string;value:Awaited<ReturnType<typeof prepareConfiguredEntry>>}>();
-    async function persistDirectEntry(tx:StaffOperationTransaction,prepared:Awaited<ReturnType<typeof prepareConfiguredEntry>>['prepared'],route:boolean,target:string|null,userName?:string|null) {
+    async function persistDirectEntry(tx:StaffOperationTransaction,prepared:Awaited<ReturnType<typeof prepareConfiguredEntry>>['prepared'],route:boolean,target:string|null,userName?:string|null,
+        chatArtwork?: ReadonlyMap<string, ReviewedChatArtwork>) {
         const {creation,lineItems,proofApprovalManualOverrideIndexes}=prepared;
         const {organizationId,actorUserId:userId}=creation;
         const order=await canonicalOrderOperations.createCommercialOrder(creation,tx);
@@ -2938,11 +2958,16 @@ export async function registerOrderRoutes(
         await canonicalOrderOperations.auditCreatedOrder(creation,order,tx);
         await tx.insert(auditLogs).values({organizationId,userId,userName,actionType:'CREATE',entityType:'order',entityId:order.id,entityName:order.orderNumber,description:`Created order ${order.orderNumber}`,newValues:projectStaffOrder(order)});
         for(const index of proofApprovalManualOverrideIndexes){const line=order.lineItems[index];await createProofApprovalManualOverrideAuditLog({organizationId,userId,userName,entityType:'order_line_item',entityId:line.id,entityName:line.description,executor:tx});}
-        await enqueueOrderCreateEffects(tx,{organizationId,actorUserId:userId,orderId:order.id},planOrderCreateEffects(order.lineItems.map((line,i)=>({id:line.id,uploads:getPendingOrderArtworkUploads(lineItems[i])})),route,target));
+        const effectLines = order.lineItems.map((line, i) => ({
+            id: line.id,
+            uploads: getPendingOrderArtworkUploads(lineItems[i]).map(upload => ({ ...upload, chatSource: chatArtwork?.get(upload.uploadId) })),
+        }));
+        await enqueueOrderCreateEffects(tx,{organizationId,actorUserId:userId,orderId:order.id},planOrderCreateEffects(effectLines,route,target));
         return order;
     }
     const entryKey=(actor:StaffOperationActor,input:z.infer<typeof orderEntryInput>)=>JSON.stringify([actor.organizationId,actor.userId,input]);
-    const configuredCreate = defineStaffProtected({id:'orders.createConfigured',description:'Direct sales order from a chat-uploaded customer PO or staff instructions. No inbound record required. Supply a nonblank Job Label (header.label); a PO is optional. Supply poLine for each customer PO line. Compare discrepancies with orders.compareCustomerPrices before GO.',version:'1',input:orderEntryInput,
+    const configuredCreate = defineStaffProtected({id:'orders.createConfigured',description:'Direct sales order from a chat-uploaded customer PO or staff instructions. No inbound record required. Supply a nonblank Job Label (header.label); a PO is optional. Supply poLine for each customer PO line. Compare discrepancies with orders.compareCustomerPrices before GO. Assign active New Chat artwork by attachment ID on each intended line.',version:'1',input:orderEntryInput,
+        inputGuidance: { 'lines[].uploads': 'Use attachmentId for an active file in this conversation. Assign each file to its intended line explicitly. Use uploadId only for a finalized staff order upload. Omit uploads when proceeding without artwork.' },
         choices:actor=>({choiceReads:[compareCustomerPrices.id,investigateOrderEntry.id,orderEntryChoices.id,...(actor.permissions.includes('assistant.orders.create')?[previousOrderEntry.id]:[])]}),
         transports:[{method:'POST',path:'/api/orders'}],available:()=>true,authorize:()=>{},effects:['Create one numbered commercial order with its priced lines and audits','Queue initial proof reconciliation, staged artwork promotion, and the reviewed routing choice'],
         authorizeReceipt:async(actor,input,tx)=>{
@@ -2964,8 +2989,8 @@ export async function registerOrderRoutes(
             const result=await runStaffOrderCreateInTransaction(tx,staffRequest,async executor=>{
                 const pin=pricedEntries.get(tx);pricedEntries.delete(tx);
                 if(pin && pin.key!==entryKey(actor,input)) throw new StaffOperationError(409,'Order input changed.');
-                const {prepared,details,route}=pin?.value??await prepareConfiguredEntry(actor,input);
-                const saved=await persistDirectEntry(executor,prepared,route,null,actor.email);
+                const {prepared,details,route,chatArtwork}=pin?.value??await prepareConfiguredEntry(actor,input);
+                const saved=await persistDirectEntry(executor,prepared,route,null,actor.email,chatArtwork);
                 if(Math.round(Number(saved.total)*100)!==Math.round(Number(details.total)*100)||saved.lineItems?.length!==input.lines.length||saved.lineItems.some((l,i)=>Math.round(Number(l.totalPrice)*100)!==details.lines[i].totalCents)) throw new StaffOperationError(409,'Saved order differs from the reviewed lines or total.');
                 const scope={organizationId:actor.organizationId,actorUserId:actor.userId,orderId:saved.id};
                 afterOperationalCommit(async()=>{try{await dispatchOrderEffects(scope);}catch{console.warn('[DirectOrderCreate] Committed follow-up remains pending.');}});

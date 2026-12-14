@@ -5,9 +5,10 @@ import { staffOrderCreateRequests } from '@shared/schema';
 import { withOperationalEventScope } from '../operationalDependencyEvents';
 import { autoSyncCanonicalProofForLineItem } from '../proofingService';
 import { routeEligibleOrderLineItems, type OrderSaveRoutingLineResult } from '../orderSaveRoutingService';
+import type { ReviewedChatArtwork } from './chatOrderArtwork';
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
-export type CreateUpload = { uploadId: string; role: 'artwork' | 'reference'; productionQuantity: number | null; productionGroupId: string | null };
+export type CreateUpload = { uploadId: string; role: 'artwork' | 'reference'; productionQuantity: number | null; productionGroupId: string | null; chatSource?: ReviewedChatArtwork };
 type Effect = { kind: 'order_saved'; lineId: string } | { kind: 'upload'; lineId: string; lineIndex: number; upload: CreateUpload; storageTarget: string | null } | { kind: 'route' };
 export const orderCreateEffects = pgTable('staff_order_create_effects', {
   organizationId: varchar('organization_id').notNull(), orderId: varchar('order_id').notNull(), ordinal: integer('ordinal').notNull(), actorUserId: varchar('actor_user_id').notNull(),
@@ -83,7 +84,8 @@ export async function drainOrderCreateEffects(scope: CreateScope, actorName: str
       } catch {
         verified = false;
         await db.update(orderCreateEffects).set({updatedAt:new Date()}).where(key);
-        if (step.kind === 'upload') warnings.push({ lineItemIndex: step.lineIndex, uploadId: step.upload.uploadId, message:'Order saved. Review the TEMP artwork promotion before taking further action.' });
+        if (step.kind === 'upload') warnings.push({ lineItemIndex: step.lineIndex, uploadId: step.upload.uploadId,
+          message: step.upload.chatSource ? 'Order saved. Review the chat artwork copy before taking further action.' : 'Order saved. Review the TEMP artwork promotion before taking further action.' });
         if (step.kind === 'route') routingResult = [{lineItemId:null, status:'failed', reason:'Order saved, but routing could not be verified.'} as unknown as OrderSaveRoutingLineResult];
       }
     }
