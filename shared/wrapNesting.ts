@@ -119,7 +119,8 @@ export function wrapTileGeometry(line: WrapLine, assumptions: SizedAssumptions, 
   }));
   const oversized = tiles.find(tile => tile.w > assumptions.usableWidthIn + EPS);
   if (oversized) {
-    return { error: "Tile " + oversized.index + " exceeds the usable width including overlap." };
+    return { error: "Tile " + oversized.index + " exceeds the usable width including overlap (" +
+      Number(oversized.w.toFixed(9)) + " in printed; " + assumptions.usableWidthIn + " in usable)." };
   }
   return { tiles };
 }
