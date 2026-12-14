@@ -1,5 +1,6 @@
 import { useMutation } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -111,32 +112,46 @@ type NestPanel = NestResult["runs"][number]["panels"][number];
 function PanelDiagram({ panel, number, width, lead }: { panel: NestPanel; number: number; width: number; lead: number }) {
   const viewport = useRef<HTMLDivElement>(null);
   const illustration = useRef<SVGSVGElement>(null);
-  const [inspected, setInspected] = useState<string>();
-  const height = panel.occupiedIn + panel.knownAllowanceIn;
-  const long = height > width * 3;
-  const previewWidth = long ? 360 : Math.min(5 * width, 400, 440 * width / height);
+  const [inspected, setInspected] = useState<NestPanel["placements"][number]>();
+  const [enlarged, setEnlarged] = useState(false);
+  const [renderedWidth, setRenderedWidth] = useState(0);
+  const mobile = useIsMobile();
+  const length = panel.occupiedIn + panel.knownAllowanceIn;
+  const long = length > width * 3;
+  const horizontal = long && !mobile;
+  const viewWidth = horizontal ? length : width;
+  const viewHeight = horizontal ? width : length;
+  const scale = renderedWidth / viewWidth;
 
-  const diagram = <svg ref={illustration}
-    role="img" aria-label={"To-scale layout for panel " + number + ", roll direction downward"}
-    viewBox={[0, 0, width, height].join(" ")} width={width} height={height}
-    className="block h-auto w-full bg-muted text-foreground">
-    {panel.placements.map(piece => {
-      const label = wrapPieceLabel(piece);
-      const active = inspected === label;
-      const fontSize = Math.min(width * 0.055, piece.w / (label.length * 0.62), piece.h * 0.58);
-      return <g key={label}>
-        <title>{label}{piece.rotated ? " · rotated 90°" : ""}</title>
-        <rect x={piece.x} y={piece.y + lead} width={piece.w} height={piece.h}
-          fill={active ? "hsl(var(--primary) / .45)" : "hsl(var(--primary) / .23)"}
-          stroke={active ? "hsl(var(--primary))" : "currentColor"} strokeWidth={active ? 2 : 0.75} vectorEffect="non-scaling-stroke" />
-        {fontSize >= width * 0.038 && <text textAnchor="middle" dominantBaseline="middle" fontSize={fontSize}
-          x={piece.x + piece.w / 2} y={piece.y + lead + piece.h / 2} fill="currentColor">{label}</text>}
-      </g>;
-    })}
-  </svg>;
+  useLayoutEffect(() => {
+    const svg = illustration.current;
+    if (!svg) return;
+    const measure = () => setRenderedWidth(svg.getBoundingClientRect().width);
+    const observer = new ResizeObserver(measure);
+    observer.observe(svg);
+    measure();
+    return () => observer.disconnect();
+  }, []);
 
-  return <figure className="max-w-full space-y-1" style={{ width: previewWidth }}>
+  useLayoutEffect(() => {
+    const pane = viewport.current;
+    const svg = illustration.current;
+    if (!inspected || !long || !pane || !svg) return;
+    const actualScale = svg.getBoundingClientRect().width / viewWidth;
+    const start = (inspected.y + lead) * actualScale;
+    if (horizontal) pane.scrollLeft = start - pane.clientWidth / 5;
+    else pane.scrollTop = start - pane.clientHeight / 5;
+  }, [inspected, enlarged, horizontal, long, lead, viewWidth]);
+
+  const direction = horizontal ? "left to right" : "downward";
+  return <figure className="min-w-0 max-w-full space-y-1"
+    style={{ width: long ? "100%" : Math.min(5 * width, 400, 440 * width / length) }}>
     <figcaption className="text-xs">Panel {number} · {format(panel.occupiedIn)} in occupied{panel.productionIn != null ? " · " + format(panel.productionIn) + " in production" : ""} · {panel.placements.length} {panel.placements.some(piece => piece.tile) ? "printed pieces" : "copies"}</figcaption>
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+      <span>Roll direction {horizontal ? "→" : "↓"} ({direction})</span>
+      {horizontal && <button type="button" className="rounded-sm px-1 py-1 underline"
+        onClick={() => setEnlarged(value => !value)}>{enlarged ? "Show whole roll" : "Enlarge layout"}</button>}
+    </div>
     <details className="text-xs">
       <summary className="cursor-pointer rounded-sm underline">Inspect pieces ({panel.placements.length})</summary>
       <ul className="my-1 max-h-44 space-y-1 overflow-y-auto">
@@ -144,13 +159,10 @@ function PanelDiagram({ panel, number, width, lead }: { panel: NestPanel; number
           const label = wrapPieceLabel(piece);
           const name = "Line " + piece.number + ", copy " + piece.copy + (piece.tile ? ", tile " + piece.tile.index + " of " + piece.tile.count : "");
           return <li key={label}>
-            <button type="button" aria-pressed={inspected === label} className="w-full rounded-sm px-1 py-1 text-left hover:bg-muted aria-pressed:bg-muted"
+            <button type="button" aria-pressed={inspected === piece} className="w-full rounded-sm px-1 py-1 text-left hover:bg-muted aria-pressed:bg-muted"
               onClick={() => {
-                setInspected(label);
-                if (viewport.current && illustration.current) {
-                  const scale = illustration.current.getBoundingClientRect().height / height;
-                  viewport.current.scrollTop = (piece.y + lead) * scale - viewport.current.clientHeight / 5;
-                }
+                setInspected(piece);
+                if (horizontal) setEnlarged(true);
               }}>
               <span className="font-medium">{name}</span> · {format(piece.w)} × {format(piece.h)} in
               {piece.rotated && " · rotated 90°"}
@@ -159,15 +171,49 @@ function PanelDiagram({ panel, number, width, lead }: { panel: NestPanel; number
         })}
       </ul>
     </details>
-    {long ? <div ref={viewport} role="region" aria-label={"Scroll panel " + number + " layout"} tabIndex={0}
-      className="max-h-[min(55dvh,32rem)] overflow-y-auto overscroll-y-contain border focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring">
-      {diagram}
-    </div> : <div className="border">{diagram}</div>}
+    <div ref={viewport} role={long ? "region" : undefined} aria-label={long ? "Scroll panel " + number + " layout" : undefined}
+      tabIndex={long ? 0 : undefined}
+      className={long
+        ? "max-h-[min(55dvh,32rem)] overflow-auto overscroll-contain border focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+        : "border"}>
+      <svg ref={illustration} role="img" aria-label={"To-scale layout for panel " + number + ", roll direction " + direction}
+        viewBox={[0, 0, viewWidth, viewHeight].join(" ")} width={viewWidth} height={viewHeight}
+        style={horizontal && enlarged ? { minWidth: length * 128 / width } : undefined}
+        className="block h-auto w-full bg-muted text-foreground">
+        {panel.placements.map(piece => {
+          const label = wrapPieceLabel(piece);
+          const active = inspected === piece;
+          // Turn the drawing while keeping the engine coordinates and artwork rotation intact.
+          const drawX = horizontal ? piece.y + lead : piece.x;
+          const drawY = horizontal ? width - piece.x - piece.w : piece.y + lead;
+          const drawWidth = horizontal ? piece.h : piece.w;
+          const drawHeight = horizontal ? piece.w : piece.h;
+          const fontPixels = Math.min(13, drawWidth * scale / (label.length * 0.5), drawHeight * scale * 0.65);
+          return <g key={label}>
+            <title>{label}{piece.rotated ? " · rotated 90°" : ""}</title>
+            <rect x={drawX} y={drawY} width={drawWidth} height={drawHeight}
+              fill={active ? "hsl(var(--primary) / .45)" : "hsl(var(--primary) / .23)"}
+              stroke={active ? "hsl(var(--primary))" : "currentColor"} strokeWidth={active ? 2 : 0.75} vectorEffect="non-scaling-stroke" />
+            {fontPixels >= 10 && <text textAnchor="middle" dominantBaseline="middle" fontSize={fontPixels / scale}
+              textLength={Math.min(drawWidth * 0.96, label.length * 0.54 * fontPixels / scale)} lengthAdjust="spacingAndGlyphs"
+              x={drawX + drawWidth / 2} y={drawY + drawHeight / 2} fill="currentColor">{label}</text>}
+          </g>;
+        })}
+      </svg>
+    </div>
   </figure>;
 }
 
-function NestDiagram({ result, assumptions }: { result: NonNullable<WrapPreview["result"]>; assumptions: WrapAssumptions }) {
+const rotationMessages: Record<NonNullable<WrapLine["rotationLock"]> | "off" | "insufficient", string> = {
+  off: "Rotation is off. Turn on Allow 90° rotation to try the other orientation.",
+  explicit: "The saved line choice keeps the artwork orientation.",
+  unverified: "The saved line has rotation off and its reason is unknown. The preview kept its saved orientation.",
+  insufficient: "Neither orientation fits the current width and length limits.",
+};
+
+function NestDiagram({ result, assumptions, lines }: { result: NestResult; assumptions: WrapAssumptions; lines: WrapLine[] }) {
   const width = assumptions.usableWidthIn!;
+  const lineById = new Map(lines.map(line => [line.id, line]));
   const partial = result.placedCopies < result.requestedCopies;
   return <div className="space-y-4">
     <dl className="grid gap-3 rounded-md border p-3 text-sm sm:grid-cols-3">
@@ -189,14 +235,23 @@ function NestDiagram({ result, assumptions }: { result: NonNullable<WrapPreview[
     {result.runs.map((run, index) => <section key={run.lineIds[0]} className="space-y-2">
       <h3 className="text-sm font-semibold">Run {index + 1} · {run.film?.label ?? "Film unknown"} · {laminateLabel(run.laminate)}</h3>
       {(!run.film || !run.laminate) && <p className="text-xs text-muted-foreground">This line is on its own run because material compatibility could not be verified.</p>}
-      {(["width", "length"] as const).map(reason => {
-        const pieces = run.unplaced.filter(piece => piece.reason === reason);
-        return pieces.length > 0 && <p key={reason} role="alert" className="text-sm text-destructive">
-          {pieces.map(wrapPieceLabel).join(", ")} {reason === "width"
-            ? "exceed the usable width. Use Tile to fit on those lines."
-            : "exceed the maximum panel length after allowances in every allowed orientation."}
-        </p>;
-      })}
+      {run.unplaced.length > 0 && <ul aria-label="Skipped copies" className="space-y-1 text-sm text-destructive">
+        {run.lineIds.map(id => {
+          const pieces = run.unplaced.filter(piece => piece.lineId === id);
+          const [piece] = pieces;
+          if (!piece) return null;
+          const line = lineById.get(id);
+          // Older preview responses reported the lock without its provenance.
+          const rotation = line?.rotationLocked ? line.rotationLock ?? "unverified" : assumptions.allowRotation ? "insufficient" : "off";
+          return <li key={id}>
+            <span className="font-medium">{pieces.map(wrapPieceLabel).join(", ")}</span>
+            {line && " · " + format(line.widthIn) + " × " + format(line.heightIn) + " in"}
+            {" on " + format(width) + " in usable media. "}{rotationMessages[rotation]}
+            {piece.reason === "length" ? " The graphic exceeds the maximum panel length after allowances."
+              : " Use Tile to fit to split it across the roll."}
+          </li>;
+        })}
+      </ul>}
       <div className="flex flex-wrap items-start gap-4">
         {run.panels.map((panel, index) => <PanelDiagram key={index} panel={panel} number={index + 1}
           width={width} lead={assumptions.leadIn ?? 0} />)}
@@ -307,7 +362,7 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
                   }} />
                   <span>{line.number}. {line.label} · {line.quantity} × {format(line.widthIn)} × {format(line.heightIn)} in
                     <span className="block text-xs text-muted-foreground">
-                      {line.film?.label ?? "Film unknown"} · {laminateLabel(line.laminate)}{line.rotationLocked ? " · Rotation locked" : ""}
+                      {line.film?.label ?? "Film unknown"} · {laminateLabel(line.laminate)}{line.rotationLocked && (line.rotationLock === "explicit" ? " · Orientation locked" : " · Saved rotation off (reason unknown)")}
                     </span>
                   </span>
                 </label>
@@ -360,8 +415,8 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
           {settings.usableWidthIn == null && <span className="text-sm text-muted-foreground">Enter the usable print width.</span>}
         </div>
         {snapshot.result && <>
-          <p className="text-sm">Roll direction ↓ · {format(snapshot.assumptions.usableWidthIn!)} in usable · labels show line, copy{snapshot.result.placedTiles > 0 ? ", and tile sequence" : ""}.</p>
-          <NestDiagram result={snapshot.result} assumptions={snapshot.assumptions} />
+          <p className="text-sm">{format(snapshot.assumptions.usableWidthIn!)} in usable · labels show line, copy{snapshot.result.placedTiles > 0 ? ", and tile sequence" : ""}.</p>
+          <NestDiagram result={snapshot.result} assumptions={snapshot.assumptions} lines={snapshot.lines} />
         </>}
       </>)}
     </DialogContent>

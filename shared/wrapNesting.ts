@@ -48,6 +48,7 @@ export type WrapLine = {
   film: { id: string; label: string } | null;
   laminate: { id: string; label: string } | "none" | null;
   rotationLocked: boolean;
+  rotationLock?: "explicit" | "unverified";
 };
 
 type PlacementSize = { w: number; h: number; rotated: boolean };

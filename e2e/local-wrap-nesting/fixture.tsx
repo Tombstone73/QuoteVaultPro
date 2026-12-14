@@ -17,6 +17,7 @@ import "@/index.css";
 const quoteId = "21024000-0000-4000-8000-000000000001";
 const orderId = "21024000-0000-4000-8000-000000000002";
 const oversizedOrderId = "21024000-0000-4000-8000-000000000003";
+const rotationOrderId = "21024000-0000-4000-8000-000000000004";
 const film = { id: "fixture-film", label: "Wrap film" };
 const laminate = { id: "matte", label: "Matte laminate" };
 const base = { physicalWidthIn: 54, usableWidthIn: 50, spacingIn: 0.1875, maxPanelLengthIn: 96, allowRotation: true };
@@ -32,6 +33,14 @@ const linesFor = (kind: "quote" | "order", oversized = false): WrapLine[] =>
     laminate: oversized ? { id: "gloss", label: "Gloss" } : laminate,
     rotationLocked: oversized,
   }));
+// Representative six-copy case, plus two comparison lines that testers select separately.
+const rotationLines: WrapLine[] = [[49,60],[49,55],[49,62],[55,16],[49,51.5],[49,51],[55,16],[55,55]]
+  .map(([widthIn,heightIn], index) => ({
+    id: "21024000-0000-4000-8000-4" + String(index + 1).padStart(11, "0"),
+    number: index + 1, label: "Wrap " + (index + 1), quantity: 1, widthIn, heightIn,
+    film: { ...film, label: "Avery 1105 Cast Vinyl" }, laminate: { id: "gloss", label: "Gloss" },
+    rotationLocked: index === 6, ...(index === 6 && { rotationLock: "explicit" }),
+  }));
 let instructions: ShopInstruction[] = [];
 const fetchLocal = window.fetch.bind(window);
 window.fetch = async (input, init) => {
@@ -41,8 +50,11 @@ window.fetch = async (input, init) => {
   if (url.pathname === wrapPreviewPath && init?.method === "POST") {
     const parsed = wrapPreviewInput.parse(JSON.parse(String(init.body)));
     const oversized = parsed.recordId === oversizedOrderId;
-    const lines = linesFor(parsed.kind, oversized).filter(line => !parsed.lineIds || parsed.lineIds.includes(line.id));
-    const settings = { ...base, ...(oversized ? { spacingIn: 0.25, maxPanelLengthIn: null, allowRotation: false } : {}), ...parsed.assumptions };
+    const rotation = parsed.recordId === rotationOrderId;
+    const lines = (rotation ? rotationLines : linesFor(parsed.kind, oversized))
+      .filter(line => !parsed.lineIds || parsed.lineIds.includes(line.id));
+    const settings = { ...base, ...(oversized || rotation ? { spacingIn: rotation ? null : 0.25, maxPanelLengthIn: null, allowRotation: false } : {}),
+      ...parsed.assumptions };
     const result = parsed.lineIds && settings.usableWidthIn != null
       ? calculateWrapNest(lines, { ...settings, usableWidthIn: settings.usableWidthIn }, parsed.tilePlans) : null;
     return Response.json({ success: true, data: { label: (parsed.kind === "quote" ? "Quote" : "Order") + " #21224 synthetic", lines, assumptions: settings, result } });
@@ -76,9 +88,11 @@ function QuoteLines() {
     onUpdateLineItem={() => {}} onDuplicateLineItem={() => {}} onRemoveLineItem={() => {}} />;
 }
 function OrderLines() {
-  const oversized = useParams().id === "oversized";
-  const recordId = oversized ? oversizedOrderId : orderId;
-  const lines = linesFor("order", oversized).map(line => ({
+  const { id } = useParams();
+  const oversized = id === "oversized";
+  const rotation = id === "rotation";
+  const recordId = rotation ? rotationOrderId : oversized ? oversizedOrderId : orderId;
+  const lines = (rotation ? rotationLines : linesFor("order", oversized)).map(line => ({
     id: line.id, productId: "film", orderId: recordId, status: "new", workflowState: "new", productType: "wide_roll",
     description: line.label, width: String(line.widthIn), height: String(line.heightIn), quantity: line.quantity,
     unitPrice: "25", totalPrice: "25",
