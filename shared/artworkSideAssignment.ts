@@ -89,3 +89,18 @@ export function applyArtworkSideAssignmentToSpecs(args: {
 
   return { ...specs, artworkSideAssignment: next };
 }
+
+export function mergeArtworkSideIntentIntoSpecs(
+  specsJson: unknown,
+  useSameArtworkBothSides: boolean,
+): Record<string, unknown> {
+  const specs = asRecord(specsJson) ?? {};
+  const existingAssignment = asRecord(specs.artworkSideAssignment) ?? {};
+  return {
+    ...specs,
+    artworkSideAssignment: {
+      ...existingAssignment,
+      useSameArtworkBothSides,
+    },
+  };
+}

@@ -217,20 +217,7 @@ export function hydratePersistedArtworkSideIntent(lineItem: any): {
   return { useSameArtworkBothSides: false, hasExplicitValue: false };
 }
 
-export function mergeArtworkSideIntentIntoSpecs(
-  specsJson: unknown,
-  useSameArtworkBothSides: boolean,
-): Record<string, unknown> {
-  const specs = asRecord(specsJson) ?? {};
-  const existingAssignment = asRecord(specs.artworkSideAssignment) ?? {};
-  return {
-    ...specs,
-    artworkSideAssignment: {
-      ...existingAssignment,
-      useSameArtworkBothSides,
-    },
-  };
-}
+export { mergeArtworkSideIntentIntoSpecs } from '@shared/artworkSideAssignment';
 
 type ProductLike = Parameters<typeof buildInitialOrderLineItemDraftFromProduct>[0];
 
@@ -613,4 +600,41 @@ export function changedWorkflowRequirements(
 ): Partial<typeof current> {
   if (!baseline || productChanged) return current;
   return Object.fromEntries(Object.entries(current).filter(([key, value]) => value !== baseline[key as keyof typeof current]));
+}
+
+/** The editor compares against the draft it opened. Resolved visibility and
+ * calculated prices are server outputs, so neither belongs in the patch. */
+export function buildOrderLinePricingChanges(
+  saved: OrderLineItemSavedSnapshot,
+  draft: Pick<OrderLineItemDraftSnapshot, "productId" | "productVariantId" | "width" | "height" | "quantity" | "optionSelections" | "optionSelectionsV2">,
+  options: { dimensionsRequired: boolean; pbv2: boolean; optionsEdited: boolean; legacySelectedOptions: unknown[] },
+) {
+  const productChanged = draft.productId !== saved.productId;
+  const variantChanged = normalizeVariantId(draft.productVariantId) !== normalizeVariantId(saved.productVariantId);
+  const replacement = productChanged || variantChanged;
+  const selectionsChanged = options.optionsEdited && (
+    options.pbv2
+      ? stableStringify(draft.optionSelectionsV2) !== stableStringify(saved.optionSelectionsV2)
+      : stableStringify(draft.optionSelections) !== stableStringify(saved.optionSelections)
+  );
+  return {
+    ...(productChanged && { productId: draft.productId }),
+    ...(replacement && { productVariantId: normalizeVariantId(draft.productVariantId) }),
+    ...((replacement || Math.abs(draft.width - saved.width) > 0.01) && { width: options.dimensionsRequired ? draft.width : null }),
+    ...((replacement || Math.abs(draft.height - saved.height) > 0.01) && { height: options.dimensionsRequired ? draft.height : null }),
+    ...(draft.quantity !== saved.quantity && { quantity: draft.quantity }),
+    ...((replacement || selectionsChanged) && (options.pbv2
+      ? { optionSelectionsJson: { schemaVersion: 2, selected: draft.optionSelectionsV2 } }
+      : { selectedOptions: options.legacySelectedOptions, ...(replacement && { optionSelectionsJson: null }) })),
+  };
+}
+
+export function stableStringify(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(obj[key])}`).join(",")}}`;
 }

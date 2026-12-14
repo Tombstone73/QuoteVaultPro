@@ -346,3 +346,32 @@ export function enrichLineItemWithEffectivePricing<T extends Record<string, any>
     effectiveUnitPriceCents,
   };
 }
+
+/** Pricing fields used during an ordinary Order edit. The saved snapshot,
+ * including its tree and engine traces, stays on the full Order endpoint. */
+export function projectOrderLineEditSnapshot(snapshot: any) {
+  if (!isPlainRecord(snapshot)) return null;
+  const pricing = isPlainRecord(snapshot.pbv2PricingSnapshot) ? snapshot.pbv2PricingSnapshot as any : undefined;
+  return {
+    treeVersionId: snapshot.treeVersionId,
+    selections: snapshot.selections,
+    selectedOptions: snapshot.selectedOptions,
+    visibleNodeIds: snapshot.visibleNodeIds,
+    pricing: isPlainRecord(snapshot.pricing) ? {
+      totalCents: snapshot.pricing.totalCents,
+      originalTotalCents: snapshot.pricing.originalTotalCents,
+      previousTotalCents: snapshot.pricing.previousTotalCents,
+    } : undefined,
+    runtimeSelectionContext: isPlainRecord(snapshot.runtimeSelectionContext) ? {
+      resolvedChoices: snapshot.runtimeSelectionContext.resolvedChoices,
+    } : undefined,
+    pbv2PricingSnapshot: pricing && {
+      effectiveSelections: pricing.effectiveSelections,
+      rawSelections: pricing.rawSelections,
+      selectedOptionValues: pricing.selectedOptionValues,
+      baseRateUsed: pricing.baseRateUsed,
+      mediaFit: pricing.mediaFit,
+      formulaDebug: { sheetYield: { billedSheetSqft: (pricing.formulaDebug ?? pricing.debug)?.sheetYield?.billedSheetSqft } },
+    },
+  };
+}
