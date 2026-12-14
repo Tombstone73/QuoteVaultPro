@@ -117,6 +117,12 @@ function inboundSourceString(source: unknown, path: string): string | null {
     return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+export type OrderQuoteCopyContext = {
+    sourceOrderId: string;
+    lines: Array<Pick<typeof quoteLineItems.$inferInsert,
+        'id' | 'parentLineItemId' | 'lineItemRole' | 'childDisplayMode' | 'parentPriceMode' | 'childCalculatedTotalCents' | 'plannedPrinter'>>;
+};
+
 export class QuotesRepository {
     constructor(private readonly dbInstance: Pick<typeof db, "select" | "insert" | "update" | "delete" | "transaction"> = db) { }
 
@@ -605,11 +611,12 @@ export class QuotesRepository {
         requestedDueDate?: string | Date | null;
         validUntil?: string | Date | null;
         lineItems: Omit<InsertQuoteLineItem, 'quoteId'>[];
-    }, onProofOverride?: (line: QuoteLineItem) => void): Promise<QuoteWithRelations> {
+    }, onProofOverride?: (line: QuoteLineItem) => void, orderCopy?: OrderQuoteCopyContext): Promise<QuoteWithRelations> {
         // Calculate totals from line items
-        const lineItemsInput = (data.lineItems ?? []).map((item) => {
+        const lineItemsInput = (data.lineItems ?? []).map((item, index) => {
             const preparedItem = {
                 ...item,
+                ...orderCopy?.lines[index],
                 specsJson: mergeExplicitPriceOverrideIntoSpecsJson((item as any).specsJson ?? null, item),
             };
             return enrichLineItemWithEffectivePricing(preparedItem);
@@ -641,6 +648,7 @@ export class QuotesRepository {
                 contactId: data.contactId || null,
                 customerName: data.customerName,
                 source: data.source || 'internal',
+                sourceOrderId: orderCopy?.sourceOrderId ?? null,
                 visibleInCustomerPortal: data.visibleInCustomerPortal ?? false,
                 status: data.status || 'draft',
                 label: data.label ?? null,
@@ -699,8 +707,8 @@ export class QuotesRepository {
         // Line items that already have an id were created via ensureLineItemId during
         // artwork upload and will be linked to this quote via finalizeTemporaryLineItemsForUser.
         // Creating duplicate line items would orphan the attachments keyed to the original IDs.
-        const newLineItems = lineItemsInput.filter((item: any) => !item.id);
-        const existingLineItemIds = lineItemsInput.filter((item: any) => item.id).map((item: any) => item.id);
+        const newLineItems = orderCopy ? lineItemsInput : lineItemsInput.filter((item: any) => !item.id);
+        const existingLineItemIds = orderCopy ? [] : lineItemsInput.filter((item: any) => item.id).map((item: any) => item.id);
         
         if (existingLineItemIds.length > 0) {
             console.log(`[createQuote] Skipping ${existingLineItemIds.length} line items that already exist (will be linked via finalizeTemporaryLineItemsForUser):`, existingLineItemIds);
@@ -749,6 +757,7 @@ export class QuotesRepository {
                 requestedNeedsDesignOverride: (item as any).needsDesignOverride,
                 requestedEffectiveRequiresDesign: typeof (item as any).requiresDesign === 'boolean' ? (item as any).requiresDesign : null,
             }),
+            ...orderCopy?.lines[index],
             quoteId: newQuote.id,
             productId: item.productId,
             productName: item.productName,

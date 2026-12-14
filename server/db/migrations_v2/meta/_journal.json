@@ -1914,6 +1914,9 @@
     },
     {
       "idx":292,"version":"7","when":1798675200000,"tag":"0298_order_line_printer","breakpoints":true
+    },
+    {
+      "idx":293,"version":"7","when":1798761600000,"tag":"0299_quote_order_copy","breakpoints":true
     }
   ]
 }

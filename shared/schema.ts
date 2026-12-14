@@ -1823,6 +1823,8 @@ export const quotes = pgTable("quotes", {
   // Legacy field - kept for backward compatibility
   convertedToOrderId: varchar("converted_to_order_id"),
   conversionManifest: jsonb("conversion_manifest").$type<import('./quoteConversionSelection').QuoteConversionManifest>(),
+  // The commercial source of a new sales opportunity, independent of conversion.
+  sourceOrderId: varchar("source_order_id"),
 
   createdAt: timestamp("created_at").defaultNow().notNull(),
   // Advanced together by the database for every persisted Quote/header/line mutation.
@@ -1904,6 +1906,7 @@ export const quoteLineItems = pgTable("quote_line_items", {
   overrideReason: text("override_reason"),
   // Line item production notes (migration 0040)
   productionNotes: text("production_notes"),
+  plannedPrinter: jsonb("planned_printer").$type<import("./orderLinePrinter").PlannedLinePrinter>(),
   createdByUserId: varchar("created_by_user_id").references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   // Canonical routing intent (migration 0015).
@@ -1949,6 +1952,7 @@ export const quoteLineItems = pgTable("quote_line_items", {
 
 export const insertQuoteSchema = createInsertSchema(quotes).omit({
   conversionManifest: true,
+  sourceOrderId: true,
   id: true,
   quoteNumber: true,
   createdAt: true,
@@ -1981,6 +1985,7 @@ export const updateQuoteSchema = insertQuoteSchema.partial().extend({
 });
 
 export const insertQuoteLineItemSchema = createInsertSchema(quoteLineItems).omit({
+  plannedPrinter: true,
   id: true,
   createdAt: true,
 }).extend({
@@ -2018,6 +2023,8 @@ export const pageCountStatusEnum = pgEnum('page_count_status', ['unknown', 'dete
 
 // Quote Attachments table - files uploaded during quote creation (before order conversion)
 // Supports both quote-level attachments (quoteLineItemId = null) and line-item attachments
+export const fileSideEnum = pgEnum('file_side', ['front', 'back', 'both', 'na']);
+
 export const quoteAttachments = pgTable("quote_attachments", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   quoteId: varchar("quote_id").notNull().references(() => quotes.id, { onDelete: 'cascade' }),
@@ -2045,6 +2052,7 @@ export const quoteAttachments = pgTable("quote_attachments", {
   productionQuantity: integer("production_quantity"),
   productionGroupId: varchar("production_group_id", { length: 128 }),
   productionRole: varchar("production_role", { length: 16 }).default("artwork"),
+  side: fileSideEnum("side"),
   // Thumbnail support (legacy fields kept for backward compatibility)
   thumbnailRelativePath: text("thumbnail_relative_path"),
   thumbnailGeneratedAt: timestamp("thumbnail_generated_at"),
@@ -6577,9 +6585,6 @@ export const fileRoleEnum = pgEnum('file_role', [
   'output',        // Production output/result
   'other'          // Miscellaneous
 ]);
-
-// File side enum - for sided products (front/back)
-export const fileSideEnum = pgEnum('file_side', ['front', 'back', 'both', 'na']);
 
 // Order Attachments table - files uploaded by customers or staff
 // EXTENDED with artwork metadata (role, side, isPrimary, thumbnailUrl, orderLineItemId)

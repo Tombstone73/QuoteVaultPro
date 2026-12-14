@@ -1408,6 +1408,8 @@ export function LineItemsSection({
                             containerClassName={item.parentLineItemId ? "ml-5 border-l-2 border-l-muted-foreground/30" : undefined}
                             descriptionPreview={item.description}
                             optionChips={optionChips.map((chip, idx) => ({ text: chip, key: `${itemKey}-chip-${idx}` }))}
+                            printerSlot={item.plannedPrinter && <span className="block truncate text-xs text-muted-foreground"
+                                title={item.plannedPrinter.printerName}>{item.plannedPrinter.printerName}</span>}
                             overflowCount={overflowCount}
                             thumbnail={<LineItemThumbnail parentId={quoteId} lineItemId={item.id} parentType="quote" />}
                             dragHandleProps={{

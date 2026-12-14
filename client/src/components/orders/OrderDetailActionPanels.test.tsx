@@ -40,6 +40,8 @@ describe("Order detail action layout", () => {
         isCancelingOrder={false}
         canDuplicateOrder
         isDuplicatingOrder={false}
+        canDuplicateAsQuote
+        onDuplicateAsQuote={noop}
         hasDirtyLineItem={false}
         cancelOrderUnavailableReason={null}
         onSaveOrder={noop}
@@ -57,12 +59,14 @@ describe("Order detail action layout", () => {
     expect(html).toContain(">Discard<");
     expect(html).toContain("Duplicate Order");
     expect(html).toContain("Cancel Order");
-    expect(html).toContain("dark:bg-accent");
-    expect(html).toContain("dark:border-muted-foreground/65");
-    expect(html).toContain("dark:hover:bg-secondary");
-    expect(html).toContain("dark:hover:border-foreground/70");
-    expect(html).toContain("dark:focus-visible:ring-2");
-    expect(html).toContain("dark:disabled:bg-accent/60");
+    const actions = new DOMParser().parseFromString(html, "text/html");
+    const buttons = Array.from(actions.querySelectorAll("button"));
+    const orderCopy = buttons.find(button => button.textContent === "Duplicate Order");
+    const quoteCopy = buttons.find(button => button.textContent === "Duplicate as Quote");
+    expect(quoteCopy?.className).toBe(orderCopy?.className);
+    expect(quoteCopy?.className).toContain("border-button-outline");
+    expect(quoteCopy?.className).toContain("focus-visible:outline-ring");
+    expect(quoteCopy?.className).toContain("disabled:bg-muted");
     expect(html).not.toContain("<svg");
     expect(html).not.toContain("More order actions");
     expect(html).not.toContain("Edit Order");

@@ -37,7 +37,7 @@ export class OrderDuplicationError extends Error {
  */
 type OrderTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type RedoAdapterInput = { organizationId: string; sourceOrderId: string; actorUserId: string; actorOrgRole?: string };
-async function prepareDuplication(tx: OrderTransaction, input: RedoAdapterInput, redo?: RedoOrderDetails) {
+export async function loadOrderCopySource(tx: OrderTransaction, input: Pick<RedoAdapterInput, "organizationId" | "sourceOrderId">) {
     const [sourceOrder] = await tx
       .select()
       .from(orders)
@@ -50,6 +50,11 @@ async function prepareDuplication(tx: OrderTransaction, input: RedoAdapterInput,
       .from(orderLineItems)
       .where(eq(orderLineItems.orderId, sourceOrder.id))
       .orderBy(orderLineItems.sortOrder, orderLineItems.createdAt, orderLineItems.id).for("update");
+    return { sourceOrder, allSourceLines };
+}
+
+async function prepareDuplication(tx: OrderTransaction, input: RedoAdapterInput, redo?: RedoOrderDetails) {
+    const { sourceOrder, allSourceLines } = await loadOrderCopySource(tx, input);
     let sourceLines = allSourceLines;
     if (redo) {
       if (requireOrderConcurrencyTimestamp(sourceOrder.updatedAt) !== requireOrderConcurrencyTimestamp(redo.expectedUpdatedAt)) throw new OrderDuplicationError("STALE_SOURCE", "The source order changed. Refresh before creating a replacement.");
@@ -191,7 +196,7 @@ async function prepareRedoCommercials(tx: OrderTransaction, input: RedoAdapterIn
     lineItems:priced.map((line: any) => ({...line,taxAmount:(taxes.get(line.id)?.taxAmount ?? 0).toFixed(2),isTaxableSnapshot:taxes.get(line.id)?.isTaxableSnapshot ?? false})) as CreateOrderLineItemInput[] };
 }
 
-async function artworkForCopy(tx: OrderTransaction, organizationId: string, orderId: string, lineIds: string[]) {
+export async function artworkForCopy(tx: OrderTransaction, organizationId: string, orderId: string, lineIds: string[]) {
   const reusableArtwork = await tx.select().from(lineItemArtwork).where(and(eq(lineItemArtwork.organizationId, organizationId),
     eq(lineItemArtwork.orderId, orderId), eq(lineItemArtwork.role, 'customer_source'), eq(lineItemArtwork.status, 'current'),
     inArray(lineItemArtwork.lineItemId, lineIds))).orderBy(lineItemArtwork.id).for('update');

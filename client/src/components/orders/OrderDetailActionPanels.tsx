@@ -21,6 +21,9 @@ interface OrderDetailPrimaryActionsProps {
   isCancelingOrder: boolean;
   canDuplicateOrder: boolean;
   isDuplicatingOrder: boolean;
+  canDuplicateAsQuote?: boolean;
+  isDuplicatingAsQuote?: boolean;
+  onDuplicateAsQuote?: () => void;
   hasDirtyLineItem: boolean;
   cancelOrderUnavailableReason?: string | null;
   onSaveOrder: () => MaybePromise;
@@ -46,6 +49,9 @@ export function OrderDetailPrimaryActions({
   isCancelingOrder,
   canDuplicateOrder,
   isDuplicatingOrder,
+  canDuplicateAsQuote,
+  isDuplicatingAsQuote,
+  onDuplicateAsQuote,
   hasDirtyLineItem,
   cancelOrderUnavailableReason,
   onSaveOrder,
@@ -122,6 +128,14 @@ export function OrderDetailPrimaryActions({
           title="Creates a new order with the same commercial configuration. Historical operations are not copied."
         >
           {isDuplicatingOrder ? "Duplicating..." : "Duplicate Order"}
+        </Button>
+      ) : null}
+
+      {canDuplicateAsQuote ? (
+        <Button type="button" variant="outline" size="sm" className={ORDER_DETAIL_SECONDARY_ACTION_CLASS}
+          onClick={onDuplicateAsQuote} disabled={isDuplicatingAsQuote}
+          title="Create an editable quote from the saved order.">
+          {isDuplicatingAsQuote ? "Creating quote..." : "Duplicate as Quote"}
         </Button>
       ) : null}
 

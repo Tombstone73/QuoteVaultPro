@@ -33,7 +33,7 @@ export async function quoteArtworkScope(t: Target, tx?: StaffOperationTransactio
 
 type Stored = Pick<StoredObjectDescriptor, 'originalFilename' | 'mimeType' | 'sizeBytes' | 'checksum' | 'bucket' | 'storedFilename' | 'extension'>;
 type Row = typeof quoteAttachments.$inferInsert;
-export async function linkCanonicalQuoteArtwork(tx: StaffOperationTransaction, target: Target & { userId?: string | null; userName?: string | null; description?: string | null; thumbStatus?: Row['thumbStatus']; pageCountStatus?: Row['pageCountStatus'] }, fileRecordId: string, f: Stored) {
+export async function linkCanonicalQuoteArtwork(tx: StaffOperationTransaction, target: Target & { userId?: string | null; userName?: string | null; description?: string | null; thumbStatus?: Row['thumbStatus']; pageCountStatus?: Row['pageCountStatus']; copyInstruction?: Pick<Row, 'side' | 'productionRole' | 'productionGroupId' | 'productionQuantity'> }, fileRecordId: string, f: Stored) {
   await quoteArtworkScope(target, tx, true);
   const { organizationId, quoteId, lineItemId } = target;
   const eps = isEpsArtwork(f.originalFilename, f.mimeType);
@@ -44,12 +44,12 @@ export async function linkCanonicalQuoteArtwork(tx: StaffOperationTransaction, t
     mimeType: f.mimeType, fileSize: f.sizeBytes, sizeBytes: f.sizeBytes, checksum: f.checksum, bucket: f.bucket ?? 'titan-private', storedFilename: f.storedFilename, extension: f.extension,
     thumbStatus: eps ? 'thumb_failed' : target.thumbStatus ?? (linePdf ? 'thumb_pending' : 'uploaded'), thumbError: eps ? EPS_PREVIEW_UNSUPPORTED : null,
     pageCountStatus: target.pageCountStatus ?? (pageColumns ? linePdf ? 'detecting' : 'unknown' : undefined),
-    ...(lineItemId && { productionQuantity: defaultNewProductionArtworkAllocation('artwork'), productionRole: 'artwork' as const }) }).returning();
+    ...(lineItemId && { productionQuantity: defaultNewProductionArtworkAllocation('artwork'), productionRole: 'artwork' as const, ...target.copyInstruction }) }).returning();
   if (!row) throw new Error('Failed to link quote attachment');
   if (lineItemId) {
     const { assetRepository } = await import('../services/assets/AssetRepository');
     const asset = await assetRepository.createAsset(organizationId, { fileRecordId, fileName: f.originalFilename, mimeType: f.mimeType, sizeBytes: f.sizeBytes }, tx);
-    await assetRepository.linkAsset(organizationId, asset.id, 'quote_line_item', lineItemId, 'primary', tx);
+    await assetRepository.linkAsset(organizationId, asset.id, 'quote_line_item', lineItemId, target.copyInstruction?.productionRole === 'reference' ? 'reference' : 'primary', tx);
   }
   return row;
 }
@@ -175,7 +175,7 @@ export async function listLineArtwork(t: Target & { lineItemId: string }) {
 export const lineArtwork = defineStaffRead({ id: 'documents.quoteLineArtwork', description: 'List artwork on a quote line with its allocation and authenticated download and asset links.',
   input: lineInput, transports: [{ method: 'GET', path: '/api/quotes/:quoteId/line-items/:lineItemId/files' }], available: () => true, authorize: () => {},
   async read(actor, i) { const { files, linkedAssets } = await listLineArtwork({ ...i, organizationId: actor.organizationId });
-    return { files: files.map(f => ({ attachmentId: f.id, fileName: f.fileName, mimeType: f.mimeType, role: f.productionRole, quantity: f.productionQuantity,
+    return { files: files.map(f => ({ attachmentId: f.id, fileName: f.fileName, mimeType: f.mimeType, role: f.productionRole, side: f.side, quantity: f.productionQuantity,
       groupId: f.productionGroupId, thumbStatus: f.thumbStatus, ...quoteDownloadAccess(f, quoteArtworkUrl(i.quoteId, i.lineItemId, f.id)),
       assetsUrl: f.fileRecordId ? `/api/quotes/${encodeURIComponent(i.quoteId)}/line-items/${encodeURIComponent(i.lineItemId)}/files/${encodeURIComponent(f.id)}/assets` : null })),
       assets: linkedAssets.map(f => ({ assetId: f.id, fileName: f.fileName, role: f.role, ...quoteDownloadAccess({fileRecordId:f.fileRecordId,fileUrl:files.find(row=>row.id===f.id)?.fileUrl ?? f.fileKey}, `/api/assets/${encodeURIComponent(f.id)}/download`) })) }; },
