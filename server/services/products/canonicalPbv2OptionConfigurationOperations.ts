@@ -47,8 +47,10 @@ export const pbv2OptionConfigurationMutationsSchema = z.array(pbv2OptionConfigur
 export type Pbv2OptionConfigurationMutation = z.infer<typeof pbv2OptionConfigurationMutationSchema>;
 export type Pbv2OptionConfigurationMutations = z.infer<typeof pbv2OptionConfigurationMutationsSchema>;
 
+export const productDraftConflictMessage = "This product already has an unpublished draft. Open and edit that draft explicitly, or use Save Changes in the live editor to publish the current configuration without changing the draft.";
+
 export class CanonicalPbv2OptionConfigurationError extends Error {
-  constructor(readonly code: "ACTOR_REQUIRED" | "PRODUCT_NOT_FOUND" | "PBV2_DRAFT_UNAVAILABLE" | "PBV2_DRAFT_INVALID" | "PBV2_DRAFT_STALE" | "PBV2_LIFECYCLE_RESTRICTED" | "PBV2_REFERENCE_UNRESOLVED" | "PBV2_CONFIGURATION_INVALID" | "PBV2_UNSUPPORTED_MODEL" | "NO_PBV2_OPTION_CHANGES", message: string, readonly findings?: readonly unknown[]) {
+  constructor(readonly code: "ACTOR_REQUIRED" | "PRODUCT_NOT_FOUND" | "PBV2_DRAFT_UNAVAILABLE" | "PBV2_DRAFT_INVALID" | "PBV2_DRAFT_STALE" | "PBV2_DRAFT_CONFLICT" | "PBV2_LIFECYCLE_RESTRICTED" | "PBV2_REFERENCE_UNRESOLVED" | "PBV2_CONFIGURATION_INVALID" | "PBV2_UNSUPPORTED_MODEL" | "NO_PBV2_OPTION_CHANGES", message: string, readonly findings?: readonly unknown[]) {
     super(message); this.name = "CanonicalPbv2OptionConfigurationError";
   }
 }
@@ -83,12 +85,13 @@ const store: Store = {
   async saveEditorDraft({ organizationId, productId, actorUserId, treeJson, draftId, createDraft, transaction }) {
     const { db } = await import("../../db");
     const apply = async (tx:DraftTransaction) => {
-      const [existing] = createDraft ? [] : await tx.select().from(pbv2TreeVersions).where(and(
+      const [existing] = await tx.select().from(pbv2TreeVersions).where(and(
         eq(pbv2TreeVersions.organizationId, organizationId),
         eq(pbv2TreeVersions.productId, productId),
         eq(pbv2TreeVersions.status, "DRAFT"),
         draftId ? eq(pbv2TreeVersions.id, draftId) : undefined,
       )).orderBy(desc(pbv2TreeVersions.updatedAt)).limit(1);
+      if (createDraft && existing) throw new CanonicalPbv2OptionConfigurationError("PBV2_DRAFT_CONFLICT", productDraftConflictMessage);
       if (draftId && !existing) {
         throw new CanonicalPbv2OptionConfigurationError("PBV2_DRAFT_STALE", "The PBV2 draft is no longer available. Reload before saving.");
       }
@@ -97,7 +100,13 @@ const store: Store = {
         if (!updated) throw new CanonicalPbv2OptionConfigurationError("PBV2_DRAFT_STALE", "The PBV2 DRAFT changed while it was being saved.");
         return updated;
       }
-      const [created] = await tx.insert(pbv2TreeVersions).values({ organizationId, productId, status: "DRAFT", schemaVersion: Number(treeJson.schemaVersion ?? 2), treeJson, createdByUserId: actorUserId, updatedByUserId: actorUserId }).returning();
+      const [created] = await tx.insert(pbv2TreeVersions).values({ organizationId, productId, status: "DRAFT", schemaVersion: Number(treeJson.schemaVersion ?? 2), treeJson, createdByUserId: actorUserId, updatedByUserId: actorUserId }).returning().catch(error => {
+        const pg = error.cause ?? error;
+        if (pg.code === "23505" && pg.constraint === "pbv2_tree_versions_one_draft_per_product") {
+          throw new CanonicalPbv2OptionConfigurationError("PBV2_DRAFT_CONFLICT", productDraftConflictMessage);
+        }
+        throw error;
+      });
       if (!created) throw new CanonicalPbv2OptionConfigurationError("PBV2_DRAFT_INVALID", "The PBV2 DRAFT could not be created.");
       return created;
     };

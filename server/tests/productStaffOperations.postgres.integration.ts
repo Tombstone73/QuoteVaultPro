@@ -582,6 +582,8 @@ test('choice base percentage checks dynamic unit ceiling, preserves other choice
 
 test('a tested active-product save publishes once, preserves the unrelated draft and saved prices, and rejects a stale review', async () => {
   const {organizationId, userId, actor, app, registry, gateway} = await staffFixture();
+  // Mirror the single-draft constraint on the deployed database. It predates the synthetic foundation.
+  await db.execute(sql`create unique index if not exists pbv2_tree_versions_one_draft_per_product on pbv2_tree_versions (product_id) where status = 'DRAFT'`);
   const [material] = await db.insert(materials).values({organizationId, name:'Film', sku:'TEST-FILM', type:'roll', costPerUnit:'1'}).returning();
   const [product] = await db.insert(products).values({
     organizationId, name:'Disposable Active Film', description:'Live pricing fixture', isActive:true, pricingEngine:'pricingFormula',
@@ -598,12 +600,24 @@ test('a tested active-product save publishes once, preserves the unrelated draft
   await db.update(products).set({
     pbv2ActiveTreeVersionId:source.id, updatedAt:sql`timestamp '2026-12-15 12:00:00.123456'`,
   }).where(eq(products.id,product.id));
+  const operation = 'products.edit_live_configuration';
+  const draftOperation = 'products.edit_draft_configuration';
+  const input = {productId:product.id,sourceTreeVersionId:source.id,
+    candidate:{options:[{kind:'set_choice_base_percentage',input:'contour',choice:'yes',percent:10,rounding:'unit_cent_up'}]},
+    pricingChecks:['no','yes'].map(choice=>({label:choice,width:4,height:4,quantity:240,selections:{contour:choice},
+      expectedTotalCents:choice==='yes'?8640:7680})),
+  };
+  const earlierDraftReview = await dispatchNativeGoFixture(app,gateway,actor,draftOperation,input);
   const draftURL = `/api/products/${product.id}/pbv2/draft`;
   const unrelatedTree = structuredClone(tree);
   unrelatedTree.nodes.contour.input.defaultValue = 'yes';
   const draft = await request(app).put(draftURL)
     .send({treeJson:unrelatedTree,createDraft:true,skipAutoActivation:true}).expect(200);
   const [unrelated] = await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.id,draft.body.data.id));
+  await earlierDraftReview.go().expect(409);
+  await expect(registry.preview(draftOperation,actor,input)).rejects.toThrow(/already has an unpublished draft/);
+  const collision = await request(app).put(draftURL).send({treeJson:tree,createDraft:true,skipAutoActivation:true}).expect(409);
+  expect(collision.body.message).toMatch(/already has an unpublished draft/);
   await request(app).put(draftURL).send({
     treeJson:tree,draftId:unrelated.id,skipAutoActivation:true,expectedDraftUpdatedAt:'2000-01-01T00:00:00.000Z',
   }).expect(409);
@@ -622,18 +636,8 @@ test('a tested active-product save publishes once, preserves the unrelated draft
     orderId:order.id,productId:product.id,description:product.name,quantity:240,unitPrice:'0.32',totalPrice:'76.80',
   }).returning();
 
-  const operation = 'products.edit_live_configuration';
-  const draftOperation = 'products.edit_draft_configuration';
-  const input = {productId:product.id,sourceTreeVersionId:source.id,
-    candidate:{options:[{kind:'set_choice_base_percentage',input:'contour',choice:'yes',percent:10,rounding:'unit_cent_up'}]},
-    pricingChecks:['no','yes'].map(choice=>({label:choice,width:4,height:4,quantity:240,selections:{contour:choice},
-      expectedTotalCents:choice==='yes'?8640:7680})),
-  };
   await expect(registry.preview(operation,{...actor,organizationRole:'employee'},input)).rejects.toThrow();
   await expect(registry.preview(operation,actor,{...input,sourceTreeVersionId:unrelated.id})).rejects.toThrow(/current active version/);
-  const explicitDraft = await dispatchNativeGoFixture(app,gateway,actor,draftOperation,input);
-  const savedDraft = await explicitDraft.go().expect(200);
-  expect(savedDraft.body.data.plan.preview.title).toBe('Draft saved');
   const [before] = await db.select().from(products).where(eq(products.id,product.id));
   expect(before.pbv2ActiveTreeVersionId).toBe(source.id);
 
@@ -653,7 +657,7 @@ test('a tested active-product save publishes once, preserves the unrelated draft
   expect(newId).not.toBe(source.id);
   const versions = await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,product.id));
   expect(versions.filter(version=>version.status==='ACTIVE').map(version=>version.id)).toEqual([newId]);
-  expect(versions.filter(version=>version.status==='DRAFT')).toHaveLength(2);
+  expect(versions.filter(version=>version.status==='DRAFT')).toHaveLength(1);
   expect(versions.find(version=>version.id===unrelated.id)).toEqual(unrelated);
   const price = await request(app).post('/api/quotes/calculate').send({
     productId:product.id,width:4,height:4,quantity:240,expectedTreeVersionId:newId,optionSelectionsJson:{contour:{value:'yes'}},
@@ -663,7 +667,7 @@ test('a tested active-product save publishes once, preserves the unrelated draft
   expect((await db.select().from(orderLineItems).where(eq(orderLineItems.id,orderLine.id)))[0]).toEqual(orderLine);
 });
 
-test('a tested review can start from a saved draft without activating the product or replacing the source', async () => {
+test('a tested review can update an explicitly selected saved draft without activating the product', async () => {
   const { organizationId, userId, app, actor, registry, gateway } = await staffFixture();
   const [material] = await db.insert(materials).values({
     organizationId, name: 'Draft source vinyl', sku: 'DRAFT-SOURCE-VINYL', type: 'roll', costPerUnit: '1',
@@ -683,14 +687,16 @@ test('a tested review can start from a saved draft without activating the produc
   // JSONB normalizes that order between saving a proposal and preparing GO.
   const input = {
     ...candidate,
+    draftId: source.id,
     pricingChecks: candidate.pricingChecks.map(check => ({
       ...check, selections: Object.fromEntries(Object.entries(check.selections ?? {}).reverse()),
     })),
   };
   const operation = 'products.edit_draft_configuration';
   const drafts = () => db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId, product.id));
-  await expect(registry.preview(operation, actor, { ...input, sourceTreeVersionId: randomUUID() }))
+  await expect(registry.preview(operation, actor, { ...input, draftId:undefined, sourceTreeVersionId: randomUUID() }))
     .rejects.toMatchObject({ status: 409 });
+  await expect(registry.preview(operation, actor, { ...input, draftId:undefined })).rejects.toThrow(/already has an unpublished draft/);
   const stale = await dispatchNativeGoFixture(app, gateway, actor, operation, input);
   await db.update(pbv2TreeVersions).set({ updatedAt: new Date('2026-01-01T17:00:00Z') }).where(eq(pbv2TreeVersions.id, source.id));
   await stale.go().expect(409);
@@ -699,15 +705,17 @@ test('a tested review can start from a saved draft without activating the produc
   const preview = await registry.preview(operation, actor, input);
   expect(preview.preview.details).toMatchObject({
     sourceDraftVersion: source.id, previousActiveVersion: null, willActivate: false,
+    updatesSavedDraft: true,
     pricingChecks: input.pricingChecks.map(check => expect.objectContaining({ totalCents: check.expectedTotalCents })),
   });
   const checked = await dispatchNativeGoFixture(app, gateway, actor, operation, input);
-  await checked.go().expect(200);
+  const savedDraft = await checked.go().expect(200);
+  expect(savedDraft.body.data.plan.preview.title).toBe('Draft saved');
   await checked.go().expect(200);
   const versions = await drafts();
-  expect(versions).toHaveLength(2);
-  expect(versions.find(version => version.id === source.id)?.treeJson).toEqual(source.treeJson);
-  expect(versions.map(version => version.status)).toEqual(['DRAFT', 'DRAFT']);
+  expect(versions).toHaveLength(1);
+  expect(versions[0]).toMatchObject({id:source.id,status:'DRAFT'});
+  expect(versions[0].treeJson).not.toEqual(source.treeJson);
   expect((await db.select().from(products).where(eq(products.id, product.id)))[0])
     .toMatchObject({ isActive: false, pbv2ActiveTreeVersionId: null, pricingFormula: originalFormula });
 }, 40000);
