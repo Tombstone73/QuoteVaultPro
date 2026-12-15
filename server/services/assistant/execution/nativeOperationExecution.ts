@@ -75,9 +75,15 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
         }}, review.snapshot.input, tx, {humanChallenge:confirmation?.humanChallenge});
         if (isStaffLinkDelivery(writerResult) || isBrowserDelivery(writerResult) || hasOwnerInvite(writerResult)) deliveryHandle = writerResult;
         const purchaseOrder = purchaseOrderCompletion(review.operation, writerResult, review.snapshot.preview.details.lines);
-        const summary = purchaseOrder ? `${purchaseOrder.action} ${purchaseOrder.number}` : staffBatchSummary(writerResult)??`Completed ${review.operation}.`;
+        const productConfigurationChanged = review.operation === 'products.edit_live_configuration' ||
+          (review.operation === 'products.edit_draft_configuration' && Array.isArray(review.snapshot.preview.details.pricingChecks));
+        const summary = purchaseOrder ? `${purchaseOrder.action} ${purchaseOrder.number}` :
+          productConfigurationChanged ? (review.operation === 'products.edit_live_configuration' ? 'Published' : 'Draft saved') :
+          staffBatchSummary(writerResult)??`Completed ${review.operation}.`;
         const partial = isPartialBatch(writerResult);
-        return {status: partial ? 'partially_failed' : 'succeeded', summary, ...(purchaseOrder && {details:{purchaseOrder}}), steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: partial ? 'failed' : 'succeeded', summary}]};
+        return {status: partial ? 'partially_failed' : 'succeeded', summary,
+          ...(purchaseOrder && {details:{purchaseOrder}}), ...(productConfigurationChanged && {details:{productConfigurationChanged}}),
+          steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: partial ? 'failed' : 'succeeded', summary}]};
       },
     };
     const repo = new DrizzleAssistantExecutionRepository(tx);

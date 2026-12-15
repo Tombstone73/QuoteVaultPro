@@ -61,6 +61,7 @@ type ProductEditorSaveResult = {
   product: Product;
   deferredLifecycle: { desiredIsActive: boolean } | null;
   atomicLive?: boolean;
+  savedDraftId?: string;
 };
 
 const PRODUCT_TYPE_LEGACY_ALIASES: Record<string, string> = {
@@ -191,7 +192,7 @@ const ProductEditorPage = () => {
   // Track PBV2 state for persistence
   const [pbv2State, setPbv2State] = useState<{ treeJson: unknown; hasChanges: boolean; draftId: string | null; isSaving?: boolean } | null>(null);
   const [pbv2ResetKey, setPbv2ResetKey] = useState(0);
-  const pbv2TreeProviderRef = useRef<{ getCurrentTree: () => unknown | null; getPendingRepairs: () => Array<{ path: string }>; hasAppliedRepairs: () => boolean; updateTreeMeta: (metaUpdates: Record<string, unknown>) => void } | null>(null);
+  const pbv2TreeProviderRef = useRef<{ getCurrentTree: () => unknown | null; getSourceVersion: () => {id: string; updatedAt: string} | null; getPendingRepairs: () => Array<{ path: string }>; hasAppliedRepairs: () => boolean; updateTreeMeta: (metaUpdates: Record<string, unknown>) => void } | null>(null);
   const pbv2ClearDirtyRef = useRef<(() => void) | null>(null);
   
   // Track pricing engine dirty state
@@ -362,7 +363,7 @@ const ProductEditorPage = () => {
   useEffect(() => {
     const productTypeLookupReady = Array.isArray(productTypes) || productTypesError;
     if (product && !isNewProduct && productTypeLookupReady) {
-      const initializationKey = product.id;
+      const initializationKey = `${product.id}/${product.pbv2ActiveTreeVersionId ?? ''}`;
       if (initializedProductFormRef.current === initializationKey) {
         return;
       }
@@ -449,7 +450,7 @@ const ProductEditorPage = () => {
         }, 0);
       }
     }
-  }, [product, isNewProduct, form, productTypes, productTypesError]);
+  }, [product, isNewProduct, form, form.formState.isDirty, productTypes, productTypesError]);
 
   useEffect(() => {
     // For new products, keep a discard baseline so "Discard" works.
@@ -574,7 +575,7 @@ const ProductEditorPage = () => {
   }, [registerGuard]); // Remove hasUnsavedChanges from deps since we use ref
 
   const saveMutation = useMutation({
-    mutationFn: async (data: InsertProduct | UpdateProduct) => {
+    mutationFn: async ({data, asDraft}: {data: ProductFormData; asDraft: boolean}) => {
       // SINGLE-FLIGHT GUARD: Prevent duplicate requests
       if (saveInFlightRef.current) {
         if (import.meta.env.DEV) {
@@ -609,14 +610,46 @@ const ProductEditorPage = () => {
           primaryMaterialId: data.primaryMaterialId || null,
           pricingEngine: pricingEngine, // Include pricing engine selection
         };
-        // A live Product's normal Save is one server transaction. Its PBV2
-        // input comes from ACTIVE; an older unpublished DRAFT stays untouched.
-        if (!effectiveIsNewProduct && product?.isActive && !pbv2TreeProviderRef.current?.hasAppliedRepairs()) {
+        if (!effectiveIsNewProduct && product?.isActive) {
           if (!effectiveProductId || !product.pbv2ActiveTreeVersionId) {
             throw new Error("The live Product version is unavailable. Reload before saving.");
           }
+          if (initializedProductFormRef.current !== `${product.id}/${product.pbv2ActiveTreeVersionId}`) {
+            throw new Error("The live Product changed. Reload before saving.");
+          }
           const freshTree = pbv2TreeProviderRef.current?.getCurrentTree();
           if (!freshTree) throw new Error("PBV2 options have not loaded. Wait for them before saving.");
+          const source = pbv2TreeProviderRef.current?.getSourceVersion();
+          if (!source || source.id !== (requestedDraftTreeVersionId ?? product.pbv2ActiveTreeVersionId)) {
+            throw new Error("The product configuration changed. Reload before saving.");
+          }
+          const savingRepairs = pbv2TreeProviderRef.current?.hasAppliedRepairs() === true;
+          if (savingRepairs && requestedDraftTreeVersionId && !asDraft) {
+            throw new Error("Save the repaired draft before publishing.");
+          }
+          if (asDraft || savingRepairs) {
+            const formFields = form.formState.dirtyFields;
+            const stageFormula = pricingEngine === "pricingFormula" && !!formFields.pricingFormula;
+            if (engineDirty || Object.keys(formFields).some(field => field !== "pricingFormula" || !stageFormula)) {
+              throw new Error("A configuration draft can save options and a manual formula. Apply changes to product details separately with Save Changes.");
+            }
+            const treeJson = stageFormula ? {
+              ...(freshTree as Record<string, unknown>),
+              meta: {...(freshTree as {meta?: Record<string, unknown>}).meta,
+                pricingFormula: String(data.pricingFormula ?? "").trim(), applyManualFormulaOnPublish: true},
+            } : freshTree;
+            const response = await apiRequest("PUT", `/api/products/${effectiveProductId}/pbv2/draft`, {
+              treeJson, skipAutoActivation: true,
+              ...(requestedDraftTreeVersionId
+                ? {draftId: source.id, expectedDraftUpdatedAt: source.updatedAt}
+                : {createDraft: true}),
+            });
+            const draft = await response.json();
+            if (typeof draft.data?.id !== "string" || draft.data.status !== "DRAFT") {
+              throw new Error("PH could not verify the saved configuration draft. Reload before retrying.");
+            }
+            return {product, deferredLifecycle: null, savedDraftId: draft.data.id} satisfies ProductEditorSaveResult;
+          }
           const pricingFieldsChanged = Boolean(
             form.formState.dirtyFields.pricingProfileKey ||
             form.formState.dirtyFields.pricingFormula ||
@@ -625,11 +658,6 @@ const ProductEditorPage = () => {
           const liveTree = pricingFieldsChanged
             ? mergeProductPricingMetaIntoPbv2Tree(freshTree, form.getValues())
             : freshTree;
-          if (requestedDraftTreeVersionId && !window.confirm(
-            "Apply the configuration currently shown from this unpublished DRAFT to the live Product? The saved DRAFT itself will be preserved."
-          )) {
-            throw new Error("Save canceled. Your edits remain in the editor.");
-          }
           const { optionTreeJson: _tree, optionsJson: _options, priceBreaks: _breaks, thumbnailUrls: _images, ...liveProduct } = payload;
           const dirtyFields = form.formState.dirtyFields as Record<string, unknown>;
           const changedProduct = Object.fromEntries(Object.entries(liveProduct).filter(([key]) =>
@@ -638,6 +666,7 @@ const ProductEditorPage = () => {
           const liveRequest = {
             expectedProductUpdatedAt: new Date(product.updatedAt).toISOString(),
             expectedActiveTreeVersionId: product.pbv2ActiveTreeVersionId,
+            ...(requestedDraftTreeVersionId && {expectedDraft: source}),
             product: changedProduct,
             treeJson: liveTree,
           };
@@ -689,6 +718,17 @@ const ProductEditorPage = () => {
     onSuccess: async (saveResult) => {
       try {
         const { product: updatedProduct, deferredLifecycle } = saveResult as ProductEditorSaveResult;
+        if (saveResult.savedDraftId) {
+          setLastSavedAt(new Date());
+          form.reset(form.getValues(), {keepValues: true});
+          pbv2ClearDirtyRef.current?.();
+          setEngineDirty(false);
+          toast({title: "Draft saved", description: "The active product is unchanged."});
+          allowNextNavRef.current = true;
+          guardedNavigate(`/products/${updatedProduct.id}/edit?draftTreeVersionId=${encodeURIComponent(saveResult.savedDraftId)}`, { replace: true, state: { titanWorkspaceSaved: true } });
+          void queryClient.invalidateQueries({queryKey: ["/api/products", updatedProduct.id, "pbv2", "tree"]});
+          return;
+        }
         if (saveResult.atomicLive) {
           // Confirm the new authoritative Product and ACTIVE tree before
           // reporting success or leaving the editor.
@@ -721,9 +761,11 @@ const ProductEditorPage = () => {
           form.reset(form.getValues(), { keepValues: true });
           pbv2ClearDirtyRef.current?.();
           setEngineDirty(false);
-          toast({ title: "Product Updated", description: "The live Product configuration was saved and published." });
-          allowNextNavRef.current = true;
-          guardedNavigate("/products", { replace: true, state: { titanWorkspaceSaved: true } });
+          toast({ title: "Published", description: "The live Product configuration was saved." });
+          if (requestedDraftTreeVersionId) {
+            allowNextNavRef.current = true;
+            guardedNavigate(`/products/${targetId}/edit`, { replace: true, state: { titanWorkspaceSaved: true } });
+          }
           void queryClient.invalidateQueries({ queryKey: ["/api/products"] });
           return;
         }
@@ -1010,7 +1052,7 @@ const ProductEditorPage = () => {
     },
   });
 
-  const handleSave = (data: ProductFormData) => {
+  const handleSave = (data: ProductFormData, asDraft = Boolean(product?.isActive && requestedDraftTreeVersionId)) => {
     const pendingRepairs = pbv2TreeProviderRef.current?.getPendingRepairs() ?? [];
     if (pendingRepairs.length) {
       toast({
@@ -1035,7 +1077,7 @@ const ProductEditorPage = () => {
       }
       return;
     }
-    saveMutation.mutate(data as InsertProduct);
+    saveMutation.mutate({data, asDraft});
   };
 
   const handleDiscard = () => {
@@ -1081,9 +1123,9 @@ const ProductEditorPage = () => {
 
   const saveLabel = useMemo(() => {
     if (saveMutation.isPending || saveInFlightRef.current) return "Saving…";
-    if (!form.formState.isDirty) return "Save Changes";
+    if (product?.isActive && requestedDraftTreeVersionId) return "Save Draft";
     return "Save Changes";
-  }, [form.formState.isDirty, saveMutation.isPending]);
+  }, [product?.isActive, requestedDraftTreeVersionId, saveMutation.isPending]);
 
   const previewPricingFormulaId = form.watch("pricingFormulaId");
   const previewPricingFormula = form.watch("pricingFormula");
@@ -1213,6 +1255,12 @@ const ProductEditorPage = () => {
             <RotateCcw className="h-4 w-4 mr-2" />
             Discard
           </Button>
+          {product?.isActive ? (
+            <Button type="button" variant="outline" disabled={saveMutation.isPending || hasInvalidOptionTreeJson}
+              onClick={form.handleSubmit(data => handleSave(data, !requestedDraftTreeVersionId))}>
+              {requestedDraftTreeVersionId ? "Publish draft" : "Save as draft"}
+            </Button>
+          ) : null}
           <Button
             type="button"
             onClick={() => {
@@ -1225,7 +1273,7 @@ const ProductEditorPage = () => {
                   isDirty: form.formState.isDirty,
                 });
               }
-              form.handleSubmit(handleSave)();
+              form.handleSubmit(data => handleSave(data))();
             }}
             disabled={saveMutation.isPending || hasInvalidOptionTreeJson}
           >
@@ -1276,7 +1324,7 @@ const ProductEditorPage = () => {
             ) : null}
             {product?.isActive && requestedDraftTreeVersionId ? (
               <div className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
-                Reviewing an unpublished PBV2 draft. Save Changes saves reviewed compatibility repairs to the draft. For ordinary edits, Save Changes asks before publishing a new live version.
+                Reviewing an unpublished PBV2 draft. Save Draft keeps the live product unchanged. Publish draft applies the configuration shown here.
               </div>
             ) : null}
             {/* Product sections: Basic Info, Pricing, Materials, Advanced, Images */}
@@ -1288,7 +1336,7 @@ const ProductEditorPage = () => {
               onRetryMaterials={() => { void materialsQuery.refetch(); }}
               pricingFormulas={pricingFormulas}
               productTypes={productTypes}
-              onSave={handleSave}
+              onSave={(data: ProductFormData) => handleSave(data)}
               formId="product-editor-form"
               treeMeta={treeMeta}
               onUpdateTreeMeta={(updates: Record<string, unknown>) => pbv2TreeProviderRef.current?.updateTreeMeta(updates)}

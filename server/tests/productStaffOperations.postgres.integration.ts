@@ -8,7 +8,8 @@ import express from 'express';
 import { eq,sql } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import request from 'supertest';
-import { organizations, organizationAiSettings, pbv2TreeVersions, productIntakeSessions, products, productVariants, mediaAssets, materials, customers, users, userOrganizations } from '@shared/schema';
+import { organizations, organizationAiSettings, orderLineItems, orders, pbv2TreeVersions, productIntakeSessions, products, productVariants, mediaAssets, materials, customers, quoteLineItems, quotes, users, userOrganizations } from '@shared/schema';
+import { presentNativeReview } from '@shared/nativeReviewPresentation';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
 import { registerProductRoutes } from '../routes/products.routes';
@@ -578,6 +579,89 @@ test('choice base percentage checks dynamic unit ceiling, preserves other choice
     expect(order.lines[0].detail.totalCents).toBe(check.expectedTotalCents);
   }
 }, 40_000);
+
+test('a tested active-product save publishes once, preserves the unrelated draft and saved prices, and rejects a stale review', async () => {
+  const {organizationId, userId, actor, app, registry, gateway} = await staffFixture();
+  const [material] = await db.insert(materials).values({organizationId, name:'Film', sku:'TEST-FILM', type:'roll', costPerUnit:'1'}).returning();
+  const [product] = await db.insert(products).values({
+    organizationId, name:'Disposable Active Film', description:'Live pricing fixture', isActive:true, pricingEngine:'pricingFormula',
+    pricingFormula:'total_sqft * p', pricingProfileKey:'default', primaryMaterialId:material.id, measurementMode:'dimensions_required',
+  }).returning();
+  const tree = originalVinylConfiguration(material.id);
+  tree.meta.pricingFormula = 'total_sqft * p';
+  tree.meta.pricingV2.base = {perSqftCents:288, minimumChargeCents:0};
+  tree.nodes.contour.choices = [{value:'no',label:'No'}, {value:'yes',label:'Yes'}];
+  tree.nodes.contour.input.defaultValue = 'no';
+  const [source] = await db.insert(pbv2TreeVersions).values({
+    organizationId,productId:product.id,status:'ACTIVE',schemaVersion:2,treeJson:{...tree,status:'ACTIVE'},createdByUserId:userId,
+  }).returning();
+  await db.update(products).set({
+    pbv2ActiveTreeVersionId:source.id, updatedAt:sql`timestamp '2026-12-15 12:00:00.123456'`,
+  }).where(eq(products.id,product.id));
+  const draftURL = `/api/products/${product.id}/pbv2/draft`;
+  const unrelatedTree = structuredClone(tree);
+  unrelatedTree.nodes.contour.input.defaultValue = 'yes';
+  const draft = await request(app).put(draftURL)
+    .send({treeJson:unrelatedTree,createDraft:true,skipAutoActivation:true}).expect(200);
+  const [unrelated] = await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.id,draft.body.data.id));
+  await request(app).put(draftURL).send({
+    treeJson:tree,draftId:unrelated.id,skipAutoActivation:true,expectedDraftUpdatedAt:'2000-01-01T00:00:00.000Z',
+  }).expect(409);
+
+  const [customer] = await db.insert(customers).values({organizationId,companyName:'Review fixture'}).returning();
+  const [quote] = await db.insert(quotes).values({organizationId,customerId:customer.id,userId,label:'Existing quote',
+    subtotal:'76.80',totalPrice:'76.80'}).returning();
+  const [quoteLine] = await db.insert(quoteLineItems).values({
+    quoteId:quote.id,productId:product.id,productName:product.name,width:'4',height:'4',quantity:240,linePrice:'76.80',
+    pbv2SnapshotJson:{},priceBreakdown:{basePrice:76.8,optionsPrice:0,total:76.8,formula:product.pricingFormula ?? ''},
+  }).returning();
+  const [order] = await db.insert(orders).values({
+    organizationId,customerId:customer.id,orderNumber:'TEST-PRINT-1',createdByUserId:userId,subtotal:'76.80',total:'76.80',
+  }).returning();
+  const [orderLine] = await db.insert(orderLineItems).values({
+    orderId:order.id,productId:product.id,description:product.name,quantity:240,unitPrice:'0.32',totalPrice:'76.80',
+  }).returning();
+
+  const operation = 'products.edit_live_configuration';
+  const draftOperation = 'products.edit_draft_configuration';
+  const input = {productId:product.id,sourceTreeVersionId:source.id,
+    candidate:{options:[{kind:'set_choice_base_percentage',input:'contour',choice:'yes',percent:10,rounding:'unit_cent_up'}]},
+    pricingChecks:['no','yes'].map(choice=>({label:choice,width:4,height:4,quantity:240,selections:{contour:choice},
+      expectedTotalCents:choice==='yes'?8640:7680})),
+  };
+  await expect(registry.preview(operation,{...actor,organizationRole:'employee'},input)).rejects.toThrow();
+  await expect(registry.preview(operation,actor,{...input,sourceTreeVersionId:unrelated.id})).rejects.toThrow(/current active version/);
+  const explicitDraft = await dispatchNativeGoFixture(app,gateway,actor,draftOperation,input);
+  const savedDraft = await explicitDraft.go().expect(200);
+  expect(savedDraft.body.data.plan.preview.title).toBe('Draft saved');
+  const [before] = await db.select().from(products).where(eq(products.id,product.id));
+  expect(before.pbv2ActiveTreeVersionId).toBe(source.id);
+
+  const preview = await registry.preview(operation,actor,input);
+  const display = presentNativeReview(operation,preview);
+  expect(display?.title).toBe('Save and publish changes to Disposable Active Film');
+  expect(display?.lines.map(line=>line.fields.find(field=>field.label==='Calculator total')?.value)).toEqual(['$76.80','$86.40']);
+  const stale = await dispatchNativeGoFixture(app,gateway,actor,operation,input);
+  const review = await dispatchNativeGoFixture(app,gateway,actor,operation,input);
+  const published = await review.go().expect(200);
+  expect(published.body.data.plan.preview.title).toBe('Published');
+  expect(published.body.data.result.details.productConfigurationChanged).toBe(true);
+  await review.go().expect(200);
+  await stale.go().expect(409);
+  const active = await request(app).get(`/api/products/${product.id}/pbv2/tree`).expect(200);
+  const newId = active.body.data.active.id;
+  expect(newId).not.toBe(source.id);
+  const versions = await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,product.id));
+  expect(versions.filter(version=>version.status==='ACTIVE').map(version=>version.id)).toEqual([newId]);
+  expect(versions.filter(version=>version.status==='DRAFT')).toHaveLength(2);
+  expect(versions.find(version=>version.id===unrelated.id)).toEqual(unrelated);
+  const price = await request(app).post('/api/quotes/calculate').send({
+    productId:product.id,width:4,height:4,quantity:240,expectedTreeVersionId:newId,optionSelectionsJson:{contour:{value:'yes'}},
+  }).expect(200);
+  expect(price.body.linePrice).toBe(86.4);
+  expect((await db.select().from(quoteLineItems).where(eq(quoteLineItems.id,quoteLine.id)))[0]).toEqual(quoteLine);
+  expect((await db.select().from(orderLineItems).where(eq(orderLineItems.id,orderLine.id)))[0]).toEqual(orderLine);
+});
 
 test('a tested review can start from a saved draft without activating the product or replacing the source', async () => {
   const { organizationId, userId, app, actor, registry, gateway } = await staffFixture();

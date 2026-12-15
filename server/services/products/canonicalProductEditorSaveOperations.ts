@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   auditLogs, materials, pbv2TreeVersions, pricingFormulas, products, productTypes,
@@ -17,6 +17,7 @@ import { validateCanonicalProductPublishTarget } from "./canonicalProductPublish
 export const saveRequestSchema = z.object({
   expectedProductUpdatedAt: z.string().datetime(),
   expectedActiveTreeVersionId: z.string().min(1),
+  expectedDraft: z.object({ id: z.string().uuid(), updatedAt: z.string().datetime() }).strict().optional(),
   product: updateProductSchema,
   treeJson: z.record(z.any()),
   confirmWarnings: z.boolean().optional(),
@@ -64,10 +65,13 @@ async function prepareEditorSave(tx: Pick<typeof ProductDatabase, 'select'>, inp
   if (forbidden.length) throw new CanonicalProductEditorSaveError(
     "PRODUCT_SAVE_INVALID", `Normal Save cannot write separately owned fields: ${forbidden.join(", ")}.`,
   );
-    const [current] = await tx.select().from(products).where(and(
+    const [row] = await tx.select({...getTableColumns(products), revisionTimestamp: sql<string>`${products.updatedAt}::text`}).from(products).where(and(
       eq(products.organizationId, input.organizationId), eq(products.id, input.productId),
     )).limit(1);
-    if (!current) throw new CanonicalProductEditorSaveError("PRODUCT_NOT_FOUND", "Product not found.");
+    if (!row) throw new CanonicalProductEditorSaveError("PRODUCT_NOT_FOUND", "Product not found.");
+    // Browser Dates have millisecond precision. Keep the exact database value
+    // for the write predicate so a database-default timestamp still compares.
+    const {revisionTimestamp, ...current} = row;
     if (!current.isActive || !current.pbv2ActiveTreeVersionId) throw new CanonicalProductEditorSaveError(
       "PRODUCT_SAVE_INVALID", "This Product has no live PBV2 configuration. Use its explicit DRAFT workflow.",
     );
@@ -82,6 +86,15 @@ async function prepareEditorSave(tx: Pick<typeof ProductDatabase, 'select'>, inp
       eq(pbv2TreeVersions.status, "ACTIVE"),
     )).limit(1);
     if (!active) throw new CanonicalProductEditorSaveError("PRODUCT_SAVE_STALE", "The live PBV2 version changed. Reload before saving.");
+    if (request.expectedDraft) {
+      const [draft] = await tx.select({updatedAt:pbv2TreeVersions.updatedAt}).from(pbv2TreeVersions).where(and(
+        eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.productId, current.id),
+        eq(pbv2TreeVersions.id, request.expectedDraft.id), eq(pbv2TreeVersions.status, "DRAFT"),
+      )).limit(1);
+      if (draft?.updatedAt.toISOString() !== request.expectedDraft.updatedAt) throw new CanonicalProductEditorSaveError(
+        "PRODUCT_SAVE_STALE", "The draft changed. Reload the draft before publishing.",
+      );
+    }
 
     const prepared: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(request.product)) {
@@ -198,7 +211,7 @@ async function prepareEditorSave(tx: Pick<typeof ProductDatabase, 'select'>, inp
     const nextTreeJson = { ...candidate, status: "ACTIVE" };
     const oldTreeJson = { ...active.treeJson, status: "ACTIVE" };
     const metadataChanged = Object.entries(metadata).some(([key, value]) => stable(value) !== stable((current as any)[key]));
-    return { current, active, nextTreeJson, oldTreeJson, metadata, metadataChanged, warnings: validation.warnings };
+    return { current, revisionTimestamp, active, nextTreeJson, oldTreeJson, metadata, metadataChanged, warnings: validation.warnings };
 }
 
 export async function previewActiveProductEditorConfiguration(tx: Pick<typeof ProductDatabase, 'select'>, input: EditorSaveInput) {
@@ -209,7 +222,7 @@ export async function previewActiveProductEditorConfiguration(tx: Pick<typeof Pr
 
 export async function saveActiveProductEditorConfiguration(input: EditorSaveInput) {
   const commit = async (tx: NonNullable<EditorSaveInput['transaction']>) => {
-    const {current, active, nextTreeJson, oldTreeJson, metadata, metadataChanged} = await prepareEditorSave(tx, input);
+    const {current, revisionTimestamp, active, nextTreeJson, oldTreeJson, metadata, metadataChanged} = await prepareEditorSave(tx, input);
     if (!metadataChanged && stable(nextTreeJson) === stable(oldTreeJson)) {
       return { product: current, activeTreeVersionId: active.id, unchanged: true };
     }
@@ -217,7 +230,7 @@ export async function saveActiveProductEditorConfiguration(input: EditorSaveInpu
     const now = new Date();
     const [updated] = await tx.update(products).set({ ...metadata, updatedAt: now } as any).where(and(
       eq(products.organizationId, input.organizationId), eq(products.id, input.productId),
-      eq(products.updatedAt, current.updatedAt), eq(products.pbv2ActiveTreeVersionId, active.id),
+      eq(products.updatedAt, sql`${revisionTimestamp}::timestamp`), eq(products.pbv2ActiveTreeVersionId, active.id),
     )).returning();
     if (!updated) throw new CanonicalProductEditorSaveError("PRODUCT_SAVE_STALE", "The Product changed during Save. Reload before retrying.");
     const [deprecated] = await tx.update(pbv2TreeVersions).set({

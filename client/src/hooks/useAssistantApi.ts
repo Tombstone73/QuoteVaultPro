@@ -297,6 +297,11 @@ export function useConfirmAssistantQuoteInternalNote(onPrivateLink?: (url: strin
       return { plan: data.plan, result: data.result };
     },
     onSuccess: ({ plan, result }, { context }) => {
+      if (result && typeof result === "object" && "details" in result && result.details &&
+          typeof result.details === "object" && "productConfigurationChanged" in result.details &&
+          result.details.productConfigurationChanged === true) {
+        void queryClient.invalidateQueries({queryKey:["/api/products"]});
+      }
       if (result && plan && typeof plan === "object" && "action" in plan && isPurchasingCommand(plan.action)) {
         void queryClient.invalidateQueries({queryKey:["/api/purchase-orders"]});
       } else if (result && plan && typeof plan === "object" && "action" in plan && (plan.action === "fulfillment.adjust_physical_readiness" || plan.action === "production.complete_job" || plan.action === "production.intake_line_items")) {

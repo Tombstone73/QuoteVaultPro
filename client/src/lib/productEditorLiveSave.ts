@@ -3,6 +3,7 @@ import type { Product } from "@shared/schema";
 export type LiveProductSaveRequest = {
   expectedProductUpdatedAt: string;
   expectedActiveTreeVersionId: string;
+  expectedDraft?: { id: string; updatedAt: string };
   product: Record<string, unknown>;
   treeJson: unknown;
 };
