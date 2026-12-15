@@ -36,6 +36,7 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
   if (operation === 'products.edit_draft_configuration' && Array.isArray(details.pricingChecks)) {
     title = 'Save unpublished product configuration';
     fields.push(row('Product',text(details.productName)),row('Calculator checks',text(details.pricingChecks.length)));
+    if (details.sourceDraftVersion) fields.push(row('Starting configuration', 'Saved draft'));
     if (details.minimumChargeCents != null) fields.push(row('Minimum charge',amount(Number(details.minimumChargeCents)/100)));
     const matrix=record(details.matrix);
     if (matrix) fields.push(row('Pricing matrix',text(matrix.rows)+' cells'));

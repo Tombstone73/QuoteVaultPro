@@ -26,7 +26,7 @@ export const testedProductDraftInput = z.object({
 }).strict();
 
 export const testedProductDraftGuidance = {
-  sourceTreeVersionId:"Use the currently active version ID returned by products.live_configuration. PH clones the current configuration and retains untouched options and material consumption.",
+  sourceTreeVersionId:"Use the active or draft version ID returned by products.live_configuration. For a product with a saved draft and no active version, use the saved draft ID. PH copies that version into a separate unpublished draft, preserving untouched options and material consumption.",
   "candidate.options":"Use existing input IDs or selection keys. remove_input takes that input out of this draft. clear_input_pricing removes its direct price impacts and overrides while retaining material consumption. Set defaults with stored option values. Add a select input for unpriced choices.",
   "candidate.pricingMatrix":"Native dimensions are selection keys. Each row uses when with every axis and stored values, and variables containing prices such as base_price. Currency variables support legacy values below 100 in dollars; use integer cents of at least 100 for new base price rates. Omit unused axes. Provide every combination once. See pricing.implementation_reference.",
   "candidate.manualFormula":"For a product already using Manual Formula, set the expression and its units. billable returns total billable units before the matrix rate; final_price returns extended dollars. The native calculator applies its base minimum after formula pricing and before separate option charges. Include any surcharge that must be inside the minimum in the matrix/formula rate, with no duplicate direct charges.",
@@ -40,7 +40,7 @@ export async function prepareTestedProductDraft(
   tx?: StaffOperationTransaction,
 ) {
   if (!Object.keys(input.candidate).length) throw new StaffInputValidationError([{path:"candidate",code:"missing_changes"}],"Provide at least one Product Builder change.");
-  if (input.sourceTreeVersionId!==source.id) throw new StaffOperationError(409,"The active configuration changed. Read it again before preparing the draft.");
+  if (input.sourceTreeVersionId!==source.id) throw new StaffOperationError(409,"The source configuration changed. Read it again before preparing the draft.");
   if (input.candidate.manualFormula && product.pricingEngine!=="pricingFormula") {
     throw new StaffInputValidationError([{path:"candidate.manualFormula",code:"formula_source_mismatch"}],"This product does not use Manual Formula. Preserve its current formula source or review a source change separately.");
   }
@@ -77,7 +77,8 @@ export async function prepareTestedProductDraft(
     const revision=createHash("sha256").update(JSON.stringify([product.id,product.updatedAt,source.id,source.updatedAt,checked.tree,pricingChecks])).digest("hex");
     const matrix=extractProductOptionPricingMatrix(checked.tree);
     return {tree:checked.tree,revision,details:{
-      productId:product.id,productName:product.name,previousActiveVersion:source.id,
+      productId:product.id,productName:product.name,previousActiveVersion:product.pbv2ActiveTreeVersionId,
+      ...(source.status === 'DRAFT' && { sourceDraftVersion: source.id }),
       activationAttempted:false,willActivate:false,changes:applied.changes,pricingChecks,
       minimumChargeCents:checked.tree.meta?.pricingV2?.base?.minimumChargeCents??null,
       matrix: matrix ? {dimensions:matrix.dimensions,rows:matrix.rows.length,

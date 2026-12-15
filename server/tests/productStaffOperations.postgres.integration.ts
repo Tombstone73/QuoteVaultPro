@@ -499,3 +499,44 @@ test('tested unpublished drafts share the production calculator, bind all cells,
   console.log('PRODUCT_PRICING_ARGUMENT_BYTES', {oldRepeatedBytes,newBytes,oldControlBytes:Buffer.byteLength(JSON.stringify(oldArgs)),newControlBytes:Buffer.byteLength(JSON.stringify(caseArgs))});
   expect(newBytes).toBeLessThan(oldRepeatedBytes);
 },40000);
+
+test('a tested review can start from a saved draft without activating the product or replacing the source', async () => {
+  const { organizationId, userId, app, actor, registry, gateway } = await staffFixture();
+  const [material] = await db.insert(materials).values({
+    organizationId, name: 'Draft source vinyl', sku: 'DRAFT-SOURCE-VINYL', type: 'roll', costPerUnit: '1',
+    materialForm: 'roll', inventoryUnit: 'square_foot', consumptionUnit: 'square_foot',
+  }).returning();
+  const [product] = await db.insert(products).values({
+    organizationId, name: 'Draft-only product', description: 'Draft source fixture', isActive: false,
+    pricingEngine: 'pricingFormula', pricingFormula: originalFormula, primaryMaterialId: material.id,
+    measurementMode: 'dimensions_required', pricingProfileKey: 'default',
+  }).returning();
+  const [source] = await db.insert(pbv2TreeVersions).values({
+    organizationId, productId: product.id, status: 'DRAFT', schemaVersion: 2,
+    treeJson: originalVinylConfiguration(material.id), createdByUserId: userId,
+  }).returning();
+  const input = vinylChange(product.id, source.id);
+  const operation = 'products.edit_draft_configuration';
+  const drafts = () => db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId, product.id));
+  await expect(registry.preview(operation, actor, { ...input, sourceTreeVersionId: randomUUID() }))
+    .rejects.toMatchObject({ status: 409 });
+  const stale = await dispatchNativeGoFixture(app, gateway, actor, operation, input);
+  await db.update(pbv2TreeVersions).set({ updatedAt: new Date('2026-01-01T17:00:00Z') }).where(eq(pbv2TreeVersions.id, source.id));
+  await stale.go().expect(409);
+  expect(await drafts()).toHaveLength(1);
+
+  const preview = await registry.preview(operation, actor, input);
+  expect(preview.preview.details).toMatchObject({
+    sourceDraftVersion: source.id, previousActiveVersion: null, willActivate: false,
+    pricingChecks: input.pricingChecks.map(check => expect.objectContaining({ totalCents: check.expectedTotalCents })),
+  });
+  const checked = await dispatchNativeGoFixture(app, gateway, actor, operation, input);
+  await checked.go().expect(200);
+  await checked.go().expect(200);
+  const versions = await drafts();
+  expect(versions).toHaveLength(2);
+  expect(versions.find(version => version.id === source.id)?.treeJson).toEqual(source.treeJson);
+  expect(versions.map(version => version.status)).toEqual(['DRAFT', 'DRAFT']);
+  expect((await db.select().from(products).where(eq(products.id, product.id)))[0])
+    .toMatchObject({ isActive: false, pbv2ActiveTreeVersionId: null, pricingFormula: originalFormula });
+}, 40000);
