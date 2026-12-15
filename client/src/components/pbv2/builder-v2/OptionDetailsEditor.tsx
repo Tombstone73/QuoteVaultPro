@@ -20,6 +20,7 @@ import {
   getPricingImpactWarnings,
 } from '@/lib/pbv2/pricing/pricingImpact';
 import type { EditorOption } from '@/lib/pbv2/pbv2ViewModel';
+import { basePercentageImpact, readRoundedUnitPercentage } from '@shared/pbv2/choiceBasePercentage';
 import { CreateMaterialDialog } from '@/features/materials/CreateMaterialDialog';
 import { useMaterial, useMaterialsSearch, type MaterialSearchItem } from '@/hooks/useMaterials';
 import { useAuth } from '@/hooks/useAuth';
@@ -720,15 +721,21 @@ export function OptionDetailsEditor({
                               <div className="space-y-2">
                                 {choice.pricingImpact.map((rawImpact: any, impactIdx: number) => {
                                   const impact = normalizeLegacyPricingImpact(rawImpact, 'addCents');
-                                  const mode = impact.mode || 'addCents';
+                                  const roundedPercent = readRoundedUnitPercentage(impact);
+                                  const mode = roundedPercent !== null ? 'roundedBasePercent' : (impact.mode || 'addCents');
+                                  const roundedBaseImpact = (percent: number) => ({
+                                    ...basePercentageImpact(Math.max(-100, Math.min(100, percent)), 'unit_cent_up'),
+                                    ...(impact.applyWhen && { applyWhen: impact.applyWhen }),
+                                    ...(impact.label && { label: impact.label }),
+                                  });
                                   // Read each mode's canonical cents field directly (no `??`
                                   // fallback chain) so the display never shows a stale amount.
                                   const flatCents = typeof impact.cents === 'number' ? impact.cents : null;
                                   const perUnitCents = typeof impact.centsPerUnit === 'number' ? impact.centsPerUnit : null;
-                                  const percent = impact.percent ?? 0;
+                                  const percent = roundedPercent ?? impact.percent ?? 0;
                                   const basis = impact.basis || 'base';
                                   const unit = impact.unit;
-                                  const impactWarnings = getPricingImpactWarnings(impact);
+                                  const impactWarnings = roundedPercent === null ? getPricingImpactWarnings(impact) : {};
 
                                   return (
                                     <div key={impactIdx} className="bg-[#0f172a] border border-slate-600 rounded p-2 space-y-2">
@@ -743,7 +750,9 @@ export function OptionDetailsEditor({
                                                 // compatible amount and initialize required fields
                                                 // (e.g. centsPerUnit + unit) so nothing is left missing.
                                                 const updated = [...(choice.pricingImpact || [])];
-                                                updated[impactIdx] = normalizePricingImpactForMode(updated[impactIdx], newMode);
+                                                updated[impactIdx] = newMode === 'roundedBasePercent'
+                                                  ? roundedBaseImpact(percent)
+                                                  : normalizePricingImpactForMode({ ...impact, percent }, newMode);
                                                 onUpdateChoice(option.id, choice.value, { pricingImpact: updated });
                                               }}
                                             >
@@ -753,6 +762,7 @@ export function OptionDetailsEditor({
                                               <SelectContent>
                                                 <SelectItem value="addCents">Add Amount</SelectItem>
                                                 <SelectItem value="addPercent">Add Percent</SelectItem>
+                                                <SelectItem value="roundedBasePercent">Add Percent · Round Up per Piece</SelectItem>
                                                 <SelectItem value="addPerUnit">Per Unit</SelectItem>
                                               </SelectContent>
                                             </Select>
@@ -777,7 +787,7 @@ export function OptionDetailsEditor({
                                             </div>
                                           )}
 
-                                          {mode === 'addPercent' && (
+                                          {(mode === 'addPercent' || mode === 'roundedBasePercent') && (
                                             <>
                                               <div>
                                                 <Label className="text-xs text-slate-500 mb-1 block">Percent (negative = discount)</Label>
@@ -788,7 +798,9 @@ export function OptionDetailsEditor({
                                                   onChange={(e) => {
                                                     const val = parseFloat(e.target.value) || 0;
                                                     const updated = [...(choice.pricingImpact || [])];
-                                                    updated[impactIdx] = { ...impact, percent: val };
+                                                    updated[impactIdx] = mode === 'roundedBasePercent'
+                                                      ? roundedBaseImpact(val)
+                                                      : { ...impact, percent: val };
                                                     onUpdateChoice(option.id, choice.value, { pricingImpact: updated });
                                                   }}
                                                   className="bg-[#0a0f1a] border-slate-700 text-slate-200 text-xs h-7"
@@ -797,7 +809,9 @@ export function OptionDetailsEditor({
                                                   {percent >= 0 ? '+' : ''}{percent}%
                                                 </div>
                                               </div>
-                                              <div>
+                                              {mode === 'roundedBasePercent' ? (
+                                                <p className="text-xs text-slate-400">Applies to the base price. Rounds the adjusted price up to the cent before multiplying by quantity.</p>
+                                              ) : <div>
                                                 <Label className="text-xs text-slate-500 mb-1 block">Basis</Label>
                                                 <Select
                                                   value={basis}
@@ -816,7 +830,7 @@ export function OptionDetailsEditor({
                                                     <SelectItem value="optionsSubtotal">Options Subtotal</SelectItem>
                                                   </SelectContent>
                                                 </Select>
-                                              </div>
+                                              </div>}
                                             </>
                                           )}
 

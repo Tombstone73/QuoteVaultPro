@@ -36,14 +36,25 @@ const draftEdit = target.extend({
   draftId:z.string().uuid().optional(),createDraft:z.boolean().optional(),skipAutoActivation:z.boolean().optional(),
   builder:builder.optional(),treeJson:boundedStaffDocument(z.record(z.unknown())).optional(),
   ...testedProductDraftInput.omit({productId:true}).partial().shape,
-}).refine(v=>{
-  if(v.candidate || v.sourceTreeVersionId || v.pricingChecks) {
-    return !!v.candidate && !!v.sourceTreeVersionId && !!v.pricingChecks &&
-      v.draftId===undefined && v.createDraft===undefined && v.skipAutoActivation===undefined && !v.builder && !v.treeJson;
+}).superRefine((v, ctx) => {
+  const guide = (path: string, message: string) => ctx.addIssue({
+    code: 'custom', path: [path], message, params: { staffInputGuidance: message },
+  });
+  if (v.candidate || v.sourceTreeVersionId || v.pricingChecks) {
+    if (!v.candidate) guide('candidate', 'Provide targeted changes in candidate.options, candidate.base, or another supported candidate field.');
+    if (!v.sourceTreeVersionId) guide('sourceTreeVersionId', 'Use the active or saved draft version ID from products.live_configuration.');
+    if (!v.pricingChecks) guide('pricingChecks', 'Supply a labeled calculator case for each choice, with width, height, quantity and selections.');
+    for (const key of ['builder', 'treeJson', 'draftId', 'createDraft', 'skipAutoActivation'] as const) {
+      if (v[key] !== undefined) guide(key, 'Omit this editor field when using a tested candidate.');
+    }
+    return;
   }
-  return !(v.createDraft && v.draftId) && (!(v.createDraft||v.draftId)||v.skipAutoActivation!==false) &&
-    (v.treeJson ? !v.builder : !!v.draftId && (!!v.builder?.options || !!v.builder?.pricingV2));
-},'Provide a tested candidate, a native tree, or a targeted draft builder change');
+  if (v.createDraft && v.draftId) guide('draftId', 'Omit draftId to create a separate draft.');
+  if ((v.createDraft || v.draftId) && v.skipAutoActivation === false) guide('skipAutoActivation', 'A specifically targeted draft must remain unpublished.');
+  if (v.treeJson && v.builder) guide('builder', 'Send a native tree or targeted builder changes, one per request.');
+  if (!v.treeJson && !v.draftId) guide('draftId', 'For builder changes, use a saved draftId. To start from an active tree, use candidate, sourceTreeVersionId and pricingChecks together.');
+  if (!v.treeJson && !v.builder?.options && !v.builder?.pricingV2) guide('candidate', 'Provide a tested candidate, a native tree, or targeted draft builder changes.');
+});
 
 async function current(actor: StaffOperationActor, productId: string, tx?: StaffOperationTransaction) {
   const database = tx ?? (await import('../../db')).db;
@@ -118,7 +129,7 @@ export function registerProductEditorStaffOperations(app: Express) {
     const validation=refs?validateCanonicalProductPublishTarget({product,tree:{id:draft?.id??'new',organizationId:actor.organizationId,productId:product.id,status:'DRAFT',schemaVersion:2,treeJson:checked.tree,publishedAt:null,updatedAt:product.updatedAt},...refs}):null;
     return {revision:JSON.stringify([product.updatedAt,draft?.id,draft?.updatedAt,org?.mode,linked?.id,refs,product.pbv2ActiveTreeVersionId]),tree:checked.tree,validation,details:{draftId:draft?.id ?? null,productId:input.productId,changes:applied.changes,sanitizerChanges:checked.sanitizerChanges,activationAttempted:attempt,willActivate:attempt&&!validation?.errors.length,findings:validation?.findings??[],previousActiveVersion:product.pbv2ActiveTreeVersionId,...(input.treeJson?{replacesTree:true}:{builder:input.builder}),...(input.builder?.pricingV2 ? {previousPricing:draft.treeJson.meta?.pricingV2 ?? null} : {})}};
   }
-  registry.register(defineStaffProtected({...policy,id:'products.edit_draft_configuration',version:'3',transports:[{method:'PUT',path:'/api/products/:productId/pbv2/draft'}],description:'Prepare a tested unpublished draft from the product’s current active configuration or a saved draft. Supply the source version ID, targeted changes, and pricing cases together. This operation runs the native calculator before offering GO. Native editor forms also support legacy draft saves.',input:draftEdit,inputGuidance:testedProductDraftGuidance,effects:['Save the reviewed draft. A tested candidate stays unpublished; activation requires a separate Publish approval. Legacy editor forms still follow the reviewed activation policy.'],preview:async(actor,input,tx)=>{const {revision,details}=await draftPlan(actor,input,tx);return {revision,summary:details.willActivate?'Save and activate product configuration':'Save unpublished product configuration',details};},execute:async(actor,input,tx)=>{const {tree,details,validation}=await draftPlan(actor,input,tx);const {draft}=await canonicalPbv2OptionConfigurationOperations.saveEditorDraft({organizationId:actor.organizationId,actorUserId:actor.userId,productId:input.productId,draftId:input.candidate?undefined:input.draftId,createDraft:input.candidate?true:input.createDraft,treeJson:tree,transaction:tx});
+  registry.register(defineStaffProtected({...policy,id:'products.edit_draft_configuration',version:'3',transports:[{method:'PUT',path:'/api/products/:productId/pbv2/draft'}],description:'Prepare a tested unpublished draft from the product’s current active configuration or a saved draft. Supply sourceTreeVersionId, candidate changes and pricingChecks together. For a dynamic base percentage use candidate.options set_choice_base_percentage. This operation runs the native calculator before offering GO. Native editor forms also support legacy draft saves.',input:draftEdit,inputGuidance:testedProductDraftGuidance,effects:['Save the reviewed draft. A tested candidate stays unpublished; activation requires a separate Publish approval. Legacy editor forms still follow the reviewed activation policy.'],preview:async(actor,input,tx)=>{const {revision,details}=await draftPlan(actor,input,tx);return {revision,summary:details.willActivate?'Save and activate product configuration':'Save unpublished product configuration',details};},execute:async(actor,input,tx)=>{const {tree,details,validation}=await draftPlan(actor,input,tx);const {draft}=await canonicalPbv2OptionConfigurationOperations.saveEditorDraft({organizationId:actor.organizationId,actorUserId:actor.userId,productId:input.productId,draftId:input.candidate?undefined:input.draftId,createDraft:input.candidate?true:input.createDraft,treeJson:tree,transaction:tx});
     if(!details.activationAttempted)return {success:true,data:draft,activationAttempted:false};
     if(validation?.errors.length)return {success:true,data:draft,activationAttempted:true,activationResult:{success:false,activated:false,errorCode:'VALIDATION_ERRORS',message:'Draft saved but not activated: validation errors present',findings:validation.findings}};
     const publish=CanonicalProductPublishOperations.inTransaction(tx);const proposal=await publish.propose({organizationId:actor.organizationId,productId:input.productId,treeVersionId:draft.id});await publish.execute({...proposal,organizationId:actor.organizationId,actorUserId:actor.userId,activateProduct:false,confirmWarnings:true});

@@ -8,7 +8,7 @@ import express from 'express';
 import { eq,sql } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import request from 'supertest';
-import { organizations, organizationAiSettings, pbv2TreeVersions, productIntakeSessions, products, productVariants, mediaAssets, materials, users, userOrganizations } from '@shared/schema';
+import { organizations, organizationAiSettings, pbv2TreeVersions, productIntakeSessions, products, productVariants, mediaAssets, materials, customers, users, userOrganizations } from '@shared/schema';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
 import { registerProductRoutes } from '../routes/products.routes';
@@ -499,6 +499,85 @@ test('tested unpublished drafts share the production calculator, bind all cells,
   console.log('PRODUCT_PRICING_ARGUMENT_BYTES', {oldRepeatedBytes,newBytes,oldControlBytes:Buffer.byteLength(JSON.stringify(oldArgs)),newControlBytes:Buffer.byteLength(JSON.stringify(caseArgs))});
   expect(newBytes).toBeLessThan(oldRepeatedBytes);
 },40000);
+
+test('choice base percentage checks dynamic unit ceiling, preserves other choices, and prices after save and publish', async () => {
+  const { organizationId, userId, app, actor, registry, gateway } = await staffFixture();
+  const [material] = await db.insert(materials).values({
+    organizationId, name: 'Synthetic window film', sku: 'WINDOW-TEST', type: 'roll', costPerUnit: '1',
+    materialForm: 'roll', inventoryUnit: 'square_foot', consumptionUnit: 'square_foot',
+  }).returning();
+  const formula = 'total_sqft * p';
+  const [product] = await db.insert(products).values({
+    organizationId, name: 'Window film disposable fixture', description: 'Synthetic percent test',
+    isActive: true, pricingEngine: 'pricingFormula',
+    pricingFormula: formula, primaryMaterialId: material.id, measurementMode: 'dimensions_required', pricingProfileKey: 'default',
+  }).returning();
+  const tree = originalVinylConfiguration(material.id);
+  tree.meta.pricingFormula = formula;
+  tree.meta.pricingV2.base = { perSqftCents: 288, minimumChargeCents: 0 };
+  tree.nodes.contour.input.defaultValue = 'no';
+  tree.nodes.contour.choices = [{ value: 'no', label: 'No' }, { value: 'yes', label: 'Yes' }];
+  const [source] = await db.insert(pbv2TreeVersions).values({
+    organizationId, productId: product.id, status: 'ACTIVE', schemaVersion: 2, treeJson: tree, createdByUserId: userId,
+  }).returning();
+  await db.update(products).set({ pbv2ActiveTreeVersionId: source.id }).where(eq(products.id, product.id));
+  const pricingCase = (contour: string, expectedTotalCents: number, finishing = 'no') => ({
+    label: `Contour ${contour} / finishing ${finishing}`, width: 4, height: 4, quantity: 240, selections: { contour, finishing }, expectedTotalCents,
+  });
+  const pricingChecks = [pricingCase('no', 7680), pricingCase('yes', 8640), pricingCase('no', 9601, 'yes')];
+  const operation = 'products.edit_draft_configuration';
+  const input = {
+    productId: product.id, sourceTreeVersionId: source.id,
+    candidate: { options: [{ kind: 'set_choice_base_percentage', input: 'contour', choice: 'yes', percent: 10, rounding: 'unit_cent_up' }] },
+    pricingChecks,
+  };
+  await expect(registry.preview(operation, actor, { ...input, pricingChecks: undefined })).rejects.toMatchObject({
+    issues: [expect.objectContaining({ path: 'pricingChecks', reason: expect.stringContaining('calculator case') })],
+  });
+  await expect(registry.preview(operation, actor, { ...input, builder: { options: input.candidate.options } })).rejects.toMatchObject({
+    issues: [expect.objectContaining({ path: 'builder', reason: expect.stringContaining('tested candidate') })],
+  });
+  const changeBase = (perSqftCents: number, expectedTotalCents: number) => registry.preview(operation, actor, {
+    ...input, candidate: { ...input.candidate, base: { perSqftCents } }, pricingChecks: [pricingCase('yes', expectedTotalCents)],
+  });
+  await expect(changeBase(270, 7920)).resolves.toMatchObject({ preview: { details: { pricingChecks: [expect.objectContaining({ totalCents: 7920 })] } } });
+  await expect(changeBase(342, 10080)).resolves.toMatchObject({ preview: { details: { pricingChecks: [expect.objectContaining({ totalCents: 10080 })] } } });
+  const preview = await registry.preview(operation, actor, input);
+  expect(preview.preview.details).toMatchObject({
+    willActivate: false, changes: [expect.objectContaining({ field: 'Contour Cutting → Yes', after: expect.stringContaining('10% of base price') })],
+    pricingChecks: pricingChecks.map(check => expect.objectContaining({ totalCents: check.expectedTotalCents })),
+  });
+  const pending = await dispatchNativeGoFixture(app, gateway, actor, operation, input);
+  await pending.go().expect(200);
+  await pending.go().expect(200);
+  const versions = await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId, product.id));
+  const draft = versions.find(version => version.status === 'DRAFT')!;
+  expect(versions).toHaveLength(2);
+  expect(draft.treeJson.nodes.contour.choices[0]).toEqual(tree.nodes.contour.choices[0]);
+  expect(draft.treeJson.nodes.finishing).toEqual(tree.nodes.finishing);
+  expect(draft.treeJson.meta.pricingV2.base).toEqual(tree.meta.pricingV2.base);
+  const reopen = await request(app).get(`/api/products/${product.id}/pbv2/tree`).expect(200);
+  expect(reopen.body.draft ?? reopen.body.data?.draft).toMatchObject({ id: draft.id, treeJson: draft.treeJson });
+  const saved = await registry.read('products.preview_draft_pricing', actor, { productId: product.id, treeVersionId: draft.id, cases: pricingChecks });
+  expect(saved).toMatchObject({ cases: pricingChecks.map(check => expect.objectContaining({ totalCents: check.expectedTotalCents })) });
+  const publish = await dispatchNativeGoFixture(app, gateway, actor, 'products.publish_configuration', { treeVersionId: draft.id, confirmWarnings: true });
+  await publish.go().expect(200);
+  const [buyer] = await db.insert(customers).values({ organizationId, companyName: 'Synthetic film buyer' }).returning();
+  const { pricedOrderEntry } = await import('../operations/orderEntry');
+  for (const check of pricingChecks) {
+    const args = { productId: product.id, width: check.width, height: check.height, quantity: check.quantity,
+      expectedTreeVersionId: draft.id, optionSelectionsJson: Object.fromEntries(Object.entries(check.selections).map(([key, value]) => [key, { value }])) };
+    const http = await request(app).post('/api/quotes/calculate').send(args).expect(200);
+    const priced = await registry.readForDispatch('products.get_pricing', actor, args);
+    expect(priced.data).toMatchObject({ linePrice: check.expectedTotalCents / 100, priceBreakdown: http.body.priceBreakdown });
+    const order = await pricedOrderEntry(organizationId, userId, {
+      requestId: randomUUID(), header: { customerId: buyer.id, label: 'Disposable pricing check' },
+      lines: [{ productId: product.id, width: check.width, height: check.height, quantity: check.quantity,
+        selections: Object.entries({ ...check.selections, vinyl: 'white', laminate: 'gloss' }).map(([key, value]) => ({ key, value })) }],
+    });
+    expect(order.lines[0].detail.totalCents).toBe(check.expectedTotalCents);
+  }
+}, 40_000);
 
 test('a tested review can start from a saved draft without activating the product or replacing the source', async () => {
   const { organizationId, userId, app, actor, registry, gateway } = await staffFixture();

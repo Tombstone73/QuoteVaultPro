@@ -1,5 +1,6 @@
 import { describe, expect, test } from "@jest/globals";
 import { evaluateOptionTreeV2 } from "./optionTreeV2Evaluator";
+import { basePercentageImpact, type ChoicePercentageRounding } from "@shared/pbv2/choiceBasePercentage";
 
 function makePricingVisibilityTree() {
   return {
@@ -72,6 +73,24 @@ function makePricingVisibilityTree() {
     ],
   };
 }
+
+test.each<[number, ChoicePercentageRounding, string, number]>([
+  [76.8, "unit_cent_up", "no", 7680],
+  [76.8, "unit_cent_up", "yes", 8640],
+  [72, "unit_cent_up", "yes", 7920],
+  [91.2, "unit_cent_up", "yes", 10080],
+  [76.8, "line_total", "yes", 8448],
+])("choice percentage with base $%s, %s, %s prices to %s cents", (basePrice, rounding, choice, totalCents) => {
+  const tree = { schemaVersion: 2 as const, rootNodeIds: ["finishing"], nodes: {
+    finishing: { id: "finishing", kind: "question" as const, label: "Finishing",
+      input: { type: "select" as const, selectionKey: "finishing" },
+      choices: [{ value: "no", label: "No" }, { value: "yes", label: "Yes", pricingImpact: [basePercentageImpact(10, rounding)] }],
+    },
+  } };
+  const result = evaluateOptionTreeV2({ tree, selections: { schemaVersion: 2, selected: { finishing: { value: choice } } },
+    width: 4, height: 4, quantity: 240, basePrice });
+  expect(Math.round((basePrice + result.optionsPrice) * 100)).toBe(totalCents);
+});
 
 describe("optionTreeV2Evaluator visibility-aware pricing", () => {
   test("hidden groups do not contribute pricing from stale selections", () => {
