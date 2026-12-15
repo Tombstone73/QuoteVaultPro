@@ -1,6 +1,7 @@
 import { withBillingOwnershipSyncGuard, assertBillingOwnershipReconciled } from './services/billingOwnershipReview.service';
 import OAuthClient from 'intuit-oauth';
 import crypto from 'crypto';
+import { z } from 'zod';
 import { db } from './db';
 import { fingerprint } from './operations/readEvidence';
 import type { StaffOperationTransaction } from './operations';
@@ -3574,6 +3575,17 @@ export type QBInvoicePreviewPage = {
   hasNextPage: boolean;
 };
 
+const qbInvoiceQueryResponse = z.object({
+  Fault: z.never().optional(),
+  QueryResponse: z.object({
+    Invoice: z.array(z.record(z.unknown())).optional(),
+    startPosition: z.number().int().nonnegative().optional(),
+    maxResults: z.number().int().nonnegative().optional(),
+    totalCount: z.number().int().nonnegative().optional(),
+    sparse: z.boolean().optional(),
+  }).strict(),
+});
+
 /**
  * Fetch one operator-sized page of the QB invoice corpus.  The scope filters
  * are pushed to QuickBooks so the normal Open A/R workflow never downloads the
@@ -3597,9 +3609,15 @@ export async function fetchQBInvoicePreviewPage(input: {
   const startPosition = ((page - 1) * pageSize) + 1;
   const query = `SELECT * FROM Invoice${whereClause} ORDERBY TxnDate DESC, DocNumber ASC STARTPOSITION ${startPosition} MAXRESULTS ${pageSize + 1}`;
   const response = await makeQBRequest('GET', `/query?query=${encodeURIComponent(query)}`, undefined, input.organizationId);
-  const qbInvoices: any[] = Array.isArray(response?.QueryResponse?.Invoice)
-    ? response.QueryResponse.Invoice
-    : [];
+  // Intuit may return a Fault with HTTP 200. An empty QueryResponse is valid.
+  const parsed = qbInvoiceQueryResponse.safeParse(response);
+  if (!parsed.success || (!parsed.data.QueryResponse.Invoice && parsed.data.QueryResponse.maxResults)) {
+    console.warn('[QB Preview Invoices] Invalid invoice query response', {
+      organizationId: input.organizationId, scope: input.scope, page,
+    });
+    throw new Error('QuickBooks returned an invalid invoice query response');
+  }
+  const qbInvoices = parsed.data.QueryResponse.Invoice ?? [];
   // Only the requested rows enter local matching. The lookahead belongs to the next page.
   const sourcePage = qbInvoices.slice(0, pageSize);
   const allRows = await buildQBInvoicePreviewRows(input.organizationId, sourcePage, input.includeReferenceDebug === true);

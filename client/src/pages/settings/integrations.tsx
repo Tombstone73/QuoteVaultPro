@@ -336,6 +336,7 @@ export default function SettingsIntegrations() {
 
   // QB invoice preview/import state
   const [invoicePreview, setInvoicePreview] = useState<QBInvoicePreviewRow[] | null>(null);
+  const [invoicePreviewError, setInvoicePreviewError] = useState<string | null>(null);
   const [invoicePreviewPage, setInvoicePreviewPage] = useState<QBInvoicePreviewPage | null>(null);
   const [invoicePreviewScope, setInvoicePreviewScope] = useState<QBInvoicePreviewScope>('open_ar');
   const [invoicePreviewPageNumber, setInvoicePreviewPageNumber] = useState(1);
@@ -697,6 +698,7 @@ export default function SettingsIntegrations() {
     const page = options?.page ?? invoicePreviewPageNumber;
     const pageSize = options?.pageSize ?? invoicePreviewPageSize;
     setIsLoadingPreview(true);
+    setInvoicePreviewError(null);
     setInvoicePreview(null);
     setInvoicePreviewPage(null);
     setSelectedQBIds(new Set());
@@ -708,19 +710,26 @@ export default function SettingsIntegrations() {
       const url = `/api/integrations/quickbooks/import-preview/invoices?${params.toString()}`;
       const response = await quickBooksRequest(url, { credentials: 'include' });
       const data = await response.json().catch(() => ({}));
-      if (!response.ok || data?.success === false) {
-        throw new Error(data?.error || 'Failed to fetch invoice preview');
+      if (!response.ok || data?.success !== true) {
+        throw new Error(typeof data?.error === 'string' ? data.error : 'Try the preview again.');
       }
-      const preview: QBInvoicePreviewPage = data.data;
-      const rows = preview?.rows ?? [];
-      setInvoicePreview(rows);
+      const preview: QBInvoicePreviewPage | undefined = data.data;
+      if (!preview || preview.scope !== scope || preview.page !== page || preview.pageSize !== pageSize
+        || !Array.isArray(preview.rows) || preview.rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))
+        || !Number.isSafeInteger(preview.sourceRowsOnPage) || preview.sourceRowsOnPage > pageSize
+        || !Number.isSafeInteger(preview.alreadyImportedExcludedOnPage) || preview.alreadyImportedExcludedOnPage < 0
+        || preview.rows.length + preview.alreadyImportedExcludedOnPage !== preview.sourceRowsOnPage
+        || typeof preview.hasNextPage !== 'boolean') {
+        throw new Error('PH received an incomplete invoice preview. Try the preview again.');
+      }
+      setInvoicePreview(preview.rows);
       setInvoicePreviewPage(preview);
       setInvoicePreviewScope(scope);
       setInvoicePreviewPageNumber(page);
       setInvoicePreviewPageSize(pageSize);
       setInvoiceOverrides({});
-    } catch (error: any) {
-      toast({ title: 'Preview failed', description: error.message, variant: 'destructive' });
+    } catch (error) {
+      setInvoicePreviewError(error instanceof Error ? error.message : 'Try the preview again.');
     } finally {
       setIsLoadingPreview(false);
     }
@@ -1197,6 +1206,12 @@ export default function SettingsIntegrations() {
                   </div>
                 </div>
 
+                {invoicePreviewError && (
+                  <p role="alert" className="mt-3 text-sm text-destructive">
+                    PH could not retrieve the invoice preview. {invoicePreviewError}
+                  </p>
+                )}
+
                 {/* Invoice Preview Table */}
                 {invoicePreview && (
                   <div className="mt-4">
@@ -1226,13 +1241,20 @@ export default function SettingsIntegrations() {
                           <p className="text-xs text-muted-foreground">
                             {invoicePreview.length} candidate{invoicePreview.length === 1 ? '' : 's'} on this page · {invoicePreviewPage?.alreadyImportedExcludedOnPage ?? 0} already linked and excluded
                           </p>
-                          {invoicePreviewPage?.hasNextPage && invoicePreviewPage.sourceRowsOnPage > 0
+                          {invoicePreviewPage?.sourceRowsOnPage === 0 && (
+                            <p role="status" className="mt-1 text-sm">
+                              {invoicePreviewPage.page > 1 ? 'QuickBooks returned no invoices on this page.'
+                                : invoicePreviewScope === 'open_ar' ? 'QuickBooks returned no open invoices.'
+                                : 'QuickBooks returned no invoices for this preview.'}
+                            </p>
+                          )}
+                          {invoicePreviewPage && invoicePreviewPage.sourceRowsOnPage > 0
                             && invoicePreviewPage.alreadyImportedExcludedOnPage === invoicePreviewPage.sourceRowsOnPage && (
                             <p role="status" className="mt-1 text-sm">
                               {invoicePreviewPage.sourceRowsOnPage === 1
                                 ? 'The invoice on this page is already linked.'
                                 : `All ${invoicePreviewPage.sourceRowsOnPage} invoices on this page are already linked.`}
-                              {' Continue to the next page.'}
+                              {invoicePreviewPage.hasNextPage && ' Continue to the next page.'}
                             </p>
                           )}
                         </div>

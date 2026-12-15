@@ -29,8 +29,10 @@ test('staff page resumes the confirmed import before any 202 without recreating 
   let finish!:(r:Response)=>void, pending=true;
   jest.mocked(apiFetch).mockImplementation(async(path,init)=>{
     calls.push(`${init?.method??'GET'} ${path}`);
-    if(path.includes('import-preview'))return reply({data:{rows:[{qbInvoiceId:'private-id',classification:'historical',totalAmt:10,balance:0,canImport:true}]}});
-    if(path.endsWith('/inspection'))return reply({data:{digest:'private-digest',rows:[]},jobId:'review-1'});
+    if(path.includes('import-preview'))return reply({ success:true, data:{scope:'historical',page:1,pageSize:50,
+      sourceRowsOnPage:1,alreadyImportedExcludedOnPage:0,hasNextPage:false,
+      rows:[{qbInvoiceId:'private-id',classification:'historical',totalAmt:10,balance:0,canImport:true}]}});
+    if(path.endsWith('/inspection'))return reply({data:{digest:'private-digest',netArCents:0,rows:[{id:'private-id',action:'historical',total:10,tax:0,balance:0,currency:'USD',warnings:[]}]},jobId:'review-1'});
     if(path.endsWith('/import/invoices'))return new Promise(r=>{finish=r;});
     expect(path).toBe('/api/integrations/quickbooks/jobs/review-1/submission?view=browser&by=review');
     return pending?reply({data:{state:'claimed',jobId:'confirmed-job'}},202):reply({jobId:'confirmed-job',state:'completed',data:{created:1,updated:0,skipped:0,failed:0,importedOpenAr:0,importedHistorical:1}});
@@ -40,7 +42,7 @@ test('staff page resumes the confirmed import before any 202 without recreating 
   const render=()=>act(async()=>{root.render(<QueryClientProvider client={client}><SettingsIntegrations/></QueryClientProvider>);});
   const click=async(label:string)=>{const el=Array.from(document.querySelectorAll('button')).find(b=>b.textContent===label);expect(el).toBeTruthy();await act(async()=>el!.click());};
   try{
-    await render();await click('Preview Historical');await click('Import this batch');await click('Confirm reviewed import');
+    await render();await click('Preview Historical');await click('Select eligible on this page');await click('Review Selected (1)');await click('Confirm historical import');
     expect(calls.at(-1)).toMatch(/^POST .*\/import\/invoices$/);expect(sessionStorage.length).toBe(1);expect(sessionStorage.getItem(sessionStorage.key(0)!)).toBe('review-1');
     act(()=>root.unmount());root=createRoot(host);const before=calls.length;
     mockOrg='other-org';await render();mockOrg='org-1';mockUser='other-user';await render();expect(calls.length).toBe(before);expect(host.textContent).not.toContain('review-1');
@@ -58,7 +60,7 @@ test.each(['stale','abandoned','uncertain','failed'])('shows the authenticated %
   const host=document.createElement('div');const root=createRoot(host),client=new QueryClient({defaultOptions:{queries:{enabled:false,queryFn:async()=>({})}}});
   try{
     await act(async()=>root.render(<QueryClientProvider client={client}><SettingsIntegrations/></QueryClientProvider>));
-    expect(host.textContent).toContain(`Job original-job: ${state}`);expect(host.textContent).not.toContain('Confirm reviewed import');
+    expect(host.textContent).toContain(`Job original-job: ${state}`);expect(host.textContent).not.toContain('Confirm historical import');
     expect(fetch.mock.calls.map(([url])=>url)).toEqual(['/api/integrations/quickbooks/jobs/review-1/submission?view=browser&by=review']);
     expect(sessionStorage.getItem(key)).toBe(['abandoned','uncertain'].includes(state)?'review-1':null);
   }finally{act(()=>root.unmount());client.clear();sessionStorage.clear();}
@@ -103,7 +105,7 @@ test('paginates source batches, explains a fully linked page, and clears the pre
     expect(url.searchParams.get('pageSize')).toBe('50');
     expect(pages[key]).toBeDefined();
     seen.push(key);
-    return reply({ data: { ...pages[key], scope, page, pageSize: 50 } });
+    return reply({ success: true, data: { ...pages[key], scope, page, pageSize: 50 } });
   });
 
   const button = (label: string) => {
@@ -129,19 +131,19 @@ test('paginates source batches, explains a fully linked page, and clears the pre
     expect(host.querySelector('[role="status"]')).toBeNull();
 
     await click('Historical');
-    expect(host.textContent).toContain('1 unsynced candidate on this page · 49 already linked and excluded');
+    expect(host.textContent).toContain('1 candidate on this page · 49 already linked and excluded');
     await click('Select eligible on this page');
-    expect(button('Import Selected (1)').disabled).toBe(false);
+    expect(button('Review Selected (1)').disabled).toBe(false);
     await click('Next page');
     expect(host.textContent).toContain('Historical — page 2');
     expect(host.textContent).toContain('H-51');
-    expect(button('Import Selected (0)').disabled).toBe(true);
+    expect(button('Review Selected (0)').disabled).toBe(true);
     expect(button('Next page').disabled).toBe(true);
 
     await click('Select eligible on this page');
     await click('All unsynced');
     expect(host.textContent).toContain('ALL-1');
-    expect(button('Import Selected (0)').disabled).toBe(true);
+    expect(button('Review Selected (0)').disabled).toBe(true);
     expect(seen).toEqual(['open_ar:1', 'open_ar:2', 'historical:1', 'historical:2', 'all_unsynced:1']);
   } finally {
     act(() => root.unmount());
