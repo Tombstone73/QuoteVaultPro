@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import { z } from "zod";
 import { products, pbv2TreeVersions } from "@shared/schema";
 import { pricingV2BaseSchema } from "@shared/optionTreeV2";
 import { extractProductOptionPricingMatrix, resolveProductOptionPricingMatrixBaseRateCents } from "@shared/productOptionPricingMatrix";
 import { StaffInputValidationError, StaffOperationError, type StaffOperationTransaction } from "../../operations";
 import { boundedStaffDocument } from "../../operations/boundedStaffDocument";
+import { fingerprint } from "../../operations/readEvidence";
 import { productPricingCases, runSavedProductPricingCases } from "../../operations/productSandboxPreview";
 import { applyPbv2OptionConfigurationMutations, CanonicalPbv2OptionConfigurationError, canonicalPbv2OptionConfigurationOperations, pbv2OptionConfigurationMutationsSchema } from "./canonicalPbv2OptionConfigurationOperations";
 import { canonicalPricingMatrixReplacementSchema, CanonicalProductPricingError, validateCanonicalPricingMatrixReplacement } from "./canonicalProductPricingOperations";
@@ -74,7 +74,7 @@ export async function prepareTestedProductDraft(
       reason:check.label+": calculator returned $"+(check.totalCents/100).toFixed(2)+", expected $"+(check.expectedTotalCents!/100).toFixed(2)+".",
     }] : []);
     if (mismatches.length) throw new StaffInputValidationError(mismatches,"The calculator found "+mismatches.length+" price mismatch(es) across "+pricingChecks.length+" cases. No review was prepared.");
-    const revision=createHash("sha256").update(JSON.stringify([product.id,product.updatedAt,source.id,source.updatedAt,checked.tree,pricingChecks])).digest("hex");
+    const revision=fingerprint([product.id,product.updatedAt,source.id,source.updatedAt,checked.tree,pricingChecks], Number.POSITIVE_INFINITY);
     const matrix=extractProductOptionPricingMatrix(checked.tree);
     return {tree:checked.tree,revision,details:{
       productId:product.id,productName:product.name,previousActiveVersion:product.pbv2ActiveTreeVersionId,
