@@ -113,13 +113,16 @@ function planDto(plan: ExecutionPlanRecord, executionStarted = false): Assistant
   if (plan.commandName === nativeReviewAction && ['succeeded', 'cancelled', 'invalidated', 'failed', 'expired'].includes(plan.status)) {
     const operation = plan.preview.nativeReview?.operation;
     const legacyTitles: Record<string,string> = {
+      'products.edit_live_configuration':'Published',
       'purchase_orders.create':'Draft purchase order created',
       'purchase_orders.issue':'Purchase order issued',
       'purchase_orders.receive':'Purchase order receipt recorded',
       'purchase_orders.apply_vendor_document':'Vendor document processed',
       'purchase_orders.separate_vendor_draft':'Vendor document processed',
     };
-    const title = plan.status === 'succeeded' && operation ? legacyTitles[operation] ?? 'Completed action' : 'Native operation';
+    const savedTestedDraft = operation === 'products.edit_draft_configuration' && Array.isArray(plan.preview.nativeReview?.details?.pricingChecks);
+    const title = plan.status === 'succeeded' && operation
+      ? (savedTestedDraft ? 'Draft saved' : legacyTitles[operation] ?? 'Completed action') : 'Native operation';
     plan = {...plan, affectedRecords: [], preview: {title, summary: `Reviewed operation: ${plan.status}.`, sideEffects: [], affectedRecords: []}};
   }
   const status = plan.status as AssistantExecutionPlan["status"];

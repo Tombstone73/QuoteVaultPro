@@ -33,9 +33,11 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
   }) : [];
   let title = readable(preview?.summary) || humanize(operation);
   let summary = title.replace(/[.!?]$/, '');
-  if (operation === 'products.edit_draft_configuration' && Array.isArray(details.pricingChecks)) {
-    title = 'Save unpublished product configuration';
-    fields.push(row('Product',text(details.productName)),row('Calculator checks',text(details.pricingChecks.length)));
+  if (['products.edit_live_configuration','products.edit_draft_configuration'].includes(operation) && Array.isArray(details.pricingChecks)) {
+    const publish = operation === 'products.edit_live_configuration';
+    const product = text(details.productName);
+    title = publish ? 'Save and publish changes to ' + product : 'Save unpublished product configuration';
+    fields.push(row('Product', product),row('Calculator checks',text(details.pricingChecks.length)));
     if (details.sourceDraftVersion) fields.push(row('Starting configuration', 'Saved draft'));
     if (details.minimumChargeCents != null) fields.push(row('Minimum charge',amount(Number(details.minimumChargeCents)/100)));
     const matrix=record(details.matrix);
@@ -46,6 +48,10 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
       const item=record(change);
       if (item) fields.push(row(text(item.field),text(item.after)));
     }
+    for (const warning of Array.isArray(details.warnings) ? details.warnings : []) {
+      const message = text(record(warning)?.message);
+      if (message) fields.push(row('Publish warning', message));
+    }
     for (const raw of details.pricingChecks) {
       const item=record(raw);
       if (!item) continue;
@@ -53,13 +59,14 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
       const size=item.width!=null&&item.height!=null ? text(item.width)+' × '+text(item.height)+' in · ' : '';
       lines.push({name:text(item.label),fields:[
         row('Configuration',size+'Qty '+text(item.quantity)+(inputs.length?' · '+inputs.join(', '):'')),
-        row('Calculator unit price',amount(Number(item.totalCents)/100/Number(item.quantity))),
+        row('Price per piece',amount(Number(item.totalCents)/100/Number(item.quantity))),
         row('Calculator total',amount(Number(item.totalCents)/100)),
       ]});
     }
     return {title,fields,lines,linesLabel:'Verified pricing checks',technical,unlinkedLines,
-      effects:['Save a separate draft. The active product stays as it is. Publication requires a separate approval.'],
-      summary:title+' for '+text(details.productName)+'. PH checked '+text(lines.length)+' prices.'};
+      effects:publish ? ['Publish this configuration for new pricing. Existing drafts and saved order and quote prices stay as they are.']
+        : ['Save a separate draft. The active product stays as it is. Publication requires a separate approval.'],
+      summary:(publish ? title : title+' for '+product)+'. PH checked '+text(lines.length)+' prices.'};
   }
   if (operation === 'quotes.editor_form' && Array.isArray(details.headings) && details.headings.length) {
     for (const item of details.headings) {

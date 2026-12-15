@@ -346,7 +346,7 @@ export default function PBV2ProductBuilderSectionV2({
     weightPreview: { totalOz: number; breakdown: Array<{ label: string; oz: number }> } | null;
     findings: any[];
   }) => void;
-  onTreeProviderReady?: (provider: { getCurrentTree: () => unknown | null; getPendingRepairs: () => HydrationRepair[]; hasAppliedRepairs: () => boolean; updateTreeMeta: (metaUpdates: Record<string, unknown>) => void }) => void;
+  onTreeProviderReady?: (provider: { getCurrentTree: () => unknown | null; getSourceVersion: () => Pick<Pbv2TreeVersion, "id" | "updatedAt"> | null; getPendingRepairs: () => HydrationRepair[]; hasAppliedRepairs: () => boolean; updateTreeMeta: (metaUpdates: Record<string, unknown>) => void }) => void;
   onClearDirtyReady?: (clearDirty: () => void) => void;
   onTreeMetaChange?: (meta: {
     shippingConfig?: any;
@@ -384,6 +384,7 @@ export default function PBV2ProductBuilderSectionV2({
   
   // Hydration guard: Prevent stale async responses from overwriting newer state
   const hydrateRequestIdRef = useRef<number>(0);
+  const sourceVersionRef = useRef<Pick<Pbv2TreeVersion, "id" | "updatedAt"> | null>(null);
   
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
@@ -468,7 +469,7 @@ export default function PBV2ProductBuilderSectionV2({
   // This ensures the provider is available when parent calls getCurrentTree during save
   const providerRegistered = useRef(false);
   if (!providerRegistered.current && onTreeProviderReady) {
-    onTreeProviderReady({ getCurrentTree: getCurrentPBV2Tree, getPendingRepairs: () => pendingRepairsRef.current, hasAppliedRepairs: () => appliedRepairsRef.current, updateTreeMeta });
+    onTreeProviderReady({ getCurrentTree: getCurrentPBV2Tree, getSourceVersion: () => sourceVersionRef.current, getPendingRepairs: () => pendingRepairsRef.current, hasAppliedRepairs: () => appliedRepairsRef.current, updateTreeMeta });
     providerRegistered.current = true;
     if (import.meta.env.DEV) {
       console.log('[PBV2] Tree provider registered (sync)');
@@ -550,6 +551,7 @@ export default function PBV2ProductBuilderSectionV2({
     }
     
     // New product mode: Initialize with seed tree containing runtime entry node
+    sourceVersionRef.current = null;
     if (!productId) {
       pendingRepairsRef.current = [];
       setPendingRepairs([]);
@@ -673,6 +675,8 @@ export default function PBV2ProductBuilderSectionV2({
     }
 
     // Hydrate from source tree (draft or active)
+    const hydratedVersion = sourceChoice.sourceKind === "DRAFT" ? draft : active;
+    if (hydratedVersion) sourceVersionRef.current = {id: hydratedVersion.id, updatedAt: hydratedVersion.updatedAt};
     const normalizedSourceTree = normalizeTreeJson(sourceTree.treeJson);
     const matrixSanitizer = sanitizePbv2PricingMatrix(normalizedSourceTree, { allowIncompleteMatrix: true });
     const pricingImpactNormalizer = normalizeTreePricingImpacts(matrixSanitizer.tree);
@@ -737,7 +741,7 @@ export default function PBV2ProductBuilderSectionV2({
     if (import.meta.env.DEV) {
       console.log('[PBV2_HYDRATE] Dirty flag cleared after tree load from', treeSource);
     }
-  }, [productId, requestedDraftTreeVersionId, requestedDraftLoadError, draft?.id, draft?.treeJson, active?.id, active?.treeJson, isLocalDirty, treeLoadIdentity, treeQuery.isLoading, toast, preferExistingDraft]);
+  }, [productId, requestedDraftTreeVersionId, requestedDraftLoadError, draft?.id, draft?.treeJson, draft?.updatedAt, active?.id, active?.treeJson, active?.updatedAt, isLocalDirty, treeLoadIdentity, treeQuery.isLoading, toast, preferExistingDraft]);
 
   // Build editor model from local tree
   const editorModel = useMemo(() => {

@@ -553,7 +553,7 @@ export function registerProductRoutes(
 
   app.put("/api/products/:productId/pbv2/draft", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
-      const result=await writeProduct(req,'products.edit_draft_configuration',{productId:req.params.productId,treeJson:req.body?.treeJson,draftId:req.body?.draftId,createDraft:req.body?.createDraft,skipAutoActivation:req.body?.skipAutoActivation===true});
+      const result=await writeProduct(req,'products.edit_draft_configuration',{productId:req.params.productId,treeJson:req.body?.treeJson,draftId:req.body?.draftId,expectedDraftUpdatedAt:req.body?.expectedDraftUpdatedAt,createDraft:req.body?.createDraft,skipAutoActivation:req.body?.skipAutoActivation===true});
       return res.json(result);
     } catch (error: any) {
       if (error instanceof CanonicalPbv2OptionConfigurationError) {

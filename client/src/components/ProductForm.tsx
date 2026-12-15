@@ -753,9 +753,6 @@ export const ProductForm = ({
               onUpdateTier={onUpdatePricingV2Tier!}
               onDeleteTier={onDeletePricingV2Tier!}
             />
-            <div className="mt-2 text-[11px] text-slate-500">
-              Product Editor pricing changes are saved to the PBV2 draft tree when you click Save.
-            </div>
           </div>
 
           {/* RIGHT: Advanced Settings + Finished Size Rules */}
