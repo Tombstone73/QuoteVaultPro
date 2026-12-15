@@ -40,7 +40,17 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
     title = publish ? 'Save and publish changes to ' + product : updateDraft ? 'Update unpublished product configuration' : 'Save unpublished product configuration';
     fields.push(row('Product', product),row('Calculator checks',text(details.pricingChecks.length)));
     if (details.sourceDraftVersion) fields.push(row('Starting configuration', 'Saved draft'));
+    const base = record(record(input.candidate)?.base);
     if (details.minimumChargeCents != null) fields.push(row('Minimum charge',amount(Number(details.minimumChargeCents)/100)));
+    else if (base?.minimumChargeCents === null) fields.push(row('Minimum charge', 'Cleared'));
+    for (const [key, label, unit] of [
+      ['perSqftCents', 'Base rate per sq ft', ' / sq ft'],
+      ['perPieceCents', 'Base rate per piece', ' / piece'],
+    ] as const) {
+      const rate = base?.[key];
+      if (typeof rate === 'number') fields.push(row(label, amount(rate / 100) + unit));
+      else if (rate === null) fields.push(row(label, 'Cleared'));
+    }
     const matrix=record(details.matrix);
     if (matrix) fields.push(row('Pricing matrix',text(matrix.rows)+' cells'));
     const formula=record(details.formula);
@@ -60,7 +70,7 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
       const size=item.width!=null&&item.height!=null ? text(item.width)+' × '+text(item.height)+' in · ' : '';
       lines.push({name:text(item.label),fields:[
         row('Configuration',size+'Qty '+text(item.quantity)+(inputs.length?' · '+inputs.join(', '):'')),
-        row('Price per piece',amount(Number(item.totalCents)/100/Number(item.quantity))),
+        row('Calculator unit price',amount(Math.round(Number(item.totalCents)/Number(item.quantity))/100)),
         row('Calculator total',amount(Number(item.totalCents)/100)),
       ]});
     }

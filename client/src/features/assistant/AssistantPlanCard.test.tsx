@@ -215,6 +215,20 @@ describe("AssistantPlanCard", () => {
     } finally {prompt.mockRestore();}
   });
 
+  it.each(['products.edit_live_configuration', 'products.edit_draft_configuration'])('shows the reviewed base rate and exact extended price for %s', operation => {
+    const context = buildSafeAssistantContext('/assistant', 'Assistant');
+    const card = {kind:'action_plan',plan:{id:'saved-rate',action:'native.reviewed_operation',status:'awaiting_confirmation',planVersion:2,
+      confirmationAvailable:true,confirmationToken:'saved-token',preview:{sideEffects:['Save reviewed pricing'],nativeReview:{
+        operation,input:{candidate:{base:{perSqftCents:390}}},revision:'reviewed-rate',
+        details:{productName:'Test film',pricingChecks:[{label:'Contour off',width:4,height:4,quantity:240,totalCents:10400}]},
+      }}}};
+    act(() => root.render(<AssistantPlanCard card={card} context={context} allowGenericConfirmation onConfirm={() => undefined} />));
+    expect(container.textContent).toContain('$3.90 / sq ft');
+    expect(container.textContent).toContain('$0.43');
+    expect(container.textContent).toContain('$104.00');
+    expect(container.textContent).not.toMatch(/\$0\.4333/);
+  });
+
   it('shows native input, details and effects before sending only the saved confirmation', () => {
     const context = buildSafeAssistantContext('/assistant', 'Assistant'), onConfirm = jest.fn(() => undefined);
     const card = {kind: 'action_plan', plan: {id: 'saved', action: 'native.reviewed_operation', status: 'awaiting_confirmation', planVersion: 2,
