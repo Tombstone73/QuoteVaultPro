@@ -16,11 +16,11 @@ function canResearch(context?: AssistantOperatorTrustedContext): context is Assi
     && context.permissions.includes('assistant.internal_staff') && !context.readOnly);
 }
 const name = z.string().min(1).max(120);
-const discover = z.object({ query: z.string().max(120).optional(), offset: z.number().int().min(0).max(10000).optional(), limit: z.number().int().min(1).max(30).optional() }).strict();
+const discover = z.object({ query: z.string().max(120).optional(), offset: z.number().int().min(0).max(10000).optional(), limit: z.number().int().min(1).max(30).optional(), includeSchemas: z.boolean().optional() }).strict();
 const inspect = z.object({ operation: name }).strict();
 const dispatch = inspect.extend({ arguments: z.record(z.unknown()) });
 const doors = [
-  { name: 'application.discover', description: 'Find authorized native reads and preparations with their input schemas. Use a targeted query and nextOffset for more; inspect only if you need deeper details or choices.', inputSchema: readInputJsonSchema(discover) },
+  { name: 'application.discover', description: 'Search authorized operations with compact inputs. Use a targeted query and nextOffset for more. Inspect one operation for its full schema and choices, or set includeSchemas when comparing several exact contracts.', inputSchema: readInputJsonSchema(discover) },
   { name: 'application.inspect', description: 'Inspect one operation by exact name for business inputs, choices and review requirements. Inspection does not run it.', inputSchema: readInputJsonSchema(inspect) },
   { name: 'application.dispatch', description: 'Call an authorized read or prepare a review by exact operation name, with business arguments matching its inspected schema. Cannot execute GO.', inputSchema: readInputJsonSchema(dispatch) },
 ];
@@ -90,10 +90,12 @@ export function createCleanCapabilityGateway(options: {
       if (toolName === 'application.discover') {
         const parsed = discover.safeParse(args);
         if (!parsed.success) return rejected;
-        const { query = '', offset = 0, limit = 20 } = parsed.data;
-        const {page,total} = await staff?.discoverPage(actor,{query,offset,limit}) ?? {page:[],total:0};
-        const operations = page.map(op => ({name:op.id,kind:op.kind==='read'?'read':'preparation',description:op.description,inputSchema:op.inputSchema,
-          ...guidance(op.id)}));
+        const { query = '', offset = 0, limit = 20, includeSchemas = false } = parsed.data;
+        const { page, total } = await staff?.discoverPage(actor, { query, offset, limit, compact: !includeSchemas }) ?? { page: [], total: 0 };
+        const operations = page.map(op => ({
+          name: op.id, kind: op.kind === 'read' ? 'read' : 'preparation', description: op.description,
+          ...('inputSchema' in op ? { inputSchema: op.inputSchema, ...guidance(op.id) } : { input: op.input }),
+        }));
         return success({ operations, total, nextOffset: offset + limit < total ? offset + limit : null });
       }
       if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;

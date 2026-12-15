@@ -550,6 +550,12 @@ export class OpenAiCompatibleBugReviewProvider implements AiProviderAdapter {
         ? completedOperatorReads(receivedOutput,providerFunctionNames,request.completedReadOperationIds)
         : [];
       const recoveredCompletedReads = cutoffReads.length > 0;
+      if (responseStatus === "incomplete" && incompleteReason === "max_output_tokens") {
+        const calls = (receivedOutput as Array<{ type?: unknown; status?: unknown } | null>).filter(item => item?.type === "function_call");
+        attempt.recoveredReadCalls = cutoffReads.length;
+        attempt.discardedToolCalls = calls.length - cutoffReads.length;
+        attempt.incompleteToolCalls = calls.filter(item => item?.status !== "completed").length;
+      }
       const output = recoveredCompletedReads ? cutoffReads : receivedOutput;
       Object.assign(attempt, { responseStatus, reason: incompleteReason, outputItemTypes, outputItemStatuses });
       const functionCallItems = output.filter((item: any) => item?.type === "function_call");
