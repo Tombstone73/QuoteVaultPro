@@ -7,7 +7,7 @@ import { extractProductOptionPricingMatrix } from '@shared/productOptionPricingM
 import { pricingV2Schema } from '@shared/optionTreeV2';
 import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
 import { defineStaffProtected, defineStaffRead, staffOperationsFor, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
-import { applyPbv2OptionConfigurationMutations, pbv2OptionConfigurationMutationSchema, canonicalPbv2OptionConfigurationOperations } from './canonicalPbv2OptionConfigurationOperations';
+import { applyPbv2OptionConfigurationMutations, pbv2OptionConfigurationMutationSchema, canonicalPbv2OptionConfigurationOperations, CanonicalPbv2OptionConfigurationError, productDraftConflictMessage } from './canonicalPbv2OptionConfigurationOperations';
 import { previewActiveProductEditorConfiguration, saveActiveProductEditorConfiguration, saveRequestSchema } from './canonicalProductEditorSaveOperations';
 import { canonicalProductPublishOperations, CanonicalProductPublishOperations, loadProductPublishReferences, validateCanonicalProductPublishTarget } from './canonicalProductPublishOperations';
 
@@ -62,7 +62,8 @@ const draftEdit = target.extend({
     if (!v.candidate) guide('candidate', 'Provide targeted changes in candidate.options, candidate.base, or another supported candidate field.');
     if (!v.sourceTreeVersionId) guide('sourceTreeVersionId', 'Use the active or saved draft version ID from products.live_configuration.');
     if (!v.pricingChecks) guide('pricingChecks', 'Supply a labeled calculator case for each choice, with width, height, quantity and selections.');
-    for (const key of ['builder', 'treeJson', 'draftId', 'expectedDraftUpdatedAt', 'createDraft', 'skipAutoActivation'] as const) {
+    if (v.draftId && v.draftId !== v.sourceTreeVersionId) guide('draftId', 'To update an explicitly selected draft, use that exact ID in both draftId and sourceTreeVersionId.');
+    for (const key of ['builder', 'treeJson', 'expectedDraftUpdatedAt', 'createDraft', 'skipAutoActivation'] as const) {
       if (v[key] !== undefined) guide(key, 'Omit this editor field when using a tested candidate.');
     }
     return;
@@ -131,12 +132,21 @@ export function registerProductEditorStaffOperations(app: Express) {
       if (!source || (source.status === 'ACTIVE' && product.pbv2ActiveTreeVersionId !== source.id)) {
         throw new StaffOperationError(409, 'Choose a current active configuration or a saved draft from products.live_configuration for this product.');
       }
-      return { ...await prepareTestedProductDraft(product, source, args, tx), validation: null };
+      if (input.draftId && source.status !== 'DRAFT') throw new StaffOperationError(409, 'The selected configuration is no longer an unpublished draft.');
+      if (!input.draftId) {
+        const [existing] = await database.select({id:pbv2TreeVersions.id}).from(pbv2TreeVersions).where(and(
+          eq(pbv2TreeVersions.organizationId,actor.organizationId),eq(pbv2TreeVersions.productId,product.id),eq(pbv2TreeVersions.status,'DRAFT'),
+        )).limit(1);
+        if (existing) throw new StaffOperationError(409, productDraftConflictMessage);
+      }
+      const tested = await prepareTestedProductDraft(product, source, args, tx);
+      return {...tested,details:{...tested.details,...(input.draftId && {updatesSavedDraft:true})},validation:null};
     }
     const database=tx ?? (await import('../../db')).db;
     const [product]=await database.select().from(products).where(and(eq(products.organizationId,actor.organizationId),eq(products.id,input.productId))).limit(1);
     if(!product) throw new StaffOperationError(404,'Product not found');
-    const [draft]=input.createDraft ? [] : await database.select().from(pbv2TreeVersions).where(and(eq(pbv2TreeVersions.organizationId,actor.organizationId),eq(pbv2TreeVersions.productId,input.productId),input.draftId?eq(pbv2TreeVersions.id,input.draftId):undefined,eq(pbv2TreeVersions.status,'DRAFT'))).limit(1);
+    const [draft]=await database.select().from(pbv2TreeVersions).where(and(eq(pbv2TreeVersions.organizationId,actor.organizationId),eq(pbv2TreeVersions.productId,input.productId),input.draftId?eq(pbv2TreeVersions.id,input.draftId):undefined,eq(pbv2TreeVersions.status,'DRAFT'))).limit(1);
+    if(input.createDraft && draft) throw new StaffOperationError(409, productDraftConflictMessage);
     if(input.draftId && !draft) throw new StaffOperationError(404,'Selected product draft not found');
     if(input.expectedDraftUpdatedAt && draft?.updatedAt.toISOString() !== input.expectedDraftUpdatedAt) {
       throw new StaffOperationError(409, 'This draft changed. Reload the draft before saving.');
@@ -151,7 +161,14 @@ export function registerProductEditorStaffOperations(app: Express) {
     const validation=refs?validateCanonicalProductPublishTarget({product,tree:{id:draft?.id??'new',organizationId:actor.organizationId,productId:product.id,status:'DRAFT',schemaVersion:2,treeJson:checked.tree,publishedAt:null,updatedAt:product.updatedAt},...refs}):null;
     return {revision:JSON.stringify([product.updatedAt,draft?.id,draft?.updatedAt,org?.mode,linked?.id,refs,product.pbv2ActiveTreeVersionId]),tree:checked.tree,validation,details:{draftId:draft?.id ?? null,productId:input.productId,changes:applied.changes,sanitizerChanges:checked.sanitizerChanges,activationAttempted:attempt,willActivate:attempt&&!validation?.errors.length,findings:validation?.findings??[],previousActiveVersion:product.pbv2ActiveTreeVersionId,...(input.treeJson?{replacesTree:true}:{builder:input.builder}),...(input.builder?.pricingV2 ? {previousPricing:draft.treeJson.meta?.pricingV2 ?? null} : {})}};
   }
-  registry.register(defineStaffProtected({...policy,id:'products.edit_draft_configuration',version:'3',transports:[{method:'PUT',path:'/api/products/:productId/pbv2/draft'}],description:'Save a tested unpublished configuration when staff explicitly requests a draft, or when starting from an inactive product. For ordinary edits to a live product use products.edit_live_configuration. For a tested draft supply sourceTreeVersionId, candidate changes and pricingChecks together. Native editor forms also support legacy draft saves.',input:draftEdit,inputGuidance:testedProductDraftGuidance,effects:['Save the reviewed draft. A tested candidate stays unpublished; activation requires a separate Publish approval. Legacy editor forms still follow the reviewed activation policy.'],preview:async(actor,input,tx)=>{const {revision,details}=await draftPlan(actor,input,tx);return {revision,summary:details.willActivate?'Save and activate product configuration':'Save unpublished product configuration',details};},execute:async(actor,input,tx)=>{const {tree,details,validation}=await draftPlan(actor,input,tx);const {draft}=await canonicalPbv2OptionConfigurationOperations.saveEditorDraft({organizationId:actor.organizationId,actorUserId:actor.userId,productId:input.productId,draftId:input.candidate?undefined:input.draftId,createDraft:input.candidate?true:input.createDraft,treeJson:tree,transaction:tx});
+  registry.register(defineStaffProtected({...policy,id:'products.edit_draft_configuration',version:'3',transports:[{method:'PUT',path:'/api/products/:productId/pbv2/draft'}],description:'Save a tested unpublished configuration when staff explicitly requests a draft, or when starting from an inactive product. For ordinary edits to a live product use products.edit_live_configuration. For a tested draft supply sourceTreeVersionId, candidate changes and pricingChecks together. Native editor forms also support legacy draft saves.',input:draftEdit,
+    inputGuidance:{...testedProductDraftGuidance, sourceTreeVersionId:'Use the active configuration for a new unpublished draft. When staff deliberately selects an existing draft to edit, use that draft ID in both sourceTreeVersionId and draftId.',draftId:'Only use an existing draft ID when staff intends to edit that draft. One unpublished draft can be saved per product.'},
+    effects:['Save the reviewed draft. A tested candidate stays unpublished; activation requires a separate Publish approval. Legacy editor forms still follow the reviewed activation policy.'],preview:async(actor,input,tx)=>{const {revision,details}=await draftPlan(actor,input,tx);return {revision,summary:'updatesSavedDraft' in details?'Update unpublished product configuration':details.willActivate?'Save and activate product configuration':'Save unpublished product configuration',details};},execute:async(actor,input,tx)=>{
+    const {tree,details,validation}=await draftPlan(actor,input,tx);
+    const {draft}=await canonicalPbv2OptionConfigurationOperations.saveEditorDraft({organizationId:actor.organizationId,actorUserId:actor.userId,productId:input.productId,draftId:input.draftId,createDraft:input.candidate?!input.draftId:input.createDraft,treeJson:tree,transaction:tx}).catch(error=>{
+      if(error instanceof CanonicalPbv2OptionConfigurationError && error.code==='PBV2_DRAFT_CONFLICT') throw new StaffOperationError(409,error.message);
+      throw error;
+    });
     if(!details.activationAttempted)return {success:true,data:draft,activationAttempted:false};
     if(validation?.errors.length)return {success:true,data:draft,activationAttempted:true,activationResult:{success:false,activated:false,errorCode:'VALIDATION_ERRORS',message:'Draft saved but not activated: validation errors present',findings:validation.findings}};
     const publish=CanonicalProductPublishOperations.inTransaction(tx);const proposal=await publish.propose({organizationId:actor.organizationId,productId:input.productId,treeVersionId:draft.id});await publish.execute({...proposal,organizationId:actor.organizationId,actorUserId:actor.userId,activateProduct:false,confirmWarnings:true});

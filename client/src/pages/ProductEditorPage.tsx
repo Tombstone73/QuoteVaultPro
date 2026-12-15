@@ -628,6 +628,9 @@ const ProductEditorPage = () => {
             throw new Error("Save the repaired draft before publishing.");
           }
           if (asDraft || savingRepairs) {
+            if (!requestedDraftTreeVersionId && pbv2State?.draftId) {
+              throw new Error("This product already has an unpublished draft. Open that draft to edit it, or use Save Changes to publish these live edits.");
+            }
             const formFields = form.formState.dirtyFields;
             const stageFormula = pricingEngine === "pricingFormula" && !!formFields.pricingFormula;
             if (engineDirty || Object.keys(formFields).some(field => field !== "pricingFormula" || !stageFormula)) {
@@ -1318,7 +1321,7 @@ const ProductEditorPage = () => {
             ) : null}
             {product?.isActive && !requestedDraftTreeVersionId && pbv2State?.draftId ? (
               <div className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
-                An unpublished PBV2 draft exists. Normal editing uses the live ACTIVE configuration and preserves that draft.
+                This product has one unpublished draft. Save Changes publishes your live edits and preserves the draft. To save changes in that draft, open it first.
                 {" "}<a className="underline" href={`/products/${productId}/edit?draftTreeVersionId=${encodeURIComponent(pbv2State.draftId)}`}>Open the existing draft</a>
               </div>
             ) : null}

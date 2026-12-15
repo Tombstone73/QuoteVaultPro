@@ -36,7 +36,8 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
   if (['products.edit_live_configuration','products.edit_draft_configuration'].includes(operation) && Array.isArray(details.pricingChecks)) {
     const publish = operation === 'products.edit_live_configuration';
     const product = text(details.productName);
-    title = publish ? 'Save and publish changes to ' + product : 'Save unpublished product configuration';
+    const updateDraft = details.updatesSavedDraft === true;
+    title = publish ? 'Save and publish changes to ' + product : updateDraft ? 'Update unpublished product configuration' : 'Save unpublished product configuration';
     fields.push(row('Product', product),row('Calculator checks',text(details.pricingChecks.length)));
     if (details.sourceDraftVersion) fields.push(row('Starting configuration', 'Saved draft'));
     if (details.minimumChargeCents != null) fields.push(row('Minimum charge',amount(Number(details.minimumChargeCents)/100)));
@@ -65,7 +66,8 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
     }
     return {title,fields,lines,linesLabel:'Verified pricing checks',technical,unlinkedLines,
       effects:publish ? ['Publish this configuration for new pricing. Existing drafts and saved order and quote prices stay as they are.']
-        : ['Save a separate draft. The active product stays as it is. Publication requires a separate approval.'],
+        : [updateDraft ? 'Update the selected draft. The active product stays as it is. Publication requires a separate approval.'
+          : 'Save a separate draft. The active product stays as it is. Publication requires a separate approval.'],
       summary:(publish ? title : title+' for '+product)+'. PH checked '+text(lines.length)+' prices.'};
   }
   if (operation === 'quotes.editor_form' && Array.isArray(details.headings) && details.headings.length) {
