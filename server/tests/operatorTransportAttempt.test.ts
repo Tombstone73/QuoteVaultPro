@@ -53,6 +53,9 @@ test.each([
   const error = await adapter.generateOperatorDecision(request(false)).catch(e => e);
   expect(error).toMatchObject({ name: "AiProviderResponseError", kind, status, responseMetadata: { transportAttempt: { outcome: kind, httpStatus: status } } });
   expect(attempts()).toHaveLength(1);
+  if (kind === "truncated_output") {
+    expect(attempts()[0]).toMatchObject({ recoveredReadCalls: 0, discardedToolCalls: 1, incompleteToolCalls: 1 });
+  }
   expect(JSON.stringify([error, error.message, trace.mock.calls])).not.toContain(secret);
   expect(global.fetch).toHaveBeenCalledTimes(1);
 });
