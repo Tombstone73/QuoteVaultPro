@@ -3,7 +3,7 @@ import { startFixture } from './server.mjs';
 
 const origin = 'http://127.0.0.1:4217';
 
-const [port, organizationId, userId] = process.argv.slice(2);
+const [port, organizationId, userId, mode] = process.argv.slice(2);
 if (!/^\d+$/.test(port ?? '') || Number(port) < 1024 || Number(port) > 65535
     || ![organizationId, userId].every(value => /^[\w-]+$/.test(value ?? ''))) throw new Error('Expected a disposable loopback import fixture');
 
@@ -37,29 +37,63 @@ try {
   });
   await page.routeWebSocket(/.*/, socket => socket.close());
   await page.goto(origin + '/settings/integrations', { waitUntil: 'commit', timeout: 15000 });
-  await page.getByRole('button', { name: 'Preview Open A/R', exact: true }).click({ timeout: 60000 });
-  const invoice = page.getByRole('row').filter({ hasText: '13214' });
-  await expect(invoice).toHaveCount(1);
-  await invoice.getByRole('checkbox').check();
-  await page.getByRole('button', { name: 'Review Selected (1)', exact: true }).click();
 
-  const review = page.getByRole('dialog', { name: 'Confirm QuickBooks invoice import' });
-  await expect(review).toContainText('13214 · Fixture Customer');
-  await expect(review).toContainText('Invoice total $393.25');
-  await expect(review).toContainText('Source balance $393.25');
-  await expect(review).toContainText('PH invoice 13214 · Amount due $393.25');
-  await expect(review).toContainText('Net addition to active A/R: $393.25');
-  await review.getByRole('button', { name: 'Post reviewed invoices' }).click();
-  await expect(page.getByText(/Added \$393\.25 to active A\/R/)).toBeVisible({ timeout: 25000 });
-  await page.getByRole('button', { name: 'Clear selection', exact: true }).click();
-  await page.getByRole('row').filter({ hasText: '13223' }).getByRole('checkbox').check();
-  await page.getByRole('button', { name: 'Review Selected (1)', exact: true }).click();
-  await expect(review).toContainText('Source balance $88.00');
-  await review.getByRole('button', { name: 'Post reviewed invoices' }).click();
-  await page.getByRole('button', { name: 'Review current amounts' }).click();
-  await expect(review).toContainText('Source balance $77.00');
-  await expect(review).toContainText('Net addition to active A/R: $77.00');
-  console.log('Browser verified invoice 13214 posted at $393.25 and a stale confirmation reopened at the revised amount without posting.');
+  if (mode === 'preview') {
+    const preview = page.getByRole('button', { name: 'Preview Open A/R', exact: true });
+    const failure = page.getByRole('alert').filter({ hasText: 'PH could not retrieve the invoice preview.' });
+    const empty = page.getByRole('status').filter({ hasText: 'QuickBooks returned no open invoices.' });
+    const linked = page.getByRole('status').filter({ hasText: 'All 50 invoices on this page are already linked.' });
+    const next = page.getByRole('button', { name: 'Next page', exact: true });
+    const counts = page.getByText(/candidates on this page/);
+    await preview.click({ timeout: 60000 });
+    await expect(failure).toBeVisible();
+    await expect(counts).toHaveCount(0);
+    await preview.click();
+    await expect(empty).toBeVisible();
+    await expect(failure).toHaveCount(0);
+    await expect(next).toBeDisabled();
+    await preview.click();
+    await expect(linked).toContainText('Continue to the next page.');
+    await expect(next).toBeEnabled();
+    await next.click();
+    await expect(page.getByRole('row').filter({ hasText: '0051' })).toHaveCount(1);
+    await expect(page.getByRole('row').filter({ hasText: '0052' }).getByRole('checkbox')).toBeEnabled();
+    await expect(next).toBeDisabled();
+    await preview.click();
+    await expect(linked).toBeVisible();
+    await expect(linked).not.toContainText('Continue to the next page.');
+    await expect(next).toBeDisabled();
+    await page.route('**/api/integrations/quickbooks/import-preview/invoices?*',
+      route => route.fulfill({ json: { success: true, data: { state: 'completed' } } }), { times: 1 });
+    await preview.click();
+    await expect(failure).toContainText('PH received an incomplete invoice preview.');
+    await expect(counts).toHaveCount(0);
+    console.log('Browser verified a failed provider read, genuine empty result, linked-only pages, a staged candidate, and a malformed PH success.');
+  } else {
+    await page.getByRole('button', { name: 'Preview Open A/R', exact: true }).click({ timeout: 60000 });
+    const invoice = page.getByRole('row').filter({ hasText: '13214' });
+    await expect(invoice).toHaveCount(1);
+    await invoice.getByRole('checkbox').check();
+    await page.getByRole('button', { name: 'Review Selected (1)', exact: true }).click();
+
+    const review = page.getByRole('dialog', { name: 'Confirm QuickBooks invoice import' });
+    await expect(review).toContainText('13214 · Fixture Customer');
+    await expect(review).toContainText('Invoice total $393.25');
+    await expect(review).toContainText('Source balance $393.25');
+    await expect(review).toContainText('PH invoice 13214 · Amount due $393.25');
+    await expect(review).toContainText('Net addition to active A/R: $393.25');
+    await review.getByRole('button', { name: 'Post reviewed invoices' }).click();
+    await expect(page.getByText(/Added \$393\.25 to active A\/R/)).toBeVisible({ timeout: 25000 });
+    await page.getByRole('button', { name: 'Clear selection', exact: true }).click();
+    await page.getByRole('row').filter({ hasText: '13223' }).getByRole('checkbox').check();
+    await page.getByRole('button', { name: 'Review Selected (1)', exact: true }).click();
+    await expect(review).toContainText('Source balance $88.00');
+    await review.getByRole('button', { name: 'Post reviewed invoices' }).click();
+    await page.getByRole('button', { name: 'Review current amounts' }).click();
+    await expect(review).toContainText('Source balance $77.00');
+    await expect(review).toContainText('Net addition to active A/R: $77.00');
+    console.log('Browser verified invoice 13214 posted at $393.25 and a stale confirmation reopened at the revised amount without posting.');
+  }
 } catch (error) {
   console.error(error);
   if (page) console.error((await page.locator('body').innerText({ timeout: 1000 }).catch(() => '')).slice(0, 2000));

@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { eq } from 'drizzle-orm';
 import express from 'express';
 import request from 'supertest';
 import { customers, invoices, oauthConnections, organizations, userOrganizations, users } from '@shared/schema';
@@ -117,3 +119,82 @@ test.each([
     provider.mockRestore();
   }
 });
+
+test.each<[string, () => Response]>([
+  ['an HTTP 200 fault', () => Response.json({ Fault: { Error: [{ code: '500', Detail: 'private fixture' }] } })],
+  ['a nested fault', () => Response.json({ QueryResponse: { Fault: {}, Invoice: [] } })],
+  ['a missing query envelope', () => Response.json({})],
+  ['the wrong entity', () => Response.json({ QueryResponse: { Customer: [] } })],
+  ['a non-array invoice collection', () => Response.json({ QueryResponse: { Invoice: {} } })],
+  ['a missing invoice collection with a positive row count', () => Response.json({ QueryResponse: { maxResults: 1 } })],
+  ['a non-JSON success', () => new Response('<html>fixture</html>')],
+  ['an HTTP authorization failure', () => Response.json({ Fault: { Error: [{ code: '403' }] } }, { status: 403 })],
+])('treats %s as a failed preview', async (_description, respond) => {
+  const provider = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => respond());
+  try {
+    const failed = await request(app).get(endpoint).expect(502);
+    expect(failed.body).toMatchObject({ success: false, state: 'failed', jobId: expect.any(String) });
+    expect(failed.body).not.toHaveProperty('data');
+    expect(JSON.stringify(failed.body)).not.toContain('private fixture');
+    expect(provider).toHaveBeenCalledTimes(1);
+  } finally {
+    provider.mockRestore();
+  }
+});
+
+test.each([{ QueryResponse: {} }, { QueryResponse: { Invoice: [], maxResults: 0 } }])(
+  'treats an explicit empty query result as a successful empty preview (%j)', async (payload) => {
+    const provider = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(payload));
+    try {
+      const preview = await request(app).get(endpoint).expect(200);
+      expect(preview.body.data).toMatchObject({
+        rows: [], sourceRowsOnPage: 0, alreadyImportedExcludedOnPage: 0, hasNextPage: false,
+      });
+    } finally {
+      provider.mockRestore();
+    }
+  },
+);
+
+(process.env.QB_PREVIEW_BROWSER_VALIDATION === '1' ? test : test.skip)(
+  'renders preview failure, empty, linked-only and eligible pages in Chromium', async () => {
+    await db.insert(invoices).values({
+      organizationId: org, createdByUserId: user, customerId: customer, invoiceNumber: 600,
+      qbInvoiceId: '52', balanceDue: '0.00', importSource: 'quickbooks',
+      historicalArState: 'historical_review_required',
+    });
+    const provider = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected provider request'));
+    provider
+      .mockImplementationOnce(async () => Response.json({ Fault: { Error: [{ code: '500' }] } }))
+      .mockImplementationOnce(async () => Response.json({ QueryResponse: {} }))
+      .mockImplementationOnce(async () => Response.json({ QueryResponse: { Invoice: positive.slice(0, 51) } }))
+      .mockImplementationOnce(async (_url, init) => {
+        expect(init?.method).toBe('GET');
+        expect(new URL(String(_url)).searchParams.get('query')).toContain('STARTPOSITION 51');
+        return Response.json({ QueryResponse: { Invoice: positive.slice(50, 52) } });
+      })
+      .mockImplementationOnce(async () => Response.json({ QueryResponse: { Invoice: positive.slice(0, 50) } }));
+    const listener = app.listen(0, '127.0.0.1');
+    try {
+      await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
+      const address = listener.address();
+      if (!address || typeof address === 'string') throw new Error('Disposable preview listener missing');
+      const child = spawn(process.execPath, [
+        'e2e/local-workspace-page-width/verify-quickbooks-open-ar.mjs', String(address.port), org, user, 'preview',
+      ], { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let log = '';
+      child.stdout.on('data', chunk => { log += chunk; });
+      child.stderr.on('data', chunk => { log += chunk; });
+      await new Promise<void>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', code => code === 0 ? resolve() : reject(new Error(log)));
+      });
+      console.info(log.trim());
+      expect(provider).toHaveBeenCalledTimes(5);
+      expect(await db.select({ id: invoices.id }).from(invoices).where(eq(invoices.organizationId, org))).toHaveLength(linkedIds.length + 1);
+    } finally {
+      provider.mockRestore();
+      await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+    }
+  }, 120_000,
+);
