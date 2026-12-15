@@ -27,6 +27,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Checkbox } from "@/components/ui/checkbox";
 import { assignOrderLineItemArtworkSide } from "@/lib/attachments/orderArtworkSideAssignment";
+import type { SavedOrderArtworkLine } from "@shared/artworkSideAssignment";
 import { buildArtworkAllocationStatus, buildArtworkOutputSets, isProductionArtworkAllocationMember } from "@shared/artworkAllocation";
 import { ArtworkPdfDimensions } from "@/components/artwork/ArtworkPdfDimensions";
 
@@ -122,8 +123,7 @@ interface LineItemAttachmentsPanelProps {
   onTemporaryOrderAttachmentUpdate?: (uploadId: string, patch: Pick<TemporaryOrderAttachmentUpload, "role" | "productionQuantity" | "productionGroupId" | "allocationSource">) => void;
   /** Atomically update the staged members of one finished Artwork Set. */
   onTemporaryOrderArtworkSetUpdate?: (uploadIds: string[], patch: Pick<TemporaryOrderAttachmentUpload, "productionQuantity" | "productionGroupId" | "allocationSource">) => void;
-  /** Notify the line-item editor after a persisted attachment is unlinked. */
-  onSavedAttachmentRemoved?: (file: Pick<LineItemAttachment, "id" | "fileRecordId" | "side">) => void;
+  onSavedOrderArtworkEdit?: (lineItemId: string, useSameArtworkBothSides: boolean, savedLine?: SavedOrderArtworkLine) => void;
   /** Show explicit Front/Back controls for a double-sided print line. */
   doubleSided?: boolean;
   /** Persisted line-item intent; controlled by the order line editor. */
@@ -153,7 +153,7 @@ export function LineItemAttachmentsPanel({
   onTemporaryOrderAttachmentRemove,
   onTemporaryOrderAttachmentUpdate,
   onTemporaryOrderArtworkSetUpdate,
-  onSavedAttachmentRemoved,
+  onSavedOrderArtworkEdit,
   doubleSided = false,
   useSameArtworkBothSides: controlledUseSameArtworkBothSides,
   onUseSameArtworkBothSidesChange,
@@ -185,6 +185,8 @@ export function LineItemAttachmentsPanel({
   const [artworkRoleDrafts, setArtworkRoleDrafts] = useState<Record<string, 'artwork' | 'reference'>>({});
   const [artworkRoleStatuses, setArtworkRoleStatuses] = useState<Record<string, 'saving' | 'saved' | 'failed'>>({});
   const artworkRolePendingRef = useRef(new Set<string>());
+  const artworkWritePending = useRef(false);
+  const [artworkWrite, setArtworkWrite] = useState<"assigning" | "removing" | null>(null);
   // Store ensured IDs to use during upload (props may not have updated yet)
   const ensuredIdsRef = useRef<{ quoteId: string | null; lineItemId: string | null }>({
     quoteId: null,
@@ -348,15 +350,22 @@ export function LineItemAttachmentsPanel({
   }, [controlledUseSameArtworkBothSides, doubleSided, sharedArtwork?.id]);
 
   const assignArtworkSide = async (fileId: string, side: 'front' | 'back' | 'both') => {
-    if (!orderId || !lineItemId || !filesApiPath) return false;
+    if (!orderId || !lineItemId || !filesApiPath || artworkWritePending.current) return false;
+    artworkWritePending.current = true;
+    setArtworkWrite("assigning");
     try {
-      await assignOrderLineItemArtworkSide({ orderId, lineItemId, fileId, side });
+      const savedLine = await assignOrderLineItemArtworkSide({ orderId, lineItemId, fileId, side });
       await queryClient.invalidateQueries({ queryKey: [filesApiPath] });
+      setUncontrolledUseSameArtworkBothSides(side === "both");
+      onSavedOrderArtworkEdit?.(lineItemId, side === "both", savedLine);
       toast({ title: 'Artwork side assigned', description: side === 'both' ? 'The same artwork is assigned to Front and Back.' : `Artwork assigned to ${side}.` });
       return true;
     } catch (error: any) {
       toast({ title: 'Artwork assignment failed', description: error?.message || 'Please try again.', variant: 'destructive' });
       return false;
+    } finally {
+      artworkWritePending.current = false;
+      setArtworkWrite(null);
     }
   };
 
@@ -768,17 +777,19 @@ export function LineItemAttachmentsPanel({
 
   // Handle file deletion
   const handleDeleteFile = async (file: LineItemAttachment) => {
-    if (!filesApiPath) return;
+    if (!filesApiPath || artworkWritePending.current) return;
 
+    artworkWritePending.current = true;
+    setArtworkWrite("removing");
     try {
       let deleteUrl: string | null = `${filesApiPath}/${file.id}`;
+      const targetLineItemId = lineItemId ?? ensuredIdsRef.current.lineItemId;
 
       // Order line-item surfaces must always delete through the line-item endpoint.
       // That backend route correctly handles both:
       // - DB-backed order_attachments rows for this line item
       // - asset-link rows for this line item
       if (parentType === 'order') {
-        const targetLineItemId = lineItemId ?? ensuredIdsRef.current.lineItemId;
         if (!orderId || !targetLineItemId) return;
         deleteUrl = `/api/orders/${orderId}/line-items/${targetLineItemId}/files/${file.id}`;
       }
@@ -800,9 +811,13 @@ export function LineItemAttachmentsPanel({
         return prev.filter((x) => x.id !== file.id);
       });
 
-      onSavedAttachmentRemoved?.({ id: file.id, fileRecordId: file.fileRecordId ?? null, side: file.side ?? null });
-
+      const result = await response.json().catch(() => null);
       await queryClient.invalidateQueries({ queryKey: [filesApiPath], exact: true });
+      if (parentType === "order" && targetLineItemId) {
+        const same = file.side !== "both" && useSameArtworkBothSides;
+        setUncontrolledUseSameArtworkBothSides(same);
+        onSavedOrderArtworkEdit?.(targetLineItemId, same, result?.savedLine);
+      }
 
       toast({
         title: "File Removed",
@@ -813,6 +828,9 @@ export function LineItemAttachmentsPanel({
         description: error.message,
         variant: "destructive",
       });
+    } finally {
+      artworkWritePending.current = false;
+      setArtworkWrite(null);
     }
   };
 
@@ -1277,17 +1295,24 @@ export function LineItemAttachmentsPanel({
               </div>
             </details>
           )}
+          {artworkWrite && <p role="status" className="text-xs text-muted-foreground">
+            {artworkWrite === "assigning" ? "Saving artwork assignment…" : "Removing artwork…"}
+          </p>}
           {parentType === 'order' && doubleSided && orderId && artworkAttachments.length > 0 && (
             <div className="mt-2 rounded-md border border-violet-400/30 bg-violet-400/5 p-2.5 space-y-2" data-testid="order-double-sided-artwork-assignment">
               <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
                 <Checkbox
                   checked={useSameArtworkBothSides}
+                  disabled={Boolean(artworkWrite)}
                   onCheckedChange={(checked) => {
                     const next = checked === true;
+                    const target = next ? frontArtwork ?? (artworkAttachments.length === 1 ? artworkAttachments[0] : null) : sharedArtwork;
+                    if (target) {
+                      void assignArtworkSide(target.id, next ? 'both' : 'front');
+                      return;
+                    }
                     setUncontrolledUseSameArtworkBothSides(next);
                     onUseSameArtworkBothSidesChange?.(next);
-                    if (!next && sharedArtwork) void assignArtworkSide(sharedArtwork.id, 'front');
-                    if (next && artworkAttachments.length > 1 && frontArtwork) void assignArtworkSide(frontArtwork.id, 'both');
                   }}
                   data-testid="order-use-same-artwork-both-sides"
                 />
@@ -1298,6 +1323,7 @@ export function LineItemAttachmentsPanel({
                   Front artwork
                   <select
                     className="mt-1 h-8 w-full rounded-md border bg-background px-2 text-xs text-foreground"
+                    disabled={Boolean(artworkWrite)}
                     value={(useSameArtworkBothSides ? (sharedArtwork ?? frontArtwork) : frontArtwork)?.id ?? ''}
                     onChange={(event) => event.target.value && void assignArtworkSide(event.target.value, useSameArtworkBothSides ? 'both' : 'front')}
                     data-testid="order-front-artwork-select"
@@ -1311,6 +1337,7 @@ export function LineItemAttachmentsPanel({
                     Back artwork
                     <select
                       className="mt-1 h-8 w-full rounded-md border bg-background px-2 text-xs text-foreground"
+                      disabled={Boolean(artworkWrite)}
                       value={backArtwork?.id ?? ''}
                       onChange={(event) => event.target.value && void assignArtworkSide(event.target.value, 'back')}
                       data-testid="order-back-artwork-select"
@@ -1735,6 +1762,7 @@ export function LineItemAttachmentsPanel({
                           size="sm"
                           className="h-6 w-6 p-0 text-destructive hover:text-destructive"
                           aria-label={`Remove saved artwork ${fileName}`}
+                          disabled={Boolean(artworkWrite)}
                           onPointerDownCapture={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();

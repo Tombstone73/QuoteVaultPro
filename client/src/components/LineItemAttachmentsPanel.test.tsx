@@ -817,9 +817,11 @@ describe("LineItemAttachmentsPanel artwork controls", () => {
       side: "both",
     }]);
     client.setQueryData(["/api/system/status"], { thumbnailsEnabled: true });
+    const savedLine = {lineItemId:"line-1",previousUpdatedAt:"2026-07-20T00:00:00.000Z",updatedAt:"2026-07-21T00:00:00.000Z",
+      artworkSideAssignment:{useSameArtworkBothSides:false}};
     const fetchMock = jest.fn(async (_url: unknown, init?: RequestInit) => ({
       ok: true,
-      json: async () => init?.method === "DELETE" ? { success: true } : { data: [], assets: [] },
+      json: async () => init?.method === "DELETE" ? { success: true, savedLine } : { data: [], assets: [] },
     })) as unknown as typeof fetch;
     const previousFetch = globalThis.fetch;
     globalThis.fetch = fetchMock;
@@ -837,7 +839,7 @@ describe("LineItemAttachmentsPanel artwork controls", () => {
             orderId="order-1"
             lineItemId="line-1"
             defaultExpanded
-            onSavedAttachmentRemoved={removed}
+            onSavedOrderArtworkEdit={removed}
           />
         </QueryClientProvider>,
       ));
@@ -846,7 +848,7 @@ describe("LineItemAttachmentsPanel artwork controls", () => {
       await act(async () => removeButton.click());
 
       expect(fetchMock).toHaveBeenCalledWith(`${filesPath}/saved-1`, expect.objectContaining({ method: "DELETE" }));
-      expect(removed).toHaveBeenCalledWith({ id: "saved-1", fileRecordId: "record-1", side: "both" });
+      expect(removed).toHaveBeenCalledWith("line-1", false, savedLine);
       expect(host.querySelector("[data-testid='line-item-artwork-count']")).toBeNull();
     } finally {
       await act(async () => root.unmount());

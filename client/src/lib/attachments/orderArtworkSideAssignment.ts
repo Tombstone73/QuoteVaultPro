@@ -1,3 +1,5 @@
+import type { SavedOrderArtworkLine } from "@shared/artworkSideAssignment";
+
 export type OrderArtworkSide = "front" | "back" | "both";
 
 export async function assignOrderLineItemArtworkSide(input: {
@@ -6,7 +8,7 @@ export async function assignOrderLineItemArtworkSide(input: {
   fileId: string;
   side: OrderArtworkSide;
   fetchImpl?: typeof fetch;
-}): Promise<unknown> {
+}): Promise<SavedOrderArtworkLine | undefined> {
   const fetchImpl = input.fetchImpl ?? fetch;
   const response = await fetchImpl(
     `/api/orders/${encodeURIComponent(input.orderId)}/line-items/${encodeURIComponent(input.lineItemId)}/files/${encodeURIComponent(input.fileId)}/artwork-side`,
@@ -21,5 +23,5 @@ export async function assignOrderLineItemArtworkSide(input: {
   if (!response.ok) {
     throw new Error(payload?.error || "Could not update artwork side");
   }
-  return payload?.data;
+  return payload?.savedLine;
 }
