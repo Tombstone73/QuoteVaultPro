@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { pbv2TreeVersions, products } from "@shared/schema";
-import { visibilityRuleSchema, type VisibilityRule } from "@shared/optionTreeV2";
+import { visibilityRuleSchema, type PricingImpact, type VisibilityRule } from "@shared/optionTreeV2";
+import { basePercentageImpact, choicePercentageRoundingModes, readRoundedUnitPercentage } from "@shared/pbv2/choiceBasePercentage";
 import { sanitizePbv2PricingMatrix } from "@shared/pbv2/pricingMatrixSanitizer";
 import { DEFAULT_VALIDATE_OPTS, validateTreeForPublish } from "@shared/pbv2/validator";
 import { normalizePbv2ChoiceConsumptionMaterialAuthority } from "@shared/pbv2/materialAuthority";
@@ -34,6 +35,10 @@ export const pbv2OptionConfigurationMutationSchema = z.discriminatedUnion("kind"
    * pricing model; callers cannot choose a PBV2 override mode or node shape. */
   z.object({ kind: z.literal("add_priced_choice"), input: referenceSchema, label: referenceSchema, priceCents: z.number().int().positive(), basis: z.literal("per_square_foot") }).strict(),
   z.object({ kind: z.literal("update_choice_selling_rate"), input: referenceSchema, choice: referenceSchema, priceCents: z.number().int().positive().safe(), basis: z.literal("per_square_foot") }).strict(),
+  z.object({ kind: z.literal("set_choice_base_percentage"), input: referenceSchema, choice: referenceSchema,
+    percent: z.number().min(-100).max(100).multipleOf(0.01),
+    rounding: z.enum(choicePercentageRoundingModes),
+  }).strict(),
   z.object({ kind: z.literal("update_choice"), input: referenceSchema, choice: referenceSchema, changes: choiceChangesSchema }).strict(),
   z.object({ kind: z.literal("reorder_groups"), orderedGroups: z.array(referenceSchema).min(1).max(100) }).strict(),
   z.object({ kind: z.literal("reorder_choices"), input: referenceSchema, orderedValues: z.array(referenceSchema).min(1).max(100) }).strict(),
@@ -234,6 +239,34 @@ export function applyPbv2OptionConfigurationMutations(treeValue: unknown, rawMut
         delete priced.pricingImpact;
       }
       if (count) change(changes, label + " separate charges", "configured", "cleared");
+      continue;
+    }
+    if (mutation.kind === "set_choice_base_percentage") {
+      const choice = uniqueChoice(input, mutation.choice);
+      const impacts: PricingImpact[] = Array.isArray(choice.pricingImpact) ? choice.pricingImpact : [];
+      const matches = impacts.flatMap((impact, index) => {
+        const rounded = readRoundedUnitPercentage(impact);
+        if (rounded !== null) return [{ index, percent: rounded, unitUp: true }];
+        if (impact.mode === "addPercent" && (impact.basis ?? "base") === "base") {
+          return [{ index, percent: impact.percent, unitUp: false }];
+        }
+        return [];
+      });
+      const [existing] = matches;
+      if (matches.length > 1 || (existing && impacts[existing.index].applyWhen)) {
+        throw new CanonicalPbv2OptionConfigurationError("PBV2_CONFIGURATION_INVALID",
+          "This choice has multiple or conditional base percentage adjustments. Resolve them in the Product Builder before replacing the adjustment.");
+      }
+      const describe = (percent: number, unitUp: boolean) => unitUp
+        ? `${percent}% of base price · round the adjusted price up to the cent per piece`
+        : `${percent}% of base price · round the extended adjustment to cents`;
+      const replacement = basePercentageImpact(mutation.percent, mutation.rounding);
+      if (existing) impacts[existing.index] = { ...replacement, label: impacts[existing.index].label };
+      else impacts.push(replacement);
+      choice.pricingImpact = impacts;
+      change(changes, `${label} → ${choice.label ?? choice.value}`,
+        existing && describe(existing.percent, existing.unitUp),
+        describe(mutation.percent, mutation.rounding === "unit_cent_up"));
       continue;
     }
     if (mutation.kind === "update_choice_selling_rate") {

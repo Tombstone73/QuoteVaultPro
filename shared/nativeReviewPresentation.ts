@@ -53,6 +53,7 @@ export function presentNativeReview(operation: string, snapshot: unknown): Nativ
       const size=item.width!=null&&item.height!=null ? text(item.width)+' × '+text(item.height)+' in · ' : '';
       lines.push({name:text(item.label),fields:[
         row('Configuration',size+'Qty '+text(item.quantity)+(inputs.length?' · '+inputs.join(', '):'')),
+        row('Calculator unit price',amount(Number(item.totalCents)/100/Number(item.quantity))),
         row('Calculator total',amount(Number(item.totalCents)/100)),
       ]});
     }
