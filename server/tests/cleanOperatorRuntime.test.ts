@@ -51,6 +51,55 @@ test.each(["responses", "chat"])("%s clean configured transport exposes only the
   } finally { wire.mockRestore(); }
 });
 
+test("cutoff recovery preserves authorized business evidence ahead of discovery and drops unfinished or protected calls", async () => {
+  const { CleanAssistantOperatorRuntime } = await import("../services/assistant/cleanOperatorRuntime");
+  const { CleanAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+  const calls = [
+    { type: "function_call", status: "completed", call_id: "completed-read", name: "ph_0_application_dispatch",
+      arguments: JSON.stringify(call.arguments) },
+    { type: "function_call", status: "incomplete", call_id: "partial-write", name: "ph_0_application_dispatch",
+      arguments: '{"operation":"fixture.prepare","arguments":' },
+    { type: "function_call", status: "completed", call_id: "discarded-write", name: "ph_0_application_dispatch",
+      arguments: JSON.stringify({ operation: "fixture.prepare", arguments: {} }) },
+  ];
+  const wire = jest.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: calls }))
+    .mockResolvedValueOnce(Response.json({ status: "completed", output: [{ type: "output_text", text: "The $0.22 discrepancy is unresolved." }] }));
+  try {
+    const provider = new CleanAssistantOperatorDecisionProvider("fixture", undefined, { resolveProvider: async () => ({
+      enabled: true, apiKey: "fixture", provider: "openai_compatible", endpoint: "https://api.deepseek.com", model: "deepseek-flash",
+    }) } as any);
+    const initialCalls = [
+      { toolName: name, arguments: { operation: "fixture.confirmation", arguments: {} } },
+      ...Array.from({ length: 3 }, (_, index) => ({ toolName: "application.discover", arguments: { offset: index * 20 } })),
+    ];
+    const execute = jest.fn<AssistantOperatorToolExecutor["execute"]>().mockImplementation(async ({ toolName, arguments: args }) => {
+      if (toolName === "application.discover") {
+        return { toolName, status: "succeeded", result: { status: "succeeded", data: { schemaPage: "s".repeat(30_000) } } };
+      }
+      const operation = String(args.operation);
+      const data = operation === "fixture.confirmation"
+        ? { discrepancyCents: 22, evidence: "document".repeat(2_000) } : { retainedMaterial: true };
+      return { toolName: operation, status: "succeeded", result: { status: "succeeded", data } };
+    });
+    const initialCatalog = async () => [
+      { id: "fixture.read", kind: "read" as const, description: "Read the existing material", input: "" },
+      { id: "fixture.prepare", kind: "preparation" as const, description: "Prepare a protected update", input: "" },
+    ];
+    const result = await new CleanAssistantOperatorRuntime(provider, { catalog, execute, initialCatalog }).run({ ...input, initialCalls });
+    expect(result).toMatchObject({ status: "completed", response: "The $0.22 discrepancy is unresolved." });
+    expect(execute).toHaveBeenCalledTimes(5);
+    expect(execute.mock.calls.at(-1)?.[0].arguments).toEqual(call.arguments);
+    const body = JSON.parse(String(wire.mock.calls[1][1]?.body));
+    const message = JSON.parse(body.input.find((item: { role?: string }) => item.role === "user").content);
+    expect(message.outputRecovery).toContain("Keep completed observations");
+    expect(message.observations[0].result.discrepancyCents).toBe(22);
+    expect(message.activeAttachmentIds).toEqual(["current-file"]);
+    expect(body.input.some((item: { call_id?: string }) => item.call_id === "completed-read")).toBe(true);
+    expect(JSON.stringify(body.input)).not.toMatch(/partial-write|discarded-write/);
+  } finally { wire.mockRestore(); }
+});
+
 test("stops a batch at the first server-issued review without returning its payload to the model", async () => {
   const { CleanAssistantOperatorRuntime } = await import("../services/assistant/cleanOperatorRuntime");
   const decide = jest.fn(async () => ({ kind: "call_tools", calls: [call, call] }));

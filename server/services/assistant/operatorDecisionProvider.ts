@@ -88,14 +88,25 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       if (JSON.stringify(this.responseContinuation).length > 64_000) this.resetTranscript();
     }
     const user = () => {
-      // Prefer the newest observations if a fresh provider decision must be rebuilt.
+      // After a transcript reset, discovery and inspection can be reacquired.
+      // Keep actual reads and validation results ahead of navigation metadata.
       let remaining = 64_000;
-      const payloads = observations.slice().reverse().map(observation => {
-        if (nativeFunctions && this.transportedObservations.has(observation)) return { evidenceLocation: "function_call_output" };
+      const payloads: Array<{ result: unknown } | { evidenceLocation: string }> = [];
+      const newest = Array.from(observations.keys()).reverse();
+      const isNavigation = (index: number) => {
+        const name = observations[index].toolName;
+        return name === "application.discover" || name === "application.inspect";
+      };
+      for (const index of [...newest.filter(index => !isNavigation(index)), ...newest.filter(isNavigation)]) {
+        const observation = observations[index];
+        if (nativeFunctions && this.transportedObservations.has(observation)) {
+          payloads[index] = { evidenceLocation: "function_call_output" };
+          continue;
+        }
         const result = providerEvidence(observation.result?.data, remaining);
         remaining -= JSON.stringify(result).length;
-        return { result };
-      }).reverse();
+        payloads[index] = { result };
+      }
       const trustedObservations = (input.trustedObservations ?? []).slice(-12).reverse().map(({ toolName, capturedAt, warning, data }) => {
         const evidence = providerEvidence(data, remaining);
         remaining -= JSON.stringify(evidence).length;
@@ -120,7 +131,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       step: input.step,
       remainingSteps: input.remainingSteps,
       finalSynthesis: Boolean(input.finalSynthesis),
-      ...(this.recoveredOutput && {outputRecovery:"The previous provider response reached its output limit. Keep completed observations. Continue the remaining work with compact tool arguments, or report verified results and the remaining checks. Do not repeat successful tests or any saved review."}),
+      ...(this.recoveredOutput && {outputRecovery:"The previous provider response reached its output limit. Keep completed observations. Continue the remaining work with only necessary tool calls and compact arguments. If the requested output is too long, give a short answer with verified results, discrepancies, and what remains unfinished. Do not repeat the oversized output, successful tests, or any saved review."}),
       tools: nativeFunctions ? undefined : input.toolCatalog,
       observations: observations.map((observation, i) => ({ toolName: observation.toolName, status: observation.status, ...payloads[i], warning: observation.warning ?? null, failureCategory: observation.failureCategory ?? null, failureCode: observation.failureCode ?? null, failingStep: observation.failingStep ?? null, validationSchema: observation.validationSchema ?? null, validationIssuePaths: observation.validationIssuePaths ?? [], validationIssueCodes: observation.validationIssueCodes ?? [], inputIssues: this.transportedObservations.has(observation) ? undefined : observation.inputIssues, operationType: observation.operationType ?? null })),
       });

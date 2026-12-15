@@ -258,7 +258,9 @@ test('initial native catalog supports direct dispatch and optional discovery and
       return {kind:'call_tools',calls:[{toolName:'application.discover',arguments:{query:operation}}]};
     }
     if(input.step===3) {
-      expect(input.observations.at(-1)?.result?.data).toMatchObject({operations:[{name:operation}]});
+      const result = input.observations.at(-1)?.result?.data as { operations: Record<string, unknown>[] };
+      expect(result).toMatchObject({operations:[{name:operation,input:'label:string'}]});
+      expect(result.operations[0]).not.toHaveProperty('inputSchema');
       return {kind:'call_tools',calls:[{toolName:'application.inspect',arguments:{operation}}]};
     }
     expect(input.observations.at(-1)?.result?.data).toMatchObject({name:operation,inputSchema:{required:['label']}});
@@ -569,7 +571,7 @@ test('ordinary chat discovers ranked order schemas and reopens a scoped answer f
   const toolCall = (toolName:string,args:Record<string,unknown>) => ({kind:'call_tools' as const,calls:[{toolName,arguments:args}]});
   decide = async ({observations})=>{
     switch(observations.length) {
-      case 0: return toolCall('application.discover',{query:'work value',limit:5});
+      case 0: return toolCall('application.discover',{query:'work value',limit:5,includeSchemas:true});
       case 1:
         expect(observations[0].result?.data).toMatchObject({operations:expect.arrayContaining([expect.objectContaining({name:'reports.dashboard.work_value',inputSchema:expect.objectContaining({properties:expect.objectContaining({sortBy:expect.objectContaining({const:'value_desc'}),limit:expect.objectContaining({type:'integer'})})})})])});
         return dispatch('reports.dashboard.work_value',ranking);

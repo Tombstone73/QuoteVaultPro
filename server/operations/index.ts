@@ -304,11 +304,15 @@ export class StaffOperationRegistry {
     });
   }
 
-  async discoverPage(actor: StaffOperationActor, options: { query?: string; ids?: readonly string[]; offset?: number; limit?: number }) {
+  async discoverPage(actor: StaffOperationActor, options: { query?: string; ids?: readonly string[]; offset?: number; limit?: number; compact?: boolean }) {
     const visible = await this.authorizedCatalog(actor, options.ids, options.query);
     const offset = options.offset ?? 0;
     const page = visible.slice(offset, options.limit === undefined ? undefined : offset + options.limit);
-    return { total: visible.length, page: page.map(entry => ({...entry, inputSchema: operationInputSchema(this.operations.get(entry.id)!, actor)})) };
+    return { total: visible.length, page: page.map(entry => {
+      const schema = operationInputSchema(this.operations.get(entry.id)!, actor);
+      return options.compact ? { ...entry, input: compactInput(schema as Record<string, unknown>) }
+        : { ...entry, inputSchema: schema };
+    }) };
   }
 
   private async authorizedCatalog(actor: StaffOperationActor, ids?: readonly string[], query = '') {
