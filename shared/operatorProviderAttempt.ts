@@ -10,6 +10,7 @@ export const operatorProviderAttemptSchema = z.object({
   continuationCount: count, maxOutputTokens: count, timeoutMs: z.number().finite().positive(), elapsedMs: count,
   httpStatus: z.number().int().min(100).max(599).nullable(),
   inputTokens: count.optional(), outputTokens: count.optional(), reasoningTokens: count.optional(),
+  recoveredReadCalls: count.optional(), discardedToolCalls: count.optional(), incompleteToolCalls: count.optional(),
   responseStatus: responseStatus.nullable(), outputItemStatuses: z.array(responseStatus).max(32).optional(),
   reason: z.enum(["max_output_tokens", "content_filter", "stop", "length", "tool_calls", "function_call", "unknown"]).nullable(),
   outputItemTypes: z.array(z.enum(["message", "output_text", "reasoning", "function_call", "web_search_call", "function", "unknown"])).max(32),
