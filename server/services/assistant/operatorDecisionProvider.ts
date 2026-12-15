@@ -87,6 +87,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       // Drop a whole transcript, never one half of a function-call/output pair.
       if (JSON.stringify(this.responseContinuation).length > 64_000) this.resetTranscript();
     }
+    let summarizeCutoff = false;
     const user = () => {
       // After a transcript reset, discovery and inspection can be reacquired.
       // Keep actual reads and validation results ahead of navigation metadata.
@@ -116,7 +117,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       goal: input.goal,
       ...(input.shopInstructions?.length && {shopInstructions: input.shopInstructions}),
       ...(input.readOnly && {turnScope:'Inspect the selected attachment. Report only substantiated content and specific reading limits. Use an authorized page view if extraction misses content and vision is available. Finish the inspection without preparing a transaction, assigning accounting defaults, or asking transaction questions. An unreadable or absent amount is not zero.'}),
-      ...(input.step === 1 && {nativeOperations:input.operationCatalog ?? []}),
+      ...(input.step === 1 && !summarizeCutoff && {nativeOperations:input.operationCatalog ?? []}),
       ...(input.priorReplyUnavailable && {priorReplyUnavailable:true}),
       activeAttachmentIds: input.activeAttachmentIds ?? [],
       ...(!capabilities.vision && input.activeAttachmentIds?.length && {
@@ -130,7 +131,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       ...(!capabilities.vision && input.currentImages?.length ? { currentImageNote: mediaUnavailable } : {}),
       step: input.step,
       remainingSteps: input.remainingSteps,
-      finalSynthesis: Boolean(input.finalSynthesis),
+      finalSynthesis: Boolean(input.finalSynthesis || summarizeCutoff),
       ...(this.recoveredOutput && {outputRecovery:"The previous provider response reached its output limit. Keep completed observations. Continue the remaining work with only necessary tool calls and compact arguments. If the requested output is too long, give a short answer with verified results, discrepancies, and what remains unfinished. Do not repeat the oversized output, successful tests, or any saved review."}),
       tools: nativeFunctions ? undefined : input.toolCatalog,
       observations: observations.map((observation, i) => ({ toolName: observation.toolName, status: observation.status, ...payloads[i], warning: observation.warning ?? null, failureCategory: observation.failureCategory ?? null, failureCode: observation.failureCode ?? null, failingStep: observation.failingStep ?? null, validationSchema: observation.validationSchema ?? null, validationIssuePaths: observation.validationIssuePaths ?? [], validationIssueCodes: observation.validationIssueCodes ?? [], inputIssues: this.transportedObservations.has(observation) ? undefined : observation.inputIssues, operationType: observation.operationType ?? null })),
@@ -142,8 +143,9 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
         return this.provider.generateOperatorDecision!({
         signal: input.signal,
         orgId: this.organizationId, feature: "assistant", promptVersion: "ai-operator-clean-v1", timeoutUseCase: "assistant_operator_decision", timeoutMs: operatorTimeoutMs,
-        providerConfig: config, system, user: user(), conversationMessages, currentImages, toolCatalog: input.finalSynthesis ? [] : input.toolCatalog, responseContinuation: this.responseContinuation,
-        allowClarification: !input.finalSynthesis && !input.readOnly,
+        providerConfig: config, system: summarizeCutoff ? `${system}\nThis is an answer-only recovery from a truncated final answer. In at most 150 words, give useful verified findings, any discrepancies, and what remains incomplete. A request for a long or exhaustive output is superseded in this recovery. Do not restart the task or claim incomplete work succeeded.` : system,
+        user: user(), conversationMessages, currentImages, toolCatalog: input.finalSynthesis || summarizeCutoff ? [] : input.toolCatalog, responseContinuation: this.responseContinuation,
+        allowClarification: !input.finalSynthesis && !summarizeCutoff && !input.readOnly,
         operatorRequestSequence: ++this.responseRequestSequence,
         repairAttempt,
         completedReadOperationIds: !this.recoveredOutput && !input.finalSynthesis ? input.readOperationIds : undefined,
@@ -169,11 +171,16 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
         // transcript too. Repeating the same continuation repeats that failure;
         // rebuild from PH-owned observations without re-running any operation.
         this.resetTranscript();
-        if (recoverOutput) this.recoveredOutput = true;
+        if (recoverOutput) {
+          this.recoveredOutput = true;
+          // Responses identify an interrupted answer separately from an interrupted tool call.
+          summarizeCutoff = error.responseMetadata?.messageOutputTextPresent === true && error.responseMetadata.functionCallItemCount === 0;
+        }
         console.warn("[AI_OPERATOR_TRACE]", {
           stage: recoverOutput ? "provider_output_recovery_started" : "provider_protocol_recovery_started",
           taskId: input.taskId,
           requestSequence: this.responseRequestSequence,
+          ...(recoverOutput && { summarizeCutoff }),
         });
         try {
           response = await generateDecision(true);
@@ -191,9 +198,9 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
       const decision = parseDecision(response.rawText)
         ?? (!this.pendingFunctionCalls.length ? ordinaryOperatorResponse(response.rawText) : null);
       const nativeDecisionValid = decision?.kind === "call_tools"
-        ? !input.finalSynthesis && decision.calls.length === this.pendingFunctionCalls.length && decision.calls.every((call, i) =>
+        ? !input.finalSynthesis && !summarizeCutoff && decision.calls.length === this.pendingFunctionCalls.length && decision.calls.every((call, i) =>
           this.pendingFunctionCalls[i]?.toolName === call.toolName && input.toolCatalog.some(tool => tool.name === call.toolName))
-        : !this.pendingFunctionCalls.length && (decision?.kind === "complete" || (decision?.kind === "ask_user" && response.operatorClarification === true && !input.finalSynthesis && !input.readOnly));
+        : !this.pendingFunctionCalls.length && (decision?.kind === "complete" || (decision?.kind === "ask_user" && response.operatorClarification === true && !input.finalSynthesis && !summarizeCutoff && !input.readOnly));
       if (!decision || !nativeDecisionValid) {
         input.onTerminalFailure?.({ kind: "invalid_operator_decision", responseState: "contract_failed" });
         this.resetTranscript();
