@@ -100,6 +100,32 @@ test("cutoff recovery preserves authorized business evidence ahead of discovery 
   } finally { wire.mockRestore(); }
 });
 
+test("prose cutoff switches once to an evidence-only answer without redispatching reads", async () => {
+  const { CleanAssistantOperatorRuntime } = await import("../services/assistant/cleanOperatorRuntime");
+  const { CleanAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+  const wire = jest.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ status: "incomplete", incomplete_details: { reason: "max_output_tokens" },
+      output: [{ type: "message", status: "incomplete", content: [{ type: "output_text", text: "Repeated export row" }] }] }))
+    .mockResolvedValueOnce(Response.json({ status: "completed", output: [{ type: "output_text", text: "Verified the $0.22 discrepancy. The full export is incomplete." }] }));
+  try {
+    const provider = new CleanAssistantOperatorDecisionProvider("fixture", undefined, { resolveProvider: async () => ({
+      enabled: true, apiKey: "fixture", provider: "openai_compatible", endpoint: "https://api.deepseek.com", model: "deepseek-flash",
+    }) } as any);
+    const execute = jest.fn<AssistantOperatorToolExecutor["execute"]>().mockResolvedValue({
+      toolName: "fixture.read", status: "succeeded", result: { status: "succeeded", data: { discrepancyCents: 22 } },
+    });
+    const result = await new CleanAssistantOperatorRuntime(provider, { catalog, execute }).run({ ...input, initialCalls: [call] });
+    expect(result).toMatchObject({ status: "completed", response: "Verified the $0.22 discrepancy. The full export is incomplete." });
+    expect(wire).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenCalledTimes(1);
+    const recovery = JSON.parse(String(wire.mock.calls[1][1]?.body));
+    expect(recovery.tools).toBeUndefined();
+    expect(recovery.input[0].content).toContain("answer-only recovery");
+    expect(JSON.stringify(recovery.input)).toContain("discrepancyCents");
+    expect(JSON.stringify(recovery.input)).not.toContain("Repeated export row");
+  } finally { wire.mockRestore(); }
+});
+
 test("stops a batch at the first server-issued review without returning its payload to the model", async () => {
   const { CleanAssistantOperatorRuntime } = await import("../services/assistant/cleanOperatorRuntime");
   const decide = jest.fn(async () => ({ kind: "call_tools", calls: [call, call] }));
