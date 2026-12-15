@@ -515,7 +515,15 @@ test('a tested review can start from a saved draft without activating the produc
     organizationId, productId: product.id, status: 'DRAFT', schemaVersion: 2,
     treeJson: originalVinylConfiguration(material.id), createdByUserId: userId,
   }).returning();
-  const input = vinylChange(product.id, source.id);
+  const candidate = vinylChange(product.id, source.id);
+  // The provider can send these named selections in any key order. PostgreSQL
+  // JSONB normalizes that order between saving a proposal and preparing GO.
+  const input = {
+    ...candidate,
+    pricingChecks: candidate.pricingChecks.map(check => ({
+      ...check, selections: Object.fromEntries(Object.entries(check.selections ?? {}).reverse()),
+    })),
+  };
   const operation = 'products.edit_draft_configuration';
   const drafts = () => db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId, product.id));
   await expect(registry.preview(operation, actor, { ...input, sourceTreeVersionId: randomUUID() }))
