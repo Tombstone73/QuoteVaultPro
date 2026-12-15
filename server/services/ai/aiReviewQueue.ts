@@ -1,4 +1,5 @@
 import { aiReviewService } from "./aiReviewService";
+import { wakeStaffRecovery } from '../staffRecoveryWorkers';
 
 interface QueueItem {
   orgId: string;
@@ -26,6 +27,7 @@ class AiReviewQueue {
         try {
           await aiReviewService.processReview(item);
         } catch (error) {
+          wakeStaffRecovery('SUPPORT_QUEUE_RECOVERY', Date.now() + 60_000);
           console.error("[AiReviewQueue] Review processing failed:", {
             orgId: item.orgId,
             reviewId: item.reviewId,

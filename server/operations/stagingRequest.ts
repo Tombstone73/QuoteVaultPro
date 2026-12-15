@@ -4,6 +4,7 @@ import {z} from 'zod';
 import {artifactStageSubmissions as jobs,auditLogs,organizationAiSettings} from '@shared/schema';
 import {db} from '../db';
 import {afterOperationalCommit} from '../services/operationalDependencyEvents';
+import {wakeStaffRecovery} from '../services/staffRecoveryWorkers';
 import {readNativeReview} from '../services/assistant/execution/nativeOperationReview';
 import {hasCurrentStaffMembership} from './currentStaffMembership';
 import {defineStaffRead,StaffOperationError,type StaffOperationActor,type StaffOperationTransaction} from './index';
@@ -17,8 +18,18 @@ export async function queueStage(tx:StaffOperationTransaction,a:StaffOperationAc
   if(!review||review.operation!==operation||review.version!=='1'||review.revision!==revision||!a.organizationRole)throw denied();
   await tx.insert(jobs).values({id:review.planId,organizationId:a.organizationId,actorUserId:a.userId,actorRole:a.organizationRole,operation,operationVersion:review.version,targetId:target,sourceRefs:refs,reviewedRevision:revision});
   await tx.insert(auditLogs).values({id:review.planId,organizationId:a.organizationId,userId:a.userId,actionType:'CREATE',entityType:'native_artifact_stage_request',entityId:target,description:'Requested private artifact preparation',newValues:{operation,target,revision}});
-  // Only a latency optimization. The startup/periodic worker needs only the committed row.
-  if(process.env.ARTIFACT_STAGE_INLINE!=='false')afterOperationalCommit(async()=>{await deliverStage(review.planId);});
+  afterOperationalCommit(async () => {
+    if (process.env.ARTIFACT_STAGE_INLINE === 'false') {
+      wakeStaffRecovery('ARTIFACT_STAGE_SUBMISSIONS');
+      return;
+    }
+    try {
+      await deliverStage(review.planId);
+    } catch (error) {
+      wakeStaffRecovery('ARTIFACT_STAGE_SUBMISSIONS', Date.now() + 60_000);
+      throw error;
+    }
+  });
   return {requestId:review.planId,status:'pending'};
 }
 
@@ -68,6 +79,7 @@ export async function deliverStage(id:string){
 export async function recoverQueuedStages(){
   const queued=await db.select({id:jobs.id}).from(jobs).where(eq(jobs.state,'queued')).orderBy(jobs.createdAt,jobs.id).limit(20);
   for(const row of queued)await deliverStage(row.id);
+  return { processed: queued.length, nextDueAt: queued.length === 20 ? new Date(Date.now() + 60_000) : null };
 }
 
 export const stageReceipt=defineStaffRead({id:'proofing.stagingResult',description:'Inspect your staging request. Claimed or uncertain attempts must not be resubmitted automatically.',input:z.object({requestId:z.string().uuid()}).strict(),transports:[{method:'GET',path:'/api/proofing/staging-requests/:requestId'}],available:()=>true,authorize:()=>{},async read(a,{requestId}){

@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, lt, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import { integer, jsonb, pgTable, primaryKey, text, timestamp, varchar } from 'drizzle-orm/pg-core';
 import { db } from '../../db';
 import { staffOrderCreateRequests } from '@shared/schema';
@@ -16,6 +16,9 @@ export const orderCreateEffects = pgTable('staff_order_create_effects', {
   result: jsonb('result').$type<OrderSaveRoutingLineResult[]>(), updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 }, t => [primaryKey({ columns: [t.organizationId, t.orderId, t.ordinal] })]);
 
+export const ORDER_EFFECT_RETRY_MS = 60_000;
+const RECOVERY_BATCH = 10;
+
 export type CreateScope = { organizationId: string; orderId: string; actorUserId: string };
 export function planOrderCreateEffects(lines: { id: string; uploads: CreateUpload[] }[], route: boolean, storageTarget: string | null): Effect[] {
   const effects: Effect[] = lines.map(line => ({ kind: 'order_saved', lineId: line.id }));
@@ -29,11 +32,29 @@ export async function enqueueOrderCreateEffects(tx: Tx, scope: CreateScope, effe
   if (effects.length) await tx.insert(orderCreateEffects).values(effects.map((effect, ordinal) => ({ ...scope, ordinal, effect })));
 }
 
-export async function recoverPendingOrderEffects(run: (scope: CreateScope) => Promise<void>) {
-  const rows = await db.select({organizationId:orderCreateEffects.organizationId,orderId:orderCreateEffects.orderId,actorUserId:orderCreateEffects.actorUserId})
-    .from(orderCreateEffects).where(and(inArray(orderCreateEffects.state,['pending','linked']),lt(orderCreateEffects.updatedAt,new Date(Date.now()-60000))))
-    .groupBy(orderCreateEffects.organizationId,orderCreateEffects.orderId,orderCreateEffects.actorUserId).orderBy(sql`min(${orderCreateEffects.updatedAt})`).limit(10);
-  for(const scope of rows) await run(scope);
+export async function recoverPendingOrderEffects(run: (scope: CreateScope) => Promise<Date | null | void>) {
+  const oldest = sql`min(${orderCreateEffects.updatedAt})`.mapWith(orderCreateEffects.updatedAt);
+  const rows = await db.select({
+    organizationId: orderCreateEffects.organizationId, orderId: orderCreateEffects.orderId,
+    actorUserId: orderCreateEffects.actorUserId, oldest,
+  }).from(orderCreateEffects).where(inArray(orderCreateEffects.state, ['pending', 'linked']))
+    .groupBy(orderCreateEffects.organizationId, orderCreateEffects.orderId, orderCreateEffects.actorUserId)
+    .orderBy(asc(oldest)).limit(RECOVERY_BATCH);
+  const now = Date.now();
+  let processed = 0;
+  let next = Number.POSITIVE_INFINITY;
+  for (const { oldest: updatedAt, ...scope } of rows) {
+    const due = updatedAt.getTime() + ORDER_EFFECT_RETRY_MS;
+    if (due > now) {
+      next = Math.min(next, due);
+      break; // This batch is ordered by oldest eligible effect.
+    }
+    const retryAt = await run(scope);
+    if (retryAt) next = Math.min(next, retryAt.getTime());
+    processed++;
+  }
+  if (processed === RECOVERY_BATCH) next = Math.min(next, now + ORDER_EFFECT_RETRY_MS);
+  return { processed, nextDueAt: Number.isFinite(next) ? new Date(next) : null };
 }
 
 type UploadHandler = {
@@ -53,6 +74,7 @@ export async function drainOrderCreateEffects(scope: CreateScope, actorName: str
     if (!rows.length) return null; // Pre-outbox receipt: do not invent a follow-up plan.
     const warnings: { lineItemIndex: number; uploadId: string; message: string }[] = [];
     let routingResult: OrderSaveRoutingLineResult[] | undefined, verified = true;
+    let retryAt: Date | null = null;
     for (const row of rows) {
       const step = row.effect, key = and(where, eq(orderCreateEffects.ordinal, row.ordinal));
       if (row.state === 'done') { if (step.kind === 'route') routingResult = row.result ?? []; continue; }
@@ -83,7 +105,11 @@ export async function drainOrderCreateEffects(scope: CreateScope, actorName: str
         }
       } catch {
         verified = false;
-        await db.update(orderCreateEffects).set({updatedAt:new Date()}).where(key);
+        const updatedAt = new Date();
+        const [checkpoint] = await db.update(orderCreateEffects).set({updatedAt}).where(key).returning({state: orderCreateEffects.state});
+        if (!retryAt && (checkpoint?.state === 'pending' || checkpoint?.state === 'linked')) {
+          retryAt = new Date(updatedAt.getTime() + ORDER_EFFECT_RETRY_MS);
+        }
         if (step.kind === 'upload') warnings.push({ lineItemIndex: step.lineIndex, uploadId: step.upload.uploadId,
           message: step.upload.chatSource ? 'Order saved. Review the chat artwork copy before taking further action.' : 'Order saved. Review the TEMP artwork promotion before taking further action.' });
         if (step.kind === 'route') routingResult = [{lineItemId:null, status:'failed', reason:'Order saved, but routing could not be verified.'} as unknown as OrderSaveRoutingLineResult];
@@ -91,6 +117,6 @@ export async function drainOrderCreateEffects(scope: CreateScope, actorName: str
     }
     verified &&= !routingResult?.some(line => line.status === 'blocked' || line.status === 'failed');
     if (verified) await lock.update(staffOrderCreateRequests).set({followUpVerified:true}).where(and(eq(staffOrderCreateRequests.organizationId,organizationId),eq(staffOrderCreateRequests.actorUserId,actorUserId),eq(staffOrderCreateRequests.orderId,orderId)));
-    return { warnings, routingResult, verified };
+    return { warnings, routingResult, verified, retryAt };
   });
 }

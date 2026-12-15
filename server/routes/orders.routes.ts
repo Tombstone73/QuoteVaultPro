@@ -250,7 +250,8 @@ import { commercialFields,orderCommercialHeaderOperation } from '../operations/o
 import { defineStaffProtected, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
 import { afterOperationalCommit } from '../services/operationalDependencyEvents';
 import { normalizeOrderSaveRoutingMode } from '@shared/orderSaveRouting';
-import { enqueueOrderCreateEffects, planOrderCreateEffects, drainOrderCreateEffects, recoverPendingOrderEffects, type CreateScope } from '../services/orders/orderCreateEffects';
+import { wakeStaffRecovery } from '../services/staffRecoveryWorkers';
+import { enqueueOrderCreateEffects, planOrderCreateEffects, drainOrderCreateEffects, recoverPendingOrderEffects, ORDER_EFFECT_RETRY_MS, type CreateScope } from '../services/orders/orderCreateEffects';
 import { readChatOrderArtwork, type ReviewedChatArtwork } from '../services/orders/chatOrderArtwork';
 import { canonicalOrderOperations } from "../services/orders/canonicalOrderOperations";
 import { loadOrderIdentifierPolicy, OrderIdentifierRequiredError, requireOrderIdentifiers } from '../services/orders/orderIntakePolicy';
@@ -2947,7 +2948,17 @@ export async function registerOrderRoutes(
                 if(!attachment) throw new Error('Attachment not found');await kickoffOrderPdfThumbnailProcessing({organizationId:scope.organizationId,attachment,logLabel:'DirectOrderPendingArtwork'});await createOriginalLineItemFileFromOrderAttachment({organizationId:scope.organizationId,orderId:saved.id,lineItemId:step.lineId,attachment,userId:scope.actorUserId});}
         });
     }
-    app.locals.recoverPendingOrderCreateEffects=()=>recoverPendingOrderEffects(async scope=>{await dispatchOrderEffects(scope);});
+    async function dispatchCommittedOrderEffects(scope: CreateScope) {
+        try {
+            const result = await dispatchOrderEffects(scope);
+            if (result?.retryAt) wakeStaffRecovery('ORDER_CREATE_EFFECTS', result.retryAt.getTime());
+            return result;
+        } catch (error) {
+            wakeStaffRecovery('ORDER_CREATE_EFFECTS', Date.now() + ORDER_EFFECT_RETRY_MS);
+            throw error;
+        }
+    }
+    app.locals.recoverPendingOrderCreateEffects = () => recoverPendingOrderEffects(async scope => (await dispatchOrderEffects(scope))?.retryAt);
     const prepareConfiguredEntry = async (actor:StaffOperationActor,input:z.infer<typeof orderEntryInput>) => {
         const priced = await pricedOrderEntry(actor.organizationId,actor.userId,input,actor.sourceContext);
         await reconcileCustomerPrices(actor,input,priced);
@@ -3003,7 +3014,7 @@ export async function registerOrderRoutes(
                 const saved=await persistDirectEntry(executor,prepared,route,null,actor.email,chatArtwork);
                 if(Math.round(Number(saved.total)*100)!==Math.round(Number(details.total)*100)||saved.lineItems?.length!==input.lines.length||saved.lineItems.some((l,i)=>Math.round(Number(l.totalPrice)*100)!==details.lines[i].totalCents)) throw new StaffOperationError(409,'Saved order differs from the reviewed lines or total.');
                 const scope={organizationId:actor.organizationId,actorUserId:actor.userId,orderId:saved.id};
-                afterOperationalCommit(async()=>{try{await dispatchOrderEffects(scope);}catch{console.warn('[DirectOrderCreate] Committed follow-up remains pending.');}});
+                afterOperationalCommit(async()=>{try{await dispatchCommittedOrderEffects(scope);}catch{console.warn('[DirectOrderCreate] Committed follow-up remains pending.');}});
                 return saved;
             });
             return {success:true,orderId:result.replayed?result.receipt.orderId:result.order.id,followUp:'See the saved order for artwork and routing status.'};
@@ -3060,7 +3071,7 @@ export async function registerOrderRoutes(
                 }
             const order: OrderWithFollowUp=result.order;
             try {
-                const followUp=await dispatchOrderEffects({organizationId,actorUserId:userId,orderId:order.id});
+                const followUp=await dispatchCommittedOrderEffects({organizationId,actorUserId:userId,orderId:order.id});
                 if(followUp?.warnings.length) order.attachmentPromotionWarnings=followUp.warnings;
                 if(followUp?.routingResult) order.routingResult=followUp.routingResult;
                 return sendDirectOrderCreateResult(res,order,followUp?.verified?undefined:unverifiedOrderFollowUp);

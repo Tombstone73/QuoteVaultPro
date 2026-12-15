@@ -323,6 +323,26 @@ test('timeout remains uncertain; no retry, local reversal or replacement unlock 
   expect(result).toMatchObject({ ok: false, code: 'UPS_VOID_UNRESOLVED' });
   expect((await request(app).post(externalEndpoint()).send({ reason: 'Unknown still' })).body.code).toBe('UPS_VOID_RECONCILIATION_REQUIRED');
 });
+test('restart schedules a browser UPS submission at its durable grace deadline and competing workers void once', async () => {
+  await losePostCommitWake(async () => { await postVoid().expect(409); });
+  const { rows: [queued] } = await db.execute(sql`select created_at, state from ups_staff_submissions where organization_id=${org}`);
+  expect(queued.state).toBe('queued');
+  const timestamp = queued.created_at instanceof Date ? queued.created_at : new Date(String(queued.created_at));
+  const due = timestamp.getTime() + 120_000;
+  const { recoverQueuedUpsSubmissions } = await import('../services/ups/upsStaffSubmissions');
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(due - 1);
+  try {
+    const before = await recoverQueuedUpsSubmissions();
+    expect(before.nextDueAt).toEqual(new Date(due));
+    expect(fetchMock).not.toHaveBeenCalled();
+    clock.mockReturnValue(due);
+    await Promise.all([recoverQueuedUpsSubmissions(), recoverQueuedUpsSubmissions()]);
+    expect((await purchase()).status).toBe('VOID_ACCEPTED');
+    await postVoid().expect(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  } finally { clock.mockRestore(); }
+});
+
 test('browser recovery refuses a stale native submission without credentials or carrier contact',async()=>{
   await losePostCommitWake(async()=>{await postVoid().expect(409);});
   await db.execute(sql`update ups_staff_submissions set created_at=now()-interval '1 hour' where organization_id=${org}`);

@@ -1,4 +1,5 @@
 import { aiTriageBriefService } from "./aiTriageBriefService";
+import { wakeStaffRecovery } from '../staffRecoveryWorkers';
 
 interface QueueItem {
   orgId: string;
@@ -26,6 +27,7 @@ class AiTriageBriefQueue {
         try {
           await aiTriageBriefService.processBrief(item);
         } catch (error) {
+          wakeStaffRecovery('SUPPORT_QUEUE_RECOVERY', Date.now() + 60_000);
           console.error("[AiTriageBriefQueue] Brief processing failed:", {
             orgId: item.orgId,
             briefId: item.briefId,

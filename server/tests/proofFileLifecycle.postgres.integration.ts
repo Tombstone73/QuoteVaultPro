@@ -405,6 +405,35 @@ test.each(['single','combined','copy'] as const)('protected %s staging: mounted 
   const args=kind==='single'?{lineItemId,sourceId:receipt.sourceId}:kind==='combined'?{lineItemIds:ids,sourceId:receipt.sourceId}:{...copy,copyId:receipt.copyId};
   const separate=await dispatchNativeGoFixture(branch,gateway,staff,final,args);await separate.go().expect(200);
   expect((await handles()).find(r=>r.id===receipt[key])?.newValues).toMatchObject({used:true});
+  if (kind === 'combined') {
+    const {startStaffRecoveryWorkers} = await import('../services/staffRecoveryWorkers');
+    const {setTimeout: wait} = await import('node:timers/promises');
+    const names = ['WORKERS_ENABLED', 'WORKER_ARTIFACT_STAGE_SUBMISSIONS_ENABLED', 'ARTIFACT_STAGE_INLINE'] as const;
+    const previous = names.map(name => process.env[name]);
+    process.env.WORKERS_ENABLED = 'true';
+    process.env.WORKER_ARTIFACT_STAGE_SUBMISSIONS_ENABLED = 'true';
+    process.env.ARTIFACT_STAGE_INLINE = 'false';
+    const stop = startStaffRecoveryWorkers(async () => ({ processed: 0, nextDueAt: null }));
+    try {
+      const fresh = await review();
+      const started = performance.now();
+      await fresh.go().expect(200);
+      let state = await status(fresh.plan.id);
+      while (state !== 'ready' && performance.now() - started < 5_000) {
+        await wait(25);
+        state = await status(fresh.plan.id);
+      }
+      expect(state).toBe('ready');
+      console.info('[artifact stage enqueue-to-ready ms]', Math.round(performance.now() - started));
+    } finally {
+      stop();
+      names.forEach((name, index) => {
+        const value = previous[index];
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      });
+    }
+  }
 },120000);
 
 test.each(['existing_attachment','generated','uploaded'] as const)('draft versions branch %s: native source identity, saved GO atomicity and replay',async mode=>{

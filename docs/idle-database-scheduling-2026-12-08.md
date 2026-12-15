@@ -20,3 +20,11 @@ The installed connect-pg-simple version filters session reads with an expiration
 The six-hour chunked-upload cleanup inspects local files rather than querying PostgreSQL, so its interval remains unchanged. Optional QuickBooks, Gmail, shipment-tracking, and prepress workers keep their existing gates and schedules. A separately deployed prepress poller, if active, could still prevent Neon suspension; its deployment state is outside this milestone.
 
 No production or DEV database test, deployment verification, or overnight usage measurement is part of this local milestone. Compute savings must be measured after a later authorized deployment.
+
+## Staff recovery queues
+
+These workers recover committed work at startup and use one-shot timers for known eligible work. Support AI uses an aligned four-minute fallback, shortened to half the configured pending window when needed (one-minute minimum). Its existing jobs still start after commit. Recovery only runs pending work within its configured age window. An ambiguous processing attempt remains subject to the native stale-status handling.
+
+Order-create effects keep their one-minute eligibility delay and one-minute missed-wake check. UPS queue recovery keeps the two-minute grace for unattended browser submissions and the one-minute missed-wake check; reviewed submissions can recover as soon as they are found. Artifact staging also keeps the one-minute missed-wake check. When inline staging is disabled, a committed submission wakes the enabled worker immediately. UPS and artifact claims can precede a carrier charge or storage write, so an interrupted claim is never reset for automatic replay.
+
+The retained short checks preserve the existing worst-case discovery cadence for staff waiting on an order, carrier operation, or staged file. A Railway in-process timer cannot wake a sleeping container. No existing independent wake was verified for these deadlines. The retained checks can still keep Neon active. Actual production compute and suspension must be measured separately after release.

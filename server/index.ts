@@ -2,7 +2,7 @@ import { portalMailScheduler, staffAccountNoticeScheduler } from './services/acc
 import { registerEpsCallbackRoutes } from "./routes/epsCallback.routes";
 import { cleanupLineCreateRequests } from "./services/lineCreateRequests";
 import { runShipmentTrackingTick } from './services/shipmentTrackingService';
-import { recoverQueuedUpsSubmissions } from './services/ups/upsStaffSubmissions';
+import { startStaffRecoveryWorkers } from './services/staffRecoveryWorkers';
 import { cleanupAbandonedPortalCarts } from './services/portalStorefrontCartRetention';
 import { cleanupAssistantPendingImages } from './services/assistantImageAttachments';
 import { startAlignedInterval } from './services/alignedInterval';
@@ -234,28 +234,11 @@ process.on('uncaughtException', (error) => {
 
       // ===== BACKGROUND WORKERS INITIALIZATION =====
       // All workers gated by workerGates.ts for dev/preview cost control
-      if (isWorkerEnabled('SUPPORT_QUEUE_RECOVERY', true)) {
-        let recovering = false;
-        setInterval(async () => {
-          if (recovering) return;
-          recovering = true;
-          try { await (await import('./services/ai/supportQueueRecovery')).recoverPendingSupportJobs(); }
-          catch { console.warn('[SupportQueue] Pending job recovery deferred.'); }
-          finally { recovering = false; }
-        }, 60000).unref();
-      }
+      const stopStaffRecovery = startStaffRecoveryWorkers(() => app.locals.recoverPendingOrderCreateEffects?.()
+        ?? Promise.resolve({ processed: 0, nextDueAt: null }));
+      server.once('close', stopStaffRecovery);
       if (isWorkerEnabled('STAFF_ACCOUNT_NOTICE', true)) staffAccountNoticeScheduler.start();
       if (isWorkerEnabled('PORTAL_MAIL', true)) portalMailScheduler.start();
-      if (isWorkerEnabled('ORDER_CREATE_EFFECTS', true)) {
-        let recovering = false;
-        setInterval(async () => {
-          if (recovering) return;
-          recovering = true;
-          try { await app.locals.recoverPendingOrderCreateEffects?.(); }
-          catch { console.warn('[DirectOrderCreate] Pending effect recovery deferred.'); }
-          finally { recovering = false; }
-        }, 60000).unref();
-      }
       
       // Thumbnail Worker
       const thumbnailsEnabled = isWorkerEnabled('THUMBNAILS', true);
@@ -308,15 +291,6 @@ process.on('uncaughtException', (error) => {
           });
       }
       
-      if (isWorkerEnabled('UPS_SUBMISSIONS', true)) {
-        const tick = () => recoverQueuedUpsSubmissions().catch(() => console.warn('[UPS] Queued submission recovery did not finish.'));
-        const timer = setInterval(() => { void tick(); }, 60_000);
-        timer.unref(); void tick();
-      }
-      if(isWorkerEnabled('ARTIFACT_STAGE_SUBMISSIONS',true)){
-        const tick=()=>import('./operations/stagingRequest').then(m=>m.recoverQueuedStages()).catch(()=>console.warn('[Staging] Queue recovery did not finish.'));
-        const timer=setInterval(()=>{void tick();},60_000);timer.unref();void tick();
-      }
 
       // Optional automatic QuickBooks workers (manual sync does not need them).
       const hasQbCreds = !!(process.env.QUICKBOOKS_CLIENT_ID && process.env.QUICKBOOKS_CLIENT_SECRET);
