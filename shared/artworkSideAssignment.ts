@@ -2,6 +2,13 @@ type ArtworkSide = "front" | "back" | "both" | "na" | null | undefined;
 
 type AssignableArtworkSide = "front" | "back" | "both";
 
+export type SavedOrderArtworkLine = {
+  lineItemId: string;
+  previousUpdatedAt: string | null;
+  updatedAt: string | null;
+  artworkSideAssignment: Record<string, unknown> | null;
+};
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>

@@ -45,6 +45,7 @@ import {
 import {
   applyArtworkSideAssignmentToSpecs,
   removeArtworkFileReferencesFromSpecs,
+  type SavedOrderArtworkLine,
 } from "@shared/artworkSideAssignment";
 import { buildArtworkAllocationStatus, defaultNewProductionArtworkAllocation } from "@shared/artworkAllocation";
 import { repairArtworkRelationshipsForLineItem } from "../services/artworkRelationshipRepairService";
@@ -133,25 +134,41 @@ async function clearRemovedArtworkSideIntent(args: {
   lineItemId: string;
   fileIds: Array<string | null | undefined>;
   removedSide?: "front" | "back" | "both" | "na" | null;
-}, executor: any = db): Promise<void> {
+}, executor: StaffOperationTransaction): Promise<Date | null> {
   const [lineItem] = await executor
-    .select({ specsJson: orderLineItems.specsJson })
+    .select({ specsJson: orderLineItems.specsJson, updatedAt: orderLineItems.updatedAt })
     .from(orderLineItems)
     .where(and(eq(orderLineItems.id, args.lineItemId), eq(orderLineItems.orderId, args.orderId)))
     .limit(1);
-  if (!lineItem) return;
+  if (!lineItem) return null;
 
   const nextSpecsJson = removeArtworkFileReferencesFromSpecs({
     specsJson: lineItem.specsJson,
     fileIds: args.fileIds,
     removedSide: args.removedSide,
   });
-  if (JSON.stringify(nextSpecsJson) === JSON.stringify(lineItem.specsJson ?? {})) return;
+  if (JSON.stringify(nextSpecsJson) === JSON.stringify(lineItem.specsJson ?? {})) return lineItem.updatedAt;
 
   await executor
     .update(orderLineItems)
     .set({ specsJson: nextSpecsJson, updatedAt: new Date() })
     .where(and(eq(orderLineItems.id, args.lineItemId), eq(orderLineItems.orderId, args.orderId)));
+  return lineItem.updatedAt;
+}
+
+async function savedArtworkLine(
+  tx: StaffOperationTransaction,
+  {orderId, lineItemId}: {orderId: string; lineItemId: string},
+  previousUpdatedAt: Date | null,
+): Promise<SavedOrderArtworkLine | undefined> {
+  const [line] = await tx.select({specsJson: orderLineItems.specsJson, updatedAt: orderLineItems.updatedAt})
+    .from(orderLineItems).where(and(eq(orderLineItems.id, lineItemId), eq(orderLineItems.orderId, orderId))).limit(1);
+  if (!line) return;
+  const assignment = (line.specsJson as {artworkSideAssignment?: Record<string, unknown>} | null)?.artworkSideAssignment;
+  return {
+    lineItemId, previousUpdatedAt: previousUpdatedAt?.toISOString() ?? null, updatedAt: line.updatedAt?.toISOString() ?? null,
+    artworkSideAssignment: assignment ?? null,
+  };
 }
 
 /** Retire only a deleted customer-source edge; independent production art stays historical/current. */
@@ -501,11 +518,11 @@ export function registerOrderLineItemFileRoutes(
       if(d.attachmentIds.length) await tx.delete(orderAttachments).where(and(inArray(orderAttachments.id,d.attachmentIds),eq(orderAttachments.orderId,i.orderId),eq(orderAttachments.orderLineItemId,i.lineItemId)));
       if(d.linkIds.length)await tx.delete(assetLinks).where(and(eq(assetLinks.organizationId,org),eq(assetLinks.parentType,'order_line_item'),eq(assetLinks.parentId,i.lineItemId),inArray(assetLinks.id,d.linkIds)));
       await retireCurrentCustomerSourceArtworkForFileRecord({tx,organizationId:org,orderId:i.orderId,lineItemId:i.lineItemId,fileRecordId:d.fileRecordId,actorUserId:actor.userId});
-      await clearRemovedArtworkSideIntent({...i,fileIds:[i.fileId,d.fileRecordId,...d.relationshipIds,...d.attachmentIds]},tx);
+      const previousUpdatedAt = await clearRemovedArtworkSideIntent({...i,fileIds:[i.fileId,d.fileRecordId,...d.relationshipIds,...d.attachmentIds]},tx);
       await autoSyncCanonicalProofForLineItem(tx,{organizationId:org,lineItemId:i.lineItemId,actorUserId:actor.userId,reason:'artwork_deleted'});
       await tx.insert(orderAuditLog).values({orderId:i.orderId,orderLineItemId:i.lineItemId,userId:actor.userId,actionType:'file_removed',metadata:d});
       afterOperationalCommit(cleanup.afterCommit);
-      return {success:true,fileRecordId:d.fileRecordId};}
+      return {success:true,fileRecordId:d.fileRecordId,savedLine:await savedArtworkLine(tx,i,previousUpdatedAt)};}
   }));
   app.delete('/api/orders/:orderId/line-items/:lineItemId/files/:fileId',isAuthenticated,tenantContext,editRoute('orderArtwork.remove'));
   async function assignSide(actor:StaffOperationActor,{orderId,lineItemId,fileId,side}:z.infer<typeof sideInput>,tx:StaffOperationTransaction) {
@@ -733,7 +750,7 @@ export function registerOrderLineItemFileRoutes(
         });
 
         const [lineItem] = await tx
-          .select({ specsJson: orderLineItems.specsJson })
+          .select({ specsJson: orderLineItems.specsJson, updatedAt: orderLineItems.updatedAt })
           .from(orderLineItems)
           .where(and(eq(orderLineItems.id, lineItemId), eq(orderLineItems.orderId, orderId)))
           .limit(1);
@@ -800,7 +817,8 @@ export function registerOrderLineItemFileRoutes(
             actorUserId: userId,
             reason: "artwork_saved",
           });
-        return {success:true,data:{id:assigned.id,fileRecordId:assigned.fileRecordId,side}};
+        return {success:true,data:{id:assigned.id,fileRecordId:assigned.fileRecordId,side},
+          savedLine:await savedArtworkLine(tx,{orderId,lineItemId},lineItem?.updatedAt ?? null)};
   }
 
   // An Artwork Set is one finished output. Its quantity is deliberately

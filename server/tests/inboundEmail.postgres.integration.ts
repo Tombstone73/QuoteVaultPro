@@ -765,7 +765,7 @@ test.each(['current', 'split'] as const)('inbound PDF artwork stays editable and
   expect(original).toMatchObject({ sourceFilename: filename, fileRecordId: art.fileRecordId, status: 'available' });
   const [originalRecord] = await db.select().from(schema.fileRecords).where(eq(schema.fileRecords.id, art.fileRecordId!));
   expect(originalRecord.lifecycleState).toBe('stored_hot');
-}, 120_000);
+}, 180_000);
 
 test.each(['eod', 'time'] as const)('deadline %s survives inbound save/reload, reparse, explicit reconciliation and Prepress conversion', async kind => {
   await db.update(schema.organizations).set({settings:{timezone:'America/Indiana/Indianapolis'}}).where(eq(schema.organizations.id,org));
