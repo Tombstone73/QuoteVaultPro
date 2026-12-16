@@ -267,7 +267,7 @@ export function registerProofingRoutes(
 
       const filename = String(source.originalFilename || source.fileName || "artwork").replace(/[\r\n\\"]/g, "_");
       res.setHeader("Cache-Control", "private, max-age=60");
-      res.setHeader("Content-Disposition", `inline; filename="${filename}"`);
+      res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(filename)}`);
       // Thumbnail derivatives are images even when the source artwork is a PDF.
       // The response MIME type must describe the bytes sent to the <img> element.
       res.type(preview.mimeType || source.mimeType || "application/octet-stream");
@@ -586,7 +586,7 @@ export function registerProofingRoutes(
             deliveryAttemptId: deliveryAttemptId!,
             to: normalizedSentToEmail,
             rawToken: tokenResult.rawToken,
-            versionNumber: sendResult.proofVersion.versionNumber,
+            versionNumber: sendResult.proofVersion.customerVersionNumber ?? sendResult.proofVersion.versionNumber,
             sentToName: parsed.data.sentToName ?? null,
             customerMessage: parsed.data.customerMessage ?? null,
             subject: parsed.data.subject?.trim() || null,
@@ -600,8 +600,8 @@ export function registerProofingRoutes(
           actionType: "UPDATE",
           entityType: "line_item_proof_version",
           entityId: sendResult.proofVersion.id,
-          entityName: `Proof v${sendResult.proofVersion.versionNumber}`,
-          description: `Sent proof version ${sendResult.proofVersion.versionNumber} for review`,
+          entityName: `Proof v${sendResult.proofVersion.customerVersionNumber ?? sendResult.proofVersion.versionNumber}`,
+          description: `Sent proof version ${sendResult.proofVersion.customerVersionNumber ?? sendResult.proofVersion.versionNumber} for review`,
           oldValues: {
             status: "draft",
             workflowState: sendResult.workflowTransition.fromState,
@@ -646,7 +646,7 @@ export function registerProofingRoutes(
   /**
    * POST /api/proofing/versions/:proofVersionId/resend
    * Re-send the proof notification for an already-sent (awaiting_response) version.
-   * Revokes old access tokens, creates a fresh one, and fires the email again.
+   * Issues a fresh link and only revokes prior links if the recipient changes.
    * Does NOT create a new proof version or change the version's status.
    */
   app.post("/api/proofing/versions/:proofVersionId/resend", isAuthenticated, tenantContext, async (req: any, res) => {
@@ -697,7 +697,7 @@ export function registerProofingRoutes(
             deliveryAttemptId: deliveryAttemptId!,
             to: normalizedSentToEmail,
             rawToken: tokenResult.rawToken,
-            versionNumber: resendResult.proofVersion.versionNumber,
+            versionNumber: resendResult.proofVersion.customerVersionNumber ?? resendResult.proofVersion.versionNumber,
             sentToName: parsed.data.sentToName ?? null,
             customerMessage: resendResult.proofVersion.customerMessage ?? null,
             subject: parsed.data.subject?.trim() || null,
@@ -711,8 +711,8 @@ export function registerProofingRoutes(
           actionType: "UPDATE",
           entityType: "line_item_proof_version",
           entityId: resendResult.proofVersion.id,
-          entityName: `Proof v${resendResult.proofVersion.versionNumber}`,
-          description: `Resent proof notification for version ${resendResult.proofVersion.versionNumber}`,
+          entityName: `Proof v${resendResult.proofVersion.customerVersionNumber ?? resendResult.proofVersion.versionNumber}`,
+          description: `Resent proof notification for version ${resendResult.proofVersion.customerVersionNumber ?? resendResult.proofVersion.versionNumber}`,
           newValues: {
             sentToEmail: normalizedSentToEmail,
             sentAt: resendResult.proofVersion.sentAt,

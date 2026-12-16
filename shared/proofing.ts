@@ -118,6 +118,8 @@ export const proofVersionHistoryEntrySchema = z.object({
   id: z.string(),
   proofFileId: z.string(),
   versionNumber: z.number().int(),
+  customerVersionNumber: z.number().int().nullable().optional(),
+  staffCreatedDraft: z.boolean().optional(),
   status: proofVersionStatusSchema,
   sentAt: z.string().datetime().nullable(),
   createdAt: z.string().datetime(),

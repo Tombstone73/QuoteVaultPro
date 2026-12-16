@@ -1,6 +1,6 @@
 import crypto from "crypto";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 import {
   lineItemProofVersions,
@@ -189,7 +189,7 @@ export async function validateProofToken(tx: any, rawToken: string): Promise<Pro
       approvedProofVersionId: orderLineItems.approvedProofVersionId,
       proofVersionId: lineItemProofVersions.id,
       proofFileId: lineItemProofVersions.proofFileId,
-      versionNumber: lineItemProofVersions.versionNumber,
+      versionNumber: sql<number>`coalesce(${lineItemProofVersions.customerVersionNumber}, ${lineItemProofVersions.versionNumber})`,
       proofStatus: lineItemProofVersions.status,
       sentToName: lineItemProofVersions.sentToName,
       sentToEmail: lineItemProofVersions.sentToEmail,

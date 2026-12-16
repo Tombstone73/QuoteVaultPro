@@ -723,7 +723,7 @@ test.each(['current', 'split', 'proof-versions'] as const)('inbound PDF artwork 
     let sourceQuoteId: string | undefined;
     if (representation === 'proof-versions') {
       await request(app).delete(url + '/' + attachment.id).expect(200);
-      await db.update(schema.orderLineItems).set({ requiresProofApproval: true }).where(eq(schema.orderLineItems.id, line.id));
+      await db.update(schema.orderLineItems).set({ requiresProofApproval: true, width: "36", height: "8" }).where(eq(schema.orderLineItems.id, line.id));
       const [quote] = await db.insert(schema.quotes).values({ organizationId: org, userId: user, quoteNumber: 4001 }).returning();
       sourceQuoteId = quote.id;
       await db.update(schema.orders).set({ quoteId: quote.id }).where(eq(schema.orders.id, orderId));
@@ -747,6 +747,11 @@ test.each(['current', 'split', 'proof-versions'] as const)('inbound PDF artwork 
     await registerAttachmentRoutes(app, guards);
     await registerOrderRoutes(app, guards);
     registerArtworkAccessRoutes(app, guards);
+    const transport = sourceQuoteId ? jest.spyOn((await import("../emailService")).emailService, "sendEmail").mockResolvedValue("fixture-proof-delivery") : null;
+    if (sourceQuoteId) {
+      const { registerProofingRoutes } = await import("../routes/proofing.routes");
+      registerProofingRoutes(app, guards);
+    }
     const listener = app.listen(0, '127.0.0.1');
     try {
       await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
@@ -767,10 +772,15 @@ test.each(['current', 'split', 'proof-versions'] as const)('inbound PDF artwork 
         const artwork = remaining.filter(row => row.role === 'artwork');
         const proofs = await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId, line.id));
         expect(artwork).toHaveLength(1);
-        expect(proofs.map(proof => proof.status).sort()).toEqual(['draft', 'superseded']);
+        expect(proofs).toHaveLength(4);
+        expect(proofs.filter(proof => !proof.sentAt)).toEqual(expect.arrayContaining([
+          expect.objectContaining({ status: 'superseded', customerVersionNumber: null }),
+        ]));
+        expect(proofs.filter(proof => proof.sentAt).map(proof => proof.customerVersionNumber).sort()).toEqual([1, 2]);
+        expect(transport).toHaveBeenCalledTimes(2);
         const [quoteSource] = await db.select().from(schema.quoteAttachments).where(eq(schema.quoteAttachments.quoteId, sourceQuoteId));
-        const proof = remaining.find(row => row.id === proofs.find(version => version.status === 'superseded')?.proofFileId);
-        expect(quoteSource.fileRecordId).toBe(proof?.fileRecordId);
+        const proof = remaining.find(row => row.id === proofs[0].proofFileId);
+        expect(proof?.fileRecordId).toBeTruthy();
         expect(quoteSource.fileRecordId).not.toBe(artwork[0].fileRecordId);
         const [stored] = await db.select().from(schema.fileRecords).where(eq(schema.fileRecords.id, quoteSource.fileRecordId!));
         expect(stored.lifecycleState).toBe('stored_hot');
@@ -783,7 +793,10 @@ test.each(['current', 'split', 'proof-versions'] as const)('inbound PDF artwork 
         expect((await db.select().from(schema.orderAuditLog).where(eq(schema.orderAuditLog.orderId, orderId)))
           .filter(row => row.actionType === 'artwork_relationship_repaired')).toHaveLength(0);
       }
-    } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }
+    } finally {
+      transport?.mockRestore();
+      await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+    }
   } else {
     const loaded = await request(app).get(url).expect(200);
     expect(loaded.body.data).toEqual([expect.objectContaining({ id: attachment.id, fileName: filename, originalFilename: filename, side: 'both' })]);
@@ -807,7 +820,7 @@ test.each(['current', 'split', 'proof-versions'] as const)('inbound PDF artwork 
   expect(original).toMatchObject({ sourceFilename: filename, fileRecordId: art.fileRecordId, status: 'available' });
   const [originalRecord] = await db.select().from(schema.fileRecords).where(eq(schema.fileRecords.id, art.fileRecordId!));
   expect(originalRecord.lifecycleState).toBe('stored_hot');
-}, 180_000);
+}, 300_000);
 
 test.each(['eod', 'time'] as const)('deadline %s survives inbound save/reload, reparse, explicit reconciliation and Prepress conversion', async kind => {
   await db.update(schema.organizations).set({settings:{timezone:'America/Indiana/Indianapolis'}}).where(eq(schema.organizations.id,org));

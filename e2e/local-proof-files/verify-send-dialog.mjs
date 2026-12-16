@@ -35,12 +35,12 @@ await page.route('**/api/proofing/versions/*/send', async route => {
 });
 try {
   await page.goto(`${frontend}/production/proofing?lineItemId=${snapshot.detail.lineItemId}`, {waitUntil:'domcontentloaded',timeout:90000});
-  await expect(page.locator('iframe').first()).toHaveAttribute('src',/^blob:/,{timeout:60000});
-  await expect(page.getByRole('button',{name:'Send this draft',exact:true})).toBeEnabled({timeout:30000});
-  await page.getByRole('button',{name:'Send this draft',exact:true}).click();
+  await expect(page.getByTestId('attachment-viewer-pdf-canvas').first()).toBeVisible({timeout:60000});
+  await expect(page.getByRole('button',{name:'Send proof',exact:true})).toBeEnabled({timeout:30000});
+  await page.getByRole('button',{name:'Send proof',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'Send Proof for Review'});
   const version=snapshot.detail.currentActionableProofVersion;
-  await expect(dialog).toContainText(`Version ${version.versionNumber}`);
+  await expect(dialog).toContainText('Draft · Not sent');
   await expect(dialog.locator('[data-proof-version-id]')).toHaveAttribute('data-proof-version-id',version.id);
   await expect(dialog.getByAltText('Proof thumbnail')).toHaveAttribute('src',/^data:image\/png;base64,/);
   expect(await dialog.getByAltText('Proof thumbnail').evaluate(image=>image.complete&&image.naturalWidth>0)).toBe(true);
@@ -61,7 +61,7 @@ try {
     // Theme buttons live behind the modal; close/reopen through the normal confirmation flow.
     await dialog.getByRole('button',{name:'Cancel',exact:true}).click();
     await page.getByRole('button',{name:`${theme} theme`,exact:true}).click();
-    await page.getByRole('button',{name:'Send this draft',exact:true}).click();
+    await page.getByRole('button',{name:'Send proof',exact:true}).click();
     await dialog.getByRole('button',{name:'Open / Download'}).focus();
     await expect(dialog.getByRole('button',{name:'Open / Download'})).toBeFocused();
     await mkdir('node_modules/.cache/proof-send-browser',{recursive:true});
@@ -70,11 +70,11 @@ try {
   await dialog.getByRole('button',{name:'Send proof',exact:true}).click();
   await expect.poll(()=>sent?.url).toContain(`/api/proofing/versions/${version.id}/send`);
   expect(sent.body.sentToEmail).toBe('proof@example.test');
-  await page.getByRole('button',{name:'Send this draft',exact:true}).click();
+  await page.getByRole('button',{name:'Send proof',exact:true}).click();
   await page.keyboard.press('Escape');
   await page.getByRole('button',{name:'Simulate missing file',exact:true}).click();
   await expect(page.getByText('Proof file unavailable',{exact:true})).toBeVisible();
-  await expect(page.getByRole('button',{name:'Send this draft',exact:true})).toBeDisabled();
+  await expect(page.getByRole('button',{name:'Send proof',exact:true})).toBeDisabled();
   if(errors.length)throw new Error(errors.join('\n'));
   console.log('PASS: main PDF viewer, authenticated dialog thumbnail, cross-origin credentialed PDF read/download bytes, denied access, recipient preservation, exact send version, missing file, keyboard focus, light/dark. HTTP persistence/send mocked; no live records changed.');
 } finally { await browser.close(); await server.close(); await new Promise(resolve=>backend.close(resolve)); }

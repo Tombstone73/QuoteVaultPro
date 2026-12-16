@@ -79,7 +79,7 @@ export async function deliverQueuedStaffProof(attemptId?: string) {
       expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), createdBy: attempt.userId });
     // Never automatically retry a submitting attempt: the provider might already have accepted it.
     await tx.update(auditLogs).set({ newValues: sql`${auditLogs.newValues} || '{"dispatch":"submitting"}'::jsonb` }).where(eq(auditLogs.id, attempt.id));
-    return { organizationId: attempt.organizationId, attemptId: attempt.id, to: payload.recipient, version: current.version.versionNumber,
+    return { organizationId: attempt.organizationId, attemptId: attempt.id, to: payload.recipient, version: current.version.customerVersionNumber ?? current.version.versionNumber,
       composer:payload.composer,link: `${payload.origin}/portal/proof/${encodeURIComponent(token.rawToken)}` };
   });
   if (!job) return;

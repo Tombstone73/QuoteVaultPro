@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 
 import { db } from "../db";
 import {
@@ -37,7 +37,7 @@ export class ProofFeedbackProjectionRepository {
         responderRole: users.role,
         respondedAt: lineItemProofApprovals.respondedAt,
         versionId: lineItemProofVersions.id,
-        versionNumber: lineItemProofVersions.versionNumber,
+        versionNumber: sql<number>`coalesce(${lineItemProofVersions.customerVersionNumber}, ${lineItemProofVersions.versionNumber})`,
       })
       .from(lineItemProofApprovals)
       .innerJoin(lineItemProofVersions, eq(lineItemProofApprovals.proofVersionId, lineItemProofVersions.id))

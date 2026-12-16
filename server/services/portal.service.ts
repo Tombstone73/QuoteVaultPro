@@ -17,7 +17,7 @@ import { hasEstablishedInvoiceDate, hasFirstApprovalInvoiceDateAnchor } from '@s
 import { invoiceDocumentDatePart } from '../lib/invoiceDocumentDate';
 
 import { canPortalPlaceOrder } from './portalStorefrontCheckout.policy';
-import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import type { Request } from "express";
 import { z } from "zod";
 
@@ -2937,6 +2937,7 @@ async function getCustomerVisibleProofAttachmentIds(scope: PortalScope, orderId:
       and(
         eq(lineItemProofVersions.organizationId, scope.organizationId),
         eq(lineItemProofVersions.orderId, orderId),
+        isNotNull(lineItemProofVersions.sentAt),
         inArray(lineItemProofVersions.status, ["awaiting_response", "approved", "rejected", "revision_requested", "cancelled", "superseded"]),
       ),
     );
@@ -3264,7 +3265,7 @@ async function loadPortalProofRows(scope: PortalScope, proofId?: string, tx: any
       lineItemWidth: orderLineItems.width,
       lineItemHeight: orderLineItems.height,
       proofFileId: lineItemProofVersions.proofFileId,
-      versionNumber: lineItemProofVersions.versionNumber,
+      versionNumber: sql<number>`coalesce(${lineItemProofVersions.customerVersionNumber}, ${lineItemProofVersions.versionNumber})`,
       status: lineItemProofVersions.status,
       customerMessage: lineItemProofVersions.customerMessage,
       customerVisibleDisclaimer: lineItemProofVersions.customerVisibleDisclaimer,
@@ -3291,6 +3292,7 @@ async function loadPortalProofRows(scope: PortalScope, proofId?: string, tx: any
       and(
         eq(lineItemProofVersions.organizationId, scope.organizationId),
         eq(orders.customerId, scope.customerId),
+        isNotNull(lineItemProofVersions.sentAt),
         inArray(lineItemProofVersions.status, ["awaiting_response", "approved", "rejected", "revision_requested", "cancelled", "superseded"]),
         proofId ? eq(lineItemProofVersions.id, proofId) : sql`true`,
       ),
@@ -3308,7 +3310,7 @@ async function loadPortalProofHistory(scope: PortalScope, lineItemId: string, tx
   }> = await tx
     .select({
       id: lineItemProofVersions.id,
-      versionNumber: lineItemProofVersions.versionNumber,
+      versionNumber: sql<number>`coalesce(${lineItemProofVersions.customerVersionNumber}, ${lineItemProofVersions.versionNumber})`,
       status: lineItemProofVersions.status,
       createdAt: lineItemProofVersions.createdAt,
       respondedAt: lineItemProofApprovals.respondedAt,
@@ -3322,6 +3324,7 @@ async function loadPortalProofHistory(scope: PortalScope, lineItemId: string, tx
         eq(lineItemProofVersions.organizationId, scope.organizationId),
         eq(lineItemProofVersions.lineItemId, lineItemId),
         eq(orders.customerId, scope.customerId),
+        isNotNull(lineItemProofVersions.sentAt),
         inArray(lineItemProofVersions.status, ["awaiting_response", "approved", "rejected", "revision_requested", "cancelled", "superseded"]),
       ),
     )
@@ -4031,10 +4034,10 @@ async function loadProofVersions(organizationId: string, lineItemIds: string[]) 
     .select({
       lineItemId: lineItemProofVersions.lineItemId,
       status: lineItemProofVersions.status,
-      versionNumber: lineItemProofVersions.versionNumber,
+      versionNumber: sql<number>`coalesce(${lineItemProofVersions.customerVersionNumber}, ${lineItemProofVersions.versionNumber})`,
     })
     .from(lineItemProofVersions)
-    .where(and(eq(lineItemProofVersions.organizationId, organizationId), inArray(lineItemProofVersions.lineItemId, lineItemIds)));
+    .where(and(eq(lineItemProofVersions.organizationId, organizationId), inArray(lineItemProofVersions.lineItemId, lineItemIds), isNotNull(lineItemProofVersions.sentAt)));
 
   const byLineItemId = new Map<string, Array<{ lineItemId: string; status: string; versionNumber: number }>>();
   for (const row of rows) {

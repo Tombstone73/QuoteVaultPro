@@ -9423,6 +9423,7 @@ export const lineItemProofVersions = pgTable("line_item_proof_versions", {
   lineItemId: varchar("line_item_id").notNull().references(() => orderLineItems.id, { onDelete: 'cascade' }),
   proofFileId: varchar("proof_file_id").notNull().references(() => orderAttachments.id, { onDelete: 'restrict' }),
   versionNumber: integer("version_number").notNull(),
+  customerVersionNumber: integer("customer_version_number"),
   status: lineItemProofVersionStatusEnum("status").notNull().default('draft'),
   internalNotes: text("internal_notes"),
   customerMessage: text("customer_message"),
@@ -9441,6 +9442,8 @@ export const lineItemProofVersions = pgTable("line_item_proof_versions", {
   index("line_item_proof_versions_status_idx").on(table.status),
   index("line_item_proof_versions_proof_file_idx").on(table.proofFileId),
   uniqueIndex("line_item_proof_versions_line_item_version_uidx").on(table.lineItemId, table.versionNumber),
+  uniqueIndex("line_item_proof_versions_customer_version_uidx").on(table.lineItemId, table.customerVersionNumber)
+    .where(sql`${table.customerVersionNumber} IS NOT NULL`),
 ]);
 
 export const localBridgeAgentStatusEnum = pgEnum("local_bridge_agent_status", ["pending", "active", "disabled", "revoked"]);

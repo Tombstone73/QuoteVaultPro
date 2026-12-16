@@ -281,8 +281,8 @@ function deriveArtworkPreviewLifecycle(source: ArtworkProofSource) {
 }
 
 type AutoSyncProofResult =
-  | { status: "not_required" | "no_source" | "already_current" }
-  | { status: "draft_created" | "draft_refreshed" | "invalidated"; proofVersionId?: string | null; proofFileId?: string | null; toState?: string | null };
+  | { status: "not_required" | "awaiting_creation" }
+  | { status: "invalidated"; toState: string };
 
 type PreviewDerivativeGenerationResult = {
   sourceType: ArtworkProofSource["sourceType"];
@@ -422,6 +422,7 @@ async function supersedeProofVersions(tx: any, args: {
   orderId: string;
   lineItemId: string;
   statuses: ProofVersionStatus[];
+  proofVersionIds?: string[];
   actorUserId?: string | null;
   reason?: string | null;
 }) {
@@ -437,6 +438,7 @@ async function supersedeProofVersions(tx: any, args: {
         eq(lineItemProofVersions.organizationId, args.organizationId),
         eq(lineItemProofVersions.lineItemId, args.lineItemId),
         inArray(lineItemProofVersions.status, args.statuses),
+        args.proofVersionIds ? inArray(lineItemProofVersions.id, args.proofVersionIds) : undefined,
       ),
     );
 
@@ -455,6 +457,7 @@ async function supersedeProofVersions(tx: any, args: {
         eq(lineItemProofVersions.organizationId, args.organizationId),
         eq(lineItemProofVersions.lineItemId, args.lineItemId),
         inArray(lineItemProofVersions.status, args.statuses),
+        args.proofVersionIds ? inArray(lineItemProofVersions.id, args.proofVersionIds) : undefined,
       ),
     );
 
@@ -1791,7 +1794,7 @@ export async function publishGeneratedDraft(tx:any,args:GeneratedDraftArgs,snaps
 
 /**
  * Resend an already-sent proof notification for an awaiting_response version.
- * Updates sentToEmail/sentToName/sentAt, revokes old access tokens for this version,
+ * Keeps the release version unchanged; a recipient change revokes the prior links,
  * and returns the updated version so the route layer can create a fresh access token
  * and fire the email.
  */
@@ -1837,17 +1840,15 @@ export async function resendProofVersion(tx: any, args: {
     throw Object.assign(new Error(INCOMPLETE_PROOF_MESSAGE), { statusCode: 400 });
   }
 
-  // Revoke all existing active tokens for this proof version so old links stop working.
-  await tx
-    .update(proofAccessTokens)
-    .set({ revokedAt: new Date() })
-    .where(
-      and(
-        eq(proofAccessTokens.proofVersionId, proofVersion.id),
-        eq(proofAccessTokens.organizationId, args.organizationId),
-        isNull(proofAccessTokens.revokedAt),
-      ),
-    );
+  // A resend to the same recipient preserves issued links. A recipient
+  // change still revokes the prior links for this version.
+  if (args.sentToEmail != null && args.sentToEmail !== proofVersion.sentToEmail) {
+    await tx.update(proofAccessTokens).set({ revokedAt: new Date() }).where(and(
+      eq(proofAccessTokens.proofVersionId, proofVersion.id),
+      eq(proofAccessTokens.organizationId, args.organizationId),
+      isNull(proofAccessTokens.revokedAt),
+    ));
+  }
 
   // A notification retry does not revise the sent proof, its customer notes, or its original send metadata.
   await appendProofingEvent(tx, {
@@ -1867,10 +1868,6 @@ export async function resendProofVersion(tx: any, args: {
   });
 
   return { proofVersion };
-}
-
-function logProofAutoSync(event: string, payload: Record<string, unknown>) {
-  console.info(`[ProofingAutoSync] ${event}`, payload);
 }
 
 type ResolvedEligibleArtworkSource = EligibleProofArtworkSource & {
@@ -2903,6 +2900,8 @@ export function hasCurrentProofForFile(truth: Pick<ProofingReadModel, "currentAc
   return Boolean(currentId && truth.proofVersionHistory.find((version) => version.id === currentId)?.proofFileId === proofFileId);
 }
 
+// Source changes can invalidate an approval, but only explicit commands in
+// Proofing prepare new draft files.
 export async function autoSyncCanonicalProofForLineItem(tx: any, args: {
   organizationId: string;
   lineItemId: string;
@@ -2910,127 +2909,30 @@ export async function autoSyncCanonicalProofForLineItem(tx: any, args: {
   reason: ProofSyncReason;
 }): Promise<AutoSyncProofResult> {
   await lockWorkflowLines(tx, args.organizationId, [args.lineItemId]);
-  const lineItem = await loadProofLineItem(tx, {
-    organizationId: args.organizationId,
-    lineItemId: args.lineItemId,
-  });
+  const lineItem = await loadProofLineItem(tx, args);
   assertProofOrderNotCancelled(lineItem);
+  if (!lineItem.requiresProofApproval) return { status: "not_required" };
+  if (args.reason === "order_saved" || args.reason === "upstream_return") return { status: "awaiting_creation" };
 
-  if (!lineItem.requiresProofApproval) {
-    return { status: "not_required" };
+  const truth = (await resolveProofingTruthMap(tx, { organizationId: args.organizationId, lineItems: [lineItem] })).get(args.lineItemId);
+  if (!truth?.approvedProofVersionId && !truth?.proofVersionHistory.some(version => isActionableProofStatus(version.status))) {
+    stageProofQueueMutation(args.organizationId, [lineItem]);
+    return { status: "awaiting_creation" };
   }
 
-  const source = await loadLatestArtworkProofSource(tx, {
-    organizationId: args.organizationId,
-    lineItemId: args.lineItemId,
-  });
-
-  const truth = await resolveLineItemProofingTruth(tx, {
-    organizationId: args.organizationId,
-    lineItemId: args.lineItemId,
-  });
-
-  if (!source) {
-    if (truth.approvedProofVersionId || truth.currentActionableProofVersionId) {
-      await invalidateApprovedProofContext(tx, {
-        organizationId: args.organizationId,
-        orderId: lineItem.orderId,
-        lineItemId: args.lineItemId,
-        actorUserId: args.actorUserId,
-        reason: args.reason,
-      });
-
-      const currentWorkflowState = String(lineItem.workflowState || "").trim().toLowerCase();
-      const proofPendingTarget =
-        lineItem.requiresPrepress && (currentWorkflowState === "ready_for_prepress" || currentWorkflowState === "in_prepress")
-          ? (currentWorkflowState as any)
-          : "awaiting_proof_approval";
-
-      if (lineItem.workflowState !== proofPendingTarget) {
-        const workflowTransition = await transitionLineItemWorkflowState(tx, {
-          organizationId: args.organizationId,
-          lineItemId: args.lineItemId,
-          toState: proofPendingTarget,
-          actorUserId: args.actorUserId,
-          metadata: {
-            source: "proofing_auto_sync_missing_artwork",
-            reason: args.reason,
-          },
-        });
-
-        logProofAutoSync("invalidated_without_source", {
-          organizationId: args.organizationId,
-          lineItemId: args.lineItemId,
-          reason: args.reason,
-          toState: workflowTransition.toState,
-        });
-
-        stageProofQueueMutation(args.organizationId, [lineItem]);
-        return { status: "invalidated", toState: workflowTransition.toState };
-      }
-
-      logProofAutoSync("invalidated_without_source", {
-        organizationId: args.organizationId,
-        lineItemId: args.lineItemId,
-        reason: args.reason,
-        toState: lineItem.workflowState,
-      });
-
-      stageProofQueueMutation(args.organizationId, [lineItem]);
-      return { status: "invalidated", toState: lineItem.workflowState };
-    }
-
-    return { status: "no_source" };
+  await invalidateApprovedProofContext(tx, { ...args, orderId: lineItem.orderId });
+  const current = String(lineItem.workflowState || "").trim().toLowerCase();
+  const preserveCurrent = ["in_production", "completed", "on_hold"].includes(current)
+    || (lineItem.requiresPrepress && ["ready_for_prepress", "in_prepress"].includes(current));
+  if (!preserveCurrent && current !== "awaiting_proof_approval") {
+    await transitionLineItemWorkflowState(tx, {
+      ...args,
+      toState: "awaiting_proof_approval",
+      metadata: { source: "proofing_source_changed", reason: args.reason },
+    });
   }
-
-  const proofFileId = await ensureProofAttachmentForSource(tx, {
-    organizationId: args.organizationId,
-    lineItemId: args.lineItemId,
-    source,
-  });
-
-  const currentRelevantVersionId = truth.currentActionableProofVersionId || truth.approvedProofVersionId;
-  const currentRelevantVersion = currentRelevantVersionId
-    ? truth.proofVersionHistory.find((version) => version.id === currentRelevantVersionId) ?? null
-    : null;
-
-  if (hasCurrentProofForFile(truth, proofFileId)) {
-    return { status: "already_current" };
-  }
-
-  await invalidateApprovedProofContext(tx, {
-    organizationId: args.organizationId,
-    orderId: lineItem.orderId,
-    lineItemId: args.lineItemId,
-    actorUserId: args.actorUserId,
-    reason: args.reason,
-  });
-
-  const proofVersion = await createLineItemProofVersion(tx, {
-    organizationId: args.organizationId,
-    lineItemId: args.lineItemId,
-    proofFileId,
-    createdByUserId: args.actorUserId,
-    internalNotes: `Auto-synced from persisted artwork (${args.reason})`,
-  });
-
-  logProofAutoSync(currentRelevantVersion ? "draft_refreshed" : "draft_created", {
-    organizationId: args.organizationId,
-    lineItemId: args.lineItemId,
-    reason: args.reason,
-    proofVersionId: proofVersion.id,
-    proofFileId,
-    workflowToState: lineItem.workflowState,
-    sourceType: source.sourceType,
-    sourceId: source.sourceId,
-  });
-
-  return {
-    status: currentRelevantVersion ? "draft_refreshed" : "draft_created",
-    proofVersionId: proofVersion.id,
-    proofFileId,
-    toState: lineItem.workflowState,
-  };
+  stageProofQueueMutation(args.organizationId, [lineItem]);
+  return { status: "invalidated", toState: preserveCurrent ? current : "awaiting_proof_approval" };
 }
 
 function normalizeProofingQueueSlice(value: unknown): ProofQueueSlice {
@@ -3048,15 +2950,12 @@ function normalizeProofingQueueSlice(value: unknown): ProofQueueSlice {
 }
 
 function deriveProofingQueueStatus(truth: ProofingReadModel): ProofQueueStatus {
+  if (truth.currentActionableProofVersion?.status === "draft") return "awaiting_send";
   if (truth.approvedByOverride) return "approved_by_override";
   if (truth.approvedProofVersionId) return "approved";
 
   if (truth.currentActionableProofVersion?.status === "awaiting_response") {
     return "awaiting_approval";
-  }
-
-  if (truth.currentActionableProofVersion?.status === "draft") {
-    return "awaiting_send";
   }
 
   const latestDecision = truth.proofDecisionHistory[0]?.decision ?? null;
@@ -3086,7 +2985,7 @@ function deriveProofingQueueBadge(status: ProofQueueStatus): string {
     case "rejected":
       return "Rejected";
     default:
-      return "No Active Proof";
+      return "Awaiting proof creation";
   }
 }
 
@@ -3278,6 +3177,24 @@ async function appendProofingEvent(tx: any, args: {
   } as any);
 }
 
+// Legacy drafts need explicit creation evidence. The generic draft-created
+// event alone was also written by the old artwork sync.
+const staffCreatedProofDraft = sql<boolean>`exists (
+  select 1 from ${orderAuditLog}
+  where ${orderAuditLog.orderId} = ${lineItemProofVersions.orderId}
+    and ${orderAuditLog.orderLineItemId} = ${lineItemProofVersions.lineItemId}
+    and ${orderAuditLog.metadata}->>'proofVersionId' = ${lineItemProofVersions.id}
+    and (${orderAuditLog.actionType} in ('proof_file_generated', 'proof_file_uploaded')
+      or (${orderAuditLog.actionType} = 'proof_draft_created' and ${orderAuditLog.metadata}->>'staffCreated' = 'true'))
+) or exists (
+  select 1 from ${auditLogs}
+  where ${auditLogs.organizationId} = ${lineItemProofVersions.organizationId}
+    and ${auditLogs.entityType} = 'line_item_proof_version'
+    and ${auditLogs.entityId} = ${lineItemProofVersions.id}
+    and ${auditLogs.actionType} = 'CREATE'
+    and ${auditLogs.newValues}->>'mode' in ('generated', 'uploaded', 'existing_attachment')
+)`;
+
 async function loadProofVersion(tx: any, args: { organizationId: string; proofVersionId: string }) {
   const [row] = await tx
     .select({
@@ -3287,6 +3204,9 @@ async function loadProofVersion(tx: any, args: { organizationId: string; proofVe
       lineItemId: lineItemProofVersions.lineItemId,
       proofFileId: lineItemProofVersions.proofFileId,
       versionNumber: lineItemProofVersions.versionNumber,
+      customerVersionNumber: lineItemProofVersions.customerVersionNumber,
+      // Keep the outer table qualifiers in this single-table selection.
+      staffCreatedDraft: sql<boolean>`(${staffCreatedProofDraft})`,
       status: lineItemProofVersions.status,
       customerMessage: lineItemProofVersions.customerMessage,
       sentToName: lineItemProofVersions.sentToName,
@@ -3344,6 +3264,8 @@ async function resolveProofingTruthMap(tx: any, args: {
       lineItemId: proofVersionLineItems.lineItemId,
       proofFileId: lineItemProofVersions.proofFileId,
       versionNumber: lineItemProofVersions.versionNumber,
+      customerVersionNumber: lineItemProofVersions.customerVersionNumber,
+      staffCreatedDraft: staffCreatedProofDraft,
       status: lineItemProofVersions.status,
       sentAt: lineItemProofVersions.sentAt,
       createdAt: lineItemProofVersions.createdAt,
@@ -3452,6 +3374,8 @@ async function resolveProofingTruthMap(tx: any, args: {
       proofFileId: version.proofFileId,
       primaryLineItemId: version.primaryLineItemId,
       versionNumber: version.versionNumber,
+      customerVersionNumber: version.customerVersionNumber ?? (version.sentAt ? version.versionNumber : null),
+      staffCreatedDraft: version.staffCreatedDraft,
       status: version.status,
       sentAt: toIsoString(version.sentAt),
       createdAt: toIsoString(version.createdAt)!,
@@ -3507,7 +3431,7 @@ async function resolveProofingTruthMap(tx: any, args: {
     const versions = versionsByLineItem.get(lineItem.lineItemId) ?? [];
     const approvals = approvalsByLineItem.get(lineItem.lineItemId) ?? [];
     const manualOverrides = manualOverridesByLineItem.get(lineItem.lineItemId) ?? [];
-    const currentActionableProofVersion = versions.find((version) => isActionableProofStatus(version.status)) ?? null;
+    const currentActionableProofVersion = versions.find((version) => version.status === "awaiting_response" || (version.status === "draft" && version.staffCreatedDraft)) ?? null;
     const approvedProofVersion = lineItem.approvedProofVersionId
       ? versions.find((version) => version.id === lineItem.approvedProofVersionId) ?? null
       : null;
@@ -3582,7 +3506,9 @@ function buildProofingQueueRow(base: LoadedProofQueueLineItem, truth: ProofingRe
     currentQueueStatus,
     currentQueueBadge: deriveProofingQueueBadge(currentQueueStatus),
     currentDisplayedProofVersionId: currentDisplayedProofVersion?.id ?? null,
-    currentDisplayedProofVersionLabel: currentDisplayedProofVersion ? formatProofVersionLabel(currentDisplayedProofVersion.versionNumber) : null,
+    currentDisplayedProofVersionLabel: currentDisplayedProofVersion?.customerVersionNumber != null
+      ? formatProofVersionLabel(currentDisplayedProofVersion.customerVersionNumber)
+      : currentDisplayedProofVersion?.status === "draft" ? "Draft · Not sent" : null,
     currentDisplayedProofVersionStatus: currentDisplayedProofVersion?.status ?? null,
     approvedProofVersionId: truth.approvedProofVersionId,
     approvedProofSource: truth.approvedProofSource,
@@ -3786,23 +3712,6 @@ export async function createLineItemProofVersion(tx: any, args: {
       )).limit(1);
       if (newer) throwProofingConflict("A newer proof version exists. Review it before creating another revision.");
     }
-    const [blockingVersion] = await tx
-      .select({ id: lineItemProofVersions.id })
-      .from(lineItemProofVersions)
-      .innerJoin(proofVersionLineItems, eq(proofVersionLineItems.proofVersionId, lineItemProofVersions.id))
-      .where(
-        and(
-          eq(lineItemProofVersions.organizationId, args.organizationId),
-          inArray(proofVersionLineItems.lineItemId, targetLineIds),
-          eq(lineItemProofVersions.status, "awaiting_response"),
-        ),
-      )
-      .limit(1);
-
-    if (blockingVersion) {
-      throwProofingConflict("Cancel the outstanding review before creating a revision. The sent PDF and response history will be preserved");
-    }
-
     await supersedeObsoleteDraftVersions(tx, {
       organizationId: args.organizationId,
       orderId: lineItem.orderId,
@@ -3867,6 +3776,7 @@ export async function createLineItemProofVersion(tx: any, args: {
         manualSourceAttachmentId: args.manualSourceAttachmentId ?? null,
         customerMessage: args.customerMessage ?? null,
         revisesProofVersionId: args.revisesProofVersionId ?? null,
+        staffCreated: true,
       },
     });
 
@@ -3940,22 +3850,28 @@ export async function markProofVersionSent(tx: any, args: {
       throwProofingConflict("Only draft proof versions can be sent for review");
     }
 
-    const [blockingVersion] = await tx
-      .select({ id: lineItemProofVersions.id })
-      .from(lineItemProofVersions)
+    if (!proofVersion.staffCreatedDraft) {
+      throwProofingConflict("Generate a proof draft from the intended artwork before sending. The older draft will remain in history.");
+    }
+    const targetIds = new Set<string>(packageLineItems.map((item) => item.lineItemId));
+    const outstanding = await tx.select({
+      id: lineItemProofVersions.id,
+      primaryLineItemId: lineItemProofVersions.lineItemId,
+    }).from(lineItemProofVersions)
       .innerJoin(proofVersionLineItems, eq(proofVersionLineItems.proofVersionId, lineItemProofVersions.id))
-      .where(
-        and(
-          eq(lineItemProofVersions.organizationId, args.organizationId),
-          inArray(proofVersionLineItems.lineItemId, packageLineItems.map((item) => item.lineItemId)),
-          eq(lineItemProofVersions.status, "awaiting_response"),
-          ne(lineItemProofVersions.id, proofVersion.id),
-        ),
-      )
-      .limit(1);
-
-    if (blockingVersion) {
-      throwProofingConflict("Another proof version is already awaiting response");
+      .where(and(
+        eq(lineItemProofVersions.organizationId, args.organizationId),
+        inArray(proofVersionLineItems.lineItemId, Array.from(targetIds)),
+        eq(lineItemProofVersions.status, "awaiting_response"),
+      ));
+    const previousReviews = new Map<string, string>(outstanding.map((row: { id: string; primaryLineItemId: string }) => [row.id, row.primaryLineItemId]));
+    for (const [id, primaryLineItemId] of Array.from(previousReviews)) {
+      const members = await loadProofPackageLineItems(tx, {
+        organizationId: args.organizationId, proofVersionId: id, fallbackLineItemId: primaryLineItemId,
+      });
+      if (members.length !== targetIds.size || members.some(member => !targetIds.has(member.lineItemId))) {
+        throwProofingConflict("An outstanding combined proof has different line items. Resolve that review before sending this proof.");
+      }
     }
 
     const artifact = buildProofArtifactSummary({
@@ -3984,10 +3900,26 @@ export async function markProofVersionSent(tx: any, args: {
       })
       .where(inArray(orderLineItems.id, packageLineItems.map((item) => item.lineItemId)));
 
+    // An earlier link remains bound to its file and resolves read-only once
+    // the matching package has been replaced by a newly released review.
+    for (const [priorVersionId, primaryLineItemId] of Array.from(previousReviews)) {
+      await supersedeProofVersions(tx, {
+        organizationId: args.organizationId, orderId: proofVersion.orderId, lineItemId: primaryLineItemId,
+        actorUserId: args.actorUserId, statuses: ["awaiting_response"],
+        proofVersionIds: [priorVersionId], reason: "revised_proof_released",
+      });
+    }
+    const [release] = await tx
+      .select({ nextVersionNumber: sql<number>`coalesce(max(coalesce(${lineItemProofVersions.customerVersionNumber}, ${lineItemProofVersions.versionNumber})), 0)::int + 1` })
+      .from(lineItemProofVersions)
+      .where(and(eq(lineItemProofVersions.organizationId, args.organizationId),
+        eq(lineItemProofVersions.lineItemId, proofVersion.lineItemId), isNotNull(lineItemProofVersions.sentAt)));
+
     const [updatedVersion] = await tx
       .update(lineItemProofVersions)
       .set({
         status: "awaiting_response",
+        customerVersionNumber: release?.nextVersionNumber ?? 1,
         sentToName: args.sentToName ?? null,
         sentToEmail: args.sentToEmail ?? null,
         customerMessage: args.customerMessage ?? null,
@@ -4013,7 +3945,7 @@ export async function markProofVersionSent(tx: any, args: {
         lineItemId: member.lineItemId,
         toState: proofAwaitingTarget,
         actorUserId: args.actorUserId,
-        metadata: { source: "proofing_send_for_review", proofVersionId: proofVersion.id, versionNumber: proofVersion.versionNumber },
+        metadata: { source: "proofing_send_for_review", proofVersionId: proofVersion.id, versionNumber: updatedVersion.customerVersionNumber },
       });
       workflowTransitions.push(transition);
       await appendProofingEvent(tx, {
@@ -4024,7 +3956,7 @@ export async function markProofVersionSent(tx: any, args: {
         actorUserId: args.actorUserId,
         payload: {
           proofVersionId: proofVersion.id,
-          versionNumber: proofVersion.versionNumber,
+          versionNumber: updatedVersion.customerVersionNumber,
           previousProofStatus: proofVersion.status,
           newProofStatus: updatedVersion.status,
           workflowToState: transition.toState,

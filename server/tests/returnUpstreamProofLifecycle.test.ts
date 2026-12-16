@@ -60,12 +60,12 @@ describe("upstream proof authority", () => {
   test.each(["approved", "superseded"])("same artwork on historical %s proof does not qualify as current", status => {
     const history: any = [{ ...proof, status }];
     expect(hasCurrentProofForFile({ proofVersionHistory: history, currentActionableProofVersionId: null, approvedProofVersionId: null }, "same-artwork")).toBe(false);
-    // Ordinary synchronization still reuses current authority when nothing invalidated it.
+    // A current approval retains its original file identity.
     expect(hasCurrentProofForFile({ proofVersionHistory: history, currentActionableProofVersionId: null, approvedProofVersionId: "old" }, "same-artwork")).toBe(true);
   });
-  test.each([1, 5])("canonical version creation emits numbered draft %i, even with the same artwork", async versionNumber => {
+  test.each([1, 5])("keeps internal draft sequence %i even with the same artwork", async versionNumber => {
     const f = scriptedWorkflowTx([
-      [{ id: "line" }], [line], [{ id: "same-artwork", orderId: "order", orderLineItemId: "line", role: "proof" }], [], [], [{ nextVersionNumber: versionNumber }],
+      [{ id: "line" }], [line], [{ id: "same-artwork", orderId: "order", orderLineItemId: "line", role: "proof" }], [], [{ nextVersionNumber: versionNumber }],
     ]);
     const created = await createLineItemProofVersion(f.tx, { organizationId: "tenant", lineItemId: "line", proofFileId: "same-artwork", createdByUserId: "actor" });
     expect(created).toMatchObject({ status: "draft", versionNumber, proofFileId: "same-artwork" });

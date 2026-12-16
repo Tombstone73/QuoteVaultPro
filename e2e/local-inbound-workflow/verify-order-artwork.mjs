@@ -16,7 +16,7 @@ const linePath = '/order-line-items/'+lineId;
 const ui = await startFixture(4199, '/e2e/local-workspace-tabs/app-fixture.tsx', async (req, res) => {
   const url = new URL(req.url, origin);
   if (!(url.pathname === orderPath || url.pathname.startsWith(orderPath + '/')
-    || url.pathname === linePath || /^\/(?:artwork|uploads)(?:\/|$)/.test(url.pathname))) {
+    || url.pathname === linePath || /^\/(?:artwork|uploads|proofing)(?:\/|$)/.test(url.pathname))) {
     if (req.method !== 'GET' || !url.pathname.startsWith('/')) { res.writeHead(405).end(); return; }
     const envelope = data => ({success:true, data});
     const auxiliary = {
@@ -34,7 +34,7 @@ const ui = await startFixture(4199, '/e2e/local-workspace-tabs/app-fixture.tsx',
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const upstream = await fetch('http://127.0.0.1:'+backendPort+'/api'+url.pathname+url.search, {
-      method: req.method, headers: { 'content-type': req.headers['content-type'] || 'application/json' },
+      method: req.method, headers: { 'content-type': req.headers['content-type'] || 'application/json', ...(req.headers['idempotency-key'] && { 'idempotency-key': req.headers['idempotency-key'] }) },
       body: chunks.length ? Buffer.concat(chunks) : undefined,
     });
     res.writeHead(upstream.status, Object.fromEntries(['content-type', 'content-disposition']
@@ -94,7 +94,7 @@ try {
   if (mode === 'proof-versions') {
     const upload = async (pages) => {
       const pdf = await PDFDocument.create();
-      for (let i = 1; i <= pages; i++) pdf.addPage([288, 144]).drawText('Synthetic version ' + pages + ', page ' + i);
+      for (let i = 1; i <= pages; i++) pdf.addPage([2592, 576]).drawText('Synthetic version ' + pages + ', page ' + i);
       const buffer = Buffer.from(await pdf.save());
       const linked = page.waitForResponse(response => response.request().method() === 'POST'
         && new URL(response.url()).pathname === '/api' + orderPath + '/files');
@@ -115,6 +115,48 @@ try {
     await ok(originalBytes);
     expect((await PDFDocument.load(await originalBytes.body())).getPageCount()).toBe(2);
     await ok(await context.request.post(origin + '/api' + orderPath + '/fixture-share-original'));
+    const proofUrl = origin + '/production/proofing?lineItemId=' + lineId;
+    const readProofing = async () => {
+      const response = await context.request.get(origin + '/api/proofing/line-item/' + lineId);
+      await ok(response);
+      const { data } = await response.json();
+      expect(data.proofVersionHistory).toEqual([]);
+    };
+    const openProofing = async () => {
+      await page.goto(proofUrl, {waitUntil:'domcontentloaded',timeout:90000});
+      await expect(page.getByText('Awaiting proof creation', {exact:true}).first()).toBeVisible({timeout:30000});
+      await readProofing();
+    };
+    await openProofing();
+    for (const width of [1440, 420]) {
+      await page.setViewportSize({width, height:900});
+      await page.reload({waitUntil:'domcontentloaded'});
+      const region = page.getByRole('region', {name:'PDF page viewport'});
+      const canvas = region.getByTestId('attachment-viewer-pdf-canvas');
+      await expect(canvas).toBeVisible({timeout:30000});
+      await canvas.scrollIntoViewIfNeeded();
+      const fit = await canvas.evaluate((el) => {
+        const paper = el.getBoundingClientRect(), pane = el.parentElement.getBoundingClientRect();
+        return { width: paper.width, fullyVisible: paper.left >= pane.left && paper.right <= pane.right
+          && paper.top >= pane.top && paper.bottom <= pane.bottom };
+      });
+      expect(fit.fullyVisible).toBe(true);
+      await page.getByTitle('Next page').click();
+      await expect(page.getByTitle('Current page')).toHaveText('Page 2/2');
+      for (let i = 0; i < 3; i++) await page.getByTitle('Zoom in', {exact:true}).click();
+      await expect.poll(() => canvas.evaluate(el => el.getBoundingClientRect().width)).toBeGreaterThan(fit.width);
+      await expect(page.getByTitle('Current page')).toHaveText('Page 2/2');
+      const reach = await region.evaluate((el) => {
+        el.scrollLeft = el.scrollWidth; el.scrollTop = el.scrollHeight;
+        const pane = el.getBoundingClientRect(), far = el.querySelector('canvas').getBoundingClientRect();
+        el.scrollLeft = 0; el.scrollTop = 0;
+        const near = el.querySelector('canvas').getBoundingClientRect();
+        return pane.right >= far.right && pane.bottom >= far.bottom && pane.left <= near.left && pane.top <= near.top;
+      });
+      expect(reach).toBe(true);
+      await readProofing();
+    }
+    await page.setViewportSize({width:1440,height:900});
     await open();
     const replacement = await upload(1);
     await expect.poll(async () => (await persistedFiles()).length).toBe(2);
@@ -133,6 +175,10 @@ try {
     await ok(await removed);
     await open();
     await expect.poll(async () => (await persistedFiles()).map(row => [row.id, row.side])).toEqual([[replacement.data.id, 'front']]);
+    const both = wait('PATCH', '/artwork-side');
+    await page.getByTestId('order-use-same-artwork-both-sides').click();
+    await ok(await both);
+    await expect.poll(async () => (await persistedFiles()).map(row => [row.id, row.side])).toEqual([[replacement.data.id, 'both']]);
     const saved = page.waitForEvent('download');
     await page.getByRole('button', { name: 'Download original file', exact: true }).click();
     const downloaded = await saved;
@@ -140,7 +186,60 @@ try {
     const bytes = await readFile(await downloaded.path());
     expect((await PDFDocument.load(bytes)).getPageCount()).toBe(1);
     expect(createHash('sha256').update(bytes).digest('hex')).toBe(createHash('sha256').update(replacement.buffer).digest('hex'));
-    console.log('Browser verified same-name PDF uploads, link retries, side selection, exact removal and the one-page replacement download.');
+    await openProofing();
+    await page.reload({waitUntil:'domcontentloaded'});
+    await readProofing();
+    await expect(page.getByText('Source artwork', {exact:true}).first()).toBeVisible();
+    const prepareProof = async (revision) => {
+      if (!revision) {
+        if (await page.getByLabel('Include in proof package').isVisible()) await page.getByLabel('Include in proof package').check();
+        await page.getByRole('button', {name:'Generate Proof Draft',exact:true}).first().click();
+      } else {
+        await page.getByRole('button', {name:'Edit Draft (new version)',exact:true}).click();
+      }
+      const create = page.getByRole('dialog', {name:revision ? 'Create New Proof Revision' : 'Create Artwork Proof Draft'});
+      const prepare = create.getByRole('button', {name:'Generate Proof Draft',exact:true});
+      await create.getByRole('checkbox').check();
+      const created = page.waitForResponse(response => response.request().method() === 'POST'
+        && new URL(response.url()).pathname.endsWith('/versions'));
+      await prepare.click();
+      const response = await created;
+      await ok(response);
+      await expect(create).not.toBeVisible();
+      await expect(page.getByText('Draft · Not sent',{exact:true}).first()).toBeVisible();
+      await expect(page.getByRole('button',{name:'Open full proof'})).toBeEnabled();
+      await expect(page.getByRole('dialog',{name:'Send Proof for Review'})).toHaveCount(0);
+      const {data:{proofVersion}} = await response.json();
+      expect(proofVersion.customerVersionNumber).toBeNull();
+      return proofVersion;
+    };
+    await prepareProof(false);
+    await prepareProof(true);
+    const firstDraft = await prepareProof(true);
+    const sendReview = page.getByRole('dialog',{name:'Send Proof for Review'});
+    const sendProof = async (draft, number) => {
+      await page.getByRole('button',{name:'Send proof',exact:true}).click();
+      await expect(sendReview.locator('[data-proof-version-id]')).toHaveAttribute('data-proof-version-id', draft.id);
+      await expect(sendReview).toContainText('Draft · Not sent');
+      await sendReview.getByLabel(/Send to email/).fill('reviewer@example.test');
+      const sent = page.waitForResponse(response => response.request().method() === 'POST'
+        && new URL(response.url()).pathname.endsWith('/versions/' + draft.id + '/send'));
+      await sendReview.getByRole('button',{name:'Send proof',exact:true}).click();
+      const response = await sent;
+      await ok(response);
+      await expect(sendReview).not.toBeVisible();
+      await expect(page.getByText('Sent proof v' + number, {exact:true}).first()).toBeVisible();
+      return response;
+    };
+    const sent = await sendProof(firstDraft, 1);
+    const retried = await context.request.post(sent.url(), { data: sent.request().postDataJSON(),
+      headers: {'Idempotency-Key': sent.request().headers()['idempotency-key']} });
+    expect(retried.status()).toBe(409);
+    const nextDraft = await prepareProof(false);
+    await sendProof(nextDraft, 2);
+    await page.reload({waitUntil:'domcontentloaded'});
+    await expect(page.getByText('Sent proof v2', {exact:true}).first()).toBeVisible();
+    console.log('Browser verified same-name PDF uploads, side assignment, removal and reload with no proof versions; Fit Page, scrolling and page 2 at 1440/420 px; two draft revisions and controlled release of v1 then v2 with a duplicate send rejected.');
   } else {
   const orderTab = page.locator(`[id="${await panelTab().getAttribute('id')}"]`);
   await page.getByRole('button', {name:'New navigation tab',exact:true}).click();
@@ -218,7 +317,7 @@ try {
 
   const directName = 'Direct PDF #2.pdf';
   const pdf = await PDFDocument.create();
-  pdf.addPage([288, 144]).drawText('Synthetic direct upload');
+  pdf.addPage([2592, 576]).drawText('Synthetic direct upload');
   const chooser = page.waitForEvent('filechooser');
   await page.getByTestId('line-item-artwork-dropzone').getByRole('button', { name: 'Upload Artwork' }).click();
   await (await chooser).setFiles({ name: directName, mimeType: 'application/pdf', buffer: Buffer.from(await pdf.save()) });

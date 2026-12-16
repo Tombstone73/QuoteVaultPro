@@ -9049,7 +9049,9 @@ export async function registerOrderRoutes(
                 })
                 : null;
 
-            if (userId && !hasRoutingChange) {
+            const proofInputsChanged = (["description", "width", "height", "quantity", "specsJson", "optionSelectionsJson", "selectedOptions"] as const)
+                .some(field => updateData[field] !== undefined && workflowRevision([updateData[field]]) !== workflowRevision([(oldLineItem as any)[field]]));
+            if (userId && !hasRoutingChange && proofInputsChanged) {
                 try {
                     await withOperationalEventScope(() => db.transaction((tx) => autoSyncCanonicalProofForLineItem(tx, {
                         organizationId,

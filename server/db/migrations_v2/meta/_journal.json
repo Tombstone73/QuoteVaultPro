@@ -1917,6 +1917,9 @@
     },
     {
       "idx":293,"version":"7","when":1798761600000,"tag":"0299_quote_order_copy","breakpoints":true
+    },
+    {
+      "idx":294,"version":"7","when":1798848000000,"tag":"0300_proof_customer_release_number","breakpoints":true
     }
   ]
 }
