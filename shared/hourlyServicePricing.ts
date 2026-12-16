@@ -1,3 +1,21 @@
+/** Resolve the explicitly configured selling rate, including old catalog fields.
+ * A present but empty value stays missing instead of reviving a lower-priority rate. */
+export function readConfiguredHourlyRate(pricingProfileConfig: unknown, treeMeta: unknown): number | null {
+  const record = (value: unknown): Record<string, unknown> | undefined =>
+    value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  const config = record(pricingProfileConfig);
+  const meta = record(treeMeta);
+  for (const values of [config?.formulaVariables, config?.variables, meta?.formulaVariables, meta?.pricingFormulaVariables]) {
+    const variables = record(values);
+    if (!variables || !Object.hasOwn(variables, "hourly_rate")) continue;
+    const raw = variables.hourly_rate;
+    if (typeof raw !== "number" && (typeof raw !== "string" || !raw.trim())) return null;
+    const rate = Number(raw);
+    return Number.isFinite(rate) && rate >= 0 ? rate : null;
+  }
+  return null;
+}
+
 /** Frozen PBV2 commercial terms for hourly services. */
 export type HourlyServiceCommercialTerms = { quantity: number; rateCents: number; unit: "hour" };
 

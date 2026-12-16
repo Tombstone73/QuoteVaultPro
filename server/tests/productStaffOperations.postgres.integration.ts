@@ -15,6 +15,7 @@ import { db } from '../db';
 import { staffOperationsFor } from '../operations';
 import { registerProductRoutes } from '../routes/products.routes';
 import { registerQuoteRoutes } from '../routes/quotes.routes';
+import { registerOrderRoutes } from '../routes/orders.routes';
 import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
@@ -39,7 +40,7 @@ async function staffFixture(options:{platformDeveloper?:boolean;organizationRole
   registerCatalogMigrationLabRoutes(app,{...middleware,assertInternalUser:()=>true});
   const actor = {organizationId,userId,organizationRole:options.organizationRole ?? 'admin',permissions:['assistant.internal_staff']};
   const registry = staffOperationsFor(app), gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
-  return {organizationId,userId,app,actor,registry,gateway};
+  return {organizationId,userId,app,actor,registry,gateway,middleware};
 }
 
 test('ordinary summary and sheet price inspect the same staff product and selection without writes or private fields',async()=>{
@@ -137,6 +138,136 @@ test('ordinary Hourly Service editor saves a tree-less Product without changing 
   await db.update(products).set({ pbv2ActiveTreeVersionId: active.id }).where(eq(products.id, product.id));
   await request(app).patch(endpoint).send({ expectedUnversionedUpdatedAt: saved.updatedAt, description: 'Stale edit' }).expect(409);
 }, 120_000);
+
+
+test('Hourly Service uses final dollars with unrelated area pricing and old billable metadata', async () => {
+  const { organizationId, userId, app, middleware } = await staffFixture();
+  await registerOrderRoutes(app, middleware);
+  const [customer] = await db.insert(customers).values({ organizationId, companyName:'Hourly test customer' }).returning();
+  const [quote] = await db.insert(quotes).values({
+    organizationId, customerId:customer.id, userId, status:'draft',
+    totalPrice:'0', subtotal:'0',
+  }).returning();
+  const [order] = await db.insert(orders).values({
+    organizationId, customerId:customer.id, createdByUserId:userId, orderNumber:randomUUID(), status:'new',
+    state:'open', total:'0', subtotal:'0',
+  }).returning();
+  const fields = {
+    organizationId, description:'Disposable hourly service',
+    pricingProfileKey:'hourly', pricingFormula:'hours * hourly_rate', pricingEngine:'pricingProfile' as const,
+    workflowIntent:'service_fee' as const, measurementMode:'quantity_only' as const, isService:true, isTaxable:false,
+    requiresProductionJob:false, requiresProofApproval:false, isActive:true,
+  };
+  const [product, legacy] = await db.insert(products).values([
+    {...fields, name:'Hourly Service independent rates fixture', pricingProfileConfig:{formulaVariables:{hourly_rate:60}}},
+    {...fields, name:'Hourly Service unversioned rates fixture'},
+  ]).returning();
+  const treeJson = { schemaVersion:2, status:'ACTIVE', rootNodeIds:[], nodes:{}, edges:[], meta:{
+    pricingProfileKey:'hourly', pricingFormula:'hours * hourly_rate', formulaOutputMeaning:'billable',
+    shippingConfig:{shippingPolicy:'pickup_only',baseWeight:null},
+    billingUnit:{kind:'hour', selectionKey:'hours', step:0.25},
+    pricingV2:{unitSystem:'imperial', tierBasis:'line_item_quantity', base:{perSqftCents:5000, perPieceCents:null, minimumChargeCents:null}},
+  }};
+  const [tree, draft, legacyDraft] = await db.insert(pbv2TreeVersions).values([
+    { organizationId, productId:product.id, status:'ACTIVE', treeJson, schemaVersion:2, createdByUserId:userId },
+    { organizationId, productId:product.id, status:'DRAFT', treeJson:{...treeJson, status:'DRAFT'}, schemaVersion:2, createdByUserId:userId },
+    { organizationId, productId:legacy.id, status:'DRAFT', treeJson:{...treeJson, status:'DRAFT'}, schemaVersion:2, createdByUserId:userId },
+  ]).returning();
+  await db.update(products).set({pbv2ActiveTreeVersionId:tree.id}).where(eq(products.id,product.id));
+
+  const calculateQuote = (productId: string, quantity = 2) => request(app).post('/api/quotes/calculate').send({productId, quantity});
+  const addQuoteLine = () => request(app).post('/api/quotes/' + quote.id + '/line-items').set('Idempotency-Key',String(Date.now()) + ':' + randomUUID())
+    .send({productId:product.id,quantity:2,width:1,height:1,productName:product.name});
+  const addOrderLine = (productId: string) => request(app).post('/api/order-line-items').set('Idempotency-Key',String(Date.now()) + ':' + randomUUID())
+    .send({orderId:order.id,productId,description:'Hourly service',productType:'wide_roll',quantity:2,width:1,height:1,unitPrice:0,totalPrice:0});
+  const oldQuote = (await addQuoteLine().expect(response => { if (response.status !== 200) throw Error('Quote line: ' + JSON.stringify(response.body)); })).body;
+  const oldOrder = (await addOrderLine(product.id).expect(response => { if (response.status !== 200) throw Error('Order line: ' + JSON.stringify(response.body)); })).body;
+  const priced = async () => ({
+    quote:(await db.select({
+      linePrice:quoteLineItems.linePrice, quantity:quoteLineItems.quantity, pricedAt:quoteLineItems.pricedAt,
+      treeVersionId:quoteLineItems.pbv2TreeVersionId, snapshot:quoteLineItems.pbv2SnapshotJson,
+    }).from(quoteLineItems).where(eq(quoteLineItems.id,oldQuote.id)))[0],
+    order:(await db.select({
+      unitPrice:orderLineItems.unitPrice, totalPrice:orderLineItems.totalPrice, quantity:orderLineItems.quantity,
+      pricedAt:orderLineItems.pricedAt, treeVersionId:orderLineItems.pbv2TreeVersionId, snapshot:orderLineItems.pbv2SnapshotJson,
+    }).from(orderLineItems).where(eq(orderLineItems.id,oldOrder.id)))[0],
+  });
+  const history = await priced();
+  expect(Number(history.quote.linePrice)).toBe(120);
+  expect(Number(history.order.totalPrice)).toBe(120);
+
+  // Reproduce the screenshot with a genuinely empty hourly field. Catalog
+  // changes below are local and deliberately leave the two saved lines alone.
+  await db.update(products).set({pricingProfileConfig:null}).where(eq(products.id,product.id));
+  const preview = (hourlyRate: number | null, perSqftCents: number) => request(app).post('/api/pbv2/pricing-preview').send({
+    treeJson:{...treeJson, meta:{...treeJson.meta, pricingV2:{...treeJson.meta.pricingV2, base:{...treeJson.meta.pricingV2.base,perSqftCents}}}},
+    quantity:2, formulaSourceMode:'profile', pricingProfileKey:'hourly', measurementMode:'quantity_only',
+    pricingProfileConfig:{formulaVariables:{hourly_rate:hourlyRate}}, debug:true,
+  }).expect(200);
+  for (const [rate,area,total] of [[60,5000,120],[60,700,120],[60.25,700,120.5]] as const) {
+    const result=await preview(rate, area);
+    expect(result.body.data).toMatchObject({totalPrice:total, breakdown:{optionsPrice:0},
+      debug:{variables:{hourly_rate:rate,hours:2},selectedRate:rate,baseRateUsed:null,quantityBasisUsed:'hours'}});
+  }
+  expect((await preview(null,700)).body).toMatchObject({success:false,errors:[expect.objectContaining({missingSymbol:'hourly_rate'})]});
+  await addQuoteLine().expect(422);
+  await addOrderLine(product.id).expect(422);
+
+  if (process.env.PH_HOURLY_EDITOR_BROWSER === '1') {
+    const listener = app.listen(0, '127.0.0.1');
+    try {
+      await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
+      const address = listener.address();
+      if (!address || typeof address === 'string') throw new Error('Disposable listener unavailable');
+      const child = spawn(process.execPath, ['e2e/local-workspace-page-width/verify-hourly-product-edit.mjs',
+        String(address.port), organizationId, userId, product.id, product.id, legacy.id], { windowsHide:true, stdio:['ignore','pipe','pipe'] });
+      let output = '';
+      child.stdout.on('data', chunk => { output += chunk; });
+      child.stderr.on('data', chunk => { output += chunk; });
+      await new Promise<void>((resolve,reject) => {
+        child.once('error',reject);
+        child.once('exit',code => code === 0 ? resolve() : reject(new Error(output)));
+      });
+      console.info(output.trim());
+    } finally {
+      await new Promise<void>((resolve,reject) => listener.close(error => error ? reject(error) : resolve()));
+    }
+  } else {
+    const current = (await request(app).get('/api/products/' + product.id).expect(200)).body;
+    await request(app).post('/api/products/' + product.id + '/save-live-configuration').send({
+      expectedProductUpdatedAt:current.updatedAt, expectedActiveTreeVersionId:tree.id,
+      product:{pricingProfileConfig:{formulaVariables:{hourly_rate:60.25}}},
+      treeJson:{...treeJson,meta:{...treeJson.meta,pricingFormulaVariables:{hourly_rate:60.25},
+        pricingV2:{...treeJson.meta.pricingV2,base:{...treeJson.meta.pricingV2.base,perSqftCents:700}}}},
+      confirmWarnings:true,
+    }).expect(200);
+  }
+
+  const freshCalc = (await calculateQuote(product.id).expect(200)).body;
+  expect(freshCalc).toMatchObject({linePrice:120.5, pbv2SnapshotJson:{pbv2PricingSnapshot:{
+    formulaVariables:{hours:2,hourly_rate:60.25},formulaOutputMeaning:'final_price',
+  }}});
+  expect(Number((await addQuoteLine().expect(200)).body.linePrice)).toBe(120.5);
+  expect(Number((await calculateQuote(product.id, 1.25).expect(200)).body.linePrice)).toBe(75.31);
+  const orderLine = (await addOrderLine(product.id).expect(200)).body;
+  expect(Number(orderLine.totalPrice)).toBe(120.5);
+  const [savedOrderLine] = await db.select().from(orderLineItems).where(eq(orderLineItems.id,orderLine.id));
+  expect(savedOrderLine.pbv2SnapshotJson).toMatchObject({pbv2PricingSnapshot:{
+    formulaVariables:{hours:2,hourly_rate:60.25},formulaOutputMeaning:'final_price',
+  }});
+  const legacyQuote = await calculateQuote(legacy.id);
+  const legacyOrder = await addOrderLine(legacy.id);
+  expect(legacyQuote.status).toBeGreaterThanOrEqual(400);
+  expect(legacyOrder.status).toBeGreaterThanOrEqual(400);
+  expect(JSON.stringify(legacyQuote.body)).toMatch(/PBV2 (tree|pricing|configuration)/i);
+  const { loadPricingTreeForProduct } = await import('../services/pricing/PricingService');
+  const [savedLegacy] = await db.select().from(products).where(eq(products.id,legacy.id));
+  await expect(loadPricingTreeForProduct(organizationId,savedLegacy)).rejects.toThrow('does not have an active PBV2 tree');
+  expect((await db.select().from(orderLineItems).where(eq(orderLineItems.productId,legacy.id)))).toHaveLength(0);
+  expect(await priced()).toEqual(history);
+  expect((await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.id,draft.id)))[0]).toEqual(draft);
+  expect((await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.id,legacyDraft.id)))[0]).toEqual(legacyDraft);
+}, 200_000);
 
 test('catalog administration: native and ordinary reads, reviewed design changes and cascade deletion',async()=>{
   const {organizationId,userId,app,actor,registry,gateway}=await staffFixture();
