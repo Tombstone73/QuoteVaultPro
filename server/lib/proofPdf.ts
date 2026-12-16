@@ -181,6 +181,10 @@ async function generateSingleArtworkProofPdfBytes(args: BasicProofSinglePageArgs
   const page = pdfDoc.addPage([612, 792]);
   const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const supported = new Set(font.getCharacterSet());
+  const printableMetadata = (value: string) => Array.from(value.normalize("NFC"), character =>
+    supported.has(character.codePointAt(0)!) ? character : /\s/.test(character) ? " " : "?"
+  ).join("");
   const pageWidth = page.getWidth();
   const pageHeight = page.getHeight();
   const margin = 42;
@@ -203,9 +207,9 @@ async function generateSingleArtworkProofPdfBytes(args: BasicProofSinglePageArgs
     : args.label === "Artwork"
       ? "Artwork"
       : `${args.label} Artwork`;
-  page.drawText(`${args.lineItemLabel || "Line Item"} - ${artworkLabel}`, { x: margin, y: pageHeight - 84, font: font, size: 12, color: rgb(0.18, 0.21, 0.29) });
+  page.drawText(printableMetadata(`${args.lineItemLabel || "Line Item"} - ${artworkLabel}`), { x: margin, y: pageHeight - 84, font: font, size: 12, color: rgb(0.18, 0.21, 0.29) });
 
-  const orderLabel = args.orderNumber ? `Order #${args.orderNumber}` : "Order";
+  const orderLabel = args.orderNumber ? printableMetadata(`Order #${args.orderNumber}`) : "Order";
   page.drawText(orderLabel, { x: pageWidth - margin - fontBold.widthOfTextAtSize(orderLabel, 11), y: pageHeight - 56, font: fontBold, size: 11, color: rgb(0.18, 0.21, 0.29) });
   page.drawText(`Generated ${args.generatedAt.toISOString().replace("T", " ").slice(0, 16)} UTC`, {
     x: pageWidth - margin - font.widthOfTextAtSize(`Generated ${args.generatedAt.toISOString().replace("T", " ").slice(0, 16)} UTC`, 9),
@@ -302,7 +306,7 @@ async function generateSingleArtworkProofPdfBytes(args: BasicProofSinglePageArgs
     page.drawText(fact.label.toUpperCase(), { x: panelX, y: cursorY, font: fontBold, size: 8, color: rgb(0.43, 0.48, 0.58) });
     cursorY = drawWrappedText({
       page,
-      text: fact.value,
+      text: printableMetadata(fact.value),
       x: panelX,
       y: cursorY - 16,
       maxWidth: panelWidth,
@@ -320,7 +324,7 @@ async function generateSingleArtworkProofPdfBytes(args: BasicProofSinglePageArgs
     page.drawCircle({ x: panelX + 4, y: cursorY + 4, size: 2.5, color: rgb(0.07, 0.18, 0.66) });
     cursorY = drawWrappedText({
       page,
-      text: item,
+      text: printableMetadata(item),
       x: panelX + 12,
       y: cursorY,
       maxWidth: panelWidth - 12,

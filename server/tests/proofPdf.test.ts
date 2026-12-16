@@ -9,7 +9,7 @@ const ONE_PIXEL_PNG = Buffer.from(
 );
 
 describe("generateBasicProofPdfBytes", () => {
-  test("marks the rendered proof as ready when preview bytes are embeddable", async () => {
+  test("renders embeddable artwork even when source metadata contains an unsupported glyph", async () => {
     const result = await generateBasicProofPdfBytes({
       orderNumber: "SO-123",
       lineItemLabel: "Test Line Item",
@@ -22,7 +22,7 @@ describe("generateBasicProofPdfBytes", () => {
       generatedAt: new Date("2025-01-01T00:00:00.000Z"),
       artworkPreviews: [{
         label: "Artwork",
-        sourceFileName: "artwork.png",
+        sourceFileName: "artwork\uF020.png",
         preview: { bytes: ONE_PIXEL_PNG, mimeType: "image/png", fileName: "artwork.png" },
       }],
     });
@@ -87,7 +87,7 @@ describe("generateCombinedProofPdfBytes", () => {
       generatedAt: new Date("2025-01-01T00:00:00.000Z"),
       artworkPreviews: [{
         label: "Artwork" as const,
-        sourceFileName: "artwork.png",
+        sourceFileName: "artwork\uF020.png",
         preview: { bytes: ONE_PIXEL_PNG, mimeType: "image/png", fileName: "artwork.png" },
       }],
     };
