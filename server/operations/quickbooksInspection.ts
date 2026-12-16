@@ -31,9 +31,10 @@ function result(summary:Record<string,unknown>,body:Record<string,unknown>,statu
   attachReply(summary,{status,body});return summary;
 }
 export const previewInput=z.object({scope:z.enum(['open_ar','historical','all_unsynced']).default('open_ar'),page:z.number().int().positive().default(1),
-  pageSize:z.union([z.literal(25),z.literal(50),z.literal(100),z.literal(200)]).default(50),debugReferenceFields:z.boolean().optional()}).strict();
+  pageSize:z.union([z.literal(25),z.literal(50),z.literal(100),z.literal(200)]).default(50),debugReferenceFields:z.boolean().optional(),
+  sourceCursor:z.string().regex(/^(?:start|[1-9][0-9]{0,8}\.[a-f0-9]{64})$/).optional()}).strict();
 export async function invoicePreview(org:string,i:z.infer<typeof previewInput>){
-  const data=await qb.fetchQBInvoicePreviewPage({organizationId:org,scope:i.scope,page:i.page,pageSize:i.pageSize,includeReferenceDebug:i.debugReferenceFields===true});
+  const data=await qb.fetchQBInvoicePreviewPage({organizationId:org,scope:i.scope,page:i.page,pageSize:i.pageSize,includeReferenceDebug:i.debugReferenceFields===true,sourceCursor:i.sourceCursor});
   return result({rows:data.rows.map(({qbInvoiceId,classification,canImport})=>({qbInvoiceId,classification,canImport}))},{success:true,data});
 }
 export async function inspectImport(org:string,user:string,input:z.infer<typeof invoiceImportInput>){

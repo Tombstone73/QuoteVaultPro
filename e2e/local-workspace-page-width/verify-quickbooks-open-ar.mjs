@@ -42,33 +42,57 @@ try {
     const preview = page.getByRole('button', { name: 'Preview Open A/R', exact: true });
     const failure = page.getByRole('alert').filter({ hasText: 'PH could not retrieve the invoice preview.' });
     const empty = page.getByRole('status').filter({ hasText: 'QuickBooks returned no open invoices.' });
-    const linked = page.getByRole('status').filter({ hasText: 'All 50 invoices on this page are already linked.' });
+    const linked = page.getByRole('status').filter({ hasText: 'No invoices available to import.' });
     const next = page.getByRole('button', { name: 'Next page', exact: true });
     const counts = page.getByText(/candidates on this page/);
+    const previous = page.getByRole('button', { name: 'Previous page', exact: true });
+    const numbers = page.locator('tbody tr td:nth-child(2)');
+    const documents = [
+      ...Array.from({ length: 35 }, (_, index) => 241 + index),
+      ...Array.from({ length: 6 }, (_, index) => 302 + index),
+    ].map(number => String(number).padStart(4, '0'));
     await preview.click({ timeout: 60000 });
-    await expect(failure).toBeVisible();
-    await expect(counts).toHaveCount(0);
+    await expect(page.getByRole('status').filter({ hasText: '100 source invoices checked.' })).toBeVisible();
+    await expect(linked).toHaveCount(0);
+    await expect(counts).toContainText('41 candidates on this page');
+    await expect(numbers).toHaveText(documents);
+    await expect(page.getByRole('row').filter({ hasText: '0250' }).getByRole('checkbox')).toBeEnabled();
+    await expect(next).toBeDisabled();
+
+    await page.getByRole('combobox').filter({ hasText: '50 per page' }).click();
+    await page.getByRole('option', { name: '25 per page' }).click();
+    await expect(numbers).toHaveText(documents.slice(0, 25));
+    await page.getByRole('button', { name: 'Select eligible on this page' }).click();
+    await expect(page.getByRole('button', { name: 'Review Selected (25)' })).toBeEnabled();
+    await next.click();
+    await expect(numbers).toHaveText(documents.slice(25));
+    await expect(page.getByRole('button', { name: 'Review Selected (0)' })).toBeDisabled();
+    await expect(next).toBeDisabled();
+    await previous.click();
+    await expect(numbers).toHaveText(documents.slice(0, 25));
+    await next.click();
+    await expect(numbers).toHaveText(documents.slice(25));
+
+    await preview.click();
+    await expect(numbers).toHaveText(documents.slice(0, 25));
+    await expect(next).toBeDisabled();
+    await preview.click();
+    await expect(linked).toContainText('All of the open QuickBooks invoices are already linked.');
+    await expect(next).toBeDisabled();
     await preview.click();
     await expect(empty).toBeVisible();
-    await expect(failure).toHaveCount(0);
     await expect(next).toBeDisabled();
     await preview.click();
-    await expect(linked).toContainText('Continue to the next page.');
-    await expect(next).toBeEnabled();
-    await next.click();
-    await expect(page.getByRole('row').filter({ hasText: '0051' })).toHaveCount(1);
-    await expect(page.getByRole('row').filter({ hasText: '0052' }).getByRole('checkbox')).toBeEnabled();
-    await expect(next).toBeDisabled();
-    await preview.click();
-    await expect(linked).toBeVisible();
-    await expect(linked).not.toContainText('Continue to the next page.');
-    await expect(next).toBeDisabled();
+    await expect(failure).toBeVisible();
+    await expect(numbers).toHaveCount(0);
+    await expect(linked).toHaveCount(0);
+    await expect(counts).toHaveCount(0);
     await page.route('**/api/integrations/quickbooks/import-preview/invoices?*',
       route => route.fulfill({ json: { success: true, data: { state: 'completed' } } }), { times: 1 });
     await preview.click();
     await expect(failure).toContainText('PH received an incomplete invoice preview.');
     await expect(counts).toHaveCount(0);
-    console.log('Browser verified a failed provider read, genuine empty result, linked-only pages, a staged candidate, and a malformed PH success.');
+    console.log('Browser verified 41 candidates in four QuickBooks requests, 25 then 16 in three plus one requests, a staged candidate, cached navigation, and truthful empty and failed scans.');
   } else {
     await page.getByRole('button', { name: 'Preview Open A/R', exact: true }).click({ timeout: 60000 });
     const invoice = page.getByRole('row').filter({ hasText: '13214' });

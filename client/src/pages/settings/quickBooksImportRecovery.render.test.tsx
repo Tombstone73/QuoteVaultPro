@@ -67,7 +67,7 @@ test.each(['stale','abandoned','uncertain','failed'])('shows the authenticated %
 });
 
 
-test('paginates source batches, explains a fully linked page, and clears the previous page selection', async () => {
+test('scans past linked Open A/R source batches and keeps selection scoped when switching previews', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   sessionStorage.clear();
   const host = document.createElement('div');
@@ -80,10 +80,10 @@ test('paginates source batches, explains a fully linked page, and clears the pre
     qbInvoiceId: id, qbDocNumber: id, classification: 'open_ar', totalAmt: 20, balance: 20, canImport: true,
   });
   const pages = {
-    'open_ar:1': { rows: [], sourceRowsOnPage: 50, alreadyImportedExcludedOnPage: 50, hasNextPage: true },
-    'open_ar:2': {
-      rows: Array.from({ length: 50 }, (_, index) => candidate('AR-' + (index + 51))),
-      sourceRowsOnPage: 50, alreadyImportedExcludedOnPage: 0, hasNextPage: false,
+    'open_ar:start': { rows: [], sourceRowsOnPage: 100, alreadyImportedExcludedOnPage: 100, hasNextPage: true, nextSourceCursor: 'next-batch' },
+    'open_ar:next-batch': {
+      rows: [candidate('AR-101')],
+      sourceRowsOnPage: 1, alreadyImportedExcludedOnPage: 0, hasNextPage: false, nextSourceCursor: null,
     },
     'historical:1': {
       rows: [candidate('H-1')], sourceRowsOnPage: 50, alreadyImportedExcludedOnPage: 49, hasNextPage: true,
@@ -101,7 +101,7 @@ test('paginates source batches, explains a fully linked page, and clears the pre
     expect(url.pathname).toBe('/api/integrations/quickbooks/import-preview/invoices');
     const scope = url.searchParams.get('scope');
     const page = Number(url.searchParams.get('page'));
-    const key = scope + ':' + page as keyof typeof pages;
+    const key = scope + ':' + (url.searchParams.get('sourceCursor') ?? page) as keyof typeof pages;
     expect(url.searchParams.get('pageSize')).toBe('50');
     expect(pages[key]).toBeDefined();
     seen.push(key);
@@ -119,14 +119,8 @@ test('paginates source batches, explains a fully linked page, and clears the pre
   try {
     await act(async () => root.render(<QueryClientProvider client={client}><SettingsIntegrations /></QueryClientProvider>));
     await click('Preview Open A/R');
-    expect(host.querySelector('[role="status"]')?.textContent).toBe(
-      'All 50 invoices on this page are already linked. Continue to the next page.',
-    );
-    expect(button('Open A/R')).toBeDefined();
-    expect(button('Next page').disabled).toBe(false);
-    await click('Next page');
-    expect(host.textContent).toContain('AR-51');
-    expect(host.textContent).toContain('AR-100');
+    expect(host.textContent).toContain('Open A/R — page 1');
+    expect(host.textContent).toContain('AR-101');
     expect(button('Next page').disabled).toBe(true);
     expect(host.querySelector('[role="status"]')).toBeNull();
 
@@ -144,7 +138,7 @@ test('paginates source batches, explains a fully linked page, and clears the pre
     await click('All unsynced');
     expect(host.textContent).toContain('ALL-1');
     expect(button('Review Selected (0)').disabled).toBe(true);
-    expect(seen).toEqual(['open_ar:1', 'open_ar:2', 'historical:1', 'historical:2', 'all_unsynced:1']);
+    expect(seen).toEqual(['open_ar:start', 'open_ar:next-batch', 'historical:1', 'historical:2', 'all_unsynced:1']);
   } finally {
     act(() => root.unmount());
     client.clear();
