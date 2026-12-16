@@ -103,6 +103,14 @@ try {
   await expect(customer.getByRole("button", { name: "Page 1/3", exact: true })).toBeVisible();
   await customer.getByRole("button", { name: "Next page" }).click();
   await expect(customer.getByRole("button", { name: "Page 2/3", exact: true })).toBeVisible();
+  await customer.getByTitle("Actual size", { exact: true }).click();
+  await expect.poll(() => canvas.evaluate(node => node.getBoundingClientRect().width)).toBe(2592);
+  expect(await viewport.evaluate(node => {
+    const page = node.querySelector("canvas").getBoundingClientRect();
+    const pane = node.getBoundingClientRect();
+    const offset = page.top - pane.top - node.clientTop;
+    return Math.abs(offset - parseFloat(getComputedStyle(node).paddingTop));
+  })).toBeLessThanOrEqual(1);
   const saved = await download(customer);
   expect(saved.filename).toBe("21288-oppbogga-Proof-v1.pdf");
   expect(saved.pages).toEqual([[612, 792, 0], [2592, 576, 0], [612, 792, 0]]);

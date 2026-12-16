@@ -740,6 +740,13 @@ export function AttachmentViewerDialog({
     }
   };
 
+  const goToPdfPage = (nextPage: number) => {
+    if (inline && pdfStageRef.current) {
+      pdfStageRef.current.scrollTop = 0;
+    }
+    setPdfPageNumber(nextPage);
+  };
+
   const handleImageWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
     if (!isImage) return;
     event.preventDefault();
@@ -941,7 +948,11 @@ export function AttachmentViewerDialog({
             {pdfLoading ? (
               <div className="text-sm text-muted-foreground">Loading PDF…</div>
             ) : (
-              <canvas ref={pdfCanvasRef} data-testid="attachment-viewer-pdf-canvas" className="m-auto block shrink-0 rounded-md bg-white shadow-2xl" />
+              <canvas
+                ref={pdfCanvasRef}
+                data-testid="attachment-viewer-pdf-canvas"
+                className={cn("block shrink-0 rounded-md bg-white shadow-2xl", inline ? "mx-auto" : "m-auto")}
+              />
             )}
           </div>
         </div>
@@ -994,13 +1005,13 @@ export function AttachmentViewerDialog({
                 </>
               ) : isPdf ? (
                 <>
-                  <Button type="button" variant="outline" size="icon" onClick={() => setPdfPageNumber((value) => Math.max(1, value - 1))} disabled={!pdfCanGoPrev} title="Previous page">
+                  <Button type="button" variant="outline" size="icon" onClick={() => goToPdfPage(pdfPageNumber - 1)} disabled={!pdfCanGoPrev} title="Previous page">
                     <ChevronLeft className="h-4 w-4" />
                   </Button>
                   <Button type="button" variant="outline" size="sm" className="min-w-[92px]" disabled={viewPageCount <= 0} title="Current page">
                     {viewPageCount > 0 ? `Page ${pdfPageNumber}/${viewPageCount}` : "PDF"}
                   </Button>
-                  <Button type="button" variant="outline" size="icon" onClick={() => setPdfPageNumber((value) => Math.min(viewPageCount || value, value + 1))} disabled={!pdfCanGoNext} title="Next page">
+                  <Button type="button" variant="outline" size="icon" onClick={() => goToPdfPage(pdfPageNumber + 1)} disabled={!pdfCanGoNext} title="Next page">
                     <ChevronRight className="h-4 w-4" />
                   </Button>
                   <Button type="button" variant={pdfFitMode === "page" ? "default" : "outline"} size="sm" onClick={resetPdfView} title="Fit page">
