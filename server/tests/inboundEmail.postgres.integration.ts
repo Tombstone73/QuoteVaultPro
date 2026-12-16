@@ -678,9 +678,10 @@ async function editablePersistenceFixture(
 }
 
 
-test.each(['current', 'split'] as const)('inbound PDF artwork stays editable and removable (%s)', async representation => {
+test.each(['current', 'split', 'proof-versions'] as const)('inbound PDF artwork stays editable and removable (%s)', async representation => {
+  if (representation === 'proof-versions' && process.env.INBOUND_LINE_ARTWORK_BROWSER !== '1') return;
   await configureArchiveTestStorage();
-  const filename = 'Synthetic Sign (SKU# 1602).pdf';
+  const filename = representation === 'proof-versions' ? 'Synthetic Sign (SKU# 1602\uF020).pdf' : 'Synthetic Sign (SKU# 1602).pdf';
   const art = await storeInboundPdf(org, user, id, filename, 'artwork', 'Fixture artwork');
   const { service, input, version } = await editablePersistenceFixture();
   const reviewed = inboundOrderReviewDraftSaveSchema.parse({
@@ -718,7 +719,27 @@ test.each(['current', 'split'] as const)('inbound PDF artwork stays editable and
   const { registerOrderLineItemFileRoutes } = await import('../routes/orderLineItemFiles.routes');
   registerOrderLineItemFileRoutes(app, guards);
   const url = `/api/orders/${orderId}/line-items/${line.id}/files`;
-  if (representation === 'split' && process.env.INBOUND_LINE_ARTWORK_BROWSER === '1') {
+  if (representation !== 'current' && process.env.INBOUND_LINE_ARTWORK_BROWSER === '1') {
+    let sourceQuoteId: string | undefined;
+    if (representation === 'proof-versions') {
+      await request(app).delete(url + '/' + attachment.id).expect(200);
+      await db.update(schema.orderLineItems).set({ requiresProofApproval: true }).where(eq(schema.orderLineItems.id, line.id));
+      const [quote] = await db.insert(schema.quotes).values({ organizationId: org, userId: user, quoteNumber: 4001 }).returning();
+      sourceQuoteId = quote.id;
+      await db.update(schema.orders).set({ quoteId: quote.id }).where(eq(schema.orders.id, orderId));
+      // Loopback fixture setup after the first real browser upload.
+      app.post('/api/orders/' + orderId + '/fixture-share-original', async (_req, res) => {
+        const [original] = await db.select().from(schema.orderAttachments).where(and(
+          eq(schema.orderAttachments.orderId, orderId), eq(schema.orderAttachments.orderLineItemId, line.id),
+          eq(schema.orderAttachments.role, 'artwork'),
+        )).limit(1);
+        if (!original?.fileRecordId) { res.sendStatus(404); return; }
+        await db.insert(schema.quoteAttachments).values({
+          organizationId: org, quoteId: quote.id, fileRecordId: original.fileRecordId, fileName: filename,
+        });
+        res.sendStatus(200);
+      });
+    }
     await db.insert(schema.userOrganizations).values({ organizationId: org, userId: user, role: 'admin', isDefault: true });
     const { registerOrderRoutes } = await import('../routes/orders.routes');
     const { registerArtworkAccessRoutes } = await import('../routes/artworkAccess.routes');
@@ -731,7 +752,7 @@ test.each(['current', 'split'] as const)('inbound PDF artwork stays editable and
       await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
       const address = listener.address();
       if (!address || typeof address === 'string') throw new Error('Disposable browser backend did not start');
-      const child = spawn(process.execPath, ['e2e/local-inbound-workflow/verify-order-artwork.mjs', String(address.port), orderId, line.id, filename],
+      const child = spawn(process.execPath, ['e2e/local-inbound-workflow/verify-order-artwork.mjs', String(address.port), orderId, line.id, filename, representation],
         { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
       let log = '';
       child.stdout.on('data', chunk => { log += chunk; });
@@ -741,6 +762,27 @@ test.each(['current', 'split'] as const)('inbound PDF artwork stays editable and
         child.once('exit', code => code === 0 ? resolve() : reject(new Error(log)));
       });
       console.info(log.trim());
+      if (sourceQuoteId) {
+        const remaining = await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.orderLineItemId, line.id));
+        const artwork = remaining.filter(row => row.role === 'artwork');
+        const proofs = await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId, line.id));
+        expect(artwork).toHaveLength(1);
+        expect(proofs.map(proof => proof.status).sort()).toEqual(['draft', 'superseded']);
+        const [quoteSource] = await db.select().from(schema.quoteAttachments).where(eq(schema.quoteAttachments.quoteId, sourceQuoteId));
+        const proof = remaining.find(row => row.id === proofs.find(version => version.status === 'superseded')?.proofFileId);
+        expect(quoteSource.fileRecordId).toBe(proof?.fileRecordId);
+        expect(quoteSource.fileRecordId).not.toBe(artwork[0].fileRecordId);
+        const [stored] = await db.select().from(schema.fileRecords).where(eq(schema.fileRecords.id, quoteSource.fileRecordId!));
+        expect(stored.lifecycleState).toBe('stored_hot');
+        await request(app).delete(url + '/' + proof!.id).expect(409);
+        await request(app).patch(url + '/' + proof!.id + '/artwork-side').send({ side: 'back' }).expect(409);
+        await db.insert(schema.orderAttachments).values({ ...artwork[0], id: randomUUID() });
+        await request(app).delete(url + '/' + artwork[0].id).expect(409);
+        const [saved] = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id, line.id));
+        expect(saved).toMatchObject({ quantity: line.quantity, unitPrice: line.unitPrice, totalPrice: line.totalPrice });
+        expect((await db.select().from(schema.orderAuditLog).where(eq(schema.orderAuditLog.orderId, orderId)))
+          .filter(row => row.actionType === 'artwork_relationship_repaired')).toHaveLength(0);
+      }
     } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }
   } else {
     const loaded = await request(app).get(url).expect(200);
@@ -760,7 +802,7 @@ test.each(['current', 'split'] as const)('inbound PDF artwork stays editable and
     });
     expect(await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.id, otherLink.id))).toHaveLength(1);
   }
-  expect((await request(app).get(url).expect(200)).body.data).toEqual([]);
+  if (representation !== 'proof-versions') expect((await request(app).get(url).expect(200)).body.data).toEqual([]);
   const original = await repo.getFile(org, id, art.id);
   expect(original).toMatchObject({ sourceFilename: filename, fileRecordId: art.fileRecordId, status: 'available' });
   const [originalRecord] = await db.select().from(schema.fileRecords).where(eq(schema.fileRecords.id, art.fileRecordId!));

@@ -1,3 +1,4 @@
+import { buildContentDisposition } from "../lib/contentDisposition";
 import type { Express, RequestHandler } from "express";
 import { z } from "zod";
 import { defineStaffProtected, defineStaffRead, staffActorFromRequest, StaffOperationError, staffOperationsFor, type StaffOperationActor } from "../operations";
@@ -109,7 +110,7 @@ export function registerArtworkAccessRoutes(app: Express, middleware: {
 
       const filename = /^[^/:\\?#\x00-\x1f]{1,255}$/.test(artwork.filename)?artwork.filename.replace(/"/g,'_'):'artwork';
       res.setHeader("Cache-Control", "private, max-age=60");
-      res.setHeader("Content-Disposition", `${req.query?.download === "1" ? "attachment" : "inline"}; filename="${filename}"`);
+      res.setHeader("Content-Disposition", buildContentDisposition(req.query?.download === "1" ? "attachment" : "inline", filename));
       res.type(artwork.mimeType);
       return res.send(artwork.buffer);
     } catch (error) {
