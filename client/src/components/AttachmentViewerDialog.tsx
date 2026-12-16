@@ -435,7 +435,9 @@ export function AttachmentViewerDialog({
       try {
         const [pdfjs, pdfBlob] = await Promise.all([
           import("pdfjs-dist/legacy/build/pdf.mjs"),
-          apiFetchBlob(pdfSourceUrl, { method: "GET", credentials: "include" }),
+          pdfSourceUrl.startsWith("blob:")
+            ? fetch(pdfSourceUrl).then(response => response.blob())
+            : apiFetchBlob(pdfSourceUrl, { method: "GET", credentials: "include" }),
         ]);
 
         if (cancelled) return;
