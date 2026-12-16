@@ -1,5 +1,11 @@
 import type { Product } from "@shared/schema";
 
+export function parseHourlyRate(input: string): number | null {
+  if (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(input)) return null;
+  const rate = Number(input);
+  return Number.isFinite(rate) ? rate : null;
+}
+
 export type LiveProductSaveRequest = {
   expectedProductUpdatedAt: string;
   expectedActiveTreeVersionId: string;

@@ -885,7 +885,8 @@ export function registerProductRoutes(
 
   app.patch("/api/products/:id", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
-      return res.json(await writeProduct(req,'products.patch',{productId:req.params.id,form:req.body}));
+      const { expectedUnversionedUpdatedAt, ...form } = req.body ?? {};
+      return res.json(await writeProduct(req, 'products.patch', { productId: req.params.id, form, expectedUnversionedUpdatedAt }));
     } catch (error) {
       if(error instanceof StaffOperationError)return res.status(error.status).json({success:false,message:error.message});
       if (error instanceof z.ZodError) {

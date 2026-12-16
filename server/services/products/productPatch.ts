@@ -17,9 +17,16 @@ import {loadProductPublishReferences,validateCanonicalProductPublishTarget} from
 import {applyProductWorkflowIntentDefaults} from './productCreateOperation';
 import {fingerprint,productAdmin,scopedProduct} from './legacyProductOperations';
 
-const input=z.object({productId:z.string().min(1),form:boundedStaffDocument(updateProductSchema.omit({pbv2ActiveTreeVersionId:true}).strict())}).strict();
+const input=z.object({
+  productId:z.string().min(1),
+  form:boundedStaffDocument(updateProductSchema.omit({pbv2ActiveTreeVersionId:true}).strict()),
+  expectedUnversionedUpdatedAt:z.string().datetime().optional(),
+}).strict();
+const staleProduct=()=>new StaffOperationError(409, "The live Product changed. Reload to review the latest values and reapply your edits.");
 async function prepare(a:StaffOperationActor,i:z.infer<typeof input>,tx?:StaffOperationTransaction){
   const database=tx??db,p=await scopedProduct(a,i.productId,tx);
+  if(i.expectedUnversionedUpdatedAt && (!p.isActive || p.pbv2ActiveTreeVersionId !== null ||
+      p.updatedAt.toISOString() !== i.expectedUnversionedUpdatedAt)) throw staleProduct();
   let fields:Record<string,any>=Object.fromEntries(Object.entries(i.form).filter(([k])=>k!=='id').map(([k,v])=>[k,v===''&&!['name','description'].includes(k)?null:v]));
   const types=await database.select({id:productTypes.id}).from(productTypes).where(eq(productTypes.organizationId,a.organizationId));
   const guard=applyProductTypeIdUpdateGuard({productData:fields,existingProductTypeId:p.productTypeId,knownProductTypeIds:types.map(t=>t.id)});
@@ -33,6 +40,7 @@ async function prepare(a:StaffOperationActor,i:z.infer<typeof input>,tx?:StaffOp
   if('primaryMaterialId' in fields&&fields.primaryMaterialId){const m=refs.materials.find(r=>r.id===fields.primaryMaterialId);validateCanonicalProductMaterialSelection(canonicalProductMaterialProposalFromTrustedId(fields.primaryMaterialId),m?{...m,organizationId:a.organizationId,isActive:m.isActive===true}:null);}
   if((after.pricingEngine==='formulaLibrary'||fields.pricingFormulaId)&&!refs.pricingFormula?.isActive)throw new StaffOperationError(400,'Select an active formula in this organization');
   const versions=await database.select().from(pbv2TreeVersions).where(and(eq(pbv2TreeVersions.organizationId,a.organizationId),eq(pbv2TreeVersions.productId,p.id)));
+  if(i.expectedUnversionedUpdatedAt && versions.some(v=>v.status==="ACTIVE")) throw staleProduct();
   if(fields.isActive){if(requiresPublishedPbv2BeforeActivation({currentlyActive:p.isActive,requestedActive:true,activeTreeVersionId:p.pbv2ActiveTreeVersionId,draftTreeVersionId:versions.find(v=>v.status==='DRAFT')?.id??null}))throw new StaffOperationError(409,'Publish the PBV2 draft before activating this product');
     if(p.pbv2ActiveTreeVersionId){const active=versions.find(v=>v.id===p.pbv2ActiveTreeVersionId&&v.status==='ACTIVE');if(!active||validateCanonicalProductPublishTarget({product:after,tree:active,...await loadProductPublishReferences(database,after,active.treeJson)}).errors.length)throw new StaffOperationError(409,'Active configuration is not publish-valid');}}
   const changes=Object.entries(fields).filter(([k,v])=>JSON.stringify(v)!==JSON.stringify((p as any)[k]));

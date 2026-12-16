@@ -6,6 +6,7 @@ import { useNavigationGuard } from "@/contexts/NavigationGuardContext";
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
+import { z } from "zod";
 import { insertProductSchema, type Product, type InsertProduct, type UpdateProduct } from "@shared/schema";
 import type { ProductIntakeDraftLink } from "@shared/productIntakeWizardSchemas";
 import { useProductBuilderDraft } from "@/hooks/useProductBuilderDraft";
@@ -49,18 +50,33 @@ import {
 } from "@/lib/productAiParsingDescription";
 import { ProductActiveStatusHeaderControl } from "@/components/products/ProductActiveStatusHeaderControl";
 import { completeDeferredProductLifecycle, isolateProductEditorLifecycleChange } from "@/lib/productEditorLifecycleSave";
-import { submitLiveProductSave } from "@/lib/productEditorLiveSave";
+import { parseHourlyRate, submitLiveProductSave } from "@/lib/productEditorLiveSave";
 
 interface ProductFormData extends Omit<InsertProduct, 'optionsJson'> {
   pricingProfileKey: string;
   pricingProfileConfig: FlatGoodsConfig | null;
   pricingFormulaId: string | null;
+  hourlyRateInput?: string;
+}
+
+const productEditorFormSchema = insertProductSchema.extend({ hourlyRateInput: z.string().optional() })
+  .superRefine(({ pricingProfileKey, hourlyRateInput }, context) => {
+    if (pricingProfileKey === "hourly" && hourlyRateInput !== undefined && parseHourlyRate(hourlyRateInput) === null) {
+      context.addIssue({
+        code: "custom", path: ["hourlyRateInput"],
+        message: "Enter an hourly rate of zero or more with up to two decimal places.",
+      });
+    }
+  });
+
+function productEditorRevision(product: Product) {
+  return { id: product.id, isActive: product.isActive, updatedAt: new Date(product.updatedAt).toISOString(), activeTreeId: product.pbv2ActiveTreeVersionId };
 }
 
 type ProductEditorSaveResult = {
   product: Product;
   deferredLifecycle: { desiredIsActive: boolean } | null;
-  atomicLive?: boolean;
+  atomicLive?: "versioned" | "unversioned";
   savedDraftId?: string;
 };
 
@@ -228,7 +244,7 @@ const ProductEditorPage = () => {
     findings: []
   });
 
-  const { data: product, isLoading } = useQuery<Product>({
+  const { data: product, isLoading, refetch: refetchProduct } = useQuery<Product>({
     queryKey: ["/api/products", productId],
     enabled: !isNewProduct,
   });
@@ -245,7 +261,7 @@ const ProductEditorPage = () => {
   });
 
   const form = useForm<ProductFormData>({
-    resolver: zodResolver(insertProductSchema),
+    resolver: zodResolver(productEditorFormSchema),
     defaultValues: {
       name: "",
       shopName: null,
@@ -293,7 +309,7 @@ const ProductEditorPage = () => {
   const { data: pricingFormulas } = usePricingFormulas();
   const { data: productTypes, isError: productTypesError } = useProductTypes();
   const draft = useProductBuilderDraft({ form, materials, pricingFormulas });
-  const initializedProductFormRef = useRef<string | null>(null);
+  const initializedProductFormRef = useRef<ReturnType<typeof productEditorRevision> | null>(null);
   const requestedDraftEditorContext = useMemo(() => resolveRequestedDraftEditorContext({
     requestedDraftTreeVersionId,
     productIntake: treeMeta.productIntake,
@@ -363,12 +379,12 @@ const ProductEditorPage = () => {
   useEffect(() => {
     const productTypeLookupReady = Array.isArray(productTypes) || productTypesError;
     if (product && !isNewProduct && productTypeLookupReady) {
-      const initializationKey = `${product.id}/${product.pbv2ActiveTreeVersionId ?? ''}`;
-      if (initializedProductFormRef.current === initializationKey) {
-        return;
-      }
+      const revision = productEditorRevision(product);
+      const initialized = initializedProductFormRef.current;
+      if (initialized?.id === revision.id && initialized.updatedAt === revision.updatedAt &&
+          initialized.activeTreeId === revision.activeTreeId) return;
 
-      if (form.formState.isDirty) {
+      if (form.formState.isDirty || pbv2State?.hasChanges || engineDirty) {
         if (import.meta.env.DEV) {
           console.warn("[ProductEditorPage] Skipping product hydration because the form is already dirty", {
             productId: product.id,
@@ -423,7 +439,7 @@ const ProductEditorPage = () => {
       };
       lastLoadedRef.current = nextValues;
       form.reset(nextValues);
-      initializedProductFormRef.current = initializationKey;
+      initializedProductFormRef.current = revision;
       
       // Hydrate pricing engine selection from product
       const loadedEngine = (product as any).pricingEngine || "pricingProfile";
@@ -602,7 +618,8 @@ const ProductEditorPage = () => {
         // NO SHADOW COPY: PBV2ProductBuilderSectionV2 uses pbv2_tree_versions as ONLY source of truth
         // Images have their own endpoint. Never replay a form snapshot over a
         // newer image-only save when saving pricing or product details.
-        const { optionTreeJson: _unused, optionsJson: _discardedOptionsJson, priceBreaks: _discardedPriceBreaks, thumbnailUrls: _imageOnly, ...cleanData } = data as any;
+        const { optionTreeJson: _unused, optionsJson: _discardedOptionsJson, priceBreaks: _discardedPriceBreaks, thumbnailUrls: _imageOnly,
+          hourlyRateInput: _hourlyRateText, ...cleanData } = data as any;
         const payload = {
           ...cleanData,
           optionsJson: null,
@@ -610,17 +627,45 @@ const ProductEditorPage = () => {
           primaryMaterialId: data.primaryMaterialId || null,
           pricingEngine: pricingEngine, // Include pricing engine selection
         };
-        if (!effectiveIsNewProduct && product?.isActive) {
-          if (!effectiveProductId || !product.pbv2ActiveTreeVersionId) {
-            throw new Error("The live Product version is unavailable. Reload before saving.");
+        const baseline = initializedProductFormRef.current;
+        if (!isNewProduct && (!effectiveProductId || !product || !baseline)) {
+          throw new Error("The Product details have not loaded. Wait for them before saving.");
+        }
+        if (!isNewProduct && baseline && product && baseline.isActive !== product.isActive) {
+          throw new Error("The live Product changed. Reload to review the latest values and reapply your edits.");
+        }
+        if (!effectiveIsNewProduct && effectiveProductId && baseline && product?.isActive) {
+          // null is a real legacy Product state; an omitted field is an incomplete read.
+          const current = product.pbv2ActiveTreeVersionId === undefined
+            ? (await refetchProduct()).data
+            : product;
+          if (!current || current.pbv2ActiveTreeVersionId === undefined) {
+            throw new Error("PH could not load the Product configuration. Try Save again. Your edits are still here.");
           }
-          if (initializedProductFormRef.current !== `${product.id}/${product.pbv2ActiveTreeVersionId}`) {
-            throw new Error("The live Product changed. Reload before saving.");
+          const revision = productEditorRevision(current);
+          if (!current.isActive || baseline.id !== revision.id || baseline.updatedAt !== revision.updatedAt ||
+              (baseline.activeTreeId !== undefined && baseline.activeTreeId !== revision.activeTreeId)) {
+            throw new Error("The live Product changed. Reload to review the latest values and reapply your edits.");
           }
+          const dirtyFields = form.formState.dirtyFields as Record<string, unknown>;
+          const changedProduct = Object.fromEntries(Object.entries({ ...cleanData, primaryMaterialId: payload.primaryMaterialId, pricingEngine })
+            .filter(([key]) => key !== "isActive" && (Boolean(dirtyFields[key]) || (key === "pricingEngine" && engineDirty))));
+
+          if (revision.activeTreeId === null) {
+            if (asDraft || requestedDraftTreeVersionId || pbv2State?.hasChanges) {
+              throw new Error("This Product has no published PBV2 configuration. Save product details separately from Options Builder changes.");
+            }
+            const response = await apiRequest("PATCH", `/api/products/${effectiveProductId}`, {
+              ...changedProduct,
+              expectedUnversionedUpdatedAt: baseline.updatedAt,
+            });
+            return { product: await response.json(), deferredLifecycle: null, atomicLive: "unversioned" } satisfies ProductEditorSaveResult;
+          }
+
           const freshTree = pbv2TreeProviderRef.current?.getCurrentTree();
           if (!freshTree) throw new Error("PBV2 options have not loaded. Wait for them before saving.");
           const source = pbv2TreeProviderRef.current?.getSourceVersion();
-          if (!source || source.id !== (requestedDraftTreeVersionId ?? product.pbv2ActiveTreeVersionId)) {
+          if (!source || source.id !== (requestedDraftTreeVersionId ?? revision.activeTreeId)) {
             throw new Error("The product configuration changed. Reload before saving.");
           }
           const savingRepairs = pbv2TreeProviderRef.current?.hasAppliedRepairs() === true;
@@ -661,20 +706,15 @@ const ProductEditorPage = () => {
           const liveTree = pricingFieldsChanged
             ? mergeProductPricingMetaIntoPbv2Tree(freshTree, form.getValues())
             : freshTree;
-          const { optionTreeJson: _tree, optionsJson: _options, priceBreaks: _breaks, thumbnailUrls: _images, ...liveProduct } = payload;
-          const dirtyFields = form.formState.dirtyFields as Record<string, unknown>;
-          const changedProduct = Object.fromEntries(Object.entries(liveProduct).filter(([key]) =>
-            Boolean(dirtyFields[key]) || (key === "pricingEngine" && engineDirty)
-          ));
           const liveRequest = {
-            expectedProductUpdatedAt: new Date(product.updatedAt).toISOString(),
-            expectedActiveTreeVersionId: product.pbv2ActiveTreeVersionId,
+            expectedProductUpdatedAt: baseline.updatedAt,
+            expectedActiveTreeVersionId: revision.activeTreeId,
             ...(requestedDraftTreeVersionId && {expectedDraft: source}),
             product: changedProduct,
             treeJson: liveTree,
           };
           const savedProduct = await submitLiveProductSave(effectiveProductId, liveRequest);
-          return { product: savedProduct, deferredLifecycle: null, atomicLive: true } satisfies ProductEditorSaveResult;
+          return { product: savedProduct, deferredLifecycle: null, atomicLive: "versioned" } satisfies ProductEditorSaveResult;
         }
         // Availability is a separate lifecycle command.  Keep it out of the
         // ordinary save payload—even when unchanged—so an Active Product can
@@ -739,17 +779,18 @@ const ProductEditorPage = () => {
           try {
             const [productResponse, treeResponse] = await Promise.all([
               apiRequest("GET", `/api/products/${targetId}`),
-              apiRequest("GET", `/api/products/${targetId}/pbv2/tree`),
+              saveResult.atomicLive === "versioned" ? apiRequest("GET", `/api/products/${targetId}/pbv2/tree`) : null,
             ]);
-            const [authoritativeProduct, authoritativeTree] = await Promise.all([
-              productResponse.json(), treeResponse.json(),
-            ]);
+            const authoritativeProduct = await productResponse.json() as Product;
+            const authoritativeTree = await treeResponse?.json();
             if (authoritativeProduct.pbv2ActiveTreeVersionId !== updatedProduct.pbv2ActiveTreeVersionId ||
-                authoritativeTree?.data?.active?.id !== updatedProduct.pbv2ActiveTreeVersionId) {
-              throw new Error("ACTIVE readback did not match the saved version.");
+                productEditorRevision(authoritativeProduct).updatedAt !== productEditorRevision(updatedProduct).updatedAt ||
+                (treeResponse && authoritativeTree?.data?.active?.id !== updatedProduct.pbv2ActiveTreeVersionId)) {
+              throw new Error("Product readback did not match the saved version.");
             }
+            initializedProductFormRef.current = productEditorRevision(authoritativeProduct);
             queryClient.setQueryData(["/api/products", targetId], authoritativeProduct);
-            queryClient.setQueryData(["/api/products", targetId, "pbv2", "tree", null], authoritativeTree);
+            if (treeResponse) queryClient.setQueryData(["/api/products", targetId, "pbv2", "tree", null], authoritativeTree);
           } catch {
             toast({
               title: "Saved; reload needed",
@@ -764,7 +805,9 @@ const ProductEditorPage = () => {
           form.reset(form.getValues(), { keepValues: true });
           pbv2ClearDirtyRef.current?.();
           setEngineDirty(false);
-          toast({ title: "Published", description: "The live Product configuration was saved." });
+          lastLoadedRef.current = form.getValues();
+          toast({ title: saveResult.atomicLive === "versioned" ? "Published" : "Product saved",
+            description: "The live Product configuration was saved." });
           if (requestedDraftTreeVersionId) {
             allowNextNavRef.current = true;
             guardedNavigate(`/products/${targetId}/edit`, { replace: true, state: { titanWorkspaceSaved: true } });
