@@ -32,28 +32,16 @@ const artwork = { sourceId: "artwork", orderId: "order", orderLineItemId: "line"
   fileName: "customer-art.pdf", originalFilename: "customer-art.pdf", fileUrl: "tenant/order/customer-art.pdf", relativePath: "tenant/order/customer-art.pdf",
   mimeType: "application/pdf", storageProvider: "supabase", sizeBytes: 120, checksum: "abc", thumbKey: "existing-thumb.png", previewKey: "existing-preview.png",
   updatedAt: new Date(input.expectedUpdatedAt) };
-const snapshot = { ...line, orderNumber: "20507", lineItemLabel: "Signs", quantity: 1, selectedOptions: [], materialUsages: [] };
 const attachmentWrites = (f: ReturnType<typeof scriptedWorkflowTx>) => f.writes.filter(w => w.table === orderAttachments);
 const proofRow = (id: string) => ({ id, orderId: "order", orderLineItemId: "line", role: "proof" });
-const versionReads = (proofId: string) => [[{ id: "line" }], [line], [proofRow(proofId)], [], [], [{ nextVersionNumber: 1 }]];
-function syncReads(existingBridge = false) {
-  return [
-    [{ id: "line" }], [line], [artwork], [], [], // lock, line, eligible artwork/asset/file sources
-    [line], [], [], [], // canonical proof truth: no prior versions/decisions/overrides
-    [snapshot], [artwork], [], [], // persisted proof input snapshot
-    [], [], // early-release history and active owner
-    existingBridge ? [{ id: "proof-attachment" }] : [], // bridge reuse lookup
-    [], // no actionable proofs to invalidate
-    ...versionReads(existingBridge ? "proof-attachment" : "created"),
-  ];
-}
+const versionReads = (proofId: string) => [[{ id: "line" }], [line], [proofRow(proofId)], [], [{ nextVersionNumber: 1 }]];
 function upstreamFixture() {
   return scriptedWorkflowTx([
     [{ role: "admin" }], [{ id: "line" }],
     [{ line: { ...line, workflowState: "in_prepress" }, order: { id: "order", state: "open", status: "in_progress" } }],
     [{ id: "prepress", stationKey: "prepress", stepKey: "prepress", status: "in_progress" }], [],
     [line], [], [], // retire current authority with no previous Proof
-    ...syncReads(),
+    [{ id: "line" }], [line], // inspect line readiness without drafting
   ]);
 }
 beforeEach(() => {
@@ -155,78 +143,45 @@ describe("canonical proof attachment bridge", () => {
   });
 });
 
-describe("proof auto-sync and live Return to Proofing regression", () => {
-  test.each(["upstream_return", "design_completed", "artwork_saved"] as const)("%s bridges artwork into the first draft without changing source bytes", async reason => {
-    const f = scriptedWorkflowTx(syncReads());
-    const result = await autoSyncCanonicalProofForLineItem(f.tx, { ...input, reason });
-    expect(result).toMatchObject({ status: "draft_created", proofFileId: "created" });
-    expect(attachmentWrites(f)).toHaveLength(1);
-    expect(attachmentWrites(f)[0].value).toMatchObject({ role: "proof", fileRecordId: "file-record" });
-    expect(artwork.role).toBe("artwork"); expect(finalizeUpload).not.toHaveBeenCalled(); expect(f.remaining()).toBe(0);
-  });
-
-  test("auto-sync reuses the matching proof attachment", async () => {
-    const f = scriptedWorkflowTx(syncReads(true));
-    const result = await autoSyncCanonicalProofForLineItem(f.tx, { ...input, reason: "artwork_saved" });
-    expect(result).toMatchObject({ status: "draft_created", proofFileId: "proof-attachment" });
-    expect(attachmentWrites(f)).toHaveLength(0); expect(finalizeUpload).not.toHaveBeenCalled();
-  });
-
-  test.each(["asset", "line_item_file"])("the existing %s bridge behavior is preserved", async sourceType => {
-    const reads = syncReads();
-    for (const offset of [2, 10]) {
-      reads[offset] = [];
-      reads[offset + (sourceType === "asset" ? 1 : 2)] = [{ ...artwork, sourceId: sourceType }];
-    }
-    const f = scriptedWorkflowTx(reads);
-    await expect(autoSyncCanonicalProofForLineItem(f.tx, { ...input, reason: "artwork_saved" })).resolves.toMatchObject({ status: "draft_created", proofFileId: "created" });
-    expect(attachmentWrites(f)[0].value).toMatchObject({ role: "proof", fileRecordId: "file-record" });
-    expect(finalizeUpload).not.toHaveBeenCalled();
-  });
-
-  test("repeated synchronization with the same bridge and current draft creates nothing", async () => {
-    const version = { id: "draft", lineItemId: "line", proofFileId: "proof-attachment", versionNumber: 1, status: "draft", createdAt: line.updatedAt, updatedAt: line.updatedAt };
+describe("source changes and Return to Proofing without automatic drafts", () => {
+  test.each(["upstream_return", "order_saved", "design_completed", "artwork_saved", "artwork_deleted"] as const)("%s does not generate a draft or copy any files", async reason => {
     const f = scriptedWorkflowTx([
-      [{ id: "line" }], [line], [artwork], [], [],
-      [line], [version], [{ proofVersionId: "draft", lineItemId: "line" }], [], [],
-      [], [], // draft metadata and delivery attempts
-      [snapshot], [artwork], [], [],
-      [{ ...artwork, id: "proof-attachment", role: "proof" }],
-      [], [], // early-release history and active owner
-      [{ id: "proof-attachment" }],
+      [{ id: "line" }], [line],
+      ...(["upstream_return", "order_saved"].includes(reason) ? [] : [[], [], []]),
     ]);
-    await expect(autoSyncCanonicalProofForLineItem(f.tx, { ...input, reason: "artwork_saved" })).resolves.toEqual({ status: "already_current" });
-    expect(f.writes).toHaveLength(0); expect(finalizeUpload).not.toHaveBeenCalled(); expect(f.remaining()).toBe(0);
+    await expect(autoSyncCanonicalProofForLineItem(f.tx, { ...input, reason })).resolves.toEqual({ status: "awaiting_creation" });
+    expect(f.writes).toHaveLength(0);
+    expect(finalizeUpload).not.toHaveBeenCalled();
+    expect(f.remaining()).toBe(0);
   });
 
-  test("Return Upstream creates the first draft from existing artwork and records the successful return", async () => {
+  test("Return Upstream records the transition and waits for staff to generate a proof", async () => {
     const f = upstreamFixture(); transaction.mockImplementation(f.transaction);
-    const before = structuredClone(artwork);
     const result = await returnUpstream(input);
-    expect(result).toMatchObject({ transition: { toState: "awaiting_proof_approval" }, proofSync: { status: "draft_created", proofFileId: "created" } });
-    expect(artwork).toEqual(before);
-    expect(attachmentWrites(f)).toHaveLength(1);
-    expect(f.writes.find(w => w.table === lineItemProofVersions)?.value).toMatchObject({ status: "draft", versionNumber: 1, proofFileId: "created" });
-    expect(f.writes.find(w => w.table === orderAuditLog)?.value).toMatchObject({ actionType: "proof_draft_created", userId: "actor" });
+    expect(result).toMatchObject({ transition: { toState: "awaiting_proof_approval" }, proofSync: { status: "awaiting_creation" } });
+    expect(attachmentWrites(f)).toHaveLength(0);
+    expect(f.writes.some(w => w.table === lineItemProofVersions || w.table === orderAuditLog)).toBe(false);
     expect(f.writes.find(w => w.table === auditLogs)?.value).toMatchObject({ newValues: { destination: "proofing", reason: "needs a proof" } });
     expect(f.writes.find(w => w.table === prepressSessions)?.value.status).toBe("complete");
-    expect(finalizeUpload).not.toHaveBeenCalled(); expect(f.remaining()).toBe(0);
+    expect(finalizeUpload).not.toHaveBeenCalled();
+    expect(f.remaining()).toBe(0);
   });
 
-  test.each(["proof_creation", "return_audit"])("%s failure aborts every staged write in the transaction harness", async failurePoint => {
+  test("Return Upstream rolls back the transition and the completed session if the audit fails", async () => {
     const f = upstreamFixture(); transaction.mockImplementation(f.transaction);
     const insert = f.tx.insert;
     let attempted: typeof f.writes = [];
     f.tx.insert = (table: any) => {
       const query = insert(table);
-      if (table !== (failurePoint === "proof_creation" ? lineItemProofVersions : auditLogs)) return query;
+      if (table !== auditLogs) return query;
       return { values: (value: any) => { query.values(value); attempted = [...f.writes]; throw new Error("Injected proof transaction failure"); } };
     };
     await expect(returnUpstream(input)).rejects.toThrow("Injected proof transaction failure");
     expect(attempted).toContainEqual(expect.objectContaining({ table: orderLineItems, value: expect.objectContaining({ approvedProofVersionId: null }) }));
     expect(attempted).toContainEqual(expect.objectContaining({ table: orderLineItems, value: { workflowState: "awaiting_proof_approval" } }));
     expect(attempted.some(w => w.table === productionEvents)).toBe(true);
-    expect(attempted.some(w => w.table === prepressSessions)).toBe(failurePoint === "return_audit");
-    expect(f.writes).toHaveLength(0); expect(artwork.role).toBe("artwork"); expect(finalizeUpload).not.toHaveBeenCalled();
+    expect(attempted.some(w => w.table === prepressSessions)).toBe(true);
+    expect(f.writes).toHaveLength(0);
+    expect(finalizeUpload).not.toHaveBeenCalled();
   });
 });

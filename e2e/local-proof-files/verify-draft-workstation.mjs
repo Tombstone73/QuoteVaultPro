@@ -38,7 +38,7 @@ await page.route('**/api/**', async route => {
     creates++; createKeys.push(req.headers()['idempotency-key']); const body = req.postDataJSON();
     expect(body.mode).toBe('uploaded'); expect(body.proofFileId).toBe('manual-proof-artifact'); expect(body.pdfNotes).toBe('Please check contour placement.');
     if (creates === 1) return json({ error: 'Synthetic storage unavailable. Retry draft creation.' }, 503);
-    const version = { ...snapshot.detail.currentActionableProofVersion, id: 'synthetic-new-version', proofFileId: 'manual-proof-artifact', versionNumber: 3, status: 'draft',
+    const version = { ...snapshot.detail.currentActionableProofVersion, id: 'synthetic-new-version', proofFileId: 'manual-proof-artifact', versionNumber: 3, status: 'draft', customerVersionNumber: null, staffCreatedDraft: true,
       customerMessage: body.customerMessage, internalNotes: body.internalNotes, pdfNotes: body.pdfNotes, manualSourceAttachmentId: body.proofFileId, primaryLineItemId: lineId };
     snapshot.detail.proofVersionHistory.unshift(version); snapshot.detail.currentActionableProofVersion = version; snapshot.detail.currentActionableProofVersionId = version.id;
     snapshot.queue.rows.forEach(row => { if (row.lineItemId === lineId) { row.currentDisplayedProofVersionId = version.id; row.currentDisplayedProofVersionStatus = 'draft'; } });
@@ -49,6 +49,7 @@ await page.route('**/api/**', async route => {
     expect(url.pathname).toContain('synthetic-new-version');
     const delivery = { status: 'failed', retryable: true, message: 'Proof email delivery failed. Retry notification for this exact version.' };
     snapshot.detail.currentActionableProofVersion.status = 'awaiting_response'; snapshot.detail.currentActionableProofVersion.delivery = delivery;
+    snapshot.detail.currentActionableProofVersion.customerVersionNumber = 1; snapshot.detail.currentActionableProofVersion.sentAt = new Date().toISOString();
     return json({ success: true, data: { delivery } });
   }
   if (req.method() === 'POST' && url.pathname.endsWith('/return-upstream')) { returns++; expect(req.postDataJSON().reason).toBe('Correct the source contour.'); return json({ success: true, data: {} }); }
@@ -56,7 +57,7 @@ await page.route('**/api/**', async route => {
 });
 try {
   await page.goto(`http://127.0.0.1:4198/production/proofing?lineItemId=${lineId}`, { waitUntil: "domcontentloaded", timeout: 60_000 });
-  await expect(page.getByRole('button', { name: 'Create Proof Draft', exact: true }).first()).toBeEnabled({ timeout: 30_000 });
+  await expect(page.getByRole('button', { name: 'Generate Proof Draft', exact: true }).first()).toBeEnabled({ timeout: 30_000 });
   await expect(page.getByRole('button', { name: 'Add Artwork', exact: true })).toBeVisible();
   await page.getByLabel('New source artwork', { exact: true }).setInputFiles({ name: 'new-artwork.pdf', mimeType: 'application/pdf', buffer: Buffer.from(snapshot.pdf, 'base64') });
   await page.getByRole('button', { name: 'Add Artwork', exact: true }).click();
@@ -68,7 +69,7 @@ try {
   await design.getByLabel('Reason', { exact: true }).fill('Correct the source contour.');
   await design.getByRole('button', { name: 'Return to Design', exact: true }).click();
   await expect(design).not.toBeVisible(); expect(returns).toBe(1);
-  await page.getByRole('button', { name: 'Create Proof Draft', exact: true }).first().click();
+  await page.getByRole('button', { name: 'Generate Proof Draft', exact: true }).first().click();
   const dialog = page.getByRole('dialog', { name: 'Create Artwork Proof Draft' });
   await dialog.getByRole('button', { name: 'Manual Proof File', exact: true }).click();
   await dialog.getByLabel('Upload new proof file', { exact: true }).setInputFiles({ name: 'manual-proof.pdf', mimeType: 'application/pdf', buffer: Buffer.from(snapshot.pdf, 'base64') });
@@ -82,14 +83,17 @@ try {
   const uploadsAfterFailure = uploads;
   await dialog.getByRole('button', { name: 'Create Draft', exact: true }).click();
   const send = page.getByRole('dialog', { name: 'Send Proof for Review' });
+  await expect(dialog).not.toBeVisible();
+  await expect(send).not.toBeVisible();
+  await page.getByRole('button', { name: 'Send proof', exact: true }).click();
   await expect(send).toBeVisible(); expect(uploads).toBe(uploadsAfterFailure); expect(createKeys[0]).toBeTruthy(); expect(createKeys[1]).toBe(createKeys[0]);
-  await expect(send).toContainText('Version 3');
+  await expect(send).toContainText('Draft · Not sent');
   await send.getByRole('button', { name: 'Send proof', exact: true }).click();
   await expect(page.getByText('Proof email failed — retry notification', { exact: true })).toBeVisible();
   await expect(send).not.toBeVisible();
   await page.getByRole('button', { name: 'Retry Notification', exact: true }).click();
   const retry = page.getByRole('dialog', { name: 'Resend Proof Notification' });
-  await expect(retry).toContainText('Version 3');
+  await expect(retry).toContainText('Sent proof v1');
   await expect(retry.getByLabel('Customer note for this proof', { exact: true })).toHaveAttribute('readonly', '');
   await retry.getByRole('button', { name: 'Cancel', exact: true }).click();
   await mkdir('node_modules/.cache/proofing-browser', { recursive: true });

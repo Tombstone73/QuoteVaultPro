@@ -37,6 +37,8 @@ beforeAll(async () => {
   app = express(); app.use(express.json());
   const { registerProofingRoutes } = await import("../routes/proofing.routes");
   registerProofingRoutes(app, { isAuthenticated: auth, tenantContext: tenant, isAdmin: auth, assertInternalUser: () => true });
+  const { registerPortalProofRoutes } = await import("../routes/portalProof.routes");
+  registerPortalProofRoutes(app);
   proofing = await import("../services/proofingService");
 }, 120000);
 afterAll(async () => {
@@ -558,8 +560,9 @@ test("missing original blocks readiness/readback and send without mutating proof
 }, 120000);
 
 
-async function manualPdf(f: Awaited<ReturnType<typeof fixture>>) {
-  const document = await PDFDocument.create(); document.addPage([144, 144]).drawText("Synthetic manual artwork proof");
+async function manualPdf(f: Awaited<ReturnType<typeof fixture>>, pages = 1) {
+  const document = await PDFDocument.create();
+  for (let page = 1; page <= pages; page++) document.addPage([2592, 576]).drawText(`Synthetic manual artwork proof, page ${page}`);
   const buffer = Buffer.from(await document.save());
   return storageApplicationService.finalizeUpload({ organizationId: org, createdByUserId: actor,
     resource: { organizationId: org, resourceType: "order", resourceId: f.order.id, lineItemId: f.line.id },
@@ -620,10 +623,105 @@ test("proof delivery failure is persisted separately; exact-version retry is dup
   const changedNotes = await request(app).post(`/api/proofing/versions/${version.id}/resend`).set("Idempotency-Key", randomUUID()).send({ sentToEmail: "qa@example.test", customerMessage: "Mutate sent approval notes" });
   expect(changedNotes.status).toBe(409); expect(transport).toHaveBeenCalledTimes(2);
   expect((await proofing.resolveLineItemProofingTruth(db, { organizationId: org, lineItemId: f.line.id })).currentActionableProofVersion?.delivery?.status).toBe("accepted");
-  const blockedEdit = await request(app).post(`/api/proofing/line-item/${f.line.id}/versions`).set("Idempotency-Key", randomUUID()).send({ mode: "generated" });
-  expect(blockedEdit.status).toBe(409);
+  const revision = await generate(f.line.id);
+  expect(revision.status).toBe(200);
+  expect(revision.body.data.proofVersion).toMatchObject({ status: "draft", customerVersionNumber: null });
   expect((await proofing.readProofVersionFile(db, { organizationId: org, proofVersionId: version.id })).buffer.length).toBeGreaterThan(0);
   transport.mockRestore();
+}, 120000);
+
+test("only deliberate release counts customer proof versions and earlier approval links survive", async () => {
+  const f = await fixture();
+  const original = await manualPdf(f, 2), replacement = await manualPdf(f);
+  const list = () => db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId, f.line.id));
+  for (const reason of ["artwork_saved", "artwork_deleted", "line_item_saved"] as const) {
+    await db.transaction(tx => proofing.autoSyncCanonicalProofForLineItem(tx, { organizationId: org, lineItemId: f.line.id, actorUserId: actor, reason }));
+    await request(app).get(`/api/proofing/line-item/${f.line.id}`).expect(200);
+    expect(await list()).toEqual([]);
+  }
+  const legacy = await db.insert(schema.lineItemProofVersions).values([
+    { organizationId: org, lineItemId: f.line.id, orderId: f.order.id, proofFileId: original.linkedRecord.id,
+      versionNumber: 1, status: "superseded", createdByUserId: actor, internalNotes: "Auto-synced from persisted artwork (artwork_saved)" },
+    { organizationId: org, lineItemId: f.line.id, orderId: f.order.id, proofFileId: replacement.linkedRecord.id,
+      versionNumber: 2, status: "draft", createdByUserId: actor, internalNotes: "Auto-synced from persisted artwork (artwork_saved)" },
+  ]).returning();
+  await db.insert(schema.proofVersionLineItems).values(legacy.map(version => ({ organizationId: org, orderId: f.order.id,
+    lineItemId: f.line.id, proofVersionId: version.id })));
+  const { emailService } = await import("../emailService");
+  const transport = jest.spyOn(emailService, "sendEmail").mockResolvedValue("synthetic-accepted");
+  const send = (id: string, key = randomUUID()) => request(app).post(`/api/proofing/versions/${id}/send`)
+    .set("Idempotency-Key", key).send({ sentToEmail: "proof-reviewer@example.test" });
+  const detail = async () => (await request(app).get(`/api/proofing/line-item/${f.line.id}`).expect(200)).body.data;
+  try {
+    const legacyDetail = await detail();
+    expect(legacyDetail.currentActionableProofVersion).toBeNull();
+    expect(legacyDetail.proofVersionHistory.map((version: {id: string}) => version.id)).toEqual([legacy[1].id, legacy[0].id]);
+    await send(legacy[1].id).expect(409);
+    expect(transport).not.toHaveBeenCalled();
+    const prepare = async (previous?: { id: string; updatedAt: string }) => {
+      const response = await request(app).post(`/api/proofing/line-item/${f.line.id}/versions`).set("Idempotency-Key", randomUUID())
+        .send({ mode: "uploaded", proofFileId: replacement.linkedRecord.id,
+          ...(previous && { revisesProofVersionId: previous.id, expectedUpdatedAt: previous.updatedAt }) }).expect(200);
+      const draft = response.body.data.proofVersion;
+      expect(draft).toMatchObject({ status: "draft", customerVersionNumber: null });
+      return draft;
+    };
+    const firstDraft = await prepare();
+    const secondDraft = await prepare(firstDraft);
+    const sendable = await prepare(secondDraft);
+    expect((await detail()).currentActionableProofVersion).toMatchObject({ id: sendable.id, staffCreatedDraft: true, customerVersionNumber: null });
+    expect((await list()).every(version => version.sentAt === null)).toBe(true);
+    await send(secondDraft.id).expect(409);
+    await send(sendable.id).expect(200);
+    const token = transport.mock.calls[0][1].html?.match(/\/portal\/proof\/([A-Za-z0-9_-]+)/)?.[1];
+    if (!token) throw new Error("Controlled delivery did not include an approval link");
+    const portal = () => request(app).get(`/api/portal/proof/${token}`).expect(200);
+    expect((await portal()).body.data.proofVersion).toMatchObject({ id: sendable.id, versionNumber: 1 });
+    const firstAttachment = (await portal()).body.data.attachments[0];
+    expect(firstAttachment.id).toBe(sendable.proofFileId);
+    const firstFile = await proofing.readProofVersionFile(db, { organizationId: org, proofVersionId: sendable.id });
+    expect((await PDFDocument.load(firstFile.buffer)).getPageCount()).toBe(1);
+    await send(sendable.id).expect(409);
+    expect(transport).toHaveBeenCalledTimes(1);
+    const next = await prepare();
+    expect((await portal()).body.data.proofVersion.versionNumber).toBe(1);
+    await send(next.id).expect(200);
+    expect(transport).toHaveBeenCalledTimes(2);
+    const released = (await list()).filter(version => version.sentAt);
+    expect(released.map(version => [version.id, version.customerVersionNumber])).toEqual(expect.arrayContaining([[sendable.id, 1], [next.id, 2]]));
+    expect(released).toHaveLength(2);
+    expect((await portal()).body.data.proofVersion).toMatchObject({ id: sendable.id, versionNumber: 1 });
+    expect((await portal()).body.data.attachments[0]).toEqual(firstAttachment);
+    expect((await proofing.readProofVersionFile(db, { organizationId: org, proofVersionId: sendable.id })).buffer).toEqual(firstFile.buffer);
+    expect((await list()).find(version => version.id === legacy[0].id)).toMatchObject({ status: "superseded", sentAt: null });
+  } finally {
+    transport.mockRestore();
+  }
+}, 120000);
+
+test("a previously released internal label and its customer decision survive a new release", async () => {
+  const f = await fixture();
+  const original = (await generate(f.line.id).expect(200)).body.data.proofVersion;
+  const { createProofAccessToken } = await import("../services/proofAccessTokenService");
+  const { rawToken } = await db.transaction(async tx => {
+    await proofing.markProofVersionSent(tx, { organizationId: org, proofVersionId: original.id, actorUserId: actor });
+    await tx.update(schema.lineItemProofVersions).set({ customerVersionNumber: null, versionNumber: 4 })
+      .where(eq(schema.lineItemProofVersions.id, original.id));
+    return createProofAccessToken(tx, { organizationId: org, lineItemId: f.line.id, proofVersionId: original.id,
+      expiresAt: new Date(Date.now() + 3600000), createdBy: actor });
+  });
+  await db.transaction(tx => proofing.recordProofResponse(tx, { organizationId: org, proofVersionId: original.id, actorUserId: actor, decision: "approved" }));
+  const portal = () => request(app).get(`/api/portal/proof/${rawToken}`).expect(200);
+  const before = (await portal()).body.data;
+  expect(before.proofVersion).toMatchObject({ id: original.id, versionNumber: 4 });
+  const revision = (await generate(f.line.id).expect(200)).body.data.proofVersion;
+  const result = await db.transaction(tx => proofing.markProofVersionSent(tx, { organizationId: org, proofVersionId: revision.id, actorUserId: actor }));
+  expect(result.proofVersion.customerVersionNumber).toBe(5);
+  const after = (await portal()).body.data;
+  expect(after.proofVersion).toEqual(before.proofVersion);
+  expect(after.attachments).toEqual(before.attachments);
+  expect((await proofing.resolveLineItemProofingTruth(db, { organizationId: org, lineItemId: f.line.id })).proofDecisionHistory)
+    .toContainEqual(expect.objectContaining({ proofVersionId: original.id, decision: "approved" }));
 }, 120000);
 
 test("unknown email outcome prevents duplicate notification and tenant-scoped file access remains protected", async () => {

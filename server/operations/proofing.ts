@@ -70,7 +70,7 @@ async function revisionTarget(org: string, input: z.infer<typeof revisionInput>,
   if (original.lineItemId !== input.lineItemId || original.orderId !== source.orderId) throw new StaffOperationError(404, 'Proof does not belong to this line');
   const runner = tx ?? db, v = lineItemProofVersions;
   const [latest] = await runner.select({ id: v.id }).from(v).where(and(eq(v.organizationId, org), eq(v.lineItemId, input.lineItemId))).orderBy(desc(v.versionNumber)).limit(1);
-  if (latest?.id !== original.proofVersionId || ['awaiting_response', 'cancelled', 'superseded'].includes(original.status)) throw new StaffOperationError(409, 'Select the latest proof without an outstanding review');
+  if (latest?.id !== original.proofVersionId || ['cancelled', 'superseded'].includes(original.status)) throw new StaffOperationError(409, 'Select the latest active proof');
   const members = await runner.select({ lineItemId: proofVersionLineItems.lineItemId, updatedAt: orderLineItems.updatedAt }).from(proofVersionLineItems)
     .innerJoin(orderLineItems, and(eq(orderLineItems.id, proofVersionLineItems.lineItemId), eq(orderLineItems.orderId, source.orderId)))
     .where(and(eq(proofVersionLineItems.organizationId, org), eq(proofVersionLineItems.proofVersionId, original.proofVersionId))).orderBy(proofVersionLineItems.lineItemId);
@@ -130,7 +130,7 @@ export async function applyStaffProofResponse(tx: StaffOperationTransaction, act
 async function proofTarget(organizationId: string, proofVersionId: string, tx?: StaffOperationTransaction) {
   const runner = tx ?? db;
   const v = lineItemProofVersions;
-  const query = runner.select({ orderId: v.orderId, lineItemId: v.lineItemId, proofVersionId: v.id, status: v.status, versionNumber: v.versionNumber,
+  const query = runner.select({ orderId: v.orderId, lineItemId: v.lineItemId, proofVersionId: v.id, status: v.status, versionNumber: v.versionNumber, customerVersionNumber: v.customerVersionNumber,
     updatedAt: v.updatedAt, attachmentId: orderAttachments.id, fileRecordId: orderAttachments.fileRecordId, fileName: orderAttachments.fileName,
     attachmentUpdatedAt: orderAttachments.updatedAt, orderUpdatedAt: orders.updatedAt }).from(v)
     .innerJoin(orders, and(eq(orders.id, v.orderId), eq(orders.organizationId, organizationId)))
@@ -190,7 +190,9 @@ export function proofDeliveryOperation(resend: boolean) {
     effects: [resend ? 'Refresh customer proof access for this revision' : 'Transition the package lines to proof review', 'Queue one customer email containing a private approval link; delivery is not approval'],
     async authorizeReceipt(actor, i, tx) { await proofTarget(actor.organizationId, i.proofVersionId, tx); },
     async preview(actor, i, tx) { const details = await review(actor.organizationId, i.proofVersionId, tx);
-      return { summary: `${resend ? 'Resend' : 'Send'} proof v${details.proof.versionNumber} to ${details.recipient}`, details, revision: JSON.stringify(details) }; },
+      return { summary: resend
+      ? `Resend proof v${details.proof.customerVersionNumber ?? details.proof.versionNumber} to ${details.recipient}`
+      : `Send proof to ${details.recipient}`, details, revision: JSON.stringify(details) }; },
     async execute(actor, i, tx) {
       const details = await review(actor.organizationId, i.proofVersionId, tx);
       const origin = z.string().url().safeParse(process.env.APP_PUBLIC_WEB_ORIGIN || process.env.APP_URL);
@@ -200,7 +202,7 @@ export function proofDeliveryOperation(resend: boolean) {
       const attemptId = await claimProofEmailDelivery(tx, args);
       const result = resend ? await resendProofVersion(tx, args) : await canonicalProofingOperations.sendVersion(tx, args);
       await tx.insert(auditLogs).values({ organizationId: actor.organizationId, userId: actor.userId, userName: actor.email, actionType: 'UPDATE',
-        entityType: 'line_item_proof_version', entityId: i.proofVersionId, description: `${resend ? 'Resent' : 'Sent'} proof version ${details.proof.versionNumber} for review`,
+        entityType: 'line_item_proof_version', entityId: i.proofVersionId, description: `${resend ? 'Resent' : 'Sent'} proof version ${result.proofVersion.customerVersionNumber ?? result.proofVersion.versionNumber} for review`,
         newValues: { status: result.proofVersion.status, sentToEmail: details.recipient }, ipAddress: actor.ipAddress, userAgent: actor.userAgent });
       const job = { dispatch: 'queued', customerId: details.customerId, proofFileId: details.proof.attachmentId, recipient: details.recipient, origin: new URL(origin.data).origin };
       await tx.update(auditLogs).set({ newValues: sql`${auditLogs.newValues} || ${JSON.stringify(job)}::jsonb` }).where(and(eq(auditLogs.id, attemptId), eq(auditLogs.organizationId, actor.organizationId)));

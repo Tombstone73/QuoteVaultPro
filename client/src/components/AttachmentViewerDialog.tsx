@@ -67,6 +67,7 @@ interface AttachmentViewerDialogProps {
   onDownload?: (attachment: AttachmentData) => void;
   hideFilmstrip?: boolean;
   showMetaPanel?: boolean;
+  inline?: boolean;
 }
 
 function getAttachmentName(attachment: AttachmentData | null | undefined) {
@@ -189,6 +190,7 @@ export function AttachmentViewerDialog({
   onDownload,
   hideFilmstrip = true,
   showMetaPanel = false,
+  inline = false,
 }: AttachmentViewerDialogProps) {
   const { toast } = useToast();
   // Avoid coupling PDF rendering to Vite's `import.meta` in non-browser test
@@ -532,8 +534,8 @@ export function AttachmentViewerDialog({
     const element = pdfStageRef.current;
     const updateSize = () => {
       const rect = element.getBoundingClientRect();
-      const nextWidth = Math.round(rect.width);
-      const nextHeight = Math.round(rect.height);
+      const nextWidth = element.clientWidth || Math.round(rect.width);
+      const nextHeight = element.clientHeight || Math.round(rect.height);
       setPdfStageSize((current) => {
         if (current.width === nextWidth && current.height === nextHeight) {
           return current;
@@ -887,11 +889,15 @@ export function AttachmentViewerDialog({
 
     if (isPdf && pdfDocument && !pdfError) {
       return (
-        <div className="flex h-full min-h-[360px] flex-col rounded-lg bg-muted/30">
+        <div className={cn("flex h-full flex-col rounded-lg bg-muted/30", inline ? "min-h-0" : "min-h-[360px]")}>
           <div
             ref={pdfStageRef}
+            role="region"
+            aria-label="PDF page viewport"
+            tabIndex={0}
             className={cn(
-              "flex min-h-[360px] flex-1 items-center justify-center overflow-auto rounded-lg border border-border bg-zinc-950/90 p-4 select-none touch-none",
+              "flex flex-1 items-start justify-start overflow-auto rounded-lg border border-border bg-zinc-950/90 p-4 select-none touch-none",
+              inline ? "min-h-0" : "min-h-[360px]",
               canPanPdf ? (isPdfDragging ? "cursor-grabbing" : "cursor-grab") : "cursor-default"
             )}
             onPointerDown={handlePdfPointerDown}
@@ -903,7 +909,7 @@ export function AttachmentViewerDialog({
             {pdfLoading ? (
               <div className="text-sm text-muted-foreground">Loading PDF…</div>
             ) : (
-              <canvas ref={pdfCanvasRef} data-testid="attachment-viewer-pdf-canvas" className="block shrink-0 rounded-md bg-white shadow-2xl" />
+              <canvas ref={pdfCanvasRef} data-testid="attachment-viewer-pdf-canvas" className="m-auto block shrink-0 rounded-md bg-white shadow-2xl" />
             )}
           </div>
         </div>
@@ -937,29 +943,8 @@ export function AttachmentViewerDialog({
     );
   };
 
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent hideClose className="h-[94vh] max-h-[94vh] w-[min(1600px,98vw)] max-w-[min(1600px,98vw)] overflow-hidden p-0">
-        <DialogHeader className="border-b border-border px-6 py-4 text-left">
-          <div className="flex flex-col gap-4 pr-8 xl:flex-row xl:items-start xl:justify-between">
-            <div className="min-w-0">
-              <DialogTitle className="truncate pr-4">
-                {fileName}
-                {galleryAttachments ? (
-                  <span className="ml-2 text-sm font-normal text-muted-foreground">
-                    ({selectedIndex + 1} of {attachmentCount})
-                  </span>
-                ) : null}
-              </DialogTitle>
-              <DialogDescription className="mt-1">
-                <div className="space-y-1">
-                  <div>{effectiveMimeType ? `File type: ${effectiveMimeType}` : "Preview attachment"}</div>
-                  {!showMetaPanel ? <AttachmentPreviewMeta attachment={currentAttachment} /> : null}
-                </div>
-              </DialogDescription>
-            </div>
-
-            <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 xl:max-w-[55%]">
+  const viewerControls = (
+            <div className={cn("flex shrink-0 flex-wrap items-center gap-2", !inline && "justify-end xl:max-w-[55%]")}>
               {isImage ? (
                 <>
                   <Button type="button" variant="outline" size="icon" onClick={() => setZoomLevel((value) => Math.max(value - 0.25, 0.5))} title="Zoom out">
@@ -994,7 +979,7 @@ export function AttachmentViewerDialog({
                   </Button>
                   <Button type="button" variant="outline" size="icon" onClick={() => {
                     setPdfFitMode("custom");
-                    setPdfZoomLevel((value) => clampPdfZoom(value - 0.1));
+                    setPdfZoomLevel(clampPdfZoom(pdfRenderedScale / 1.25));
                   }} title="Zoom out">
                     <ZoomOut className="h-4 w-4" />
                   </Button>
@@ -1010,7 +995,7 @@ export function AttachmentViewerDialog({
                   </Button>
                   <Button type="button" variant="outline" size="icon" onClick={() => {
                     setPdfFitMode("custom");
-                    setPdfZoomLevel((value) => clampPdfZoom(value + 0.1));
+                    setPdfZoomLevel(clampPdfZoom(pdfRenderedScale * 1.25));
                   }} title="Zoom in">
                     <ZoomIn className="h-4 w-4" />
                   </Button>
@@ -1044,10 +1029,44 @@ export function AttachmentViewerDialog({
                   <ExternalLink className="h-4 w-4" />
                 </Button>
               ) : null}
-              <Button type="button" variant="ghost" size="icon" onClick={() => onOpenChange(false)} title="Close viewer">
+              {!inline && <Button type="button" variant="ghost" size="icon" onClick={() => onOpenChange(false)} title="Close viewer">
                 <X className="h-4 w-4" />
-              </Button>
+              </Button>}
             </div>
+  );
+
+  if (inline) {
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 p-2">
+        {viewerControls}
+        <div className="min-h-0 flex-1 overflow-hidden">{renderStage()}</div>
+      </div>
+    );
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent hideClose className="h-[94vh] max-h-[94vh] w-[min(1600px,98vw)] max-w-[min(1600px,98vw)] overflow-hidden p-0">
+        <DialogHeader className="border-b border-border px-6 py-4 text-left">
+          <div className="flex flex-col gap-4 pr-8 xl:flex-row xl:items-start xl:justify-between">
+            <div className="min-w-0">
+              <DialogTitle className="truncate pr-4">
+                {fileName}
+                {galleryAttachments ? (
+                  <span className="ml-2 text-sm font-normal text-muted-foreground">
+                    ({selectedIndex + 1} of {attachmentCount})
+                  </span>
+                ) : null}
+              </DialogTitle>
+              <DialogDescription className="mt-1">
+                <div className="space-y-1">
+                  <div>{effectiveMimeType ? `File type: ${effectiveMimeType}` : "Preview attachment"}</div>
+                  {!showMetaPanel ? <AttachmentPreviewMeta attachment={currentAttachment} /> : null}
+                </div>
+              </DialogDescription>
+            </div>
+
+            {viewerControls}
           </div>
         </DialogHeader>
 

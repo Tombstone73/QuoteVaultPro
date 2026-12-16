@@ -32,7 +32,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 
-import { AttachmentViewerDialog } from "@/components/AttachmentViewerDialog";
+import { AttachmentViewerDialog, type AttachmentData } from "@/components/AttachmentViewerDialog";
 import { CombinedProofSelectionBar } from "@/components/proofing/CombinedProofSelectionBar";
 import { PrintTicketActions } from "@/components/production/PrintTicketActions";
 import { Badge } from "@/components/ui/badge";
@@ -65,7 +65,6 @@ import { artworkPreviewLabel, shouldPollArtworkPreview } from "@/lib/artworkPrev
 import {
   getCanonicalProofWorkspaceMode,
   getDisplayedProofVersionId,
-  getHistoryPreviewLabel,
   type ProofWorkspaceMode,
 } from "@/lib/proofWorkspaceState";
 import { getProofPdfPageCountLabel } from "@/lib/proofViewerPageCount";
@@ -274,7 +273,10 @@ function formatRelativeTime(value: string | Date | null | undefined) {
 
 function formatVersionLabel(version: ProofVersionHistoryEntry | null | undefined) {
   if (!version) return "No proof selected";
-  return `Version ${version.versionNumber}`;
+  const released = version.customerVersionNumber ?? (version.sentAt ? version.versionNumber : null);
+  if (released != null) return `Sent proof v${released}`;
+  if (version.status === "draft" && version.staffCreatedDraft === false) return "Legacy draft · Not sent";
+  return version.status === "draft" ? "Draft · Not sent" : "Unsent proof history";
 }
 
 function getProofFileDisplayName(file: Pick<ProofFileRow, "displayFilename" | "computedDisplayFilename" | "originalFilename" | "fileName"> | null | undefined) {
@@ -373,6 +375,10 @@ function getStaffFacingStatus(args: {
     };
   }
 
+  if (displayedVersion?.status === "draft" && displayedVersion.staffCreatedDraft) {
+    return { label: "Draft · Not sent", badgeVariant: "outline" };
+  }
+
   if (detail?.approvedProofSource || row?.currentQueueStatus === "approved") {
     return {
       label: "Approved",
@@ -402,7 +408,7 @@ function getStaffFacingStatus(args: {
 
   if (displayedVersion?.status === "draft" || row?.currentQueueStatus === "awaiting_send") {
     return {
-      label: "Ready to Send",
+      label: "Draft · Not sent",
       badgeVariant: "outline",
     };
   }
@@ -415,7 +421,7 @@ function getStaffFacingStatus(args: {
   }
 
   return {
-    label: "No Active Proof",
+    label: "Awaiting proof creation",
     badgeVariant: "outline",
   };
 }
@@ -465,13 +471,6 @@ function getStatusNote(args: {
   }
 
   return null;
-}
-
-function getEmbeddedPdfUrl(url: string | null, compact: boolean) {
-  if (!url) return null;
-  if (!compact) return url;
-  const separator = url.includes("#") ? "&" : "#";
-  return `${url}${separator}navpanes=0&toolbar=0`;
 }
 
 const queueSectionMeta: Array<{
@@ -626,9 +625,8 @@ function getVersionStatusBadgeClass(status: ProofVersionStatus) {
   }
 }
 
-function getPrimaryActionLabel(canSendCurrentVersion: boolean, displayedVersion: ProofVersionHistoryEntry | null) {
-  if (!canSendCurrentVersion) return "New Proof Draft";
-  return `Send Draft v${displayedVersion?.versionNumber ?? "?"}`;
+function getPrimaryActionLabel(canSendCurrentVersion: boolean) {
+  return canSendCurrentVersion ? "Send proof" : "Generate Proof Draft";
 }
 
 function getProofPreviewIssue(args: {
@@ -1024,36 +1022,33 @@ export default function StaffProofingPage() {
   const rawPreviewUrl = getProofPreviewUrl(displayedFile);
   const previewUrl = staffPreviewBlobUrl || (rawPreviewUrl && !shouldFetchStaffPreviewAsBlob(rawPreviewUrl) ? rawPreviewUrl : null);
   const downloadUrl = getDownloadUrl(displayedFile);
-  const previewName = displayedFile?.originalFilename || displayedFile?.fileName || "Proof";
+  const sourceArtwork = !displayedVersion ? eligibleArtworkSources.find(source => getArtworkSourcePreviewUrl(source)) : null;
+  const sourceArtworkUrl = sourceArtwork ? getArtworkSourcePreviewUrl(sourceArtwork) : null;
+  const previewName = displayedFile?.originalFilename || displayedFile?.fileName
+    || sourceArtwork?.originalFilename || sourceArtwork?.fileName || (displayedVersion ? "Proof" : "No artwork selected");
   const previewIsPdf = Boolean(displayedFile && isPdfFile(displayedFile.mimeType || null, previewName));
   const previewIsImage = Boolean(displayedFile?.mimeType?.startsWith("image/"));
   const sendVersionMatchesPreview = Boolean(versionIdForSend && versionIdForSend === displayedVersionId);
-  const displayedFileForViewer = useMemo(
-    () =>
-      displayedFile
-        ? {
-            ...displayedFile,
-            originalUrl: rawPreviewUrl ?? displayedFile.originalUrl ?? null,
-            previewUrl: rawPreviewUrl ?? displayedFile.previewUrl ?? null,
-            downloadUrl: downloadUrl ?? displayedFile.downloadUrl ?? null,
-          }
-        : null,
-    [displayedFile, downloadUrl, rawPreviewUrl],
-  );
+  const displayedFileForViewer: AttachmentData | null = displayedFile ? {
+    id: displayedFile.id,
+    fileName: previewName,
+    fileSize: displayedFile.fileSize,
+    mimeType: displayedFile.mimeType,
+    originalUrl: rawPreviewUrl,
+    previewUrl: rawPreviewUrl,
+    downloadUrl,
+  } : sourceArtwork && sourceArtworkUrl ? {
+    id: sourceArtwork.id,
+    fileName: previewName,
+    mimeType: sourceArtwork.mimeType,
+    originalUrl: sourceArtworkUrl,
+    previewUrl: sourceArtworkUrl,
+  } : null;
   const proofFileReady = isProofFileReady({ available: Boolean(displayedFile), hasAuthenticatedPreview: Boolean(staffPreviewBlobUrl && loadedProofUrl === rawPreviewUrl), previewError: staffPreviewError || viewerPageCountError, previewLoading: staffPreviewLoading, verifying: proofFileQuery.isFetching });
-  const staffStatus = displayedVersion?.status === "draft" && !proofFileReady
-    ? { label: proofFileQuery.isFetching || staffPreviewLoading ? "Checking Proof File" : "Proof File Unavailable", badgeVariant: "destructive" as const }
-    : getStaffFacingStatus({ row: activeRow ?? undefined, detail, displayedVersion, artifact: currentArtifact });
+  const staffStatus = getStaffFacingStatus({ row: activeRow ?? undefined, detail, displayedVersion, artifact: currentArtifact });
   const latestCustomerFeedback = detail?.proofDecisionHistory?.[0] ?? null;
   const statusNote = getStatusNote({ detail, displayedVersion });
-  const [pdfViewerMode, setPdfViewerMode] = useState<"compact" | "default">("compact");
-  const embeddedPdfUrl = useMemo(() => {
-    if (!previewIsPdf || !previewUrl) return null;
-    const url = getEmbeddedPdfUrl(previewUrl, pdfViewerMode === "compact");
-    if (!url) return null;
-    const separator = url.includes("#") ? "&" : "#";
-    return `${url}${separator}zoom=${viewerZoom}`;
-  }, [pdfViewerMode, previewIsPdf, previewUrl, viewerZoom]);
+
   const proofPdfPageCountLabel = previewIsPdf
     ? getProofPdfPageCountLabel({
         pageCount: viewerPageCount,
@@ -1188,7 +1183,7 @@ export default function StaffProofingPage() {
     ];
     return candidates.find((value) => value && `${value}`.trim().length > 0) ?? null;
   }, [detail?.manualApprovalOverrideHistory, selectedOrder?.notesInternal, statusNote]);
-  const canSendCurrentVersion = workspaceMode === "active_proof" && displayedVersion?.status === "draft";
+  const canSendCurrentVersion = workspaceMode === "active_proof" && displayedVersion?.status === "draft" && displayedVersion.staffCreatedDraft === true;
   const currentProofIssue = getProofPreviewIssue({
     artifact: currentArtifact,
     sourceFileName: currentSnapshot?.sourceArtwork?.fileName ?? null,
@@ -1200,16 +1195,14 @@ export default function StaffProofingPage() {
     (displayedVersion?.status === "awaiting_response" || displayedVersion?.status === "draft");
   const canRecordDecision =
     displayedVersion?.id === detail?.currentActionableProofVersionId && displayedVersion?.status === "awaiting_response";
-  const primaryActionLabel = getPrimaryActionLabel(canSendCurrentVersion, displayedVersion);
+  const primaryActionLabel = getPrimaryActionLabel(canSendCurrentVersion);
   const hasSourceArtwork = Boolean(currentSnapshot?.sourceArtwork);
   const selectedGeneratedArtworkCount = selectedArtworkSourceIds.filter((id) =>
     selectableGeneratedArtworkSources.some((source) => source.id === id),
   ).length;
   const hasEligibleArtwork = selectableGeneratedArtworkSources.length > 0;
-  const hasBlockingSentProof = detail?.currentActionableProofVersion?.status === "awaiting_response";
   const generatedDraftDisabledReason = getGenerateProofDraftDisabledReason({
     hasEligibleArtwork: eligibleArtworkQuery.isLoading ? true : hasEligibleArtwork,
-    hasBlockingSentProof,
     hasPermission: Boolean(selectedRow),
   });
   const effectiveGeneratedDraftDisabledReason =
@@ -1219,7 +1212,6 @@ export default function StaffProofingPage() {
     (eligibleArtworkQuery.data?.data?.disabledReason ?? null);
   const uploadedDraftDisabledReason = (() => {
     if (!selectedRow) return "permission missing";
-    if (hasBlockingSentProof) return "existing sent proof must be cancelled or revised first";
     if (!uploadFile && !selectedExistingAttachmentId) return "select artwork or proof file";
     return null;
   })();
@@ -1424,10 +1416,8 @@ export default function StaffProofingPage() {
       setSendToEmail("");
       setSendToName("");
       setCustomerMessage("");
-      setEmailSubject(`Combined Proof Ready for Review - Version ${result.data.proofVersion.versionNumber}`);
-      setVersionIdForSend(result.data.proofVersion.id);
-      setSendDialogMode("send");
-      setSendDialogOpen(true);
+      setEmailSubject("");
+      setVersionIdForSend(null);
       toast({ title: "Combined proof created", description: `${result.data.lineItems.length} line items are included in one proof package.` });
     },
     onError: (error: Error) => {
@@ -1460,7 +1450,7 @@ export default function StaffProofingPage() {
             }),
           },
         );
-        return { data: result.data, isDraft: true };
+        return { data: result.data };
       }
 
       // Uploaded mode: create draft only, then show send dialog.
@@ -1506,9 +1496,9 @@ export default function StaffProofingPage() {
         },
       );
 
-      return { data: result.data, isDraft: true };
+      return { data: result.data };
     },
-    onSuccess: async ({ data, isDraft }) => {
+    onSuccess: async ({ data }) => {
       proofGenerationKeys.current.clear();
       queryClient.setQueryData(["/api/proofing/line-item", data.proofing.lineItemId], { success: true, data: data.proofing });
       void boundedProofingRequest(() => refreshProofing(data.proofing.lineItemId, data.proofing.orderId ?? selectedRow?.orderId)).catch((error: Error) => toast({ title: "Draft saved; refresh needs attention", description: error.message, variant: "destructive" }));
@@ -1527,22 +1517,7 @@ export default function StaffProofingPage() {
       setCreateCustomerNotes(""); setCreatePdfNotes(""); setRevisionBase(null);
       setUploadFile(null);
 
-      if (isDraft) {
-        // Open send dialog — pre-fill recipient from most recent prior sent version if available.
-        const prevSentVersion = data.proofing?.proofVersionHistory
-          ?.slice()
-          .reverse()
-          .find((v) => v.id !== data.proofVersion.id && v.sentToEmail);
-        const prevSentEmail = prevSentVersion?.sentToEmail ?? "";
-        setSendToEmail(prevSentEmail);
-        setSendToName(prevSentVersion?.sentToName ?? "");
-        setSendEmailSource(prevSentEmail ? "prefilled" : "");
-        setCustomerMessage(data.proofVersion.customerMessage ?? createCustomerNotes);
-        setEmailSubject(`Proof Ready for Review - Version ${data.proofVersion.versionNumber}`);
-        setVersionIdForSend(data.proofVersion.id);
-        setSendDialogMode("send");
-        setSendDialogOpen(true);
-      }
+      toast({ title: "Proof draft saved", description: "Review the file before sending it." });
     },
     onError: (error: Error) => {
       setCreateDraftError(error.message);
@@ -1881,7 +1856,7 @@ export default function StaffProofingPage() {
                 disabled={!selectedRow}
               >
                 <Upload className="mr-2 h-4 w-4" />
-                Create Proof Draft
+                Generate Proof Draft
               </Button>
             </div>
           </div>
@@ -1925,8 +1900,8 @@ export default function StaffProofingPage() {
           </div>
         ) : null}
 
-        <main className="flex min-h-0 flex-1 overflow-hidden">
-          <aside className="flex w-56 xl:w-80 shrink-0 flex-col border-r border-border dark:border-[#232948] bg-background dark:bg-[#0B1120]">
+        <main className="flex min-h-0 flex-1 flex-col overflow-y-auto xl:flex-row xl:overflow-hidden">
+          <aside className="flex max-h-52 w-full shrink-0 flex-col border-r xl:max-h-none xl:w-56 2xl:w-80 border-border dark:border-[#232948] bg-background dark:bg-[#0B1120]">
             <div className="custom-scrollbar flex-1 space-y-3 overflow-y-auto p-3">
               {queueQuery.isLoading ? (
                 <div className="space-y-2">
@@ -2044,7 +2019,7 @@ export default function StaffProofingPage() {
             </div>
           </aside>
 
-          <section className="relative flex flex-1 flex-col overflow-hidden bg-background dark:bg-[#0d1117]">
+          <section className="relative flex min-h-[38rem] min-w-0 flex-1 flex-col overflow-hidden xl:min-h-0 bg-background dark:bg-[#0d1117]">
             {detailQuery.isLoading ? (
               <div className="space-y-3 p-4">
                 <Skeleton className="h-14 w-full rounded-lg bg-card dark:bg-[#141824]" />
@@ -2070,7 +2045,7 @@ export default function StaffProofingPage() {
                 <div className="z-10 flex flex-wrap items-center justify-between gap-2 border-b border-border dark:border-[#232948] bg-background/60 dark:bg-[#0B1120]/60 p-3 backdrop-blur-md">
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <div className="rounded-full bg-rose-500/20 px-3 py-1 text-[10px] font-bold tracking-wider text-rose-800 dark:text-rose-500">
-                      {workspaceMode === "preparing" ? "Proof Preparation" : isHistoryPreview ? getHistoryPreviewLabel(displayedVersion?.status) : "Customer Visible Proof"}
+                      {displayedVersion ? formatVersionLabel(displayedVersion) : "Source artwork"}
                     </div>
                     <div>
                       <h2 className="break-all text-xs font-bold uppercase tracking-tight text-foreground dark:text-white">{previewName}</h2>
@@ -2078,13 +2053,13 @@ export default function StaffProofingPage() {
                         <p className="mt-0.5 text-[10px] font-semibold text-foreground dark:text-slate-300">{proofPdfPageCountLabel}</p>
                       ) : null}
                       <p className="text-[9px] text-muted-foreground dark:text-slate-500">
-                        {displayedVersion?.sentAt ? `Sent ${formatTimestamp(displayedVersion.sentAt)}` : `Created ${formatTimestamp(displayedVersion?.createdAt)}`}
+                        {displayedVersion?.sentAt ? `Sent ${formatTimestamp(displayedVersion.sentAt)}` : displayedVersion ? `Created ${formatTimestamp(displayedVersion.createdAt)}` : "Awaiting proof creation"}
                         {activityTimestamp ? ` • Last activity ${formatRelativeTime(activityTimestamp)}` : ""}
                       </p>
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <div className="flex items-center gap-1 rounded-lg border border-border dark:border-[#232948] bg-card dark:bg-[#141824] p-1">
+                    {previewIsImage && <div className="flex items-center gap-1 rounded-lg border border-border dark:border-[#232948] bg-card dark:bg-[#141824] p-1">
                       <button
                         type="button"
                         className="rounded p-1 text-muted-foreground dark:text-slate-400 transition-colors hover:bg-muted dark:hover:bg-slate-700"
@@ -2113,9 +2088,10 @@ export default function StaffProofingPage() {
                           100%
                         </button>
                       )}
-                    </div>
+                    </div>}
                     <button
                       type="button"
+                      aria-label="Download selected proof"
                       className="rounded-lg p-2 text-muted-foreground dark:text-slate-400 transition-all hover:bg-card dark:hover:bg-[#141824] hover:text-foreground dark:text-white"
                       onClick={() => downloadUrl && downloadFileFromUrl(downloadUrl, orderArtworkFilename(previewName, activeRow?.orderNumber ?? currentSnapshot?.orderNumber))}
                       disabled={!downloadUrl}
@@ -2126,7 +2102,9 @@ export default function StaffProofingPage() {
                       type="button"
                       className="rounded-lg p-2 text-muted-foreground dark:text-slate-400 transition-all hover:bg-card dark:hover:bg-[#141824] hover:text-foreground dark:text-white"
                       onClick={() => setViewerOpen(true)}
-                      disabled={!displayedFile}
+                      aria-label="Open full proof"
+                      title="Open full proof"
+                      disabled={!displayedFileForViewer}
                     >
                       <ExternalLink className="h-5 w-5" />
                     </button>
@@ -2137,7 +2115,7 @@ export default function StaffProofingPage() {
                   {["needs_design", "in_design", "ready_for_prepress", "in_prepress", "awaiting_proof_approval"].includes(selectedRow.workflowState) ? <ProofArtworkUpload key={selectedRow.lineItemId} orderId={selectedRow.orderId} lineItemId={selectedRow.lineItemId}
                     sources={eligibleArtworkSources} onUploaded={async () => { await refreshProofing(selectedRow.lineItemId, selectedRow.orderId); await eligibleArtworkQuery.refetch(); await filesQuery.refetch(); }} /> : <p className="text-xs text-muted-foreground">Artwork is released or historical. Use the canonical production return/rework action before replacing source artwork.</p>}
                   <div className="flex flex-wrap items-center gap-2">
-                    {displayedVersion?.status === "draft" ? <Button size="sm" variant="outline" onClick={() => openCreateProofDialog(detail?.currentDisplayedProofArtifact?.artifactKind === "generated" ? "generated" : "uploaded", "revision")}>Edit Draft (new version)</Button> : null}
+                    {displayedVersion?.status === "draft" && displayedVersion.staffCreatedDraft ? <Button size="sm" variant="outline" onClick={() => openCreateProofDialog(detail?.currentDisplayedProofArtifact?.artifactKind === "generated" ? "generated" : "uploaded", "revision")}>Edit Draft (new version)</Button> : null}
                     <Button size="sm" variant="outline" disabled={!canOverride || selectedRow.activeOwnerStationKey !== "prepress" || !selectedRow.activeOwnerJobId || !["ready_for_prepress", "in_prepress", "awaiting_proof_approval"].includes(selectedRow.workflowState) || !detail?.currentProofInputSnapshot?.lineItemUpdatedAt}
                       onClick={() => {
                         const target: ReturnUpstreamTarget = { lineItemId: selectedRow.lineItemId, orderId: selectedRow.orderId,
@@ -2151,7 +2129,7 @@ export default function StaffProofingPage() {
                   {displayedVersion?.delivery ? <div className="flex flex-wrap items-center gap-2"><p role="status" className="text-sm"><strong>Email: {displayedVersion.delivery.status}</strong> · {displayedVersion.delivery.message}</p>
                     {displayedVersion.delivery.retryable && displayedVersion.status === "awaiting_response" ? <Button size="sm" variant="outline" disabled={!canResendDisplayedVersion} onClick={() => {
                       setVersionIdForSend(displayedVersion.id); setSendToEmail(displayedVersion.sentToEmail ?? ""); setSendToName(displayedVersion.sentToName ?? "");
-                      setCustomerMessage(displayedVersion.customerMessage ?? ""); setEmailSubject(`Proof Ready for Review - Version ${displayedVersion.versionNumber}`);
+                      setCustomerMessage(displayedVersion.customerMessage ?? ""); setEmailSubject("");
                       setSendDialogMode("resend"); setSendDialogOpen(true);
                     }}>Retry Notification</Button> : null}
                   </div> : null}
@@ -2175,7 +2153,7 @@ export default function StaffProofingPage() {
 
                 {/* Proof render area — outer div scrolls when content overflows (zoom > fit).
                     No max-width cap here; the proof fills the available pane. */}
-                <div className="flex flex-1 overflow-auto bg-muted dark:bg-[radial-gradient(circle_at_center,_#141824,_#0b0e14)]">
+                <div className="flex min-h-0 flex-1 overflow-auto bg-muted dark:bg-[radial-gradient(circle_at_center,_#141824,_#0b0e14)]">
                   {!displayedVersion ? (
                     <div className="flex flex-1 items-start justify-center overflow-auto p-5 text-foreground dark:text-slate-200">
                       <div className="w-full max-w-5xl rounded-xl border border-border dark:border-[#2a3157] bg-background/80 dark:bg-slate-950/80 p-5 shadow-2xl">
@@ -2191,7 +2169,7 @@ export default function StaffProofingPage() {
                             disabled={!activeRow || Boolean(effectiveGeneratedDraftDisabledReason)}
                           >
                             <Upload className="mr-2 h-4 w-4" />
-                            Create Proof Draft
+                            Generate Proof Draft
                           </Button>
                         </div>
 
@@ -2223,6 +2201,14 @@ export default function StaffProofingPage() {
                           </div>
                         ) : null}
 
+                        {sourceArtwork && sourceArtworkUrl && (
+                          <div className="mt-4 flex h-[22rem] min-w-0 flex-col">
+                            <AttachmentViewerDialog inline open onOpenChange={() => {}} attachment={{
+                              id: sourceArtwork.id, fileName: previewName, mimeType: sourceArtwork.mimeType,
+                              originalUrl: sourceArtworkUrl, previewUrl: sourceArtworkUrl,
+                            }} />
+                          </div>
+                        )}
                         <div className="mt-4 space-y-3">
                           {eligibleArtworkQuery.isLoading ? (
                             <div className="rounded-lg border border-border dark:border-[#232948] p-5 text-sm text-muted-foreground dark:text-slate-400">Loading attached artwork…</div>
@@ -2351,27 +2337,10 @@ export default function StaffProofingPage() {
                         ) : null}
                       </div>
                     </div>
-                  ) : previewIsPdf && embeddedPdfUrl ? (
-                    /* PDF: fill 100% of the pane width; height driven by viewport. */
-                    <div className="relative flex-1">
-                      <iframe
-                        title={previewName}
-                        src={embeddedPdfUrl}
-                        className="h-full w-full bg-white"
-                        style={{ minHeight: "36rem" }}
-                      />
-                      {downloadUrl && (
-                        <a
-                          href={downloadUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="absolute bottom-4 right-4 flex items-center gap-1.5 rounded-md border border-border dark:border-slate-300 bg-white/90 px-2.5 py-1 text-[10px] font-medium text-muted-foreground dark:text-slate-600 shadow-sm backdrop-blur-sm hover:bg-white"
-                        >
-                          <ExternalLink className="h-3 w-3" />
-                          Open PDF
-                        </a>
-                      )}
-                    </div>
+                  ) : previewIsPdf && previewUrl && displayedFileForViewer ? (
+                    <AttachmentViewerDialog inline open onOpenChange={() => {}} attachment={{
+                      ...displayedFileForViewer, previewUrl,
+                    }} />
                   ) : previewIsImage && previewUrl && !previewImageError ? (
                     /* Image: natural width is viewerZoom% of the pane; height auto.
                        At 100% the image fills the full pane width. Zoom > 100 overflows
@@ -2476,7 +2445,7 @@ export default function StaffProofingPage() {
             )}
           </section>
 
-          <aside className="custom-scrollbar w-64 xl:w-96 min-w-0 shrink-0 overflow-y-auto border-l border-border dark:border-[#232948] bg-background dark:bg-[#0B1120]">
+          <aside className="custom-scrollbar w-full min-w-0 shrink-0 overflow-y-auto border-l xl:w-64 2xl:w-96 border-border dark:border-[#232948] bg-background dark:bg-[#0B1120]">
             <div className="border-b border-border dark:border-[#232948] bg-card/20 dark:bg-[#141824]/20 p-6">
               {detailQuery.isLoading ? (
                 <Skeleton className="h-24 w-full rounded-lg bg-card dark:bg-[#141824]" />
@@ -2489,7 +2458,6 @@ export default function StaffProofingPage() {
                           Order {orderLabel ? `#${orderLabel}` : activeOrderId}
                         </span>
                         <div className="flex gap-2">
-                          {displayedVersion ? <span className="rounded-md border border-border dark:border-[#232948] bg-muted dark:bg-slate-800 px-2 py-0.5 text-[9px] font-bold text-muted-foreground dark:text-slate-400">v{displayedVersion.versionNumber}</span> : null}
                           <span className={`rounded-md px-2 py-0.5 text-[9px] font-bold uppercase tracking-tight ${queueBadgeClass}`}>
                             {staffStatus.label}
                           </span>
@@ -2526,7 +2494,6 @@ export default function StaffProofingPage() {
                           variant="outline"
                           className="h-10 w-full rounded-xl border-border dark:border-[#232948] bg-transparent text-[10px] font-bold uppercase tracking-wider text-foreground dark:text-slate-200 transition-all hover:bg-muted dark:hover:bg-slate-800"
                           onClick={() => openCreateProofDialog("generated", "revision")}
-                          disabled={Boolean(hasBlockingSentProof)}
                         >
                           Create New Revision
                         </Button>
@@ -2542,7 +2509,7 @@ export default function StaffProofingPage() {
                         setSendToName(displayedVersion?.sentToName ?? "");
                         setSendEmailSource(prefill ? "prefilled" : "");
                         setCustomerMessage(displayedVersion?.customerMessage ?? "");
-                        setEmailSubject(`Proof Ready for Review - Version ${displayedVersion?.versionNumber ?? ""}`);
+                        setEmailSubject("");
                         setVersionIdForSend(displayedVersion?.id ?? null);
                         setSendDialogMode("send");
                         setSendDialogOpen(true);
@@ -2614,14 +2581,13 @@ export default function StaffProofingPage() {
                       variant="outline"
                       className="mt-3 h-10 w-full rounded-xl border-border dark:border-[#232948] bg-transparent text-[10px] font-bold uppercase tracking-wider text-foreground dark:text-slate-200 transition-all hover:bg-muted dark:hover:bg-slate-800"
                       onClick={() => openCreateProofDialog("generated")}
-                      disabled={Boolean(hasBlockingSentProof)}
                     >
                       Create New Revision
                     </Button>
                   ) : null}
                   {latestCustomerFeedback ? (
                     <p className="mt-3 text-center text-[10px] text-muted-foreground dark:text-slate-500">
-                      {displayedVersion?.sentAt ? `v${displayedVersion.versionNumber} sent ${formatTimestamp(displayedVersion.sentAt)}` : "Awaiting response"} • Last response: <span className="font-semibold text-rose-800 dark:text-rose-400">{getResponseSummary(latestCustomerFeedback)}</span>
+                      {displayedVersion?.sentAt ? `v${displayedVersion.customerVersionNumber ?? displayedVersion.versionNumber} sent ${formatTimestamp(displayedVersion.sentAt)}` : "Awaiting response"} • Last response: <span className="font-semibold text-rose-800 dark:text-rose-400">{getResponseSummary(latestCustomerFeedback)}</span>
                     </p>
                   ) : null}
                 </div>
@@ -2891,7 +2857,7 @@ export default function StaffProofingPage() {
                               className={`w-full rounded-lg border p-3 text-left transition-all ${isSelected ? "border-[#1337ec] bg-[#1337ec]/10" : "border-border dark:border-[#232948] bg-card/40 dark:bg-[#141824]/40 hover:border-border dark:hover:border-slate-600"}`}
                             >
                               <div className="flex items-center justify-between gap-2">
-                                <p className="text-sm font-medium text-foreground dark:text-white">Version {version.versionNumber}</p>
+                                <p className="text-sm font-medium text-foreground dark:text-white">{formatVersionLabel(version)}</p>
                                 <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${getVersionStatusBadgeClass(version.status)}`}>
                                   {getVersionStatusLabel(version.status)}
                                 </span>
@@ -2916,7 +2882,7 @@ export default function StaffProofingPage() {
                                   setSendToName(version.sentToName ?? "");
                                   setSendEmailSource(prefill ? "prefilled" : "");
                                   setCustomerMessage(version.customerMessage ?? "");
-                                  setEmailSubject(`Proof Ready for Review - Version ${version.versionNumber}`);
+                                  setEmailSubject("");
                                   setVersionIdForSend(version.id);
                                   setSendDialogMode("send");
                                   setSendDialogOpen(true);
@@ -2939,7 +2905,7 @@ export default function StaffProofingPage() {
                                   setSendToName(version.sentToName ?? "");
                                   setSendEmailSource(prefill ? "prefilled" : "");
                                   setCustomerMessage(version.customerMessage ?? "");
-                                  setEmailSubject(`Proof Ready for Review - Version ${version.versionNumber}`);
+                                  setEmailSubject("");
                                   setVersionIdForSend(version.id);
                                   setSendDialogMode("resend");
                                   setSendDialogOpen(true);
@@ -2964,7 +2930,7 @@ export default function StaffProofingPage() {
         </main>
       </div>
 
-      <AttachmentViewerDialog orderNumber={activeRow?.orderNumber ?? currentSnapshot?.orderNumber} attachment={displayedFileForViewer as any} open={viewerOpen} onOpenChange={setViewerOpen} />
+      <AttachmentViewerDialog orderNumber={activeRow?.orderNumber ?? currentSnapshot?.orderNumber} attachment={displayedFileForViewer} open={viewerOpen} onOpenChange={setViewerOpen} />
 
       <Dialog open={combinedProofDialogOpen} onOpenChange={setCombinedProofDialogOpen}>
         <DialogContent className="sm:max-w-2xl">
@@ -3073,7 +3039,7 @@ export default function StaffProofingPage() {
             <DialogTitle>{proofCreationIntent === "revision" ? "Create New Proof Revision" : "Create Artwork Proof Draft"}</DialogTitle>
             <DialogDescription>
               {proofCreationIntent === "revision"
-                ? `Create a new draft revision from the current proof setup${displayedVersion ? ` after Version ${displayedVersion.versionNumber}` : ""}. The prior version remains historical.`
+                ? `Create a new draft revision from the current proof setup${displayedVersion ? ` after ${formatVersionLabel(displayedVersion)}` : ""}. The prior version remains historical.`
                 : "Review exactly which artwork is included, then create a draft. You will confirm the recipient before it is sent."}
             </DialogDescription>
           </DialogHeader>
@@ -3268,7 +3234,7 @@ export default function StaffProofingPage() {
               }
             >
               {createDraftMutation.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Upload className="mr-2 h-4 w-4" />}
-              {createMode === "generated" ? "Generate Draft" : "Create Draft"}
+              {createMode === "generated" ? "Generate Proof Draft" : "Create Draft"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -3308,7 +3274,7 @@ export default function StaffProofingPage() {
                   />
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-medium leading-tight">
-                      Version {displayedVersion.versionNumber}
+                      {formatVersionLabel(displayedVersion)}
                       {displayedFile ? ` — ${displayedFile.originalFilename || displayedFile.fileName || "Proof file"}` : ""}
                     </p>
                     <p className="mt-0.5 text-xs text-muted-foreground capitalize">{displayedVersion.status.replace(/_/g, " ")}</p>

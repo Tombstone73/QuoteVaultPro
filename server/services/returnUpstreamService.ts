@@ -109,8 +109,8 @@ export async function returnUpstreamInTransaction(tx: any, input: ReturnUpstream
     : !isPrepressOwnershipJob({ stationKey: transition.activeOwnerStationKey, stepKey: transition.activeOwnerStepKey }))) {
     throw new ReturnUpstreamError("Upstream ownership could not be established safely.", "UPSTREAM_OWNER_FAILED");
   }
-  // Proofing can resume a draft/sent proof without replacing it. A retired approval has no
-  // current pointer, so normal synchronization creates a new numbered version, even for the same file.
+  // Keep existing proof history. An upstream return without an actionable
+  // proof waits for deliberate draft preparation in Proofing.
   const proofSync = command.destination === "proofing" && !proof.resumedProofVersionId
     ? await autoSyncCanonicalProofForLineItem(tx, { organizationId: input.organizationId, lineItemId: line.id, actorUserId: input.actorUserId, reason: "upstream_return" })
     : null;

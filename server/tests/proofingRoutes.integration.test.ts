@@ -2048,8 +2048,8 @@ describe("proofing route integration", () => {
     expect(artwork).toMatchObject({ id: artworkFileId, role: "artwork" });
   });
 
-  test("auto-syncs persisted artwork into a draft proof without sending a customer-visible proof", async () => {
-    const { lineItemId, artworkFileId } = await createLineItemFixture("auto_sync", {
+  test("keeps persisted artwork available without creating or sending a proof", async () => {
+    const { lineItemId } = await createLineItemFixture("auto_sync", {
       workflowState: "ready_for_prepress",
       requiresProofApproval: true,
       requiresPrepress: true,
@@ -2066,7 +2066,7 @@ describe("proofing route integration", () => {
       }),
     );
 
-    expect(result.status).toBe("draft_created");
+    expect(result.status).toBe("awaiting_creation");
 
     const truth = await resolveLineItemProofingTruth(db, {
       organizationId: orgId,
@@ -2074,16 +2074,15 @@ describe("proofing route integration", () => {
     });
 
     expect(truth.workflowState).toBe("ready_for_prepress");
-    expect(truth.currentActionableProofVersion?.status).toBe("draft");
-    expect(truth.currentActionableProofVersion?.sentToEmail).toBeNull();
-    expect(truth.currentActionableProofVersion?.proofFileId).not.toBe(artworkFileId);
+    expect(truth.currentActionableProofVersion).toBeNull();
+    expect(truth.proofVersionHistory).toEqual([]);
 
     const queue = await listProofingQueue(db, {
       organizationId: orgId,
-      slice: "awaiting_send",
+      slice: "all",
     });
 
-    expect(queue.rows.some((row: any) => row.lineItemId === lineItemId)).toBe(true);
+    expect(queue.rows.find((row: any) => row.lineItemId === lineItemId)?.currentQueueStatus).toBe("no_active_proof");
   });
 
   test("approves a proof, advances workflow, and rejects repeated approvals safely", async () => {
@@ -2189,7 +2188,7 @@ describe("proofing route integration", () => {
       }),
     );
 
-    expect(result.status).toBe("draft_refreshed");
+    expect(result.status).toBe("invalidated");
 
     const truth = await resolveLineItemProofingTruth(db, {
       organizationId: orgId,
@@ -2198,8 +2197,7 @@ describe("proofing route integration", () => {
 
     expect(truth.approvedProofVersionId).toBeNull();
     expect(truth.workflowState).toBe("ready_for_prepress");
-    expect(truth.currentActionableProofVersion?.status).toBe("draft");
-    expect(truth.currentActionableProofVersion?.sentToEmail).toBeNull();
+    expect(truth.currentActionableProofVersion).toBeNull();
 
     const versions = await db
       .select({ id: orderAttachments.id, role: orderAttachments.role })

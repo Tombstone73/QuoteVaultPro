@@ -10,6 +10,7 @@ describe("Proofing artwork PDF preview contract", () => {
     expect(page).toContain('title: "Unable to open artwork preview"');
     expect(page).toContain("openingArtworkPreviewId");
     expect(page).toContain("onClick={() => void openArtworkPreview(source)}");
-    expect(page).toContain("disabled={openingPdfPreview}");
+    expect(page).toContain("<AttachmentViewerDialog inline open");
+    expect(page).toContain('aria-label="Open full proof"');
   });
 });
