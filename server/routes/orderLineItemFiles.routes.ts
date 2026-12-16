@@ -63,6 +63,8 @@ import {
   updateArtworkSetQuantity,
 } from "../services/artwork/artworkSetOperations";
 
+const editableAttachmentRoles: NonNullable<typeof orderAttachments.$inferSelect.role>[] = ["artwork", "reference"];
+
 type SourceSides = {
   side: string | null;
   role: string;
@@ -328,7 +330,7 @@ export function registerOrderLineItemFileRoutes(
         .where(and(
           eq(orderAttachments.orderId, orderId),
           eq(orderAttachments.orderLineItemId, lineItemId),
-          inArray(orderAttachments.role, ["artwork", "reference"]),
+          inArray(orderAttachments.role, editableAttachmentRoles),
         ));
       const compatibilityByFileRecordId = new Map(
         compatibilityRows
@@ -417,11 +419,19 @@ export function registerOrderLineItemFileRoutes(
     const links=await r.select({id:assets.id,file:fileRecords.id,linkId:assetLinks.id,role:assetLinks.role}).from(assetLinks).innerJoin(assets,and(eq(assetLinks.assetId,assets.id),eq(assets.organizationId,org))).innerJoin(fileRecords,and(eq(fileRecords.id,assets.fileRecordId),eq(fileRecords.organizationId,org))).where(and(eq(assetLinks.organizationId,org),eq(assetLinks.parentType,'order_line_item'),eq(assetLinks.parentId,i.lineItemId))).orderBy(assetLinks.id);
     const workflow=await r.select().from(lineItemFiles).where(and(eq(lineItemFiles.organizationId,org),eq(lineItemFiles.orderId,i.orderId),eq(lineItemFiles.lineItemId,i.lineItemId),eq(lineItemFiles.status,'active'))).orderBy(lineItemFiles.id);
     const jobs=await r.select({id:productionJobs.id,status:productionJobs.status}).from(productionJobs).where(and(eq(productionJobs.organizationId,org),eq(productionJobs.orderId,i.orderId),eq(productionJobs.lineItemId,i.lineItemId))).orderBy(productionJobs.id);
-    const candidates=i.fileId?[...artwork.filter(a=>a.id===i.fileId).map(a=>a.file),...attachments.filter(a=>a.id===i.fileId).map(a=>a.fileRecordId),...links.filter(l=>l.id===i.fileId).map(l=>l.file)]:[];
+    // A proof can deliberately share the original's FileRecord. Only the
+    // source attachment and its compatibility links are editable here.
+    const sourceAttachments = attachments.filter(row => row.role !== null && editableAttachmentRoles.includes(row.role));
+    const sourceLinks = links.filter(link => link.role !== "proof");
+    if (i.fileId && (attachments.some(row => row.id === i.fileId && !sourceAttachments.includes(row))
+      || links.some(link => link.id === i.fileId && link.role === "proof"))) {
+      throw new StaffOperationError(409, "Proof and production output must be managed in their own workflow.");
+    }
+    const candidates=i.fileId?[...artwork.filter(a=>a.id===i.fileId).map(a=>a.file),...sourceAttachments.filter(a=>a.id===i.fileId).map(a=>a.fileRecordId),...sourceLinks.filter(l=>l.id===i.fileId).map(l=>l.file)]:[];
     if(candidates.length>1)throw new StaffOperationError(409,'Ambiguous artwork handle');
     const match=candidates[0];
-    if(i.fileId && (!match || !(artwork.some(a=>a.file===match)||links.some(l=>l.file===match)))) throw new StaffOperationError(404,'Scoped canonical artwork unavailable');
-    const matchingAttachments = attachments.filter(row => row.fileRecordId === match);
+    if(i.fileId && (!match || !(artwork.some(a=>a.file===match)||sourceLinks.some(l=>l.file===match)))) throw new StaffOperationError(404,'Scoped canonical artwork unavailable');
+    const matchingAttachments = sourceAttachments.filter(row => row.fileRecordId === match);
     const matchingArtwork = artwork.filter(row => row.file === match);
     const pair = inboundSharedSource(matchingArtwork);
     const sharedAttachments = matchingFrontBackAttachments(matchingAttachments);
@@ -439,7 +449,7 @@ export function registerOrderLineItemFileRoutes(
     const source=match?await r.select({id:fileRecords.id,state:fileRecords.lifecycleState,checksum:fileRecords.checksum,size:fileRecords.sizeBytes,updated:fileRecords.updatedAt}).from(fileRecords).where(and(eq(fileRecords.organizationId,org),eq(fileRecords.id,match))).limit(1):[];
     if(match && (!source.length || !['stored_hot','stored_warm','stored_cold'].includes(source[0].state)))throw new StaffOperationError(409,'Original unavailable');
     if(jobs.some(j=>['in_progress','paused'].includes(j.status))) throw new StaffOperationError(409,'Return active production work before editing artwork');
-    const selectedLinks=links.filter(l=>l.file===match);
+    const selectedLinks=sourceLinks.filter(l=>l.file===match);
     return {
       summary: "Update reviewed order line artwork",
       details: {
@@ -529,8 +539,11 @@ export function registerOrderLineItemFileRoutes(
       const organizationId=actor.organizationId;
       const { details } = await reviewFile(actor, { orderId, lineItemId, fileId }, tx);
       const shared = details.sharedInbound;
+      if (details.proofSelected || details.finalSelected || (details.artworkRole && details.artworkRole !== "customer_source")) {
+        throw new StaffOperationError(409, "Selected workflow artwork cannot be reassigned.");
+      }
       if (shared) {
-        if (details.proofSelected || details.finalSelected || details.mirrorIds.length) {
+        if (details.mirrorIds.length) {
           throw new StaffOperationError(409, "This shared artwork is in use by a proof or production workflow. Return that work before changing its sides.");
         }
         // A new explicit side selection replaces the legacy split selection.
@@ -548,7 +561,7 @@ export function registerOrderLineItemFileRoutes(
         organizationId,
         orderId,
         lineItemId,
-        fileId: shared?.frontAttachmentId ?? fileId,
+        fileId: details.attachmentId ?? fileId,
         side,
         store: {
           findOrder: async (scopedOrganizationId, scopedOrderId) => {
@@ -731,6 +744,7 @@ export function registerOrderLineItemFileRoutes(
                 eq(orderAttachments.orderId, scopedOrderId),
                 eq(orderAttachments.orderLineItemId, scopedLineItemId),
                 ne(orderAttachments.id, exceptFileId),
+                inArray(orderAttachments.role, editableAttachmentRoles),
                 inArray(orderAttachments.side, sides),
               ));
           },
@@ -778,6 +792,7 @@ export function registerOrderLineItemFileRoutes(
                 eq(lineItemArtwork.lineItemId, lineItemId),
                 eq(lineItemArtwork.status, "current"),
                 ne(lineItemArtwork.id, canonicalArtwork.id),
+                eq(lineItemArtwork.role, "customer_source"),
                 inArray(lineItemArtwork.side, conflictingSides),
               ));
             await tx.update(lineItemArtwork)

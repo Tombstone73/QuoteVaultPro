@@ -1,8 +1,10 @@
 import { chromium, expect } from '@playwright/test';
 import { PDFDocument } from 'pdf-lib';
+import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { startFixture } from './server.mjs';
 
-const [backend, orderId, lineId, filename] = process.argv.slice(2);
+const [backend, orderId, lineId, filename, mode] = process.argv.slice(2);
 const backendPort = Number(backend);
 if (!Number.isInteger(backendPort) || backendPort < 1024 || backendPort > 65535 || ![orderId, lineId].every(id => /^[\w-]+$/.test(id))) {
   throw new Error('Use the disposable loopback order API and fixture IDs.');
@@ -89,6 +91,57 @@ try {
   const remove = name => page.getByRole('button', { name: 'Remove saved artwork '+name, exact: true });
   await open();
   await expectClean();
+  if (mode === 'proof-versions') {
+    const upload = async (pages) => {
+      const pdf = await PDFDocument.create();
+      for (let i = 1; i <= pages; i++) pdf.addPage([288, 144]).drawText('Synthetic version ' + pages + ', page ' + i);
+      const buffer = Buffer.from(await pdf.save());
+      const linked = page.waitForResponse(response => response.request().method() === 'POST'
+        && new URL(response.url()).pathname === '/api' + orderPath + '/files');
+      const chooser = page.waitForEvent('filechooser');
+      await page.getByTestId('line-item-artwork-dropzone').getByRole('button', { name: 'Upload Artwork' }).click();
+      await (await chooser).setFiles({ name: filename, mimeType: 'application/pdf', buffer });
+      const response = await linked;
+      await ok(response);
+      const {data} = await response.json();
+      const retry = await context.request.post(response.url(), {data: response.request().postDataJSON()});
+      await ok(retry);
+      expect((await retry.json()).data.id).toBe(data.id);
+      return { data, buffer };
+    };
+    const original = await upload(2);
+    await expect.poll(async () => (await persistedFiles()).length).toBe(1);
+    const originalBytes = await context.request.get(origin + '/api/artwork/file-records/' + original.data.fileRecordId + '/content');
+    await ok(originalBytes);
+    expect((await PDFDocument.load(await originalBytes.body())).getPageCount()).toBe(2);
+    await ok(await context.request.post(origin + '/api' + orderPath + '/fixture-share-original'));
+    await open();
+    const replacement = await upload(1);
+    await expect.poll(async () => (await persistedFiles()).length).toBe(2);
+    expect(original.data.fileRecordId).not.toBe(replacement.data.fileRecordId);
+    await open();
+    const front = page.getByTestId('order-front-artwork-select');
+    const originalTag = original.data.fileRecordId.slice(0, 8);
+    const replacementTag = replacement.data.fileRecordId.slice(0, 8);
+    await expect(front.locator('option').filter({hasText:replacementTag})).toHaveCount(1);
+    await expect(front.locator('option').filter({hasText:originalTag})).toHaveCount(1);
+    const assignment = wait('PATCH', '/artwork-side');
+    await front.selectOption({value:replacement.data.id});
+    await ok(await assignment);
+    const removed = wait('DELETE', '');
+    await page.getByRole('button', {name: new RegExp('Remove saved artwork.*' + originalTag)}).click();
+    await ok(await removed);
+    await open();
+    await expect.poll(async () => (await persistedFiles()).map(row => [row.id, row.side])).toEqual([[replacement.data.id, 'front']]);
+    const saved = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download original file', exact: true }).click();
+    const downloaded = await saved;
+    expect(downloaded.suggestedFilename()).toBe('1000_' + filename);
+    const bytes = await readFile(await downloaded.path());
+    expect((await PDFDocument.load(bytes)).getPageCount()).toBe(1);
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe(createHash('sha256').update(replacement.buffer).digest('hex'));
+    console.log('Browser verified same-name PDF uploads, link retries, side selection, exact removal and the one-page replacement download.');
+  } else {
   const orderTab = page.locator(`[id="${await panelTab().getAttribute('id')}"]`);
   await page.getByRole('button', {name:'New navigation tab',exact:true}).click();
   await expect(orderTab).toHaveAttribute('aria-selected','false');
@@ -217,6 +270,7 @@ try {
   await expectPath('/orders');
   expect(dialogs).toHaveLength(1);
   console.log('Browser verified artwork side changes, a blocked and retried removal, fresh-tab persistence, three exits in the original app, and a preserved staff note saved or discarded without duplicate artwork.');
+  }
 } catch (error) {
   const page = browser?.contexts()[0]?.pages()[0];
   if (page) console.error((await page.locator('body').innerText().catch(() => '')).slice(0, 2500));

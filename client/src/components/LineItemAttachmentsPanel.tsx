@@ -298,6 +298,17 @@ export function LineItemAttachmentsPanel({
   });
 
   const fileCount = attachments.length + pendingOrderAttachments.length;
+  const savedFileName = (file: LineItemAttachment) =>
+    (parentType === "order" && file.displayFilename) || getAttachmentDisplayName(file);
+  const savedFileLabel = (file: LineItemAttachment) => {
+    const name = savedFileName(file);
+    if (parentType !== "order" || !attachments.some(other => other.id !== file.id && savedFileName(other) === name)) return name;
+    const uploaded = new Date(file.createdAt);
+    const timestamp = Number.isFinite(uploaded.valueOf())
+      ? uploaded.toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" })
+      : null;
+    return [name, timestamp, (file.fileRecordId ?? file.id).slice(0, 8)].filter(Boolean).join(" · ");
+  };
   const artworkRole = (file: LineItemAttachment) => parentType === "quote"
     ? file.productionRole ?? file.role : file.role ?? file.productionRole;
   const productionRows = attachments.filter(file => isProductionArtworkAllocationMember({ role: artworkRole(file), active: file.active }));
@@ -1329,7 +1340,7 @@ export function LineItemAttachmentsPanel({
                     data-testid="order-front-artwork-select"
                   >
                     <option value="">Front artwork not assigned</option>
-                    {artworkAttachments.map((file) => <option key={file.id} value={file.id}>{(parentType === "order" && file.displayFilename) || getAttachmentDisplayName(file)}</option>)}
+                    {artworkAttachments.map((file) => <option key={file.id} value={file.id}>{savedFileLabel(file)}</option>)}
                   </select>
                 </label>
                 {!useSameArtworkBothSides && (
@@ -1343,7 +1354,7 @@ export function LineItemAttachmentsPanel({
                       data-testid="order-back-artwork-select"
                     >
                       <option value="">Back artwork not assigned</option>
-                      {artworkAttachments.map((file) => <option key={file.id} value={file.id}>{(parentType === "order" && file.displayFilename) || getAttachmentDisplayName(file)}</option>)}
+                      {artworkAttachments.map((file) => <option key={file.id} value={file.id}>{savedFileLabel(file)}</option>)}
                     </select>
                   </label>
                 )}
@@ -1462,7 +1473,8 @@ export function LineItemAttachmentsPanel({
           ) : attachments.length > 0 ? (
             <div className="grid max-h-[22rem] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 2xl:grid-cols-3">
               {attachments.map((file, fileIndex) => {
-                const fileName = (parentType === "order" && file.displayFilename) || getAttachmentDisplayName(file);
+                const fileName = savedFileName(file);
+                const fileLabel = savedFileLabel(file);
                 const FileIcon = isEpsArtwork(file.fileName, file.mimeType) ? FileText : getFileIcon(file.mimeType);
                 const isPdf = isPdfAttachment(file);
                 const isImage = file.mimeType?.startsWith("image/") ?? false;
@@ -1550,7 +1562,7 @@ export function LineItemAttachmentsPanel({
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-1.5">
                           <span className={orderWorkspace ? "block break-words text-sm font-medium [overflow-wrap:anywhere]" : "text-xs truncate block"}>
-                            {fileName}
+                            {fileLabel}
                           </span>
                           {file.storageProvider === "local" && (
                             <TooltipProvider>
@@ -1761,7 +1773,7 @@ export function LineItemAttachmentsPanel({
                           variant="ghost"
                           size="sm"
                           className="h-6 w-6 p-0 text-destructive hover:text-destructive"
-                          aria-label={`Remove saved artwork ${fileName}`}
+                          aria-label={`Remove saved artwork ${fileLabel}`}
                           disabled={Boolean(artworkWrite)}
                           onPointerDownCapture={(e) => e.stopPropagation()}
                           onClick={(e) => {
