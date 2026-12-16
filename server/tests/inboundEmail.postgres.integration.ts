@@ -724,6 +724,7 @@ test.each(['current', 'split', 'proof-versions'] as const)('inbound PDF artwork 
     if (representation === 'proof-versions') {
       await request(app).delete(url + '/' + attachment.id).expect(200);
       await db.update(schema.orderLineItems).set({ requiresProofApproval: true, width: "36", height: "8" }).where(eq(schema.orderLineItems.id, line.id));
+      await db.insert(schema.stations).values({ id: randomUUID(), organizationId: org, key: 'prepress', name: 'Prepress', active: true }).onConflictDoNothing();
       const [quote] = await db.insert(schema.quotes).values({ organizationId: org, userId: user, quoteNumber: 4001 }).returning();
       sourceQuoteId = quote.id;
       await db.update(schema.orders).set({ quoteId: quote.id }).where(eq(schema.orders.id, orderId));
