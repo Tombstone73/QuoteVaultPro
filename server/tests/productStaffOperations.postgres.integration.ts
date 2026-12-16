@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import path from 'node:path';
 import {assistantContextEnvelopeSchema} from '@shared/assistantContracts';
@@ -72,6 +73,70 @@ test('ordinary summary and sheet price inspect the same staff product and select
   expect((await dispatch('products.get_pricing',args)).status).not.toBe('succeeded');await request(app).post('/api/quotes/calculate').send(args).expect(409);
   expect((await dispatch('products.get_pricing',{...args,expectedTreeVersionId:replacement.id})).status).toBe('succeeded');
 });
+
+
+test('ordinary Hourly Service editor saves a tree-less Product without changing other pricing or its draft', async () => {
+  const { organizationId, userId, app } = await staffFixture();
+  const [product] = await db.insert(products).values({
+    organizationId, name: 'Hourly Service fixture', description: 'Disposable hourly service',
+    pricingProfileKey: 'hourly', pricingFormula: 'hours * hourly_rate', pricingEngine: 'pricingProfile',
+    workflowIntent: 'service_fee', measurementMode: 'quantity_only', isService: true,
+    requiresProductionJob: false, requiresProofApproval: false, isActive: true,
+    pricingProfileConfig: { formulaVariables: { hourly_rate: 40, base_price: 3.75 } },
+    priceBreaks: { enabled: false, type: 'quantity', tiers: [] },
+  }).returning();
+  const tree = { schemaVersion: 2, status: 'DRAFT', rootNodeIds: [], nodes: {}, edges: [],
+    meta: { pricingProfileKey: 'hourly', pricingFormula: 'hours * hourly_rate', pricingFormulaVariables: { hourly_rate: 123 },
+      pricingV2: { unitSystem: 'imperial', tierBasis: 'line_item_quantity', base: { perSqftCents: null, perPieceCents: null, minimumChargeCents: null } },
+      billingUnit: { kind: 'hour', selectionKey: 'hours', step: 0.25 } } };
+  const [draft] = await db.insert(pbv2TreeVersions).values({
+    organizationId, productId:product.id, status:'DRAFT', treeJson:tree, schemaVersion:2, createdByUserId:userId,
+  }).returning();
+  const endpoint = '/api/products/' + product.id;
+  const loaded = (await request(app).get(endpoint).expect(200)).body;
+  expect(loaded).toMatchObject({ isActive: true, pbv2ActiveTreeVersionId: null });
+
+  if (process.env.PH_HOURLY_EDITOR_BROWSER === '1') {
+    const listener = app.listen(0, '127.0.0.1');
+    try {
+      await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
+      const address = listener.address();
+      if (!address || typeof address === 'string') throw new Error('Disposable listener unavailable');
+      const child = spawn(process.execPath, ['e2e/local-workspace-page-width/verify-hourly-product-edit.mjs',
+        String(address.port), organizationId, userId, product.id], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let output = '';
+      child.stdout.on('data', chunk => { output += chunk; });
+      child.stderr.on('data', chunk => { output += chunk; });
+      await new Promise<void>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', code => code === 0 ? resolve() : reject(new Error(output)));
+      });
+      console.info(output.trim());
+    } finally {
+      await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+    }
+  } else {
+    const edit = { expectedUnversionedUpdatedAt: loaded.updatedAt,
+      pricingProfileConfig: { formulaVariables: { hourly_rate: 50.25, base_price: 3.75 } } };
+    await request(app).patch(endpoint).send(edit).expect(200);
+    await request(app).patch(endpoint).send(edit).expect(409);
+  }
+
+  const saved = (await request(app).get(endpoint).expect(200)).body;
+  expect(saved).toMatchObject({ isActive: true, pbv2ActiveTreeVersionId: null, priceBreaks: product.priceBreaks,
+    pricingProfileConfig: { formulaVariables: { hourly_rate: 50.25, base_price: 3.75 } } });
+  expect(await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId, product.id))).toEqual([draft]);
+
+  // A browser that loaded a legacy Product cannot use that save path after
+  // a version was published, even if it supplies the now-current timestamp.
+  const activeTree = { ...tree, status: 'ACTIVE' };
+  const [active] = await db.insert(pbv2TreeVersions).values({
+    organizationId, productId:product.id, status:'ACTIVE', treeJson:activeTree,
+    schemaVersion:2, createdByUserId:userId,
+  }).returning();
+  await db.update(products).set({ pbv2ActiveTreeVersionId: active.id }).where(eq(products.id, product.id));
+  await request(app).patch(endpoint).send({ expectedUnversionedUpdatedAt: saved.updatedAt, description: 'Stale edit' }).expect(409);
+}, 120_000);
 
 test('catalog administration: native and ordinary reads, reviewed design changes and cascade deletion',async()=>{
   const {organizationId,userId,app,actor,registry,gateway}=await staffFixture();

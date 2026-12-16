@@ -22,6 +22,7 @@ import { FormulaReferenceModal } from "@/components/pbv2/builder-v2/FormulaRefer
 import { CircleHelp } from "lucide-react";
 import { formatMaterialWeightStatus } from "@/lib/materialWeightDisplay";
 import { getPricingFormulaSelectionValues } from "@/lib/pricingFormulaSelection";
+import { parseHourlyRate } from "@/lib/productEditorLiveSave";
 import {
   buildPricingConfigWithAllowRotation,
   getAllowRotationFromPricingConfig,
@@ -969,7 +970,8 @@ function PricingEngineRadioSection({
   const flatFeeInputValue = flatFeeValueRaw === undefined || flatFeeValueRaw === null ? "" : String(flatFeeValueRaw);
   const hasFlatFeeValue = flatFeeInputValue !== "" && Number.isFinite(Number(flatFeeInputValue));
   const hourlyRateValueRaw = currentFormulaVariables.hourly_rate ?? treeMeta?.formulaVariables?.hourly_rate ?? treeMeta?.pricingFormulaVariables?.hourly_rate;
-  const hourlyRateInputValue = hourlyRateValueRaw === undefined || hourlyRateValueRaw === null ? "" : String(hourlyRateValueRaw);
+  const hourlyRateInputValue = form.watch("hourlyRateInput") ?? (hourlyRateValueRaw == null ? "" : String(hourlyRateValueRaw));
+  const hourlyRateError = form.formState.errors.hourlyRateInput?.message;
   const hasHourlyRateValue = hourlyRateInputValue !== "" && Number.isFinite(Number(hourlyRateInputValue));
   const activeRollFormulaVariables = mergeRollPricingFormulaVariables({
     treeFormulaVariables: treeMeta?.formulaVariables,
@@ -1037,13 +1039,13 @@ function PricingEngineRadioSection({
     );
   }, [form, getSafeFlatGoodsConfig]);
 
-  const updatePricingFormulaVariable = useCallback((key: string, value: number | boolean | null, shouldDirty = true) => {
+  const updatePricingFormulaVariable = useCallback((key: string, value: number | boolean | null, shouldDirty = true, updateTree = true) => {
     const current = form.getValues("pricingProfileConfig");
     const currentRecord = current && typeof current === "object" && !Array.isArray(current)
       ? { ...(current as Record<string, any>) }
       : {};
     const mergedVariables = {
-      ...activeRollFormulaVariables,
+      ...(updateTree ? activeRollFormulaVariables : {}),
       ...(currentRecord.formulaVariables && typeof currentRecord.formulaVariables === "object" && !Array.isArray(currentRecord.formulaVariables)
         ? currentRecord.formulaVariables as Record<string, number | boolean>
         : {}),
@@ -1056,6 +1058,7 @@ function PricingEngineRadioSection({
       ...(key === "allow_rotation" && value !== null ? { allowRotation: Boolean(value) } : {}),
     };
     form.setValue("pricingProfileConfig", nextConfig, { shouldDirty });
+    if (!updateTree) return;
     onUpdateTreeMeta?.({
       formulaVariables: variables,
       pricingFormulaVariables: variables,
@@ -1522,17 +1525,28 @@ function PricingEngineRadioSection({
                 <div className="text-xs font-medium text-slate-300">Hourly Rate</div>
                 <p className="text-[11px] text-slate-400">Customers enter billable hours in quarter-hour increments. This rate is stored with the product pricing configuration.</p>
                 <div className="space-y-1">
-                  <Label className="text-xs text-slate-400">Hourly Rate ($/hr)</Label>
-                  <Input type="number" min={0} step="0.01" value={hourlyRateInputValue}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      if (raw === "") { updatePricingFormulaVariable("hourly_rate", null, true); return; }
-                      const parsed = Number(raw);
-                      if (Number.isFinite(parsed) && parsed >= 0) updatePricingFormulaVariable("hourly_rate", parsed, true);
-                    }}
-                    className="h-8" placeholder="60.00" />
+                  <FormField
+                    control={form.control}
+                    name="hourlyRateInput"
+                    render={({ field }) => (
+                      <FormItem className="space-y-1">
+                        <FormLabel className="text-xs text-slate-400">Hourly Rate ($/hr)</FormLabel>
+                        <FormControl>
+                          <Input {...field} type="text" inputMode="decimal" value={hourlyRateInputValue}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              field.onChange(raw);
+                              const rate = parseHourlyRate(raw);
+                              if (rate !== null) updatePricingFormulaVariable("hourly_rate", rate, true, false);
+                            }}
+                            className="h-8" placeholder="60.00" />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
                 </div>
-                {formulaReferencesHourlyRate && !hasHourlyRateValue ? <div className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-[11px] text-destructive">This formula requires an hourly rate. Enter the product hourly rate before using it in order entry.</div> : null}
+                {formulaReferencesHourlyRate && !hourlyRateError && !hasHourlyRateValue ? <div className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-[11px] text-destructive">This formula requires an hourly rate. Enter the product hourly rate before using it in order entry.</div> : null}
               </div>
             ) : null}
           </div>
