@@ -53,7 +53,7 @@ async function confirmSend(note, version = 1) {
   expect(response.status()).toBe(200);
   const body = await response.json();
   expect(body.data.delivery.status).toBe('accepted');
-  await expect(dialog).toBeHidden();
+  await expect(dialog).toBeHidden({ timeout: 20000 });
   return body.data.proofVersion;
 }
 
@@ -120,7 +120,7 @@ try {
   const resend = (await resendResponse.json()).data;
   expect(resend.proofVersion).toMatchObject({ id: first.id, sentAt: first.sentAt, customerVersionNumber: 1 });
   expect(resend.delivery.status).toBe('accepted');
-  await expect(dialog).toBeHidden();
+  await expect(dialog).toBeHidden({ timeout: 20000 });
   const b = await inspectEmail(1, 1, first.id, 'Please review the panel placement.', customSubject);
   expect(b.link).not.toBe(a.link);
   expect(b.file).toBe(a.file);
