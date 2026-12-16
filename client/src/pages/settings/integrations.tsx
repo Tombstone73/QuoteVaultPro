@@ -1,3 +1,4 @@
+import { QuickBooksHistoryImport } from './QuickBooksHistoryImport';
 import { useEffect, useMemo, useRef, useState } from "react";
 import { quickBooksRequest, receiptScope, useConfirmedImport } from '@/lib/quickBooksReceipt';
 import qbLogoUrl from '@/assets/integrations/qb-logo-01.png';
@@ -1194,6 +1195,9 @@ export default function SettingsIntegrations() {
         </CardHeader>
         <CardContent>
           <QBTransientDisconnectBanner qbStatus={qbStatus} className="mb-4" />
+          {isAdminOrOwner && activeOrgId && qbStatus && 'companyId' in qbStatus && (
+            <QuickBooksHistoryImport key={activeOrgId} organizationId={activeOrgId} companyId={qbStatus.companyId} connected={qbStatus.connected && !qbNeedsReauth} />
+          )}
 
           {qbStatus?.connected ? (
             <div className="space-y-4">

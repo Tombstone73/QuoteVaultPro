@@ -25,6 +25,7 @@
  */
 
 import type { Express } from "express";
+import { changeHistoryImport, getHistoryImport, resumeHistoryAfterReconnect, startHistoryImport } from '../services/quickBooksHistoryImport';
 import { eq } from "drizzle-orm";
 import { organizations } from "@shared/schema";
 import { qbAdmin, registerQuickBooksControls, listJobs, jobDetail, executeNativeQuickBooks, nativeReply } from '../operations/quickbooks';
@@ -85,6 +86,31 @@ export function registerQuickBooksRoutes(
     catch(error){res.status(error instanceof StaffOperationError?error.status:500).json({error:'Submission unavailable'});}
   });
   const base = '/api/integrations/quickbooks';
+  const historyPath = base + '/history-import';
+  const history = (run: (actor: ReturnType<typeof staffActorFromRequest>, req: any) => Promise<unknown>) =>
+    async (req: any, res: import('express').Response) => {
+      try {
+        const result = await run(staffActorFromRequest(req), req);
+        res.set('Cache-Control', 'no-store').json(result);
+      } catch (error) {
+        const status = error instanceof StaffOperationError ? error.status : error instanceof z.ZodError ? 400 : 500;
+        res.status(status).json({ error: error instanceof StaffOperationError ? error.message
+          : status === 400 ? 'Invalid QuickBooks history import request.' : 'QuickBooks history import request failed.' });
+      }
+    };
+  app.get(historyPath, isAuthenticated, tenantContext, isAdminOrOwner, history((actor, req) => {
+    const query = z.object({ id: z.string().uuid().optional(), after: z.string().regex(/^\d{1,64}$/).optional() }).strict().parse(req.query);
+    return getHistoryImport(actor, query.id, query.after);
+  }));
+  app.post(historyPath, isAuthenticated, tenantContext, isAdminOrOwner, history((actor, req) => {
+    const body = z.object({ requestId: z.string().uuid(), companyId: z.string().regex(/^\d{1,64}$/), confirm: z.literal(true) }).strict().parse(req.body);
+    return startHistoryImport(actor, body.requestId, body.companyId);
+  }));
+  app.post(historyPath + '/:id/control', isAuthenticated, tenantContext, isAdminOrOwner, history((actor, req) => {
+    const body = z.object({ action: z.enum(['pause', 'resume']) }).strict().parse(req.body);
+    return changeHistoryImport(actor, z.string().uuid().parse(req.params.id), body.action === 'pause');
+  }));
+
   operations.register(defineStaffRead({ ...admin, id: 'quickbooks.status', description: 'Check QuickBooks connection and health without returning OAuth diagnostics.',
     input: z.object({}).strict(), transports: [{ method: 'GET', path: `${base}/status` }],
     read: async a => {
@@ -399,6 +425,8 @@ export function registerQuickBooksRoutes(
 
       await quickbooksService.exchangeCodeForTokens(fullCallbackUrl, realmId as string, parsedState.organizationId);
 
+      void resumeHistoryAfterReconnect(parsedState.organizationId, String(realmId))
+        .catch(() => console.warn('[QB History Import] Reconnect wake failed; run retained.'));
       // Redirect to integrations tab with success — component reads qb_connected param on mount
       res.redirect('/settings/integrations?qb_connected=true');
     } catch (error: any) {

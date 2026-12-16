@@ -1011,6 +1011,7 @@ async function makeQBRequest(
   body?: any,
   organizationId?: string,
   expectedCompanyId?: string,
+  signal?: AbortSignal,
 ): Promise<any> {
   const orgId = requireQuickBooksOrganizationId(organizationId, `makeQBRequest:${method}:${endpoint}`);
   const connection = await getActiveConnection(orgId);
@@ -1057,6 +1058,7 @@ async function makeQBRequest(
 
   const options: RequestInit = {
     method,
+    signal,
     headers: {
       'Authorization': `Bearer ${accessToken}`,
       'Accept': 'application/json',
@@ -1153,6 +1155,7 @@ async function makeQBRequest(
       : `QuickBooks API error: ${response.status} ${String(errorText || '').slice(0, 500)}`;
     const err: any = new Error(msg);
     err.statusCode = response.status;
+    if (response.status === 429) err.retryAfter = response.headers.get('Retry-After');
 
     if (response.status === 401) {
       // An Accounting API response cannot prove that the stored refresh grant
@@ -3689,6 +3692,7 @@ export type QBImportReviewRow = {
   classification: string; warnings: string[]; numbering: string; ar: string; source: string;
   customer: string | null; local: string | null; customerName: string | null;
   amountDueCents: number | null; action: 'post' | 'activate' | 'historical' | 'skip';
+  skipReason?: 'already_linked';
 };
 export type QBImportReview = { digest: string; rows: QBImportReviewRow[]; netArCents: number };
 type ImportSource = { companyId: string; invoices: any[] };
@@ -3739,6 +3743,54 @@ export async function importQBInvoicesByIds(organizationId:string,ids:string[],m
     return plan.result;
   },{isolationLevel:'serializable'}),{origin:'integration'});
 }
+
+// An immutable creation cutoff keeps new invoices out of the authorized cohort.
+export async function readQuickBooksHistorySource(
+  organizationId: string, companyId: string,
+  input: { cutoff: Date; start?: number; count: number } | { ids: string[] },
+) {
+  const byId = 'ids' in input;
+  const filter = byId
+    ? "Id IN (" + input.ids.map(id => "'" + escapeQBQueryString(id) + "'").join(',') + ")"
+    : "MetaData.CreateTime < '" + input.cutoff.toISOString().replace(/\.\d{3}Z$/, 'Z') + "'";
+  const countOnly = !byId && input.start === undefined;
+  const query = countOnly
+    ? 'SELECT COUNT(*) FROM Invoice WHERE ' + filter
+    : 'SELECT * FROM Invoice WHERE ' + filter + (byId
+      ? ' MAXRESULTS ' + input.ids.length
+      : ' ORDERBY Id ASC STARTPOSITION ' + input.start + ' MAXRESULTS ' + input.count);
+  const response = await makeQBRequest('GET', '/query?query=' + encodeURIComponent(query), undefined,
+    organizationId, companyId, AbortSignal.timeout(45_000));
+  const parsed = qbInvoiceQueryResponse.safeParse(response);
+  if (!parsed.success) throw new Error('Invalid QuickBooks history response');
+  const data = parsed.data.QueryResponse;
+  if (countOnly && data.totalCount === undefined) throw new Error('Missing QuickBooks history count');
+  if (!data.Invoice && data.maxResults) throw new Error('Missing QuickBooks history rows');
+  return { count: data.totalCount ?? 0, invoices: data.Invoice ?? [] };
+}
+
+export function quickBooksHistoryNumberKey(document: unknown) {
+  const result = resolveHistoricalQuickBooksInvoiceNumber(document);
+  if ('error' in result) return null;
+  return result.value.numberCore == null ? result.value.displayNumber.toLowerCase() : String(result.value.numberCore);
+}
+
+// Commit with the caller's durable checkpoint. This cannot activate or post A/R.
+export async function importClosedQuickBooksHistory(
+  organizationId: string, user: string, source: ImportSource, tx: ImportTx, duplicateSourceNumbers: ReadonlySet<string>,
+) {
+  if ((await getActiveConnection(organizationId, tx))?.companyId !== source.companyId) {
+    throw new Error('QuickBooks history company changed');
+  }
+  const selection: ImportSelection = { organizationId, user, mode: 'historical', modes: {},
+    ids: source.invoices.map(invoice => String(invoice.Id)) };
+  const plan = await planImport(selection, source, tx, true, false, duplicateSourceNumbers);
+  if (plan.result.netArCents !== 0 || plan.review.rows.some(row => row.action !== 'skip' && row.action !== 'historical')) {
+    throw new Error('History import cannot post active receivables');
+  }
+  for (const write of plan.writes) await write();
+  return plan.review.rows;
+}
 function sourceMoneyCents(value: unknown): number | null {
   if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+(\.\d{1,2})?$/.test(value.trim()))) return null;
   const numeric = Number(value);
@@ -3752,13 +3804,14 @@ function importDocumentDate(value: unknown) {
   return Number.isFinite(date.valueOf()) && date.toISOString().slice(0, 10) === value ? date : null;
 }
 
-async function planImport({ organizationId, mode, user: createdByUserId, modes: perInvoiceModes }: ImportSelection, source: ImportSource, db: ImportTx, lock = false) {
+async function planImport({ organizationId, mode, user: createdByUserId, modes: perInvoiceModes }: ImportSelection, source: ImportSource, db: ImportTx, lock = false, browserReview = true, duplicateSourceNumbers?: ReadonlySet<string>) {
   const result: QBInvoiceImportResult = { created: 0, updated: 0, skipped: 0, excluded: 0, failed: 0,
     importedOpenAr: 0, importedHistorical: 0, stagedForReview: 0, numberingConflicts: 0, netArCents: 0, errors: [] };
   const rows: QBImportReviewRow[] = [];
   const writes: Array<() => Promise<void>> = [];
   const priorVersions: Record<string, string> = {};
   const numberCounts = new Map<string, number>();
+  const lockedCustomers = new Map<string, Array<{ id: string; name: string }>>();
   for (const invoice of source.invoices) {
     if (perInvoiceModes[String(invoice.Id)] === 'skip') continue;
     const identity = resolveHistoricalQuickBooksInvoiceNumber(invoice.DocNumber);
@@ -3804,7 +3857,8 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
     const customerQuery = db.select({ id: customers.id, name: customers.companyName }).from(customers)
       .where(and(eq(customers.organizationId, organizationId), eq(customers.externalAccountingId, qbCustomerRefId)))
       .orderBy(customers.id).limit(2);
-    const customerMatches = await (lock ? customerQuery.for('share') : customerQuery);
+    const customerMatches = lockedCustomers.get(qbCustomerRefId) ?? await (lock ? customerQuery.for('share') : customerQuery);
+    if (!browserReview) lockedCustomers.set(qbCustomerRefId, customerMatches);
     if (customerMatches.length !== 1) {
       exclude(customerMatches.length ? 'More than one PH customer is linked to this QuickBooks customer.' : 'Match this QuickBooks customer to PH before importing.'); continue;
     }
@@ -3834,15 +3888,24 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
     if (existing) {
       row.local = existing.id;
       priorVersions[existing.id] = existing.rowVersion;
+      if (!browserReview && (existing.customerId !== localCustomerId
+        || (existing.evidence?.sourceCompanyId && existing.evidence.sourceCompanyId !== source.companyId)
+        || (existing.qbId && existing.externalId && existing.qbId !== existing.externalId))) {
+        exclude('The existing PH link has a conflicting customer, invoice ID, or source company.'); continue;
+      }
       if (existing.importSource !== 'quickbooks') {
-        row.warnings.push('Already linked to a native PH invoice. No new debt will be posted.'); result.skipped++; continue;
+        row.warnings.push('Already linked to a native PH invoice. No new debt will be posted.');
+        if (!browserReview) row.skipReason = 'already_linked';
+        result.skipped++; continue;
       }
       const priorCompany = existing.evidence?.sourceCompanyId;
       if (priorCompany != null && priorCompany !== source.companyId) {
         exclude('The local invoice is linked to a different QuickBooks company.'); continue;
       }
       if (existing.historicalArState === 'historical_open_ar_reconciled' || existing.historicalArState === 'historical_closed') {
-        row.warnings.push('Already imported and classified. Reconcile changes to this invoice separately.'); result.skipped++; continue;
+        row.warnings.push('Already imported and classified. Reconcile changes to this invoice separately.');
+        if (!browserReview) row.skipReason = 'already_linked';
+        result.skipped++; continue;
       }
       if (isHistorical || existing.historicalArState !== 'historical_review_required' || existing.isHistorical
         || existing.customerId !== localCustomerId || existing.contactId || existing.orderId || existing.currency !== row.currency
@@ -3869,6 +3932,11 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
       }
     }
 
+    if (duplicateSourceNumbers?.has(row.id)) {
+      exclude('More than one invoice in this QuickBooks history has the same invoice number.');
+      result.numberingConflicts++;
+      continue;
+    }
     const identity = number.value;
     const numberKey = identity.numberCore == null ? identity.displayNumber.toLowerCase() : String(identity.numberCore);
     const conflicts = await findHistoricalQuickBooksInvoiceNumberConflicts({
@@ -3955,7 +4023,7 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
     if (isHistorical) result.importedHistorical++; else result.importedOpenAr++;
     result.netArCents += balanceCents;
   }
-  if (Buffer.byteLength(JSON.stringify([rows, perInvoiceModes])) > 24_000) throw new Error('Complete accounting review is too large; inspect fewer invoices');
+  if (browserReview && Buffer.byteLength(JSON.stringify([rows, perInvoiceModes])) > 24_000) throw new Error('Complete accounting review is too large; inspect fewer invoices');
   const review = { rows, netArCents: result.netArCents, digest: fingerprint([organizationId, source.companyId, rows, result, priorVersions]) };
   return { review, result, writes };
 }

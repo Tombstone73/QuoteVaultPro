@@ -49,6 +49,7 @@ export default {
     '**/tests/quickBooksPaymentMethods.postgres.integration.ts',
     '**/tests/quickBooksInvoicePreviewPagination.postgres.integration.ts',
     '**/tests/quickBooksConfirmedImport.postgres.integration.ts',
+    '**/tests/quickBooksHistoryImport.postgres.integration.ts',
     '**/tests/invoiceEmailResend.postgres.integration.ts',
     '**/tests/orderReconciliationDiagnostic.postgres.integration.ts',
     '**/tests/closeJobOverrideRegression.postgres.integration.ts',

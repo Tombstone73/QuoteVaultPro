@@ -1920,6 +1920,9 @@
     },
     {
       "idx":294,"version":"7","when":1798848000000,"tag":"0300_proof_customer_release_number","breakpoints":true
+    },
+    {
+      "idx":295,"version":"7","when":1798934400000,"tag":"0301_quickbooks_history_import","breakpoints":true
     }
   ]
 }

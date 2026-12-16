@@ -6,6 +6,7 @@ import { recoverQueuedUpsSubmissions } from './services/ups/upsStaffSubmissions'
 import { cleanupAbandonedPortalCarts } from './services/portalStorefrontCartRetention';
 import { cleanupAssistantPendingImages } from './services/assistantImageAttachments';
 import { startAlignedInterval } from './services/alignedInterval';
+import { recoverHistoryImports } from './services/quickBooksHistoryImport';
 import { EXCEPTIONAL_RECOVERY_INTERVAL_MS, getInvoiceEmailRecoveryIntervalMs, getStripePaymentRecoveryIntervalMs } from './services/idleRecoveryConfig';
 import "dotenv/config";
 import { inboundEmailProcessingWorker } from "./services/inboundOrders/InboundEmailProcessingWorker";
@@ -487,7 +488,11 @@ process.on('uncaughtException', (error) => {
       // scheduled discovery and automatic tenant-wide imports are disabled.
       const resumeStaffPulls=()=>inboundEmailIngestionService.recoverStaffPulls().catch(()=>console.warn('[InboundEmailImport] Staff pull retained for recovery.'));
       void resumeStaffPulls();
-      startAlignedInterval(EXCEPTIONAL_RECOVERY_INTERVAL_MS, resumeStaffPulls,
+      const recoverHistory = () => recoverHistoryImports()
+        .catch(() => console.warn('[QB History Import] Recovery read failed; runs retained.'));
+      void recoverHistory();
+      // Reuse the existing wake window. Only active runs schedule subsequent work.
+      startAlignedInterval(EXCEPTIONAL_RECOVERY_INTERVAL_MS, async () => { await Promise.all([resumeStaffPulls(), recoverHistory()]); },
         () => console.warn('[InboundEmailImport] Staff recovery timer failed.'));
       if (inboundImportsEnabled) {
         const tick = () => inboundEmailIngestionService.recoverInterruptedImports().catch(() => console.warn('[InboundEmailImport] Tick failed; durable work is retained.'));
