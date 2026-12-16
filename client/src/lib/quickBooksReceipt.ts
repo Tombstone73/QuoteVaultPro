@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { apiFetch, queryClient } from './queryClient';
 import { getApiUrl } from './apiConfig';
 import { resolveActiveOrganizationRole } from '@/hooks/useActiveOrganizationRole';
@@ -12,6 +13,7 @@ export const receiptScope=(org?:string|null,user?:string|null)=>org&&user?JSON.s
 // credentials, or replayable body. A missing response (even a lookup 404) never authorizes a POST.
 export function useConfirmedImport(scope:string|null){
   const key=scope && `qb-confirmed:${scope}`;
+  const invoiceQueryClient = useQueryClient();
   const [version,refresh]=useState(0);
   const [notice,setNotice]=useState<{key:string;text:string;check:boolean;stale?:boolean;reconcile?:string}|null>(null);
   useEffect(()=>{
@@ -41,6 +43,9 @@ export function useConfirmedImport(scope:string|null){
           const reconcile=['abandoned','uncertain'].includes(body.state);
           setNotice({key,text,check:false,stale:body.state==='stale',reconcile:reconcile?review:undefined});
           if(!reconcile)sessionStorage.removeItem(key);
+          if (res.ok && body.state === 'completed' && (result?.created > 0 || result?.updated > 0)) {
+            void invoiceQueryClient.invalidateQueries({ queryKey: ['invoices'] });
+          }
           return;
         }
         throw new Error('Receipt unavailable');
@@ -50,7 +55,7 @@ export function useConfirmedImport(scope:string|null){
     }
     void check(0);
     return ()=>{controller.abort();clearTimeout(timer);};
-  },[key,version]);
+  },[key,version,invoiceQueryClient]);
   async function confirm(review:string,body:object){
     if(!key || !review)throw new Error('An active organization, staff user and inspection are required.');
     if(sessionStorage.getItem(key)){refresh(v=>v+1);return;}

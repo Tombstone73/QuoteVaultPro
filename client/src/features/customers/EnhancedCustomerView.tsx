@@ -2744,6 +2744,7 @@ export function InvoicesTable({
 
   const invoicePage = useInvoicesPage({
     customerId,
+    includePaidHistorical: true,
     status: statusFilter === "all" ? undefined : statusFilter,
     search: searchQuery || undefined,
     sortBy: customerInvoiceSortApiField(sortPreference.sortBy),
@@ -2782,6 +2783,7 @@ export function InvoicesTable({
   const visibleColumns = columnConfig.columns.filter((column) => column.visible);
   const invoiceNavigationSource = useMemo(() => {
     const params = new URLSearchParams({ customerId, page: String(page), pageSize: String(pageSize), sortBy: customerInvoiceSortApiField(sortPreference.sortBy), sortDir: sortPreference.sortDir });
+    params.set("includePaidHistorical", "1");
     if (statusFilter !== "all") params.set("status", statusFilter);
     if (searchQuery) params.set("search", searchQuery);
     return `/invoices?${params.toString()}`;
@@ -3000,6 +3002,7 @@ export default function EnhancedCustomerView({
   });
   const invoicePage = useInvoicesPage({
     customerId,
+    includePaidHistorical: true,
     page: 1,
     pageSize: 50,
   });
@@ -3177,7 +3180,7 @@ export default function EnhancedCustomerView({
                     <SelectItem value="all" className="text-white">All Status</SelectItem>
                     {activeTab === "orders" && <><SelectItem value="new" className="text-white">New</SelectItem><SelectItem value="in_production" className="text-white">In Production</SelectItem><SelectItem value={CUSTOMER_ORDER_PRODUCTION_COMPLETE_FILTER} className="text-white">Production Complete</SelectItem><SelectItem value="completed" className="text-white">Completed</SelectItem><SelectItem value="shipped" className="text-white">Shipped</SelectItem></>}
                     {activeTab === "quotes" && <><SelectItem value="draft" className="text-white">Draft</SelectItem><SelectItem value="pending_approval" className="text-white">Pending</SelectItem><SelectItem value="approved" className="text-white">Approved</SelectItem><SelectItem value="rejected" className="text-white">Rejected</SelectItem></>}
-                    {activeTab === "invoices" && <><SelectItem value="draft" className="text-white">Draft</SelectItem><SelectItem value="sent" className="text-white">Sent</SelectItem><SelectItem value="paid" className="text-white">Paid</SelectItem><SelectItem value="overdue" className="text-white">Overdue</SelectItem></>}
+                    {activeTab === "invoices" && <><SelectItem value="draft" className="text-white">Draft</SelectItem><SelectItem value="sent" className="text-white">Sent</SelectItem><SelectItem value="paid" className="text-white">Paid</SelectItem><SelectItem value="unpaid" className="text-white">Unpaid</SelectItem><SelectItem value="overdue" className="text-white">Overdue</SelectItem></>}
                   </SelectContent>
                 </Select>
               </div>

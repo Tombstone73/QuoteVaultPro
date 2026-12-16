@@ -11,11 +11,13 @@ import { registerQuickBooksRoutes } from '../routes/quickbooks.routes';
 import { registerMvpInvoicingRoutes } from '../routes/mvpInvoicing.routes';
 import { registerAccountsReceivableReportRoutes } from '../routes/accountsReceivableReport.routes';
 import { registerCustomerRelationsRoutes } from '../routes/customerRelations.routes';
+import { registerCustomerRoutes } from '../routes/customers.routes';
 import { getCustomerStatement } from '../services/customerStatement.service';
 import { getAccountsReceivableReport } from '../services/accountsReceivableReport';
 import { encryptQuickBooksToken } from '../services/quickbooksCredentialManager';
 
 const org = randomUUID(), user = randomUUID(), customer = randomUUID();
+const historyCustomer = randomUUID(), otherHistoryCustomer = randomUUID();
 const realm = 'invoice-migration-fixture';
 const app = express();
 const prefix = '/api/integrations/quickbooks';
@@ -34,7 +36,12 @@ const linkedNative = sourceInvoice('17192', '13220', 30);
 const changed = sourceInvoice('17193', '13221', 100);
 const otherCompany = sourceInvoice('17194', '13222', 10);
 const browserBalanceChange = sourceInvoice('17195', '13223', 88);
-const sources = [primary, partial, closed, collision, staged, conflicts, linkedNative, changed, otherCompany, browserBalanceChange];
+const historyClosed = {
+  ...sourceInvoice('26599', '16248', 4944, 0),
+  CustomerRef: { value: 'customer-history-fixture' },
+  CustomField: [{ Name: 'PO Number', StringValue: '2171 - Sample logo' }],
+};
+const sources = [primary, partial, closed, collision, staged, conflicts, linkedNative, changed, otherCompany, browserBalanceChange, historyClosed];
 let browserBalanceReads = 0;
 const saved = (id: string) => db.select().from(invoices)
   .where(and(eq(invoices.organizationId, org), eq(invoices.qbInvoiceId, id)));
@@ -61,7 +68,12 @@ beforeAll(async () => {
     const query = requestUrl.searchParams.get('query') ?? '';
     const ids = query.match(/WHERE Id IN \(([^)]+)\)/)?.[1].match(/\d+/g);
     if (ids?.includes(browserBalanceChange.Id) && ++browserBalanceReads === 2) browserBalanceChange.Balance = 77;
-    const result = sources.filter(invoice => ids ? ids.includes(invoice.Id) : query.includes("Balance > '0'") ? invoice.Balance > 0 : true);
+    const result = sources.filter(invoice => {
+      if (ids) return ids.includes(invoice.Id);
+      if (query.includes("Balance > '0'")) return invoice.Balance > 0;
+      if (query.includes("Balance <= '0'")) return invoice.Balance <= 0;
+      return true;
+    });
     return Response.json({ QueryResponse: { Invoice: result } });
   });
   await db.insert(organizations).values({ id: org, name: 'Migration fixture', slug: org, settings: { timezone: 'America/Indiana/Indianapolis' } });
@@ -82,6 +94,7 @@ beforeAll(async () => {
   registerQuickBooksRoutes(app, guards);
   await registerMvpInvoicingRoutes(app, guards);
   registerAccountsReceivableReportRoutes(app, guards);
+  registerCustomerRoutes(app, guards);
   registerCustomerRelationsRoutes(app, guards);
 });
 
@@ -178,6 +191,75 @@ async function stage(invoice: typeof primary, evidence: Record<string, unknown> 
     historicalArApprovalEvidence: evidence, amountPaid: '0.00', importedAt: new Date(),
   }).returning())[0];
 }
+
+test('shows a confirmed closed QuickBooks import in the correct staff Customer Details history', async () => {
+  const outsideOrg = randomUUID(), outsideCustomer = randomUUID();
+  await db.insert(organizations).values({ id: outsideOrg, name: 'Separate fixture tenant', slug: outsideOrg });
+  await db.insert(customers).values([
+    { id: historyCustomer, organizationId: org, companyName: 'Customer History Fixture', externalAccountingId: 'customer-history-fixture' },
+    { id: otherHistoryCustomer, organizationId: org, companyName: 'Second Fixture Customer' },
+    { id: outsideCustomer, organizationId: outsideOrg, companyName: 'Other Tenant Customer' },
+  ]);
+  const receivable = (ordinal: number) => ({
+    organizationId: org, createdByUserId: user, customerId: historyCustomer, invoiceNumber: 23000 + ordinal,
+    issueDate: new Date(`2026-12-${10 + ordinal}T12:00:00Z`), status: 'billed' as const,
+    total: '50.00', totalCents: 5000, balanceDue: '50.00',
+  });
+  await db.insert(invoices).values([
+    ...Array.from({ length: 10 }, (_, index) => receivable(index)),
+    { ...receivable(10), customerId: otherHistoryCustomer },
+    { ...receivable(11), organizationId: outsideOrg, customerId: outsideCustomer },
+  ]);
+
+  const historyList = (options: Record<string, unknown> = {}) => request(app).get('/api/invoices').query({
+    customerId: historyCustomer, includePaidHistorical: '1', includeSummary: '1',
+    sortBy: 'issueDate', sortDir: 'desc', ...options,
+  });
+  const transactions = () => request(app).get('/api/customers/' + historyCustomer + '/transactions').expect(200);
+  const before = (await transactions()).body.summary.openBalance;
+  expect((await historyList().expect(200)).body.pagination.totalCount).toBe(10);
+  if (process.env.QB_CUSTOMER_HISTORY_BROWSER_VALIDATION === '1') {
+    const listener = app.listen(0, '127.0.0.1');
+    try {
+      await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
+      const address = listener.address();
+      if (!address || typeof address === 'string') throw new Error('Disposable customer history listener missing');
+      const child = spawn(process.execPath, [
+        'e2e/local-workspace-page-width/verify-quickbooks-open-ar.mjs', String(address.port), org, user,
+        'customer-history', historyCustomer, otherHistoryCustomer,
+      ], { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let log = '';
+      child.stdout.on('data', chunk => { log += chunk; });
+      child.stderr.on('data', chunk => { log += chunk; });
+      await new Promise<void>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', code => code === 0 ? resolve() : reject(new Error(log)));
+      });
+      console.info(log.trim());
+    } finally {
+      await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+    }
+  } else {
+    await post(await inspect(selection(historyClosed.Id, 'historical'))).expect(200);
+  }
+
+  const [imported] = await saved(historyClosed.Id);
+  expect(imported).toMatchObject({
+    customerId: historyCustomer, displayNumber: '16248', total: '4944.00', balanceDue: '0.00',
+    customerPoNumber: '2171 - Sample logo', orderId: null, historicalArState: 'historical_closed',
+  });
+  expect((await transactions()).body.summary.openBalance).toBe(before);
+  expect((await historyList({ includePaidHistorical: undefined }).expect(200)).body.pagination.totalCount).toBe(10);
+
+  const lastPage = await historyList({ page: 3, pageSize: 5 }).expect(200);
+  expect(lastPage.body.pagination).toMatchObject({ totalCount: 11, totalPages: 3, page: 3 });
+  expect(lastPage.body.data).toMatchObject([{ id: imported.id, displayStatus: 'Paid Historical', displayRemainingCents: 0 }]);
+  expect((await historyList({ status: 'paid' }).expect(200)).body.data.map((row: { id: string }) => row.id)).toEqual([imported.id]);
+  expect((await historyList({ status: 'unpaid' }).expect(200)).body.pagination.totalCount).toBe(10);
+  expect((await historyList({ customerId: otherHistoryCustomer }).expect(200)).body.pagination.totalCount).toBe(1);
+  expect((await historyList({ customerId: outsideCustomer }).expect(200)).body.pagination.totalCount).toBe(0);
+  expect(await db.select({ id: payments.id }).from(payments).where(eq(payments.invoiceId, imported.id))).toEqual([]);
+}, 120_000);
 
 test('offers zero-balance staged imports, activates one in place, and excludes native, wrong-company and locally paid invoices', async () => {
   const legacy = await stage(staged);
