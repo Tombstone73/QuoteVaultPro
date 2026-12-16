@@ -20,29 +20,33 @@ try {
     channel: 'chrome', headless: true,
     args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
   });
-  page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
-  page.setDefaultTimeout(10000);
-  page.on('pageerror', error => console.error(error.message));
-  await page.route('**/*', async route => {
-    const url = new URL(route.request().url());
-    if (url.origin !== origin) return route.abort();
-    if (url.pathname === '/api/auth/session') {
-      return route.fulfill({ json: { authenticated: true, user: { id: userId, accountType: 'STAFF',
-        email: 'fixture@example.invalid', lastActiveOrgId: organizationId, role: 'admin', isAdmin: true } } });
-    }
-    if (url.pathname === '/api/me/orgs') {
-      return route.fulfill({ json: { success: true, data: { orgs: [{ id: organizationId, role: 'admin',
-        slug: organizationId, name: 'Migration fixture' }], lastActiveOrgId: organizationId } } });
-    }
-    if (isHistory && url.pathname === '/api/orders') return route.fulfill({ json: [] });
-    if (/^\/api\/integrations\/quickbooks\/(?:status|import(?:-preview)?\/|jobs\/[\w-]+\/submission)/.test(url.pathname)
-      || (isHistory && /^\/api\/(?:invoices|customers)(?:\/|$)/.test(url.pathname))) {
-      const response = await route.fetch({ url: 'http://127.0.0.1:' + port + url.pathname + url.search });
-      return route.fulfill({ response });
-    }
-    return route.continue();
-  });
-  await page.routeWebSocket(/.*/, socket => socket.close());
+  const openFixtureTab = async () => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+    page.setDefaultTimeout(10000);
+    page.on('pageerror', error => console.error(error.message));
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      if (url.pathname === '/api/auth/session') {
+        return route.fulfill({ json: { authenticated: true, user: { id: userId, accountType: 'STAFF',
+          email: 'fixture@example.invalid', lastActiveOrgId: organizationId, role: 'admin', isAdmin: true } } });
+      }
+      if (url.pathname === '/api/me/orgs') {
+        return route.fulfill({ json: { success: true, data: { orgs: [{ id: organizationId, role: 'admin',
+          slug: organizationId, name: 'Migration fixture' }], lastActiveOrgId: organizationId } } });
+      }
+      if (isHistory && url.pathname === '/api/orders') return route.fulfill({ json: [] });
+      if (/^\/api\/integrations\/quickbooks\/(?:status|history-import|import(?:-preview)?\/|jobs\/[\w-]+\/submission)/.test(url.pathname)
+          || (isHistory && /^\/api\/(?:invoices|customers)(?:\/|$)/.test(url.pathname))) {
+        const response = await route.fetch({ url: 'http://127.0.0.1:' + port + url.pathname + url.search });
+        return route.fulfill({ response });
+      }
+      return route.continue();
+    });
+    await page.routeWebSocket(/.*/, socket => socket.close());
+    return page;
+  };
+  page = await openFixtureTab();
   await page.goto(origin + (customerPaths[0] ?? '/settings/integrations'), { waitUntil: 'commit', timeout: 15000 });
 
   if (isHistory) {
@@ -111,6 +115,42 @@ try {
     await expect(page.getByText('1-1 of 1 invoices')).toBeVisible();
     await expect(historical).toHaveCount(0);
     console.log('Browser verified 10 invoices become 11 after importing a closed QuickBooks invoice, including filters, search, safe row actions, detail and customer isolation.');
+  } else if (mode === 'unattended') {
+    const history = () => page.getByRole('region', { name: 'Unattended historical invoice import' });
+    await page.getByRole('button', { name: 'Preview Historical', exact: true }).click({ timeout: 60000 });
+    await page.getByRole('row').filter({ hasText: '90001' }).getByRole('checkbox').check();
+    await page.getByRole('button', { name: 'Review Selected (1)', exact: true }).click();
+    const sample = page.getByRole('dialog', { name: 'Confirm QuickBooks invoice import' });
+    await expect(sample).toContainText('Net addition to active A/R: $0.00');
+    await sample.getByRole('button', { name: 'Confirm historical import' }).click();
+    await expect(page.getByRole('status').filter({ hasText: /completed: 1 created/ })).toBeVisible();
+
+    await history().getByRole('button', { name: 'Import remaining history', exact: true }).click();
+    const confirm = page.getByRole('dialog', { name: 'Import remaining history' });
+    await confirm.getByRole('button', { name: 'Authorize history import' }).click();
+    await history().getByRole('button', { name: 'Pause history import' }).click();
+    await expect(history()).toContainText('History import paused');
+
+    // A new tab has no previous React state or browser page lifetime.
+    await page.close();
+    page = await openFixtureTab();
+    await page.goto(origin + '/settings/integrations', { waitUntil: 'commit' });
+    await expect(history()).toContainText('History import paused');
+    await history().getByRole('button', { name: 'Resume history import' }).click();
+    await expect(history().getByRole('button', { name: 'Pause history import' })).toBeVisible();
+    await page.close();
+    const readWhileClosed = async () => {
+      const response = await fetch('http://127.0.0.1:' + port + '/api/integrations/quickbooks/history-import');
+      return (await response.json()).run?.phase;
+    };
+    await expect.poll(readWhileClosed, { timeout: 30000 }).toBe('complete');
+    page = await openFixtureTab();
+    await page.goto(origin + '/settings/integrations', { waitUntil: 'commit' });
+    await expect(history()).toContainText('History import complete');
+    await expect(history()).toContainText('1 imported · 1 already linked · 1 Open A/R · 0 excluded · 1 exceptions');
+    await expect(history()).toContainText('90004');
+    await expect(history()).toContainText('$0.00 added to Open A/R');
+    console.info('Settings browser verified sample, one authorization, pause and reopened progress, resume, and reconciled exceptions.');
   } else if (mode === 'preview') {
     const preview = page.getByRole('button', { name: 'Preview Open A/R', exact: true });
     const failure = page.getByRole('alert').filter({ hasText: 'PH could not retrieve the invoice preview.' });
