@@ -3,11 +3,16 @@ import { startFixture } from './server.mjs';
 
 const origin = 'http://127.0.0.1:4217';
 
-const [port, organizationId, userId, mode] = process.argv.slice(2);
+const [port, organizationId, userId, mode, historyCustomer, otherCustomer] = process.argv.slice(2);
 if (!/^\d+$/.test(port ?? '') || Number(port) < 1024 || Number(port) > 65535
     || ![organizationId, userId].every(value => /^[\w-]+$/.test(value ?? ''))) throw new Error('Expected a disposable loopback import fixture');
 
-const server = await startFixture(origin, '/e2e/local-workspace-page-width/quickbooks-open-ar-fixture.tsx');
+const isHistory = mode === 'customer-history';
+if (isHistory && ![historyCustomer, otherCustomer].every(value => /^[\w-]+$/.test(value ?? ''))) {
+  throw new Error('Expected disposable customer IDs');
+}
+const customerPaths = isHistory ? [`/customers/${historyCustomer}`, `/customers/${otherCustomer}`] : [];
+const server = await startFixture(origin, '/e2e/local-workspace-page-width/quickbooks-open-ar-fixture.tsx', customerPaths);
 let browser;
 let page;
 try {
@@ -29,16 +34,84 @@ try {
       return route.fulfill({ json: { success: true, data: { orgs: [{ id: organizationId, role: 'admin',
         slug: organizationId, name: 'Migration fixture' }], lastActiveOrgId: organizationId } } });
     }
-    if (/^\/api\/integrations\/quickbooks\/(?:status|import(?:-preview)?\/|jobs\/[\w-]+\/submission)/.test(url.pathname)) {
+    if (isHistory && url.pathname === '/api/orders') return route.fulfill({ json: [] });
+    if (/^\/api\/integrations\/quickbooks\/(?:status|import(?:-preview)?\/|jobs\/[\w-]+\/submission)/.test(url.pathname)
+      || (isHistory && /^\/api\/(?:invoices|customers)(?:\/|$)/.test(url.pathname))) {
       const response = await route.fetch({ url: 'http://127.0.0.1:' + port + url.pathname + url.search });
       return route.fulfill({ response });
     }
     return route.continue();
   });
   await page.routeWebSocket(/.*/, socket => socket.close());
-  await page.goto(origin + '/settings/integrations', { waitUntil: 'commit', timeout: 15000 });
+  await page.goto(origin + (customerPaths[0] ?? '/settings/integrations'), { waitUntil: 'commit', timeout: 15000 });
 
-  if (mode === 'preview') {
+  if (isHistory) {
+    const invoicesTab = count => page.getByRole('button', { name: new RegExp(`^Invoices\\s*${count}$`) });
+    const search = page.getByPlaceholder(/Search invoices/);
+    const historical = page.getByRole('row').filter({ has: page.getByRole('link', { name: '16248', exact: true }) });
+    const changeStatus = async (from, to) => {
+      await page.getByRole('combobox').filter({ hasText: new RegExp(`^${from}$`) }).click();
+      await page.getByRole('option', { name: to, exact: true }).click();
+    };
+    await invoicesTab(10).click({ timeout: 60000 });
+    await expect(page.getByText('1-10 of 10 invoices')).toBeVisible();
+    await expect(historical).toHaveCount(0);
+
+    await page.getByRole('link', { name: 'Open import settings' }).click();
+    await page.getByRole('button', { name: 'Preview Historical', exact: true }).click();
+    await page.getByRole('row').filter({ hasText: '16248' }).getByRole('checkbox').check();
+    await page.getByRole('button', { name: 'Review Selected (1)', exact: true }).click();
+    const review = page.getByRole('dialog', { name: 'Confirm QuickBooks invoice import' });
+    await expect(review).toContainText('Net addition to active A/R: $0.00');
+    await review.getByRole('button', { name: 'Confirm historical import' }).click();
+    await expect(page.getByRole('status').filter({ hasText: /completed: 1 created/ })).toBeVisible();
+    await page.goBack();
+
+    await invoicesTab(11).click();
+    await expect(search).toHaveValue('');
+    await expect(page.getByRole('combobox').filter({ hasText: 'All Status' })).toBeVisible();
+    await expect(page.getByText('1-11 of 11 invoices')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Next', exact: true })).toBeDisabled();
+    await expect(page.locator('tbody tr').last()).toContainText('16248');
+    await expect(historical).toContainText('Paid Historical');
+    await expect(historical).toContainText('$4,944.00');
+    await expect(historical.getByRole('cell', { name: '$0.00', exact: true })).toHaveCount(1);
+    await expect(historical).toContainText(/Dec 1, 2026|12\/1\/2026/);
+    await expect(historical).toContainText('2171 - Sample logo');
+    await expect(historical.getByRole('button', { name: /^View invoice/ })).toBeVisible();
+    await expect(historical.getByRole('button', { name: /take payment|approve|send|close job/i })).toHaveCount(0);
+    await expect(historical.getByRole('checkbox')).toBeDisabled();
+
+    await changeStatus('All Status', 'Paid');
+    await expect(page.getByText('1-1 of 1 invoices')).toBeVisible();
+    await expect(historical).toBeVisible();
+    await expect(invoicesTab(11)).toBeVisible();
+    await changeStatus('Paid', 'Unpaid');
+    await expect(page.getByText('1-10 of 10 invoices')).toBeVisible();
+    await expect(historical).toHaveCount(0);
+    await changeStatus('Unpaid', 'All Status');
+
+    for (const query of ['16248', '2171']) {
+      await search.fill(query);
+      await expect(page.getByText('1-1 of 1 invoices')).toBeVisible();
+      await expect(historical).toBeVisible();
+    }
+    await search.clear();
+    await expect(page.getByText('1-11 of 11 invoices')).toBeVisible();
+    await historical.getByRole('link', { name: '16248' }).click();
+    await expect(page).toHaveURL(/\/invoices\/[\w-]+\?/);
+    await expect(page.getByText('Invoice 16248', { exact: true }).first()).toBeVisible();
+    await expect(page.getByText('Paid Historical', { exact: true }).first()).toBeVisible();
+    const navigation = new URL(page.url());
+    const listSource = new URL(navigation.searchParams.get('listSource'), origin);
+    expect(listSource.searchParams.get('includePaidHistorical')).toBe('1');
+    expect(listSource.searchParams.get('customerId')).toBe(historyCustomer);
+    await page.goto(origin + customerPaths[1]);
+    await invoicesTab(1).click();
+    await expect(page.getByText('1-1 of 1 invoices')).toBeVisible();
+    await expect(historical).toHaveCount(0);
+    console.log('Browser verified 10 invoices become 11 after importing a closed QuickBooks invoice, including filters, search, safe row actions, detail and customer isolation.');
+  } else if (mode === 'preview') {
     const preview = page.getByRole('button', { name: 'Preview Open A/R', exact: true });
     const failure = page.getByRole('alert').filter({ hasText: 'PH could not retrieve the invoice preview.' });
     const empty = page.getByRole('status').filter({ hasText: 'QuickBooks returned no open invoices.' });

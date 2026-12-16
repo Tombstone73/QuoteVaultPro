@@ -49,6 +49,7 @@ test('the Customer Detail Invoices tab uses the authoritative customer paginatio
   expect(customerView).toContain('const invoicePage = useInvoicesPage({');
   expect(customerView).toContain('customerId,');
   expect(customerView).toContain('pageSize: 50,');
+  expect(customerView).toContain('includePaidHistorical: true,');
   expect(customerView).toContain('const invoices = invoicePage.data?.items ?? [];');
   expect(customerView).toContain('const invoiceTotalCount = invoicePage.data?.pagination?.totalCount ?? invoices.length;');
   expect(customerView).toContain('{ key: "invoices" as const, label: "Invoices", count: invoiceTotalCount }');
@@ -68,6 +69,7 @@ test('the Customer Detail invoice table keeps its bounded page and filter-specif
   expect(invoiceTable).toContain('const [pageSize, setPageSize] = useState(50);');
   expect(invoiceTable).toContain('status: statusFilter === "all" ? undefined : statusFilter,');
   expect(invoiceTable).toContain('search: searchQuery || undefined,');
+  expect(invoiceTable).toContain('includePaidHistorical: true,');
   expect(invoiceTable).toContain('page,');
   expect(invoiceTable).toContain('pageSize,');
   expect(invoiceTable).toContain('invoices.map((inv: InvoiceListItem) => (');
@@ -125,14 +127,15 @@ test('Customer Detail Orders reuse the canonical Global Orders status selector',
 
 test('Customer Detail Invoice numbers are canonical, fully readable, and open the canonical detail route', () => {
   expect(invoiceTable).toContain('resolveDocumentDisplayNumber({ displayNumber: inv.displayNumber, numberCore: inv.numberCore, legacyNumber: inv.invoiceNumber })');
-  expect(invoiceTable).toContain('onClick={(event) => { event.stopPropagation(); navigate(invoiceDetailPath(inv)); }}');
-  expect(invoiceTable).toContain('title={`Open invoice ${resolveDocumentDisplayNumber(');
+  expect(invoiceTable).toContain('<WorkspaceLink to={invoiceDetailPath(inv)}');
+  expect(invoiceTable).toContain('title={`Open invoice ${number}`}');
   expect(invoiceTable).toContain('min-w-[132px] whitespace-nowrap px-3 py-3');
 });
 
 test('Customer Detail rows open canonical workspaces with customer-scoped list context and a safe customer return path', () => {
   expect(invoiceTable).toContain('buildListDetailPath(');
   expect(invoiceTable).toContain('invoiceNavigationSource');
+  expect(invoiceTable).toContain('params.set("includePaidHistorical", "1");');
   expect(invoiceTable).toContain('invoiceReturnPath');
   expect(invoiceTable).toContain('customerId, page: String(page), pageSize: String(pageSize)');
   expect(ordersTable).toContain('buildListDetailPath(');

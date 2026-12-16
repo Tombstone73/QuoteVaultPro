@@ -39,6 +39,7 @@ test('staff page resumes the confirmed import before any 202 without recreating 
   });
   const host=document.createElement('div');document.body.append(host);let root=createRoot(host);
   const client=new QueryClient({defaultOptions:{queries:{enabled:false,queryFn:async()=>({}),retry:false}}});client.setQueryData(['/api/integrations/quickbooks/status'],{connected:true});
+  const invalidate = jest.spyOn(client, 'invalidateQueries');
   const render=()=>act(async()=>{root.render(<QueryClientProvider client={client}><SettingsIntegrations/></QueryClientProvider>);});
   const click=async(label:string)=>{const el=Array.from(document.querySelectorAll('button')).find(b=>b.textContent===label);expect(el).toBeTruthy();await act(async()=>el!.click());};
   try{
@@ -49,6 +50,7 @@ test('staff page resumes the confirmed import before any 202 without recreating 
     mockUser='staff-1';await render();expect(host.textContent).toContain('confirmed-job');pending=false;
     await act(async()=>{await new Promise(r=>setTimeout(r,1100));});
     expect(host.textContent).toContain('Import job confirmed-job completed: 1 created');expect(sessionStorage.length).toBe(0);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['invoices'] });
     expect(calls.slice(before)).toEqual(Array(2).fill('GET /api/integrations/quickbooks/jobs/review-1/submission?view=browser&by=review'));
   }finally{finish?.(reply({},202));act(()=>root.unmount());client.clear();host.remove();sessionStorage.clear();}
 });
