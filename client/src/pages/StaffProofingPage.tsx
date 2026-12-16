@@ -1,4 +1,7 @@
 import { ProofArtworkUpload } from "@/components/proofing/ProofArtworkUpload";
+import { ProofDraftArtworkSides } from "@/components/proofing/ProofDraftArtworkSides";
+import { assignOrderLineItemArtworkSide, type OrderArtworkSide } from "@/lib/attachments/orderArtworkSideAssignment";
+import { getProofArtworkAllocationIssue, resolveProofArtworkLayout } from "@shared/proofArtwork";
 import { ReturnUpstreamDialog } from "@/components/production/ReturnUpstreamDialog";
 import { canReturnUpstream, type ReturnUpstreamTarget } from "@/lib/returnUpstream";
 import { boundedProofingRequest } from "@/lib/proofingRequest";
@@ -57,7 +60,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ROUTES } from "@/config/routes";
 import { useAuth } from "@/hooks/useAuth";
 import { useOrderLineItemFiles, type OrderFileWithUser } from "@/hooks/useOrderFiles";
-import { useOrder, useUpdateOrder } from "@/hooks/useOrders";
+import { orderDetailQueryKey, useOrder, useUpdateOrder } from "@/hooks/useOrders";
 import { useToast } from "@/hooks/use-toast";
 import { orderArtworkFilename } from "@/lib/orderArtworkFilename";
 import { downloadFileFromUrl } from "@/lib/downloadFile";
@@ -69,7 +72,7 @@ import {
 } from "@/lib/proofWorkspaceState";
 import { getProofPdfPageCountLabel } from "@/lib/proofViewerPageCount";
 import { openAuthenticatedImagePreview, openAuthenticatedPdfPreview } from "@/lib/authenticatedPdfPreview";
-import { apiFetchBlob } from "@/lib/queryClient";
+import { apiFetch, apiFetchBlob } from "@/lib/queryClient";
 import {
   canGeneratePreviewRecovery,
   canRegenerateGeneratedProof,
@@ -710,7 +713,7 @@ export default function StaffProofingPage() {
   const [createMode, setCreateMode] = useState<"generated" | "uploaded">("generated");
   const [proofCreationIntent, setProofCreationIntent] = useState<"new_draft" | "revision">("new_draft");
   const [selectedExistingAttachmentId, setSelectedExistingAttachmentId] = useState<string>("");
-  const [selectedArtworkSourceIds, setSelectedArtworkSourceIds] = useState<string[]>([]);
+  const [selectedArtworkKeys, setSelectedArtworkKeys] = useState<string[]>([]);
   const [failedArtworkPreviewIds, setFailedArtworkPreviewIds] = useState<Set<string>>(() => new Set());
   const [openingArtworkPreviewId, setOpeningArtworkPreviewId] = useState<string | null>(null);
   const artworkSelectionLineItemRef = useRef<string | null>(null);
@@ -743,7 +746,7 @@ export default function StaffProofingPage() {
   const [sendToName, setSendToName] = useState("");
   const [sendToEmail, setSendToEmail] = useState("");
   const [customerMessage, setCustomerMessage] = useState("");
-  const [emailSubject, setEmailSubject] = useState("");
+  const [emailSubject, setEmailSubject] = useState<string | null>(null);
   const [internalNotesDraft, setInternalNotesDraft] = useState("");
   const [internalNotesDirty, setInternalNotesDirty] = useState(false);
 
@@ -1009,7 +1012,7 @@ export default function StaffProofingPage() {
   });
   const displayedVersion = detail?.proofVersionHistory.find((version) => version.id === displayedVersionId) ?? null;
   const isHistoryPreview = workspaceMode === "history_preview";
-  const proofFileQuery = useQuery<JsonEnvelope<ProofFileRow & { available: boolean; error: string | null }>>({
+  const proofFileQuery = useQuery<JsonEnvelope<ProofFileRow & { available: boolean; error: string | null; defaultEmailSubject?: string }>>({
     queryKey: ["/api/proofing/versions/file", displayedVersionId],
     queryFn: () => readJson(`/api/proofing/versions/${displayedVersionId}/file`),
     enabled: Boolean(displayedVersionId) && isInternalUser,
@@ -1197,18 +1200,49 @@ export default function StaffProofingPage() {
     displayedVersion?.id === detail?.currentActionableProofVersionId && displayedVersion?.status === "awaiting_response";
   const primaryActionLabel = getPrimaryActionLabel(canSendCurrentVersion);
   const hasSourceArtwork = Boolean(currentSnapshot?.sourceArtwork);
-  const selectedGeneratedArtworkCount = selectedArtworkSourceIds.filter((id) =>
-    selectableGeneratedArtworkSources.some((source) => source.id === id),
-  ).length;
+  // A side save can materialize an order attachment for an existing original.
+  const selectedGeneratedArtwork = selectableGeneratedArtworkSources.filter(source =>
+    selectedArtworkKeys.includes(source.fileRecordId ?? source.id),
+  );
+  const selectedArtworkSourceIds = selectedGeneratedArtwork.map(source => source.id);
+  const [artworkRefreshFailed, setArtworkRefreshFailed] = useState(false);
+  const [artworkRefreshPending, setArtworkRefreshPending] = useState(false);
   const hasEligibleArtwork = selectableGeneratedArtworkSources.length > 0;
   const generatedDraftDisabledReason = getGenerateProofDraftDisabledReason({
     hasEligibleArtwork: eligibleArtworkQuery.isLoading ? true : hasEligibleArtwork,
     hasPermission: Boolean(selectedRow),
   });
+  const draftIsDoubleSided = currentSnapshot?.printSides === "Double-sided";
+  const proofLayout = (sources: EligibleProofArtworkSource[]) => resolveProofArtworkLayout({
+    printSides: currentSnapshot?.printSides ?? "Unknown",
+    sources,
+    useSameArtworkBothSides: currentSnapshot?.useSameArtworkBothSides === true,
+    sameArtworkFileId: currentSnapshot?.sameArtworkFileId,
+  });
+  const savedSides = draftIsDoubleSided ? proofLayout(selectableGeneratedArtworkSources) : null;
+  const selectedSides = draftIsDoubleSided ? proofLayout(selectedGeneratedArtwork) : null;
+  const selectedSideSourceIds = new Set(selectedSides?.panels.map(panel => panel.source?.id));
+  const selectedSideIssue = selectedSides && selectedGeneratedArtwork.length > 0
+    ? !selectedSides.complete ? "Select the assigned artwork for Front and Back in this proof"
+      : selectedGeneratedArtwork.some(source => !selectedSideSourceIds.has(source.id))
+        ? "Select only the artwork assigned to this double-sided proof" : null
+    : null;
+  const artworkSideChoices = draftIsDoubleSided ? selectableGeneratedArtworkSources.flatMap(source => {
+    const files = lineItemFiles.filter(file => file.fileRecordId && file.fileRecordId === source.fileRecordId && file.role === "artwork");
+    if (files.length !== 1 || (source.revisionRole && source.revisionRole !== "customer_source")) return [];
+    return [{ id: files[0].id, label: source.computedDisplayFilename || source.displayFilename || source.originalFilename || source.fileName, side: source.side }];
+  }) : [];
+  const allocationIssue = getProofArtworkAllocationIssue(
+    selectedGeneratedArtwork, artworkSummary?.allocationMode ?? "unspecified", artworkSummary?.totalQuantity ?? null,
+  );
   const effectiveGeneratedDraftDisabledReason =
     (eligibleArtworkQuery.isLoading ? "checking artwork files" : null) ||
+    (eligibleArtworkQuery.isError ? eligibleArtworkQuery.error.message : null) ||
     generatedDraftDisabledReason ||
-    (selectableGeneratedArtworkSources.length > 0 && selectedGeneratedArtworkCount === 0 ? "select at least one artwork file" : null) ||
+    savedSides?.warning ||
+    (selectedGeneratedArtwork.length === 0 ? "select at least one artwork file" : null) ||
+    selectedSideIssue ||
+    allocationIssue?.message ||
     (eligibleArtworkQuery.data?.data?.disabledReason ?? null);
   const uploadedDraftDisabledReason = (() => {
     if (!selectedRow) return "permission missing";
@@ -1269,6 +1303,8 @@ export default function StaffProofingPage() {
     setCreatePdfNotes(intent === "revision" ? displayedVersion?.pdfNotes ?? "" : "");
     if (intent === "revision" && editMode === "uploaded" && displayedVersion) setSelectedExistingAttachmentId(displayedVersion.manualSourceAttachmentId ?? displayedVersion.proofFileId);
     setCreateDraftError(null);
+    artworkSideMutation.reset();
+    setArtworkRefreshFailed(false);
     setCreateDialogOpen(true);
   }
 
@@ -1285,7 +1321,7 @@ export default function StaffProofingPage() {
     const eligibleIds = selectableGeneratedArtworkSources.map((source) => source.id);
     if (eligibleIds.length === 0) return;
     artworkSelectionLineItemRef.current = activeLineItemId;
-    setSelectedArtworkSourceIds([]);
+    setSelectedArtworkKeys([]);
   }, [activeLineItemId, selectableGeneratedArtworkSources]);
 
   useEffect(() => {
@@ -1317,6 +1353,34 @@ export default function StaffProofingPage() {
       }
     }
   }
+
+  async function refreshDraftArtwork() {
+    if (!activeOrderId || !activeLineItemId) return;
+    setArtworkRefreshFailed(false);
+    setArtworkRefreshPending(true);
+    try {
+      await Promise.all([
+        eligibleArtworkQuery.refetch({ throwOnError: true }),
+        detailQuery.refetch({ throwOnError: true }),
+        filesQuery.refetch({ throwOnError: true }),
+        queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(activeOrderId) }),
+        queryClient.invalidateQueries({ queryKey: ["/api/orders", activeOrderId, "files"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/orders", activeOrderId, "line-item-previews"] }),
+      ]);
+    } catch {
+      setArtworkRefreshFailed(true);
+    } finally {
+      setArtworkRefreshPending(false);
+    }
+  }
+
+  const artworkSideMutation = useMutation({
+    mutationFn: ({ orderId, lineItemId, fileId, side }: {
+      orderId: string; lineItemId: string; fileId: string; side: OrderArtworkSide;
+    }) => assignOrderLineItemArtworkSide({ orderId, lineItemId, fileId, side, fetchImpl: apiFetch }),
+    onSuccess: refreshDraftArtwork,
+  });
+  const artworkSavePending = artworkSideMutation.isPending || artworkRefreshPending;
 
   async function handleSaveInternalNotes() {
     if (!selectedRow?.orderId) return;
@@ -1416,7 +1480,7 @@ export default function StaffProofingPage() {
       setSendToEmail("");
       setSendToName("");
       setCustomerMessage("");
-      setEmailSubject("");
+      setEmailSubject(null);
       setVersionIdForSend(null);
       toast({ title: "Combined proof created", description: `${result.data.lineItems.length} line items are included in one proof package.` });
     },
@@ -1512,7 +1576,7 @@ export default function StaffProofingPage() {
       setCreateMode("generated");
       setProofCreationIntent("new_draft");
       setSelectedExistingAttachmentId("");
-      setSelectedArtworkSourceIds([]);
+      setSelectedArtworkKeys([]);
       setCreateInternalNotes("");
       setCreateCustomerNotes(""); setCreatePdfNotes(""); setRevisionBase(null);
       setUploadFile(null);
@@ -1563,8 +1627,13 @@ export default function StaffProofingPage() {
     },
   });
 
+  const artworkPreviewPreparing = generatePreviewMutation.isPending || selectedGeneratedArtwork.some(source =>
+    source.previewState === "processing" ||
+    (source.previewState === "queued" && !previewGenerationRequestedRef.current.has(source.id)),
+  );
+
   useEffect(() => {
-    if (!createDialogOpen || generatePreviewMutation.isPending) return;
+    if (!createDialogOpen || generatePreviewMutation.isPending || createDraftMutation.isPending || artworkSavePending) return;
     const queuedSource = eligibleArtworkSources.find((source) =>
       source.eligible && source.previewState === "queued" && !previewGenerationRequestedRef.current.has(source.id),
     );
@@ -1572,7 +1641,7 @@ export default function StaffProofingPage() {
 
     previewGenerationRequestedRef.current.add(queuedSource.id);
     generatePreviewMutation.mutate(queuedSource.id);
-  }, [createDialogOpen, eligibleArtworkSources, generatePreviewMutation]);
+  }, [createDialogOpen, eligibleArtworkSources, generatePreviewMutation, createDraftMutation.isPending, artworkSavePending]);
 
   const retryArtworkPreview = (sourceId: string) => {
     setFailedArtworkPreviewIds((current) => {
@@ -1596,7 +1665,7 @@ export default function StaffProofingPage() {
           sentToName: sendToName.trim() || null,
           sentToEmail: sendToEmail.trim() || null,
           customerMessage: customerMessage.trim() || null,
-          subject: emailSubject.trim() || null,
+          subject: emailSubject?.trim() || null,
         }),
       });
     },
@@ -1615,7 +1684,7 @@ export default function StaffProofingPage() {
       setSendToName("");
       setSendToEmail("");
       setCustomerMessage("");
-      setEmailSubject("");
+      setEmailSubject(null);
       toast({ title: "Proof notification accepted", description: "The email service accepted the exact selected proof version. Customer receipt and approval are not yet confirmed." });
     },
     onError: (error: Error) => {
@@ -1634,7 +1703,7 @@ export default function StaffProofingPage() {
           sentToName: sendToName.trim() || null,
           sentToEmail: sendToEmail.trim() || null,
           customerMessage: customerMessage.trim() || null,
-          subject: emailSubject.trim() || null,
+          subject: emailSubject?.trim() || null,
         }),
       });
     },
@@ -1653,7 +1722,7 @@ export default function StaffProofingPage() {
       setSendToName("");
       setSendToEmail("");
       setCustomerMessage("");
-      setEmailSubject("");
+      setEmailSubject(null);
       toast({ title: "Proof notification resent", description: "The customer will receive a fresh proof review link." });
     },
     onError: (error: Error) => {
@@ -2129,7 +2198,7 @@ export default function StaffProofingPage() {
                   {displayedVersion?.delivery ? <div className="flex flex-wrap items-center gap-2"><p role="status" className="text-sm"><strong>Email: {displayedVersion.delivery.status}</strong> · {displayedVersion.delivery.message}</p>
                     {displayedVersion.delivery.retryable && displayedVersion.status === "awaiting_response" ? <Button size="sm" variant="outline" disabled={!canResendDisplayedVersion} onClick={() => {
                       setVersionIdForSend(displayedVersion.id); setSendToEmail(displayedVersion.sentToEmail ?? ""); setSendToName(displayedVersion.sentToName ?? "");
-                      setCustomerMessage(displayedVersion.customerMessage ?? ""); setEmailSubject("");
+                      setCustomerMessage(displayedVersion.customerMessage ?? ""); setEmailSubject(null);
                       setSendDialogMode("resend"); setSendDialogOpen(true);
                     }}>Retry Notification</Button> : null}
                   </div> : null}
@@ -2166,7 +2235,7 @@ export default function StaffProofingPage() {
                           <Button
                             className="bg-[#1337ec] font-bold text-white hover:bg-[#1a43ff]"
                             onClick={() => openCreateProofDialog("generated")}
-                            disabled={!activeRow || Boolean(effectiveGeneratedDraftDisabledReason)}
+                            disabled={!activeRow}
                           >
                             <Upload className="mr-2 h-4 w-4" />
                             Generate Proof Draft
@@ -2222,7 +2291,7 @@ export default function StaffProofingPage() {
                             const thumbnailUrl = getArtworkSourceThumbnailUrl(source);
                             const sourceIsPdf = isPdfFile(source.mimeType, displayName);
                             const previewFailed = failedArtworkPreviewIds.has(source.id);
-                            const selected = selectedArtworkSourceIds.includes(source.id);
+                            const selected = selectedArtworkKeys.includes(source.fileRecordId ?? source.id);
                             const sourceKey = `${source.sourceType}:${source.id}`;
                             const openingPdfPreview = openingArtworkPreviewId === sourceKey;
                             return (
@@ -2272,8 +2341,8 @@ export default function StaffProofingPage() {
                                       <input
                                         type="checkbox"
                                         checked={selected}
-                                        disabled={!source.eligible || createDraftMutation.isPending}
-                                        onChange={(event) => setSelectedArtworkSourceIds((current) => event.target.checked ? Array.from(new Set([...current, source.id])) : current.filter((id) => id !== source.id))}
+                                        disabled={!source.eligible || createDraftMutation.isPending || artworkSavePending}
+                                        onChange={(event) => setSelectedArtworkKeys((current) => event.target.checked ? Array.from(new Set([...current, source.fileRecordId ?? source.id])) : current.filter((id) => id !== (source.fileRecordId ?? source.id)))}
                                         className="h-4 w-4"
                                       />
                                       Include in proof package
@@ -2509,7 +2578,7 @@ export default function StaffProofingPage() {
                         setSendToName(displayedVersion?.sentToName ?? "");
                         setSendEmailSource(prefill ? "prefilled" : "");
                         setCustomerMessage(displayedVersion?.customerMessage ?? "");
-                        setEmailSubject("");
+                        setEmailSubject(null);
                         setVersionIdForSend(displayedVersion?.id ?? null);
                         setSendDialogMode("send");
                         setSendDialogOpen(true);
@@ -2882,7 +2951,7 @@ export default function StaffProofingPage() {
                                   setSendToName(version.sentToName ?? "");
                                   setSendEmailSource(prefill ? "prefilled" : "");
                                   setCustomerMessage(version.customerMessage ?? "");
-                                  setEmailSubject("");
+                                  setEmailSubject(null);
                                   setVersionIdForSend(version.id);
                                   setSendDialogMode("send");
                                   setSendDialogOpen(true);
@@ -2905,7 +2974,7 @@ export default function StaffProofingPage() {
                                   setSendToName(version.sentToName ?? "");
                                   setSendEmailSource(prefill ? "prefilled" : "");
                                   setCustomerMessage(version.customerMessage ?? "");
-                                  setEmailSubject("");
+                                  setEmailSubject(null);
                                   setVersionIdForSend(version.id);
                                   setSendDialogMode("resend");
                                   setSendDialogOpen(true);
@@ -3031,10 +3100,11 @@ export default function StaffProofingPage() {
 
       <ReturnUpstreamDialog target={returnDesignTarget} destination={returnDesignTarget ? "design" : null} onClose={() => setReturnDesignTarget(null)} />
       <Dialog open={createDialogOpen} onOpenChange={(open) => {
+        if (artworkSavePending) return;
         setCreateDialogOpen(open);
         if (!open) previewGenerationRequestedRef.current.clear();
       }}>
-        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
+        <DialogContent className="max-h-[calc(100dvh_-_1rem)] w-[calc(100%_-_1rem)] max-w-2xl grid-cols-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6">
           <DialogHeader>
             <DialogTitle>{proofCreationIntent === "revision" ? "Create New Proof Revision" : "Create Artwork Proof Draft"}</DialogTitle>
             <DialogDescription>
@@ -3044,13 +3114,13 @@ export default function StaffProofingPage() {
             </DialogDescription>
           </DialogHeader>
 
-          <div className="grid gap-4">
-            <div className="grid grid-cols-2 gap-2">
+          <div className="grid min-w-0 grid-cols-1 gap-4">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <Button
                 type="button"
                 variant={createMode === "generated" ? "default" : "outline"}
                 onClick={() => setCreateMode("generated")}
-                disabled={createDraftMutation.isPending}
+                disabled={createDraftMutation.isPending || artworkSavePending}
               >
                 Artwork Proof Package
               </Button>
@@ -3058,7 +3128,7 @@ export default function StaffProofingPage() {
                 type="button"
                 variant={createMode === "uploaded" ? "default" : "outline"}
                 onClick={() => setCreateMode("uploaded")}
-                disabled={createDraftMutation.isPending}
+                disabled={createDraftMutation.isPending || artworkSavePending}
               >
                 Manual Proof File
               </Button>
@@ -3075,27 +3145,56 @@ export default function StaffProofingPage() {
                       ? "Checking eligible artwork files..."
                       : "No eligible artwork files found for this line item"}
                 </p>
+                {draftIsDoubleSided && (
+                  <div className="mt-3 space-y-2">
+                    <ProofDraftArtworkSides
+                      files={artworkSideChoices}
+                      warning={savedSides?.warning ?? null}
+                      disabled={artworkSavePending || artworkRefreshFailed || createDraftMutation.isPending}
+                      onAssign={(fileId, side) => {
+                        if (activeOrderId && activeLineItemId && !artworkSavePending) {
+                          artworkSideMutation.mutate({ orderId: activeOrderId, lineItemId: activeLineItemId, fileId, side });
+                        }
+                      }}
+                    />
+                    {artworkSavePending && <p role="status" className="text-xs">Saving artwork sides and checking proof eligibility…</p>}
+                    {artworkSideMutation.isError && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p role="alert" className="break-words text-destructive">{artworkSideMutation.error.message}</p>
+                        <Button type="button" size="sm" variant="outline" onClick={() => {
+                          if (artworkSideMutation.variables?.lineItemId === activeLineItemId) artworkSideMutation.mutate(artworkSideMutation.variables);
+                        }}>Retry artwork assignment</Button>
+                      </div>
+                    )}
+                    {artworkRefreshFailed && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p role="alert" className="text-destructive">Artwork was saved. Proof eligibility could not be refreshed.</p>
+                        <Button type="button" size="sm" variant="outline" onClick={() => void refreshDraftArtwork()}>Refresh proof eligibility</Button>
+                      </div>
+                    )}
+                  </div>
+                )}
                 {eligibleArtworkSources.length > 0 ? (
                   <div className="mt-3 space-y-2">
                     {eligibleArtworkSources.map((source) => {
-                      const isSelected = selectedArtworkSourceIds.includes(source.id);
+                      const isSelected = selectedArtworkKeys.includes(source.fileRecordId ?? source.id);
                       const displayName = source.computedDisplayFilename || source.displayFilename || source.originalFilename || source.fileName;
                       const thumbnailUrl = getArtworkSourceThumbnailUrl(source);
                       const previewFailed = failedArtworkPreviewIds.has(source.id);
                       return (
                         <label
                           key={`${source.sourceType}:${source.id}`}
-                          className={`flex items-center gap-3 rounded-md border p-3 ${source.eligible ? "cursor-pointer" : "opacity-60"}`}
+                          className={`flex min-w-0 items-center gap-3 rounded-md border p-3 ${source.eligible ? "cursor-pointer" : "opacity-60"}`}
                         >
                           <input
                             type="checkbox"
                             checked={isSelected}
-                            disabled={!source.eligible || createDraftMutation.isPending}
+                            disabled={!source.eligible || createDraftMutation.isPending || artworkSavePending}
                             onChange={(event) => {
-                              setSelectedArtworkSourceIds((current) =>
+                              setSelectedArtworkKeys((current) =>
                                 event.target.checked
-                                  ? Array.from(new Set([...current, source.id]))
-                                  : current.filter((id) => id !== source.id),
+                                  ? Array.from(new Set([...current, source.fileRecordId ?? source.id]))
+                                  : current.filter((id) => id !== (source.fileRecordId ?? source.id)),
                               );
                             }}
                             className="h-4 w-4"
@@ -3120,7 +3219,7 @@ export default function StaffProofingPage() {
                           )}
                           <span className="min-w-0 flex-1">
                             <span className="block truncate font-medium text-foreground">{displayName}</span>
-                            <span className="block text-xs text-muted-foreground">
+                            <span className="block break-words text-xs text-muted-foreground">
                               {source.mimeType || "unknown type"} / {source.sourceType.replace(/_/g, " ")} / allocation: {source.allocatedQuantity ?? "not specified"}
                               {!source.eligible && source.eligibilityReason ? ` / ${source.eligibilityReason}` : ""}
                             </span>
@@ -3130,8 +3229,10 @@ export default function StaffProofingPage() {
                     })}
                   </div>
                 ) : null}
-                {effectiveGeneratedDraftDisabledReason ? (
-                  <p className="mt-2 font-medium text-amber-600">Disabled: {effectiveGeneratedDraftDisabledReason}.</p>
+                {effectiveGeneratedDraftDisabledReason && effectiveGeneratedDraftDisabledReason !== savedSides?.warning ? (
+                  <p className="mt-2 font-medium text-amber-600">{effectiveGeneratedDraftDisabledReason}</p>
+                ) : !effectiveGeneratedDraftDisabledReason && artworkPreviewPreparing ? (
+                  <p role="status" className="mt-2 font-medium">Preparing the artwork preview…</p>
                 ) : null}
               </div>
             ) : (
@@ -3221,16 +3322,16 @@ export default function StaffProofingPage() {
             </div>
           </div>
 
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setCreateDialogOpen(false)} disabled={createDraftMutation.isPending}>
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => setCreateDialogOpen(false)} disabled={createDraftMutation.isPending || artworkSavePending}>
               Cancel
             </Button>
             <Button
               onClick={() => createDraftMutation.mutate()}
               disabled={
-                createDraftMutation.isPending ||
+                createDraftMutation.isPending || artworkSavePending || artworkRefreshFailed ||
                 (createMode === "uploaded" && Boolean(uploadedDraftDisabledReason)) ||
-                (createMode === "generated" && Boolean(effectiveGeneratedDraftDisabledReason))
+                (createMode === "generated" && (artworkPreviewPreparing || Boolean(effectiveGeneratedDraftDisabledReason)))
               }
             >
               {createDraftMutation.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Upload className="mr-2 h-4 w-4" />}
@@ -3241,7 +3342,7 @@ export default function StaffProofingPage() {
       </Dialog>
 
       <Dialog open={sendDialogOpen} onOpenChange={(open) => {
-        if (!open) { setVersionIdForSend(null); setSendDialogMode("send"); setEmailSubject(""); }
+        if (!open) { setVersionIdForSend(null); setSendDialogMode("send"); setEmailSubject(null); }
         setSendDialogOpen(open);
       }}>
         <DialogContent className="sm:max-w-lg">
@@ -3355,9 +3456,9 @@ export default function StaffProofingPage() {
               <Label htmlFor="proof-email-subject">Email subject</Label>
               <Input
                 id="proof-email-subject"
-                value={emailSubject}
+                value={emailSubject ?? (sendVersionMatchesPreview ? displayedFile?.defaultEmailSubject : null) ?? ""}
                 onChange={(event) => setEmailSubject(event.target.value)}
-                placeholder="Proof Ready for Review - Version N"
+                placeholder="Use the default proof subject"
               />
             </div>
             <div className="grid gap-2">

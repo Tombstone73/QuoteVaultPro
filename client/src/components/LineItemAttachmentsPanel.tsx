@@ -1,3 +1,4 @@
+import { OrderArtworkSideSelect } from '@/components/orders/OrderArtworkSideSelect';
 import { isEpsArtwork, isVectorArtwork, artworkPreviewMessage } from '@shared/artworkPreview';
 import { quoteFileAccess } from '@shared/quoteFileAccess';
 import { useState, useRef, useEffect, useMemo } from "react";
@@ -1330,33 +1331,23 @@ export function LineItemAttachmentsPanel({
                 Use same artwork on both sides
               </label>
               <div className="grid gap-2 sm:grid-cols-2">
-                <label className="text-xs text-muted-foreground">
-                  Front artwork
-                  <select
-                    className="mt-1 h-8 w-full rounded-md border bg-background px-2 text-xs text-foreground"
-                    disabled={Boolean(artworkWrite)}
-                    value={(useSameArtworkBothSides ? (sharedArtwork ?? frontArtwork) : frontArtwork)?.id ?? ''}
-                    onChange={(event) => event.target.value && void assignArtworkSide(event.target.value, useSameArtworkBothSides ? 'both' : 'front')}
-                    data-testid="order-front-artwork-select"
-                  >
-                    <option value="">Front artwork not assigned</option>
-                    {artworkAttachments.map((file) => <option key={file.id} value={file.id}>{savedFileLabel(file)}</option>)}
-                  </select>
-                </label>
+                <OrderArtworkSideSelect
+                  side="Front"
+                  files={artworkAttachments.map((file) => ({ id: file.id, label: savedFileLabel(file) }))}
+                  value={(useSameArtworkBothSides ? (sharedArtwork ?? frontArtwork) : frontArtwork)?.id ?? ""}
+                  disabled={Boolean(artworkWrite)}
+                  onSelect={(fileId) => void assignArtworkSide(fileId, useSameArtworkBothSides ? "both" : "front")}
+                  testId="order-front-artwork-select"
+                />
                 {!useSameArtworkBothSides && (
-                  <label className="text-xs text-muted-foreground">
-                    Back artwork
-                    <select
-                      className="mt-1 h-8 w-full rounded-md border bg-background px-2 text-xs text-foreground"
-                      disabled={Boolean(artworkWrite)}
-                      value={backArtwork?.id ?? ''}
-                      onChange={(event) => event.target.value && void assignArtworkSide(event.target.value, 'back')}
-                      data-testid="order-back-artwork-select"
-                    >
-                      <option value="">Back artwork not assigned</option>
-                      {artworkAttachments.map((file) => <option key={file.id} value={file.id}>{savedFileLabel(file)}</option>)}
-                    </select>
-                  </label>
+                  <OrderArtworkSideSelect
+                    side="Back"
+                    files={artworkAttachments.map((file) => ({ id: file.id, label: savedFileLabel(file) }))}
+                    value={backArtwork?.id ?? ""}
+                    disabled={Boolean(artworkWrite)}
+                    onSelect={(fileId) => void assignArtworkSide(fileId, "back")}
+                    testId="order-back-artwork-select"
+                  />
                 )}
               </div>
               {!useSameArtworkBothSides && !backArtwork && <p className="text-xs text-amber-700">Back artwork not assigned. Choose the same artwork for both sides or assign a Back file.</p>}
