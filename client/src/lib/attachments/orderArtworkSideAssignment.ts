@@ -7,7 +7,7 @@ export async function assignOrderLineItemArtworkSide(input: {
   lineItemId: string;
   fileId: string;
   side: OrderArtworkSide;
-  fetchImpl?: typeof fetch;
+  fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
 }): Promise<SavedOrderArtworkLine | undefined> {
   const fetchImpl = input.fetchImpl ?? fetch;
   const response = await fetchImpl(

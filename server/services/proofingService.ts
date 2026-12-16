@@ -1,4 +1,5 @@
 import { readProofFile } from "./proofFileAccess";
+import { buildDefaultProofEmailSubject } from "./proofNotificationTemplate";
 import { assertParentOrderInProduction } from "./orderProductionGate";
 import { FulfillmentDashboardRepo } from "./fulfillment/repository";
 import { findActiveJobForLineItem } from "./productionOwnership";
@@ -70,7 +71,7 @@ import {
   resolveProductionSides,
   type ProductionSides,
 } from "@shared/productionHydration";
-import { resolveProofArtworkLayout } from "@shared/proofArtwork";
+import { getProofArtworkAllocationIssue, resolveProofArtworkLayout } from "@shared/proofArtwork";
 import { buildArtworkAllocationStatus } from "@shared/artworkAllocation";
 import { lineItemArtworkReadResolver } from "./artwork/LineItemArtworkReadResolver";
 
@@ -1027,9 +1028,10 @@ export function buildProofArtifactSummary(args: {
   };
 }
 
-async function loadPreferredProofPreviewCandidate(tx: any, args: {
+async function loadProofPreviewForArtwork(tx: any, args: {
   organizationId: string;
   lineItemId: string;
+  fileRecordId: string;
 }): Promise<ProofPreviewCandidate | null> {
   const [proofAttachment] = await tx
     .select({
@@ -1064,6 +1066,7 @@ async function loadPreferredProofPreviewCandidate(tx: any, args: {
       and(
         eq(orders.organizationId, args.organizationId),
         eq(orderAttachments.orderLineItemId, args.lineItemId),
+        eq(orderAttachments.fileRecordId, args.fileRecordId),
         eq(orderAttachments.role, "proof"),
         sql`coalesce(${orderAttachments.description}, '') not like ${`%${GENERATED_PROOF_DESCRIPTION_MARKER}%`}`,
       ),
@@ -1107,10 +1110,12 @@ async function resolveGeneratedProofPreview(tx: any, args: {
   }
 
   const candidates: ProofPreviewCandidate[] = [];
-  const preferredProofCandidate = await loadPreferredProofPreviewCandidate(tx, {
+  // A prior proof can supply a preview only for the same original.
+  const preferredProofCandidate = args.source.fileRecordId ? await loadProofPreviewForArtwork(tx, {
     organizationId: args.organizationId,
     lineItemId: args.lineItemId,
-  });
+    fileRecordId: args.source.fileRecordId,
+  }) : null;
   if (preferredProofCandidate) {
     candidates.push(preferredProofCandidate);
   }
@@ -1195,21 +1200,8 @@ async function buildGeneratedProofRenderInput(tx: any, args: {
     sourceId: source.sourceId,
     allocatedQuantity: allocationBySourceId.get(source.sourceId) ?? null,
   }));
-  if (args.sources.length > 1 && selectedAllocations.some((source) => !Number.isFinite(source.allocatedQuantity) || (source.allocatedQuantity ?? 0) <= 0)) {
-    throw Object.assign(new Error("Each selected artwork file needs a positive allocation before a multi-artwork proof can be generated."), {
-      statusCode: 409,
-      code: "proof_artwork_allocation_missing",
-    });
-  }
-  if (preparation.allocationMode === "one_each_per_file" && args.snapshot.quantity != null) {
-    const allocationTotal = selectedAllocations.reduce((sum, source) => sum + (source.allocatedQuantity ?? 0), 0);
-    if (allocationTotal > args.snapshot.quantity) {
-      throw Object.assign(new Error("Selected artwork allocations exceed the line-item quantity."), {
-        statusCode: 409,
-        code: "proof_artwork_allocation_exceeds_line_quantity",
-      });
-    }
-  }
+  const allocationIssue = getProofArtworkAllocationIssue(selectedAllocations, preparation.allocationMode, args.snapshot.quantity);
+  if (allocationIssue) throw Object.assign(new Error(allocationIssue.message), { statusCode: 409, code: allocationIssue.code });
   console.info("[ProofComposition] sources_resolved", {
     organizationId: args.organizationId,
     lineItemId: args.snapshot.lineItemId,
@@ -3227,6 +3219,15 @@ async function loadProofVersion(tx: any, args: { organizationId: string; proofVe
   return row;
 }
 
+async function nextCustomerProofVersionNumber(tx: any, organizationId: string, primaryLineItemId: string): Promise<number> {
+  const [release] = await tx
+    .select({ nextVersionNumber: sql<number>`coalesce(max(coalesce(${lineItemProofVersions.customerVersionNumber}, ${lineItemProofVersions.versionNumber})), 0)::int + 1` })
+    .from(lineItemProofVersions)
+    .where(and(eq(lineItemProofVersions.organizationId, organizationId),
+      eq(lineItemProofVersions.lineItemId, primaryLineItemId), isNotNull(lineItemProofVersions.sentAt)));
+  return release?.nextVersionNumber ?? 1;
+}
+
 export async function getProofVersionFile(tx: any, args: { organizationId: string; proofVersionId: string }) {
   const version = await loadProofVersion(tx, args);
   const attachment = await loadProofAttachment(tx, { organizationId: args.organizationId, attachmentId: version.proofFileId });
@@ -3237,6 +3238,9 @@ export async function getProofVersionFile(tx: any, args: { organizationId: strin
     id: attachment.id, fileRecordId: attachment.fileRecordId, fileName: attachment.fileName,
     mimeType: attachment.mimeType, available: !error, error,
     authenticatedUrl: `/api/proofing/versions/${version.id}/file/content`,
+    defaultEmailSubject: buildDefaultProofEmailSubject(version.sentAt
+      ? version.customerVersionNumber ?? version.versionNumber
+      : await nextCustomerProofVersionNumber(tx, args.organizationId, version.lineItemId)),
   };
 }
 
@@ -3909,17 +3913,13 @@ export async function markProofVersionSent(tx: any, args: {
         proofVersionIds: [priorVersionId], reason: "revised_proof_released",
       });
     }
-    const [release] = await tx
-      .select({ nextVersionNumber: sql<number>`coalesce(max(coalesce(${lineItemProofVersions.customerVersionNumber}, ${lineItemProofVersions.versionNumber})), 0)::int + 1` })
-      .from(lineItemProofVersions)
-      .where(and(eq(lineItemProofVersions.organizationId, args.organizationId),
-        eq(lineItemProofVersions.lineItemId, proofVersion.lineItemId), isNotNull(lineItemProofVersions.sentAt)));
+    const nextVersionNumber = await nextCustomerProofVersionNumber(tx, args.organizationId, proofVersion.lineItemId);
 
     const [updatedVersion] = await tx
       .update(lineItemProofVersions)
       .set({
         status: "awaiting_response",
-        customerVersionNumber: release?.nextVersionNumber ?? 1,
+        customerVersionNumber: nextVersionNumber,
         sentToName: args.sentToName ?? null,
         sentToEmail: args.sentToEmail ?? null,
         customerMessage: args.customerMessage ?? null,

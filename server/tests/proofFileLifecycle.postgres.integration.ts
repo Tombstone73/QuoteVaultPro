@@ -809,3 +809,186 @@ test("Proofing returns to Design with canonical ownership, instructions and pres
   expect((await proofing.readProofVersionFile(db, { organizationId: org, proofVersionId: created.body.data.proofVersion.id })).buffer.length).toBeGreaterThan(0);
   const [saved] = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id, f.line.id)); expect(saved.approvedProofVersionId).toBeNull();
 }, 120000);
+
+test("renders v1, v1, v2 through staff Send, intentional Resend, and a distinct revision", async () => {
+  const { spawn } = await import("node:child_process");
+  const f = await fixture();
+  const firstPdf = await manualPdf(f, 1), revisedPdf = await manualPdf(f, 2);
+  const prepare = async (fileId: string, previous?: { id: string; updatedAt: string }) => {
+    const outcome = await request(app).post("/api/proofing/line-item/" + f.line.id + "/versions")
+      .set("Idempotency-Key", randomUUID())
+      .send({ mode: "uploaded", proofFileId: fileId, pdfNotes: "Synthetic draft iteration " + randomUUID(),
+        ...(previous && { revisesProofVersionId: previous.id, expectedUpdatedAt: previous.updatedAt }) }).expect(200);
+    expect(outcome.body.data.proofVersion).toMatchObject({ status: "draft", customerVersionNumber: null });
+    return outcome.body.data.proofVersion;
+  };
+  const first = await prepare(firstPdf.linkedRecord.id);
+  const second = await prepare(firstPdf.linkedRecord.id, first);
+  await prepare(firstPdf.linkedRecord.id, second);
+
+  const { emailService } = await import("../emailService");
+  const transport = jest.spyOn(emailService, "sendEmail").mockResolvedValue("offline-accepted");
+  const previousOrigin = process.env.APP_URL;
+  process.env.APP_URL = "http://127.0.0.1:4247";
+  app.get("/api/orders/" + f.order.id, (_req, res) => res.json(f.order));
+  app.get("/api/orders/" + f.order.id + "/proof-recipients", (_req, res) => res.json({ success: true, data: { defaultRecipient: null, contacts: [
+    { id: "fixture-reviewer", name: "Fixture reviewer", email: "proof-qa@example.invalid" },
+  ] } }));
+  app.get("/__proof_email_fixture/deliveries", (_req, res) =>
+    res.json(transport.mock.calls.map(([, message]) => ({ to: message.to, subject: message.subject, html: message.html }))));
+  app.post("/__proof_email_fixture/prepare-revision", async (_req, res) => {
+    try {
+      const firstRevision = await prepare(revisedPdf.linkedRecord.id);
+      const secondRevision = await prepare(revisedPdf.linkedRecord.id, firstRevision);
+      await prepare(revisedPdf.linkedRecord.id, secondRevision);
+      res.json({ ready: true });
+    } catch (err) { res.status(500).json({ error: String(err) }); }
+  });
+  const listener = app.listen(0, "127.0.0.1");
+  try {
+    await new Promise<void>((resolve, reject) => { listener.once("listening", resolve); listener.once("error", reject); });
+    const address = listener.address();
+    if (!address || typeof address === "string") throw new Error("Disposable proof listener missing");
+    const child = spawn(process.execPath, ["e2e/local-proof-files/proof-email-regression.mjs", String(address.port), f.line.id],
+      { cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let log = "";
+    child.stdout.on("data", chunk => { log += chunk; });
+    child.stderr.on("data", chunk => { log += chunk; });
+    const result = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
+    const safeLog = log.replace(/\/portal\/proof\/[A-Za-z0-9_-]+/g, "/portal/proof/[redacted]");
+    if (result !== 0) throw new Error(safeLog);
+    console.info(safeLog.trim());
+    expect(transport).toHaveBeenCalledTimes(3);
+    const sent = await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId, f.line.id));
+    expect(sent.filter(row => row.sentAt).map(row => row.customerVersionNumber).sort()).toEqual([1, 2]);
+    const audit = await db.select({ entityName: schema.auditLogs.entityName, description: schema.auditLogs.description })
+      .from(schema.auditLogs).where(and(eq(schema.auditLogs.organizationId, org), eq(schema.auditLogs.entityType, "line_item_proof_version")));
+    expect(audit.filter(row => /^(Sent proof version|Resent proof notification)/.test(row.description ?? ""))).toEqual(expect.arrayContaining([
+      { entityName: "Proof v1", description: "Sent proof version 1 for review" },
+      { entityName: "Proof v1", description: "Resent proof notification for version 1" },
+      { entityName: "Proof v2", description: "Sent proof version 2 for review" },
+    ]));
+  } finally {
+    transport.mockRestore();
+    if (previousOrigin === undefined) delete process.env.APP_URL; else process.env.APP_URL = previousOrigin;
+    await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+  }
+}, 210000);
+
+
+test("generates a proof after assigning artwork sides in the staff modal without changing allocation", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { PDFName, PDFRawStream, decodePDFRawStream, rgb } = await import("pdf-lib");
+  const { fileDerivativeRepository } = await import("../storage/fileDerivative.repo");
+  const { registerOrderLineItemFileRoutes } = await import("../routes/orderLineItemFiles.routes");
+  const { registerOrderRoutes } = await import("../routes/orders.routes");
+  const { extractMachineReadablePdfText } = await import("../services/pdfDocumentText");
+  const pass: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, { user: { id: actor, role: "admin", accountType: "INTERNAL_USER" }, organizationId: org, orgRole: "admin" });
+    next();
+  };
+  const guards = {
+    isAuthenticated: pass, tenantContext: pass, isAdmin: pass, isAdminOrOwner: pass,
+    platformIsAdmin: pass, assertInternalUser: () => true,
+  };
+  registerOrderLineItemFileRoutes(app, guards);
+
+  const makeCase = async (mode: "same" | "separate" | "single") => {
+    const f = await fixture();
+    const lineId = f.line.id;
+    const orderId = f.order.id;
+    await db.delete(schema.lineItemArtwork).where(eq(schema.lineItemArtwork.lineItemId, lineId));
+    await db.delete(schema.orderAttachments).where(eq(schema.orderAttachments.orderLineItemId, lineId));
+    const double = mode !== "single";
+    await db.update(schema.orderLineItems).set({
+      width: "36", height: "8", quantity: 9100,
+      optionSelectionsJson: { schemaVersion: 2, selected: { printSides: { value: double ? "double" : "single",
+        label: double ? "Double-Sided" : "Single-Sided" } } },
+    }).where(eq(schema.orderLineItems.id, lineId));
+    const addArtwork = async (name: string, side: "front" | "na", color: [number, number, number]) => {
+      const quantity = mode === "separate" ? 9100 : null;
+      const groupId = mode === "separate" ? "proof-sides-fixture" : null;
+      const resource = { organizationId: org, resourceType: "order" as const, resourceId: orderId, lineItemId: lineId };
+      const doc = await PDFDocument.create();
+      doc.addPage([2592, 576]).drawRectangle({ x: 0, y: 0, width: 2592, height: 576, color: rgb(color[0] / 255, color[1] / 255, color[2] / 255) });
+      const buffer = Buffer.from(await doc.save());
+      const preview = await sharp({ create: { width: 72, height: 16, channels: 3, background: { r: color[0], g: color[1], b: color[2] } } }).png().toBuffer();
+      const previewStored = await storageApplicationService.finalizeUpload({
+        organizationId: org, createdByUserId: actor, resource,
+        source: { kind: "buffer", buffer: preview, originalFilename: name + ".png", mimeType: "image/png" },
+        persistLink: async () => null,
+      });
+      const original = await storageApplicationService.finalizeUpload({
+        organizationId: org, createdByUserId: actor, resource,
+        source: { kind: "buffer", buffer, originalFilename: name, mimeType: "application/pdf" },
+        persistLink: async (tx, stored) => {
+          const [attachment] = await tx.insert(schema.orderAttachments).values({
+            orderId, orderLineItemId: lineId, fileRecordId: stored.fileRecord.id, fileName: name, mimeType: "application/pdf",
+            fileUrl: stored.legacyFileUrl, relativePath: stored.legacyRelativePath, storageProvider: stored.legacyStorageProvider,
+            fileSize: buffer.length, role: "artwork", side, productionQuantity: quantity, productionGroupId: groupId,
+          }).returning();
+          await tx.insert(schema.lineItemArtwork).values({
+            organizationId: org, orderId, lineItemId: lineId, fileRecordId: stored.fileRecord.id,
+            role: "customer_source", side: side === "front" ? side : "unknown", origin: "staff_upload",
+            allocationQuantity: quantity, allocationGroupId: groupId,
+          });
+          return attachment;
+        },
+      });
+      await fileDerivativeRepository.replaceReady({
+        fileRecordId: original.fileRecord.id, derivativeType: "preview", sourcePlacementId: original.placement.id,
+        objectKey: previewStored.placement.localPathRef ?? previewStored.placement.objectKey, mimeType: "image/png", sizeBytes: preview.length,
+      });
+      return original.linkedRecord.id;
+    };
+    const firstFile = await addArtwork(mode === "separate" ? "front-36-by-8.pdf" : "replacement-36-by-8.pdf", double && mode !== "separate" ? "na" : "front", [255, 0, 0]);
+    const files = mode === "separate" ? [firstFile, await addArtwork("back-36-by-8.pdf", "na", [0, 0, 255])] : [firstFile];
+    if (mode === "separate") await manualPdf(f, 2);
+    return { mode, orderId, lineId, files };
+  };
+  const cases = [await makeCase("same"), await makeCase("separate"), await makeCase("single")];
+  await registerOrderRoutes(app, guards);
+  const proofRows = (lineId: string) => db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.lineItemId, lineId));
+  for (const c of cases) expect(await proofRows(c.lineId)).toHaveLength(0);
+
+  const { emailService } = await import("../emailService");
+  const transport = jest.spyOn(emailService, "sendEmail").mockRejectedValue(new Error("Side assignment must never send email"));
+  const listener = app.listen(0, "127.0.0.1");
+  try {
+    await new Promise<void>((resolve, reject) => { listener.once("listening", resolve); listener.once("error", reject); });
+    const address = listener.address();
+    if (!address || typeof address === "string") throw new Error("Disposable proof listener missing");
+    const { stdout } = await promisify(execFile)(process.execPath,
+      ["e2e/local-proof-files/proof-draft-artwork-sides.mjs", String(address.port), JSON.stringify(cases)],
+      { windowsHide: true, timeout: 225000 });
+    console.info(stdout.trim());
+    for (const c of cases) {
+      const files = await request(app).get("/api/orders/" + c.orderId + "/line-items/" + c.lineId + "/files").expect(200);
+      // This is the same route read by Order Details and Proofing.
+      const savedAttachments = Array.isArray(files.body) ? files.body : files.body.data;
+      expect(savedAttachments).toEqual(expect.arrayContaining(c.files.map((id, index) => expect.objectContaining({
+        id, side: c.mode === "same" ? "both" : index === 0 ? "front" : "back",
+        productionQuantity: c.mode === "separate" ? 9100 : null,
+      }))));
+      const rows = await proofRows(c.lineId);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ sentAt: null, status: "draft", customerVersionNumber: null });
+      const proof = await proofing.readProofVersionFile(db, { organizationId: org, proofVersionId: rows[0].id });
+      const doc = await PDFDocument.load(proof.buffer);
+      const images = doc.context.enumerateIndirectObjects().flatMap(([, object]) =>
+        object instanceof PDFRawStream && object.dict.get(PDFName.of("Subtype")) === PDFName.of("Image")
+          ? [Array.from(decodePDFRawStream(object).decode().slice(0, 3))] : []);
+      expect(images).toContainEqual([255, 0, 0]);
+      if (c.mode === "separate") expect(images).toContainEqual([0, 0, 255]);
+      const description = (await extractMachineReadablePdfText(proof.buffer)).text;
+      expect(description).toContain("Inspect the proof sides.");
+      expect(description).not.toContain("Staff-only proof fixture.");
+      if (c.mode === "same") expect(description).toMatch(/same artwork.*front and back/i);
+    }
+    expect(transport).not.toHaveBeenCalled();
+  } finally {
+    transport.mockRestore();
+    await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+  }
+}, 250000);
