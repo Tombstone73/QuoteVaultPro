@@ -252,7 +252,7 @@ function createProductionLoader(): ProofPreviewLoader {
         const buffer = await readBufferWithProvider({
           providerConfig,
           objectKey: resolved.objectKey,
-          localPathRef: null,
+          localPathRef: providerConfig.providerType === "local_filesystem" ? resolved.objectKey : null,
         });
 
         return {

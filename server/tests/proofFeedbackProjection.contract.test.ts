@@ -90,12 +90,14 @@ describe("proof feedback projection contract", () => {
   afterAll(async () => {
     await db.execute(sql`delete from line_item_proof_approvals where organization_id = ${organizationId}`);
     await db.execute(sql`delete from line_item_proof_versions where organization_id = ${organizationId}`);
+    await db.execute(sql`delete from invoices where organization_id = ${organizationId} and order_id = ${orderId}`);
     await db.execute(sql`delete from order_attachments where order_id = ${orderId}`);
     await db.execute(sql`delete from order_line_items where order_id = ${orderId}`);
     await db.execute(sql`delete from orders where id = ${orderId}`);
     await db.delete(products).where(eq(products.id, productId));
     await db.delete(customers).where(eq(customers.id, customerId));
     await db.delete(userOrganizations).where(and(eq(userOrganizations.userId, userId), eq(userOrganizations.organizationId, organizationId)));
+    await db.execute(sql`delete from audit_logs where organization_id = ${organizationId} and user_id = ${userId}`);
     await db.delete(users).where(eq(users.id, userId));
     await db.delete(organizations).where(eq(organizations.id, organizationId));
   });
@@ -104,6 +106,7 @@ describe("proof feedback projection contract", () => {
     lineItemId: string;
     name: string;
     versionNumber: number;
+    customerVersionNumber?: number;
     decision?: "approved" | "rejected" | "revision_requested";
     responseNotes?: string | null;
     respondedAt?: string;
@@ -130,6 +133,7 @@ describe("proof feedback projection contract", () => {
       lineItemId: args.lineItemId,
       proofFileId: attachmentId,
       versionNumber: args.versionNumber,
+      customerVersionNumber: args.customerVersionNumber,
       status: args.decision ? args.decision : "awaiting_response",
       createdByUserId: userId,
       updatedAt: new Date(args.respondedAt ?? Date.now()),
@@ -189,7 +193,8 @@ describe("proof feedback projection contract", () => {
     await createProofFixture({
       lineItemId: primaryLineItemId,
       name: "primary-new",
-      versionNumber: 2,
+      versionNumber: 7,
+      customerVersionNumber: 2,
       decision: "approved",
       responseNotes: "Approved after final copy adjustment.",
       respondedAt: "2026-03-20T13:00:00.000Z",
@@ -211,7 +216,8 @@ describe("proof feedback projection contract", () => {
     await createProofFixture({
       lineItemId: primaryLineItemId,
       name: "primary-blank-notes",
-      versionNumber: 3,
+      versionNumber: 8,
+      customerVersionNumber: 3,
       decision: "revision_requested",
       responseNotes: "   ",
       respondedAt: "2026-03-20T14:00:00.000Z",
