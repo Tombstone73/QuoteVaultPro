@@ -1,10 +1,10 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
+import { IssuedProofPreview } from "@/components/portal/IssuedProofPreview";
 import { useParams } from "react-router-dom";
 import {
   useProofToken,
   useSubmitProofAction,
   type ProofAction,
-  type PortalProofAttachment,
   type LineItemDisplay,
   type PortalProofText,
 } from "@/hooks/portal/useProofToken";
@@ -14,106 +14,10 @@ import { Separator } from "@/components/ui/separator";
 import {
   AlertCircle,
   CheckCircle2,
-  Download,
-  FileText,
   Loader2,
   RotateCcw,
   XCircle,
-  ZoomIn,
-  ZoomOut,
 } from "lucide-react";
-
-// ---- Image proof viewer (zoom + drag-to-pan) ------------------------------------
-
-function ImageProofViewer({ attachment }: { attachment: PortalProofAttachment }) {
-  const [zoom, setZoom] = useState(100);
-  const [isDragging, setIsDragging] = useState(false);
-  const dragRef = useRef<{ startX: number; startY: number; scrollLeft: number; scrollTop: number } | null>(null);
-  const panRef = useRef<HTMLDivElement | null>(null);
-
-  const src = attachment.previewUrl ?? attachment.originalUrl;
-  const displayName = attachment.originalFilename ?? attachment.fileName;
-
-  return (
-    <div className="flex flex-col gap-2 md:flex-1 md:min-h-0">
-      {/* Zoom toolbar */}
-      <div className="flex shrink-0 items-center gap-1 rounded-lg border bg-muted/30 px-2 py-1.5">
-        <button
-          type="button"
-          onClick={() => setZoom((v) => Math.max(25, v - 10))}
-          className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent"
-          title="Zoom out"
-        >
-          <ZoomOut className="h-4 w-4" />
-        </button>
-        <span className="w-12 text-center text-xs font-medium tabular-nums">{zoom}%</span>
-        <button
-          type="button"
-          onClick={() => setZoom((v) => Math.min(300, v + 10))}
-          className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent"
-          title="Zoom in"
-        >
-          <ZoomIn className="h-4 w-4" />
-        </button>
-        <div className="mx-1 h-3 w-px bg-border" />
-        <button
-          type="button"
-          onClick={() => setZoom(100)}
-          className="rounded px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent"
-          title="Reset to 100%"
-        >
-          Reset
-        </button>
-      </div>
-      {/* Scroll / pan container */}
-      <div
-        ref={panRef}
-        className="max-h-[65vh] overflow-auto rounded border md:max-h-none md:flex-1 md:min-h-0"
-        style={{
-          cursor: zoom > 100 ? (isDragging ? "grabbing" : "grab") : "default",
-          userSelect: "none",
-        }}
-        onMouseDown={(e) => {
-          if (zoom <= 100 || !panRef.current) return;
-          e.preventDefault();
-          dragRef.current = {
-            startX: e.clientX,
-            startY: e.clientY,
-            scrollLeft: panRef.current.scrollLeft,
-            scrollTop: panRef.current.scrollTop,
-          };
-          setIsDragging(true);
-        }}
-        onMouseMove={(e) => {
-          if (!isDragging || !dragRef.current || !panRef.current) return;
-          panRef.current.scrollLeft = dragRef.current.scrollLeft - (e.clientX - dragRef.current.startX);
-          panRef.current.scrollTop = dragRef.current.scrollTop - (e.clientY - dragRef.current.startY);
-        }}
-        onMouseUp={() => { setIsDragging(false); dragRef.current = null; }}
-        onMouseLeave={() => { setIsDragging(false); dragRef.current = null; }}
-      >
-        <img
-          src={src!}
-          alt={displayName}
-          className="block h-auto max-w-none"
-          style={{ width: `${zoom}%`, pointerEvents: isDragging ? "none" : "auto" }}
-          draggable={false}
-        />
-      </div>
-      {attachment.downloadUrl && (
-        <a
-          href={attachment.downloadUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex shrink-0 items-center gap-1.5 text-sm text-primary hover:underline"
-        >
-          <Download className="h-3.5 w-3.5" />
-          Download original
-        </a>
-      )}
-    </div>
-  );
-}
 
 // ---- Order specs section -------------------------------------------------------
 
@@ -168,134 +72,6 @@ function ProofTextSection({ proofText }: { proofText: PortalProofText }) {
           <p className="text-sm text-muted-foreground">{proofText.disclaimer}</p>
         </div>
       )}
-    </div>
-  );
-}
-
-// ---- Attachment preview --------------------------------------------------------
-
-function AttachmentPreview({ attachment }: { attachment: PortalProofAttachment }) {
-  const isImage = attachment.mimeType?.startsWith("image/") ?? false;
-  const isPdf = attachment.mimeType === "application/pdf";
-  const displayName = attachment.originalFilename ?? attachment.fileName;
-
-  // Multi-page PDF: show page thumbnails
-  if (isPdf && attachment.pages.length > 0) {
-    return (
-      <div className="space-y-3">
-        <p className="text-sm text-muted-foreground">
-          {attachment.pages.length} page{attachment.pages.length !== 1 ? "s" : ""}
-        </p>
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-          {attachment.pages.map((page) => {
-            const src = page.thumbUrl ?? page.previewUrl;
-            return src ? (
-              <a
-                key={page.pageIndex}
-                href={attachment.downloadUrl ?? attachment.originalUrl ?? "#"}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="block border rounded overflow-hidden hover:ring-2 hover:ring-primary transition"
-              >
-                <img
-                  src={src}
-                  alt={`Page ${page.pageIndex + 1}`}
-                  className="w-full object-cover"
-                />
-                <p className="text-xs text-center py-1 text-muted-foreground">
-                  p.{page.pageIndex + 1}
-                </p>
-              </a>
-            ) : null;
-          })}
-        </div>
-        {attachment.downloadUrl && (
-          <a
-            href={attachment.downloadUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 text-sm text-primary hover:underline"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Download full PDF
-          </a>
-        )}
-      </div>
-    );
-  }
-
-  if (isPdf && attachment.originalUrl) {
-    return (
-      <div className="space-y-3">
-        <div className="overflow-hidden rounded border bg-white">
-          <iframe
-            title={displayName}
-            src={attachment.originalUrl}
-            className="h-[70vh] w-full"
-          />
-        </div>
-        {attachment.downloadUrl && (
-          <a
-            href={attachment.downloadUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 text-sm text-primary hover:underline"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Download full PDF
-          </a>
-        )}
-      </div>
-    );
-  }
-
-  // Image
-  if (isImage) {
-    const src = attachment.previewUrl ?? attachment.originalUrl;
-    if (src) {
-      return (
-        <div className="space-y-2">
-          <img
-            src={src}
-            alt={displayName}
-            className="max-w-full rounded border object-contain max-h-[70vh]"
-          />
-          {attachment.downloadUrl && (
-            <a
-              href={attachment.downloadUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 text-sm text-primary hover:underline"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Download original
-            </a>
-          )}
-        </div>
-      );
-    }
-  }
-
-  // Fallback: download link only
-  return (
-    <div className="flex items-center gap-3 rounded border p-4 bg-muted/30">
-      <FileText className="h-8 w-8 shrink-0 text-muted-foreground" />
-      <div className="min-w-0">
-        <p className="text-sm font-medium truncate">{displayName}</p>
-        {attachment.downloadUrl ? (
-          <a
-            href={attachment.downloadUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 text-xs text-primary hover:underline mt-0.5"
-          >
-            <Download className="h-3 w-3" />
-            Download to review
-          </a>
-        ) : (
-          <p className="text-xs text-muted-foreground mt-0.5">No preview available</p>
-        )}
-      </div>
     </div>
   );
 }
@@ -595,8 +371,13 @@ export default function PortalProofPage() {
 
   const primaryAttachment = data.attachments[0] ?? null;
   const proofPreviewUnavailable = !primaryAttachment || primaryAttachment.previewStatus !== "ready";
-  const primaryIsImage = (primaryAttachment?.mimeType?.startsWith("image/") ?? false)
-    && Boolean(primaryAttachment?.previewUrl ?? primaryAttachment?.originalUrl);
+  const issuedViewer = primaryAttachment?.originalUrl && primaryAttachment.downloadUrl ? (
+    <IssuedProofPreview fileUrl={primaryAttachment.originalUrl} downloadUrl={primaryAttachment.downloadUrl}
+      document={primaryAttachment.document ?? {
+        filename: primaryAttachment.originalFilename ?? primaryAttachment.fileName,
+        mimeType: primaryAttachment.mimeType, artwork: [],
+      }} />
+  ) : <p className="rounded border p-6 text-center text-sm text-muted-foreground">Proof file is not available.</p>;
 
   // ---- Success confirmation ----
   if (successDecision !== null) {
@@ -641,7 +422,7 @@ export default function PortalProofPage() {
     return (
       <div className="flex min-h-screen flex-col bg-background md:h-screen md:flex-row md:overflow-hidden">
         {/* Left: viewer */}
-        <div className="flex flex-col md:flex-1 md:min-h-0">
+        <div className="flex min-w-0 flex-col md:flex-1 md:min-h-0">
           <div className="shrink-0 border-b px-4 py-4 md:px-6">
             <ProofHeader
               versionNumber={data.proofVersion.versionNumber}
@@ -649,15 +430,7 @@ export default function PortalProofPage() {
             />
           </div>
           <div className="flex flex-col p-4 md:flex-1 md:min-h-0 md:overflow-y-auto md:p-6">
-            {primaryAttachment ? (
-              primaryIsImage
-                ? <ImageProofViewer attachment={primaryAttachment} />
-                : <AttachmentPreview attachment={primaryAttachment} />
-            ) : (
-              <div className="rounded border p-6 text-center text-sm text-muted-foreground">
-                No preview available. Contact your account manager.
-              </div>
-            )}
+            {issuedViewer}
           </div>
         </div>
         {/* Right: sidebar */}
@@ -683,7 +456,7 @@ export default function PortalProofPage() {
   return (
     <div className="flex min-h-screen flex-col bg-background md:h-screen md:flex-row md:overflow-hidden">
       {/* Left: viewer */}
-      <div className="flex flex-col md:flex-1 md:min-h-0">
+      <div className="flex min-w-0 flex-col md:flex-1 md:min-h-0">
         <div className="shrink-0 border-b px-4 py-4 md:px-6">
           <ProofHeader
             versionNumber={data.proofVersion.versionNumber}
@@ -691,15 +464,7 @@ export default function PortalProofPage() {
           />
         </div>
         <div className="flex flex-col p-4 md:flex-1 md:min-h-0 md:overflow-y-auto md:p-6">
-          {primaryAttachment ? (
-            primaryIsImage
-              ? <ImageProofViewer attachment={primaryAttachment} />
-              : <AttachmentPreview attachment={primaryAttachment} />
-          ) : (
-            <div className="rounded border p-6 text-center text-sm text-muted-foreground">
-              No preview available. Contact your account manager.
-            </div>
-          )}
+          {issuedViewer}
         </div>
       </div>
 

@@ -13,6 +13,7 @@ export type PortalProofAttachment = {
   originalFilename: string | null;
   mimeType: string | null;
   createdAt: string;
+  document?: import("@shared/issuedProofArtwork").IssuedProofDocument;
   previewStatus: "ready" | "missing_preview" | "generation_failed" | "metadata_only";
   previewError: string | null;
   originalUrl: string | null;

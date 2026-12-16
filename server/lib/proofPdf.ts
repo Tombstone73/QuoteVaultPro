@@ -1,5 +1,9 @@
-import { PDFDocument, StandardFonts, rgb, type PDFPage, type PDFFont } from "pdf-lib";
+import { PDFDocument, StandardFonts, degrees, rgb, type PDFPage, type PDFFont } from "pdf-lib";
 import type { ProductionSides } from "@shared/productionHydration";
+
+import type { IssuedProofArtwork } from "@shared/issuedProofArtwork";
+
+type ProofPdfResult = { bytes: Uint8Array; renderStatus: BasicProofRenderStatus; artwork: IssuedProofArtwork[] };
 
 type BasicProofPreview = {
   bytes: Buffer;
@@ -58,7 +62,7 @@ export function resolveProofArtworkMediaBox(args: {
   };
 }
 
-export async function generateBasicProofPdfBytes(args: BasicProofPdfArgs): Promise<{ bytes: Uint8Array; renderStatus: BasicProofRenderStatus }> {
+export async function generateBasicProofPdfBytes(args: BasicProofPdfArgs): Promise<ProofPdfResult> {
   const panels = args.artworkPreviews.length > 0
     ? args.artworkPreviews
     : [{ label: "Artwork" as const, sourceFileName: null, preview: null, previewError: "Artwork not assigned." }];
@@ -71,11 +75,14 @@ export async function generateBasicProofPdfBytes(args: BasicProofPdfArgs): Promi
   }
 
   const combined = await PDFDocument.create();
+  const artwork: IssuedProofArtwork[] = [];
   let allReady = true;
   for (const panel of panels) {
     const rendered = await generateSingleArtworkProofPdfBytes({ ...args, ...panel });
     allReady = allReady && rendered.renderStatus === "ready";
     const source = await PDFDocument.load(rendered.bytes);
+    const pageOffset = combined.getPageCount();
+    artwork.push(...rendered.artwork.map(group => ({ ...group, firstPage: group.firstPage + pageOffset })));
     const pages = await combined.copyPages(source, source.getPageIndices());
     for (const page of pages) combined.addPage(page);
   }
@@ -84,6 +91,7 @@ export async function generateBasicProofPdfBytes(args: BasicProofPdfArgs): Promi
   return {
     bytes: await combined.save({ useObjectStreams: false }),
     renderStatus: allReady ? "ready" : "metadata_only",
+    artwork,
   };
 }
 
@@ -97,17 +105,20 @@ export type ProofArtworkPreview = {
 
 export async function generateCombinedProofPdfBytes(
   items: BasicProofPdfArgs[],
-): Promise<{ bytes: Uint8Array; renderStatus: BasicProofRenderStatus }> {
+): Promise<ProofPdfResult> {
   if (items.length === 0) {
     throw new Error("A combined proof requires at least one line item");
   }
 
   const combined = await PDFDocument.create();
+  const artwork: IssuedProofArtwork[] = [];
   let allPreviewsReady = true;
   for (const item of items) {
     const rendered = await generateBasicProofPdfBytes(item);
     allPreviewsReady = allPreviewsReady && rendered.renderStatus === "ready";
     const source = await PDFDocument.load(rendered.bytes);
+    const pageOffset = combined.getPageCount();
+    artwork.push(...rendered.artwork.map(group => ({ ...group, firstPage: group.firstPage + pageOffset, lineLabel: item.lineItemLabel })));
     const pages = await combined.copyPages(source, source.getPageIndices());
     for (const page of pages) combined.addPage(page);
   }
@@ -120,6 +131,7 @@ export async function generateCombinedProofPdfBytes(
   return {
     bytes: await combined.save({ useObjectStreams: false }),
     renderStatus: allPreviewsReady ? "ready" : "metadata_only",
+    artwork,
   };
 }
 
@@ -176,7 +188,7 @@ export function buildProofPdfFacts(args: BasicProofSinglePageArgs): Array<{ labe
   ];
 }
 
-async function generateSingleArtworkProofPdfBytes(args: BasicProofSinglePageArgs): Promise<{ bytes: Uint8Array; renderStatus: BasicProofRenderStatus }> {
+async function generateSingleArtworkProofPdfBytes(args: BasicProofSinglePageArgs): Promise<ProofPdfResult> {
   const pdfDoc = await PDFDocument.create();
   const page = pdfDoc.addPage([612, 792]);
   const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
@@ -234,19 +246,45 @@ async function generateSingleArtworkProofPdfBytes(args: BasicProofSinglePageArgs
   const artworkMaxWidth = Math.max(1, mediaBox.width - mediaInset * 2);
   const artworkMaxHeight = Math.max(1, mediaBox.height - mediaInset * 2);
 
+  const artwork: IssuedProofArtwork[] = [];
   let previewRendered = false;
   if (args.preview?.bytes?.length) {
     try {
       const mime = String(args.preview.mimeType || "").toLowerCase();
       if (mime.includes("application/pdf")) {
-        const [embeddedPage] = await pdfDoc.embedPdf(args.preview.bytes, [0]);
-        const scale = Math.min(artworkMaxWidth / embeddedPage.width, artworkMaxHeight / embeddedPage.height);
-        const drawWidth = embeddedPage.width * scale;
-        const drawHeight = embeddedPage.height * scale;
-        const drawX = mediaBox.x + (mediaBox.width - drawWidth) / 2;
-        const drawY = mediaBox.y + (mediaBox.height - drawHeight) / 2;
-        page.drawPage(embeddedPage, { x: drawX, y: drawY, xScale: scale, yScale: scale });
-        previewRendered = true;
+        const source = await PDFDocument.load(args.preview.bytes);
+        const pages = await Promise.all(source.getPages().map(async sourcePage => {
+          const { x, y, width, height } = sourcePage.getMediaBox();
+          const content = sourcePage.node.Contents()
+            ? await pdfDoc.embedPage(sourcePage, { left: x, bottom: y, right: x + width, top: y + height })
+            : null;
+          return { content, width, height, rotation: sourcePage.getRotation() };
+        }));
+        for (const { content, width, height, rotation } of pages) {
+          // Copy drawing content without copying annotations, links or PDF actions.
+          // Use the full media box so visible marks outside the trim survive.
+          const detail = pdfDoc.addPage([width, height]);
+          detail.setRotation(rotation);
+          if (content) detail.drawPage(content);
+        }
+        const first = pages.find(candidate => candidate.content);
+        if (first?.content) {
+          const angle = ((first.rotation.angle % 360) + 360) % 360;
+          const sideways = angle === 90 || angle === 270;
+          const width = sideways ? first.content.height : first.content.width;
+          const height = sideways ? first.content.width : first.content.height;
+          const scale = Math.min(artworkMaxWidth / width, artworkMaxHeight / height);
+          const x = mediaBox.x + (mediaBox.width - width * scale) / 2;
+          const y = mediaBox.y + (mediaBox.height - height * scale) / 2;
+          // PDF /Rotate is clockwise; drawPage rotates counterclockwise.
+          page.drawPage(first.content, {
+            x: x + (angle === 180 || angle === 270 ? width * scale : 0),
+            y: y + (angle === 90 || angle === 180 ? height * scale : 0),
+            rotate: degrees(-angle), xScale: scale, yScale: scale,
+          });
+          artwork.push({ side: args.useSameArtworkBothSides ? "Both" : args.label, firstPage: 2, pageCount: pages.length });
+          previewRendered = true;
+        }
       } else {
         const image = mime.includes("png")
           ? await pdfDoc.embedPng(args.preview.bytes)
@@ -262,6 +300,11 @@ async function generateSingleArtworkProofPdfBytes(args: BasicProofSinglePageArgs
           const drawX = mediaBox.x + (mediaBox.width - drawWidth) / 2;
           const drawY = mediaBox.y + (mediaBox.height - drawHeight) / 2;
           page.drawImage(image, { x: drawX, y: drawY, width: drawWidth, height: drawHeight });
+          const pointsPerPixel = Math.min(1, 720 / Math.max(dims.width, dims.height));
+          const width = dims.width * pointsPerPixel;
+          const height = dims.height * pointsPerPixel;
+          pdfDoc.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height });
+          artwork.push({ side: args.useSameArtworkBothSides ? "Both" : args.label, firstPage: 2, pageCount: 1 });
           previewRendered = true;
         }
       }
@@ -354,6 +397,7 @@ async function generateSingleArtworkProofPdfBytes(args: BasicProofSinglePageArgs
   return {
     bytes: await pdfDoc.save({ useObjectStreams: false }),
     renderStatus: previewRendered ? "ready" : "metadata_only",
+    artwork,
   };
 }
 

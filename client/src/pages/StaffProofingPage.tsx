@@ -3137,7 +3137,7 @@ export default function StaffProofingPage() {
             {createMode === "generated" ? (
               <div className="rounded-lg border p-4 text-sm text-muted-foreground">
                 <p className="font-medium text-foreground">The selected artwork becomes one proof package.</p>
-                <p className="mt-2">The draft uses saved line-item data and every selected eligible artwork file, then renders one proof PDF artifact. You will confirm the recipient before it is sent.</p>
+                <p className="mt-2">The draft includes every page of the selected artwork files and the saved line-item details. Review the proof before sending it to the customer.</p>
                 <p className="mt-2 font-medium text-foreground">
                   {selectableGeneratedArtworkSources.length > 0
                     ? `Eligible artwork: ${selectableGeneratedArtworkSources.length} file${selectableGeneratedArtworkSources.length === 1 ? "" : "s"} found`

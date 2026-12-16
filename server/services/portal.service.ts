@@ -68,6 +68,9 @@ import { getInvoiceOrderContext } from "./invoiceOrderContext";
 import { storage } from "../storage";
 import { canonicalOrderOperations } from "./orders/canonicalOrderOperations";
 import { resolveOriginalFileAccess } from "../lib/supabaseObjectHelpers";
+import type { IssuedProofDocument, IssuedProofLineItem } from "@shared/issuedProofArtwork";
+import { issuedProofDocument, loadIssuedProofDetails } from "./issuedProofPresentation";
+import { readProofFile } from "./proofFileAccess";
 import { buildProofArtifactSummary, INCOMPLETE_PROOF_MESSAGE } from "./proofingService";
 import { canonicalProofingOperations } from "./canonicalProofingOperations";
 import { recordPortalFollowUpItem } from "./portalFollowUps";
@@ -299,6 +302,8 @@ export type PortalProofDto = {
   previewAvailable: boolean;
   proofFileAvailable: boolean;
   proofNotes: string | null;
+  issuedDocument?: IssuedProofDocument;
+  issuedLineItems?: IssuedProofLineItem[];
   lineItemSummary: PortalProofLineItemSummaryDto;
   lineItemSummaries: PortalProofLineItemSummaryDto[];
   packageLineItemCount: number;
@@ -799,6 +804,9 @@ type PortalProofRow = {
   updatedAt: unknown;
   proofFileName: string;
   proofOriginalFilename: string | null;
+  proofDescription: string | null;
+  proofRelativePath: string | null;
+  proofStorageProvider: string | null;
   proofMimeType: string | null;
   proofFileRecordId: string | null;
   proofFileUrl: string | null;
@@ -3273,6 +3281,9 @@ async function loadPortalProofRows(scope: PortalScope, proofId?: string, tx: any
       updatedAt: lineItemProofVersions.updatedAt,
       proofFileName: orderAttachments.fileName,
       proofOriginalFilename: orderAttachments.originalFilename,
+      proofDescription: orderAttachments.description,
+      proofRelativePath: orderAttachments.relativePath,
+      proofStorageProvider: orderAttachments.storageProvider,
       proofMimeType: orderAttachments.mimeType,
       proofFileRecordId: orderAttachments.fileRecordId,
       proofFileUrl: orderAttachments.fileUrl,
@@ -3386,11 +3397,20 @@ export async function getPortalProof(req: Request, proofId: string): Promise<Por
   const scope = getPortalScope(req);
   const [row] = await loadPortalProofRows(scope, proofId);
   if (!row) return null;
-  const [history, packageLineItems] = await Promise.all([
+  const [history, packageLineItems, issued] = await Promise.all([
     loadPortalProofHistory(scope, row.lineItemId),
     loadPortalProofPackageLineItems(scope, row.id),
+    loadIssuedProofDetails(scope.organizationId, row.orderId, row.id),
   ]);
-  return mapPortalProofRow(row, history, packageLineItems);
+  return {
+    ...mapPortalProofRow(row, history, packageLineItems),
+    issuedLineItems: issued.lineItems,
+    issuedDocument: issuedProofDocument({
+      orderNumber: issued.orderNumber, versionNumber: row.versionNumber, mimeType: row.proofMimeType,
+      originalFilename: row.proofOriginalFilename || row.proofFileName,
+      description: row.proofDescription, job: issued.lineItems.length === 1 ? issued.lineItems[0].productName : null,
+    }),
+  };
 }
 
 async function selectPortalProofFile(req: Request, proofId: string) {
@@ -3406,13 +3426,32 @@ async function selectPortalProofFile(req: Request, proofId: string) {
     fileUrl: row.proofFileUrl,
     fileSize: row.proofSizeBytes,
     sizeBytes: row.proofSizeBytes,
+    relativePath: row.proofRelativePath,
+    storageProvider: row.proofStorageProvider,
     createdAt: row.createdAt,
+    organizationId: scope.organizationId,
+    orderId: row.orderId,
+    versionNumber: row.versionNumber,
+    description: row.proofDescription,
   };
 }
 
 export async function getPortalProofFileDownload(req: Request, proofId: string): Promise<PortalFileDownloadResult | null> {
   const attachment = await selectPortalProofFile(req,proofId);
-  return attachment ? portalAttachmentDownload(attachment) : null;
+  if (!attachment) return null;
+  const [file, issued] = await Promise.all([
+    readProofFile(attachment.organizationId, attachment)
+      .then(original => ({ bytes: original.buffer, mimeType: original.mimeType }))
+      .catch(() => portalAttachmentDownload({ ...attachment, fileRecordId: null })),
+    loadIssuedProofDetails(attachment.organizationId, attachment.orderId, proofId),
+  ]);
+  if (!file) return null;
+  const document = issuedProofDocument({
+    orderNumber: issued.orderNumber, versionNumber: attachment.versionNumber, mimeType: file.mimeType,
+    originalFilename: attachment.originalFilename || attachment.fileName,
+    description: attachment.description, job: issued.lineItems.length === 1 ? issued.lineItems[0].productName : null,
+  });
+  return { ...file, mimeType: document.mimeType ?? file.mimeType, filename: document.filename };
 }
 
 function proofActionDecision(action: PortalProofAction): "approved" | "rejected" | "revision_requested" {
