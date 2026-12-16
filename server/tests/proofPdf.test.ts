@@ -1,6 +1,6 @@
 import { describe, expect, test } from "@jest/globals";
 
-import { PDFDocument } from "pdf-lib";
+import { PDFDocument, degrees } from "pdf-lib";
 import { buildProofPdfFacts, generateBasicProofPdfBytes, generateCombinedProofPdfBytes, resolveProofArtworkMediaBox } from "../lib/proofPdf";
 
 const ONE_PIXEL_PNG = Buffer.from(
@@ -70,12 +70,12 @@ describe("generateBasicProofPdfBytes", () => {
 
     const document = await PDFDocument.load(result.bytes);
     expect(result.renderStatus).toBe("ready");
-    expect(document.getPageCount()).toBe(2);
+    expect(document.getPageCount()).toBe(4);
   });
 });
 
 describe("generateCombinedProofPdfBytes", () => {
-  test("creates one labeled page per selected line item", async () => {
+  test("creates a facts page and a labeled artwork page for each selected line item", async () => {
     const base = {
       orderNumber: "SO-200",
       displaySizeLabel: "24 x 36 in",
@@ -97,7 +97,7 @@ describe("generateCombinedProofPdfBytes", () => {
     ]);
     const document = await PDFDocument.load(result.bytes);
     expect(result.renderStatus).toBe("ready");
-    expect(document.getPageCount()).toBe(2);
+    expect(document.getPageCount()).toBe(4);
   });
 
   test("renders mixed single- and double-sided line items with both double-sided previews", async () => {
@@ -131,7 +131,8 @@ describe("generateCombinedProofPdfBytes", () => {
     ]);
     const document = await PDFDocument.load(result.bytes);
     expect(result.renderStatus).toBe("ready");
-    expect(document.getPageCount()).toBe(3);
+    expect(document.getPageCount()).toBe(6);
+    expect(result.artwork.map(group => [group.side, group.firstPage])).toEqual([["Artwork", 2], ["Front", 4], ["Back", 6]]);
   });
 });
 
@@ -215,5 +216,30 @@ test("customer PDF notes paginate without clipping or changing source artwork ge
     preflightStatus: "not_run", generatedAt: new Date(), artworkPreviews: [{ label: "Artwork", sourceFileName: "test.png", preview: { bytes: ONE_PIXEL_PNG, mimeType: "image/png", fileName: "test.png" } }] });
   const pdf = await PDFDocument.load(result.bytes);
   expect(pdf.getPageCount()).toBeGreaterThan(4); expect(result.renderStatus).toBe("ready");
-  expect(pdf.getPages().every(page => page.getWidth() === 612 && page.getHeight() === 792)).toBe(true);
+  expect(result.artwork).toMatchObject([{ side: "Artwork", firstPage: 2, pageCount: 1 }]);
+  expect(pdf.getPage(1).getSize()).toEqual({ width: 1, height: 1 });
+  expect(pdf.getPages().filter((_, index) => index !== 1).every(page => page.getWidth() === 612 && page.getHeight() === 792)).toBe(true);
+});
+
+
+test("keeps a source PDF's full media box, rotated blank page, and shared side page range", async () => {
+  const original = await PDFDocument.create();
+  const sign = original.addPage([2592, 576]);
+  sign.setCropBox(12, 12, 2568, 552);
+  sign.drawText("Outside the crop box", { x: 2, y: 4, size: 6 });
+  original.addPage([576, 2592]).setRotation(degrees(90));
+  const result = await generateBasicProofPdfBytes({
+    orderNumber: "21288", lineItemLabel: "Synthetic sign", displaySizeLabel: "36 x 8 in",
+    quantity: 9100, finishingSummary: [], printSides: "Double-sided", useSameArtworkBothSides: true,
+    preflightStatus: "ready", generatedAt: new Date(),
+    artworkPreviews: [{ label: "Artwork", sourceFileName: "sign.pdf",
+      preview: { bytes: Buffer.from(await original.save()), mimeType: "application/pdf", fileName: "sign.pdf" } }],
+  });
+  const proof = await PDFDocument.load(result.bytes);
+  expect(result.renderStatus).toBe("ready");
+  expect(result.artwork).toEqual([{ side: "Both", firstPage: 2, pageCount: 2 }]);
+  expect(proof.getPages().map(page => [page.getWidth(), page.getHeight(), page.getRotation().angle])).toEqual([
+    [612, 792, 0], [2592, 576, 0], [576, 2592, 90],
+  ]);
+  expect(proof.getPage(1).getCropBox()).toEqual({ x: 0, y: 0, width: 2592, height: 576 });
 });

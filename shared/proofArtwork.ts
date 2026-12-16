@@ -53,12 +53,16 @@ export function resolveProofArtworkLayout<T extends ProductionArtworkAssignment>
     };
   }
 
-  if (readiness.useSameArtworkBothSides) {
+  const sameAssignedFile = readiness.front && readiness.back && (
+    readiness.front.id === readiness.back.id ||
+    (readiness.front.fileRecordId && readiness.front.fileRecordId === readiness.back.fileRecordId)
+  );
+  if (readiness.useSameArtworkBothSides || sameAssignedFile) {
     return {
       complete: readiness.complete,
       warning: readiness.warning,
       sameArtworkBothSides: true,
-      panels: [{ label: "Artwork" as const, source: readiness.both ?? readiness.front }],
+      panels: [{ label: "Artwork" as const, source: readiness.front }],
     };
   }
 

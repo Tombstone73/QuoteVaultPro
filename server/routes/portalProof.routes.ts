@@ -14,12 +14,15 @@ import { portalMutationLimiter } from '../middleware/portalRateLimit';
 
 import type { Express } from "express";
 import { db } from "../db";
-import { auditLogs, orderAttachments, lineItemProofVersions, proofVersionLineItems, quoteAttachmentPages } from "@shared/schema";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { auditLogs, orderAttachments, lineItemProofVersions, quoteAttachmentPages } from "@shared/schema";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { fromZodError } from "zod-validation-error";
 import { validateProofToken } from "../services/proofAccessTokenService";
-import { buildProofArtifactSummary, buildProofInputSnapshot, INCOMPLETE_PROOF_MESSAGE } from "../services/proofingService";
+import { buildContentDisposition } from "../lib/contentDisposition";
+import { issuedProofDocument, loadIssuedProofDetails } from "../services/issuedProofPresentation";
+import { readProofFile } from "../services/proofFileAccess";
+import { buildProofArtifactSummary, INCOMPLETE_PROOF_MESSAGE } from "../services/proofingService";
 import { canonicalProofingOperations } from "../services/canonicalProofingOperations";
 import { enrichAttachmentWithUrls, resolveOriginalFileAccess, resolveDerivativeFileAccess } from "../lib/supabaseObjectHelpers";
 import { isSupabaseConfigured, SupabaseStorageService } from "../supabaseStorage";
@@ -47,7 +50,8 @@ export function registerPortalProofRoutes(app: Express): void {
           createdAt: orderAttachments.createdAt,
         })
         .from(orderAttachments)
-        .where(eq(orderAttachments.id, validation.proofVersion.proofFileId))
+        .where(and(eq(orderAttachments.id, validation.proofVersion.proofFileId),
+          eq(orderAttachments.orderId, validation.proofVersion.orderId)))
         .limit(1);
 
       if (!attachment) {
@@ -60,10 +64,6 @@ export function registerPortalProofRoutes(app: Express): void {
       // recipients (no login session) can view and download without hitting the
       // auth-guarded /objects/* routes.
       const fileBase = `/api/portal/proof/${req.params.token}/file`;
-      const displayFilename = encodeURIComponent(
-        enrichedAttachment.originalFilename ?? enrichedAttachment.fileName ?? "download"
-      );
-
       // Fetch customer-visible text fields snapshotted at send time.
       const [proofVersionTexts] = await db
         .select({
@@ -74,62 +74,21 @@ export function registerPortalProofRoutes(app: Express): void {
         .where(eq(lineItemProofVersions.id, validation.proofVersion.id))
         .limit(1);
 
-      // Build the customer-facing line item display from the order-time snapshot.
-      // Uses line item description (product name snapshot) and the resolved selectedOptionMap.
-      // Catches and swallows errors so a snapshot failure never breaks the proof page.
-      let lineItemDisplay: {
-        productName: string | null;
-        orderedSize: string | null;
-        quantity: number | null;
-        detectedArtworkSize: string | null;
-        orderNumber: string | null;
-        options: Array<{ label: string; value: string }>;
-      } | null = null;
-      try {
-        const snapshot = await buildProofInputSnapshot(db, {
-          organizationId: validation.tokenRecord.organizationId,
-          lineItemId: validation.tokenRecord.lineItemId,
-        });
-        lineItemDisplay = {
-          productName: snapshot.lineItemLabel?.trim() || null,
-          orderedSize: snapshot.displaySizeLabel ?? null,
-          quantity: snapshot.quantity ?? null,
-          detectedArtworkSize: null, // not yet derivable; placeholder for future preflight data
-          orderNumber: snapshot.orderNumber ?? null,
-          // Convert the already-filtered selectedOptionMap to an ordered array for direct rendering
-          options: Object.entries(snapshot.selectedOptionMap ?? {}).map(([label, value]) => ({ label, value })),
-        };
-      } catch {
-        // Non-critical — proof page still renders without line item display
-      }
-
-      const packageMemberships = await db
-        .select({ lineItemId: proofVersionLineItems.lineItemId })
-        .from(proofVersionLineItems)
-        .where(and(
-          eq(proofVersionLineItems.organizationId, validation.tokenRecord.organizationId),
-          eq(proofVersionLineItems.proofVersionId, validation.proofVersion.id),
-        ))
-        .orderBy(asc(proofVersionLineItems.sortOrder));
-      const lineItemDisplays = (await Promise.all(packageMemberships.map(async ({ lineItemId }) => {
-        try {
-          const snapshot = await buildProofInputSnapshot(db, {
-            organizationId: validation.tokenRecord.organizationId,
-            lineItemId,
-          });
-          return {
-            lineItemId,
-            productName: snapshot.lineItemLabel?.trim() || null,
-            orderedSize: snapshot.displaySizeLabel ?? null,
-            quantity: snapshot.quantity ?? null,
-            detectedArtworkSize: null,
-            orderNumber: snapshot.orderNumber ?? null,
-            options: Object.entries(snapshot.selectedOptionMap ?? {}).map(([label, value]) => ({ label, value })),
-          };
-        } catch {
-          return null;
-        }
-      }))).filter((display): display is NonNullable<typeof display> => display !== null);
+      const issued = await loadIssuedProofDetails(
+        validation.tokenRecord.organizationId, validation.proofVersion.orderId, validation.proofVersion.id,
+      );
+      const document = issuedProofDocument({
+        orderNumber: issued.orderNumber, versionNumber: validation.proofVersion.versionNumber,
+        mimeType: attachment.mimeType, description: attachment.description,
+        originalFilename: attachment.originalFilename || attachment.fileName,
+        job: issued.lineItems.length === 1 ? issued.lineItems[0].productName : null,
+      });
+      const lineItemDisplays = issued.lineItems.map(item => ({
+        ...item, detectedArtworkSize: null, orderNumber: issued.orderNumber, options: [],
+      }));
+      const lineItemDisplay = lineItemDisplays[0] ?? (issued.orderNumber
+        ? { productName: null, orderedSize: null, quantity: null, orderNumber: issued.orderNumber, detectedArtworkSize: null, options: [] }
+        : null);
 
       return res.json({
         success: true,
@@ -172,8 +131,9 @@ export function registerPortalProofRoutes(app: Express): void {
               createdAt: new Date(enrichedAttachment.createdAt).toISOString(),
               previewStatus: artifactSummary.previewStatus,
               previewError: artifactSummary.previewError,
-              originalUrl: enrichedAttachment.originalUrl ? fileBase : null,
-              downloadUrl: enrichedAttachment.downloadUrl ? `${fileBase}?download=1&filename=${displayFilename}` : null,
+              originalUrl: attachment.fileRecordId || attachment.fileUrl ? fileBase : null,
+              downloadUrl: attachment.fileRecordId || attachment.fileUrl ? `${fileBase}?download=1` : null,
+              document,
               previewUrl: enrichedAttachment.previewUrl ? `${fileBase}?variant=preview` : null,
               thumbnailUrl: enrichedAttachment.thumbnailUrl ? `${fileBase}?variant=thumb` : null,
               pages: Array.isArray(enrichedAttachment.pages)
@@ -205,13 +165,12 @@ export function registerPortalProofRoutes(app: Express): void {
    * Token-scoped proof artifact endpoint for external (unauthenticated) recipients.
    *
    * Validates the proof token, resolves the artifact for the given variant, then
-   * redirects to a short-lived Supabase signed URL (1 hour TTL).
+   * serves the issued original or redirects to a short-lived derivative URL.
    *
    * Query params:
    *   variant   — "original" (default) | "preview" | "thumb" | "page-thumb" | "page-preview"
    *   pageIndex — required for page-thumb / page-preview (0-based)
-   *   download  — "1" to signal download intent (passed through; Supabase handles disposition)
-   *   filename  — suggested filename for downloads (informational)
+   *   download  — "1" for an attachment disposition with the server-generated filename
    *
    * Access scope: only the proof artifact associated with this token's proofVersionId.
    * Never exposes other files, buckets, or org assets.
@@ -229,12 +188,15 @@ export function registerPortalProofRoutes(app: Express): void {
           originalFilename: orderAttachments.originalFilename,
           mimeType: orderAttachments.mimeType,
           fileUrl: orderAttachments.fileUrl,
+          relativePath: orderAttachments.relativePath,
+          storageProvider: orderAttachments.storageProvider,
           thumbKey: orderAttachments.thumbKey,
           previewKey: orderAttachments.previewKey,
           thumbnailUrl: orderAttachments.thumbnailUrl,
         })
         .from(orderAttachments)
-        .where(eq(orderAttachments.id, validation.proofVersion.proofFileId))
+        .where(and(eq(orderAttachments.id, validation.proofVersion.proofFileId),
+          eq(orderAttachments.orderId, validation.proofVersion.orderId)))
         .limit(1);
 
       if (!attachment) {
@@ -244,8 +206,27 @@ export function registerPortalProofRoutes(app: Express): void {
       let objectPath: string | null = null;
 
       if (variant === "original") {
-        const access = await resolveOriginalFileAccess(attachment);
-        objectPath = access.objectPath;
+        const organizationId = validation.tokenRecord.organizationId;
+        const [file, issued] = await Promise.all([
+          readProofFile(organizationId, { ...attachment, fileName: attachment.originalFilename || attachment.fileName })
+            .catch(async error => {
+              // Preserve old issued links that have only the legacy storage mirror.
+              const access = await resolveOriginalFileAccess({ ...attachment, fileRecordId: null });
+              if (!access.objectPath || !isSupabaseConfigured()) throw error;
+              const buffer = await new SupabaseStorageService().downloadFile(access.objectPath);
+              return { buffer, mimeType: access.mimeType || "application/octet-stream", filename: attachment.fileName };
+            }),
+          loadIssuedProofDetails(organizationId, validation.proofVersion.orderId, validation.proofVersion.id),
+        ]);
+        const document = issuedProofDocument({
+          orderNumber: issued.orderNumber, versionNumber: validation.proofVersion.versionNumber,
+          mimeType: file.mimeType, description: null, originalFilename: attachment.originalFilename || attachment.fileName,
+          job: issued.lineItems.length === 1 ? issued.lineItems[0].productName : null,
+        });
+        res.setHeader("Content-Type", document.mimeType ?? file.mimeType);
+        res.setHeader("Cache-Control", "private, no-store");
+        res.setHeader("Content-Disposition", buildContentDisposition(req.query.download === "1" ? "attachment" : "inline", document.filename));
+        return res.status(200).send(file.buffer);
       } else if (variant === "preview") {
         const access = await resolveDerivativeFileAccess(attachment, "preview");
         objectPath = access.objectPath;
@@ -354,7 +335,8 @@ export function registerPortalProofRoutes(app: Express): void {
             )`,
           })
           .from(orderAttachments)
-          .where(eq(orderAttachments.id, validation.proofVersion.proofFileId))
+          .where(and(eq(orderAttachments.id, validation.proofVersion.proofFileId),
+          eq(orderAttachments.orderId, validation.proofVersion.orderId)))
           .limit(1);
 
         const artifactSummary = attachment

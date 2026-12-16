@@ -475,6 +475,8 @@ export type PortalProofDto = {
   previewAvailable: boolean;
   proofFileAvailable: boolean;
   proofNotes: string | null;
+  issuedDocument?: import("@shared/issuedProofArtwork").IssuedProofDocument;
+  issuedLineItems?: import("@shared/issuedProofArtwork").IssuedProofLineItem[];
   lineItemSummary: {
     id: string;
     name: string;

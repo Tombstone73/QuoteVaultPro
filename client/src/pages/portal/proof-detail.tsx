@@ -1,13 +1,13 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Download, Loader2 } from "lucide-react";
+import { ArrowLeft, Loader2 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
-import { usePortalDownload } from "@/hooks/usePortalDownload";
+import { IssuedProofPreview } from "@/components/portal/IssuedProofPreview";
 import {
   portalDashboardKeys,
   portalOrderKeys,
@@ -38,7 +38,6 @@ export default function PortalProofDetailPage() {
   const { id } = useParams<{ id: string }>();
   const proofId = id || "";
   const queryClient = useQueryClient();
-  const { download, downloading } = usePortalDownload();
   const proofQuery = usePortalProof(proofId);
   const canRespond = usePortalSession().data?.permissions.canRespondToProofs === true;
   const action = usePortalProofAction(proofId);
@@ -88,7 +87,7 @@ export default function PortalProofDetailPage() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-5xl space-y-6">
+    <div className="w-full min-w-0 space-y-6">
       <div>
         <Button asChild variant="ghost" className="mb-2 px-0">
           <Link to="/portal/proofs">
@@ -101,52 +100,45 @@ export default function PortalProofDetailPage() {
           <Badge variant={proofVariant(proof)}>{proof.displayStatus}</Badge>
         </div>
         <p className="mt-1 text-sm text-muted-foreground">
-          Order {proof.orderSummary.displayNumber || proof.orderSummary.orderNumber} / {proof.packageLineItemCount > 1 ? `${proof.packageLineItemCount} line items` : proof.lineItemSummary.name}
+          Order {proof.orderSummary.displayNumber || proof.orderSummary.orderNumber}
         </p>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-[1.2fr_0.8fr]">
-        <Card>
+      <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(17rem,22rem)]">
+        <Card className="min-w-0">
           <CardHeader>
             <CardTitle>Proof Preview</CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            {proof.packageLineItemCount > 1 ? (
-              <div className="rounded-md border bg-muted/20 p-3">
-                <p className="text-sm font-medium">Included line items</p>
-                <ul className="mt-2 space-y-1 text-sm text-muted-foreground">
-                  {proof.lineItemSummaries.map((lineItem) => (
-                    <li key={lineItem.id}>{lineItem.name} · Qty {lineItem.quantity}</li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
             {proof.proofFileAvailable ? (
-              <div className="rounded-md border bg-muted/30 p-4">
-                <p className="text-sm font-medium">
-                  {proof.previewAvailable ? "Proof file is ready to view." : "Proof file is available for download."}
-                </p>
-                <p className="mt-1 text-sm text-muted-foreground">Open the proof file to review the artwork before responding.</p>
-                <Button type="button" className="mt-4" variant="outline" disabled={downloading} onClick={() => void download(portalProofFileUrl(proof.id), `proof-v${proof.versionNumber}.pdf`)}>
-                  {downloading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Download className="mr-2 h-4 w-4" />}
-                  Download Proof File
-                </Button>
-              </div>
-            ) : (
-              <p className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">
-                Proof file is not available.
-              </p>
-            )}
-
-            {proof.proofNotes ? (
-              <div>
-                <p className="text-sm font-medium">Proof Notes</p>
-                <p className="mt-2 whitespace-pre-wrap rounded-md border p-3 text-sm text-muted-foreground">{proof.proofNotes}</p>
-              </div>
-            ) : null}
+              <IssuedProofPreview fileUrl={portalProofFileUrl(proof.id) + "?view=1"} downloadUrl={portalProofFileUrl(proof.id) + "?download=1"}
+                document={proof.issuedDocument ?? {
+                  filename: `${proof.orderSummary.orderNumber}-Proof-v${proof.versionNumber}.pdf`,
+                  mimeType: "application/pdf", artwork: [],
+                }} />
+            ) : <p className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">Proof file is not available.</p>}
           </CardContent>
         </Card>
 
+        <div className="min-w-0 space-y-4">
+        <Card>
+          <CardHeader><CardTitle>Job details</CardTitle></CardHeader>
+          <CardContent className="space-y-3 text-sm">
+            {proof.issuedLineItems?.some(item => item.productName || item.orderedSize || item.quantity != null)
+              ? proof.issuedLineItems.map(item => (
+                <div key={item.lineItemId}>
+                  {item.productName && <p className="font-medium">{item.productName}</p>}
+                  {(item.orderedSize || item.quantity != null) && <p className="text-muted-foreground">
+                    {[item.orderedSize, item.quantity != null ? `Qty ${item.quantity}` : null].filter(Boolean).join(" · ")}
+                  </p>}
+                </div>
+              )) : <p className="text-muted-foreground">See the issued proof document for job details.</p>}
+            {proof.proofNotes && <div className="border-t pt-3">
+              <h2 className="font-medium">Proof notes</h2>
+              <p className="mt-1 whitespace-pre-wrap break-words text-muted-foreground">{proof.proofNotes}</p>
+            </div>}
+          </CardContent>
+        </Card>
         <Card>
           <CardHeader>
             <CardTitle>Respond</CardTitle>
@@ -189,6 +181,7 @@ export default function PortalProofDetailPage() {
             )}
           </CardContent>
         </Card>
+        </div>
       </div>
 
       <Card>
@@ -198,7 +191,7 @@ export default function PortalProofDetailPage() {
         <CardContent className="space-y-3">
           {(proof.history ?? []).length ? (
             proof.history?.map((item) => (
-              <div key={item.id} className="flex items-center justify-between gap-4 rounded-md border p-3 text-sm">
+              <div key={item.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-md border p-3 text-sm">
                 <span>Version {item.versionNumber}</span>
                 <span className="text-muted-foreground">{item.displayStatus}</span>
                 <span className="text-muted-foreground">{formatDate(item.respondedAt || item.createdAt)}</span>

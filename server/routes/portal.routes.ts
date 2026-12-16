@@ -1,3 +1,4 @@
+import { buildContentDisposition } from "../lib/contentDisposition";
 import { portalMutationLimiter, portalPricingLimiter, portalPaymentLimiter } from '../middleware/portalRateLimit';
 import { requirePortalAction } from '../services/portalAuthorization';
 import { recoverPortalGroupedStripePayment } from "../services/portal.service";
@@ -218,11 +219,12 @@ function contentDispositionFilename(filename: string) {
   return filename.replace(/[\r\n\t\0]/g, " ").replace(/"/g, "'").slice(0, 240) || "download";
 }
 
-async function sendPortalFile(res: Response, result: PortalFileDownloadResult) {
+async function sendPortalFile(res: Response, result: PortalFileDownloadResult, proofDisposition?: "inline" | "attachment") {
   const filename = contentDispositionFilename(result.filename);
   res.setHeader("Content-Type", result.mimeType || "application/octet-stream");
   res.setHeader("Cache-Control", "private, no-store");
-  res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+  res.setHeader("Content-Disposition", proofDisposition
+    ? buildContentDisposition(proofDisposition, result.filename) : `attachment; filename="${filename}"`);
 
   if (result.bytes) {
     return res.status(200).send(result.bytes);
@@ -312,7 +314,7 @@ function portalProofFileDownload(
         return res.status(404).json({ success: false, message: "Not found" });
       }
 
-      return sendPortalFile(res, result);
+      return sendPortalFile(res, result, req.query.view === "1" ? "inline" : "attachment");
     } catch (error) {
       console.error("[Portal] proof file request failed", {
         path: req.path,

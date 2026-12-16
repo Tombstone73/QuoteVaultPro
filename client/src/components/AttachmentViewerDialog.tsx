@@ -68,6 +68,31 @@ interface AttachmentViewerDialogProps {
   hideFilmstrip?: boolean;
   showMetaPanel?: boolean;
   inline?: boolean;
+  pdfViews?: ReadonlyArray<{ id: string; label: string; firstPage: number; pageCount?: number }>;
+  hideFileActions?: boolean;
+}
+
+function PdfViewThumbnail({ document, pageNumber }: { document: any; pageNumber: number }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    if (!document) return;
+    let active = true;
+    let task: { cancel: () => void; promise: Promise<unknown> } | undefined;
+    void (async () => {
+      const page = await document.getPage(pageNumber);
+      const canvas = canvasRef.current;
+      const context = canvas?.getContext("2d");
+      if (!active || !canvas || !context) return;
+      const size = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale: Math.min(80 / size.width, 48 / size.height) });
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      task = page.render({ canvasContext: context, viewport });
+      await task?.promise;
+    })().catch(() => { /* The page remains selectable if a thumbnail cannot render. */ });
+    return () => { active = false; task?.cancel(); };
+  }, [document, pageNumber]);
+  return <canvas aria-hidden="true" ref={canvasRef} width={1} height={1} className="max-h-12 max-w-20 shadow-sm" />;
 }
 
 function getAttachmentName(attachment: AttachmentData | null | undefined) {
@@ -191,6 +216,8 @@ export function AttachmentViewerDialog({
   hideFilmstrip = true,
   showMetaPanel = false,
   inline = false,
+  pdfViews,
+  hideFileActions = false,
 }: AttachmentViewerDialogProps) {
   const { toast } = useToast();
   // Avoid coupling PDF rendering to Vite's `import.meta` in non-browser test
@@ -209,6 +236,11 @@ export function AttachmentViewerDialog({
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [pdfPageNumber, setPdfPageNumber] = useState(1);
   const [pdfPageCount, setPdfPageCount] = useState(0);
+  const [pdfViewId, setPdfViewId] = useState<string | null>(null);
+  const availablePdfViews = pdfViews?.filter(view => !pdfPageCount || view.firstPage + (view.pageCount ?? 1) - 1 <= pdfPageCount);
+  const pdfView = availablePdfViews?.find(view => view.id === pdfViewId) ?? availablePdfViews?.[0];
+  const viewPageCount = pdfPageCount ? pdfView?.pageCount ?? pdfPageCount : 0;
+  const documentPageNumber = (pdfView?.firstPage ?? 1) + pdfPageNumber - 1;
   const [pdfZoomLevel, setPdfZoomLevel] = useState(1);
   const [pdfRenderedScale, setPdfRenderedScale] = useState(1);
   const [pdfRotation, setPdfRotation] = useState(0);
@@ -315,6 +347,7 @@ export function AttachmentViewerDialog({
     setPdfError(null);
     setPdfPageNumber(1);
     setPdfPageCount(currentAttachment?.pageCount ?? 0);
+    setPdfViewId(null);
     setPdfZoomLevel(1);
     setPdfRenderedScale(1);
     setPdfRotation(0);
@@ -406,7 +439,7 @@ export function AttachmentViewerDialog({
         const message = error instanceof Error ? error.message : "Failed to load preview";
         setImagePreviewError("Unable to load image preview. Use Download original.");
         if (isDev) {
-          console.log(`[AttachmentViewerDialog] image preview fetch failed url=${imageViewUrl} error=${message}`);
+          console.log(`[AttachmentViewerDialog] image preview fetch failed: ${message}`);
         }
       } finally {
         if (!cancelled) {
@@ -501,8 +534,6 @@ export function AttachmentViewerDialog({
           attachmentId: currentAttachment?.id ?? null,
           fileName,
           pdfSourceKind,
-          pdfSourceUrl,
-          objectPath,
           error,
         });
       } finally {
@@ -564,7 +595,7 @@ export function AttachmentViewerDialog({
 
     void (async () => {
       try {
-        const page = await pdfDocument.getPage(pdfPageNumber);
+        const page = await pdfDocument.getPage(documentPageNumber);
         if (cancelled) return;
 
         const rotation = (page.rotate ?? 0) + pdfRotation;
@@ -624,7 +655,6 @@ export function AttachmentViewerDialog({
           attachmentId: currentAttachment?.id ?? null,
           fileName,
           pdfSourceKind,
-          pdfSourceUrl,
           pageNumber: pdfPageNumber,
           pageCount: pdfPageCount,
           stageSize: pdfStageSize,
@@ -650,7 +680,7 @@ export function AttachmentViewerDialog({
   // `pdfLoading` is deliberately a dependency: while it is true the canvas
   // is not mounted. Without this, the first render exits with a null canvas
   // and never retries after the loading placeholder is replaced by canvas.
-  }, [currentAttachment?.id, fileName, isPdf, open, pdfDocument, pdfFitMode, pdfLoading, pdfPageCount, pdfPageNumber, pdfRotation, pdfSourceKind, pdfSourceUrl, pdfStageSize, pdfZoomLevel]);
+  }, [currentAttachment?.id, fileName, isPdf, open, pdfDocument, pdfFitMode, pdfLoading, pdfPageCount, pdfPageNumber, documentPageNumber, pdfRotation, pdfSourceKind, pdfSourceUrl, pdfStageSize, pdfZoomLevel]);
 
   if (!currentAttachment) return null;
 
@@ -687,7 +717,7 @@ export function AttachmentViewerDialog({
   const canPanImage = isImage && zoomLevel > 1 && !!imageBlobUrl;
   const clampPdfZoom = (value: number) => Math.min(4, Math.max(0.05, value));
   const pdfCanGoPrev = isPdf && pdfPageNumber > 1;
-  const pdfCanGoNext = isPdf && pdfPageCount > 0 && pdfPageNumber < pdfPageCount;
+  const pdfCanGoNext = isPdf && viewPageCount > 0 && pdfPageNumber < viewPageCount;
   const canPanPdf = isPdf && !pdfLoading && !pdfError && pdfRenderedScale > 0;
 
   const resetImageView = () => {
@@ -967,10 +997,10 @@ export function AttachmentViewerDialog({
                   <Button type="button" variant="outline" size="icon" onClick={() => setPdfPageNumber((value) => Math.max(1, value - 1))} disabled={!pdfCanGoPrev} title="Previous page">
                     <ChevronLeft className="h-4 w-4" />
                   </Button>
-                  <Button type="button" variant="outline" size="sm" className="min-w-[92px]" disabled={pdfPageCount <= 0} title="Current page">
-                    {pdfPageCount > 0 ? `Page ${pdfPageNumber}/${pdfPageCount}` : "PDF"}
+                  <Button type="button" variant="outline" size="sm" className="min-w-[92px]" disabled={viewPageCount <= 0} title="Current page">
+                    {viewPageCount > 0 ? `Page ${pdfPageNumber}/${viewPageCount}` : "PDF"}
                   </Button>
-                  <Button type="button" variant="outline" size="icon" onClick={() => setPdfPageNumber((value) => Math.min(pdfPageCount || value, value + 1))} disabled={!pdfCanGoNext} title="Next page">
+                  <Button type="button" variant="outline" size="icon" onClick={() => setPdfPageNumber((value) => Math.min(viewPageCount || value, value + 1))} disabled={!pdfCanGoNext} title="Next page">
                     <ChevronRight className="h-4 w-4" />
                   </Button>
                   <Button type="button" variant={pdfFitMode === "page" ? "default" : "outline"} size="sm" onClick={resetPdfView} title="Fit page">
@@ -1007,20 +1037,20 @@ export function AttachmentViewerDialog({
                   <Button type="button" variant="outline" size="icon" onClick={() => setPdfRotation((value) => value + 90)} title="Rotate right">
                     <RotateCw className="h-4 w-4" />
                   </Button>
-                  {pdfViewUrl || pdfSourceUrl ? (
+                  {!hideFileActions && (pdfViewUrl || pdfSourceUrl) ? (
                     <Button type="button" variant="outline" size="icon" onClick={handleOpenPdf} title="Open / print PDF">
                       <Printer className="h-4 w-4" />
                     </Button>
                   ) : null}
                 </>
               ) : null}
-              {downloadUrl ? (
+              {!hideFileActions && downloadUrl ? (
                 <Button onClick={handleDownloadClick} variant="outline">
                   <Download className="mr-2 h-4 w-4" />
                   Download
                 </Button>
               ) : null}
-              {isPdf && (pdfViewUrl || pdfSourceUrl) ? (
+              {!hideFileActions && isPdf && (pdfViewUrl || pdfSourceUrl) ? (
                 <Button
                   type="button"
                   variant="outline"
@@ -1040,6 +1070,24 @@ export function AttachmentViewerDialog({
   if (inline) {
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 p-2">
+        {isPdf && availablePdfViews?.length ? (
+          <div role="group" aria-label="Issued proof views" className="flex shrink-0 gap-2 overflow-x-auto pb-1">
+            {availablePdfViews.map(view => (
+              <Button key={view.id} type="button" variant={pdfView === view ? "default" : "outline"}
+                aria-pressed={pdfView === view} className="h-auto max-w-40 shrink-0 flex-col gap-1 whitespace-normal px-2 py-1 text-xs"
+                onClick={() => {
+                  setPdfViewId(view.id);
+                  setPdfPageNumber(1);
+                  resetPdfView();
+                }}>
+                <span className="grid h-12 w-20 place-items-center rounded bg-muted">
+                  <PdfViewThumbnail document={pdfDocument} pageNumber={view.firstPage} />
+                </span>
+                {view.label}
+              </Button>
+            ))}
+          </div>
+        ) : null}
         {viewerControls}
         <div className="min-h-0 flex-1 overflow-hidden">{renderStage()}</div>
       </div>

@@ -1,3 +1,5 @@
+import sharp from "sharp";
+import { describeIssuedProofArtwork, readIssuedProofArtwork } from "@shared/issuedProofArtwork";
 import { readProofFile } from "./proofFileAccess";
 import { buildDefaultProofEmailSubject } from "./proofNotificationTemplate";
 import { assertParentOrderInProduction } from "./orderProductionGate";
@@ -52,7 +54,7 @@ import { assetPreviewGenerator } from "./assets/AssetPreviewGenerator";
 import { fileDerivativeRepository } from "../storage/fileDerivative.repo";
 import { processPdfAttachmentDerivedData } from "./pdfProcessing";
 import { resolveArtworkPreviewLifecycle, type ArtworkPreviewState } from "./proofArtworkPreviewLifecycle";
-import { resolveProofPreviewSource, type ProofPreviewCandidate } from "./proofPreviewResolver";
+import { resolveProofPreviewSource } from "./proofPreviewResolver";
 import { ensureSharp, generateImageDerivatives, isSupportedImageType } from "./thumbnailGenerator";
 import { storageApplicationService } from "./storage/StorageApplicationService";
 import { transitionLineItemWorkflowState } from "./lineItemWorkflowService";
@@ -1028,71 +1030,7 @@ export function buildProofArtifactSummary(args: {
   };
 }
 
-async function loadProofPreviewForArtwork(tx: any, args: {
-  organizationId: string;
-  lineItemId: string;
-  fileRecordId: string;
-}): Promise<ProofPreviewCandidate | null> {
-  const [proofAttachment] = await tx
-    .select({
-      id: orderAttachments.id,
-      fileName: orderAttachments.originalFilename,
-      fallbackFileName: orderAttachments.fileName,
-      mimeType: orderAttachments.mimeType,
-      fileRecordId: orderAttachments.fileRecordId,
-      previewKey: orderAttachments.previewKey,
-      thumbKey: orderAttachments.thumbKey,
-      storageProvider: orderAttachments.storageProvider,
-      pagePreviewFileRecordId: sql<string | null>`(
-        select ${quoteAttachmentPages.previewFileRecordId}
-        from ${quoteAttachmentPages}
-        where ${quoteAttachmentPages.attachmentId} = ${orderAttachments.id}
-          and ${quoteAttachmentPages.previewFileRecordId} is not null
-        order by ${quoteAttachmentPages.pageIndex} asc
-        limit 1
-      )`,
-      pageThumbFileRecordId: sql<string | null>`(
-        select ${quoteAttachmentPages.thumbFileRecordId}
-        from ${quoteAttachmentPages}
-        where ${quoteAttachmentPages.attachmentId} = ${orderAttachments.id}
-          and ${quoteAttachmentPages.thumbFileRecordId} is not null
-        order by ${quoteAttachmentPages.pageIndex} asc
-        limit 1
-      )`,
-    })
-    .from(orderAttachments)
-    .innerJoin(orders, eq(orderAttachments.orderId, orders.id))
-    .where(
-      and(
-        eq(orders.organizationId, args.organizationId),
-        eq(orderAttachments.orderLineItemId, args.lineItemId),
-        eq(orderAttachments.fileRecordId, args.fileRecordId),
-        eq(orderAttachments.role, "proof"),
-        sql`coalesce(${orderAttachments.description}, '') not like ${`%${GENERATED_PROOF_DESCRIPTION_MARKER}%`}`,
-      ),
-    )
-    .orderBy(desc(orderAttachments.isPrimary), desc(orderAttachments.updatedAt), desc(orderAttachments.createdAt))
-    .limit(1);
-
-  if (!proofAttachment) {
-    return null;
-  }
-
-  return {
-    candidateId: `proof:${proofAttachment.id}`,
-    fileName: proofAttachment.fileName || proofAttachment.fallbackFileName,
-    mimeType: proofAttachment.mimeType ?? null,
-    fileRecordId: proofAttachment.fileRecordId ?? null,
-    previewStorageKey: proofAttachment.previewKey ?? null,
-    thumbStorageKey: proofAttachment.thumbKey ?? null,
-    storageProviderHint: proofAttachment.storageProvider ?? null,
-    pagePreviewFileRecordId: proofAttachment.pagePreviewFileRecordId ?? null,
-    pageThumbFileRecordId: proofAttachment.pageThumbFileRecordId ?? null,
-    allowOriginalPdf: true,
-  };
-}
-
-async function resolveGeneratedProofPreview(tx: any, args: {
+async function resolveGeneratedProofPreview(args: {
   organizationId: string;
   lineItemId: string;
   orderId: string;
@@ -1109,29 +1047,43 @@ async function resolveGeneratedProofPreview(tx: any, args: {
     };
   }
 
-  const candidates: ProofPreviewCandidate[] = [];
-  // A prior proof can supply a preview only for the same original.
-  const preferredProofCandidate = args.source.fileRecordId ? await loadProofPreviewForArtwork(tx, {
-    organizationId: args.organizationId,
-    lineItemId: args.lineItemId,
-    fileRecordId: args.source.fileRecordId,
-  }) : null;
-  if (preferredProofCandidate) {
-    candidates.push(preferredProofCandidate);
+  const source = args.source;
+  const fileName = source.originalFilename || source.fileName;
+  const mime = source.mimeType?.toLowerCase();
+  const originalMime = mime === "application/pdf" || /\.pdf$/i.test(fileName) ? "application/pdf"
+    : mime === "image/png" || /\.png$/i.test(fileName) ? "image/png"
+    : mime === "image/jpeg" || /\.jpe?g$/i.test(fileName) ? "image/jpeg"
+    : null;
+  if (originalMime) {
+    try {
+      const original = await readProofFile(args.organizationId, {
+        fileRecordId: source.fileRecordId ?? null, fileName, mimeType: originalMime,
+        fileUrl: source.fileUrl, relativePath: source.relativePath, storageProvider: source.storageProvider,
+      });
+      const orientation = originalMime === "image/jpeg" ? (await sharp(original.buffer).metadata()).orientation : null;
+      const oriented = orientation != null && orientation > 1 ? await sharp(original.buffer).rotate().png().toBuffer() : null;
+      return {
+        kind: originalMime === "application/pdf" ? "pdf" : "image",
+        preview: { bytes: oriented ?? original.buffer, mimeType: oriented ? "image/png" : originalMime, fileName },
+        previewStatus: "ready", previewError: null, reason: null,
+      };
+    } catch {
+      return {
+        kind: "unavailable", preview: null, previewStatus: "missing_preview",
+        previewError: "The selected artwork original could not be read.", reason: "storage_read_failed",
+      };
+    }
   }
 
-  candidates.push({
-    candidateId: `${args.source.sourceType}:${args.source.sourceId}`,
-    fileName: args.source.originalFilename || args.source.fileName,
-    mimeType: args.source.mimeType ?? null,
-    fileRecordId: args.source.fileRecordId ?? null,
-    previewStorageKey: args.source.previewKey ?? null,
-    thumbStorageKey: args.source.thumbKey ?? null,
-    storageProviderHint: args.source.storageProvider ?? null,
-    pagePreviewFileRecordId: args.source.pagePreviewFileRecordId ?? null,
-    pageThumbFileRecordId: args.source.pageThumbFileRecordId ?? null,
-    allowOriginalPdf: false,
-  });
+  const candidates = [{
+    candidateId: `${source.sourceType}:${source.sourceId}`,
+    fileName,
+    mimeType: source.mimeType ?? null,
+    fileRecordId: source.fileRecordId ?? null,
+    previewStorageKey: source.previewKey ?? null,
+    storageProviderHint: source.storageProvider ?? null,
+    pagePreviewFileRecordId: source.pagePreviewFileRecordId ?? null,
+  }];
 
   const resolved = await resolveProofPreviewSource({
     context: {
@@ -1152,6 +1104,14 @@ async function resolveGeneratedProofPreview(tx: any, args: {
     };
   }
 
+  const geometry = await sharp(resolved.sourceBuffer).metadata().catch(() => null);
+  if (Math.max(geometry?.width ?? 0, geometry?.height ?? 0) < 1200) {
+    return {
+      kind: "unavailable", preview: null, previewStatus: "missing_preview",
+      previewError: "An inspection-quality artwork preview is unavailable. Upload a readable PDF, JPEG, or PNG, or generate a larger preview.",
+      reason: "no_preview_source",
+    };
+  }
   return {
     kind: resolved.kind,
     preview: {
@@ -1212,7 +1172,7 @@ async function buildGeneratedProofRenderInput(tx: any, args: {
   const artworkPreviews = [];
   let allPreviewsReady = true;
   for (const panel of layout.panels) {
-    const resolvedPreview = await resolveGeneratedProofPreview(tx, {
+    const resolvedPreview = await resolveGeneratedProofPreview({
       organizationId: args.organizationId,
       lineItemId: args.snapshot.lineItemId,
       orderId: args.snapshot.orderId,
@@ -1296,7 +1256,7 @@ async function createGeneratedProofAttachment(tx: any, args: {
     : ` ${GENERATED_PROOF_PREVIEW_ERROR_PREFIX}One or more assigned artwork previews could not be embedded.]`;
 
   return persistProofPdfArtifact({ ...args, fileName, bytes: pdfResult.bytes,
-    description: `${GENERATED_PROOF_DESCRIPTION_MARKER} ${descriptionPreviewMarker}${descriptionPreviewError} Generated basic proof from persisted line-item truth.` });
+    description: `${GENERATED_PROOF_DESCRIPTION_MARKER} ${descriptionPreviewMarker}${descriptionPreviewError} Generated proof from persisted line-item truth.${describeIssuedProofArtwork(pdfResult.artwork)}` });
 }
 
 async function persistProofPdfArtifact(args: {
@@ -1429,7 +1389,7 @@ async function createGeneratedCombinedProofAttachment(tx: any, args: {
           fileUrl: storedResult.legacyFileUrl,
           fileSize: storedResult.storedObject.sizeBytes,
           mimeType: "application/pdf",
-          description: `${GENERATED_PROOF_DESCRIPTION_MARKER} ${marker} Generated combined proof package for ${args.items.length} line items.`,
+          description: `${GENERATED_PROOF_DESCRIPTION_MARKER} ${marker} Generated combined proof package for ${args.items.length} line items.${describeIssuedProofArtwork(pdfResult.artwork)}`,
           originalFilename: storedResult.storedObject.originalFilename,
           storedFilename: storedResult.storedObject.storedFilename,
           relativePath: storedResult.legacyRelativePath,
@@ -2782,7 +2742,8 @@ export async function prepareManualProofFile(tx: any, args: {
   await appendProofNotesPages(document, args.pdfNotes);
   const snapshot = await buildProofInputSnapshot(tx, args);
   const artifact = await persistProofPdfArtifact({ organizationId: args.organizationId, actorUserId: args.actorUserId, snapshot,
-    fileName: `review-${attachment.fileName}`, bytes: await document.save(), description: "Manual proof revision with customer PDF notes. Original file preserved." });
+    fileName: `review-${attachment.fileName}`, bytes: await document.save(), description: "Proof revision with customer PDF notes. Original pages preserved."
+      + describeIssuedProofArtwork(readIssuedProofArtwork(attachment.description)) });
   return artifact.attachmentId;
 }
 
@@ -3745,15 +3706,16 @@ export async function createLineItemProofVersion(tx: any, args: {
       })
       .returning();
 
+    const lineDetails = await loadProofSnapshotLineItem(tx, args);
     await tx.insert(proofVersionLineItems).values({
       organizationId: args.organizationId,
       orderId: lineItem.orderId,
       proofVersionId: created.id,
       lineItemId: lineItem.lineItemId,
       sortOrder: 0,
-      lineItemLabelSnapshot: null,
-      displaySizeSnapshot: null,
-      quantitySnapshot: null,
+      lineItemLabelSnapshot: lineDetails.lineItemLabel,
+      displaySizeSnapshot: buildDisplaySizeLabel(parseNullableNumber(lineDetails.width), parseNullableNumber(lineDetails.height)),
+      quantitySnapshot: lineDetails.quantity == null ? null : String(lineDetails.quantity),
     }).onConflictDoNothing();
 
     for (const [index, member] of revisionMembers.entries()) {

@@ -310,14 +310,14 @@ test("combined proof generation reads back a durable multi-page original without
   const first = await generateCombined(); expect({ status: first.status, error: first.body.error }).toEqual({ status: 200, error: undefined });
   expect((await generateCombined()).body.data.proofVersion.id).toBe(first.body.data.proofVersion.id);
   const original = await proofing.readProofVersionFile(db, { organizationId: org, proofVersionId: first.body.data.proofVersion.id });
-  expect((await PDFDocument.load(original.buffer)).getPageCount()).toBe(2);
+  expect((await PDFDocument.load(original.buffer)).getPageCount()).toBe(4);
   const primary = first.body.data.proofVersion.lineItemId;
   const truth = await proofing.resolveLineItemProofingTruth(db, { organizationId: org, lineItemId: primary });
   const updated = await request(app).post(`/api/proofing/line-item/${primary}/versions`).set("Idempotency-Key", randomUUID()).send({ mode: "existing_attachment", attachmentId: first.body.data.proofVersion.proofFileId,
     revisesProofVersionId: first.body.data.proofVersion.id, expectedUpdatedAt: truth.currentActionableProofVersion!.updatedAt, pdfNotes: "Combined package review instructions" });
   expect({ status: updated.status, error: updated.body.error }).toEqual({ status: 200, error: undefined });
   expect(await db.select().from(schema.proofVersionLineItems).where(eq(schema.proofVersionLineItems.proofVersionId, updated.body.data.proofVersion.id))).toHaveLength(2);
-  expect((await PDFDocument.load((await proofing.readProofVersionFile(db, { organizationId: org, proofVersionId: updated.body.data.proofVersion.id })).buffer)).getPageCount()).toBe(3);
+  expect((await PDFDocument.load((await proofing.readProofVersionFile(db, { organizationId: org, proofVersionId: updated.body.data.proofVersion.id })).buffer)).getPageCount()).toBe(5);
 
   const {registerAssistantExecutionRoutes}=await import('../routes/assistantExecution.routes');
   const {staffOperationsFor}=await import('../operations');
@@ -948,10 +948,10 @@ test("generates a proof after assigning artwork sides in the staff modal without
       const proof = await proofing.readProofVersionFile(db, { organizationId: org, proofVersionId: rows[0].id });
       const doc = await PDFDocument.load(proof.buffer);
       const images = doc.context.enumerateIndirectObjects().flatMap(([, object]) =>
-        object instanceof PDFRawStream && object.dict.get(PDFName.of("Subtype")) === PDFName.of("Image")
-          ? [Array.from(decodePDFRawStream(object).decode().slice(0, 3))] : []);
-      expect(images).toContainEqual([255, 0, 0]);
-      if (c.mode === "separate") expect(images).toContainEqual([0, 0, 255]);
+        object instanceof PDFRawStream && object.dict.get(PDFName.of("Subtype")) === PDFName.of("Form")
+          ? [Buffer.from(decodePDFRawStream(object).decode()).toString()] : []);
+      expect(images.some(content => content.includes("1 0 0 rg"))).toBe(true);
+      if (c.mode === "separate") expect(images.some(content => content.includes("0 0 1 rg"))).toBe(true);
       const description = (await extractMachineReadablePdfText(proof.buffer)).text;
       expect(description).toContain("Inspect the proof sides.");
       expect(description).not.toContain("Staff-only proof fixture.");
@@ -963,3 +963,171 @@ test("generates a proof after assigning artwork sides in the staff modal without
     await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
   }
 }, 250000);
+
+
+test("customer and staff preview review exactly the issued artwork, document, and download", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { StandardFonts, degrees, rgb } = await import("pdf-lib");
+  const { registerPortalRoutes } = await import("../routes/portal.routes");
+  const { portalContext } = await import("../tenantContext");
+  const { buildStaffPortalPreviewSession } = await import("../services/staffPortalPreviewService");
+  const { createProofAccessToken } = await import("../services/proofAccessTokenService");
+  const { canonicalArtworkWriteService } = await import("../services/artwork/CanonicalArtworkWriteService");
+  const { extractMachineReadablePdfText } = await import("../services/pdfDocumentText");
+
+  const buyer = randomUUID(), otherBuyer = randomUUID();
+  const [other] = await db.insert(schema.customers).values({ organizationId: org, companyName: "Unrelated synthetic buyer" }).returning();
+  await db.insert(schema.users).values([buyer, otherBuyer].map(id => ({ id, email: id + "@example.invalid", role: "customer", accountType: "PORTAL_CUSTOMER" as const })));
+  await db.insert(schema.customerPortalAccess).values([
+    { userId: buyer, customerId: customer }, { userId: otherBuyer, customerId: other.id },
+  ].map(value => ({ ...value, organizationId: org, email: value.userId + "@example.invalid", accessRole: "BUYER" as const, status: "ACTIVE" as const })));
+  const preview = buildStaffPortalPreviewSession({ actorUserId: actor, organizationId: org, customerId: customer, customerName: "Synthetic proof buyer" });
+  const appSession = { passport: { user: actor }, staffPortalPreview: preview };
+  const portalAuth: express.RequestHandler = (req, _res, next) => {
+    const id = req.headers["x-proof-fixture-preview"] ? actor : req.headers["x-proof-fixture-other"] ? otherBuyer : buyer;
+    Object.assign(req, {
+      isAuthenticated: () => true, organizationId: org, orgRole: "admin", sessionID: "disposable-staff-proof-preview",
+      session: id === actor ? appSession : { passport: { user: id } },
+      sessionStore: { get: (_id: string, callback: (error: null, value: typeof appSession) => void) => callback(null, appSession) },
+      user: { id, email: id + "@example.invalid", role: id === actor ? "admin" : "customer", accountType: id === actor ? "INTERNAL_USER" : "PORTAL_CUSTOMER" },
+    });
+    next();
+  };
+  registerPortalRoutes(app, { isAuthenticated: portalAuth, tenantContext: portalAuth, portalContext });
+
+  const source = async (f: Awaited<ReturnType<typeof fixture>>, name: string, side: "both" | "front" | "back",
+    pages: number, narrowText: string, replacementId?: string) => {
+    const pdf = await PDFDocument.create();
+    const font = await pdf.embedFont(StandardFonts.Helvetica);
+    for (let index = 0; index < pages; index++) {
+      const p = pdf.addPage([2592, 576]);
+      p.setTrimBox(12, 12, 2568, 552);
+      p.setCropBox(12, 12, 2568, 552);
+      if (index === 1) p.setRotation(degrees(90));
+      p.drawRectangle({ x: 38, y: 38, width: 2516, height: 500, borderWidth: 3, borderColor: rgb(0, 0.23, 0.36) });
+      p.drawLine({ start: { x: 5, y: 8 }, end: { x: 2584, y: 8 }, thickness: 3, color: rgb(1, 0, 1) });
+      p.drawText(narrowText + " " + (index + 1), { font, x: 114, y: 458, size: 10 });
+      p.drawText(name.replace(".pdf", ""), { font, x: 140, y: 290, size: 84, color: rgb(0, 0.23, 0.36) });
+    }
+    const buffer = Buffer.from(await pdf.save());
+    const group = side === "both" ? null : "fixture-front-back";
+    return storageApplicationService.finalizeUpload({
+      organizationId: org, createdByUserId: actor,
+      resource: { organizationId: org, resourceType: "order", resourceId: f.order.id, lineItemId: f.line.id },
+      source: { kind: "buffer", buffer, originalFilename: name, mimeType: "application/pdf" },
+      persistLink: async (tx, stored) => {
+        const artwork = await canonicalArtworkWriteService.attachSourceArtwork({
+          tx, organizationId: org, orderId: f.order.id, lineItemId: f.line.id, fileRecordId: stored.fileRecord.id,
+          actorUserId: actor, origin: "staff_upload", side, allocationQuantity: side === "both" ? null : 9100,
+          allocationGroupId: group, replacesArtworkId: replacementId ?? null,
+        });
+        await tx.insert(schema.orderAttachments).values({
+          orderId: f.order.id, orderLineItemId: f.line.id, fileRecordId: stored.fileRecord.id, fileName: name,
+          fileUrl: stored.legacyFileUrl, relativePath: stored.legacyRelativePath, storageProvider: stored.legacyStorageProvider,
+          mimeType: "application/pdf", role: "artwork", side, productionQuantity: side === "both" ? null : 9100, productionGroupId: group,
+        });
+        return artwork;
+      },
+    });
+  };
+  const prepareLine = async (number: string, label: string, same: boolean) => {
+    const f = await fixture();
+    await db.update(schema.orders).set({ orderNumber: number }).where(eq(schema.orders.id, f.order.id));
+    await db.update(schema.orderLineItems).set({
+      description: label, width: "36", height: "8", quantity: 9100,
+      specsJson: { artworkSideAssignment: { useSameArtworkBothSides: same } },
+      optionSelectionsJson: { schemaVersion: 2, selected: { printSides: { value: "double", label: "Double-Sided" } } },
+    }).where(eq(schema.orderLineItems.id, f.line.id));
+    await db.delete(schema.lineItemArtwork).where(eq(schema.lineItemArtwork.lineItemId, f.line.id));
+    await db.delete(schema.orderAttachments).where(eq(schema.orderAttachments.orderLineItemId, f.line.id));
+    return f;
+  };
+  const release = async (f: Awaited<ReturnType<typeof fixture>>, input: Record<string, unknown>) => {
+    const draft = await request(app).post("/api/proofing/line-item/" + f.line.id + "/versions")
+      .set("Idempotency-Key", randomUUID()).send(input).expect(200);
+    const version = draft.body.data.proofVersion;
+    const token = await db.transaction(async tx => {
+      await proofing.markProofVersionSent(tx, { organizationId: org, proofVersionId: version.id, actorUserId: actor,
+        customerMessage: "Check the magenta trim line." });
+      return createProofAccessToken(tx, { organizationId: org, lineItemId: f.line.id, proofVersionId: version.id,
+        expiresAt: new Date(Date.now() + 3600000), createdBy: actor });
+    });
+    return { version, token: token.rawToken };
+  };
+  const same = await prepareLine("21288", "OppBogga", true);
+  const original = await source(same, "OppBogga", "both", 1, "Microtext ORIGINAL-931");
+  const s = await release(same, { mode: "generated", pdfNotes: "Inspect the magenta line at the lower edge." });
+  const separated = await prepareLine("21290", "Distinct sides", false);
+  await source(separated, "Front artwork", "front", 1, "FRONT-VECTOR-431");
+  await source(separated, "Back artwork", "back", 2, "BACK-VECTOR-735");
+  const d = await release(separated, { mode: "generated" });
+
+  // Recreate the old output shape without granting this version any separate source artwork.
+  const historic = await prepareLine("21289", "Legacy sign", false);
+  const historicPdf = await PDFDocument.create();
+  const thumbnail = await sharp({ create: { width: 320, height: 77, channels: 3, background: "#b7d1ed" } }).jpeg().toBuffer();
+  const historicPage = historicPdf.addPage([612, 792]);
+  historicPage.drawText("Historical proof - issued summary with thumbnail", { x: 42, y: 725, size: 17 });
+  historicPage.drawImage(await historicPdf.embedJpg(thumbnail), { x: 42, y: 560, width: 320, height: 77 });
+  const historicBytes = Buffer.from(await historicPdf.save());
+  const old = await storageApplicationService.finalizeUpload({
+    organizationId: org, createdByUserId: actor,
+    resource: { organizationId: org, resourceType: "order", resourceId: historic.order.id, lineItemId: historic.line.id },
+    source: { kind: "buffer", buffer: historicBytes, originalFilename: "proof-v1.pdf", mimeType: "application/pdf" },
+    persistLink: async (tx, stored) => (await tx.insert(schema.orderAttachments).values({
+      orderId: historic.order.id, orderLineItemId: historic.line.id, fileRecordId: stored.fileRecord.id,
+      fileName: "proof-v1.pdf", mimeType: "application/pdf", fileUrl: stored.legacyFileUrl,
+      relativePath: stored.legacyRelativePath, storageProvider: stored.legacyStorageProvider, role: "proof", side: "na",
+    }).returning())[0],
+  });
+  const l = await release(historic, { mode: "existing_attachment", attachmentId: old.linkedRecord.id });
+  await db.update(schema.orderAttachments).set({ fileRecordId: null, mimeType: null })
+    .where(eq(schema.orderAttachments.id, old.linkedRecord.id));
+  await db.update(schema.proofVersionLineItems).set({ lineItemLabelSnapshot: null, displaySizeSnapshot: null, quantitySnapshot: null })
+    .where(eq(schema.proofVersionLineItems.proofVersionId, l.version.id));
+
+  app.post("/__issued_proof_fixture/replace", async (_req, res) => {
+    try {
+      await source(same, "Replacement", "both", 1, "REPLACEMENT-533", original.linkedRecord.id);
+      await db.update(schema.orderLineItems).set({ description: "Later replacement", height: "12" }).where(eq(schema.orderLineItems.id, same.line.id));
+      res.json({ ready: true });
+    } catch (error) {
+      res.status(500).json({ error: String(error) });
+    }
+  });
+
+  await request(app).get("/api/portal/proofs/" + s.version.id).set("x-proof-fixture-other", "1").expect(404);
+  await request(app).get("/api/portal/proofs/" + s.version.id + "/file").set("x-proof-fixture-other", "1").expect(404);
+  const issuedBefore = await request(app).get("/api/portal/proof/" + s.token + "/file").expect(200);
+  const legacyFile = await request(app).get("/api/portal/proof/" + l.token + "/file?download=1").expect(200);
+  expect(legacyFile.body).toEqual(historicBytes);
+  const text = (await extractMachineReadablePdfText(issuedBefore.body)).text;
+  expect(text).toContain("Microtext ORIGINAL-931");
+  expect(text).toContain("Inspect the magenta line at the lower edge.");
+
+  const listener = app.listen(0, "127.0.0.1");
+  try {
+    await new Promise<void>((resolve, reject) => { listener.once("listening", resolve); listener.once("error", reject); });
+    const address = listener.address();
+    if (!address || typeof address === "string") throw new Error("Disposable portal listener missing");
+    try {
+      const { stdout } = await promisify(execFile)(process.execPath, [
+        "e2e/local-proof-files/issued-proof-review.mjs", String(address.port),
+        JSON.stringify({ shared: s.version.id, separate: d.version.id, legacy: l.version.id, sharedToken: s.token, legacyToken: l.token }),
+      ], { windowsHide: true, timeout: 230000 });
+      console.info(stdout.trim());
+    } catch (error) {
+      const output = error as { message: string; stdout?: string; stderr?: string };
+      throw new Error([output.message, output.stdout, output.stderr].join("\n").replaceAll(s.token, "[proof-token]").replaceAll(l.token, "[proof-token]"));
+    }
+    const issuedAfter = await request(app).get("/api/portal/proof/" + s.token + "/file").expect(200);
+    expect(issuedAfter.body).toEqual(issuedBefore.body);
+    const [decision] = await db.select().from(schema.lineItemProofApprovals).where(eq(schema.lineItemProofApprovals.proofVersionId, d.version.id));
+    expect(decision).toMatchObject({ decision: "approved", responderUserId: buyer });
+    const [saved] = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id, same.line.id));
+    expect(saved.description).toBe("Later replacement");
+  } finally {
+    await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+  }
+}, 280000);
