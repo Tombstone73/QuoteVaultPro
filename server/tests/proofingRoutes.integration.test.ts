@@ -36,7 +36,7 @@ jest.mock("../services/productionRoutingService", () => {
 import { db } from "../db";
 import { resolveLocalStoragePath } from "../services/localStoragePath";
 import { tenantContext, getRequestOrganizationId } from "../tenantContext";
-import { auditLogs, lineItemFiles, lineItemProofManualApprovalOverrides, lineItemProofVersions, orderAttachments, orderLineItems, productionJobs, proofVersionLineItems } from "../../shared/schema";
+import { auditLogs, lineItemFiles, lineItemProofApprovals, lineItemProofManualApprovalOverrides, lineItemProofVersions, orderAttachments, orderLineItems, productionJobs, proofVersionLineItems } from "../../shared/schema";
 import { proofingQueueResponseSchema, proofingReadModelSchema, type ProofVersionHistoryEntry } from "../../shared/proofing";
 import { createProofAccessToken, validateProofToken } from "../services/proofAccessTokenService";
 import {
@@ -1282,8 +1282,8 @@ describe("proofing route integration", () => {
       .set("x-test-user-id", userId)
       .set("x-test-user-role", "admin")
       .set("x-test-org-id", orgId)
-      .send({ sentToEmail: "customer@example.com" })
-      .expect(200);
+      .send({ sentToEmail: "customer@example.com" });
+    expect({ status: sendRes.status, error: sendRes.body.error }).toEqual({ status: 200, error: undefined });
 
     return {
       proofVersionId,
@@ -2152,15 +2152,18 @@ describe("proofing route integration", () => {
       addArtwork: false,
     });
 
-    const { proofVersionId } = await createAndSendProof(lineItemId, proofFileA);
-
-    await request(app)
-      .post(`/api/proofing/versions/${proofVersionId}/respond`)
-      .set("x-test-user-id", userId)
-      .set("x-test-user-role", "admin")
-      .set("x-test-org-id", orgId)
-      .send({ decision: "approved", responseNotes: "approved before art change" })
-      .expect(200);
+    // This fixture uses legacy attachment metadata without original bytes.
+    // Start from its historical approval; the mounted lifecycle test covers actual release.
+    const proofVersionId = await db.transaction(async tx => {
+      const approved = await createLineItemProofVersion(tx, { organizationId: orgId, lineItemId,
+        proofFileId: proofFileA, createdByUserId: userId, sourceAction: "proof_file_uploaded" });
+      await tx.update(lineItemProofVersions).set({ status: "approved", sentAt: new Date(), sentByUserId: userId })
+        .where(eq(lineItemProofVersions.id, approved.id));
+      await tx.insert(lineItemProofApprovals).values({ organizationId: orgId, orderId, lineItemId,
+        proofVersionId: approved.id, decision: "approved", responseNotes: "approved before art change", responderUserId: userId });
+      await tx.update(orderLineItems).set({ approvedProofVersionId: approved.id }).where(eq(orderLineItems.id, lineItemId));
+      return approved.id;
+    });
 
     const replacementArtworkId = `artwork_refresh_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
     await db.execute(sql`
@@ -2199,6 +2202,7 @@ describe("proofing route integration", () => {
     expect(truth.approvedProofVersionId).toBeNull();
     expect(truth.workflowState).toBe("ready_for_prepress");
     expect(truth.currentActionableProofVersion).toBeNull();
+    expect(truth.proofDecisionHistory).toContainEqual(expect.objectContaining({ proofVersionId, decision: "approved" }));
 
     const versions = await db
       .select({ id: orderAttachments.id, role: orderAttachments.role })
