@@ -1,3 +1,4 @@
+import { readConfiguredHourlyRate } from "@shared/hourlyServicePricing";
 /**
  * PricingService - Unified PBV2-only pricing for quotes and orders
  * 
@@ -860,6 +861,7 @@ export async function priceLineItem(input: PricingInput): Promise<PricingOutput>
   const formulaVariableResolution = resolveFormulaVariablesForPricing({
     treeJson: treeVersion.treeJson,
     product,
+    pricingProfileKey: product.pricingProfileKey,
     pricingFormulaLibrary,
     pricingFormulaExpression: pricingFormulaExpressionForSheetYield,
     ignoreGeometry: product.measurementMode === "quantity_only",
@@ -1153,7 +1155,7 @@ export function evaluatePricingPreviewFromTree(input: {
   const selectionFormulaVariables = bindCommercialQuantityToFormulaVariables({
     treeJson: input.treeJson,
     quantity,
-    pricingProfileKey: input.pricingProfileKey,
+    pricingProfileKey: pricingProfile.key,
     existing: buildNumericSelectionFormulaVariables({
     treeJson: input.treeJson,
     selections: ruleValidatedSelections.selected,
@@ -1176,6 +1178,7 @@ export function evaluatePricingPreviewFromTree(input: {
       : (treeFormulaForPricing || null);
   const formulaVariableResolution = resolveFormulaVariablesForPricing({
     treeJson: input.treeJson,
+    pricingProfileKey: pricingProfile.key,
     pricingProfileConfig: input.pricingProfileConfig,
     pricingFormulaLibrary: input.pricingFormulaLibrary,
     pricingFormulaExpression: pricingFormulaExpressionForSheetYield,
@@ -2889,9 +2892,7 @@ function calculateBasePriceDetails(
     && declaresProductQuantityTiers
     ? validateQuantityOnlyPerPieceTierFamily(pricingV2)
     : null;
-  const isHourlyCommercialFormula = requestedPricingProfileKey === "hourly"
-    && (meta as any)?.billingUnit?.kind === "hour"
-    && typeof (meta as any)?.billingUnit?.selectionKey === "string";
+  const isHourlyCommercialFormula = requestedPricingProfileKey === "hourly";
   const isRollCommercialFormula = hasCanonicalRollBasePrice({
     formula: pricingContext?.pricingFormulaExpression ?? (meta as any)?.pricingFormula,
     formulaVariables: pricingContext?.formulaVariables ?? mergeRollPricingFormulaVariables({
@@ -3700,6 +3701,7 @@ function resolveProductFormulaVariables(treeJson: any, product?: any, pricingPro
 
 function resolveFormulaVariablesForPricing(input: {
   treeJson: any;
+  pricingProfileKey?: string | null;
   product?: any;
   pricingProfileConfig?: unknown;
   pricingFormulaLibrary?: PricingFormulaLibraryResolution | null;
@@ -3730,6 +3732,12 @@ function resolveFormulaVariablesForPricing(input: {
 
   mergeFormulaVariables(resolved, input.explicitFormulaVariables, "preview.formulaVariables");
   mergeFormulaVariables(resolved, input.selectionFormulaVariables, "pbv2.numericSelection");
+  if ((input.pricingProfileKey ?? input.treeJson?.meta?.pricingProfileKey) === "hourly") {
+    const rate = readConfiguredHourlyRate(input.pricingProfileConfig ?? input.product?.pricingProfileConfig, input.treeJson?.meta);
+    delete resolved.variables.hourly_rate;
+    delete resolved.sources.hourly_rate;
+    if (rate !== null) mergeFormulaVariables(resolved, { hourly_rate: rate }, "configured hourly rate");
+  }
 
   return resolved;
 }
@@ -4139,10 +4147,21 @@ function calculateFormulaAwareBasePrice(input: {
     formulaFromProduct,
     formulaFromProfile,
   });
-  const formulaCandidate = sourceResolution.formula;
+  // A Basic Hourly Service uses the profile's selling formula. Old area
+  // metadata can still exist on the product and must not reinterpret it.
+  const usesHourlyProfileFormula = activeProfile.key === "hourly" && sourceResolution.mode === "profile";
+  const formulaCandidate = usesHourlyProfileFormula ? formulaFromProfile : sourceResolution.formula;
+  const isHourlySellingFormula = activeProfile.key === "hourly"
+    && formulaCandidate.replace(/\s+/g, "") === formulaFromProfile.replace(/\s+/g, "");
+  if (usesHourlyProfileFormula) {
+    sourceResolution.formula = formulaFromProfile;
+    sourceResolution.source = "profile";
+  }
   const shouldEvaluateFormula = Boolean(formulaCandidate) && !baseDetails.blankCoroplastMode;
   const formulaToUse = shouldEvaluateFormula ? formulaCandidate : "";
-  const formulaOutputMeaningResolution = resolveFormulaOutputMeaning({
+  const formulaOutputMeaningResolution = isHourlySellingFormula
+    ? { normalized: "final_price" as const, source: "hourly.profile", rawValue: "final_price" }
+    : resolveFormulaOutputMeaning({
     source: sourceResolution.source,
     treeJson: input.treeJson,
     product: input.product,
@@ -4161,6 +4180,7 @@ function calculateFormulaAwareBasePrice(input: {
   const formulaPricingMatrixVariables = activeProfile.kind === "qty_only"
     ? Object.fromEntries(Object.entries(input.pricingMatrixVariables ?? {}).filter(([key]) => ![
       "base_price", "p", "price", "basePricePerSqft", "pricePerSqft", "unitPrice",
+      ...(activeProfile.key === "hourly" ? ["hourly_rate"] : []),
     ].includes(key)))
     : input.pricingMatrixVariables;
 
@@ -4221,6 +4241,7 @@ function calculateFormulaAwareBasePrice(input: {
   }
 
   const usePbv2BaseForPerPieceMatrix =
+    !isHourlySellingFormula &&
     sourceResolution.source === "profile" &&
     baseDetails.perPieceCents > 0 &&
     baseDetails.perSqftCents === 0 &&
@@ -4303,11 +4324,11 @@ function calculateFormulaAwareBasePrice(input: {
   formulaDebug.steps = formulaEvaluation.steps;
   formulaDebug.lastCeilInput = formulaEvaluation.lastCeilInput;
   formulaDebug.lastCeilResult = formulaEvaluation.lastCeilResult;
-  formulaDebug.baseRateUsed = formulaEvaluation.baseRateUsed;
+  formulaDebug.baseRateUsed = isHourlySellingFormula ? null : formulaEvaluation.baseRateUsed;
   formulaDebug.formulaOutputMeaning = formulaEvaluation.formulaOutputMeaning;
   formulaDebug.formulaResultType = formulaEvaluation.formulaResultType;
-  formulaDebug.quantityBasisUsed = formulaEvaluation.quantityBasisUsed;
-  formulaDebug.selectedRate = formulaEvaluation.selectedRate;
+  formulaDebug.quantityBasisUsed = isHourlySellingFormula ? "hours" : formulaEvaluation.quantityBasisUsed;
+  formulaDebug.selectedRate = isHourlySellingFormula ? formulaVariables?.hourly_rate ?? null : formulaEvaluation.selectedRate;
   formulaDebug.likelyMisconfiguredFormula = formulaEvaluation.likelyMisconfiguredFormula;
   formulaDebug.errors = [
     ...(formulaDebug.errors ?? []),

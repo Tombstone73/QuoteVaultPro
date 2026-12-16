@@ -339,6 +339,7 @@ interface PricingValidationPanelProps {
   productPrimaryMaterialId?: string | null;
   materialNamesById?: Record<string, string>;
   onRollPricingPreviewChange?: (preview: RollPricingPreview | null) => void;
+  pricingInputError?: string | null;
   findings: Finding[];
 }
 
@@ -588,7 +589,7 @@ function PreviewErrorBanner({
   );
 }
 
-export function PricingValidationPanel({ treeJson, pricingV2Override, pricingFormulaOverride, manualFormulaText, pricingFormulaId, formulaSourceMode = "profile", pricingProfileKey, pricingProfileConfig, pricingMode = "basic", measurementMode, allowZeroPrice = false, productPrimaryMaterialId, materialNamesById, onRollPricingPreviewChange, findings }: PricingValidationPanelProps) {
+export function PricingValidationPanel({ treeJson, pricingV2Override, pricingFormulaOverride, manualFormulaText, pricingFormulaId, formulaSourceMode = "profile", pricingProfileKey, pricingProfileConfig, pricingMode = "basic", measurementMode, allowZeroPrice = false, productPrimaryMaterialId, materialNamesById, onRollPricingPreviewChange, pricingInputError, findings }: PricingValidationPanelProps) {
   const currencyFormatter = useMemo(
     () =>
       new Intl.NumberFormat("en-US", {
@@ -1094,8 +1095,8 @@ export function PricingValidationPanel({ treeJson, pricingV2Override, pricingFor
       return;
     }
 
-    if (hasInputErrors) {
-      // Numeric inputs are guarded client-side: skip the API call entirely.
+    if (hasInputErrors || pricingInputError) {
+      // Invalid inputs are guarded client-side: skip the API call entirely.
       // The expandable error banner is derived from `numericInputError`.
       setLoading(false);
       setResult(null);
@@ -1162,7 +1163,7 @@ export function PricingValidationPanel({ treeJson, pricingV2Override, pricingFor
       controller.abort();
       window.clearTimeout(timeout);
     };
-  }, [hasInputErrors, requestSignature]);
+  }, [hasInputErrors, pricingInputError, requestSignature]);
 
   return (
     <aside data-testid="pricing-validation-panel" className="h-auto w-full min-w-0 max-w-full overflow-visible bg-card">
@@ -1232,7 +1233,9 @@ export function PricingValidationPanel({ treeJson, pricingV2Override, pricingFor
 
             <div className="rounded-md border border-slate-700 bg-slate-800/50 p-3 space-y-2 min-w-0 max-w-full overflow-hidden">
               <div className="text-xs text-slate-400 uppercase tracking-wide">Output</div>
-              {loading ? (
+              {pricingInputError ? (
+                <div className="text-sm text-red-300">{pricingInputError}</div>
+              ) : loading ? (
                 <div className="text-sm text-slate-300">Calculating…</div>
               ) : activePreviewError ? (
                 <PreviewErrorBanner

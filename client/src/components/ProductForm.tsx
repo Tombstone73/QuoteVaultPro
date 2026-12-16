@@ -85,6 +85,7 @@ export const ProductForm = ({
   formId,
   onPbv2StateChange,
   treeMeta,
+  configuredHourlyRate,
   onUpdateTreeMeta,
   pricingV2,
   onUpdatePricingV2Base,
@@ -111,6 +112,7 @@ export const ProductForm = ({
   onSave: any;
   formId?: string;
   onPbv2StateChange?: (state: { treeJson: unknown; hasChanges: boolean; draftId: string | null }) => void;
+  configuredHourlyRate: number | null;
   treeMeta?: {
     shippingConfig?: ShippingConfig;
     productImages?: any[];
@@ -560,6 +562,7 @@ export const ProductForm = ({
           pricingFormulas={pricingFormulas}
           pricingProfileKey={addPricingProfileKey}
           treeMeta={treeMeta}
+          configuredHourlyRate={configuredHourlyRate}
           onUpdateTreeMeta={onUpdateTreeMeta}
           pricingEngine={pricingEngine}
           onPricingEngineChange={onPricingEngineChange}
@@ -892,6 +895,7 @@ function PricingEngineRadioSection({
   pricingFormulas,
   pricingProfileKey,
   treeMeta,
+  configuredHourlyRate,
   onUpdateTreeMeta,
   pricingEngine,
   onPricingEngineChange,
@@ -905,6 +909,7 @@ function PricingEngineRadioSection({
   form: any;
   pricingFormulas: any;
   pricingProfileKey: string;
+  configuredHourlyRate: number | null;
   treeMeta?: {
     formulaVariables?: Record<string, number>;
     pricingFormulaVariables?: Record<string, number>;
@@ -969,10 +974,9 @@ function PricingEngineRadioSection({
   const flatFeeValueRaw = currentFormulaVariables.flatFee ?? treeMeta?.formulaVariables?.flatFee ?? treeMeta?.pricingFormulaVariables?.flatFee;
   const flatFeeInputValue = flatFeeValueRaw === undefined || flatFeeValueRaw === null ? "" : String(flatFeeValueRaw);
   const hasFlatFeeValue = flatFeeInputValue !== "" && Number.isFinite(Number(flatFeeInputValue));
-  const hourlyRateValueRaw = currentFormulaVariables.hourly_rate ?? treeMeta?.formulaVariables?.hourly_rate ?? treeMeta?.pricingFormulaVariables?.hourly_rate;
-  const hourlyRateInputValue = form.watch("hourlyRateInput") ?? (hourlyRateValueRaw == null ? "" : String(hourlyRateValueRaw));
+  const hourlyRateInputValue = form.watch("hourlyRateInput") ?? (configuredHourlyRate === null ? "" : String(configuredHourlyRate));
   const hourlyRateError = form.formState.errors.hourlyRateInput?.message;
-  const hasHourlyRateValue = hourlyRateInputValue !== "" && Number.isFinite(Number(hourlyRateInputValue));
+  const hasHourlyRateValue = parseHourlyRate(hourlyRateInputValue) !== null;
   const activeRollFormulaVariables = mergeRollPricingFormulaVariables({
     treeFormulaVariables: treeMeta?.formulaVariables,
     treePricingFormulaVariables: treeMeta?.pricingFormulaVariables,
@@ -1539,7 +1543,7 @@ function PricingEngineRadioSection({
                               const rate = parseHourlyRate(raw);
                               if (rate !== null) updatePricingFormulaVariable("hourly_rate", rate, true, false);
                             }}
-                            className="h-8" placeholder="60.00" />
+                            className="h-8" placeholder="Enter hourly rate" />
                         </FormControl>
                         <FormMessage />
                       </FormItem>

@@ -51,6 +51,7 @@ import {
 import { ProductActiveStatusHeaderControl } from "@/components/products/ProductActiveStatusHeaderControl";
 import { completeDeferredProductLifecycle, isolateProductEditorLifecycleChange } from "@/lib/productEditorLifecycleSave";
 import { parseHourlyRate, submitLiveProductSave } from "@/lib/productEditorLiveSave";
+import { readConfiguredHourlyRate } from "@shared/hourlyServicePricing";
 
 interface ProductFormData extends Omit<InsertProduct, 'optionsJson'> {
   pricingProfileKey: string;
@@ -1098,7 +1099,25 @@ const ProductEditorPage = () => {
     },
   });
 
+  const hourlyProfileConfig = form.watch("pricingProfileConfig");
+  const hourlyInput = form.watch("hourlyRateInput");
+  const pricingProfile = form.watch("pricingProfileKey");
+  // A detached draft can supply options for its preview, but it cannot supply
+  // the live hourly rate on an older Product with no published PBV2 version.
+  const hourlyRateMeta = product?.isActive && !requestedDraftTreeVersionId && !product.pbv2ActiveTreeVersionId
+    ? product.optionTreeJson?.meta
+    : treeMeta;
+  const configuredHourlyRate = readConfiguredHourlyRate(hourlyProfileConfig, hourlyRateMeta);
+  const hourlyInputError = pricingProfile === "hourly" &&
+    (hourlyInput === undefined ? configuredHourlyRate === null : parseHourlyRate(hourlyInput) === null)
+    ? "Enter a valid Hourly Rate to calculate this service."
+    : null;
+
   const handleSave = (data: ProductFormData, asDraft = Boolean(product?.isActive && requestedDraftTreeVersionId)) => {
+    if (!asDraft && hourlyInputError) {
+      form.setError("hourlyRateInput", { type: "validate", message: hourlyInputError }, { shouldFocus: true });
+      return;
+    }
     const pendingRepairs = pbv2TreeProviderRef.current?.getPendingRepairs() ?? [];
     if (pendingRepairs.length) {
       toast({
@@ -1385,6 +1404,7 @@ const ProductEditorPage = () => {
               onSave={(data: ProductFormData) => handleSave(data)}
               formId="product-editor-form"
               treeMeta={treeMeta}
+              configuredHourlyRate={configuredHourlyRate}
               onUpdateTreeMeta={(updates: Record<string, unknown>) => pbv2TreeProviderRef.current?.updateTreeMeta(updates)}
               pricingV2={treeMeta.pricingV2}
               onUpdatePricingV2Base={(base) => pbv2TreeProviderRef.current?.updateTreeMeta({ pricingV2: { ...(treeMeta.pricingV2 || {}), base } })}
@@ -1496,7 +1516,8 @@ const ProductEditorPage = () => {
             pricingFormulaId={previewPricingFormulaId || null}
             formulaSourceMode={formulaSourceMode}
             pricingProfileKey={form.watch("pricingProfileKey") || null}
-            pricingProfileConfig={form.watch("pricingProfileConfig") || null}
+            pricingProfileConfig={hourlyProfileConfig || null}
+            pricingInputError={hourlyInputError}
             pricingMode={pbv2PricingMode}
             measurementMode={form.watch("measurementMode") || "dimensions_required"}
             allowZeroPrice={form.watch("allowZeroPrice") === true}
