@@ -157,23 +157,50 @@ test.each([{ QueryResponse: {} }, { QueryResponse: { Invoice: [], maxResults: 0 
 );
 
 (process.env.QB_PREVIEW_BROWSER_VALIDATION === '1' ? test : test.skip)(
-  'renders preview failure, empty, linked-only and eligible pages in Chromium', async () => {
+  'scans the Titan fixture through Settings in Chromium without skipping or repeating candidates', async () => {
+    const titan = source.slice(0, 307).map(invoice => ({ ...invoice, Balance: 20 }));
+    const candidateIds = new Set([...titan.slice(240, 275), ...titan.slice(301)].map(invoice => invoice.Id));
+    const addedLinks = titan.filter(invoice => !candidateIds.has(invoice.Id) && !linkedIds.includes(invoice.Id));
+    await db.insert(invoices).values(addedLinks.map((invoice, index) => ({
+      organizationId: org, createdByUserId: user, customerId: customer, invoiceNumber: 1000 + index,
+      qbInvoiceId: invoice.Id,
+    })));
     await db.insert(invoices).values({
-      organizationId: org, createdByUserId: user, customerId: customer, invoiceNumber: 600,
-      qbInvoiceId: '52', balanceDue: '0.00', importSource: 'quickbooks',
+      organizationId: org, createdByUserId: user, customerId: customer, invoiceNumber: 1600,
+      qbInvoiceId: '250', externalAccountingId: '250', qbDocNumber: '0250',
+      status: 'billed', issueDate: new Date('2026-12-01'), balanceDue: '0.00',
+      total: '20.00', tax: '0.00', amountPaid: '0.00', importSource: 'quickbooks',
       historicalArState: 'historical_review_required',
     });
+    const starts: number[] = [];
     const provider = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected provider request'));
-    provider
-      .mockImplementationOnce(async () => Response.json({ Fault: { Error: [{ code: '500' }] } }))
-      .mockImplementationOnce(async () => Response.json({ QueryResponse: {} }))
-      .mockImplementationOnce(async () => Response.json({ QueryResponse: { Invoice: positive.slice(0, 51) } }))
-      .mockImplementationOnce(async (_url, init) => {
+    function batch(corpus: typeof titan, start: number, delayMs = 0) {
+      provider.mockImplementationOnce(async (url, init) => {
         expect(init?.method).toBe('GET');
-        expect(new URL(String(_url)).searchParams.get('query')).toContain('STARTPOSITION 51');
-        return Response.json({ QueryResponse: { Invoice: positive.slice(50, 52) } });
-      })
-      .mockImplementationOnce(async () => Response.json({ QueryResponse: { Invoice: positive.slice(0, 50) } }));
+        const providerUrl = new URL(String(url));
+        expect(providerUrl.pathname).toBe('/v3/company/' + companyId + '/query');
+        expect(providerUrl.searchParams.get('query')).toBe(
+          'SELECT * FROM Invoice WHERE Balance > \'0\' ORDERBY TxnDate DESC, DocNumber ASC STARTPOSITION '
+            + start + ' MAXRESULTS 101',
+        );
+        starts.push(start);
+        if (delayMs) await new Promise(resolve => setTimeout(resolve, delayMs));
+        return Response.json({ QueryResponse: { Invoice: corpus.slice(start - 1, start + 100) } });
+      });
+    }
+    for (const start of [1, 101, 201, 301]) batch(titan, start, start === 101 ? 800 : 0);
+    for (const start of [1, 101, 201, 301]) batch(titan, start);
+    const exact = [...titan.slice(0, 200), ...titan.slice(240, 265)];
+    for (const start of [1, 101, 201]) batch(exact, start);
+    batch(titan.slice(0, 200), 1);
+    batch(titan.slice(0, 200), 101);
+    batch([], 1);
+    batch([...titan.slice(0, 99), titan[240], ...titan.slice(241)], 1);
+    provider.mockImplementationOnce(async url => {
+      expect(new URL(String(url)).searchParams.get('query')).toContain('STARTPOSITION 101');
+      starts.push(101);
+      return Response.json({ Fault: { Error: [{ code: '500' }] } });
+    });
     const listener = app.listen(0, '127.0.0.1');
     try {
       await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
@@ -190,8 +217,10 @@ test.each([{ QueryResponse: {} }, { QueryResponse: { Invoice: [], maxResults: 0 
         child.once('exit', code => code === 0 ? resolve() : reject(new Error(log)));
       });
       console.info(log.trim());
-      expect(provider).toHaveBeenCalledTimes(5);
-      expect(await db.select({ id: invoices.id }).from(invoices).where(eq(invoices.organizationId, org))).toHaveLength(linkedIds.length + 1);
+      expect(starts).toEqual([1, 101, 201, 301, 1, 101, 201, 301, 1, 101, 201, 1, 101, 1, 1, 101]);
+      expect(provider).toHaveBeenCalledTimes(16);
+      expect(await db.select({ id: invoices.id }).from(invoices).where(eq(invoices.organizationId, org)))
+        .toHaveLength(linkedIds.length + addedLinks.length + 1);
     } finally {
       provider.mockRestore();
       await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));

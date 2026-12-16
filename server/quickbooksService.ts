@@ -9,7 +9,7 @@ import { withOperationalEventScope } from './services/operationalDependencyEvent
 import { stageInvoiceTimestampChange, stageInvoiceTransition } from './services/invoiceOperationalDependencies';
 import { oauthConnections, accountingSyncJobs, auditLogs, customers, customerContacts, customerContactLinks, customerPaymentBatches, customerAccountCreditApplications, invoices, orders, payments, invoiceLineItems, type OAuthConnection } from '../shared/schema';
 import { getBillableBundleRoots } from './services/lineItemBundles';
-import { eq, and, asc, desc, or, isNull, isNotNull, sql } from 'drizzle-orm';
+import { eq, and, asc, desc, or, isNull, isNotNull, inArray, sql } from 'drizzle-orm';
 import type { Customer } from '../shared/schema';
 import { getInvoiceQuickBooksApprovalEligibility, isInvoiceApprovedForAccounting } from './lib/invoiceAccountingApproval';
 import { resolveHistoricalArState } from '../shared/historicalArAuthority';
@@ -3439,18 +3439,21 @@ async function buildQBInvoicePreviewRows(
 ): Promise<QBInvoicePreviewRow[]> {
   console.log(`[QB Preview Invoices] Building ${qbInvoices.length} QuickBooks invoice preview rows`);
 
-  // All QB-linked local customers for this org
+  if (qbInvoices.length === 0) return [];
+  const customerIds = qbInvoices.flatMap(invoice => typeof invoice.CustomerRef?.value === 'string' ? [invoice.CustomerRef.value] : []);
+  const invoiceIds = qbInvoices.flatMap(invoice => invoice.Id == null ? [] : [String(invoice.Id)]);
+
+  // Limit link lookups to the current source batch.
   const localCustomers = await db
     .select({ id: customers.id, companyName: customers.companyName, externalAccountingId: customers.externalAccountingId })
     .from(customers)
     .where(and(
       eq(customers.organizationId, organizationId),
-      isNotNull(customers.externalAccountingId),
+      inArray(customers.externalAccountingId, customerIds),
     ));
 
   const customerByQBId = new Map(localCustomers.map(c => [c.externalAccountingId!, c]));
 
-  // All QB-linked local invoices for this org
   const localInvoices = await db
     .select({
       id: invoices.id, externalAccountingId: invoices.externalAccountingId, qbInvoiceId: invoices.qbInvoiceId,
@@ -3461,8 +3464,8 @@ async function buildQBInvoicePreviewRows(
     .where(and(
       eq(invoices.organizationId, organizationId),
       or(
-        isNotNull(invoices.externalAccountingId),
-        isNotNull(invoices.qbInvoiceId),
+        inArray(invoices.externalAccountingId, invoiceIds),
+        inArray(invoices.qbInvoiceId, invoiceIds),
       ),
     ));
 
@@ -3573,6 +3576,8 @@ export type QBInvoicePreviewPage = {
   sourceRowsOnPage: number;
   alreadyImportedExcludedOnPage: number;
   hasNextPage: boolean;
+  nextSourceCursor?: string | null;
+  notReadyExcludedOnPage?: number;
 };
 
 const qbInvoiceQueryResponse = z.object({
@@ -3587,10 +3592,9 @@ const qbInvoiceQueryResponse = z.object({
 });
 
 /**
- * Fetch one operator-sized page of the QB invoice corpus.  The scope filters
- * are pushed to QuickBooks so the normal Open A/R workflow never downloads the
- * complete historical archive.  Local source-ID matching is set based, scoped
- * to the organization, and applied before rows are returned to the browser.
+ * Preserve numbered source pages for existing callers. The Open A/R workstation
+ * can request bounded source batches and assemble pages of eligible invoices.
+ * Each request still uses the normal authorized QuickBooks connection.
  */
 export async function fetchQBInvoicePreviewPage(input: {
   organizationId: string;
@@ -3598,6 +3602,7 @@ export async function fetchQBInvoicePreviewPage(input: {
   page: number;
   pageSize: number;
   includeReferenceDebug?: boolean;
+  sourceCursor?: string;
 }): Promise<QBInvoicePreviewPage> {
   const page = Math.max(1, Math.floor(input.page));
   const pageSize = Math.max(1, Math.min(200, Math.floor(input.pageSize)));
@@ -3606,9 +3611,20 @@ export async function fetchQBInvoicePreviewPage(input: {
     : input.scope === 'historical'
     ? " WHERE Balance <= '0'"
     : '';
-  const startPosition = ((page - 1) * pageSize) + 1;
-  const query = `SELECT * FROM Invoice${whereClause} ORDERBY TxnDate DESC, DocNumber ASC STARTPOSITION ${startPosition} MAXRESULTS ${pageSize + 1}`;
-  const response = await makeQBRequest('GET', `/query?query=${encodeURIComponent(query)}`, undefined, input.organizationId);
+  const isScan = input.sourceCursor !== undefined;
+  const batchSize = isScan ? 100 : pageSize;
+  const startPosition = isScan
+    ? input.sourceCursor === 'start' ? 1 : Number(input.sourceCursor?.split('.')[0])
+    : ((page - 1) * pageSize) + 1;
+  const connection = isScan ? await getActiveConnection(input.organizationId) : undefined;
+  const cursorFor = (position: number) =>
+    `${position}.${fingerprint([input.organizationId, connection?.id, connection?.companyId, position])}`;
+  if (isScan && (input.scope !== 'open_ar' || !connection || !Number.isSafeInteger(startPosition) || startPosition < 1
+    || (input.sourceCursor !== 'start' && input.sourceCursor !== cursorFor(startPosition)))) {
+    throw new Error('The Open A/R scan no longer matches this QuickBooks connection. Start a new preview.');
+  }
+  const query = `SELECT * FROM Invoice${whereClause} ORDERBY TxnDate DESC, DocNumber ASC STARTPOSITION ${startPosition} MAXRESULTS ${batchSize + 1}`;
+  const response = await makeQBRequest('GET', `/query?query=${encodeURIComponent(query)}`, undefined, input.organizationId, connection?.companyId);
   // Intuit may return a Fault with HTTP 200. An empty QueryResponse is valid.
   const parsed = qbInvoiceQueryResponse.safeParse(response);
   if (!parsed.success || (!parsed.data.QueryResponse.Invoice && parsed.data.QueryResponse.maxResults)) {
@@ -3619,9 +3635,11 @@ export async function fetchQBInvoicePreviewPage(input: {
   }
   const qbInvoices = parsed.data.QueryResponse.Invoice ?? [];
   // Only the requested rows enter local matching. The lookahead belongs to the next page.
-  const sourcePage = qbInvoices.slice(0, pageSize);
+  const sourcePage = qbInvoices.slice(0, batchSize);
   const allRows = await buildQBInvoicePreviewRows(input.organizationId, sourcePage, input.includeReferenceDebug === true);
-  const rows = allRows.filter(row => !row.alreadyImported || (input.scope === 'open_ar' && row.stagedForArReview));
+  const candidates = allRows.filter(row => !row.alreadyImported || (input.scope === 'open_ar' && row.stagedForArReview));
+  const rows = isScan ? candidates.filter(row => row.canImport) : candidates;
+  const hasNextPage = qbInvoices.length > batchSize;
 
   return {
     rows,
@@ -3629,8 +3647,12 @@ export async function fetchQBInvoicePreviewPage(input: {
     page,
     pageSize,
     sourceRowsOnPage: allRows.length,
-    alreadyImportedExcludedOnPage: allRows.length - rows.length,
-    hasNextPage: qbInvoices.length > pageSize,
+    alreadyImportedExcludedOnPage: allRows.length - candidates.length,
+    hasNextPage,
+    ...(isScan && {
+      nextSourceCursor: hasNextPage ? cursorFor(startPosition + batchSize) : null,
+      notReadyExcludedOnPage: candidates.length - rows.length,
+    }),
   };
 }
 

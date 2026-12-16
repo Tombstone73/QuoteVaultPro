@@ -671,13 +671,14 @@ export function registerQuickBooksRoutes(
    * Query params:
    *   scope=open_ar|historical|all_unsynced (defaults to open_ar)
    *   page=1..n, pageSize=25|50|100|200 (defaults to 50)
+   *   sourceCursor=start|<continuation> opts Open A/R into scanning for eligible candidates.
    *   debugReferenceFields=1  (admin/owner only, already enforced by isAdminOrOwner)
    *     When present, each preview row includes a `referenceDebug` object with
    *     custom fields, privateNote, customerMemo, and line descriptions — used
    *     to inspect where PO/reference data lives before finalising extraction rules.
    */
   app.get('/api/integrations/quickbooks/import-preview/invoices', isAuthenticated, tenantContext, isAdminOrOwner, (req:any,res)=>
-    inspection(req,res,'preview_invoices',{scope:req.query.scope,page:req.query.page===undefined?undefined:Number(req.query.page),pageSize:req.query.pageSize===undefined?undefined:Number(req.query.pageSize),debugReferenceFields:req.query.debugReferenceFields==='1'}));
+    inspection(req,res,'preview_invoices',{scope:req.query.scope,page:req.query.page===undefined?undefined:Number(req.query.page),pageSize:req.query.pageSize===undefined?undefined:Number(req.query.pageSize),debugReferenceFields:req.query.debugReferenceFields==='1',sourceCursor:req.query.sourceCursor}));
 
   /**
    * POST /api/integrations/quickbooks/import/invoices

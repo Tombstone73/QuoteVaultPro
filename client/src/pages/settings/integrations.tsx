@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { quickBooksRequest, receiptScope, useConfirmedImport } from '@/lib/quickBooksReceipt';
 import qbLogoUrl from '@/assets/integrations/qb-logo-01.png';
 import stripeLogoUrl from '@/assets/integrations/stripe-logo.png';
@@ -221,6 +221,17 @@ type QBInvoicePreviewPage = {
   sourceRowsOnPage: number;
   alreadyImportedExcludedOnPage: number;
   hasNextPage: boolean;
+  nextSourceCursor?: string | null;
+  notReadyExcludedOnPage?: number;
+};
+
+type OpenArPreviewScan = {
+  pages: QBInvoicePreviewPage[];
+  pending: QBInvoicePreviewRow[];
+  cursor: string | null;
+  sourceRows: number;
+  linkedRows: number;
+  notReadyRows: number;
 };
 
 type QBInvoiceImportResult = {
@@ -342,6 +353,9 @@ export default function SettingsIntegrations() {
   const [invoicePreviewPageNumber, setInvoicePreviewPageNumber] = useState(1);
   const [invoicePreviewPageSize, setInvoicePreviewPageSize] = useState<25 | 50 | 100 | 200>(50);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+  const [previewScanProgress, setPreviewScanProgress] = useState<number | null>(null);
+  const openArScan = useRef<OpenArPreviewScan | null>(null);
+  const previewRequest = useRef<AbortController | null>(null);
   const [selectedQBIds, setSelectedQBIds] = useState<Set<string>>(new Set());
   const [isImportingInvoices, setIsImportingInvoices] = useState(false);
   const [importReview, setImportReview] = useState<{
@@ -410,6 +424,20 @@ export default function SettingsIntegrations() {
     queryKey: ["/api/integrations/quickbooks/status"],
   });
 
+  useEffect(() => {
+    openArScan.current = null;
+    setInvoicePreview(null);
+    setInvoicePreviewPage(null);
+    setInvoicePreviewError(null);
+    setInvoicePreviewPageNumber(1);
+    setSelectedQBIds(new Set());
+    setPreviewScanProgress(null);
+    setIsLoadingPreview(false);
+    return () => {
+      previewRequest.current?.abort();
+      previewRequest.current = null;
+    };
+  }, [activeOrgId, user?.id, isAdminOrOwner, qbStatus?.companyId, qbStatus?.connected]);
   const qbAuthState = qbStatus?.authState ?? (qbStatus?.connected ? 'connected' : 'not_connected');
   const qbNeedsReauth = qbStatus?.requiresUserAction === true || qbAuthState === 'needs_reauth' || qbStatus?.state === 'needs_reauth';
   const qbConnectionState = qbStatus?.state ?? (qbNeedsReauth ? 'needs_reauth' : qbStatus?.connected ? 'connected' : 'disconnected');
@@ -693,45 +721,107 @@ export default function SettingsIntegrations() {
     return { openAr, historical, skipped, excluded, importable: openAr + historical };
   }, [invoicePreview, selectedQBIds, invoiceOverrides]);
 
-  const handlePreviewInvoices = async (options?: { scope?: QBInvoicePreviewScope; page?: number; pageSize?: 25 | 50 | 100 | 200 }) => {
-    const scope = options?.scope ?? invoicePreviewScope;
-    const page = options?.page ?? invoicePreviewPageNumber;
-    const pageSize = options?.pageSize ?? invoicePreviewPageSize;
+  const handlePreviewInvoices = async (options: {
+    scope?: QBInvoicePreviewScope;
+    page?: number;
+    pageSize?: 25 | 50 | 100 | 200;
+    resume?: boolean;
+  }) => {
+    if (previewRequest.current) return;
+    const scope = options.scope ?? invoicePreviewScope;
+    const page = options.page ?? 1;
+    const pageSize = options.pageSize ?? invoicePreviewPageSize;
+    const controller = new AbortController();
+    previewRequest.current = controller;
     setIsLoadingPreview(true);
+    setPreviewScanProgress(scope === 'open_ar' ? 0 : null);
     setInvoicePreviewError(null);
     setInvoicePreview(null);
     setInvoicePreviewPage(null);
     setSelectedQBIds(new Set());
     setExpandedDebugIds(new Set());
     setInvoiceOverrides({});
-    try {
+    if (!options.resume) openArScan.current = null;
+
+    async function fetchBatch(sourceCursor?: string): Promise<QBInvoicePreviewPage> {
       const params = new URLSearchParams({ scope, page: String(page), pageSize: String(pageSize) });
+      if (sourceCursor) params.set('sourceCursor', sourceCursor);
       if (showReferenceDiagnostics) params.set('debugReferenceFields', '1');
       const url = `/api/integrations/quickbooks/import-preview/invoices?${params.toString()}`;
-      const response = await quickBooksRequest(url, { credentials: 'include' });
+      const response = await quickBooksRequest(url, { credentials: 'include', signal: controller.signal });
       const data = await response.json().catch(() => ({}));
       if (!response.ok || data?.success !== true) {
         throw new Error(typeof data?.error === 'string' ? data.error : 'Try the preview again.');
       }
       const preview: QBInvoicePreviewPage | undefined = data.data;
+      const notReady = preview?.notReadyExcludedOnPage ?? 0;
       if (!preview || preview.scope !== scope || preview.page !== page || preview.pageSize !== pageSize
         || !Array.isArray(preview.rows) || preview.rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))
-        || !Number.isSafeInteger(preview.sourceRowsOnPage) || preview.sourceRowsOnPage > pageSize
+        || !Number.isSafeInteger(preview.sourceRowsOnPage) || preview.sourceRowsOnPage > (sourceCursor ? 100 : pageSize)
         || !Number.isSafeInteger(preview.alreadyImportedExcludedOnPage) || preview.alreadyImportedExcludedOnPage < 0
-        || preview.rows.length + preview.alreadyImportedExcludedOnPage !== preview.sourceRowsOnPage
-        || typeof preview.hasNextPage !== 'boolean') {
+        || !Number.isSafeInteger(notReady) || notReady < 0
+        || preview.rows.length + preview.alreadyImportedExcludedOnPage + notReady !== preview.sourceRowsOnPage
+        || typeof preview.hasNextPage !== 'boolean'
+        || (sourceCursor && (preview.hasNextPage
+          ? typeof preview.nextSourceCursor !== 'string' || preview.nextSourceCursor === sourceCursor || preview.sourceRowsOnPage !== 100
+          : preview.nextSourceCursor !== null))) {
         throw new Error('PH received an incomplete invoice preview. Try the preview again.');
       }
+      return preview;
+    }
+
+    async function readOpenArPage(): Promise<QBInvoicePreviewPage> {
+      const previous = openArScan.current;
+      if (previous?.pages[page - 1]) return previous.pages[page - 1];
+      const scan: OpenArPreviewScan = previous
+        ? { ...previous, pending: [...previous.pending] }
+        : { pages: [], pending: [], cursor: 'start', sourceRows: 0, linkedRows: 0, notReadyRows: 0 };
+      const seen = new Set([...scan.pages.flatMap(item => item.rows), ...scan.pending].map(row => row.qbInvoiceId));
+      setPreviewScanProgress(scan.sourceRows);
+
+      // Keep one eligible lookahead and the unused candidates from the last source batch.
+      // Next consumes that buffer before requesting more rows.
+      while (scan.pending.length <= pageSize && scan.cursor !== null) {
+        const batch = await fetchBatch(scan.cursor);
+        if (controller.signal.aborted) throw new DOMException('Preview cancelled', 'AbortError');
+        for (const row of batch.rows) {
+          if (seen.has(row.qbInvoiceId)) throw new Error('QuickBooks invoice results shifted during the scan. Start a new preview.');
+          seen.add(row.qbInvoiceId);
+          scan.pending.push(row);
+        }
+        scan.cursor = batch.nextSourceCursor ?? null;
+        scan.sourceRows += batch.sourceRowsOnPage;
+        scan.linkedRows += batch.alreadyImportedExcludedOnPage;
+        scan.notReadyRows += batch.notReadyExcludedOnPage ?? 0;
+        setPreviewScanProgress(scan.sourceRows);
+      }
+      const preview = {
+        rows: scan.pending.splice(0, pageSize), scope, page, pageSize,
+        hasNextPage: scan.pending.length > 0,
+        sourceRowsOnPage: scan.sourceRows,
+        alreadyImportedExcludedOnPage: scan.linkedRows,
+        notReadyExcludedOnPage: scan.notReadyRows,
+      };
+      openArScan.current = { ...scan, pages: [...scan.pages, preview] };
+      return preview;
+    }
+
+    try {
+      const preview = await (scope === 'open_ar' ? readOpenArPage() : fetchBatch());
+      if (controller.signal.aborted) return;
       setInvoicePreview(preview.rows);
       setInvoicePreviewPage(preview);
       setInvoicePreviewScope(scope);
       setInvoicePreviewPageNumber(page);
       setInvoicePreviewPageSize(pageSize);
-      setInvoiceOverrides({});
     } catch (error) {
-      setInvoicePreviewError(error instanceof Error ? error.message : 'Try the preview again.');
+      if (!controller.signal.aborted) setInvoicePreviewError(error instanceof Error ? error.message : 'Try the preview again.');
     } finally {
-      setIsLoadingPreview(false);
+      if (previewRequest.current === controller) {
+        previewRequest.current = null;
+        setPreviewScanProgress(null);
+        setIsLoadingPreview(false);
+      }
     }
   };
 
@@ -1135,10 +1225,14 @@ export default function SettingsIntegrations() {
                     <input
                       type="checkbox"
                       checked={showReferenceDiagnostics}
+                      disabled={isLoadingPreview || isImportingInvoices}
                       onChange={e => {
                         setShowReferenceDiagnostics(e.target.checked);
-                        // Clear existing preview so next fetch uses the new setting
+                        // Clear the cached rows so the next preview uses the new setting.
+                        openArScan.current = null;
                         setInvoicePreview(null);
+                        setInvoicePreviewPage(null);
+                        setSelectedQBIds(new Set());
                         setExpandedDebugIds(new Set());
                         setInvoiceOverrides({});
                       }}
@@ -1171,6 +1265,7 @@ export default function SettingsIntegrations() {
                       </div>
                       <Select
                         value={String(invoicePreviewPageSize)}
+                        disabled={isLoadingPreview || isImportingInvoices}
                         onValueChange={(value) => {
                           const pageSize = Number(value) as 25 | 50 | 100 | 200;
                           if (invoicePreview) void handlePreviewInvoices({ page: 1, pageSize });
@@ -1206,6 +1301,11 @@ export default function SettingsIntegrations() {
                   </div>
                 </div>
 
+                {previewScanProgress !== null && (
+                  <p role="status" className="mt-3 text-sm">
+                    Checking QuickBooks for invoices that need import or A/R posting. {previewScanProgress} source invoices checked.
+                  </p>
+                )}
                 {invoicePreviewError && (
                   <p role="alert" className="mt-3 text-sm text-destructive">
                     PH could not retrieve the invoice preview. {invoicePreviewError}
@@ -1239,7 +1339,8 @@ export default function SettingsIntegrations() {
                             {invoicePreviewScope === 'open_ar' ? 'Open A/R' : invoicePreviewScope === 'historical' ? 'Historical' : 'All unsynced'} — page {invoicePreviewPage?.page ?? 1}
                           </p>
                           <p className="text-xs text-muted-foreground">
-                            {invoicePreview.length} candidate{invoicePreview.length === 1 ? '' : 's'} on this page · {invoicePreviewPage?.alreadyImportedExcludedOnPage ?? 0} already linked and excluded
+                            {invoicePreview.length} candidate{invoicePreview.length === 1 ? '' : 's'} on this page
+                            {invoicePreviewScope !== 'open_ar' && ` · ${invoicePreviewPage?.alreadyImportedExcludedOnPage ?? 0} already linked and excluded`}
                           </p>
                           {invoicePreviewPage?.sourceRowsOnPage === 0 && (
                             <p role="status" className="mt-1 text-sm">
@@ -1248,7 +1349,23 @@ export default function SettingsIntegrations() {
                                 : 'QuickBooks returned no invoices for this preview.'}
                             </p>
                           )}
-                          {invoicePreviewPage && invoicePreviewPage.sourceRowsOnPage > 0
+                          {invoicePreviewScope === 'open_ar' && invoicePreviewPage && (
+                            <>
+                              {invoicePreview.length === 0 && invoicePreviewPage.sourceRowsOnPage > 0 && (
+                                <p role="status" className="mt-1 text-sm">
+                                  No invoices available to import.
+                                  {invoicePreviewPage.alreadyImportedExcludedOnPage === invoicePreviewPage.sourceRowsOnPage
+                                    && ' All of the open QuickBooks invoices are already linked.'}
+                                </p>
+                              )}
+                              {Boolean(invoicePreviewPage.notReadyExcludedOnPage) && (
+                                <p className="mt-1 text-xs text-muted-foreground">
+                                  {invoicePreviewPage.notReadyExcludedOnPage} checked invoices need a matching customer or source correction. Check the customer import and QuickBooks invoice details.
+                                </p>
+                              )}
+                            </>
+                          )}
+                          {invoicePreviewScope !== 'open_ar' && invoicePreviewPage && invoicePreviewPage.sourceRowsOnPage > 0
                             && invoicePreviewPage.alreadyImportedExcludedOnPage === invoicePreviewPage.sourceRowsOnPage && (
                             <p role="status" className="mt-1 text-sm">
                               {invoicePreviewPage.sourceRowsOnPage === 1
@@ -1308,7 +1425,7 @@ export default function SettingsIntegrations() {
                           variant="ghost"
                           className="text-xs"
                           disabled={invoicePreviewPageNumber <= 1 || isLoadingPreview || isImportingInvoices}
-                          onClick={() => handlePreviewInvoices({ page: invoicePreviewPageNumber - 1 })}
+                          onClick={() => handlePreviewInvoices({ page: invoicePreviewPageNumber - 1, resume: true })}
                         >
                           Previous page
                         </Button>
@@ -1317,7 +1434,7 @@ export default function SettingsIntegrations() {
                           variant="ghost"
                           className="text-xs"
                           disabled={!invoicePreviewPage?.hasNextPage || isLoadingPreview || isImportingInvoices}
-                          onClick={() => handlePreviewInvoices({ page: invoicePreviewPageNumber + 1 })}
+                          onClick={() => handlePreviewInvoices({ page: invoicePreviewPageNumber + 1, resume: true })}
                         >
                           Next page
                         </Button>
