@@ -99,8 +99,8 @@ export function getQuickBooksCompanyId(
 }
 
 type CustomerIdentityTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
-type QuickBooksInvoiceCustomerMatch =
-  | { id: string; name: string }
+export type QuickBooksInvoiceCustomerMatch =
+  | { id: string; name: string; archivedCustomerIds: string[]; usesRetiredId: boolean }
   | { reason: string };
 
 export async function resolveQuickBooksInvoiceCustomers(input: {
@@ -113,6 +113,37 @@ export async function resolveQuickBooksInvoiceCustomers(input: {
   const { organizationId, companyId, sourceCustomerIds, tx, lock } = input;
   const matches = new Map<string, QuickBooksInvoiceCustomerMatch>();
   if (!sourceCustomerIds.length) return matches;
+
+  const mergeQuery = tx.select({ archivedId: auditLogs.entityId, values: auditLogs.newValues })
+    .from(auditLogs).where(and(
+      eq(auditLogs.organizationId, organizationId),
+      eq(auditLogs.entityType, "customer"),
+      eq(auditLogs.actionType, "customer_merged"),
+      sql`(${auditLogs.newValues}->'quickBooksResolution'->'retiredQuickBooksCustomerIds')
+        ?| array[${sql.join(sourceCustomerIds.map(id => sql`${id}`), sql`, `)}]::text[]`,
+    )).orderBy(auditLogs.id);
+  const auditedAliases = (await (lock ? mergeQuery.for("share") : mergeQuery)).flatMap(row => {
+    const data = row.values as {
+      survivorCustomerId?: string;
+      mergeOperationId?: string | null;
+      quickBooksResolution?: {
+        retiredQuickBooksCustomerIds?: string[];
+        retainedQuickBooksCustomerId?: string;
+        sourceOriginalQuickBooksCustomerId?: string;
+        survivorOriginalQuickBooksCustomerId?: string;
+      };
+    } | null;
+    const qb = data?.quickBooksResolution;
+    const archivedId = row.archivedId;
+    const survivorId = data?.survivorCustomerId;
+    const retainedId = qb?.retainedQuickBooksCustomerId;
+    if (!archivedId || !survivorId || !retainedId || !Array.isArray(qb?.retiredQuickBooksCustomerIds)) return [];
+    return qb.retiredQuickBooksCustomerIds.filter(id => sourceCustomerIds.includes(id)).map(sourceId => ({
+      sourceId, archivedId, survivorId, operationId: data?.mergeOperationId ?? null, retainedId,
+      archivedAccountingId: qb.sourceOriginalQuickBooksCustomerId,
+      previousSurvivorAccountingId: qb.survivorOriginalQuickBooksCustomerId,
+    }));
+  });
 
   const identityScope = and(
     eq(externalIdentityMappings.organizationId, organizationId),
@@ -132,13 +163,16 @@ export async function resolveQuickBooksInvoiceCustomers(input: {
     status: customers.status,
     mergedIntoCustomerId: customers.mergedIntoCustomerId,
     mergedAt: customers.mergedAt,
+    mergeOperationId: customers.customerMergeOperationId,
   }).from(customers).where(and(eq(customers.organizationId, organizationId), condition)).orderBy(customers.id);
 
   // Archived records still claim the source ID. Load all claimants and their
   // merge targets within this tenant before deciding where each claim ends.
   const directClaim = inArray(customers.externalAccountingId, sourceCustomerIds);
-  const candidatesQuery = findCustomers(sourceMappings.length
-    ? or(directClaim, inArray(customers.id, sourceMappings.map(mapping => mapping.entityId)))!
+  const mappedIds = sourceMappings.map(mapping => mapping.entityId)
+    .concat(auditedAliases.flatMap(alias => [alias.archivedId, alias.survivorId]));
+  const candidatesQuery = findCustomers(mappedIds.length
+    ? or(directClaim, inArray(customers.id, mappedIds))!
     : directClaim);
   const candidates = await (lock ? candidatesQuery.for("share") : candidatesQuery);
   const customersById = new Map(candidates.map(customer => [customer.id, customer]));
@@ -175,12 +209,21 @@ export async function resolveQuickBooksInvoiceCustomers(input: {
     claimants.set(sourceId, claims);
   };
   candidates.forEach(customer => {
-    if (customer.externalAccountingId) recordClaim(customer.externalAccountingId, customer.id);
+    if (customer.externalAccountingId && sourceCustomerIds.includes(customer.externalAccountingId)) {
+      recordClaim(customer.externalAccountingId, customer.id);
+    }
   });
   sourceMappings.forEach(mapping => recordClaim(mapping.sourceRecordId, mapping.entityId));
 
+  const conflictingMapping = (customerId: string, sourceId: string) =>
+    (mappingsByCustomer.get(customerId) ?? []).some(mapping => {
+      const metadata = mapping.metadataJson as Record<string, unknown> | null;
+      const companies = [metadata?.sourceCompanyId, metadata?.companyId, metadata?.realmId].map(cleanId);
+      return mapping.sourceRecordId !== sourceId || companies.some(id => id && id !== companyId);
+    });
   const resolveClaim = (sourceId: string, customerId: string): QuickBooksInvoiceCustomerMatch => {
     const visited = new Set<string>();
+    const archivedCustomerIds: string[] = [];
     let customer = customersById.get(customerId);
     while (customer) {
       if (visited.has(customer.id)) {
@@ -189,11 +232,7 @@ export async function resolveQuickBooksInvoiceCustomers(input: {
       visited.add(customer.id);
       const mappings = mappingsByCustomer.get(customer.id) ?? [];
       const directId = cleanId(customer.externalAccountingId);
-      if ((directId && directId !== sourceId) || mappings.some(mapping => {
-        const metadata = mapping.metadataJson as Record<string, unknown> | null;
-        const companies = [metadata?.sourceCompanyId, metadata?.companyId, metadata?.realmId].map(cleanId);
-        return mapping.sourceRecordId !== sourceId || companies.some(id => id && id !== companyId);
-      })) {
+      if ((directId && directId !== sourceId) || conflictingMapping(customer.id, sourceId)) {
         return { reason: "The PH customer or its merge chain has a conflicting QuickBooks customer or company ID." };
       }
       if (!customer.mergedIntoCustomerId) {
@@ -201,31 +240,54 @@ export async function resolveQuickBooksInvoiceCustomers(input: {
           || getQuickBooksCompanyId(customer, mappings) !== sourceId) {
           return { reason: "The QuickBooks customer does not resolve to an active PH customer with the same QuickBooks ID." };
         }
-        return { id: customer.id, name: customer.companyName };
+        return { id: customer.id, name: customer.companyName, archivedCustomerIds, usesRetiredId: false };
       }
       if (!customer.mergedAt || customer.status !== "archived" || customer.isActive !== false) {
         return { reason: "The PH customer has an incomplete merge record. Review the customer link." };
       }
+      archivedCustomerIds.push(customer.id);
       customer = customersById.get(customer.mergedIntoCustomerId);
     }
     return { reason: "The PH customer mapping or merge has no surviving customer in this tenant. Review the customer link." };
   };
 
-  for (const sourceId of sourceCustomerIds) {
-    const claims = claimants.get(sourceId);
-    if (!claims) {
-      matches.set(sourceId, { reason: "Match this QuickBooks customer to PH before importing." });
-      continue;
+  const resolveAlias = (alias: typeof auditedAliases[number]): QuickBooksInvoiceCustomerMatch => {
+    const archived = customersById.get(alias.archivedId);
+    const originalIds = [alias.archivedAccountingId, alias.previousSurvivorAccountingId];
+    // Trust a retired ID only when the audit agrees with the actual archived merge edge.
+    if (!archived?.mergedAt || archived.status !== "archived" || archived.isActive !== false
+      || archived.mergedIntoCustomerId !== alias.survivorId || archived.mergeOperationId !== alias.operationId
+      || alias.sourceId === alias.retainedId || !originalIds.includes(alias.sourceId)
+      || !originalIds.includes(alias.retainedId)
+      || (archived.externalAccountingId && archived.externalAccountingId !== alias.archivedAccountingId)
+      || conflictingMapping(archived.id, alias.archivedAccountingId ?? alias.sourceId)) {
+      return { reason: "The retired QuickBooks customer ID has conflicting merge evidence. Review the customer link." };
     }
-    const resolutions = Array.from(claims, customerId => resolveClaim(sourceId, customerId));
+    const survivor = resolveClaim(alias.retainedId, alias.survivorId);
+    if ("reason" in survivor) return survivor;
+    return { ...survivor, archivedCustomerIds: [alias.archivedId, ...survivor.archivedCustomerIds], usesRetiredId: true };
+  };
+
+  for (const sourceId of sourceCustomerIds) {
+    const aliases = auditedAliases.filter(alias => alias.sourceId === sourceId);
+    const claims = Array.from(claimants.get(sourceId) ?? []);
+    const resolutions = aliases.map(resolveAlias).concat(
+      claims.filter(id => !aliases.some(alias => alias.archivedId === id)).map(id => resolveClaim(sourceId, id)),
+    );
+    const [first] = resolutions;
     const blocked = resolutions.find(match => "reason" in match);
     if (blocked) {
       matches.set(sourceId, blocked);
+    } else if (!first) {
+      matches.set(sourceId, { reason: "Match this QuickBooks customer to PH before importing." });
+    } else if ("id" in first && resolutions.every(match => "id" in match && match.id === first.id)) {
+      matches.set(sourceId, {
+        ...first,
+        archivedCustomerIds: Array.from(new Set(resolutions.flatMap(match => "id" in match ? match.archivedCustomerIds : []))),
+        usesRetiredId: aliases.length > 0,
+      });
     } else {
-      const [first] = resolutions;
-      matches.set(sourceId, "id" in first && resolutions.every(match => "id" in match && match.id === first.id)
-        ? first
-        : { reason: "More than one PH customer is linked to this QuickBooks customer." });
+      matches.set(sourceId, { reason: "More than one PH customer is linked to this QuickBooks customer." });
     }
   }
   return matches;

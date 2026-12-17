@@ -7,6 +7,9 @@ import request from 'supertest';
 import { accountingSyncJobs, customers, externalIdentityMappings, invoiceEmailDeliveryJobs, invoices, oauthConnections, organizations, productionJobs, userOrganizations, users } from '@shared/schema';
 import { db, pool } from '../db';
 import { registerQuickBooksRoutes } from '../routes/quickbooks.routes';
+import { registerMvpInvoicingRoutes } from '../routes/mvpInvoicing.routes';
+import { registerCustomerRoutes } from '../routes/customers.routes';
+import { registerCustomerRelationsRoutes } from '../routes/customerRelations.routes';
 import { encryptQuickBooksToken } from '../services/quickbooksCredentialManager';
 import { changeHistoryImport, getHistoryImport, resumeHistoryAfterReconnect, startHistoryImport, stepHistoryImport } from '../services/quickBooksHistoryImport';
 import { getAccountsReceivableReport } from '../services/accountsReceivableReport';
@@ -87,13 +90,14 @@ test('fences expired claims and lost acknowledgements, and restarts a changed ce
   await step();
   release();
   await lostWorker;
-  expect(await status()).toMatchObject({ phase: 'complete', processed: 7, imported: 1, openAr: 1, excluded: 1, exceptions: 4 });
+  expect(await status()).toMatchObject({ phase: 'complete', processed: 7, imported: 3, openAr: 1, excluded: 1, exceptions: 2 });
   expect((await startHistoryImport(actor, requestId, realm, wake)).id).toBe(run.id);
   const result = (await getHistoryImport(actor, run.id))!;
-  expect(result.exceptions.map(item => item.source_id)).toEqual(['2', '5', '6', '7']);
+  expect(result.exceptions.map(item => item.source_id)).toEqual(['2', '5']);
   expect(result.exceptions[0].reason).toMatch(/changed after the scan/);
   const saved = await db.select().from(invoices).where(eq(invoices.organizationId, actor.organizationId));
-  expect(saved).toHaveLength(1);
+  expect(saved).toHaveLength(3);
+  expect(saved.filter(row => row.qbDocNumber === '6')).toHaveLength(2);
   expect(saved[0]).toMatchObject({ qbInvoiceId: '1', status: 'paid', balanceDue: '0.00', total: '30.25', historicalArState: 'historical_closed' });
 });
 
@@ -317,6 +321,164 @@ test('review and unattended import agree on verified merged customers and retry 
     const ar = await getAccountsReceivableReport({ organizationId, filters: { customerId: independent } });
     expect(ar.summary.totalOutstandingCents).toBe(0);
   } finally { fetchMock.mockRestore(); }
+}, 120_000);
+
+test('historical source identity survives audited retirements, repeated references and a new retry', async () => {
+  const { actor, realm } = await tenant();
+  const { organizationId } = actor;
+  const add = async (companyName: string, externalAccountingId: string) => {
+    const id = randomUUID();
+    await db.insert(customers).values({ id, organizationId, companyName, externalAccountingId });
+    return id;
+  };
+  const primary = await add('First print shop', '701');
+  const second = await add('Second print shop', '702');
+  const creative = await add('Creative Inc', '21');
+  const archived = await add('Creative Inc retired', '401');
+  const walkIn = await add('Walk-In', '474');
+  const priorWalkIn = await add('Walk-In retired', '147');
+  for (const [survivorCustomerId, duplicateCustomerId] of [[creative, archived], [walkIn, priorWalkIn]]) {
+    await mergeDuplicateCustomers({ organizationId, survivorCustomerId, duplicateCustomerId, actorUserId: fixtureUser, reviewed: true });
+  }
+  const source = [
+    makeInvoice(92001, { DocNumber: 'Online', CustomerRef: { value: '701', name: 'First print shop' } }),
+    makeInvoice(92002, { DocNumber: 'Online', TotalAmt: 32, CustomerRef: { value: '701', name: 'First print shop' } }),
+    makeInvoice(92003, { DocNumber: 'Online', TotalAmt: 34, CustomerRef: { value: '702', name: 'Second print shop' } }),
+    makeInvoice(92004, { DocNumber: '12477', TotalAmt: 480, CustomerRef: { value: '401' } }),
+    makeInvoice(92005, { CustomerRef: { value: '474' } }),
+    makeInvoice(92006, { DocNumber: '20504', CustomerRef: { value: '474' } }),
+    makeInvoice(92007, { CustomerRef: { value: '701' } }),
+    makeInvoice(92008, { CustomerRef: { value: '701' } }),
+    makeInvoice(92009, { DocNumber: 'Online', TotalAmt: 0, CustomerRef: { value: '701', name: 'Zero-face Online' } }),
+    makeInvoice(92010, { DocNumber: '20544', CustomerRef: { value: '701' } }),
+    makeInvoice(92011, { CustomerRef: { value: '154' } }),
+  ];
+  const existing = async (index: number, customerId: string, sourceCompanyId?: string) => {
+    const row = source[index];
+    const [saved] = await db.insert(invoices).values({
+      organizationId, createdByUserId: fixtureUser, customerId,
+      qbInvoiceId: row.Id, externalAccountingId: row.Id, qbDocNumber: row.DocNumber,
+      invoiceNumber: Number(row.DocNumber), numberCore: Number(row.DocNumber), displayNumber: row.DocNumber,
+      status: 'paid', total: row.TotalAmt.toFixed(2), balanceDue: '0.00',
+      ...(sourceCompanyId && {
+        importSource: 'quickbooks', isHistorical: true, historicalArState: 'historical_closed',
+        historicalArApprovalEvidence: { sourceCompanyId, sourceInvoiceId: row.Id, sourceCustomerId: row.CustomerRef.value, customerId },
+      }),
+    }).returning();
+    return saved;
+  };
+  const retiredInvoice = await existing(3, archived, realm);
+  const nativeAliasInvoice = await existing(5, walkIn);
+  await existing(6, primary, 'other-realm');
+  await existing(7, second, realm);
+  await db.insert(invoices).values({
+    organizationId, createdByUserId: fixtureUser, customerId: primary,
+    qbInvoiceId: '99210', externalAccountingId: '99210', invoiceNumber: 20544, displayNumber: '20544',
+  });
+
+  const app = express();
+  app.use(express.json());
+  const pass: express.RequestHandler = (_req, _res, next) => next();
+  const auth: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, { user: { id: fixtureUser, accountType: 'INTERNAL_USER', role: 'admin' },
+      orgRole: 'admin', organizationId });
+    next();
+  };
+  const guards = { isAuthenticated: auth, tenantContext: pass, isAdminOrOwner: pass, isAdmin: pass, requireOrgOwnerAdmin: pass };
+  registerQuickBooksRoutes(app, guards);
+  await registerMvpInvoicingRoutes(app, guards);
+  registerCustomerRoutes(app, guards);
+  registerCustomerRelationsRoutes(app, guards);
+
+  const provider = jest.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    expect(init?.method).toBe('GET');
+    const requestUrl = new URL(String(url));
+    expect(requestUrl.pathname).toBe('/v3/company/' + realm + '/query');
+    const query = requestUrl.searchParams.get('query') ?? '';
+    if (query.includes('COUNT(*)')) return Response.json({ QueryResponse: { totalCount: source.length } });
+    const ids = query.match(/WHERE Id IN \(([^)]+)\)/)?.[1].match(/\d+/g);
+    return Response.json({ QueryResponse: { Invoice: ids ? source.filter(row => ids.includes(row.Id)) : source } });
+  });
+  const latest = () => request(app).get(prefix + '/history-import').expect(200);
+  const approve = async (qbId: string) => {
+    const input = { mode: 'suggested', invoices: [{ qbId, classification: 'historical' }] };
+    const review = await request(app).post(prefix + '/import/inspection').send(input).expect(200);
+    expect(review.body.data).toMatchObject({ netArCents: 0, rows: [{ doc: 'Online', action: 'historical', numbering: expect.stringMatching(new RegExp('^QB-' + qbId + '-')) }] });
+    await request(app).post(prefix + '/import/invoices').send({ ...input, reviewJobId: review.body.jobId, reviewDigest: review.body.data.digest }).expect(200);
+  };
+  const run = async () => {
+    const accepted = await request(app).post(prefix + '/history-import').send({ companyId: realm, requestId: randomUUID(), confirm: true }).expect(200);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const current = (await latest()).body;
+      if (current.run.id === accepted.body.id && current.run.phase === 'complete') return current;
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    throw new Error('Disposable history import did not complete');
+  };
+  try {
+    const preview = await request(app).get(prefix + '/import-preview/invoices').query({ scope: 'historical' }).expect(200);
+    expect(preview.body.data.rows).not.toContainEqual(expect.objectContaining({ qbInvoiceId: '92004' }));
+    expect(preview.body.data.rows).not.toContainEqual(expect.objectContaining({ qbInvoiceId: '92006' }));
+    expect(preview.body.data.rows).toContainEqual(expect.objectContaining({ qbInvoiceId: '92005', localCustomerId: walkIn, canImport: true }));
+    for (const id of ['92007', '92008']) {
+      expect(preview.body.data.rows).toContainEqual(expect.objectContaining({
+        qbInvoiceId: id, canImport: false, cannotImportReason: expect.stringContaining('conflicting customer'),
+      }));
+    }
+
+    if (process.env.QB_REPEAT_HISTORY_BROWSER_VALIDATION === '1') {
+      const listener = app.listen(0, '127.0.0.1');
+      try {
+        await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
+        const address = listener.address();
+        if (!address || typeof address === 'string') throw new Error('Disposable browser listener missing');
+        const child = spawn(process.execPath, ['e2e/local-workspace-page-width/verify-quickbooks-open-ar.mjs',
+          String(address.port), organizationId, fixtureUser, 'repeated-history', primary, second], {
+          cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let log = '';
+        child.stdout.on('data', chunk => { log += chunk; });
+        child.stderr.on('data', chunk => { log += chunk; });
+        await new Promise<void>((resolve, reject) => {
+          child.once('error', reject);
+          child.once('exit', code => code === 0 ? resolve() : reject(new Error(log)));
+        });
+        console.info(log.trim());
+      } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }
+    } else {
+      await approve('92003');
+      expect((await run()).run).toMatchObject({ imported: 3, alreadyLinked: 3, openAr: 0, exceptions: 5 });
+      await approve('92009');
+      expect((await run()).run).toMatchObject({ imported: 0, alreadyLinked: 7, openAr: 0, exceptions: 4 });
+    }
+
+    const retry = (await latest()).body;
+    expect(retry.run).toMatchObject({ imported: 0, alreadyLinked: 7, openAr: 0, exceptions: 4, importedFaceCents: 0 });
+    expect(retry.exceptions).toMatchObject([
+      { source_id: '92007', reason: expect.stringContaining('different QuickBooks company') },
+      { source_id: '92008', reason: expect.stringContaining('conflicting customer') },
+      { source_id: '92010', reason: expect.stringContaining('Invoice number collision') },
+      { source_id: '92011', reason: expect.stringContaining('Match this QuickBooks customer') },
+    ]);
+    const saved = await db.select().from(invoices).where(eq(invoices.organizationId, organizationId));
+    const online = saved.filter(row => row.qbDocNumber === 'Online');
+    expect(online).toHaveLength(4);
+    expect(new Set(online.map(row => row.displayNumber)).size).toBe(4);
+    expect(online.filter(row => row.customerId === primary)).toHaveLength(3);
+    expect(online.filter(row => row.customerId === second)).toHaveLength(1);
+    expect(online.every(row => row.balanceDue === '0.00' && row.historicalArState === 'historical_closed')).toBe(true);
+    expect(saved.find(row => row.qbInvoiceId === '92004')).toMatchObject({ id: retiredInvoice.id, customerId: archived, total: '480.00' });
+    expect(saved.find(row => row.qbInvoiceId === '92005')).toMatchObject({ customerId: walkIn, balanceDue: '0.00' });
+    expect(saved.find(row => row.qbInvoiceId === '92006')).toMatchObject({ id: nativeAliasInvoice.id, customerId: walkIn });
+    const ar = await getAccountsReceivableReport({ organizationId, filters: { customerId: primary } });
+    expect(ar.summary.totalOutstandingCents).toBe(0);
+
+    await add('Independent claimant for retired ID', '401');
+    const contested = await request(app).get(prefix + '/import-preview/invoices').query({ scope: 'historical' }).expect(200);
+    expect(contested.body.data.rows).toContainEqual(expect.objectContaining({
+      qbInvoiceId: '92004', canImport: false, cannotImportReason: expect.stringContaining('More than one PH customer'),
+    }));
+  } finally { provider.mockRestore(); }
 }, 120_000);
 
 const benchmark = process.env.QB_HISTORY_BENCHMARK === '1' ? test : test.skip;

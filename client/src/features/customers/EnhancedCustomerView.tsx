@@ -2876,6 +2876,9 @@ export function InvoicesTable({
                     return <td key={column.id} className="min-w-[132px] whitespace-nowrap px-3 py-3">
                       <WorkspaceLink to={invoiceDetailPath(inv)} className="text-titan-sm font-medium text-titan-accent hover:underline"
                         onClick={event => event.stopPropagation()} title={`Open invoice ${number}`}>{number}</WorkspaceLink>
+                      {inv.isHistorical && inv.qbDocNumber && inv.qbDocNumber !== String(number) && (
+                        <div className="text-xs text-titan-text-secondary">QuickBooks {inv.qbDocNumber}</div>
+                      )}
                     </td>;
                   }
                   case "jobOrder": { const jobOrder = inv.jobName || inv.orderName || inv.orderNumber || "—"; return <td key={column.id} className="min-w-[180px] max-w-sm px-3 py-3 text-titan-sm text-titan-text-secondary"><span className="block truncate" title={jobOrder}>{jobOrder}</span></td>; }
