@@ -47,6 +47,7 @@ import {
 } from './services/quickbooksCredentialManager';
 import { refreshQuickBooksOAuthGrant } from './services/quickbooksOAuthProvider';
 import { getCanonicalInvoiceCustomerContext } from './services/invoiceCustomerProjection';
+import { resolveQuickBooksInvoiceCustomers } from './services/customerCanonicalIdentityService';
 
 export { mapLocalCustomerToQB } from './lib/quickbooksCustomerMapping';
 
@@ -3435,7 +3436,15 @@ function buildQBInvoicePayloadInspection(params: {
   };
 }
 
+function importSourceCustomerIds(invoices: any[]): string[] {
+  return Array.from(new Set(invoices.flatMap(invoice => {
+    const id = invoice.CustomerRef?.value;
+    return typeof id === 'string' && id ? [id] : [];
+  })));
+}
+
 async function buildQBInvoicePreviewRows(
+  companyId: string,
   organizationId: string,
   qbInvoices: any[],
   includeReferenceDebug = false,
@@ -3443,19 +3452,10 @@ async function buildQBInvoicePreviewRows(
   console.log(`[QB Preview Invoices] Building ${qbInvoices.length} QuickBooks invoice preview rows`);
 
   if (qbInvoices.length === 0) return [];
-  const customerIds = qbInvoices.flatMap(invoice => typeof invoice.CustomerRef?.value === 'string' ? [invoice.CustomerRef.value] : []);
   const invoiceIds = qbInvoices.flatMap(invoice => invoice.Id == null ? [] : [String(invoice.Id)]);
-
-  // Limit link lookups to the current source batch.
-  const localCustomers = await db
-    .select({ id: customers.id, companyName: customers.companyName, externalAccountingId: customers.externalAccountingId })
-    .from(customers)
-    .where(and(
-      eq(customers.organizationId, organizationId),
-      inArray(customers.externalAccountingId, customerIds),
-    ));
-
-  const customerByQBId = new Map(localCustomers.map(c => [c.externalAccountingId!, c]));
+  const customerByQBId = await db.transaction(tx => resolveQuickBooksInvoiceCustomers({
+    organizationId, companyId, sourceCustomerIds: importSourceCustomerIds(qbInvoices), tx, lock: false,
+  }), { isolationLevel: 'repeatable read' });
 
   const localInvoices = await db
     .select({
@@ -3480,7 +3480,8 @@ async function buildQBInvoicePreviewRows(
 
   return qbInvoices.map((qbInvoice): QBInvoicePreviewRow => {
     const qbCustomerRefId: string | null = qbInvoice.CustomerRef?.value ?? null;
-    const localCustomer = qbCustomerRefId ? (customerByQBId.get(qbCustomerRefId) ?? null) : null;
+    const match = qbCustomerRefId ? customerByQBId.get(qbCustomerRefId) : undefined;
+    const localCustomer = match && 'id' in match ? match : null;
     const localInvoice = invoiceByQBId.get(String(qbInvoice.Id));
     const alreadyImported = Boolean(localInvoice);
     const stagedForArReview = qbInvoice.Balance > 0 && localInvoice?.importSource === 'quickbooks'
@@ -3519,7 +3520,7 @@ async function buildQBInvoicePreviewRows(
     }
     if (!localCustomer) {
       canImport = false;
-      cannotImportReason = 'No matching local customer — pull customers first';
+      cannotImportReason ??= match && 'reason' in match ? match.reason : 'No matching PH customer.';
     }
     if (exclusionReasons.includes('classification_failed')) {
       canImport = false;
@@ -3538,7 +3539,7 @@ async function buildQBInvoicePreviewRows(
       customerRefName: qbInvoice.CustomerRef?.name ?? '',
       qbCustomerRefId,
       localCustomerId: localCustomer?.id ?? null,
-      localCustomerName: localCustomer?.companyName ?? null,
+      localCustomerName: localCustomer?.name ?? null,
       txnDate: qbInvoice.TxnDate ?? '',
       dueDate: qbInvoice.DueDate ?? null,
       totalAmt: Number(qbInvoice.TotalAmt ?? 0),
@@ -3619,15 +3620,16 @@ export async function fetchQBInvoicePreviewPage(input: {
   const startPosition = isScan
     ? input.sourceCursor === 'start' ? 1 : Number(input.sourceCursor?.split('.')[0])
     : ((page - 1) * pageSize) + 1;
-  const connection = isScan ? await getActiveConnection(input.organizationId) : undefined;
+  const connection = await getActiveConnection(input.organizationId);
   const cursorFor = (position: number) =>
     `${position}.${fingerprint([input.organizationId, connection?.id, connection?.companyId, position])}`;
   if (isScan && (input.scope !== 'open_ar' || !connection || !Number.isSafeInteger(startPosition) || startPosition < 1
     || (input.sourceCursor !== 'start' && input.sourceCursor !== cursorFor(startPosition)))) {
     throw new Error('The Open A/R scan no longer matches this QuickBooks connection. Start a new preview.');
   }
+  if (!connection) throw new Error('QuickBooks not connected');
   const query = `SELECT * FROM Invoice${whereClause} ORDERBY TxnDate DESC, DocNumber ASC STARTPOSITION ${startPosition} MAXRESULTS ${batchSize + 1}`;
-  const response = await makeQBRequest('GET', `/query?query=${encodeURIComponent(query)}`, undefined, input.organizationId, connection?.companyId);
+  const response = await makeQBRequest('GET', `/query?query=${encodeURIComponent(query)}`, undefined, input.organizationId, connection.companyId);
   // Intuit may return a Fault with HTTP 200. An empty QueryResponse is valid.
   const parsed = qbInvoiceQueryResponse.safeParse(response);
   if (!parsed.success || (!parsed.data.QueryResponse.Invoice && parsed.data.QueryResponse.maxResults)) {
@@ -3639,7 +3641,7 @@ export async function fetchQBInvoicePreviewPage(input: {
   const qbInvoices = parsed.data.QueryResponse.Invoice ?? [];
   // Only the requested rows enter local matching. The lookahead belongs to the next page.
   const sourcePage = qbInvoices.slice(0, batchSize);
-  const allRows = await buildQBInvoicePreviewRows(input.organizationId, sourcePage, input.includeReferenceDebug === true);
+  const allRows = await buildQBInvoicePreviewRows(connection.companyId, input.organizationId, sourcePage, input.includeReferenceDebug === true);
   const candidates = allRows.filter(row => !row.alreadyImported || (input.scope === 'open_ar' && row.stagedForArReview));
   const rows = isScan ? candidates.filter(row => row.canImport) : candidates;
   const hasNextPage = qbInvoices.length > batchSize;
@@ -3811,7 +3813,9 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
   const writes: Array<() => Promise<void>> = [];
   const priorVersions: Record<string, string> = {};
   const numberCounts = new Map<string, number>();
-  const lockedCustomers = new Map<string, Array<{ id: string; name: string }>>();
+  const resolvedCustomers = await resolveQuickBooksInvoiceCustomers({
+    organizationId, companyId: source.companyId, sourceCustomerIds: importSourceCustomerIds(source.invoices), tx: db, lock,
+  });
   for (const invoice of source.invoices) {
     if (perInvoiceModes[String(invoice.Id)] === 'skip') continue;
     const identity = resolveHistoricalQuickBooksInvoiceNumber(invoice.DocNumber);
@@ -3854,15 +3858,9 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
 
     const qbCustomerRefId = qbInvoice.CustomerRef?.value;
     if (!qbCustomerRefId) { exclude('QuickBooks did not identify a customer.'); continue; }
-    const customerQuery = db.select({ id: customers.id, name: customers.companyName }).from(customers)
-      .where(and(eq(customers.organizationId, organizationId), eq(customers.externalAccountingId, qbCustomerRefId)))
-      .orderBy(customers.id).limit(2);
-    const customerMatches = lockedCustomers.get(qbCustomerRefId) ?? await (lock ? customerQuery.for('share') : customerQuery);
-    if (!browserReview) lockedCustomers.set(qbCustomerRefId, customerMatches);
-    if (customerMatches.length !== 1) {
-      exclude(customerMatches.length ? 'More than one PH customer is linked to this QuickBooks customer.' : 'Match this QuickBooks customer to PH before importing.'); continue;
-    }
-    const customer = customerMatches[0];
+    const customer = resolvedCustomers.get(qbCustomerRefId);
+    if (!customer) { exclude('Match this QuickBooks customer to PH before importing.'); continue; }
+    if ('reason' in customer) { exclude(customer.reason); continue; }
     const localCustomerId = customer.id;
     row.customer = customer.id;
     row.customerName = customer.name;

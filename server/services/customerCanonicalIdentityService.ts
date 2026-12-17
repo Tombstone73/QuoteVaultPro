@@ -1,5 +1,5 @@
 import { retireInvoicePaymentSessions, lockInvoicePaymentContext } from './invoicePaymentSession.service';
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { db } from "../db";
 import { withOperationalEventScope } from './operationalDependencyEvents';
 import { stageInvoiceTimestampChange } from './invoiceOperationalDependencies';
@@ -97,6 +97,140 @@ export function getQuickBooksCompanyId(
   );
   return cleanId(mapped?.sourceRecordId);
 }
+
+type CustomerIdentityTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+type QuickBooksInvoiceCustomerMatch =
+  | { id: string; name: string }
+  | { reason: string };
+
+export async function resolveQuickBooksInvoiceCustomers(input: {
+  organizationId: string;
+  companyId: string;
+  sourceCustomerIds: string[];
+  tx: CustomerIdentityTransaction;
+  lock: boolean;
+}): Promise<Map<string, QuickBooksInvoiceCustomerMatch>> {
+  const { organizationId, companyId, sourceCustomerIds, tx, lock } = input;
+  const matches = new Map<string, QuickBooksInvoiceCustomerMatch>();
+  if (!sourceCustomerIds.length) return matches;
+
+  const identityScope = and(
+    eq(externalIdentityMappings.organizationId, organizationId),
+    eq(externalIdentityMappings.entityType, "customer"),
+    eq(externalIdentityMappings.sourceSystem, "quickbooks"),
+    eq(externalIdentityMappings.sourceEntityType, "customer"),
+  );
+  const sourceMappingQuery = tx.select().from(externalIdentityMappings)
+    .where(and(identityScope, inArray(externalIdentityMappings.sourceRecordId, sourceCustomerIds)))
+    .orderBy(externalIdentityMappings.id);
+  const sourceMappings = await (lock ? sourceMappingQuery.for("share") : sourceMappingQuery);
+  const findCustomers = (condition: SQL) => tx.select({
+    id: customers.id,
+    companyName: customers.companyName,
+    externalAccountingId: customers.externalAccountingId,
+    isActive: customers.isActive,
+    status: customers.status,
+    mergedIntoCustomerId: customers.mergedIntoCustomerId,
+    mergedAt: customers.mergedAt,
+  }).from(customers).where(and(eq(customers.organizationId, organizationId), condition)).orderBy(customers.id);
+
+  // Archived records still claim the source ID. Load all claimants and their
+  // merge targets within this tenant before deciding where each claim ends.
+  const directClaim = inArray(customers.externalAccountingId, sourceCustomerIds);
+  const candidatesQuery = findCustomers(sourceMappings.length
+    ? or(directClaim, inArray(customers.id, sourceMappings.map(mapping => mapping.entityId)))!
+    : directClaim);
+  const candidates = await (lock ? candidatesQuery.for("share") : candidatesQuery);
+  const customersById = new Map(candidates.map(customer => [customer.id, customer]));
+  const searched = new Set(customersById.keys());
+  let layer = candidates;
+  while (layer.length) {
+    const next = Array.from(new Set(layer.flatMap(customer =>
+      customer.mergedIntoCustomerId && !searched.has(customer.mergedIntoCustomerId) ? [customer.mergedIntoCustomerId] : [],
+    )));
+    if (!next.length) break;
+    next.forEach(id => searched.add(id));
+    const query = findCustomers(inArray(customers.id, next));
+    layer = await (lock ? query.for("share") : query);
+    layer.forEach(customer => customersById.set(customer.id, customer));
+  }
+
+  const mappingsByCustomer = new Map<string, typeof sourceMappings>();
+  if (customersById.size) {
+    const mappingsQuery = tx.select().from(externalIdentityMappings)
+      .where(and(identityScope, inArray(externalIdentityMappings.entityId, Array.from(customersById.keys()))))
+      .orderBy(externalIdentityMappings.id);
+    const mappings = await (lock ? mappingsQuery.for("share") : mappingsQuery);
+    for (const mapping of mappings) {
+      const previous = mappingsByCustomer.get(mapping.entityId) ?? [];
+      previous.push(mapping);
+      mappingsByCustomer.set(mapping.entityId, previous);
+    }
+  }
+
+  const claimants = new Map<string, Set<string>>();
+  const recordClaim = (sourceId: string, customerId: string) => {
+    const claims = claimants.get(sourceId) ?? new Set<string>();
+    claims.add(customerId);
+    claimants.set(sourceId, claims);
+  };
+  candidates.forEach(customer => {
+    if (customer.externalAccountingId) recordClaim(customer.externalAccountingId, customer.id);
+  });
+  sourceMappings.forEach(mapping => recordClaim(mapping.sourceRecordId, mapping.entityId));
+
+  const resolveClaim = (sourceId: string, customerId: string): QuickBooksInvoiceCustomerMatch => {
+    const visited = new Set<string>();
+    let customer = customersById.get(customerId);
+    while (customer) {
+      if (visited.has(customer.id)) {
+        return { reason: "The PH customer has a circular merge chain. Review the customer link." };
+      }
+      visited.add(customer.id);
+      const mappings = mappingsByCustomer.get(customer.id) ?? [];
+      const directId = cleanId(customer.externalAccountingId);
+      if ((directId && directId !== sourceId) || mappings.some(mapping => {
+        const metadata = mapping.metadataJson as Record<string, unknown> | null;
+        const companies = [metadata?.sourceCompanyId, metadata?.companyId, metadata?.realmId].map(cleanId);
+        return mapping.sourceRecordId !== sourceId || companies.some(id => id && id !== companyId);
+      })) {
+        return { reason: "The PH customer or its merge chain has a conflicting QuickBooks customer or company ID." };
+      }
+      if (!customer.mergedIntoCustomerId) {
+        if (customer.isActive === false || (customer.status && customer.status !== "active")
+          || getQuickBooksCompanyId(customer, mappings) !== sourceId) {
+          return { reason: "The QuickBooks customer does not resolve to an active PH customer with the same QuickBooks ID." };
+        }
+        return { id: customer.id, name: customer.companyName };
+      }
+      if (!customer.mergedAt || customer.status !== "archived" || customer.isActive !== false) {
+        return { reason: "The PH customer has an incomplete merge record. Review the customer link." };
+      }
+      customer = customersById.get(customer.mergedIntoCustomerId);
+    }
+    return { reason: "The PH customer mapping or merge has no surviving customer in this tenant. Review the customer link." };
+  };
+
+  for (const sourceId of sourceCustomerIds) {
+    const claims = claimants.get(sourceId);
+    if (!claims) {
+      matches.set(sourceId, { reason: "Match this QuickBooks customer to PH before importing." });
+      continue;
+    }
+    const resolutions = Array.from(claims, customerId => resolveClaim(sourceId, customerId));
+    const blocked = resolutions.find(match => "reason" in match);
+    if (blocked) {
+      matches.set(sourceId, blocked);
+    } else {
+      const [first] = resolutions;
+      matches.set(sourceId, "id" in first && resolutions.every(match => "id" in match && match.id === first.id)
+        ? first
+        : { reason: "More than one PH customer is linked to this QuickBooks customer." });
+    }
+  }
+  return matches;
+}
+
 
 export function decideCustomerMerge(input: {
   left: CustomerIdentityRecord;
