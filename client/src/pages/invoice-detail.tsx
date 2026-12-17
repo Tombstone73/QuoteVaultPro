@@ -2232,6 +2232,13 @@ export default function InvoiceDetailPage() {
                   <div className="mt-1 text-sm font-semibold">{(invoice as any).lockedReason ? formatPoSource((invoice as any).lockedReason) : 'Production workflow disabled'}</div>
                 </div>
               </div>
+              {isImportedFromQuickBooks && Array.isArray(invoice.historicalArApprovalEvidence?.sourceAdjustmentLines) &&
+                invoice.historicalArApprovalEvidence.sourceAdjustmentLines.map((line, index) => {
+                  if (!Number.isSafeInteger(line?.amountCents)) return null;
+                  const label = line.type === 'SubTotalLineDetail' ? 'QuickBooks source subtotal'
+                    : line.type === 'DiscountLineDetail' ? 'QuickBooks source discount' : null;
+                  return label && <p key={index} className="mt-2 text-sm">{label} {formatCurrencyFromCents(line.amountCents)}</p>;
+                })}
               {Number((invoice as any).sourceSettlementCents) > 0 && (
                 <p className="mt-3 text-sm">Settled in QuickBooks {formatCurrencyFromCents(Number((invoice as any).sourceSettlementCents))}</p>
               )}

@@ -155,20 +155,33 @@ try {
     await expect(onlineRows()).toHaveCount(4);
     await expect(page.getByRole('row').filter({ hasText: '92007' }).getByRole('checkbox')).toBeDisabled();
     await importOnline(onlineRows().filter({ hasText: 'Second print shop' }), '92003');
-    await complete('3 imported · 3 already linked · 0 Open A/R · 0 excluded · 5 exceptions');
-    await expect(history).toContainText('Zero-face invoice');
-    await checkCustomer(customerPaths[0], 2, '92003');
+    await complete('5 imported · 4 already linked · 0 Open A/R · 0 excluded · 4 exceptions');
+    await checkCustomer(customerPaths[0], 3, '92003');
     await checkCustomer(customerPaths[1], 1, '92001');
 
+    await page.goto(origin + customerPaths[0]);
+    await page.getByRole('button', { name: /^Invoices\s*\d+$/ }).click();
+    const search = page.getByPlaceholder(/Search invoices/);
+    const zero = page.getByRole('row').filter({ has: page.getByRole('link', { name: '11001', exact: true }) });
+    await expect(search).toHaveValue('');
+    await expect(zero).toContainText('147065 Daniel Reed');
+    await expect(zero).toContainText('Paid Historical');
+    await expect(zero.getByRole('cell', { name: '$0.00', exact: true })).toHaveCount(2);
+    for (const query of ['11001', '147065 Daniel Reed']) {
+      await search.fill(query);
+      await expect(page.getByText('1-1 of 1 invoices')).toBeVisible();
+      await expect(zero).toBeVisible();
+    }
+    await zero.getByRole('link', { name: '11001', exact: true }).click();
+    await expect(page.getByText('QuickBooks source subtotal $2.75')).toBeVisible();
+    await expect(page.getByText('QuickBooks source discount $2.75')).toBeVisible();
+    await expect(page.getByText('High tack vinyl', { exact: true }).first()).toBeVisible();
+
     await page.goto(origin + '/settings/integrations');
-    await preview.click();
-    await expect(onlineRows()).toHaveCount(1);
-    await importOnline(onlineRows(), '92009');
-    await complete('0 imported · 7 already linked · 0 Open A/R · 0 excluded · 4 exceptions');
+    await complete('0 imported · 9 already linked · 0 Open A/R · 0 excluded · 4 exceptions');
     await page.reload();
-    await expect(history).toContainText('0 imported · 7 already linked');
-    await checkCustomer(customerPaths[0], 3, '92003');
-    console.info('Chromium verified preview and approval, distinct Online references for two customers, customer-scoped search after navigation, reviewed zero-face import and an idempotent unattended retry.');
+    await expect(history).toContainText('0 imported · 9 already linked');
+    console.info('Chromium verified automatic $0 history, original invoice and PO search, explicit source line details, repeated references and an idempotent retry.');
   } else if (mode === 'unattended') {
     const history = () => page.getByRole('region', { name: 'Unattended historical invoice import' });
     await page.getByRole('button', { name: 'Preview Historical', exact: true }).click({ timeout: 60000 });

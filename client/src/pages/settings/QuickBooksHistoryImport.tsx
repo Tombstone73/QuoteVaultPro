@@ -123,7 +123,7 @@ export function QuickBooksHistoryImport({ organizationId, companyId, connected }
                 {visible?.exceptions.map(item => (
                   <li key={item.source_id} className="py-1">
                     <span className="font-medium">{item.document_number || 'Invoice number missing'}</span>{' '}
-                    <span className="text-muted-foreground">(QuickBooks ID {item.source_id})</span> · {item.reason}
+                    <span className="text-muted-foreground">(QuickBooks ID {item.source_id})</span> · {item.reason.replace(/zero-face invoice/i, '$$0 invoice total')}
                   </li>
                 ))}
               </ul>
