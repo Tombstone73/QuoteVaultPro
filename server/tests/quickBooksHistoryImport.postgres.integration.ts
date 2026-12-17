@@ -550,14 +550,12 @@ test('reviewed historical exceptions preserve active customer links and settle a
   const { actor, realm, customerId } = await tenant();
   const other = await tenant();
   const { organizationId } = actor;
-  const personal = randomUUID(), contact = randomUUID(), graphic = randomUUID();
+  const contact = randomUUID(), graphic = randomUUID();
   await db.update(customers).set({ externalAccountingId: '17' }).where(eq(customers.id, customerId));
   await db.insert(customers).values([
-    { id: personal, organizationId, companyName: 'Named Walk In', customerType: 'individual' },
     { id: graphic, organizationId, companyName: 'Graphic business', externalAccountingId: '64' },
   ]);
-  await db.insert(customerContacts).values({ id: contact, organizationId, customerId: personal, firstName: 'Named', lastName: 'Walk In' });
-  await db.insert(customerContactLinks).values({ organizationId, customerId: personal, contactId: contact, status: 'active' });
+  await db.insert(customerContacts).values({ id: contact, organizationId, firstName: 'Named', lastName: 'Walk In' });
   const numbers = { link: '85651', cf: '85652', graphic: '85653', personal: '85654' };
   const source = [
     makeInvoice(Number(numbers.link), { CustomerRef: { value: '484', name: 'Link history' } }),
@@ -606,17 +604,29 @@ test('reviewed historical exceptions preserve active customer links and settle a
     const outcomes = [];
     for (const [id, targetId, invoiceId] of [
       [numbers.link, customerId, undefined], [numbers.cf, customerId, undefined],
-      [numbers.personal, personal, personalInvoice.id], [numbers.graphic, graphic, graphicInvoice.id],
+      [numbers.personal, undefined, personalInvoice.id], [numbers.graphic, graphic, graphicInvoice.id],
     ] as const) {
-      const body = { customerId: targetId, invoiceId, reason };
+      const body = { customerId: targetId, invoiceId, reason, ...(!targetId && { useExistingContact: true }) };
       const prepared = (await review(id).send(body).expect(200)).body;
-      expect(prepared.details).toMatchObject({ customerId: targetId, sourceId: id, balanceDue: 0, netArCents: 0 });
+      expect(prepared.details).toMatchObject({ customerId: targetId ?? null, sourceId: id, balanceDue: 0, netArCents: 0 });
+      if (!targetId) {
+        expect(prepared.details).toMatchObject({ customerName: 'Named Walk In', existingContactId: contact });
+        expect(await db.select().from(customers).where(and(eq(customers.organizationId, organizationId),
+          eq(customers.companyName, 'Named Walk In')))).toHaveLength(0);
+      }
       await review(id).send({ ...body, reason: reason + ' Changed', revision: prepared.revision }).expect(409);
       const applied = (await review(id).send({ ...body, revision: prepared.revision }).expect(200)).body.receipt;
       expect(applied).toMatchObject({ outcome: invoiceId ? 'reconciled' : 'imported', netArCents: 0 });
       expect((await review(id).send({ ...body, revision: prepared.revision }).expect(200)).body.receipt)
         .toEqual({ invoiceId: applied.invoiceId, outcome: 'already_linked', netArCents: 0 });
-      outcomes.push({ id, targetId, invoiceId: applied.invoiceId });
+      const [individual] = targetId ? [] : await db.select().from(customers).where(and(eq(customers.organizationId, organizationId),
+        eq(customers.companyName, 'Named Walk In')));
+      if (!targetId) {
+        expect(individual).toMatchObject({ customerType: 'individual', externalAccountingId: null });
+        expect(await db.select().from(customerContactLinks).where(and(eq(customerContactLinks.organizationId, organizationId),
+          eq(customerContactLinks.contactId, contact)))).toEqual([expect.objectContaining({ customerId: individual.id, status: 'active' })]);
+      }
+      outcomes.push({ id, targetId: targetId ?? individual.id, invoiceId: applied.invoiceId });
     }
 
     const saved = await db.select().from(invoices).where(eq(invoices.organizationId, organizationId));

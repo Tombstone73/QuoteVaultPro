@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/queryClient';
 import { useCustomerSearchPage, useDebouncedValue } from '@/hooks/useCustomerSearch';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 
@@ -173,7 +174,8 @@ type ExceptionReview = {
   details?: {
     action: string; companyId: string; sourceId: string; sourceNumber: string; sourceCustomerId: string; sourceCustomer: string;
     customerName: string; activeQuickBooksId?: string; originalQuickBooksId?: string;
-    total: number; balanceDue: number; issueDate: string; existingDueDate?: string; sourceDueDate?: string; attachCustomer: boolean;
+    total: number; balanceDue: number; issueDate: string; existingDueDate?: string; sourceDueDate?: string;
+    attachCustomer: boolean; existingContactId?: string | null;
   };
   receipt?: { invoiceId: string; outcome: 'imported' | 'reconciled' | 'already_linked' };
 };
@@ -184,14 +186,16 @@ function HistoryExceptionDialog({ item, runId, close, refresh }: {
   const [search, setSearch] = useState('');
   const [customer, setCustomer] = useState<{ id: string; name: string } | null>(null);
   const [invoice, setInvoice] = useState('');
+  const [useExistingContact, setUseExistingContact] = useState(false);
   const [reason, setReason] = useState('');
   const query = useDebouncedValue(search);
-  const candidates = useCustomerSearchPage({ search: query, pageSize: 10, enabled: query.trim().length >= 2 && !customer });
+  const candidates = useCustomerSearchPage({ search: query, pageSize: 10, enabled: query.trim().length >= 2 && !customer && !useExistingContact });
   const mutation = useMutation({
     mutationFn: (revision?: string) => {
       const invoiceId = invoice.trim().replace(/^https?:\/\/[^/]+\/invoices\//, '').split(/[?#]/)[0];
       return request<ExceptionReview>(path + '/' + runId + '/exceptions/' + item.source_id + '/review', {
-        customerId: customer?.id, invoiceId: invoiceId || undefined, reason, revision,
+        customerId: useExistingContact ? undefined : customer?.id, invoiceId: invoiceId || undefined,
+        useExistingContact: useExistingContact ? true : undefined, reason, revision,
       });
     },
     onSuccess: result => { if (result.receipt) refresh(); },
@@ -217,14 +221,15 @@ function HistoryExceptionDialog({ item, runId, close, refresh }: {
             {details.originalQuickBooksId && details.existingDueDate?.slice(0, 10) !== details.sourceDueDate && (
               <p>Retain PH due date {details.existingDueDate?.slice(0, 10) || 'none'}. The source due date is {details.sourceDueDate || 'none'}.</p>
             )}
+            {details.existingContactId && <p>Create the individual Customer record and link the existing contact.</p>}
             {details.attachCustomer && <p>File the existing paid invoice under this individual customer. Keep the prior contact in the audit and preserve the original order and payments.</p>}
           </div>
         ) : (
           <div className="space-y-3">
-            {customer ? <div className="flex items-center justify-between gap-2">
+            {!useExistingContact && (customer ? <div className="flex items-center justify-between gap-2">
               <span>{customer.name}</span><Button variant="outline" size="sm" onClick={() => setCustomer(null)}>Change customer</Button>
             </div> : <div className="space-y-1">
-              <label htmlFor="history-customer">Search PH customers</label>
+              <Label htmlFor="history-customer">Search PH customers</Label>
               <Input id="history-customer" value={search} onChange={event => setSearch(event.target.value)} />
               {candidates.isError && <p role="alert">Customer search failed.</p>}
               {candidates.data?.customers.map(row => (
@@ -232,13 +237,17 @@ function HistoryExceptionDialog({ item, runId, close, refresh }: {
                   setCustomer({ id: row.id, name: row.companyName ?? row.id });
                 }}>{row.companyName ?? row.id}</Button>
               ))}
-            </div>}
+            </div>)}
             <div className="space-y-1">
-              <label htmlFor="history-existing-invoice">Existing PH invoice link or ID (if reconciling)</label>
+              <Label htmlFor="history-existing-invoice">Existing PH invoice link or ID (if reconciling)</Label>
               <Input id="history-existing-invoice" value={invoice} onChange={event => setInvoice(event.target.value)} />
             </div>
+            {invoice.trim() && <Label className="flex items-center gap-2">
+              <input type="checkbox" checked={useExistingContact} onChange={event => setUseExistingContact(event.target.checked)} />
+              Use the invoice’s existing individual contact
+            </Label>}
             <div className="space-y-1">
-              <label htmlFor="history-review-reason">Reason for the decision</label>
+              <Label htmlFor="history-review-reason">Reason for the decision</Label>
               <Input id="history-review-reason" value={reason} maxLength={500} onChange={event => setReason(event.target.value)} />
             </div>
           </div>
@@ -248,7 +257,7 @@ function HistoryExceptionDialog({ item, runId, close, refresh }: {
           <Button variant="outline" disabled={mutation.isPending} onClick={close}>{receipt ? 'Done' : 'Cancel'}</Button>
           {!receipt && (details
             ? <Button disabled={mutation.isPending || !revision} onClick={() => mutation.mutate(revision)}>Apply reviewed decision</Button>
-            : <Button disabled={!customer || reason.trim().length < 8 || mutation.isPending} onClick={() => mutation.mutate(undefined)}>Review decision</Button>)}
+            : <Button disabled={(useExistingContact ? !invoice.trim() : !customer) || reason.trim().length < 8 || mutation.isPending} onClick={() => mutation.mutate(undefined)}>Review decision</Button>)}
         </DialogFooter>
       </DialogContent>
     </Dialog>

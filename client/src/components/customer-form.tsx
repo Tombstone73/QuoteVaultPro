@@ -75,14 +75,7 @@ export const customerSchema = z.object({
   creditLimit: z.number().min(0).optional(),
   paymentTerms: z.enum(["due_on_receipt", "net_15", "net_30", "net_45", "custom"]).default("due_on_receipt"),
   notes: z.string().optional(),
-  primaryContact: z.preprocess(value => {
-    if (value && typeof value === "object" && !("id" in value && value.id)
-      && ["firstName", "lastName", "email", "phone", "title", "portalAccessRole"].every(key => {
-        const field = (value as Record<string, unknown>)[key];
-        return field == null || (typeof field === "string" && field.trim() === "");
-      })) return undefined;
-    return value;
-  }, primaryContactSchema.optional()),
+  primaryContact: primaryContactSchema.optional(),
 });
 
 type CustomerFormData = z.infer<typeof customerSchema>;
