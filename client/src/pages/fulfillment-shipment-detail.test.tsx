@@ -572,7 +572,7 @@ test('existing split package quantities remain separate and zero removes only th
   }
 });
 
-test('shipment actions precede line items and each document has explicit Preview and direct Print', async () => {
+test('packing follows Ship To before packages and carrier details, with separate Preview and Print actions', async () => {
   const container = document.createElement('div'); const root = createRoot(container);
   try {
     await act(async () => root.render(<FulfillmentShipmentEditor />));
@@ -583,8 +583,12 @@ test('shipment actions precede line items and each document has explicit Preview
     expect(container.textContent).toContain('24 x 18 in · Magnet');
     expect(container.textContent).toContain('Rounded corners');
     const text = container.textContent!;
-    expect(text.indexOf('Ship To')).toBeLessThan(text.indexOf('Items in Shipment'));
-    expect(text.indexOf('Carrier & Tracking')).toBeLessThan(text.indexOf('Items in Shipment'));
+    const itemHeadings = Array.from(container.querySelectorAll('h3')).filter(heading => heading.textContent === 'Items in Shipment');
+    expect(itemHeadings).toHaveLength(1);
+    const itemCard = itemHeadings[0].parentElement!.parentElement!;
+    expect(itemCard.previousElementSibling?.querySelector('h2')?.textContent).toBe('Ship To');
+    expect(itemCard.nextElementSibling?.querySelector('h3')?.textContent).toBe('Packages');
+    expect(text.indexOf('Packages')).toBeLessThan(text.indexOf('Carrier & Tracking'));
     expect(text.indexOf('MARK AS SHIPPED')).toBeLessThan(text.indexOf('Items in Shipment'));
     expect(text).not.toContain('SAVE DRAFT');
     expect(Array.from(container.querySelectorAll('a[aria-label^="Preview"]')).map(a => a.getAttribute('href'))).toEqual([

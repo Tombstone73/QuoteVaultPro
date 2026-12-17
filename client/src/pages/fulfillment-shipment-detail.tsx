@@ -1999,6 +1999,202 @@ function ShipmentEditor({
               </div>}
             </section>
 
+            <div ref={packingSection} className="overflow-hidden rounded-xl border border-border bg-card">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-4 py-3">
+                <h3 className="text-sm font-bold uppercase tracking-wider">Items in Shipment</h3>
+                {canFillPackageOne && isDraft && !upsDraftLocked && <Button type="button" variant="outline" size="sm"
+                  disabled={fillPackageOne} onClick={() => setFillPackageOne(true)}>Fill Package 1 with available quantities</Button>}
+                <span className="text-xs text-muted-foreground">{lineItemsByOrder.reduce((acc, group) => acc + group.lineItems.length, 0)} items total across {lineItemsByOrder.length} orders</span>
+              </div>
+              {!advancedPacking && <div className="flex flex-wrap items-center justify-between gap-3 p-6 text-sm"><div><p className="font-semibold">Items packed: {packedCount}</p><p className="mt-1 text-muted-foreground">Choose how many units are leaving now. Reduce Qty in this shipment for a partial shipment; set zero to leave a line out.</p></div>{isDraft && !upsDraftLocked && <Button type="button" variant="secondary" size="sm" onClick={() => setSplitMode(true)}>Split Shipment / Packages</Button>}</div>}
+              <div>
+                <table className="block w-full text-left">
+                  <thead className="sr-only">
+                    <tr className="border-b border-border bg-muted/30">
+                      {lineItemsByOrder.length > 1 && <th className="px-6 py-3 text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Order Ref</th>}
+                      <th className="px-4 py-3 text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Artwork / Item</th>
+                      <th className="px-6 py-3 text-center text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Ordered</th>
+                      <th className="px-6 py-3 text-center text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Remaining</th>
+                      <th className="px-6 py-3 text-center text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Qty in this shipment</th>
+                      <th className="px-6 py-3 text-center text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Package</th>
+                    </tr>
+                  </thead>
+                  <tbody className="block divide-y divide-border">
+                    {loadingOrders && (
+                      <tr className="block">
+                        <td colSpan={lineItemsByOrder.length > 1 ? 6 : 5} className="block px-4 py-6 text-center text-sm text-muted-foreground">
+                          <span className="inline-flex items-center gap-2">
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                            Loading order line items...
+                          </span>
+                        </td>
+                      </tr>
+                    )}
+
+                    {!loadingOrders && lineItemsByOrder.map((group) => (
+                      <Fragment key={group.orderId}>
+                        <tr key={`${group.orderId}-header`} className="block bg-muted/20">
+                          <td className="block px-4 py-2" colSpan={lineItemsByOrder.length > 1 ? 6 : 5}>
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] font-bold uppercase text-primary">Order #{group.orderNumber}</span>
+                              {isDraft && !embedded && group.lineItems.some(item => item.production.productionRequired) && <FulfillmentProductionOverride orderId={group.orderId} orderNumber={group.orderNumber} canOverride={fulfillmentByOrderId[group.orderId]?.permissions?.canConfirmPhysicalReadiness === true} />}
+                              <span className="h-px flex-1 bg-border" />
+                            </div>
+                          </td>
+                        </tr>
+
+                        {group.lineItems.map((item) => {
+                          const value = allocationInputByLineItemId[item.id] ?? String(allocatedByLineItemId[item.id] ?? 0);
+                          const hasError = validationErrors.has(item.id);
+                          const splits = shipment.items.filter(allocation => allocation.orderLineItemId === item.id);
+                          const addedSplits = newSplitRows.filter(row => row.orderLineItemId === item.id);
+                          const isSplit = splits.length > 1 || addedSplits.length > 0;
+                          const splitRows = [...splits.map(row => ({ ...row, newlyAdded: false })),
+                            ...addedSplits.map(row => ({ ...row, newlyAdded: true }))];
+                          const availability = availabilityByLineItemId.get(item.id);
+                          const productionOutstanding = item.production.productionRequired &&
+                            item.production.productionCompleteQuantity < item.production.orderedQuantity;
+                          const availableForThisDraft = availability
+                            ? Math.max(0, Math.min(availability.remainingQuantity, availability.readyQuantity) - availability.reservedElsewhere)
+                            : 0;
+                          return (
+                            <tr key={item.id} className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-4">
+                              {lineItemsByOrder.length > 1 && <td className="col-span-2 block text-xs font-mono text-muted-foreground sm:col-span-4">#{group.orderNumber}</td>}
+                              <td className="col-span-2 block min-w-0 sm:col-span-4">
+                                <div className="flex min-w-0 items-start gap-3"><div className="max-w-[140px] shrink-0">{item.artwork.length ? <div className="flex flex-wrap gap-1">{item.artwork.map((file, index) => <button key={`${file.id}-${file.fileRecordId}`} type="button" aria-label={`View artwork ${file.fileName} for ${item.label}, Order ${group.orderNumber}`} title={`${file.fileName} (${file.role || "artwork"})`} className="flex h-16 w-16 items-center justify-center overflow-hidden rounded border border-border bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setArtworkViewer({ attachments: toAttachmentViewerAttachments(item.artwork).map(file => ({ ...file, orderNumber: group.orderNumber })), initialIndex: index })}><AuthenticatedArtworkThumbnail fileRecordId={file.fileRecordId} fileName={file.fileName} mimeType={file.mimeType} previewStatus={file.previewStatus} previewError={file.previewError} alt={file.fileName} className="h-full w-full object-contain text-[10px]" fallback={<span className="p-1 text-[10px] text-muted-foreground">No artwork available</span>} /></button>)}</div> : <span className="block w-16 text-xs text-muted-foreground">No artwork available</span>}</div><div className="min-w-0 break-words"><p className="text-sm font-bold">{item.label}</p>{(item.size || item.material) && <p className="mt-1 text-xs text-muted-foreground">{[item.size, item.material].filter(Boolean).join(" · ")}</p>}{item.options.length > 0 && <p className="mt-1 text-xs text-muted-foreground">{item.options.join(" · ")}</p>}{item.artwork[0] && <p className="mt-1 text-[10px] text-muted-foreground">{item.artwork[0].role === "modified_production" || item.artwork[0].role === "production" ? "Production artwork first" : "Source artwork"}</p>}</div></div>
+                              </td>
+                              <td className="block text-sm"><span className="mb-1 block text-xs text-muted-foreground">Ordered</span>{availability?.orderedQuantity ?? item.orderedQty}{availability && <p className="mt-1 text-xs text-muted-foreground">Shipped {availability.shippedQuantity}</p>}</td>
+                              <td className={`block text-sm font-medium ${item.remainingQty === 0 ? "text-muted-foreground" : "text-foreground"}`}><span className="mb-1 block text-xs font-normal text-muted-foreground">Remaining</span>{availability?.remainingQuantity ?? item.remainingQty}
+                                {availability?.stock ? <StockFulfillmentSummary stock={availability.stock} orderId={group.orderId}
+                                  lineItemId={item.id} itemName={item.label} remainingQuantity={availability.remainingQuantity}
+                                  readyQuantity={availability.readyQuantity} eligibleQuantity={availableForThisDraft} reservedHere={availability.reservedHere}
+                                  canConfirm={isDraft && !upsDraftLocked && fulfillmentByOrderId[group.orderId]?.permissions?.canConfirmPhysicalReadiness === true}
+                                  onConfirmed={async () => { await shipmentQuery.refetch(); await onMutationComplete?.(); }} />
+                                  : availability && <p className="mt-1 text-xs font-normal text-muted-foreground">Ready {availability.readyQuantity} · Available unreserved {availableForThisDraft} · Reserved here {availability.reservedHere} · Other drafts {availability.reservedElsewhere}</p>}
+                                {availability && !availability.stock && item.production.productionRequired && (availability.readyQuantity < availability.remainingQuantity || readyRetryByLineId[item.id]) && <div className="mt-2 space-y-2 rounded border border-amber-500/40 bg-amber-500/5 p-2 text-xs font-normal">
+                                  <p className="font-semibold">{readyRetryByLineId[item.id] ? 'Inspection confirmation needs verification: ' : 'Remaining readiness: '}{!productionOutstanding
+                                    ? 'Use Production Completion Override to confirm the remaining physical units.'
+                                    : item.production.activeOwnerJobId ? `${item.production.stationLabel ?? 'Production'} work remains outstanding.`
+                                      : item.production.jobId ? 'A prior production job exists, but it is not the active owner. Review its routing before creating another job.'
+                                        : 'No active production job is assigned for this line.'}</p>
+                                  <p>Production complete {item.production.productionCompleteQuantity} of {item.production.orderedQuantity} · {item.production.label}</p>
+                                  {item.production.jobId && <a className="block font-semibold underline" href={`/production/jobs/${item.production.jobId}`}
+                                    onClick={event => { event.preventDefault(); navigate(`/production/jobs/${item.production.jobId}`); }}>Open {item.production.activeOwnerJobId ? 'current' : 'prior'} production job{item.production.stationLabel ? ` · ${item.production.stationLabel}` : ''}</a>}
+                                  {productionOutstanding && !item.production.activeOwnerJobId && <a className="block font-semibold underline" href={`/orders/${group.orderId}`}
+                                    onClick={event => { event.preventDefault(); navigate(`/orders/${group.orderId}`); }}>Open Order to review routing, then Save &amp; Route Jobs or Send Selected to Production</a>}
+                                  {isDraft && (productionOutstanding || readyRetryByLineId[item.id]) && fulfillmentByOrderId[group.orderId]?.permissions?.canConfirmPhysicalReadiness && <div className="space-y-1 border-t pt-2">
+                                    <p>Physically ready despite outstanding tracking? Confirm only the units you inspected. Production jobs stay open.</p>
+                                    {readyReviews.current[item.id] && <p>Reviewed ready quantity: {readyReviews.current[item.id].expected}. A changed quantity requires a fresh inspection.</p>}
+                                    <input type="text" inputMode="numeric" aria-label={`Ready quantity for ${item.label}`} placeholder={`1–${Math.max(0, availability.remainingQuantity - availability.readyQuantity)}`}
+                                      disabled={!!readyRetryByLineId[item.id]} value={readyQuantityInput[item.id] ?? ''} onChange={event => {
+                                        captureReadyReview(group.orderId, item.id); setReadyQuantityInput(previous => ({ ...previous, [item.id]: event.target.value })); }}
+                                      className="h-8 w-24 rounded border bg-background px-2" />
+                                    <input type="text" aria-label={`Physical readiness reason for ${item.label}`} placeholder="Why are these units physically ready?"
+                                      disabled={!!readyRetryByLineId[item.id]} value={readyReasonInput[item.id] ?? ''} onChange={event => {
+                                        captureReadyReview(group.orderId, item.id); setReadyReasonInput(previous => ({ ...previous, [item.id]: event.target.value })); }}
+                                      className="h-8 w-full rounded border bg-background px-2" />
+                                    <button type="button" className="rounded border px-2 py-1 font-semibold hover:bg-muted disabled:opacity-50" disabled={readyPendingLineId !== null || readyReviewRequired[item.id]}
+                                      onClick={() => void confirmPhysicalReady(group.orderId, item.id)}>{readyPendingLineId === item.id ? 'Confirming…' : readyRetryByLineId[item.id] ? 'Retry same confirmation' : 'Confirm items ready'}</button>
+                                    {readyReviewRequired[item.id] && <button type="button" className="rounded border px-2 py-1 font-semibold" disabled={readyPendingLineId !== null}
+                                      onClick={() => void refreshReadyInspection(group.orderId, item.id)}>Refresh readiness and inspect again</button>}
+                                    {readyErrorByLineId[item.id] && <p role="alert" className="text-destructive">{readyErrorByLineId[item.id]}</p>}
+                                  </div>}
+                                </div>}
+                              </td>
+                              <td className="block min-w-0">
+                                <span className="mb-1 block text-xs font-medium text-muted-foreground">Qty in this shipment</span>
+                                <div className="inline-flex items-center gap-2">
+                                  {!isSplit ? <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    aria-label={`Qty in this shipment: ${item.label}`}
+                                    min={0}
+                                    max={availableForThisDraft}
+                                    step={1}
+                                    value={value}
+                                    onFocus={(event) => event.currentTarget.select()}
+                                    disabled={!isDraft || upsDraftLocked || addingPackage || initializingAllocations}
+                                    className={`h-8 w-16 rounded border-2 bg-background text-center text-sm font-bold focus:border-primary focus:ring-0 ${hasError ? "border-red-500" : "border-primary/20"}`}
+                                    onChange={(event) => {
+                                      const raw = event.target.value.replace(/^0+(?=\d)/, '');
+                                      setAllocationInputByLineItemId(previous => ({ ...previous, [item.id]: raw }));
+                                      if (/^(0|[1-9]\d*)$/.test(raw))
+                                        setAllocatedByLineItemId((prev) => ({ ...prev, [item.id]: Number(raw) }));
+                                    }}
+                                    onBlur={() => {
+                                      if (value === '') {
+                                        setAllocationInputByLineItemId(previous => ({ ...previous, [item.id]: '0' }));
+                                        setAllocatedByLineItemId(previous => ({ ...previous, [item.id]: 0 }));
+                                      }
+                                    }}
+                                  /> : <div className="space-y-2">{splitRows.map(allocation => <div key={allocation.id} className="flex flex-wrap items-center gap-1 text-xs">
+                                    <select aria-label={`Box for ${item.label} allocation ${allocation.id}`} className="max-w-36 rounded border bg-background p-1"
+                                      value={(allocation.newlyAdded ? allocation.packageId : splitPackagesById[allocation.id] ?? allocation.packageId) ?? ''}
+                                      disabled={!isDraft || upsDraftLocked || addingPackage}
+                                      onChange={event => allocation.newlyAdded
+                                        ? setNewSplitRows(rows => rows.map(row => row.id === allocation.id ? { ...row, packageId: event.target.value } : row))
+                                        : setSplitPackagesById(previous => ({ ...previous, [allocation.id]: event.target.value }))}>
+                                      <option value="">Choose box</option>{shipment.packages.map(pkg => <option key={pkg.id} value={pkg.id}>{boxTitle(pkg.ordinal, shipment.packages)}</option>)}
+                                    </select>
+                                    <input type="text" inputMode="numeric" aria-label={`Quantity in box for ${item.label} allocation ${allocation.id}`}
+                                      disabled={!isDraft || upsDraftLocked || addingPackage}
+                                      className="h-8 w-16 rounded border bg-background text-center"
+                                      value={splitQuantityInputs[allocation.id] ?? String(allocation.newlyAdded ? allocation.quantity : splitQuantities[allocation.id] ?? allocation.quantity)}
+                                      onFocus={event => event.currentTarget.select()}
+                                      onChange={event => { const raw = event.target.value.replace(/^0+(?=\d)/, '');
+                                        setSplitQuantityInputs(previous => ({ ...previous, [allocation.id]: raw }));
+                                        if (!/^(0|[1-9]\d*)$/.test(raw)) return;
+                                        const next = Number(raw);
+                                        if (allocation.newlyAdded) setNewSplitRows(rows => rows.map(row => row.id === allocation.id ? { ...row, quantity: next } : row));
+                                        else setSplitQuantities(previous => ({ ...previous, [allocation.id]: next }));
+                                      }} onBlur={() => {
+                                        if (splitQuantityInputs[allocation.id] === '') {
+                                          setSplitQuantityInputs(previous => ({ ...previous, [allocation.id]: '0' }));
+                                          if (allocation.newlyAdded) setNewSplitRows(rows => rows.map(row => row.id === allocation.id ? { ...row, quantity: 0 } : row));
+                                          else setSplitQuantities(previous => ({ ...previous, [allocation.id]: 0 }));
+                                        }
+                                      }} />
+                                    {isDraft && !upsDraftLocked && <button type="button" disabled={addingPackage} className="rounded border px-1.5 py-1 text-xs"
+                                      onClick={() => allocation.newlyAdded
+                                        ? setNewSplitRows(rows => rows.filter(row => row.id !== allocation.id))
+                                        : setSplitQuantities(previous => ({ ...previous, [allocation.id]: 0 }))}>Remove allocation</button>}
+                                  </div>)}</div>}
+                                </div>
+                                {isDraft && !upsDraftLocked && shipment.packages.length > 1 && <button type="button" disabled={addingPackage} className="mt-2 rounded border px-2 py-1 text-xs"
+                                  onClick={() => void handleAddSplit(item.id)}>Add box allocation</button>}
+                                {hasError && <p className="mt-1 text-[10px] font-bold text-red-500">{!availability
+                                  ? 'Shipment readiness is unavailable. Reload before allocating this line.'
+                                  : availability.remainingQuantity === 0
+                                  ? 'No units remain available to ship on this line.'
+                                  : availability?.readyQuantity === 0 && availableForThisDraft === 0
+                                  ? availability.stock ? 'No stock is eligible for this shipment.' : 'No units are production-ready. Complete the required production work before allocating this line.'
+                                  : availability && availability.reservedElsewhere >= Math.min(availability.remainingQuantity, availability.readyQuantity) && availableForThisDraft === 0
+                                  ? 'Ready units are reserved by another shipment draft.'
+                                  : `Enter a whole quantity from 0 to ${availableForThisDraft} ready and unreserved.`}</p>}
+                              </td>
+                              <td className="block min-w-0">
+                                <span className="mb-1 block text-xs font-medium text-muted-foreground">Package</span>
+                                <select
+                                  aria-label={`Package assignment: ${item.label}, Order ${group.orderNumber}`}
+                                  className="h-8 w-full min-w-0 max-w-[180px] rounded border border-input bg-background px-2 text-xs"
+                                  disabled={!isDraft || upsDraftLocked || addingPackage || initializingAllocations || shipment.packages.length === 0 || isSplit}
+                                  value={packageByLineItemId[item.id] ?? (isSplit ? "" : draftPackageByLineItemId.get(item.id) ?? "")}
+                                  onChange={(event) => setPackageByLineItemId((prev) => ({ ...prev, [item.id]: event.target.value }))}
+                                >
+                                  <option value="">Unpacked</option>
+                                  {shipment.packages.map((pkg) => <option key={pkg.id} value={pkg.id}>{boxTitle(pkg.ordinal, shipment.packages)}</option>)}
+                                </select>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </Fragment>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
             <div ref={shipmentPackagesSection} className="scroll-mt-24 overflow-hidden rounded-xl border border-border bg-card">
               <div className="flex items-center justify-between border-b border-border bg-muted/30 px-6 py-3">
                 <div><h3 className="text-sm font-bold uppercase tracking-wider">Packages</h3><p className="text-xs text-muted-foreground">{advancedPacking ? "Assign split quantities to physical packages." : "Package count is derived from package records."}</p></div>
@@ -2314,202 +2510,6 @@ function ShipmentEditor({
                     </div></label>)}
                 </div>
               </section>}
-            <div ref={packingSection} className="overflow-hidden rounded-xl border border-border bg-card">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-4 py-3">
-                <h3 className="text-sm font-bold uppercase tracking-wider">Items in Shipment</h3>
-                {canFillPackageOne && isDraft && !upsDraftLocked && <Button type="button" variant="outline" size="sm"
-                  disabled={fillPackageOne} onClick={() => setFillPackageOne(true)}>Fill Package 1 with available quantities</Button>}
-                <span className="text-xs text-muted-foreground">{lineItemsByOrder.reduce((acc, group) => acc + group.lineItems.length, 0)} items total across {lineItemsByOrder.length} orders</span>
-              </div>
-              {!advancedPacking && <div className="flex flex-wrap items-center justify-between gap-3 p-6 text-sm"><div><p className="font-semibold">Items packed: {packedCount}</p><p className="mt-1 text-muted-foreground">Choose how many units are leaving now. Reduce Qty in this shipment for a partial shipment; set zero to leave a line out.</p></div>{isDraft && !upsDraftLocked && <Button type="button" variant="secondary" size="sm" onClick={() => setSplitMode(true)}>Split Shipment / Packages</Button>}</div>}
-              <div>
-                <table className="block w-full text-left">
-                  <thead className="sr-only">
-                    <tr className="border-b border-border bg-muted/30">
-                      {lineItemsByOrder.length > 1 && <th className="px-6 py-3 text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Order Ref</th>}
-                      <th className="px-4 py-3 text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Artwork / Item</th>
-                      <th className="px-6 py-3 text-center text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Ordered</th>
-                      <th className="px-6 py-3 text-center text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Remaining</th>
-                      <th className="px-6 py-3 text-center text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Qty in this shipment</th>
-                      <th className="px-6 py-3 text-center text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Package</th>
-                    </tr>
-                  </thead>
-                  <tbody className="block divide-y divide-border">
-                    {loadingOrders && (
-                      <tr className="block">
-                        <td colSpan={lineItemsByOrder.length > 1 ? 6 : 5} className="block px-4 py-6 text-center text-sm text-muted-foreground">
-                          <span className="inline-flex items-center gap-2">
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                            Loading order line items...
-                          </span>
-                        </td>
-                      </tr>
-                    )}
-
-                    {!loadingOrders && lineItemsByOrder.map((group) => (
-                      <Fragment key={group.orderId}>
-                        <tr key={`${group.orderId}-header`} className="block bg-muted/20">
-                          <td className="block px-4 py-2" colSpan={lineItemsByOrder.length > 1 ? 6 : 5}>
-                            <div className="flex items-center gap-2">
-                              <span className="text-[10px] font-bold uppercase text-primary">Order #{group.orderNumber}</span>
-                              {isDraft && !embedded && group.lineItems.some(item => item.production.productionRequired) && <FulfillmentProductionOverride orderId={group.orderId} orderNumber={group.orderNumber} canOverride={fulfillmentByOrderId[group.orderId]?.permissions?.canConfirmPhysicalReadiness === true} />}
-                              <span className="h-px flex-1 bg-border" />
-                            </div>
-                          </td>
-                        </tr>
-
-                        {group.lineItems.map((item) => {
-                          const value = allocationInputByLineItemId[item.id] ?? String(allocatedByLineItemId[item.id] ?? 0);
-                          const hasError = validationErrors.has(item.id);
-                          const splits = shipment.items.filter(allocation => allocation.orderLineItemId === item.id);
-                          const addedSplits = newSplitRows.filter(row => row.orderLineItemId === item.id);
-                          const isSplit = splits.length > 1 || addedSplits.length > 0;
-                          const splitRows = [...splits.map(row => ({ ...row, newlyAdded: false })),
-                            ...addedSplits.map(row => ({ ...row, newlyAdded: true }))];
-                          const availability = availabilityByLineItemId.get(item.id);
-                          const productionOutstanding = item.production.productionRequired &&
-                            item.production.productionCompleteQuantity < item.production.orderedQuantity;
-                          const availableForThisDraft = availability
-                            ? Math.max(0, Math.min(availability.remainingQuantity, availability.readyQuantity) - availability.reservedElsewhere)
-                            : 0;
-                          return (
-                            <tr key={item.id} className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-4">
-                              {lineItemsByOrder.length > 1 && <td className="col-span-2 block text-xs font-mono text-muted-foreground sm:col-span-4">#{group.orderNumber}</td>}
-                              <td className="col-span-2 block min-w-0 sm:col-span-4">
-                                <div className="flex min-w-0 items-start gap-3"><div className="max-w-[140px] shrink-0">{item.artwork.length ? <div className="flex flex-wrap gap-1">{item.artwork.map((file, index) => <button key={`${file.id}-${file.fileRecordId}`} type="button" aria-label={`View artwork ${file.fileName} for ${item.label}, Order ${group.orderNumber}`} title={`${file.fileName} (${file.role || "artwork"})`} className="flex h-16 w-16 items-center justify-center overflow-hidden rounded border border-border bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setArtworkViewer({ attachments: toAttachmentViewerAttachments(item.artwork).map(file => ({ ...file, orderNumber: group.orderNumber })), initialIndex: index })}><AuthenticatedArtworkThumbnail fileRecordId={file.fileRecordId} fileName={file.fileName} mimeType={file.mimeType} previewStatus={file.previewStatus} previewError={file.previewError} alt={file.fileName} className="h-full w-full object-contain text-[10px]" fallback={<span className="p-1 text-[10px] text-muted-foreground">No artwork available</span>} /></button>)}</div> : <span className="block w-16 text-xs text-muted-foreground">No artwork available</span>}</div><div className="min-w-0 break-words"><p className="text-sm font-bold">{item.label}</p>{(item.size || item.material) && <p className="mt-1 text-xs text-muted-foreground">{[item.size, item.material].filter(Boolean).join(" · ")}</p>}{item.options.length > 0 && <p className="mt-1 text-xs text-muted-foreground">{item.options.join(" · ")}</p>}{item.artwork[0] && <p className="mt-1 text-[10px] text-muted-foreground">{item.artwork[0].role === "modified_production" || item.artwork[0].role === "production" ? "Production artwork first" : "Source artwork"}</p>}</div></div>
-                              </td>
-                              <td className="block text-sm"><span className="mb-1 block text-xs text-muted-foreground">Ordered</span>{availability?.orderedQuantity ?? item.orderedQty}{availability && <p className="mt-1 text-xs text-muted-foreground">Shipped {availability.shippedQuantity}</p>}</td>
-                              <td className={`block text-sm font-medium ${item.remainingQty === 0 ? "text-muted-foreground" : "text-foreground"}`}><span className="mb-1 block text-xs font-normal text-muted-foreground">Remaining</span>{availability?.remainingQuantity ?? item.remainingQty}
-                                {availability?.stock ? <StockFulfillmentSummary stock={availability.stock} orderId={group.orderId}
-                                  lineItemId={item.id} itemName={item.label} remainingQuantity={availability.remainingQuantity}
-                                  readyQuantity={availability.readyQuantity} eligibleQuantity={availableForThisDraft} reservedHere={availability.reservedHere}
-                                  canConfirm={isDraft && !upsDraftLocked && fulfillmentByOrderId[group.orderId]?.permissions?.canConfirmPhysicalReadiness === true}
-                                  onConfirmed={async () => { await shipmentQuery.refetch(); await onMutationComplete?.(); }} />
-                                  : availability && <p className="mt-1 text-xs font-normal text-muted-foreground">Ready {availability.readyQuantity} · Available unreserved {availableForThisDraft} · Reserved here {availability.reservedHere} · Other drafts {availability.reservedElsewhere}</p>}
-                                {availability && !availability.stock && item.production.productionRequired && (availability.readyQuantity < availability.remainingQuantity || readyRetryByLineId[item.id]) && <div className="mt-2 space-y-2 rounded border border-amber-500/40 bg-amber-500/5 p-2 text-xs font-normal">
-                                  <p className="font-semibold">{readyRetryByLineId[item.id] ? 'Inspection confirmation needs verification: ' : 'Remaining readiness: '}{!productionOutstanding
-                                    ? 'Use Production Completion Override to confirm the remaining physical units.'
-                                    : item.production.activeOwnerJobId ? `${item.production.stationLabel ?? 'Production'} work remains outstanding.`
-                                      : item.production.jobId ? 'A prior production job exists, but it is not the active owner. Review its routing before creating another job.'
-                                        : 'No active production job is assigned for this line.'}</p>
-                                  <p>Production complete {item.production.productionCompleteQuantity} of {item.production.orderedQuantity} · {item.production.label}</p>
-                                  {item.production.jobId && <a className="block font-semibold underline" href={`/production/jobs/${item.production.jobId}`}
-                                    onClick={event => { event.preventDefault(); navigate(`/production/jobs/${item.production.jobId}`); }}>Open {item.production.activeOwnerJobId ? 'current' : 'prior'} production job{item.production.stationLabel ? ` · ${item.production.stationLabel}` : ''}</a>}
-                                  {productionOutstanding && !item.production.activeOwnerJobId && <a className="block font-semibold underline" href={`/orders/${group.orderId}`}
-                                    onClick={event => { event.preventDefault(); navigate(`/orders/${group.orderId}`); }}>Open Order to review routing, then Save &amp; Route Jobs or Send Selected to Production</a>}
-                                  {isDraft && (productionOutstanding || readyRetryByLineId[item.id]) && fulfillmentByOrderId[group.orderId]?.permissions?.canConfirmPhysicalReadiness && <div className="space-y-1 border-t pt-2">
-                                    <p>Physically ready despite outstanding tracking? Confirm only the units you inspected. Production jobs stay open.</p>
-                                    {readyReviews.current[item.id] && <p>Reviewed ready quantity: {readyReviews.current[item.id].expected}. A changed quantity requires a fresh inspection.</p>}
-                                    <input type="text" inputMode="numeric" aria-label={`Ready quantity for ${item.label}`} placeholder={`1–${Math.max(0, availability.remainingQuantity - availability.readyQuantity)}`}
-                                      disabled={!!readyRetryByLineId[item.id]} value={readyQuantityInput[item.id] ?? ''} onChange={event => {
-                                        captureReadyReview(group.orderId, item.id); setReadyQuantityInput(previous => ({ ...previous, [item.id]: event.target.value })); }}
-                                      className="h-8 w-24 rounded border bg-background px-2" />
-                                    <input type="text" aria-label={`Physical readiness reason for ${item.label}`} placeholder="Why are these units physically ready?"
-                                      disabled={!!readyRetryByLineId[item.id]} value={readyReasonInput[item.id] ?? ''} onChange={event => {
-                                        captureReadyReview(group.orderId, item.id); setReadyReasonInput(previous => ({ ...previous, [item.id]: event.target.value })); }}
-                                      className="h-8 w-full rounded border bg-background px-2" />
-                                    <button type="button" className="rounded border px-2 py-1 font-semibold hover:bg-muted disabled:opacity-50" disabled={readyPendingLineId !== null || readyReviewRequired[item.id]}
-                                      onClick={() => void confirmPhysicalReady(group.orderId, item.id)}>{readyPendingLineId === item.id ? 'Confirming…' : readyRetryByLineId[item.id] ? 'Retry same confirmation' : 'Confirm items ready'}</button>
-                                    {readyReviewRequired[item.id] && <button type="button" className="rounded border px-2 py-1 font-semibold" disabled={readyPendingLineId !== null}
-                                      onClick={() => void refreshReadyInspection(group.orderId, item.id)}>Refresh readiness and inspect again</button>}
-                                    {readyErrorByLineId[item.id] && <p role="alert" className="text-destructive">{readyErrorByLineId[item.id]}</p>}
-                                  </div>}
-                                </div>}
-                              </td>
-                              <td className="block min-w-0">
-                                <span className="mb-1 block text-xs font-medium text-muted-foreground">Qty in this shipment</span>
-                                <div className="inline-flex items-center gap-2">
-                                  {!isSplit ? <input
-                                    type="text"
-                                    inputMode="numeric"
-                                    aria-label={`Qty in this shipment: ${item.label}`}
-                                    min={0}
-                                    max={availableForThisDraft}
-                                    step={1}
-                                    value={value}
-                                    onFocus={(event) => event.currentTarget.select()}
-                                    disabled={!isDraft || upsDraftLocked || addingPackage || initializingAllocations}
-                                    className={`h-8 w-16 rounded border-2 bg-background text-center text-sm font-bold focus:border-primary focus:ring-0 ${hasError ? "border-red-500" : "border-primary/20"}`}
-                                    onChange={(event) => {
-                                      const raw = event.target.value.replace(/^0+(?=\d)/, '');
-                                      setAllocationInputByLineItemId(previous => ({ ...previous, [item.id]: raw }));
-                                      if (/^(0|[1-9]\d*)$/.test(raw))
-                                        setAllocatedByLineItemId((prev) => ({ ...prev, [item.id]: Number(raw) }));
-                                    }}
-                                    onBlur={() => {
-                                      if (value === '') {
-                                        setAllocationInputByLineItemId(previous => ({ ...previous, [item.id]: '0' }));
-                                        setAllocatedByLineItemId(previous => ({ ...previous, [item.id]: 0 }));
-                                      }
-                                    }}
-                                  /> : <div className="space-y-2">{splitRows.map(allocation => <div key={allocation.id} className="flex flex-wrap items-center gap-1 text-xs">
-                                    <select aria-label={`Box for ${item.label} allocation ${allocation.id}`} className="max-w-36 rounded border bg-background p-1"
-                                      value={(allocation.newlyAdded ? allocation.packageId : splitPackagesById[allocation.id] ?? allocation.packageId) ?? ''}
-                                      disabled={!isDraft || upsDraftLocked || addingPackage}
-                                      onChange={event => allocation.newlyAdded
-                                        ? setNewSplitRows(rows => rows.map(row => row.id === allocation.id ? { ...row, packageId: event.target.value } : row))
-                                        : setSplitPackagesById(previous => ({ ...previous, [allocation.id]: event.target.value }))}>
-                                      <option value="">Choose box</option>{shipment.packages.map(pkg => <option key={pkg.id} value={pkg.id}>{boxTitle(pkg.ordinal, shipment.packages)}</option>)}
-                                    </select>
-                                    <input type="text" inputMode="numeric" aria-label={`Quantity in box for ${item.label} allocation ${allocation.id}`}
-                                      disabled={!isDraft || upsDraftLocked || addingPackage}
-                                      className="h-8 w-16 rounded border bg-background text-center"
-                                      value={splitQuantityInputs[allocation.id] ?? String(allocation.newlyAdded ? allocation.quantity : splitQuantities[allocation.id] ?? allocation.quantity)}
-                                      onFocus={event => event.currentTarget.select()}
-                                      onChange={event => { const raw = event.target.value.replace(/^0+(?=\d)/, '');
-                                        setSplitQuantityInputs(previous => ({ ...previous, [allocation.id]: raw }));
-                                        if (!/^(0|[1-9]\d*)$/.test(raw)) return;
-                                        const next = Number(raw);
-                                        if (allocation.newlyAdded) setNewSplitRows(rows => rows.map(row => row.id === allocation.id ? { ...row, quantity: next } : row));
-                                        else setSplitQuantities(previous => ({ ...previous, [allocation.id]: next }));
-                                      }} onBlur={() => {
-                                        if (splitQuantityInputs[allocation.id] === '') {
-                                          setSplitQuantityInputs(previous => ({ ...previous, [allocation.id]: '0' }));
-                                          if (allocation.newlyAdded) setNewSplitRows(rows => rows.map(row => row.id === allocation.id ? { ...row, quantity: 0 } : row));
-                                          else setSplitQuantities(previous => ({ ...previous, [allocation.id]: 0 }));
-                                        }
-                                      }} />
-                                    {isDraft && !upsDraftLocked && <button type="button" disabled={addingPackage} className="rounded border px-1.5 py-1 text-xs"
-                                      onClick={() => allocation.newlyAdded
-                                        ? setNewSplitRows(rows => rows.filter(row => row.id !== allocation.id))
-                                        : setSplitQuantities(previous => ({ ...previous, [allocation.id]: 0 }))}>Remove allocation</button>}
-                                  </div>)}</div>}
-                                </div>
-                                {isDraft && !upsDraftLocked && shipment.packages.length > 1 && <button type="button" disabled={addingPackage} className="mt-2 rounded border px-2 py-1 text-xs"
-                                  onClick={() => void handleAddSplit(item.id)}>Add box allocation</button>}
-                                {hasError && <p className="mt-1 text-[10px] font-bold text-red-500">{!availability
-                                  ? 'Shipment readiness is unavailable. Reload before allocating this line.'
-                                  : availability.remainingQuantity === 0
-                                  ? 'No units remain available to ship on this line.'
-                                  : availability?.readyQuantity === 0 && availableForThisDraft === 0
-                                  ? availability.stock ? 'No stock is eligible for this shipment.' : 'No units are production-ready. Complete the required production work before allocating this line.'
-                                  : availability && availability.reservedElsewhere >= Math.min(availability.remainingQuantity, availability.readyQuantity) && availableForThisDraft === 0
-                                  ? 'Ready units are reserved by another shipment draft.'
-                                  : `Enter a whole quantity from 0 to ${availableForThisDraft} ready and unreserved.`}</p>}
-                              </td>
-                              <td className="block min-w-0">
-                                <span className="mb-1 block text-xs font-medium text-muted-foreground">Package</span>
-                                <select
-                                  aria-label={`Package assignment: ${item.label}, Order ${group.orderNumber}`}
-                                  className="h-8 w-full min-w-0 max-w-[180px] rounded border border-input bg-background px-2 text-xs"
-                                  disabled={!isDraft || upsDraftLocked || addingPackage || initializingAllocations || shipment.packages.length === 0 || isSplit}
-                                  value={packageByLineItemId[item.id] ?? (isSplit ? "" : draftPackageByLineItemId.get(item.id) ?? "")}
-                                  onChange={(event) => setPackageByLineItemId((prev) => ({ ...prev, [item.id]: event.target.value }))}
-                                >
-                                  <option value="">Unpacked</option>
-                                  {shipment.packages.map((pkg) => <option key={pkg.id} value={pkg.id}>{boxTitle(pkg.ordinal, shipment.packages)}</option>)}
-                                </select>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </Fragment>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
             <details className="rounded-xl border border-border bg-card p-4" open={!!form.internalNotes || undefined}><summary className="cursor-pointer text-sm font-semibold">Shipment Internal Notes</summary><textarea aria-label="Shipment internal notes" className="mt-3 w-full resize-none rounded border border-input bg-background p-3 text-sm" rows={2} placeholder="Internal shipping instructions..." value={form.internalNotes} disabled={!isDraft || upsDraftLocked} onChange={event => setForm(previous => ({ ...previous, internalNotes: event.target.value }))} /></details>
           </section>
 
