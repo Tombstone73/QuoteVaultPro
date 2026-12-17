@@ -4,7 +4,7 @@ import { db } from '../db';
 import { StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
 import { qbAdmin } from '../operations/quickbooks';
 import { fingerprint } from '../operations/readEvidence';
-import { getActiveConnection, importClosedQuickBooksHistory, quickBooksHistoryNumberKey, readQuickBooksHistorySource } from '../quickbooksService';
+import { getActiveConnection, importClosedQuickBooksHistory, isVoidedQuickBooksInvoice, quickBooksHistoryNumberKey, readQuickBooksHistorySource } from '../quickbooksService';
 import { withOperationalEventScope } from './operationalDependencyEvents';
 
 const pageSize = 500;
@@ -152,7 +152,7 @@ async function applyBatch(run: Run, items: Item[], rows: Record<string, unknown>
     if (!source) results.push({ id, outcome: 'exception', reason: 'The invoice disappeared from QuickBooks after the scan.' });
     else if (sourceDigest(source) !== item.source_digest) {
       results.push({ id, outcome: 'exception', reason: 'The source invoice changed after the scan. Review it in QuickBooks before importing.' });
-    } else if (/^\s*voided\b/i.test(String(source.PrivateNote ?? '')) || /^void(?:ed)?$/i.test(String(source.TxnStatus ?? ''))) {
+    } else if (isVoidedQuickBooksInvoice(source)) {
       results.push({ id, outcome: 'excluded', reason: 'Voided invoice.' });
     } else if (source.Balance != null && Number(source.Balance) > 0) {
       results.push({ id, outcome: 'open_ar', reason: 'Use the Open A/R workflow for this invoice.' });

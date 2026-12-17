@@ -2948,6 +2948,10 @@ export type QBInvoicePreviewRow = {
 /**
  * Classify a QB invoice as open A/R or historical based on its balance.
  */
+export function isVoidedQuickBooksInvoice(invoice: { PrivateNote?: unknown; TxnStatus?: unknown }) {
+  return /^\s*voided\b/i.test(String(invoice.PrivateNote ?? '')) || /^void(?:ed)?$/i.test(String(invoice.TxnStatus ?? ''));
+}
+
 function classifyQBInvoice(qbInvoice: any): 'open_ar' | 'historical' {
   return Number(qbInvoice.Balance ?? 0) > 0 ? 'open_ar' : 'historical';
 }
@@ -3113,6 +3117,18 @@ export function extractQBInvoiceCustomerPo(qbInvoice: any): { poNumber: string |
           return { poNumber: m[1].trim().slice(0, 100), source: 'line_description' };
         }
       }
+    }
+  }
+
+  // In the legacy export, sales2 mirrors the invoice number and sales3 carries the PO.
+  // Require the companion field before interpreting a generic sales3 label.
+  if (Array.isArray(qbInvoice.CustomField) && qbInvoice.DocNumber) {
+    const sales2 = qbInvoice.CustomField.filter((field: any) => String(field.Name).trim().toLowerCase() === 'sales2');
+    const sales3 = qbInvoice.CustomField.filter((field: any) => String(field.Name).trim().toLowerCase() === 'sales3');
+    if (sales2.length === 1 && sales3.length === 1
+      && String(sales2[0].StringValue ?? '').trim() === String(qbInvoice.DocNumber).trim()) {
+      const poNumber = String(sales3[0].StringValue ?? '').trim().replace(/\s+/g, ' ');
+      if (poNumber) return { poNumber: poNumber.slice(0, 100), source: 'custom_field_sales3' };
     }
   }
 
@@ -3377,7 +3393,7 @@ function buildQBInvoicePayloadInspection(params: {
   addField('Line[].Description', Array.isArray(qbInvoice.Line) ? qbInvoice.Line.map((line: any) => line?.Description).filter(hasQBValue) : null, customerPoSource === 'line_description' ? 'invoices.customerPoNumber' : null, customerPoSource === 'line_description' ? 'mapped' : 'ignored', 'Can be fallback source for customerPoNumber when useful line descriptions are found.', 'Joined fallback is capped at 100 characters.');
   addField('CustomerMemo', qbInvoice.CustomerMemo?.value ?? qbInvoice.CustomerMemo, customerPoSource === 'customer_memo' ? 'invoices.customerPoNumber' : null, customerPoSource === 'customer_memo' ? 'mapped' : 'ignored', 'Can be fallback source for customerPoNumber unless it looks like boilerplate.', 'Stored customerPoNumber is capped at 100 characters.');
   addField('PrivateNote', qbInvoice.PrivateNote, customerPoSource === 'private_note' ? 'invoices.customerPoNumber' : null, customerPoSource === 'private_note' ? 'mapped' : 'ignored', 'Can be fallback source for customerPoNumber when an explicit PO or useful note is found.', 'Stored customerPoNumber is capped at 100 characters.');
-  addField('CustomField[]', qbInvoice.CustomField, customerPoSource === 'custom_field' || customerPoSource === 'custom_field_reference' || customerPoSource === 'custom_field_sales1' ? 'invoices.customerPoNumber' : null, customerPoSource === 'custom_field' || customerPoSource === 'custom_field_reference' || customerPoSource === 'custom_field_sales1' ? 'mapped' : 'ignored', 'sales1 field (InfoFloPrint legacy) wins first; PO-named fields next; reference-named fields are fallback.', 'Stored customerPoNumber is capped at 100 characters.');
+  addField('CustomField[]', qbInvoice.CustomField, customerPoSource === 'custom_field' || customerPoSource === 'custom_field_reference' || customerPoSource === 'custom_field_sales1' || customerPoSource === 'custom_field_sales3' ? 'invoices.customerPoNumber' : null, customerPoSource === 'custom_field' || customerPoSource === 'custom_field_reference' || customerPoSource === 'custom_field_sales1' ? 'mapped' : 'ignored', 'sales1 field (InfoFloPrint legacy) wins first; PO-named fields next; reference-named fields are fallback.', 'Stored customerPoNumber is capped at 100 characters.');
   addField('BillAddr', qbInvoice.BillAddr, null, 'ignored');
   addField('ShipAddr', qbInvoice.ShipAddr, null, 'ignored');
 
@@ -3572,6 +3588,11 @@ async function buildQBInvoicePreviewRows(
       exclusionReasons.push('validation_error');
       cannotImportReason ??= links.length > 1 ? 'More than one PH invoice has this QuickBooks ID.'
         : 'The existing PH link has a conflicting customer, invoice ID, or source company.';
+    }
+    if (isVoidedQuickBooksInvoice(qbInvoice)) {
+      canImport = false;
+      exclusionReasons.push('validation_error');
+      cannotImportReason = 'Voided invoice.';
     }
     if (exclusionReasons.includes('classification_failed')) {
       canImport = false;
@@ -3894,6 +3915,7 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
       result.errors.push(`Invoice ${row.doc || row.id}: ${reason}`);
     };
     if (classification === 'skip') { result.skipped++; continue; }
+    if (isVoidedQuickBooksInvoice(qbInvoice)) { exclude('Voided invoice.'); continue; }
     if (row.currency !== 'USD' || totalCents == null || taxCents == null || balanceCents == null || taxCents > totalCents || balanceCents > totalCents) {
       exclude('Source amounts are missing, inconsistent, or in an unsupported currency.'); continue;
     }
@@ -3952,7 +3974,15 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
         if (!browserReview) row.skipReason = 'already_linked';
         result.skipped++; continue;
       }
-      if (existing.historicalArState === 'historical_open_ar_reconciled' || existing.historicalArState === 'historical_closed') {
+      const verifiedLegacyHistory = isHistorical && existing.isHistorical && existing.historicalArState == null
+        && existing.status === 'paid' && !existing.orderId && existing.qbId === row.id && existing.externalId === row.id
+        && existing.qbDocNumber === number.value.sourceDocNumber && existing.currency === row.currency
+        && sourceMoneyCents(existing.total) === totalCents && sourceMoneyCents(existing.tax) === taxCents
+        && sourceMoneyCents(existing.balanceDue) === balanceCents
+        && existing.issueDate.toISOString().slice(0, 10) === qbInvoice.TxnDate
+        && (existing.dueDate?.toISOString().slice(0, 10) ?? null) === (qbInvoice.DueDate || null);
+      if (existing.historicalArState === 'historical_open_ar_reconciled'
+        || existing.historicalArState === 'historical_closed' || verifiedLegacyHistory) {
         row.warnings.push('Already imported and classified. Reconcile changes to this invoice separately.');
         if (!browserReview) row.skipReason = 'already_linked';
         result.skipped++; continue;
@@ -3982,10 +4012,6 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
       }
     }
 
-    if (!browserReview && isHistorical && totalCents === 0) {
-      exclude('Zero-face invoice. Review it before importing.'); continue;
-    }
-
     const sourceNumber = number.value;
     const numberKey = sourceNumber.numberCore == null ? sourceNumber.displayNumber.toLowerCase() : String(sourceNumber.numberCore);
     const repeatedInSource = !!duplicateSourceNumbers?.has(row.id) || (numberCounts.get(numberKey) ?? 0) > 1;
@@ -4008,7 +4034,14 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
           return id && type ? [{ id, type }] : [];
         }) : [];
     const settledInSourceCents = totalCents - balanceCents;
+    const sourceAdjustmentLines = isHistorical && Array.isArray(qbInvoice.Line) ? qbInvoice.Line.flatMap((line: any) => {
+      const type = line.DetailType;
+      const amountCents = sourceMoneyCents(line.Amount);
+      return (type === 'SubTotalLineDetail' || type === 'DiscountLineDetail') && amountCents != null
+        ? [{ type, amountCents }] : [];
+    }) : [];
     const evidence = {
+      sourceAdjustmentLines,
       sourceCompanyId: source.companyId, sourceInvoiceId: row.id, customerId: localCustomerId,
       sourceCustomerId: qbCustomerRefId, sourceStatus: isHistorical ? 'closed' : 'open',
       sourceDate: qbInvoice.TxnDate, sourceDueDate: qbInvoice.DueDate || null, sourceDocNumber: identity.sourceDocNumber,
@@ -4019,6 +4052,7 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
     row.ar = historicalArState;
     row.action = existing ? 'activate' : isHistorical ? 'historical' : 'post';
     row.amountDueCents = balanceCents;
+    if (isHistorical && totalCents === 0) row.warnings.push('$0 invoice total. Source line amounts are retained when supplied.');
     if (existing && (existing.displayNumber || String(existing.number)) !== identity.displayNumber) {
       row.warnings.push(`Replace the staged PH number ${existing.displayNumber || existing.number} with the source number ${identity.displayNumber}.`);
     }

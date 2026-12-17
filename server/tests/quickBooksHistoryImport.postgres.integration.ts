@@ -349,9 +349,17 @@ test('historical source identity survives audited retirements, repeated referenc
     makeInvoice(92006, { DocNumber: '20504', CustomerRef: { value: '474' } }),
     makeInvoice(92007, { CustomerRef: { value: '701' } }),
     makeInvoice(92008, { CustomerRef: { value: '701' } }),
-    makeInvoice(92009, { DocNumber: 'Online', TotalAmt: 0, CustomerRef: { value: '701', name: 'Zero-face Online' } }),
+    makeInvoice(92009, { DocNumber: 'Online', TotalAmt: 0, CustomerRef: { value: '701', name: 'Zero total Online' } }),
     makeInvoice(92010, { DocNumber: '20544', CustomerRef: { value: '701' } }),
     makeInvoice(92011, { CustomerRef: { value: '154' } }),
+    makeInvoice(92012, { DocNumber: '11001', TotalAmt: 0, CustomerRef: { value: '701' },
+      CustomField: [{ Name: 'sales2', StringValue: '11001' }, { Name: 'sales3', StringValue: '147065  Daniel Reed' }],
+      Line: [
+        { DetailType: 'SalesItemLineDetail', Description: 'High tack vinyl', Amount: 2.75, SalesItemLineDetail: { Qty: 1, UnitPrice: 2.75 } },
+        { DetailType: 'SubTotalLineDetail', Amount: 2.75 },
+        { DetailType: 'DiscountLineDetail', Amount: 2.75 },
+      ] }),
+    makeInvoice(92013, { DocNumber: '15970', TotalAmt: 60, CustomerRef: { value: '701' } }),
   ];
   const existing = async (index: number, customerId: string, sourceCompanyId?: string) => {
     const row = source[index];
@@ -371,6 +379,11 @@ test('historical source identity survives audited retirements, repeated referenc
   const nativeAliasInvoice = await existing(5, walkIn);
   await existing(6, primary, 'other-realm');
   await existing(7, second, realm);
+  const oldPaid = await existing(12, primary);
+  await db.update(invoices).set({
+    importSource: 'quickbooks', isHistorical: true, tax: '0.00', currency: 'USD',
+    issueDate: new Date('2025-01-02T00:00:00Z'), dueDate: new Date('2025-02-02T00:00:00Z'),
+  }).where(eq(invoices.id, oldPaid.id));
   await db.insert(invoices).values({
     organizationId, createdByUserId: fixtureUser, customerId: primary,
     qbInvoiceId: '99210', externalAccountingId: '99210', invoiceNumber: 20544, displayNumber: '20544',
@@ -447,13 +460,12 @@ test('historical source identity survives audited retirements, repeated referenc
       } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }
     } else {
       await approve('92003');
-      expect((await run()).run).toMatchObject({ imported: 3, alreadyLinked: 3, openAr: 0, exceptions: 5 });
-      await approve('92009');
-      expect((await run()).run).toMatchObject({ imported: 0, alreadyLinked: 7, openAr: 0, exceptions: 4 });
+      expect((await run()).run).toMatchObject({ imported: 5, alreadyLinked: 4, openAr: 0, exceptions: 4 });
+      expect((await run()).run).toMatchObject({ imported: 0, alreadyLinked: 9, openAr: 0, exceptions: 4 });
     }
 
     const retry = (await latest()).body;
-    expect(retry.run).toMatchObject({ imported: 0, alreadyLinked: 7, openAr: 0, exceptions: 4, importedFaceCents: 0 });
+    expect(retry.run).toMatchObject({ imported: 0, alreadyLinked: 9, openAr: 0, exceptions: 4, importedFaceCents: 0 });
     expect(retry.exceptions).toMatchObject([
       { source_id: '92007', reason: expect.stringContaining('different QuickBooks company') },
       { source_id: '92008', reason: expect.stringContaining('conflicting customer') },
@@ -461,6 +473,18 @@ test('historical source identity survives audited retirements, repeated referenc
       { source_id: '92011', reason: expect.stringContaining('Match this QuickBooks customer') },
     ]);
     const saved = await db.select().from(invoices).where(eq(invoices.organizationId, organizationId));
+    const zero = saved.find(row => row.qbInvoiceId === '92012');
+    expect(zero).toMatchObject({
+      customerId: primary, displayNumber: '11001', customerPoNumber: '147065 Daniel Reed',
+      qbPoSource: 'custom_field_sales3', total: '0.00', balanceDue: '0.00', amountPaid: '0.00',
+      qbLineItemsSnapshot: [{ amount: 2.75, description: 'High tack vinyl', qty: 1, unitPrice: 2.75 }],
+      historicalArApprovalEvidence: { sourceAdjustmentLines: [
+        { type: 'SubTotalLineDetail', amountCents: 275 }, { type: 'DiscountLineDetail', amountCents: 275 },
+      ] },
+    });
+    expect(saved.find(row => row.qbInvoiceId === '92013')).toMatchObject({
+      id: oldPaid.id, historicalArState: null, total: '60.00', balanceDue: '0.00',
+    });
     const online = saved.filter(row => row.qbDocNumber === 'Online');
     expect(online).toHaveLength(4);
     expect(new Set(online.map(row => row.displayNumber)).size).toBe(4);
