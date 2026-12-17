@@ -22,7 +22,7 @@ import {
   resolveQuickBooksPaymentReference,
 } from './lib/quickBooksPaymentReference';
 import { resolveHistoricalQuickBooksInvoiceNumber } from '../shared/quickBooksHistoricalNumbering';
-import { findHistoricalQuickBooksInvoiceNumberConflicts } from './services/quickBooksHistoricalInvoiceNumbering.service';
+import { findHistoricalQuickBooksInvoiceNumberConflicts, numberClosedQuickBooksImport } from './services/quickBooksHistoricalInvoiceNumbering.service';
 import { isSuspiciousContactName, deriveQBContactName } from './lib/qbContactHelpers';
 import { fetchAllQBEntities } from './lib/qbPaginationHelper';
 import { buildQuickBooksInvoiceLinePayloadsWithDiagnostics, resolveOrderLineItemInvoicePricing } from './lib/downstreamEffectivePricing';
@@ -47,7 +47,7 @@ import {
 } from './services/quickbooksCredentialManager';
 import { refreshQuickBooksOAuthGrant } from './services/quickbooksOAuthProvider';
 import { getCanonicalInvoiceCustomerContext } from './services/invoiceCustomerProjection';
-import { resolveQuickBooksInvoiceCustomers } from './services/customerCanonicalIdentityService';
+import { resolveQuickBooksInvoiceCustomers, type QuickBooksInvoiceCustomerMatch } from './services/customerCanonicalIdentityService';
 
 export { mapLocalCustomerToQB } from './lib/quickbooksCustomerMapping';
 
@@ -3443,6 +3443,38 @@ function importSourceCustomerIds(invoices: any[]): string[] {
   })));
 }
 
+type QuickBooksInvoiceLink = {
+  customerId: string | null;
+  qbId: string | null;
+  externalId: string | null;
+  evidence: Record<string, unknown> | null;
+};
+
+function verifiesQuickBooksInvoiceLink(
+  invoice: QuickBooksInvoiceLink,
+  customer: Extract<QuickBooksInvoiceCustomerMatch, { id: string }>,
+  companyId: string, sourceInvoiceId: string, sourceCustomerId: string,
+) {
+  const { customerId, qbId, externalId, evidence } = invoice;
+  const customerPath = [customer.id, ...customer.archivedCustomerIds];
+  if (!customerId || !customerPath.includes(customerId)
+    || (qbId && qbId !== sourceInvoiceId) || (externalId && externalId !== sourceInvoiceId)
+    || (evidence?.sourceCompanyId != null && evidence.sourceCompanyId !== companyId)
+    || (evidence?.sourceInvoiceId != null && evidence.sourceInvoiceId !== sourceInvoiceId)
+    || (evidence?.sourceCustomerId != null && evidence.sourceCustomerId !== sourceCustomerId)
+    || (evidence?.customerId != null && (typeof evidence.customerId !== 'string' || !customerPath.includes(evidence.customerId)))) {
+    return false;
+  }
+  if (customerId !== customer.id) {
+    return evidence?.sourceCompanyId === companyId && evidence.sourceInvoiceId === sourceInvoiceId
+      && evidence.sourceCustomerId === sourceCustomerId;
+  }
+  // A legacy invoice on the survivor may have no saved provenance. For a
+  // retired identity require both existing invoice links to agree.
+  return !customer.usesRetiredId || evidence?.sourceCompanyId === companyId
+    || (qbId === sourceInvoiceId && externalId === sourceInvoiceId);
+}
+
 async function buildQBInvoicePreviewRows(
   companyId: string,
   organizationId: string,
@@ -3459,7 +3491,8 @@ async function buildQBInvoicePreviewRows(
 
   const localInvoices = await db
     .select({
-      id: invoices.id, externalAccountingId: invoices.externalAccountingId, qbInvoiceId: invoices.qbInvoiceId,
+      id: invoices.id, qbId: invoices.qbInvoiceId, externalId: invoices.externalAccountingId,
+      customerId: invoices.customerId, evidence: invoices.historicalArApprovalEvidence,
       importSource: invoices.importSource, historicalArState: invoices.historicalArState,
       balanceDue: invoices.balanceDue, orderId: invoices.orderId,
     })
@@ -3472,18 +3505,25 @@ async function buildQBInvoicePreviewRows(
       ),
     ));
 
-  const invoiceByQBId = new Map<string, (typeof localInvoices)[number]>();
+  const invoicesByQBId = new Map<string, typeof localInvoices>();
   for (const invoice of localInvoices) {
-    if (invoice.externalAccountingId) invoiceByQBId.set(invoice.externalAccountingId, invoice);
-    if (invoice.qbInvoiceId) invoiceByQBId.set(invoice.qbInvoiceId, invoice);
+    for (const id of Array.from(new Set([invoice.externalId, invoice.qbId]))) {
+      if (!id) continue;
+      const links = invoicesByQBId.get(id) ?? [];
+      links.push(invoice);
+      invoicesByQBId.set(id, links);
+    }
   }
 
   return qbInvoices.map((qbInvoice): QBInvoicePreviewRow => {
     const qbCustomerRefId: string | null = qbInvoice.CustomerRef?.value ?? null;
     const match = qbCustomerRefId ? customerByQBId.get(qbCustomerRefId) : undefined;
     const localCustomer = match && 'id' in match ? match : null;
-    const localInvoice = invoiceByQBId.get(String(qbInvoice.Id));
-    const alreadyImported = Boolean(localInvoice);
+    const sourceInvoiceId = String(qbInvoice.Id);
+    const links = invoicesByQBId.get(sourceInvoiceId) ?? [];
+    const [localInvoice] = links;
+    const alreadyImported = links.length === 1 && !!localCustomer && !!qbCustomerRefId
+      && verifiesQuickBooksInvoiceLink(localInvoice, localCustomer, companyId, sourceInvoiceId, qbCustomerRefId);
     const stagedForArReview = qbInvoice.Balance > 0 && localInvoice?.importSource === 'quickbooks'
       && localInvoice.historicalArState === 'historical_review_required'
       && Number(localInvoice.balanceDue) === 0 && !localInvoice.orderId;
@@ -3521,6 +3561,17 @@ async function buildQBInvoicePreviewRows(
     if (!localCustomer) {
       canImport = false;
       cannotImportReason ??= match && 'reason' in match ? match.reason : 'No matching PH customer.';
+    }
+    if (classification === 'open_ar' && localCustomer?.usesRetiredId) {
+      canImport = false;
+      exclusionReasons.push('missing_customer');
+      cannotImportReason = 'Review the active QuickBooks customer mapping before posting Open A/R.';
+    }
+    if (links.length > 0 && !alreadyImported) {
+      canImport = false;
+      exclusionReasons.push('validation_error');
+      cannotImportReason ??= links.length > 1 ? 'More than one PH invoice has this QuickBooks ID.'
+        : 'The existing PH link has a conflicting customer, invoice ID, or source company.';
     }
     if (exclusionReasons.includes('classification_failed')) {
       canImport = false;
@@ -3861,6 +3912,9 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
     const customer = resolvedCustomers.get(qbCustomerRefId);
     if (!customer) { exclude('Match this QuickBooks customer to PH before importing.'); continue; }
     if ('reason' in customer) { exclude(customer.reason); continue; }
+    if (!isHistorical && customer.usesRetiredId) {
+      exclude('Review the active QuickBooks customer mapping before posting Open A/R.'); continue;
+    }
     const localCustomerId = customer.id;
     row.customer = customer.id;
     row.customerName = customer.name;
@@ -3877,7 +3931,7 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
       historicalArState: invoices.historicalArState, evidence: invoices.historicalArApprovalEvidence,
       isHistorical: invoices.isHistorical, issueDate: invoices.issueDate, dueDate: invoices.dueDate,
     }).from(invoices).where(and(eq(invoices.organizationId, organizationId), or(
-      eq(invoices.qbInvoiceId, qbInvoice.Id), eq(invoices.externalAccountingId, qbInvoice.Id),
+      eq(invoices.qbInvoiceId, row.id), eq(invoices.externalAccountingId, row.id),
     ))).orderBy(invoices.id).limit(2);
     const matches = await (lock ? query.for('update') : query);
     if (matches.length > 1) { exclude('More than one PH invoice has this QuickBooks ID. Reconcile the links before posting.'); continue; }
@@ -3886,19 +3940,17 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
     if (existing) {
       row.local = existing.id;
       priorVersions[existing.id] = existing.rowVersion;
-      if (!browserReview && (existing.customerId !== localCustomerId
-        || (existing.evidence?.sourceCompanyId && existing.evidence.sourceCompanyId !== source.companyId)
-        || (existing.qbId && existing.externalId && existing.qbId !== existing.externalId))) {
+      const priorCompany = existing.evidence?.sourceCompanyId;
+      if (priorCompany != null && priorCompany !== source.companyId) {
+        exclude('The local invoice is linked to a different QuickBooks company.'); continue;
+      }
+      if (!verifiesQuickBooksInvoiceLink(existing, customer, source.companyId, row.id, qbCustomerRefId)) {
         exclude('The existing PH link has a conflicting customer, invoice ID, or source company.'); continue;
       }
       if (existing.importSource !== 'quickbooks') {
         row.warnings.push('Already linked to a native PH invoice. No new debt will be posted.');
         if (!browserReview) row.skipReason = 'already_linked';
         result.skipped++; continue;
-      }
-      const priorCompany = existing.evidence?.sourceCompanyId;
-      if (priorCompany != null && priorCompany !== source.companyId) {
-        exclude('The local invoice is linked to a different QuickBooks company.'); continue;
       }
       if (existing.historicalArState === 'historical_open_ar_reconciled' || existing.historicalArState === 'historical_closed') {
         row.warnings.push('Already imported and classified. Reconcile changes to this invoice separately.');
@@ -3930,17 +3982,20 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
       }
     }
 
-    if (duplicateSourceNumbers?.has(row.id)) {
-      exclude('More than one invoice in this QuickBooks history has the same invoice number.');
-      result.numberingConflicts++;
-      continue;
+    if (!browserReview && isHistorical && totalCents === 0) {
+      exclude('Zero-face invoice. Review it before importing.'); continue;
     }
-    const identity = number.value;
-    const numberKey = identity.numberCore == null ? identity.displayNumber.toLowerCase() : String(identity.numberCore);
-    const conflicts = await findHistoricalQuickBooksInvoiceNumberConflicts({
-      organizationId, identity, excludeInvoiceId: existing?.id, executor: db,
-    });
-    if (conflicts.length || (numberCounts.get(numberKey) ?? 0) > 1) {
+
+    const sourceNumber = number.value;
+    const numberKey = sourceNumber.numberCore == null ? sourceNumber.displayNumber.toLowerCase() : String(sourceNumber.numberCore);
+    const repeatedInSource = !!duplicateSourceNumbers?.has(row.id) || (numberCounts.get(numberKey) ?? 0) > 1;
+    const numberingQuery = { organizationId, identity: sourceNumber, excludeInvoiceId: existing?.id, executor: db };
+    const identity = isHistorical
+      ? await numberClosedQuickBooksImport({
+        ...numberingQuery, companyId: source.companyId, sourceInvoiceId: row.id, repeatedInSource,
+      })
+      : !repeatedInSource && !(await findHistoricalQuickBooksInvoiceNumberConflicts(numberingQuery)).length ? sourceNumber : null;
+    if (!identity) {
       exclude('Invoice number collision. Resolve the existing PH number or duplicate QuickBooks number before posting.');
       result.numberingConflicts++;
       continue;

@@ -8,10 +8,11 @@ if (!/^\d+$/.test(port ?? '') || Number(port) < 1024 || Number(port) > 65535
     || ![organizationId, userId].every(value => /^[\w-]+$/.test(value ?? ''))) throw new Error('Expected a disposable loopback import fixture');
 
 const isHistory = mode === 'customer-history';
-if (isHistory && ![historyCustomer, otherCustomer].every(value => /^[\w-]+$/.test(value ?? ''))) {
+const hasCustomers = isHistory || mode === 'repeated-history';
+if (hasCustomers && ![historyCustomer, otherCustomer].every(value => /^[\w-]+$/.test(value ?? ''))) {
   throw new Error('Expected disposable customer IDs');
 }
-const customerPaths = isHistory ? [`/customers/${historyCustomer}`, `/customers/${otherCustomer}`] : [];
+const customerPaths = hasCustomers ? [`/customers/${historyCustomer}`, `/customers/${otherCustomer}`] : [];
 const server = await startFixture(origin, '/e2e/local-workspace-page-width/quickbooks-open-ar-fixture.tsx', customerPaths);
 let browser;
 let page;
@@ -35,9 +36,9 @@ try {
         return route.fulfill({ json: { success: true, data: { orgs: [{ id: organizationId, role: 'admin',
           slug: organizationId, name: 'Migration fixture' }], lastActiveOrgId: organizationId } } });
       }
-      if (isHistory && url.pathname === '/api/orders') return route.fulfill({ json: [] });
+      if (hasCustomers && url.pathname === '/api/orders') return route.fulfill({ json: [] });
       if (/^\/api\/integrations\/quickbooks\/(?:status|history-import|import(?:-preview)?\/|jobs\/[\w-]+\/submission)/.test(url.pathname)
-          || (isHistory && /^\/api\/(?:invoices|customers)(?:\/|$)/.test(url.pathname))) {
+          || (hasCustomers && /^\/api\/(?:invoices|customers)(?:\/|$)/.test(url.pathname))) {
         const response = await route.fetch({ url: 'http://127.0.0.1:' + port + url.pathname + url.search });
         return route.fulfill({ response });
       }
@@ -47,7 +48,7 @@ try {
     return page;
   };
   page = await openFixtureTab();
-  await page.goto(origin + (customerPaths[0] ?? '/settings/integrations'), { waitUntil: 'commit', timeout: 15000 });
+  await page.goto(origin + (isHistory ? customerPaths[0] : '/settings/integrations'), { waitUntil: 'commit', timeout: 15000 });
 
   if (isHistory) {
     const invoicesTab = count => page.getByRole('button', { name: new RegExp(`^Invoices\\s*${count}$`) });
@@ -115,6 +116,59 @@ try {
     await expect(page.getByText('1-1 of 1 invoices')).toBeVisible();
     await expect(historical).toHaveCount(0);
     console.log('Browser verified 10 invoices become 11 after importing a closed QuickBooks invoice, including filters, search, safe row actions, detail and customer isolation.');
+  } else if (mode === 'repeated-history') {
+    const preview = page.getByRole('button', { name: 'Preview Historical', exact: true });
+    const history = page.getByRole('region', { name: 'Unattended historical invoice import' });
+    const confirm = page.getByRole('dialog', { name: 'Import remaining history' });
+    const onlineRows = () => page.getByRole('row').filter({ has: page.getByRole('cell', { name: 'Online', exact: true }) });
+    const complete = async (counts) => {
+      await history.getByRole('button', { name: 'Import remaining history', exact: true }).click();
+      await confirm.getByRole('button', { name: 'Authorize history import' }).click();
+      await expect(history).toContainText(counts, { timeout: 30000 });
+      await expect(history).toContainText('$0.00 added to Open A/R');
+    };
+    const importOnline = async (row, id) => {
+      await row.getByRole('checkbox').check();
+      await page.getByRole('button', { name: 'Review Selected (1)', exact: true }).click();
+      const review = page.getByRole('dialog', { name: 'Confirm QuickBooks invoice import' });
+      await expect(review).toContainText('Online');
+      await expect(review).toContainText('PH invoice QB-' + id + '-');
+      await expect(review).toContainText('Net addition to active A/R: $0.00');
+      await review.getByRole('button', { name: 'Confirm historical import' }).click();
+      await expect(page.getByRole('status').filter({ hasText: /completed: 1 created/ })).toBeVisible();
+    };
+    const checkCustomer = async (url, count, rejectedId) => {
+      await page.goto(origin + url);
+      await page.getByRole('button', { name: new RegExp('^Invoices\\s*\\d+$') }).click();
+      await page.getByPlaceholder(/Search invoices/).fill('Online');
+      await expect(page.getByText('1-' + count + ' of ' + count + ' invoices')).toBeVisible();
+      const rows = page.getByRole('row').filter({ hasText: 'QuickBooks Online' });
+      await expect(rows).toHaveCount(count);
+      await expect(rows.getByRole('link', { name: new RegExp('^QB-' + rejectedId + '-') })).toHaveCount(0);
+      for (const row of await rows.all()) {
+        await expect(row).toContainText('Paid Historical');
+        await expect(row.getByRole('link', { name: /^QB-/ })).toBeVisible();
+        await expect(row.getByRole('cell', { name: '$0.00', exact: true }).first()).toBeVisible();
+      }
+    };
+    await preview.click({ timeout: 60000 });
+    await expect(onlineRows()).toHaveCount(4);
+    await expect(page.getByRole('row').filter({ hasText: '92007' }).getByRole('checkbox')).toBeDisabled();
+    await importOnline(onlineRows().filter({ hasText: 'Second print shop' }), '92003');
+    await complete('3 imported · 3 already linked · 0 Open A/R · 0 excluded · 5 exceptions');
+    await expect(history).toContainText('Zero-face invoice');
+    await checkCustomer(customerPaths[0], 2, '92003');
+    await checkCustomer(customerPaths[1], 1, '92001');
+
+    await page.goto(origin + '/settings/integrations');
+    await preview.click();
+    await expect(onlineRows()).toHaveCount(1);
+    await importOnline(onlineRows(), '92009');
+    await complete('0 imported · 7 already linked · 0 Open A/R · 0 excluded · 4 exceptions');
+    await page.reload();
+    await expect(history).toContainText('0 imported · 7 already linked');
+    await checkCustomer(customerPaths[0], 3, '92003');
+    console.info('Chromium verified preview and approval, distinct Online references for two customers, customer-scoped search after navigation, reviewed zero-face import and an idempotent unattended retry.');
   } else if (mode === 'unattended') {
     const history = () => page.getByRole('region', { name: 'Unattended historical invoice import' });
     await page.getByRole('button', { name: 'Preview Historical', exact: true }).click({ timeout: 60000 });

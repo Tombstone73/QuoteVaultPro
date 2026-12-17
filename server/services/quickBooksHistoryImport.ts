@@ -156,8 +156,6 @@ async function applyBatch(run: Run, items: Item[], rows: Record<string, unknown>
       results.push({ id, outcome: 'excluded', reason: 'Voided invoice.' });
     } else if (source.Balance != null && Number(source.Balance) > 0) {
       results.push({ id, outcome: 'open_ar', reason: 'Use the Open A/R workflow for this invoice.' });
-    } else if (source.TotalAmt != null && Number(source.TotalAmt) === 0) {
-      results.push({ id, outcome: 'exception', reason: 'Zero-face invoice. Review it before importing.' });
     } else eligible.push(source);
   }
   if (eligible.length) {
