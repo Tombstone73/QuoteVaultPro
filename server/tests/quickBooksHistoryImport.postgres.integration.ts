@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { and, eq, sql } from 'drizzle-orm';
 import express from 'express';
 import request from 'supertest';
-import { accountingSyncJobs, customers, externalIdentityMappings, invoiceEmailDeliveryJobs, invoices, oauthConnections, organizations, productionJobs, userOrganizations, users } from '@shared/schema';
+import { accountingSyncJobs, auditLogs, customerContactLinks, customerContacts, customers, externalIdentityMappings, payments, invoiceEmailDeliveryJobs, invoices, oauthConnections, organizations, productionJobs, userOrganizations, users } from '@shared/schema';
 import { db, pool } from '../db';
 import { registerQuickBooksRoutes } from '../routes/quickbooks.routes';
 import { registerMvpInvoicingRoutes } from '../routes/mvpInvoicing.routes';
@@ -545,3 +545,102 @@ benchmark('100,000 invoices go through the durable census, provider batching and
     heapStartMiB: Math.round(beginning.heapUsed / 2 ** 20), heapPeakMiB: Math.round(peakHeap / 2 ** 20),
     rssStartMiB: Math.round(beginning.rss / 2 ** 20), rssPeakMiB: Math.round(peakRss / 2 ** 20) });
 }, 600_000);
+
+test('reviewed historical exceptions preserve active customer links and settle alternate invoice identities without new debt', async () => {
+  const { actor, realm, customerId } = await tenant();
+  const other = await tenant();
+  const { organizationId } = actor;
+  const personal = randomUUID(), contact = randomUUID(), graphic = randomUUID();
+  await db.update(customers).set({ externalAccountingId: '17' }).where(eq(customers.id, customerId));
+  await db.insert(customers).values([
+    { id: personal, organizationId, companyName: 'Named Walk In', customerType: 'individual' },
+    { id: graphic, organizationId, companyName: 'Graphic business', externalAccountingId: '64' },
+  ]);
+  await db.insert(customerContacts).values({ id: contact, organizationId, customerId: personal, firstName: 'Named', lastName: 'Walk In' });
+  await db.insert(customerContactLinks).values({ organizationId, customerId: personal, contactId: contact, status: 'active' });
+  const numbers = { link: '85651', cf: '85652', graphic: '85653', personal: '85654' };
+  const source = [
+    makeInvoice(Number(numbers.link), { CustomerRef: { value: '484', name: 'Link history' } }),
+    makeInvoice(Number(numbers.cf), { CustomerRef: { value: '138', name: 'CF history' } }),
+    makeInvoice(Number(numbers.graphic), { CustomerRef: { value: '64', name: 'Graphic business' } }),
+    makeInvoice(Number(numbers.personal), { CustomerRef: { value: '500', name: 'Named Walk In' } }),
+  ];
+  const existing = { organizationId, createdByUserId: fixtureUser, status: 'paid' as const,
+    issueDate: new Date('2025-01-02T08:00:00Z'), dueDate: new Date('2025-02-04T08:00:00Z'),
+    amountPaid: '30.25', total: '30.25', subtotal: '30.25', balanceDue: '0.00' };
+  const [graphicInvoice, personalInvoice] = await db.insert(invoices).values([
+    { ...existing, invoiceNumber: Number(numbers.graphic), displayNumber: numbers.graphic, customerId: graphic,
+      qbInvoiceId: '85000', externalAccountingId: '85000' },
+    { ...existing, invoiceNumber: Number(numbers.personal), displayNumber: numbers.personal, contactId: contact,
+      qbInvoiceId: numbers.personal, externalAccountingId: numbers.personal },
+  ]).returning();
+  const run = await startHistoryImport(actor, randomUUID(), realm, wake);
+  let time = Date.now() + 10000;
+  const read: NonNullable<Parameters<typeof stepHistoryImport>[1]> = async (_org, _company, input) => {
+    if ('ids' in input) return { count: 0, invoices: source.filter(row => input.ids.includes(row.Id)) };
+    return { count: source.length, invoices: input.start ? source : [] };
+  };
+  for (let i = 0; i < 6; i++) await stepHistoryImport(run.id, read, () => new Date(time += 2000));
+  expect((await getHistoryImport(actor, run.id))?.run).toMatchObject({ phase: 'complete', exceptions: 4 });
+
+  const app = express();
+  app.use(express.json());
+  const pass: express.RequestHandler = (_req, _res, next) => next();
+  const auth: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, { user: { id: fixtureUser, accountType: 'INTERNAL_USER', role: 'admin' },
+      orgRole: 'admin', organizationId: req.get('x-fixture-org') || organizationId });
+    next();
+  };
+  registerQuickBooksRoutes(app, { isAuthenticated: auth, tenantContext: pass, isAdminOrOwner: pass });
+  const provider = jest.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    expect(init?.method).toBe('GET');
+    const query = new URL(String(url)).searchParams.get('query') ?? '';
+    const ids = query.match(/WHERE Id IN \(([^)]+)\)/)?.[1].match(/\d+/g);
+    return Response.json({ QueryResponse: { Invoice: ids ? source.filter(row => ids.includes(row.Id)) : source } });
+  });
+  const review = (id: string) => request(app).post(prefix + '/history-import/' + run.id + '/exceptions/' + id + '/review');
+  const reason = 'Accounting verified these are the same business and the same closed history.';
+  try {
+    await review(numbers.link).set('x-fixture-org', other.actor.organizationId).send({ customerId, reason }).expect(404);
+    await review(numbers.graphic).send({ customerId, invoiceId: graphicInvoice.id, reason }).expect(409);
+    const outcomes = [];
+    for (const [id, targetId, invoiceId] of [
+      [numbers.link, customerId, undefined], [numbers.cf, customerId, undefined],
+      [numbers.personal, personal, personalInvoice.id], [numbers.graphic, graphic, graphicInvoice.id],
+    ] as const) {
+      const body = { customerId: targetId, invoiceId, reason };
+      const prepared = (await review(id).send(body).expect(200)).body;
+      expect(prepared.details).toMatchObject({ customerId: targetId, sourceId: id, balanceDue: 0, netArCents: 0 });
+      await review(id).send({ ...body, reason: reason + ' Changed', revision: prepared.revision }).expect(409);
+      const applied = (await review(id).send({ ...body, revision: prepared.revision }).expect(200)).body.receipt;
+      expect(applied).toMatchObject({ outcome: invoiceId ? 'reconciled' : 'imported', netArCents: 0 });
+      expect((await review(id).send({ ...body, revision: prepared.revision }).expect(200)).body.receipt)
+        .toEqual({ invoiceId: applied.invoiceId, outcome: 'already_linked', netArCents: 0 });
+      outcomes.push({ id, targetId, invoiceId: applied.invoiceId });
+    }
+
+    const saved = await db.select().from(invoices).where(eq(invoices.organizationId, organizationId));
+    expect(saved).toHaveLength(4);
+    for (const match of outcomes) expect(saved.find(row => row.id === match.invoiceId))
+      .toMatchObject({ customerId: match.targetId, status: 'paid', balanceDue: '0.00', total: '30.25' });
+    expect(saved.find(row => row.id === graphicInvoice.id)).toMatchObject({ qbInvoiceId: '85000',
+      externalAccountingId: '85000', dueDate: existing.dueDate, amountPaid: '30.25' });
+    expect(saved.find(row => row.id === personalInvoice.id)).toMatchObject({ qbInvoiceId: numbers.personal, contactId: null });
+    expect((await db.select().from(customers).where(eq(customers.id, customerId)))[0].externalAccountingId).toBe('17');
+    expect(await db.select().from(payments).where(eq(payments.organizationId, organizationId))).toHaveLength(0);
+    expect(await db.select().from(productionJobs).where(eq(productionJobs.organizationId, organizationId))).toHaveLength(0);
+    expect(await db.select().from(auditLogs).where(and(eq(auditLogs.organizationId, organizationId),
+      eq(auditLogs.actionType, 'quickbooks_closed_history_reviewed')))).toHaveLength(4);
+    const [personalAudit] = await db.select().from(auditLogs).where(and(eq(auditLogs.organizationId, organizationId),
+      eq(auditLogs.actionType, 'quickbooks_closed_history_reviewed'), eq(auditLogs.entityId, personalInvoice.id)));
+    expect(personalAudit.oldValues).toMatchObject({ contactId: contact });
+    expect((await getHistoryImport(actor, run.id))?.exceptions.every(row => row.resolvedInvoiceId)).toBe(true);
+    const preview = await request(app).get(prefix + '/import-preview/invoices').query({ scope: 'historical' }).expect(200);
+    expect(preview.body.data.rows).toEqual([]);
+    const retry = await startHistoryImport(actor, randomUUID(), realm, wake);
+    for (let i = 0; i < 6; i++) await stepHistoryImport(retry.id, read, () => new Date(time += 2000));
+    expect((await getHistoryImport(actor, retry.id))?.run).toMatchObject({ phase: 'complete', exceptions: 0, alreadyLinked: 4, imported: 0 });
+  } finally {
+    provider.mockRestore();
+  }
+});

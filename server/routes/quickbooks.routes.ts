@@ -28,6 +28,7 @@ import type { Express } from "express";
 import { changeHistoryImport, getHistoryImport, resumeHistoryAfterReconnect, startHistoryImport } from '../services/quickBooksHistoryImport';
 import { eq } from "drizzle-orm";
 import { organizations } from "@shared/schema";
+import { historyExceptionReviewInput, reviewClosedHistoryException } from '../services/quickBooksHistoryExceptionReview';
 import { qbAdmin, registerQuickBooksControls, listJobs, jobDetail, executeNativeQuickBooks, nativeReply } from '../operations/quickbooks';
 import { db } from "../db";
 import { getRequestOrganizationId } from "../tenantContext";
@@ -109,6 +110,11 @@ export function registerQuickBooksRoutes(
   app.post(historyPath + '/:id/control', isAuthenticated, tenantContext, isAdminOrOwner, history((actor, req) => {
     const body = z.object({ action: z.enum(['pause', 'resume']) }).strict().parse(req.body);
     return changeHistoryImport(actor, z.string().uuid().parse(req.params.id), body.action === 'pause');
+  }));
+
+  app.post(historyPath + '/:id/exceptions/:sourceId/review', isAuthenticated, tenantContext, isAdminOrOwner, history((actor, req) => {
+    const { id, sourceId } = z.object({ id: z.string().uuid(), sourceId: z.string().regex(/^\d{1,64}$/) }).parse(req.params);
+    return reviewClosedHistoryException(actor, id, sourceId, historyExceptionReviewInput.parse(req.body));
   }));
 
   operations.register(defineStaffRead({ ...admin, id: 'quickbooks.status', description: 'Check QuickBooks connection and health without returning OAuth diagnostics.',

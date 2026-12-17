@@ -48,6 +48,7 @@ import {
 import { refreshQuickBooksOAuthGrant } from './services/quickbooksOAuthProvider';
 import { getCanonicalInvoiceCustomerContext } from './services/invoiceCustomerProjection';
 import { resolveQuickBooksInvoiceCustomers, type QuickBooksInvoiceCustomerMatch } from './services/customerCanonicalIdentityService';
+import { readHistoryInvoiceLinks, verifiesHistoryInvoiceLink } from './services/quickBooksHistoryIdentity';
 
 export { mapLocalCustomerToQB } from './lib/quickbooksCustomerMapping';
 
@@ -3521,6 +3522,7 @@ async function buildQBInvoicePreviewRows(
       ),
     ));
 
+  const reviewedLinks = await readHistoryInvoiceLinks(organizationId, companyId, invoiceIds);
   const invoicesByQBId = new Map<string, typeof localInvoices>();
   for (const invoice of localInvoices) {
     for (const id of Array.from(new Set([invoice.externalId, invoice.qbId]))) {
@@ -3538,8 +3540,11 @@ async function buildQBInvoicePreviewRows(
     const sourceInvoiceId = String(qbInvoice.Id);
     const links = invoicesByQBId.get(sourceInvoiceId) ?? [];
     const [localInvoice] = links;
-    const alreadyImported = links.length === 1 && !!localCustomer && !!qbCustomerRefId
-      && verifiesQuickBooksInvoiceLink(localInvoice, localCustomer, companyId, sourceInvoiceId, qbCustomerRefId);
+    const reviewed = reviewedLinks.get(sourceInvoiceId);
+    const alreadyImported = !!localCustomer && (reviewed
+      ? links.every(link => link.id === reviewed.invoice?.id) && !isVoidedQuickBooksInvoice(qbInvoice)
+        && verifiesHistoryInvoiceLink(reviewed, qbInvoice, companyId, [localCustomer.id, ...localCustomer.archivedCustomerIds])
+      : links.length === 1 && !!qbCustomerRefId && verifiesQuickBooksInvoiceLink(localInvoice, localCustomer, companyId, sourceInvoiceId, qbCustomerRefId));
     const stagedForArReview = qbInvoice.Balance > 0 && localInvoice?.importSource === 'quickbooks'
       && localInvoice.historicalArState === 'historical_review_required'
       && Number(localInvoice.balanceDue) === 0 && !localInvoice.orderId;
@@ -3583,7 +3588,7 @@ async function buildQBInvoicePreviewRows(
       exclusionReasons.push('missing_customer');
       cannotImportReason = 'Review the active QuickBooks customer mapping before posting Open A/R.';
     }
-    if (links.length > 0 && !alreadyImported) {
+    if ((links.length > 0 || reviewed) && !alreadyImported) {
       canImport = false;
       exclusionReasons.push('validation_error');
       cannotImportReason ??= links.length > 1 ? 'More than one PH invoice has this QuickBooks ID.'
@@ -3885,6 +3890,7 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
   const writes: Array<() => Promise<void>> = [];
   const priorVersions: Record<string, string> = {};
   const numberCounts = new Map<string, number>();
+  const reviewedLinks = await readHistoryInvoiceLinks(organizationId, source.companyId, source.invoices.map(invoice => String(invoice.Id)), db);
   const resolvedCustomers = await resolveQuickBooksInvoiceCustomers({
     organizationId, companyId: source.companyId, sourceCustomerIds: importSourceCustomerIds(source.invoices), tx: db, lock,
   });
@@ -3958,6 +3964,20 @@ async function planImport({ organizationId, mode, user: createdByUserId, modes: 
     const matches = await (lock ? query.for('update') : query);
     if (matches.length > 1) { exclude('More than one PH invoice has this QuickBooks ID. Reconcile the links before posting.'); continue; }
     const existing = matches[0];
+    const reviewed = reviewedLinks.get(row.id);
+    if (reviewed) {
+      const id = reviewed.invoice?.id;
+      if (!isHistorical || !id || (existing && existing.id !== id)
+        || !verifiesHistoryInvoiceLink(reviewed, qbInvoice, source.companyId, [customer.id, ...customer.archivedCustomerIds])) {
+        exclude('The reviewed QuickBooks history link conflicts with the current invoice or customer. Review the link.');
+        continue;
+      }
+      row.local = id;
+      row.skipReason = 'already_linked';
+      row.warnings.push('Already reconciled to a PH invoice. No new debt will be posted.');
+      result.skipped++;
+      continue;
+    }
 
     if (existing) {
       row.local = existing.id;

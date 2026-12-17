@@ -1,6 +1,7 @@
 import { retireInvoicePaymentSessions, lockInvoicePaymentContext } from './invoicePaymentSession.service';
 import { and, asc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { db } from "../db";
+import { historyCustomerIdentity, historyIdentityKey } from "./quickBooksHistoryIdentity";
 import { withOperationalEventScope } from './operationalDependencyEvents';
 import { stageInvoiceTimestampChange } from './invoiceOperationalDependencies';
 import {
@@ -155,6 +156,14 @@ export async function resolveQuickBooksInvoiceCustomers(input: {
     .where(and(identityScope, inArray(externalIdentityMappings.sourceRecordId, sourceCustomerIds)))
     .orderBy(externalIdentityMappings.id);
   const sourceMappings = await (lock ? sourceMappingQuery.for("share") : sourceMappingQuery);
+  const historicalQuery = tx.select().from(externalIdentityMappings).where(and(
+    eq(externalIdentityMappings.organizationId, organizationId),
+    eq(externalIdentityMappings.entityType, "customer"),
+    eq(externalIdentityMappings.sourceSystem, "quickbooks"),
+    eq(externalIdentityMappings.sourceEntityType, historyCustomerIdentity),
+    inArray(externalIdentityMappings.sourceRecordId, sourceCustomerIds.map(id => historyIdentityKey(companyId, id))),
+  )).orderBy(externalIdentityMappings.id);
+  const historicalMappings = await (lock ? historicalQuery.for("share") : historicalQuery);
   const findCustomers = (condition: SQL) => tx.select({
     id: customers.id,
     companyName: customers.companyName,
@@ -169,7 +178,7 @@ export async function resolveQuickBooksInvoiceCustomers(input: {
   // Archived records still claim the source ID. Load all claimants and their
   // merge targets within this tenant before deciding where each claim ends.
   const directClaim = inArray(customers.externalAccountingId, sourceCustomerIds);
-  const mappedIds = sourceMappings.map(mapping => mapping.entityId)
+  const mappedIds = [...sourceMappings, ...historicalMappings].map(mapping => mapping.entityId)
     .concat(auditedAliases.flatMap(alias => [alias.archivedId, alias.survivorId]));
   const candidatesQuery = findCustomers(mappedIds.length
     ? or(directClaim, inArray(customers.id, mappedIds))!
@@ -268,12 +277,27 @@ export async function resolveQuickBooksInvoiceCustomers(input: {
     return { ...survivor, archivedCustomerIds: [alias.archivedId, ...survivor.archivedCustomerIds], usesRetiredId: true };
   };
 
+  const reviewedMappings = new Map(historicalMappings.map(mapping => [mapping.sourceRecordId, mapping]));
   for (const sourceId of sourceCustomerIds) {
+    const reviewed = reviewedMappings.get(historyIdentityKey(companyId, sourceId));
     const aliases = auditedAliases.filter(alias => alias.sourceId === sourceId);
     const claims = Array.from(claimants.get(sourceId) ?? []);
     const resolutions = aliases.map(resolveAlias).concat(
       claims.filter(id => !aliases.some(alias => alias.archivedId === id)).map(id => resolveClaim(sourceId, id)),
     );
+    if (reviewed) {
+      const customer = customersById.get(reviewed.entityId);
+      const metadata = reviewed.metadataJson as Record<string, unknown> | null;
+      const mappings = mappingsByCustomer.get(reviewed.entityId) ?? [];
+      const activeId = customer && getQuickBooksCompanyId(customer, mappings);
+      if (!customer || customer.mergedIntoCustomerId || !customer.isActive || customer.status !== "active"
+        || metadata?.sourceCompanyId !== companyId || metadata?.sourceCustomerId !== sourceId
+        || metadata?.activeQuickBooksId !== activeId || (activeId ? conflictingMapping(customer.id, activeId) : mappings.length > 0)) {
+        resolutions.push({ reason: "The reviewed historical QuickBooks customer mapping changed. Review the customer link." });
+      } else {
+        resolutions.push({ id: customer.id, name: customer.companyName, archivedCustomerIds: [], usesRetiredId: activeId !== sourceId });
+      }
+    }
     const [first] = resolutions;
     const blocked = resolutions.find(match => "reason" in match);
     if (blocked) {
@@ -284,7 +308,7 @@ export async function resolveQuickBooksInvoiceCustomers(input: {
       matches.set(sourceId, {
         ...first,
         archivedCustomerIds: Array.from(new Set(resolutions.flatMap(match => "id" in match ? match.archivedCustomerIds : []))),
-        usesRetiredId: aliases.length > 0,
+        usesRetiredId: resolutions.some(match => "id" in match && match.usesRetiredId),
       });
     } else {
       matches.set(sourceId, { reason: "More than one PH customer is linked to this QuickBooks customer." });
@@ -293,6 +317,32 @@ export async function resolveQuickBooksInvoiceCustomers(input: {
   return matches;
 }
 
+
+export async function recordReviewedQuickBooksHistoryCustomer(input: {
+  organizationId: string; companyId: string; sourceCustomerId: string; sourceName: string;
+  target: Customer; actorId: string; runId: string; sourceInvoiceId: string; reason: string;
+}, tx: CustomerIdentityTransaction) {
+  const { organizationId, companyId, sourceCustomerId, target } = input;
+  const resolve = async () => (await resolveQuickBooksInvoiceCustomers({
+    organizationId, companyId, sourceCustomerIds: [sourceCustomerId], tx, lock: true,
+  })).get(sourceCustomerId);
+  const current = await resolve();
+  if (current && "id" in current && current.id === target.id) return;
+  if (!current || !("reason" in current) || current.reason !== "Match this QuickBooks customer to PH before importing.") {
+    throw new CustomerIdentityConflictError("HISTORICAL_CUSTOMER_CONFLICT", "This QuickBooks customer has conflicting PH links.");
+  }
+  await tx.insert(externalIdentityMappings).values({
+    organizationId, entityType: "customer", entityId: target.id, sourceSystem: "quickbooks",
+    sourceEntityType: historyCustomerIdentity, sourceRecordId: historyIdentityKey(companyId, sourceCustomerId),
+    sourceDisplayName: input.sourceName.slice(0, 255),
+    metadataJson: { sourceCompanyId: companyId, sourceCustomerId, activeQuickBooksId: cleanId(target.externalAccountingId),
+      actorId: input.actorId, runId: input.runId, reviewedSourceInvoiceId: input.sourceInvoiceId, reason: input.reason },
+  });
+  const confirmed = await resolve();
+  if (!confirmed || !("id" in confirmed) || confirmed.id !== target.id) {
+    throw new CustomerIdentityConflictError("HISTORICAL_CUSTOMER_CONFLICT", "The new historical link did not resolve to the reviewed customer.");
+  }
+}
 
 export function decideCustomerMerge(input: {
   left: CustomerIdentityRecord;
