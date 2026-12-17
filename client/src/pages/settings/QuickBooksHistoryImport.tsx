@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/queryClient';
+import { useCustomerSearchPage, useDebouncedValue } from '@/hooks/useCustomerSearch';
+import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 
@@ -14,7 +16,7 @@ type Run = {
 };
 type Detail = {
   run: Run;
-  exceptions: Array<{ source_id: string; document_number: string; reason: string }>;
+  exceptions: Array<{ source_id: string; document_number: string; reason: string; resolvedInvoiceId?: string | null }>;
   nextAfter: string | null;
 };
 
@@ -47,6 +49,7 @@ export function QuickBooksHistoryImport({ organizationId, companyId, connected }
 }) {
   const client = useQueryClient();
   const [confirm, setConfirm] = useState(false);
+  const [exception, setException] = useState<Detail['exceptions'][number] | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const requestId = useRef<string | null>(null);
   const previousImports = useRef<number | undefined>(undefined);
@@ -123,7 +126,13 @@ export function QuickBooksHistoryImport({ organizationId, companyId, connected }
                 {visible?.exceptions.map(item => (
                   <li key={item.source_id} className="py-1">
                     <span className="font-medium">{item.document_number || 'Invoice number missing'}</span>{' '}
-                    <span className="text-muted-foreground">(QuickBooks ID {item.source_id})</span> · {item.reason.replace(/zero-face invoice/i, '$$0 invoice total')}
+                    <span className="text-muted-foreground">(QuickBooks ID {item.source_id})</span> ·{' '}
+                    {item.resolvedInvoiceId
+                      ? <a className="underline" href={'/invoices/' + item.resolvedInvoiceId}>Open resolved invoice</a>
+                      : <>
+                        {item.reason.replace(/zero-face invoice/i, '$$0 invoice total')}{' '}
+                        {!active && canResume && <Button variant="link" size="sm" onClick={() => setException(item)}>Review exception {item.source_id}</Button>}
+                      </>}
                   </li>
                 ))}
               </ul>
@@ -136,6 +145,8 @@ export function QuickBooksHistoryImport({ organizationId, companyId, connected }
       {connected && companyId && !active && !query.isLoading && !query.isError && (
         <Button variant="outline" onClick={() => { mutation.reset(); setConfirm(true); }}>Import remaining history</Button>
       )}
+      {exception && run && <HistoryExceptionDialog item={exception} runId={run.id} close={() => setException(null)}
+        refresh={() => { void client.invalidateQueries({ queryKey }); void client.invalidateQueries({ queryKey: ['invoices'] }); }} />}
       <Dialog open={confirm} onOpenChange={setConfirm}>
         <DialogContent>
           <DialogHeader>
@@ -153,5 +164,93 @@ export function QuickBooksHistoryImport({ organizationId, companyId, connected }
         </DialogContent>
       </Dialog>
     </section>
+  );
+}
+
+const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+type ExceptionReview = {
+  revision?: string;
+  details?: {
+    action: string; companyId: string; sourceId: string; sourceNumber: string; sourceCustomerId: string; sourceCustomer: string;
+    customerName: string; activeQuickBooksId?: string; originalQuickBooksId?: string;
+    total: number; balanceDue: number; issueDate: string; existingDueDate?: string; sourceDueDate?: string; attachCustomer: boolean;
+  };
+  receipt?: { invoiceId: string; outcome: 'imported' | 'reconciled' | 'already_linked' };
+};
+
+function HistoryExceptionDialog({ item, runId, close, refresh }: {
+  item: Detail['exceptions'][number]; runId: string; close: () => void; refresh: () => void;
+}) {
+  const [search, setSearch] = useState('');
+  const [customer, setCustomer] = useState<{ id: string; name: string } | null>(null);
+  const [invoice, setInvoice] = useState('');
+  const [reason, setReason] = useState('');
+  const query = useDebouncedValue(search);
+  const candidates = useCustomerSearchPage({ search: query, pageSize: 10, enabled: query.trim().length >= 2 && !customer });
+  const mutation = useMutation({
+    mutationFn: (revision?: string) => {
+      const invoiceId = invoice.trim().replace(/^https?:\/\/[^/]+\/invoices\//, '').split(/[?#]/)[0];
+      return request<ExceptionReview>(path + '/' + runId + '/exceptions/' + item.source_id + '/review', {
+        customerId: customer?.id, invoiceId: invoiceId || undefined, reason, revision,
+      });
+    },
+    onSuccess: result => { if (result.receipt) refresh(); },
+  });
+  const { details, revision, receipt } = mutation.data ?? {};
+  return (
+    <Dialog open onOpenChange={open => { if (!open && !mutation.isPending) close(); }}>
+      <DialogContent className="max-h-[85vh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>Review QuickBooks invoice {item.document_number}</DialogTitle>
+          <DialogDescription>QuickBooks invoice ID {item.source_id}. A closed history review adds $0 to Open A/R.</DialogDescription>
+        </DialogHeader>
+        {receipt ? <p role="status">
+          {receipt.outcome === 'imported' ? 'Imported historical invoice.' : 'Existing invoice accounted for.'}{' '}
+          <a className="underline" href={'/invoices/' + receipt.invoiceId}>Open invoice</a>
+        </p> : details ? (
+          <div className="space-y-2 text-sm">
+            <p className="font-semibold">{details.action}</p>
+            <p>QuickBooks company {details.companyId} · {details.sourceCustomer} ({details.sourceCustomerId})</p>
+            <p>PH customer {details.customerName}{details.activeQuickBooksId ? ' · Retain active QuickBooks ID ' + details.activeQuickBooksId : ''}</p>
+            <p>Invoice {details.sourceNumber} · Issued {details.issueDate} · Total {money.format(details.total)} · Due {money.format(details.balanceDue)}</p>
+            {details.originalQuickBooksId && <p>Retain existing QuickBooks invoice ID {details.originalQuickBooksId} and the saved amounts.</p>}
+            {details.originalQuickBooksId && details.existingDueDate?.slice(0, 10) !== details.sourceDueDate && (
+              <p>Retain PH due date {details.existingDueDate?.slice(0, 10) || 'none'}. The source due date is {details.sourceDueDate || 'none'}.</p>
+            )}
+            {details.attachCustomer && <p>File the existing paid invoice under this individual customer. Keep the prior contact in the audit and preserve the original order and payments.</p>}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {customer ? <div className="flex items-center justify-between gap-2">
+              <span>{customer.name}</span><Button variant="outline" size="sm" onClick={() => setCustomer(null)}>Change customer</Button>
+            </div> : <div className="space-y-1">
+              <label htmlFor="history-customer">Search PH customers</label>
+              <Input id="history-customer" value={search} onChange={event => setSearch(event.target.value)} />
+              {candidates.isError && <p role="alert">Customer search failed.</p>}
+              {candidates.data?.customers.map(row => (
+                <Button variant="ghost" type="button" key={row.id} className="w-full justify-start" onClick={() => {
+                  setCustomer({ id: row.id, name: row.companyName ?? row.id });
+                }}>{row.companyName ?? row.id}</Button>
+              ))}
+            </div>}
+            <div className="space-y-1">
+              <label htmlFor="history-existing-invoice">Existing PH invoice link or ID (if reconciling)</label>
+              <Input id="history-existing-invoice" value={invoice} onChange={event => setInvoice(event.target.value)} />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="history-review-reason">Reason for the decision</label>
+              <Input id="history-review-reason" value={reason} maxLength={500} onChange={event => setReason(event.target.value)} />
+            </div>
+          </div>
+        )}
+        {mutation.error && <p role="alert">{mutation.error.message}</p>}
+        <DialogFooter>
+          <Button variant="outline" disabled={mutation.isPending} onClick={close}>{receipt ? 'Done' : 'Cancel'}</Button>
+          {!receipt && (details
+            ? <Button disabled={mutation.isPending || !revision} onClick={() => mutation.mutate(revision)}>Apply reviewed decision</Button>
+            : <Button disabled={!customer || reason.trim().length < 8 || mutation.isPending} onClick={() => mutation.mutate(undefined)}>Review decision</Button>)}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

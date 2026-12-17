@@ -6,6 +6,7 @@ import { qbAdmin } from '../operations/quickbooks';
 import { fingerprint } from '../operations/readEvidence';
 import { getActiveConnection, importClosedQuickBooksHistory, isVoidedQuickBooksInvoice, quickBooksHistoryNumberKey, readQuickBooksHistorySource } from '../quickbooksService';
 import { withOperationalEventScope } from './operationalDependencyEvents';
+import { readHistoryInvoiceLinks } from './quickBooksHistoryIdentity';
 
 const pageSize = 500;
 const batchSize = 50;
@@ -129,8 +130,12 @@ export async function getHistoryImport(actor: StaffOperationActor, id?: string, 
     WHERE run_id=${run.id} AND outcome='exception' AND source_id > ${after ?? ''}
     ORDER BY source_id LIMIT ${exceptionPageSize + 1}
   `) : { rows: [] };
-  return { run: publicRun(run), exceptions: rows.slice(0, exceptionPageSize),
-    nextAfter: rows.length > exceptionPageSize ? rows[exceptionPageSize - 1].source_id : null };
+  const page = rows.slice(0, exceptionPageSize);
+  const links = await readHistoryInvoiceLinks(actor.organizationId, run.company_id, page.map(row => row.source_id));
+  return { run: publicRun(run), exceptions: page.map(row => {
+    const link = links.get(row.source_id);
+    return { ...row, resolvedInvoiceId: link?.invoice?.id ?? null };
+  }), nextAfter: rows.length > exceptionPageSize ? rows[exceptionPageSize - 1].source_id : null };
 }
 
 function sourceIdentity(row: Record<string, unknown>) {

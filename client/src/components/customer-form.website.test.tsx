@@ -22,3 +22,13 @@ describe('Customer website input', () => {
     }
   });
 });
+
+describe('Customer primary contact input', () => {
+  const contactSchema = customerSchema.pick({ primaryContact: true });
+  it('omits a blank contact so staff can link an existing person', () => {
+    expect(contactSchema.parse({ primaryContact: { firstName: '', lastName: '', email: '', isPrimary: true } }).primaryContact).toBeUndefined();
+  });
+  it('still validates a partially entered contact', () => {
+    expect(contactSchema.safeParse({ primaryContact: { firstName: 'Janet', lastName: '', email: '' } }).success).toBe(false);
+  });
+});
