@@ -1923,6 +1923,12 @@
     },
     {
       "idx":295,"version":"7","when":1798934400000,"tag":"0301_quickbooks_history_import","breakpoints":true
+    },
+    {
+      "idx":297,"version":"7","when":1799107200000,"tag":"0303_customer_credit_summaries","breakpoints":true
+    },
+    {
+      "idx":298,"version":"7","when":1799193600000,"tag":"0304_customer_credit_summary_write_locks","breakpoints":true
     }
   ]
 }

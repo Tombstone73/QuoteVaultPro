@@ -9,6 +9,7 @@ import { sql } from 'drizzle-orm';
 import { relations } from 'drizzle-orm';
 import {
   type AnyPgColumn,
+  bigint,
   boolean,
   customType,
   date,
@@ -2759,6 +2760,17 @@ export const customers = pgTable("customers", {
     .where(sql`customer_type = 'individual' AND source_contact_id IS NOT NULL`),
   index("customers_merged_into_customer_idx").on(table.organizationId, table.mergedIntoCustomerId),
 ]);
+
+// Materialized credit position, maintained in the same transaction as
+// financial source writes. Credit limits remain on the customer record.
+export const customerCreditSummaries = pgTable("customer_credit_summaries", {
+  organizationId: varchar("organization_id").notNull(),
+  customerId: varchar("customer_id").notNull(),
+  outstandingArCents: bigint("outstanding_ar_cents", { mode: "number" }).notNull(),
+  invoicePendingBillingCents: bigint("invoice_pending_billing_cents", { mode: "number" }).notNull(),
+  unbilledOpenOrdersCents: bigint("unbilled_open_orders_cents", { mode: "number" }).notNull(),
+  openWorkCents: bigint("open_work_cents", { mode: "number" }).notNull(),
+}, (table) => [primaryKey({ columns: [table.organizationId, table.customerId] })]);
 
 export const customerMergeOperations = pgTable("customer_merge_operations", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),

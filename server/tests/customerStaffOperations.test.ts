@@ -12,7 +12,7 @@ jest.unstable_mockModule('../storage', () => ({ storage: { getCustomersPaged, ge
 const select = jest.fn((fields?: Record<string, unknown>) => ({ from: () => ({ where: () => ({ orderBy: () => ({ limit: async () => [fields
   ? Object.fromEntries(Object.keys(fields).map(k => [k, k])) : { marginPercentage: 50, carrierAccountNumber: 'private' }] }) }) }) }));
 jest.unstable_mockModule('../db', () => ({ db: { select } }));
-jest.unstable_mockModule('../services/customerCreditExposureService', () => ({ getCustomerCreditExposures: exposures, getCustomerCreditExposure: async () => ({ availableCreditCents: 7000 }) }));
+jest.unstable_mockModule('../services/customerCreditExposureService', () => ({ getListCustomerCreditExposures: exposures, getCustomerCreditExposure: async () => ({ availableCreditCents: 7000 }) }));
 const app = express();
 const member = { userId: 'employee', organizationId: 'north', organizationRole: 'member', permissions: [] };
 const mw = (_req: any, _res: any, next: any) => next();

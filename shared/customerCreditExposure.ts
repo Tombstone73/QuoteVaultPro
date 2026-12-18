@@ -87,27 +87,43 @@ export function buildCustomerCreditExposure(
     if (bucket === "pending_billing") totals.pendingBillingCents += remainingCents;
   }
 
-  const creditLimitConfigured = options?.creditLimitConfigured ?? (creditLimit !== null && creditLimit !== undefined);
+  return creditExposureFromTotals(creditLimit, {
+    outstandingArCents: totals.outstandingArCents,
+    invoicePendingBillingCents: totals.pendingBillingCents,
+    unbilledOpenOrdersCents: Math.max(0, Math.round(options?.unbilledOpenOrdersCents ?? 0)),
+    openWorkCents: Math.max(0, Math.round(options?.openWorkCents ?? 0)),
+  }, options?.creditLimitConfigured);
+}
+
+/** Apply the current credit limit to canonical financial totals. */
+export function creditExposureFromTotals(
+  creditLimit: unknown,
+  { outstandingArCents, invoicePendingBillingCents, unbilledOpenOrdersCents, openWorkCents }: {
+    outstandingArCents: number;
+    invoicePendingBillingCents: number;
+    unbilledOpenOrdersCents: number;
+    openWorkCents: number;
+  },
+  creditLimitConfigured = creditLimit !== null && creditLimit !== undefined,
+): CustomerCreditExposure {
   const creditLimitCents = creditLimitConfigured ? parseMoneyToCents(creditLimit) : null;
-  const unbilledOpenOrdersCents = Math.max(0, Math.round(options?.unbilledOpenOrdersCents ?? 0));
-  const openWorkCents = Math.max(0, Math.round(options?.openWorkCents ?? 0));
-  totals.pendingBillingCents += unbilledOpenOrdersCents;
-  const creditExposureCents = totals.outstandingArCents + totals.pendingBillingCents;
+  const pendingBillingCents = invoicePendingBillingCents + unbilledOpenOrdersCents;
+  const creditExposureCents = outstandingArCents + pendingBillingCents;
   const availableCreditCents = creditLimitCents === null ? null : creditLimitCents - creditExposureCents;
 
   return {
     creditLimitConfigured,
     creditLimitCents,
-    outstandingArCents: totals.outstandingArCents,
-    pendingBillingCents: totals.pendingBillingCents,
+    outstandingArCents,
+    pendingBillingCents,
     unbilledOpenOrdersCents,
     openWorkCents,
     creditExposureCents,
     availableCreditCents,
     overLimitCents: creditLimitCents === null ? 0 : Math.max(0, creditExposureCents - creditLimitCents),
     creditLimit: creditLimitCents === null ? null : money(creditLimitCents),
-    outstandingAr: money(totals.outstandingArCents),
-    pendingBilling: money(totals.pendingBillingCents),
+    outstandingAr: money(outstandingArCents),
+    pendingBilling: money(pendingBillingCents),
     unbilledOpenOrders: money(unbilledOpenOrdersCents),
     openWork: money(openWorkCents),
     creditExposure: money(creditExposureCents),

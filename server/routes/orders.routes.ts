@@ -2224,7 +2224,7 @@ export async function registerOrderRoutes(
                     }));
                 }
 
-                result.items = await projectOrderShipmentTracking(organizationId, await projectOrderCreditHolds(organizationId, result.items));
+                result.items = await projectOrderShipmentTracking(organizationId, await projectOrderCreditHolds(organizationId, result.items, undefined, 'list'));
                 return { ...result, items: result.items.map(projectStaffOrder) };
             }
 
@@ -2237,7 +2237,7 @@ export async function registerOrderRoutes(
                 invoice: invoiceFilter,
             };
             const ordersList = await storage.getAllOrders(organizationId, filters);
-            return (await projectOrderShipmentTracking(organizationId, await projectOrderCreditHolds(organizationId, ordersList))).map(projectStaffOrder);
+            return (await projectOrderShipmentTracking(organizationId, await projectOrderCreditHolds(organizationId, ordersList, undefined, 'list'))).map(projectStaffOrder);
     }
 
     const listOrders = orderListContract(readOrderList);
