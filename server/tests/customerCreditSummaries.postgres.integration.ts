@@ -23,15 +23,20 @@ if (!url || !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname)
 const fixtures: { organizationId: string; userId: string }[] = [];
 
 beforeAll(async () => {
-  const installed = await db.execute(sql`select to_regprocedure('lock_customer_credit_summary(character varying)') as installed`);
-  if (installed.rows[0]?.installed) return;
-
-  const migration = readFileSync('server/db/migrations_v2/0303_customer_credit_summaries.sql', 'utf8');
-  await db.transaction(async tx => {
-    for (const statement of migration.split('--> statement-breakpoint')) {
-      await tx.execute(sql.raw(statement));
-    }
-  });
+  const migrations = [
+    ['0303_customer_credit_summaries', 'lock_customer_credit_summary(character varying)'],
+    ['0304_customer_credit_summary_write_locks', 'lock_customer_credit_summary_scope_shared(character varying)'],
+  ];
+  for (const [migration, verificationFunction] of migrations) {
+    const installed = await db.execute(sql`select to_regprocedure(${verificationFunction}) as installed`);
+    if (installed.rows[0]?.installed) continue;
+    const statements = readFileSync(`server/db/migrations_v2/${migration}.sql`, 'utf8');
+    await db.transaction(async tx => {
+      for (const statement of statements.split('--> statement-breakpoint')) {
+        await tx.execute(sql.raw(statement));
+      }
+    });
+  }
 });
 
 async function fixture() {
@@ -212,4 +217,74 @@ test('mounted list routes use a fixed summary read and paid history adds nothing
   expect(await readLists()).toEqual({ summary: 2, creditHistory: 0 });
   expect((await positions(f)).get(customer.id)?.outstandingArCents).toBe(0);
   expect(await db.select({ id: invoices.id }).from(invoices).where(and(eq(invoices.organizationId, organizationId), eq(invoices.customerId, customer.id)))).toHaveLength(11000);
+});
+
+test('a blocked summary commit does not delay a different customer, but a competing same-customer write waits', async () => {
+  const f = await fixture();
+  const { organizationId, userId, customer, other, order } = f;
+  const tag = randomUUID().replace(/-/g, '');
+  const gate = sql.identifier(`test_credit_gate_${tag}`);
+  const statement = sql.identifier(`test_credit_trigger_${tag}`);
+  const lockId = 1790957401;
+  const coordinator = await pool.connect();
+  let release!: Promise<unknown>;
+  let same!: Promise<unknown>;
+  try {
+    await coordinator.query('SELECT pg_advisory_lock($1)', [lockId]);
+    await db.execute(sql`CREATE FUNCTION ${gate}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF current_setting('ph_test.credit_gate', true) = 'on' THEN
+          PERFORM pg_advisory_xact_lock(1790957401);
+        END IF;
+        RETURN NEW;
+      END;
+    $$`);
+    await db.execute(sql`CREATE TRIGGER ${statement} AFTER UPDATE ON customer_credit_summaries
+      FOR EACH ROW EXECUTE FUNCTION ${gate}()`);
+
+    let heavyPid = 0;
+    release = db.transaction(async tx => {
+      const pid = await tx.execute(sql`SELECT pg_backend_pid() AS pid, set_config('ph_test.credit_gate', 'on', true)`);
+      heavyPid = Number(pid.rows[0]?.pid);
+      await tx.update(orders).set({ total: '101.00' }).where(eq(orders.id, order.id));
+    });
+
+    const waitForBlocked = async (pid: () => number) => {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        const response = await coordinator.query('SELECT cardinality(pg_blocking_pids($1)) AS blockers', [pid()]);
+        if (response.rows[0]?.blockers > 0) return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      throw new Error('Expected the test write to wait on a database lock.');
+    };
+    await waitForBlocked(() => heavyPid);
+    const invoiceFor = (customerId: string, invoiceNumber: number) => ({
+      organizationId, customerId, invoiceNumber, createdByUserId: userId, totalCents: 5000,
+    });
+    await db.transaction(async tx => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
+      await tx.insert(invoices).values(invoiceFor(other.id, 12001));
+    });
+
+    let samePid = 0;
+    same = db.transaction(async tx => {
+      const pid = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+      samePid = Number(pid.rows[0]?.pid);
+      await tx.insert(invoices).values(invoiceFor(customer.id, 12002));
+    });
+    await waitForBlocked(() => samePid);
+  } finally {
+    await coordinator.query('SELECT pg_advisory_unlock($1)', [lockId]);
+    coordinator.release();
+    await Promise.allSettled([release, same]);
+    await db.execute(sql`DROP TRIGGER IF EXISTS ${statement} ON customer_credit_summaries`);
+    await db.execute(sql`DROP FUNCTION IF EXISTS ${gate}()`);
+  }
+
+  await release;
+  await same;
+  const result = await positions(f);
+  expect(result.get(customer.id)?.pendingBillingCents).toBe(15100);
+  expect(result.get(other.id)?.pendingBillingCents).toBe(5000);
 });
