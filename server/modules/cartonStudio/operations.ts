@@ -14,6 +14,7 @@ import {
   defaults,
   designSchema,
   styleSchema,
+  modes,
   materialSchema,
   settingsSchema,
   type Saved,
@@ -63,6 +64,19 @@ const filter = search.extend({
   height: measurement,
 });
 const designInput = empty.extend({ design: designSchema });
+function partInfo(part: NonNullable<Snapshot["components"]>["base"]) {
+  const { width, height, wall, area, spanX, spanY } = part;
+  return {
+    width,
+    height,
+    wall,
+    area,
+    spanX,
+    spanY,
+    cut: stats(part, "Cut"),
+    crease: stats(part, "Crease"),
+  };
+}
 function summary(s: Snapshot) {
   const page = s.sheet ?? s.blank;
   return {
@@ -71,6 +85,22 @@ function summary(s: Snapshot) {
     style: s.design.style,
     structure: s.structure,
     metrics: s.metrics,
+    ...(s.components
+      ? {
+          plan: s.plan,
+          base: partInfo(s.components.base),
+          lid: partInfo(s.components.lid),
+          ...(s.lidSheet
+            ? {
+                ...(s.design.preserveRemnant
+                  ? { lidRemnant: largestEdgeStrip(s.lidSheet) }
+                  : {}),
+                lidSheetCut: stats(s.lidSheet, "Cut"),
+                lidSheetCrease: stats(s.lidSheet, "Crease"),
+              }
+            : {}),
+        }
+      : {}),
     warning: s.warning,
     blank: { width: s.blank.width, height: s.blank.height },
     cut: stats(page, "Cut"),
@@ -372,7 +402,14 @@ export function cartonOperations(database: Database) {
       designInput,
       async (_c, i) => {
         const s = lib.compute(i.design);
-        return { ...summary(s), blank: s.blank, sheet: s.sheet };
+        return {
+          ...summary(s),
+          blank: s.blank,
+          sheet: s.sheet,
+          ...(s.components
+            ? { components: s.components, lidSheet: s.lidSheet }
+            : {}),
+        };
       },
       "POST",
     ),
@@ -381,7 +418,7 @@ export function cartonOperations(database: Database) {
       "Generate DXF, SVG, PDF or portable JSON for a saved carton revision.",
       "/export",
       head.extend({
-        mode: z.enum(["sheet", "blank"]),
+        mode: z.enum(modes),
         format: z.enum(["dxf", "svg", "pdf", "json"]),
       }),
       async (c, i) => {

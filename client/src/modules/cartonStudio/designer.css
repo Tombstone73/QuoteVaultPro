@@ -353,11 +353,13 @@
   color: var(--cs-muted);
   line-height: 1.5;
 }
+.carton-native .tray-profile,
 .carton-native .cj-profile {
   border: 1px solid var(--cs-line);
   border-radius: 6px;
   padding: 10px;
 }
+.carton-native .tray-profile summary,
 .carton-native .cj-profile summary {
   cursor: pointer;
   font-weight: 600;

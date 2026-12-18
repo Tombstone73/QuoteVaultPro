@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { titanSample } from "./tray0300";
 import { referenceWithDust, referenceWithoutDust } from "./centerJoint";
 export const slottedStyles = {
   "0201": {
@@ -24,13 +25,23 @@ export const jointStyles = {
     caption: "Open corners and end returns",
   },
 } as const;
-export const styles = { ...slottedStyles, ...jointStyles };
+export const trayStyles = {
+  "0300": { name: "Base and lid", caption: "Two-piece telescoping tray" },
+} as const;
+export const styles = { ...slottedStyles, ...jointStyles, ...trayStyles };
 export type JointStyle = keyof typeof jointStyles;
 export const isJoint = (style: Style): style is JointStyle =>
   style === "CJ-D" || style === "CJ-N";
 export const styleLabel = (style: Style) =>
   isJoint(style) ? "Center Joint · " + styles[style].name : "FEFCO " + style;
-export const styleSchema = z.enum(["0201", "0202", "0203", "CJ-D", "CJ-N"]);
+export const styleSchema = z.enum([
+  "0201",
+  "0202",
+  "0203",
+  "CJ-D",
+  "CJ-N",
+  "0300",
+]);
 export type Style = keyof typeof styles;
 export type Unit = "in" | "mm";
 export const rounded = (value: number) => Number(value.toFixed(9));
@@ -107,6 +118,19 @@ export function jointProfile(
     ? profile
     : { ...profile, calibration: "Provisional" };
 }
+const trayProfileSchema = z.strictObject({
+  baseSpanExtra: allowance,
+  lidSpanIncrease: distance.max(10),
+  baseWallExtra: allowance,
+  lidWallExtra: allowance,
+  tabSetback: distance.max(10),
+  tabTaper: allowance,
+  cornerRadius: distance.max(10),
+});
+export type TrayProfile = z.infer<typeof trayProfileSchema>;
+export const trayProfile = (material: Material): TrayProfile => ({
+  ...(material.tray0300 ?? titanSample),
+});
 export const materialSchema = z.strictObject({
   id: z.string().uuid(),
   name,
@@ -120,6 +144,7 @@ export const materialSchema = z.strictObject({
   notes,
   active: z.boolean(),
   jointProfiles: profiles.optional(),
+  tray0300: trayProfileSchema.optional(),
   inventoryId: z.string().min(1).max(160).nullable().optional(),
   costWarning: z.string().max(500).optional(),
   calibration: z.enum(["Provisional", "Prototype", "Verified"]),
@@ -140,6 +165,12 @@ export const defaults: Settings = {
   unit: "in",
   machine: { name: "Kongsberg XL24", margin: 0.125, tolerance: 0.001 },
 };
+const traySchema = z.strictObject({
+  lidHeight: distance.nullable(),
+  profile: trayProfileSchema,
+  gap: distance.max(10),
+  planning: z.enum(["Auto", "Mixed", "Separate", "Base", "Lid"]),
+});
 export const designSchema = z
   .strictObject({
     name,
@@ -153,6 +184,7 @@ export const designSchema = z
     approved: z.boolean(),
     style: styleSchema,
     centerJoint: profileSchema.optional(),
+    tray: traySchema.optional(),
     material: materialSchema,
     machine: machineSchema,
     length: distance,
@@ -173,6 +205,14 @@ export const designSchema = z
   })
   .refine((d) => {
     const slotted = [d.tab, d.flap, d.panel, d.body, d.slot];
+    if (d.style === "0300")
+      return (
+        !!d.tray &&
+        !d.commonLine &&
+        !d.centerJoint &&
+        slotted.every((v) => v === undefined)
+      );
+    if (d.tray) return false;
     return isJoint(d.style)
       ? d.centerJoint !== undefined &&
           matchesStyle(d.style, d.centerJoint) &&
@@ -196,9 +236,11 @@ function stockValues(material: Material, style: Style) {
   return {
     material,
     caliper,
-    ...(isJoint(style)
-      ? { centerJoint: jointProfile(style, material) }
-      : { panel, body, slot }),
+    ...(style === "0300"
+      ? {}
+      : isJoint(style)
+        ? { centerJoint: jointProfile(style, material) }
+        : { panel, body, slot }),
     sheetWidth,
     sheetHeight,
     cost,
@@ -209,6 +251,7 @@ export function applyMaterial(d: Design, material: Material): Design {
   return {
     ...d,
     ...stockValues(material, d.style),
+    ...(d.tray ? { tray: { ...d.tray, profile: trayProfile(material) } } : {}),
     approved: false,
     tested: false,
   };
@@ -229,17 +272,29 @@ export function newDesign(
     stage: "Draft",
     tested: false,
     approved: false,
-    ...(isJoint(style)
-      ? style === "CJ-D"
-        ? { length: 20, width: 18.5, height: 1 }
-        : { length: 8.5, width: 6.25, height: 2.25 }
-      : { length: 36.25, width: 8.25, height: 8.5, tab: 1.25, flap: null }),
+    ...(style === "0300"
+      ? {
+          length: 24,
+          width: 18,
+          height: 3,
+          tray: {
+            lidHeight: null,
+            profile: trayProfile(material),
+            gap: 0.125,
+            planning: "Auto" as const,
+          },
+        }
+      : isJoint(style)
+        ? style === "CJ-D"
+          ? { length: 20, width: 18.5, height: 1 }
+          : { length: 8.5, width: 6.25, height: 2.25 }
+        : { length: 36.25, width: 8.25, height: 8.5, tab: 1.25, flap: null }),
     ...stockValues(material, style),
     machine: settings.machine,
     margin: settings.machine.margin,
-    quantity: isJoint(style) ? 1 : 9100,
-    pieces: isJoint(style) ? 1 : 100,
-    commonLine: true,
+    quantity: style === "0300" || isJoint(style) ? 1 : 9100,
+    pieces: style === "0300" || isJoint(style) ? 1 : 100,
+    commonLine: style !== "0300",
   };
 }
 export function initialMaterials(): Material[] {
@@ -313,6 +368,7 @@ function structural(d: Design) {
     orientation,
     commonLine,
     d.preserveRemnant ?? false,
+    d.tray && (traySchema.safeParse(d.tray).data ?? d.tray),
     d.centerJoint && {
       ...(profileSchema.safeParse(d.centerJoint).data ?? d.centerJoint),
       notes: undefined,
@@ -323,7 +379,46 @@ export const sameStructure = (a: Design, b: Design) =>
   JSON.stringify(structural(a)) === JSON.stringify(structural(b));
 export type Operation = "Cut" | "Crease";
 export type Line = [Operation, number, number, number, number];
-export type Page = { width: number; height: number; lines: Line[] };
+export type Cubic = [
+  Operation,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+];
+export type Page = {
+  width: number;
+  height: number;
+  lines: Line[];
+  cubics?: Cubic[];
+};
+export type TrayPart = Page & {
+  spanX: number;
+  spanY: number;
+  wall: number;
+  area: number;
+};
+export type TrayPlan = {
+  type: "Mixed" | "Separate" | "Base" | "Lid";
+  basesPerSheet: number;
+  lidsPerSheet: number;
+  baseSheets: number;
+  lidSheets: number;
+  mixedSheets: number;
+  lidRotated: boolean;
+  sets: number;
+  stockArea: number;
+  netArea: number;
+};
+export const modes = ["blank", "sheet", "base", "lid", "lidSheet"] as const;
+export type PageMode = (typeof modes)[number];
+export function pageFor(s: Snapshot, mode: PageMode) {
+  return mode === "base" || mode === "lid" ? s.components?.[mode] : s[mode];
+}
 export type SlottedStructure = {
   flap: number;
   long: number;
@@ -341,8 +436,11 @@ export type JointStructure = {
 };
 export type Snapshot = {
   schemaVersion: 1;
-  category: "Standard Boxes" | "Center Joint";
-  fefco?: keyof typeof slottedStyles;
+  category: "Standard Boxes" | "Center Joint" | "Trays";
+  components?: { base: TrayPart; lid: TrayPart };
+  plan?: TrayPlan;
+  lidSheet?: Page;
+  fefco?: keyof typeof slottedStyles | "0300";
   units: "in";
   engineVersion: string;
   design: Design;
@@ -357,7 +455,8 @@ export type Snapshot = {
     perCarton: number;
     rotated: boolean;
   };
-  structure: SlottedStructure | JointStructure;
+  structure:
+    SlottedStructure | JointStructure | { baseWall: number; lidWall: number };
   warning: string;
 };
 export type Row = {

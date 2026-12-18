@@ -59,8 +59,8 @@ const families: Family[] = [
   {
     name: "Trays",
     items: [
+      { title: "Base and lid", art: "0300", style: "0300" },
       { title: "Open tray", art: "tray" },
-      { title: "Base and lid", art: "lid" },
     ],
   },
 ];
@@ -77,7 +77,7 @@ const available = families.flatMap((group) =>
 
 function QuickStyles({ quick, onSelect }: Pick<CatalogProps, "quick" | "onSelect">) {
   const { pinned, recent, limit, togglePin, temporary } = quick;
-  const shortcuts = [...new Set([...pinned, ...recent, ...available])]
+  const shortcuts = Array.from(new Set([...pinned, ...recent, ...available]))
     .filter((style) => available.includes(style))
     .slice(0, limit);
   return (
@@ -155,7 +155,9 @@ export default function Catalog({ onSelect, onResume, quick }: CatalogProps) {
                     <span className="cs-caption">
                       <strong>{f.name}</strong>
                       {count ? (
-                        <span className="cs-ready">{count} design styles</span>
+                        <span className="cs-ready">
+                          {count} design {count === 1 ? "style" : "styles"}
+                        </span>
                       ) : (
                         "Style previews"
                       )}

@@ -9,6 +9,8 @@ import {
 } from "lucide-react";
 import {
   type Page,
+  pageFor,
+  type PageMode,
   type Snapshot,
   type Unit,
   display,
@@ -16,7 +18,7 @@ import {
 import { stats } from "@shared/cartonStudio/nesting";
 import "./viewer.css";
 
-export type Mode = "blank" | "sheet";
+export type Mode = PageMode;
 type ViewerProps = {
   snapshot?: Snapshot;
   error: string;
@@ -36,6 +38,8 @@ function operationPaths(page: Page) {
   const paths = { Cut: "", Crease: "" };
   for (const [op, x, y, X, Y] of page.lines)
     paths[op] += `M${x} ${y}L${X} ${Y}`;
+  for (const [op, x, y, a, b, c, d, u, v] of page.cubics ?? [])
+    paths[op] += "M" + x + " " + y + "C" + [a, b, c, d, u, v].join(" ");
   return paths;
 }
 
@@ -45,7 +49,7 @@ function Metrics({
   unit,
 }: Required<Pick<ViewerProps, "snapshot" | "mode" | "unit">>) {
   const { blank, metrics } = snapshot;
-  const page = snapshot[mode];
+  const page = pageFor(snapshot, mode);
   const distances = useMemo(() => {
     if (!page) return null;
     return (["Cut", "Crease"] as const).map((op) => {
@@ -57,7 +61,7 @@ function Metrics({
       return (
         <div key={op}>
           <dt>
-            {op} / {mode}
+            {op} / {mode === "lidSheet" ? "lid sheet" : mode}
           </dt>
           <dd>{distance}</dd>
           <dd>{stat.count} paths</dd>
@@ -65,6 +69,64 @@ function Metrics({
       );
     });
   }, [page, mode, unit]);
+  const plan = snapshot.plan;
+  if (plan) {
+    const single = plan.type === "Base" || plan.type === "Lid";
+    const area = (n: number) =>
+      unit === "mm"
+        ? (n * 0.00064516).toFixed(2) + " m²"
+        : (n / 144).toFixed(2) + " ft²";
+    return (
+      <dl className="cs-metrics">
+        <div>
+          <dt>{plan.type} · per sheet</dt>
+          <dd>
+            {snapshot.sheet
+              ? [
+                  plan.basesPerSheet &&
+                    plan.basesPerSheet +
+                      (plan.basesPerSheet === 1 ? " base" : " bases"),
+                  plan.lidsPerSheet &&
+                    plan.lidsPerSheet +
+                      (plan.lidsPerSheet === 1 ? " lid" : " lids"),
+                ]
+                  .filter(Boolean)
+                  .join(plan.type === "Mixed" ? " + " : " / ")
+              : "No layout"}
+          </dd>
+          <dd>
+            {plan.type === "Separate"
+              ? plan.baseSheets + " base + " + plan.lidSheets + " lid sheets"
+              : metrics.sheets + (metrics.sheets === 1 ? " sheet" : " sheets")}
+          </dd>
+        </div>
+        {snapshot.sheet && (
+          <>
+            <div>
+              <dt>{single ? "Parts" : "Complete sets"}</dt>
+              <dd>
+                {single ? metrics.sheets * metrics.yield : plan.sets} made
+              </dd>
+              <dd>{metrics.cartons} required</dd>
+            </div>
+            <div>
+              <dt>Board usage</dt>
+              <dd>{area(plan.stockArea)}</dd>
+              <dd>{metrics.utilization.toFixed(1)}% utilization</dd>
+            </div>
+            <div>
+              <dt>Board cost</dt>
+              <dd>{money(metrics.total)}</dd>
+              <dd>
+                {money(metrics.perCarton)} / {single ? "part" : "set"} ordered
+              </dd>
+            </div>
+          </>
+        )}
+        {distances}
+      </dl>
+    );
+  }
   return (
     <dl className="cs-metrics">
       <div>
@@ -93,8 +155,12 @@ function Metrics({
         <>
           <div>
             <dt>Order</dt>
-            <dd>{metrics.cartons} {metrics.cartons === 1 ? "carton" : "cartons"}</dd>
-            <dd>{metrics.sheets} {metrics.sheets === 1 ? "sheet" : "sheets"}</dd>
+            <dd>
+              {metrics.cartons} {metrics.cartons === 1 ? "carton" : "cartons"}
+            </dd>
+            <dd>
+              {metrics.sheets} {metrics.sheets === 1 ? "sheet" : "sheets"}
+            </dd>
           </div>
           <div>
             <dt>Board cost</dt>
@@ -123,7 +189,7 @@ export default function Viewer({
   const [cut, setCut] = useState(true);
   const [crease, setCrease] = useState(true);
   const [dimensions, setDimensions] = useState(true);
-  const page = snapshot?.[mode];
+  const page = snapshot && pageFor(snapshot, mode);
   const paths = useMemo(() => page && operationPaths(page), [page]);
   const pad = dimensions ? 48 : 24;
   const fit =
@@ -219,9 +285,22 @@ export default function Viewer({
           <TogglePanel size={18} />
         </button>
         <div className="cs-segment">
-          {(["blank", "sheet"] as const).map((m) => (
-            <button key={m} aria-pressed={mode === m} onClick={() => onMode(m)}>
-              {m === "sheet" ? "Sheet" : "Blank"}
+          {(snapshot?.components
+            ? snapshot.lidSheet
+              ? ["base", "lid", "sheet", "lidSheet"]
+              : ["base", "lid", "sheet"]
+            : (["blank", "sheet"] as Mode[])
+          ).map((m) => (
+            <button
+              key={m}
+              aria-pressed={mode === m}
+              onClick={() => onMode(m as Mode)}
+            >
+              {m === "sheet" && snapshot?.lidSheet
+                ? "Base sheet"
+                : m === "lidSheet"
+                  ? "Lid sheet"
+                  : m[0].toUpperCase() + m.slice(1)}
             </button>
           ))}
         </div>
@@ -320,7 +399,7 @@ export default function Viewer({
             <svg
               role="img"
               aria-label={
-                mode === "sheet"
+                mode === "sheet" || mode === "lidSheet"
                   ? "Nested sheet preview"
                   : "Individual blank preview"
               }
@@ -370,7 +449,19 @@ export default function Viewer({
           <p className="cs-warning" role="alert">
             {error || snapshot?.warning || "Check your dimensions."}
             {snapshot && (
-              <button onClick={() => onMode("blank")}>View blank</button>
+              <button
+                onClick={() =>
+                  onMode(
+                    snapshot.plan?.type === "Lid"
+                      ? "lid"
+                      : snapshot.components
+                        ? "base"
+                        : "blank",
+                  )
+                }
+              >
+                View blank
+              </button>
             )}
           </p>
         )}

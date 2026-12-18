@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { ChevronLeft, Download, FilePlus2, History, Save } from "lucide-react";
 import {
   sameStructure,
+  pageFor,
   type Design,
   type Material,
   type Saved,
@@ -28,9 +29,18 @@ export function download(snapshot: Snapshot, mode: Mode, format: Format) {
   const name = snapshot.design.name.replace(/[\\/:*?"<>|]/g, "-").slice(0, 96);
   link.href = URL.createObjectURL(new Blob([file], { type: mime[format] }));
   link.download =
-    [name, snapshot.design.style, format === "json" ? "design" : mode].join(
-      "-",
-    ) +
+    [
+      name,
+      snapshot.design.style,
+      format === "json"
+        ? "design"
+        : mode === "lidSheet"
+          ? "lid-sheet"
+          : mode === "sheet" && snapshot.plan
+            ? (snapshot.lidSheet ? "base" : snapshot.plan.type.toLowerCase()) +
+              "-sheet"
+            : mode,
+    ].join("-") +
     "." +
     format;
   document.body.append(link);
@@ -73,7 +83,7 @@ export default function Designer({
   onCatalog,
 }: Props) {
   const [inspector, setInspector] = useState(true);
-  const [mode, setMode] = useState<Mode>("sheet");
+  const [requestedMode, setMode] = useState<Mode>("sheet");
   const [format, setFormat] = useState<Format>("dxf");
   const [exportError, setExportError] = useState("");
   const mustSave = !!saved && !sameStructure(saved.design, design);
@@ -94,6 +104,17 @@ export default function Designer({
       };
     }
   }, [design, saved, mustSave, dirty]);
+  const mode: Mode = design.tray
+    ? requestedMode === "blank"
+      ? "base"
+      : requestedMode === "lidSheet" && !snapshot?.lidSheet
+        ? "sheet"
+        : requestedMode
+    : requestedMode === "base" || requestedMode === "lid"
+      ? "blank"
+      : requestedMode === "lidSheet"
+        ? "sheet"
+        : requestedMode;
   const status = saved?.archived
     ? "Archived"
     : readOnly
@@ -197,10 +218,19 @@ export default function Designer({
           <button
             className="cad-export"
             onClick={runExport}
-            disabled={!snapshot || (format !== "json" && !snapshot[mode])}
+            disabled={
+              !snapshot || (format !== "json" && !pageFor(snapshot, mode))
+            }
           >
             <Download size={16} />
-            Export {format === "json" ? "design" : mode}
+            Export{" "}
+            {format === "json"
+              ? "design"
+              : mode === "lidSheet"
+                ? "lid sheet"
+                : mode === "sheet" && snapshot?.lidSheet
+                  ? "base sheet"
+                  : mode}
           </button>
         </div>
       </div>

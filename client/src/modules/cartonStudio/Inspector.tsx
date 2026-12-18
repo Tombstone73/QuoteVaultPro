@@ -13,6 +13,7 @@ import {
   isJoint,
   jointStyles,
   slottedStyles,
+  trayStyles,
   jointProfile,
   type Design,
   type Material,
@@ -23,6 +24,7 @@ import {
 import { largestEdgeStrip } from "@shared/cartonStudio/nesting";
 import { PackageArt } from "./PackageArt";
 
+import { TrayAllowances, TrayHeights, TrayPlanning } from "./TrayFields";
 import { JointFields, NumberField } from "./JointFields";
 function Tags({
   tags,
@@ -152,13 +154,20 @@ export function Inspector({
     JSON.stringify(materialSchema.parse(current)) ===
       JSON.stringify(materialSchema.parse(stock));
   const joint = d.centerJoint;
+  const tray = d.tray;
+  const change = (tray: NonNullable<Design["tray"]>) => patch({ tray });
   const overridden = joint
     ? joint.calibration === "Provisional"
     : (["caliper", "slot", "panel", "body"] as const).some(
         (k) => stock[k] !== d[k],
       );
-  const ratio = isJoint(d.style) ? 0 : slottedStyles[d.style].ratio;
+  const ratio =
+    d.style === "0300" || isJoint(d.style) ? 0 : slottedStyles[d.style].ratio;
   const flap = d.flap ?? ratio * d.width;
+  const lidStrip =
+    d.preserveRemnant && snapshot?.lidSheet
+      ? largestEdgeStrip(snapshot.lidSheet)
+      : null;
   const strip =
     d.preserveRemnant && snapshot?.sheet
       ? largestEdgeStrip(snapshot.sheet)
@@ -201,29 +210,35 @@ export function Inspector({
                     : patch({ style: e.target.value as Style, flap: null })
                 }
               >
-                {Object.keys(joint ? jointStyles : slottedStyles).map(
-                  (code) => (
-                    <option key={code} value={code}>
-                      {joint ? styles[code as Style].name : "FEFCO " + code}
-                    </option>
-                  ),
-                )}
+                {Object.keys(
+                  tray ? trayStyles : joint ? jointStyles : slottedStyles,
+                ).map((code) => (
+                  <option key={code} value={code}>
+                    {joint ? styles[code as Style].name : "FEFCO " + code}
+                  </option>
+                ))}
               </select>
               <p>{joint ? "Center Joint" : styles[d.style].name}</p>
             </div>
           </div>
           <div>
             <h3>
-              {joint ? "Usable inside dimensions" : "Inside dimensions"} ·{" "}
-              {unit}
+              {tray || joint ? "Usable inside dimensions" : "Inside dimensions"}{" "}
+              · {unit}
             </h3>
             <div className="cad-row cad-three">
               {number("length", "Length")}
               {number("width", "Width")}
-              {number("height", "Height")}
+              {number("height", tray ? "Base height" : "Height")}
             </div>
           </div>
-          {joint ? (
+          {tray ? (
+            <TrayHeights
+              {...{ tray, unit, change }}
+              height={d.height}
+              components={snapshot?.components}
+            />
+          ) : joint ? (
             <div>
               <div className="cad-row">
                 <div className="cad-computed">
@@ -282,12 +297,15 @@ export function Inspector({
               }
             >
               {size(d.caliper)} caliper ·{" "}
-              {joint
-                ? joint.calibration
-                : overridden
-                  ? "Custom settings"
-                  : stock.calibration}
-              {!joint &&
+              {tray
+                ? "Provisional 0300 · Trial fold both parts"
+                : joint
+                  ? joint.calibration
+                  : overridden
+                    ? "Custom settings"
+                    : stock.calibration}
+              {!tray &&
+                !joint &&
                 (stock.calibration === "Provisional" || overridden) &&
                 " · Verify before cutting"}
             </p>
@@ -309,7 +327,30 @@ export function Inspector({
           icon={<SlidersHorizontal size={16} />}
           title="Advanced settings"
         >
-          {joint ? (
+          {tray ? (
+            <>
+              <h3>FEFCO 0300 · {unit}</h3>
+              <TrayAllowances
+                unit={unit}
+                profile={tray.profile}
+                change={(profile) => change({ ...tray, profile })}
+              />
+              {snapshot?.components && (
+                <div className="cad-structure">
+                  <strong>Floor score spans · {unit}</strong>
+                  {(["base", "lid"] as const).map((k) => {
+                    const c = snapshot.components![k];
+                    return (
+                      <p key={k}>
+                        {k === "base" ? "Base" : "Lid"} {display(c.spanX, unit)}{" "}
+                        × {display(c.spanY, unit)}
+                      </p>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          ) : joint ? (
             <>
               <h3>Center Joint · {unit}</h3>
               {number("caliper", "Actual caliper")}
@@ -402,18 +443,29 @@ export function Inspector({
             </select>
           </label>
           {d.orientation === "Auto" && snapshot?.sheet && (
-            <p>Layout uses sheet {snapshot.metrics.rotated ? "X" : "Y"}.</p>
+            <p>
+              Layout uses sheet {snapshot.metrics.rotated ? "X" : "Y"}
+              {snapshot.lidSheet &&
+                " · Lid sheet " + (snapshot.plan?.lidRotated ? "X" : "Y")}
+              .
+            </p>
           )}
-          <label className="cad-check">
-            <input
-              type="checkbox"
-              checked={d.commonLine}
-              onChange={(e) => patch({ commonLine: e.target.checked })}
-            />
-            Common-line cutting
-          </label>
-          {!d.commonLine && (
-            <p>Gap between blanks · {size(d.slot ?? d.caliper)}</p>
+          {tray ? (
+            <TrayPlanning {...{ tray, unit, change }} />
+          ) : (
+            <>
+              <label className="cad-check">
+                <input
+                  type="checkbox"
+                  checked={d.commonLine}
+                  onChange={(e) => patch({ commonLine: e.target.checked })}
+                />
+                Common-line cutting
+              </label>
+              {!d.commonLine && (
+                <p>Gap between blanks · {size(d.slot ?? d.caliper)}</p>
+              )}
+            </>
           )}
           <label className="cad-check">
             <input
@@ -428,8 +480,17 @@ export function Inspector({
               Aligned to lower-left margin.{" "}
               {strip && (
                 <>
+                  {lidStrip && "Base · "}
                   {strip.edge} strip · {size(strip.width)} ×{" "}
-                  {size(strip.height)} before trimming. No trim cut added.
+                  {size(strip.height)}
+                  {lidStrip && (
+                    <>
+                      {" "}
+                      · Lid · {lidStrip.edge} strip · {size(lidStrip.width)} ×{" "}
+                      {size(lidStrip.height)}
+                    </>
+                  )}{" "}
+                  before trimming. No trim cut added.
                 </>
               )}
             </p>

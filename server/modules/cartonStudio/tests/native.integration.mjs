@@ -1,3 +1,4 @@
+import { verify } from "../../../../shared/cartonStudio/tests/tray0300/verify.mjs";
 import { checkBlank } from "../../../../shared/cartonStudio/tests/centerJoint/verify.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -290,6 +291,87 @@ test("native Carton Studio migration, HTTP and staff registry", async (t) => {
     assert.equal(restoredJoint.revision, 3);
     assert.equal(restoredJoint.design.approved, false);
   }
+  const trayBoard = await call("materials", "post", {
+    ...activeBoard,
+    tray0300: newDesign("0300", activeBoard, defaults).tray.profile,
+  });
+  const draft = {
+    ...newDesign("0300", trayBoard, defaults),
+    name: "0300 trial",
+    preserveRemnant: true,
+    quantity: 3,
+  };
+  const previewTray = await registry.read("cartonStudio.preview", actor, {
+    design: draft,
+  });
+  assert.equal(previewTray.category, "Trays");
+  assert.equal(previewTray.plan.sets, 3);
+  assert.equal(previewTray.remnant.height, 23.625);
+  assert.equal(previewTray.lidRemnant.height, 23.0625);
+  assert.ok(
+    (await registry.preview("cartonStudio.create", actor, { design: draft }))
+      .revision,
+  );
+  await call("designs", "post", { design: draft }, 404, "member");
+  const savedTray = await call("designs", "post", { design: draft });
+  const trayUrl = "designs/" + savedTray.id;
+  await call(trayUrl, "get", undefined, 404, "admin", "beta");
+  assert.equal(savedTray.design.tested, false);
+  assert.equal(savedTray.design.material.inventoryId, "stock");
+  const trayLink = await call("links", "post", {
+    designId: savedTray.id,
+    revision: 1,
+    orderId: "order",
+  });
+  const tested = await call(trayUrl, "put", {
+    design: { ...draft, tested: true, quantity: 5 },
+    revision: 1,
+  });
+  assert.equal(tested.design.tested, true);
+  assert.equal(tested.snapshot.plan.sets, 6);
+  assert.deepEqual(tested.snapshot.components, savedTray.snapshot.components);
+  const edited = await call(trayUrl, "put", {
+    design: { ...tested.design, tray: { ...draft.tray, lidHeight: 2 } },
+    revision: 2,
+  });
+  assert.equal(edited.design.tested, false);
+  const historical = await call(trayUrl + "/history/2");
+  assert.equal(historical.design.tested, true);
+  assert.deepEqual(
+    historical.snapshot.components,
+    savedTray.snapshot.components,
+  );
+  assert.deepEqual(
+    edited.snapshot.components.base,
+    historical.snapshot.components.base,
+  );
+  assert.notDeepEqual(
+    edited.snapshot.components.lid,
+    historical.snapshot.components.lid,
+  );
+  assert.equal(
+    (await call("orders/order")).links.find((r) => r.id === trayLink.id)
+      .revision,
+    1,
+  );
+  for (const mode of ["base", "lid", "sheet", "lidSheet"]) {
+    const { content } = await call("export", "post", {
+      id: savedTray.id,
+      revision: 2,
+      format: "svg",
+      mode,
+    });
+    if (mode === "base" || mode === "lid") verify(mode, "svg", content);
+    else assert.equal(content.match(/<path/g).length, 12);
+  }
+  const importedTray = await call("import", "post", historical.snapshot);
+  assert.equal(importedTray.design.tested, false);
+  assert.deepEqual(
+    importedTray.snapshot.components,
+    historical.snapshot.components,
+  );
+  historical.snapshot.components.lid.cubics[0][3] += 0.02;
+  await call("import", "post", historical.snapshot, 422);
   assert.equal(
     Number(
       (

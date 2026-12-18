@@ -28,6 +28,8 @@ import {
 } from "@shared/cartonStudio/shared";
 import { Failure, Modal, messageOf } from "./controls";
 
+import { TrayAllowances } from "./TrayFields";
+import { titanSample } from "@shared/cartonStudio/tray0300";
 import { JointFields } from "./JointFields";
 const fields = {
   caliper: "Actual caliper",
@@ -56,6 +58,7 @@ function MaterialEditor({
   readOnly: boolean;
 }) {
   const [error, setError] = useState("");
+  const [tray0300, setTray] = useState(initial?.tray0300);
   const [profiles, setProfiles] = useState<Material["jointProfiles"]>(
     initial?.jointProfiles,
   );
@@ -109,7 +112,7 @@ function MaterialEditor({
   }
   const submit = handleSubmit(async (data) => {
     try {
-      const next = { ...data, jointProfiles: profiles };
+      const next = { ...data, tray0300, jointProfiles: profiles };
       if (
         profiles &&
         (!initial?.id ||
@@ -292,6 +295,14 @@ function MaterialEditor({
             <input type="checkbox" {...register("active")} />
             Active
           </label>
+          <details className="ui-all tray-profile">
+            <summary>FEFCO 0300 · Provisional · {unit}</summary>
+            <TrayAllowances
+              profile={tray0300 ?? titanSample}
+              unit={unit}
+              change={setTray}
+            />
+          </details>
           <h3>Center Joint allowances · {unit}</h3>
           {(Object.keys(jointStyles) as JointStyle[]).map((style) => {
             const p = jointProfile(style, { jointProfiles: profiles });

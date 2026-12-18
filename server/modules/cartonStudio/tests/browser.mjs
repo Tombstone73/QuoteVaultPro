@@ -1,3 +1,4 @@
+import { checkTrays } from "./tray.browser.mjs";
 import { checkBlank } from "../../../../shared/cartonStudio/tests/centerJoint/verify.mjs";
 import { serialize } from "../../../../shared/cartonStudio/exporters.ts";
 /* global document, innerHeight, innerWidth */
@@ -49,6 +50,7 @@ try {
     try {
       await page.goto(origin + "/carton-studio");
       await button(/Standard Boxes/).waitFor();
+      await checkTrays({ page, dir, button, click, input, shot });
       const nav = page.getByText("Mini Apps", { exact: true }).first();
       await nav.scrollIntoViewIfNeeded();
       await shot("navigation");
@@ -186,7 +188,7 @@ try {
         ["with", "With dust flaps"],
         ["without", "Without dust flaps"],
       ]) {
-        await click(/Center Joint/);
+        await click(/^Center Joint/);
         await button(new RegExp(title)).waitFor();
         if (id === "with") await shot("center-styles");
         await click(new RegExp(title));
@@ -265,8 +267,8 @@ try {
       await click("Save material");
       await page.locator("dialog").waitFor({ state: "hidden" });
       await page.reload();
-      await button(/Center Joint/).waitFor();
-      await click(/Center Joint/);
+      await button(/^Center Joint/).waitFor();
+      await click(/^Center Joint/);
       await click(/With dust flaps/);
       await page.getByText("Advanced settings", { exact: true }).click();
       assert.equal(await input("End return").inputValue(), "1.75");

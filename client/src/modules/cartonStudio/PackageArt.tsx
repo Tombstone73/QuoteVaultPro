@@ -10,7 +10,7 @@ export type Illustration =
   | "single"
   | "double"
   | "tray"
-  | "lid"
+  | "0300"
   | "CJ-D"
   | "CJ-N"
   | "0201"
@@ -37,7 +37,7 @@ export function PackageArt({ kind }: { kind: Illustration }) {
   return (
     <svg
       className="package-art"
-      viewBox="0 0 200 140"
+      viewBox={kind === "0300" ? "0 -18 200 140" : "0 0 200 140"}
       aria-hidden="true"
       stroke="#744c26"
       strokeWidth="1.55"
@@ -133,7 +133,7 @@ export function PackageArt({ kind }: { kind: Illustration }) {
               )}
             </g>
           )}
-          {kind === "lid" && (
+          {kind === "0300" && (
             <g transform="translate(0 -42)">
               <path fill={kraft} d="M14 72l114 27v12L14 84Z" />
               <path fill={side} d="M128 99l58-32v12l-58 32Z" />

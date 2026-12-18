@@ -1,7 +1,18 @@
-import { rounded, type Page, type Snapshot, type Operation } from "./shared";
+import {
+  pageFor,
+  type PageMode,
+  rounded,
+  type Page,
+  type Snapshot,
+  type Operation,
+} from "./shared";
 const operations: Operation[] = ["Cut", "Crease"];
-export function dxf({ lines }: Page) {
-  const layers = operations.filter((op) => lines.some(([kind]) => kind === op));
+export function dxf({ lines, cubics = [] }: Page) {
+  const layers = operations.filter(
+    (op) =>
+      lines.some(([kind]) => kind === op) ||
+      cubics.some(([kind]) => kind === op),
+  );
   const pairs: (number | string)[] = [
     0,
     "SECTION",
@@ -69,17 +80,64 @@ export function dxf({ lines }: Page) {
       31,
       0,
     );
+  // One planar, clamped degree-three B-spline is exactly the cubic Bezier.
+  for (const [op, ...coords] of cubics) {
+    pairs.push(
+      0,
+      "SPLINE",
+      100,
+      "AcDbEntity",
+      8,
+      op,
+      100,
+      "AcDbSpline",
+      210,
+      0,
+      220,
+      0,
+      230,
+      1,
+      70,
+      8,
+      71,
+      3,
+      72,
+      8,
+      73,
+      4,
+      74,
+      0,
+    );
+    for (const knot of [0, 0, 0, 0, 1, 1, 1, 1]) pairs.push(40, knot);
+    for (let i = 0; i < 8; i += 2)
+      pairs.push(10, coords[i], 20, coords[i + 1], 30, 0);
+  }
   return pairs.concat(0, "ENDSEC", 0, "EOF", "").join("\n");
 }
-export function svg({ width, height, lines }: Page) {
+export function svg({ width, height, lines, cubics = [] }: Page) {
   const groups = operations.map((op, i) => {
-    const elements = lines
+    let elements = lines
       .filter((l) => l[0] === op)
       .map(
         ([, x, y, u, v]) =>
           `<line x1="${x}" y1="${rounded(height - y)}" x2="${u}" y2="${rounded(height - v)}"/>`,
       )
       .join("");
+    for (const [kind, x, y, a, b, c, d, u, v] of cubics)
+      if (kind === op)
+        elements +=
+          '<path fill="none" d="M ' +
+          [x, rounded(height - y)].join(" ") +
+          " C " +
+          [
+            a,
+            rounded(height - b),
+            c,
+            rounded(height - d),
+            u,
+            rounded(height - v),
+          ].join(" ") +
+          '"/>';
     return `<g id="${op}" stroke="${i ? "#b66319" : "#15594e"}" stroke-width=".045">${elements}</g>`;
   });
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}in" height="${height}in" viewBox="0 0 ${width} ${height}">${groups.join("")}</svg>`;
@@ -98,7 +156,7 @@ function document(objects: string[]) {
     `xref\n0 ${size}\n0000000000 65535 f \n${offsets.join("")}trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${bytes.length}\n%%EOF\n`
   );
 }
-export function pdf({ width, height, lines }: Page) {
+export function pdf({ width, height, lines, cubics = [] }: Page) {
   if (Math.max(width, height) > 200)
     throw Error("PDF exceeds the 200-inch page limit. Use DXF or SVG.");
   const point = (v: number) => (v * 72).toFixed(5);
@@ -110,6 +168,17 @@ export function pdf({ width, height, lines }: Page) {
           ([, x, y, u, v]) =>
             ` ${point(x)} ${point(y)} m ${point(u)} ${point(v)} l S`,
         );
+      for (const [kind, x, y, ...control] of cubics)
+        if (kind === op)
+          paths.push(
+            " " +
+              point(x) +
+              " " +
+              point(y) +
+              " m " +
+              control.map(point).join(" ") +
+              " c S",
+          );
       return `/OC /G${i} BDC /C${i} CS 1 SCN 0.3 w\n${paths.join("\n")}\nEMC\n`;
     })
     .join("");
@@ -129,11 +198,11 @@ export function pdf({ width, height, lines }: Page) {
 }
 export function serialize(
   snapshot: Snapshot,
-  mode: "blank" | "sheet",
+  mode: PageMode,
   format: "dxf" | "pdf" | "svg" | "json",
 ) {
   if (format === "json") return JSON.stringify(snapshot, null, 2);
-  const page = snapshot[mode];
+  const page = pageFor(snapshot, mode);
   if (!page) throw Error("No usable sheet layout.");
   return { dxf, pdf, svg }[format](page);
 }

@@ -12,7 +12,7 @@ function validStyles(value: unknown): Style[] {
     if (result.success) ids.add(result.data);
     if (ids.size === limit) break;
   }
-  return [...ids];
+  return Array.from(ids);
 }
 
 function readPreferences(key: string): Preferences {

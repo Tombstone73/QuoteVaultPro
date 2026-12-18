@@ -16,6 +16,8 @@ import {
   type Operation,
   type Line,
 } from "./shared";
+import { cubicLength } from "./curves";
+import { planTrays, priceTrays } from "./trayPlan";
 export interface Layout {
   sheet: Page | null;
   count: number;
@@ -80,6 +82,10 @@ export function largestEdgeStrip(sheet: Page) {
     maxX = Math.max(maxX, x, u);
     maxY = Math.max(maxY, y, v);
   }
+  for (const [, x, y, a, b, c, d, u, v] of sheet.cubics ?? []) {
+    maxX = Math.max(maxX, x, a, c, u);
+    maxY = Math.max(maxY, y, b, d, v);
+  }
   const top = rounded(sheet.height - maxY);
   const right = rounded(sheet.width - maxX);
   return top * sheet.width >= right * sheet.height
@@ -88,17 +94,18 @@ export function largestEdgeStrip(sheet: Page) {
 }
 
 export function stats(page: Page, op: Operation) {
+  const curves = (page.cubics ?? []).filter((c) => c[0] === op);
   const paths = page.lines.filter((line) => line[0] === op);
   return {
-    count: paths.length,
-    inches: paths.reduce(
-      (sum, [, x, y, u, v]) => sum + Math.hypot(u - x, v - y),
-      0,
-    ),
+    count: paths.length + curves.length,
+    inches:
+      curves.reduce((n, c) => n + cubicLength(c), 0) +
+      paths.reduce((sum, [, x, y, u, v]) => sum + Math.hypot(u - x, v - y), 0),
   };
 }
 export function manufacture(input: Design, nest: Nester = grid): Snapshot {
   const design = validate(input);
+  if (design.style === "0300") return planTrays(design);
   const { raw, structure } = isJoint(design.style)
     ? jointBlank(design)
     : (() => {
@@ -149,6 +156,7 @@ export function reprice(snapshot: Snapshot, input: Design): Snapshot {
   const design = validate(input);
   if (!sameStructure(snapshot.design, design))
     throw Error("Structural change requires a new calculation.");
+  if (snapshot.plan) return priceTrays({ ...snapshot, design });
   const cartons = Math.ceil(design.quantity / design.pieces),
     count = snapshot.metrics.yield,
     sheets = count ? Math.ceil(cartons / count) : 0,
