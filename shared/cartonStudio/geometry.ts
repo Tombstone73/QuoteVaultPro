@@ -102,7 +102,7 @@ export function consolidate(lines: Line[]): Line[] {
     if (!groups.has(key)) groups.set(key, { vertical, c, ranges: [] });
     groups.get(key)!.ranges.push([Math.min(a, b), Math.max(a, b)]);
   }
-  for (const { vertical, c, ranges } of groups.values()) {
+  for (const { vertical, c, ranges } of Array.from(groups.values())) {
     const merged: [number, number][] = [];
     for (const [a, b] of ranges.sort((a, b) => a[0] - b[0])) {
       const last = merged.at(-1);
@@ -114,4 +114,3 @@ export function consolidate(lines: Line[]): Line[] {
   }
   return out;
 }
-

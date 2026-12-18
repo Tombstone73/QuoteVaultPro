@@ -52,7 +52,9 @@ export const materialSchema = z.strictObject({
   weight: z.number().positive().max(10000).nullable(),
   notes,
   active: z.boolean(),
-  inventoryId:z.string().min(1).max(160).nullable().optional(),costWarning:z.string().max(500).optional(),calibration: z.enum(["Provisional", "Prototype", "Verified"]),
+  inventoryId: z.string().min(1).max(160).nullable().optional(),
+  costWarning: z.string().max(500).optional(),
+  calibration: z.enum(["Provisional", "Prototype", "Verified"]),
 });
 export type Material = z.infer<typeof materialSchema>;
 const machineSchema = z.strictObject({
@@ -273,5 +275,3 @@ export type User = {
   orgId: string;
   role: "admin" | "operator" | "viewer";
 };
-
-

@@ -1,9 +1,4 @@
-import {
-  rounded,
-  type Page,
-  type Snapshot,
-  type Operation,
-} from "./shared";
+import { rounded, type Page, type Snapshot, type Operation } from "./shared";
 const operations: Operation[] = ["Cut", "Crease"];
 export function dxf({ lines }: Page) {
   const layers = operations.filter((op) => lines.some(([kind]) => kind === op));
@@ -142,4 +137,3 @@ export function serialize(
   if (!page) throw Error("No usable sheet layout.");
   return { dxf, pdf, svg }[format](page);
 }
-

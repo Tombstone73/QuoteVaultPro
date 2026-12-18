@@ -151,4 +151,3 @@ export function reprice(snapshot: Snapshot, input: Design): Snapshot {
     },
   };
 }
-

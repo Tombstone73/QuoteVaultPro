@@ -1,4 +1,4 @@
-import test from "node:test";
+import { test } from "@jest/globals";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
@@ -91,7 +91,12 @@ for (const [key, design, h, cut, crease] of [
           assert.equal(
             content,
             readFileSync(
-              "shared/cartonStudio/tests/fixtures/" + key + "-" + mode + "." + ext,
+              "shared/cartonStudio/tests/fixtures/" +
+                key +
+                "-" +
+                mode +
+                "." +
+                ext,
               "utf8",
             ),
           );
@@ -253,4 +258,3 @@ test("rotated separated copies respect the edge margin and slot gap", () => {
     job.sheet!.lines.every(([, x, y, u, v]) => Math.min(x, y, u, v) >= 0.5),
   );
 });
-
