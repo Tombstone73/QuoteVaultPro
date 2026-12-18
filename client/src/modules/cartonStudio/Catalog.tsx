@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowLeft, ArrowRight, ChevronRight, Undo2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronRight, Pin, Undo2 } from "lucide-react";
 import {
   slottedStyles,
   isJoint,
@@ -8,6 +8,7 @@ import {
   type Style,
 } from "@shared/cartonStudio/shared";
 import { PackageArt, type Illustration } from "./PackageArt";
+import type { useQuickStyles } from "./useQuickStyles";
 import "./catalog.css";
 
 type Item = { title: string; art: Illustration; style?: Style };
@@ -64,8 +65,56 @@ const families: Family[] = [
   },
 ];
 
-type CatalogProps = { onSelect: (style: Style) => void; onResume?: () => void };
-export default function Catalog({ onSelect, onResume }: CatalogProps) {
+type CatalogProps = {
+  onSelect: (style: Style) => void;
+  onResume?: () => void;
+  quick: ReturnType<typeof useQuickStyles>;
+};
+
+const available = families.flatMap((group) =>
+  group.items.flatMap((item) => item.style ? [item.style] : []),
+);
+
+function QuickStyles({ quick, onSelect }: Pick<CatalogProps, "quick" | "onSelect">) {
+  const { pinned, recent, limit, togglePin, temporary } = quick;
+  const shortcuts = [...new Set([...pinned, ...recent, ...available])]
+    .filter((style) => available.includes(style))
+    .slice(0, limit);
+  return (
+    <section className="cs-shortcuts" aria-label="Quick styles">
+      <h2>Quick styles</h2>
+      <div className="cs-shortcut-grid">
+        {shortcuts.map((style) => {
+          const fixed = pinned.includes(style);
+          const label = isJoint(style) ? "Center Joint" : "FEFCO " + style;
+          const name = label + " · " + styles[style].name;
+          const action = (fixed ? "Unpin " : "Pin ") + name;
+          return (
+            <div key={style} className="cs-shortcut">
+              <button className="cs-start" aria-label={"Start new " + name}
+                onClick={() => onSelect(style)}>
+                <PackageArt kind={style} />
+                <span>
+                  <strong>{label}</strong>
+                  {styles[style].name}
+                </span>
+              </button>
+              <button className="cs-pin" title={action} aria-label={action}
+                aria-pressed={fixed} onClick={() => togglePin(style)}>
+                <Pin size={16} fill={fixed ? "currentColor" : "none"} />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+      <p>{temporary
+        ? "Browser storage unavailable. Pins and recent styles last for this session."
+        : "Pinned first, then recently used on this browser. Each style starts a new design."}</p>
+    </section>
+  );
+}
+
+export default function Catalog({ onSelect, onResume, quick }: CatalogProps) {
   const [family, setFamily] = useState<Family>();
   const previewOnly = family && !family.items.some((i) => i.style);
   return (
@@ -86,13 +135,16 @@ export default function Catalog({ onSelect, onResume }: CatalogProps) {
           )}
         </div>
         <h1>{family ? family.name : "New design"}</h1>
-        <p>
-          {!family
-            ? "Choose a packaging category."
-            : previewOnly
-              ? "Illustration previews only. These styles are not available for cutting yet."
-              : "Select a carton style to set dimensions and board material."}
-        </p>
+        {!family ? (
+          <>
+            <QuickStyles quick={quick} onSelect={onSelect} />
+            <h2>All categories</h2>
+          </>
+        ) : (
+          <p>{previewOnly
+            ? "Illustration previews only. These styles are not available for cutting yet."
+            : "Select a carton style to set dimensions and board material."}</p>
+        )}
         <div className="cs-options">
           {!family
             ? families.map((f) => {
