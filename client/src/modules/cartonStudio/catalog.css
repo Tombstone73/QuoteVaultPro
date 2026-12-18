@@ -156,3 +156,58 @@
     height: 100px;
   }
 }
+
+.carton-native .cs-picker h2 {
+  margin: 16px 0 9px;
+  font-weight: 650;
+  font-size: 16px;
+}
+.carton-native .cs-shortcut-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(184px, 1fr));
+  gap: 10px;
+}
+.carton-native .cs-shortcut {
+  display: flex;
+  background: hsl(var(--background));
+  border: 1px solid var(--cs-line);
+  border-radius: 9px;
+}
+.carton-native .cs-shortcut:focus-within,
+.carton-native .cs-shortcut:hover {
+  border-color: var(--cs-accent);
+}
+.carton-native .cs-start {
+  display: flex;
+  gap: 8px;
+  padding: 12px 0 12px 10px;
+  flex: 1;
+  align-items: center;
+  text-align: left;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--cs-muted);
+}
+.carton-native .cs-start strong {
+  display: block;
+  margin-bottom: 3px;
+  font-size: 13px;
+  color: var(--cs-ink);
+}
+.carton-native .cs-start .package-art {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 42px;
+}
+.carton-native .cs-pin {
+  padding: 9px;
+  color: var(--cs-muted);
+  align-self: flex-start;
+}
+.carton-native .cs-pin:hover,
+.carton-native .cs-pin[aria-pressed="true"] {
+  color: var(--cs-accent);
+}
+.carton-native .cs-shortcuts p {
+  font-size: 12px;
+}
