@@ -61,7 +61,7 @@ import {
     type CustomerContact,
     type InsertJobStatusLog,
 } from "@shared/schema";
-import { eq, and, or, ilike, gte, lte, asc, desc, sql, isNull, inArray, notInArray, ne } from "drizzle-orm";
+import { eq, and, or, ilike, gte, lte, asc, desc, sql, isNull, inArray, notInArray, ne, max } from "drizzle-orm";
 import { deriveLineItemProofSummary, deriveOrderProofSummary, type LineItemProofSummary, type OrderProofSummary } from "@shared/orderProofStatus";
 import { deriveOrderInvoiceState, type OrderInvoiceStateSummary } from "@shared/orderInvoiceState";
 import { deriveOrderPaymentSummary, type OrderPaymentSummary } from "@shared/orderPaymentSummary";
@@ -2933,14 +2933,30 @@ export class OrdersRepository {
     }
 
     async createOrderLineItem(lineItem: InsertOrderLineItem): Promise<OrderLineItem> {
-        const [orderRow] = await this.dbInstance
+        const append = lineItem.sortOrder == null && !lineItem.parentLineItemId && lineItem.lineItemRole !== "child";
+        if (append && !("rollback" in this.dbInstance)) {
+            return this.dbInstance.transaction(tx => this.withExecutor(tx).createOrderLineItem(lineItem));
+        }
+
+        const orderQuery = this.dbInstance
             .select({ organizationId: orders.organizationId })
             .from(orders)
             .where(eq(orders.id, lineItem.orderId))
             .limit(1);
+        // Use the same parent row lock as reorder so the tail read and insert agree.
+        const [orderRow] = await (append ? orderQuery.for("update") : orderQuery);
 
         if (!orderRow) {
             throw new Error(`Order ${lineItem.orderId} not found`);
+        }
+
+        let sortOrder = lineItem.sortOrder ?? 0;
+        if (append) {
+            const [tail] = await this.dbInstance
+                .select({ sortOrder: max(orderLineItems.sortOrder) })
+                .from(orderLineItems)
+                .where(eq(orderLineItems.orderId, lineItem.orderId));
+            sortOrder = Math.max(0, (tail.sortOrder ?? -1) + 1);
         }
 
         const existingSnapshot = (lineItem as any).quoteLineItemId != null ||
@@ -3045,7 +3061,7 @@ export class OrdersRepository {
             materialUsageJson,
             materialUsages,
             requiresInventory: lineItem.requiresInventory ?? undefined,
-            sortOrder: lineItem.sortOrder ?? 0, // Default to 0 if not provided
+            sortOrder,
             // In schema this is optional (defaultable) but not nullable: use undefined (omit) rather than null.
             taxAmount: lineItem.taxAmount == null ? undefined : String(lineItem.taxAmount),
             isTaxableSnapshot: lineItem.isTaxableSnapshot ?? undefined,
