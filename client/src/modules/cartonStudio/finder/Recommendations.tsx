@@ -173,6 +173,9 @@ function Card({
               ["Machine", usd(c.machine)],
               ["Labor", usd(c.labor)],
               ["Supplies", usd(c.supplies)],
+              ...(d.packing?.configuration
+                ? [["Score / prep", usd(c.prep)]]
+                : []),
               ["Packaging total", usd(c.total)],
               ["Per finished piece", usd(c.perPiece, 4)],
             ].map(([name, value]) => (
@@ -197,8 +200,9 @@ function Card({
 export function Recommendations({
   result: r,
   elapsed,
+  comparing,
   ...props
-}: Props & { result: Result; elapsed: number }) {
+}: Props & { result: Result; elapsed: number; comparing: boolean }) {
   return (
     <>
       <header className="bf-results-head">
@@ -238,7 +242,7 @@ export function Recommendations({
               <Card key={i} {...props} o={option} labels={labels} />
             ))}
           </div>
-          {!props.readOnly && (
+          {!props.readOnly && !comparing && (
             <CompareRates options={r.primary.map((p) => p.option)} />
           )}
           {r.others.length > 0 && (

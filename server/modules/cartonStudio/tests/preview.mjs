@@ -2,7 +2,9 @@ import { fixture } from "./fixture.mjs";
 import express from "express";
 import { resolve } from "node:path";
 export async function openFixture() {
-  const { app, user, dispose } = await fixture();
+  const { app, user, dispose, pool } = await fixture();
+  await pool.query(`insert into materials(id,organization_id,name,sku,type,material_form,inventory_unit,cost_per_unit,width,height,thickness,thickness_unit,weight_value,weight_unit,weight_basis,weight_oz_per_basis)
+      values('fold-stock','alpha','Illustrative 4 mm Coroplast','4mmCoro','sheet','sheet','sheet',5,48,96,4,'mm',5.15,'lb','sheet',82.4)`);
   const org = {
     id: "alpha",
     name: "Titan Graphics",

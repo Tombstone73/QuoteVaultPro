@@ -300,6 +300,7 @@ export default function Designer({
             snapshot.design.material.sheetWidth,
             snapshot.design.material.sheetHeight,
             snapshot.design.material.weight,
+            !!snapshot.design.packing,
           ])}
           snapshot={snapshot}
           unit={unit}

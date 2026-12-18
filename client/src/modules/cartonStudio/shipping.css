@@ -87,3 +87,12 @@
   flex-direction: row;
   align-items: center;
 }
+.carton-native .cs-pack-note {
+  padding: 5px 12px;
+  font-size: 12px;
+  background: hsl(var(--muted) / 0.45);
+  overflow-wrap: anywhere;
+}
+.carton-native .cs-pack-note strong {
+  color: hsl(var(--destructive));
+}

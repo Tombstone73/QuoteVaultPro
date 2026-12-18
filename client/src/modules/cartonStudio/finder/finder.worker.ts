@@ -1,9 +1,13 @@
-import { findBoxes } from "@shared/cartonStudio/finder/search";
+import { evaluatePlans } from "@shared/cartonStudio/finder/compare";
 import type { Request } from "@shared/cartonStudio/finder/inputs";
-self.onmessage = ({ data }: MessageEvent<Request>) => {
+self.onmessage = ({
+  data,
+}: MessageEvent<{ input: Request; compare: boolean }>) => {
   try {
     const start = performance.now();
-    const result = findBoxes(data, (status) => self.postMessage({ status }));
+    const result = evaluatePlans(data.input, data.compare, (status) =>
+      self.postMessage({ status }),
+    );
     self.postMessage({ result, elapsed: performance.now() - start });
   } catch (err) {
     self.postMessage({

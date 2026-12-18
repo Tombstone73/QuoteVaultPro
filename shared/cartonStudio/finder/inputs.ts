@@ -1,3 +1,4 @@
+import { productFields, checkProduct } from "../packing";
 import { closures, modes } from "../policy";
 import { z } from "zod";
 import {
@@ -36,14 +37,10 @@ const amount = z.number().nonnegative().max(1000000);
 const mass = amount.positive();
 export const requestSchema = z
   .strictObject({
-    length: span,
-    width: span,
-    thickness: span.optional(),
+    ...productFields,
     quantity: count,
     pack: count.optional(),
-    measured: span.optional(),
-    sample: count.optional(),
-    pieceWeight: mass.optional(),
+
     board: materialSchema,
     settings: settingsSchema,
     sheetWidth: span,
@@ -73,6 +70,7 @@ export const requestSchema = z
     labor: amount.optional(),
     machine: amount.optional(),
     supplies: amount.optional(),
+    prepCost: amount.optional(),
     extraWeight: amount.optional(),
     seconds: z.record(styleSchema, amount),
   })
@@ -80,10 +78,7 @@ export const requestSchema = z
     const issue = (message: string) =>
       ctx.addIssue({ code: "custom", message });
     if (!v.board.active) issue("Select an active board.");
-    if ((v.sample == null) !== (v.measured == null))
-      issue("Enter both measured height and sample count.");
-    else if (!v.measured && !v.thickness)
-      issue("Enter product thickness or a measured stack.");
+    checkProduct(v, ctx);
     if (v.maxWeight && (!v.pieceWeight || !(v.sheetWeight ?? v.board.weight)))
       issue(
         "A weight limit requires product weight and the weight of a profile sheet.",
