@@ -1932,6 +1932,9 @@
     },
     {
       "idx":298,"version":"7","when":1799193600000,"tag":"0304_customer_credit_summary_write_locks","breakpoints":true
+    },
+    {
+      "idx":299,"version":"7","when":1799280000000,"tag":"0305_carton_studio_release","breakpoints":true
     }
   ]
 }

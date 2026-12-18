@@ -20,6 +20,7 @@ import "./viewer.css";
 
 export type Mode = PageMode;
 type ViewerProps = {
+  blankPage?: Page | null;
   snapshot?: Snapshot;
   error: string;
   mode: Mode;
@@ -174,6 +175,7 @@ function Metrics({
 }
 
 export default function Viewer({
+  blankPage,
   snapshot,
   error,
   mode,
@@ -189,7 +191,7 @@ export default function Viewer({
   const [cut, setCut] = useState(true);
   const [crease, setCrease] = useState(true);
   const [dimensions, setDimensions] = useState(true);
-  const page = snapshot && pageFor(snapshot, mode);
+  const page = blankPage ?? (snapshot && pageFor(snapshot, mode));
   const paths = useMemo(() => page && operationPaths(page), [page]);
   const pad = dimensions ? 48 : 24;
   const fit =
@@ -285,7 +287,7 @@ export default function Viewer({
           <TogglePanel size={18} />
         </button>
         <div className="cs-segment">
-          {(snapshot?.components
+          {(blankPage !== undefined ? ["blank"] : snapshot?.components
             ? snapshot.lidSheet
               ? ["base", "lid", "sheet", "lidSheet"]
               : ["base", "lid", "sheet"]

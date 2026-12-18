@@ -536,6 +536,7 @@ export default function Studio({
             <Catalog
               key={catalogId}
               quick={quick}
+              readOnly={viewer}
               onSelect={start}
               onResume={work ? () => navigate("designer") : undefined}
             />
