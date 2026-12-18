@@ -19,10 +19,11 @@ describe("Titan navigation platform placement", () => {
     expect(filterNavByRole(NAV_CONFIG, "member", { filePrefixToolsEnabled: false })
       .some((section) => section.sectionKey === "tools")).toBe(false);
   });
-  test("places Ink Master under Mini Apps at the bottom of System for staff", () => {
+  test("places Ink Master and Carton Studio under Mini Apps at the bottom of System for staff", () => {
     for (const role of ["owner", "admin", "manager", "member"]) {
       const items = visibleSection("system", role)?.items ?? [];
-      expect(items.at(-1)).toEqual(expect.objectContaining({
+      expect(items.at(-1)).toEqual(expect.objectContaining({ id: "carton-studio", name: "Carton Studio", path: "/carton-studio" }));
+      expect(items.at(-2)).toEqual(expect.objectContaining({
         id: "ink-master", name: "Ink Master", path: "/mini-apps/ink-master", groupLabel: "Mini Apps",
       }));
     }

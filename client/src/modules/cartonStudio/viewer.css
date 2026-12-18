@@ -1,0 +1,331 @@
+.carton-native .cs-preview {
+  background: hsl(var(--background));
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+  --stage: #edf2f6;
+  font-size: 13px;
+}
+.carton-native .cs-tools,
+.carton-native .cs-segment,
+.carton-native .cs-scale,
+.carton-native .cs-layers,
+.carton-native .cs-layers label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.carton-native .cs-tools {
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--cs-line);
+}
+.carton-native .cs-tools button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 8px;
+  gap: 6px;
+  font-weight: 550;
+  border-radius: 5px;
+  line-height: 1.35;
+}
+.carton-native .cs-tools button:enabled:hover {
+  background: hsl(var(--muted));
+}
+.carton-native .cs-segment {
+  background: hsl(var(--muted));
+  padding: 3px;
+  border-radius: 7px;
+  gap: 3px;
+  color: var(--cs-ink);
+}
+.carton-native .cs-segment button {
+  padding: 5px 17px;
+}
+.carton-native .cs-segment button[aria-pressed="true"],
+.carton-native .cs-segment button[aria-pressed="true"]:hover {
+  background: hsl(var(--background));
+  color: var(--cs-accent);
+  box-shadow: 0 1px 3px #0e2b4326;
+  font-weight: 650;
+}
+.carton-native .cs-scale {
+  border-left: 1px solid var(--cs-line);
+  padding-left: 14px;
+  gap: 0;
+}
+.carton-native .cs-scale output {
+  min-width: 50px;
+  text-align: center;
+}
+.carton-native .cs-scale button:last-child {
+  margin-left: 5px;
+}
+.carton-native .cs-layers {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 550;
+  gap: 16px;
+}
+.carton-native .cs-layers label {
+  cursor: pointer;
+  padding: 5px 0;
+}
+.carton-native .cs-layers input {
+  accent-color: var(--cs-navy);
+  width: 14px;
+  height: 14px;
+}
+.carton-native .cs-layers label:first-child input {
+  accent-color: var(--cs-accent);
+}
+.carton-native .cs-layers label:nth-child(2) input {
+  accent-color: var(--cs-orange);
+}
+.carton-native .cs-line-cut,
+.carton-native .cs-line-crease {
+  width: 18px;
+  height: 2px;
+  background: var(--cs-accent);
+}
+.carton-native .cs-line-crease {
+  background: var(--cs-orange);
+}
+
+.carton-native .cs-stage {
+  color: #152d42;
+  position: relative;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  cursor: grab;
+  isolation: isolate;
+  background: radial-gradient(circle, #c9d5df 0.85px, transparent 1px) 50%
+    50%/16px 16px var(--stage);
+  display: grid;
+  place-items: center;
+  min-height: 0;
+}
+.carton-native .cs-stage:active {
+  cursor: grabbing;
+}
+.carton-native .cad-page {
+  position: absolute;
+  pointer-events: none;
+  background: white;
+  outline: 1px solid #9cadba;
+  box-shadow:
+    0 4px 10px #132e4012,
+    0 1px 2px #132e401c;
+}
+.carton-native .cad-page > svg {
+  overflow: visible;
+}
+.carton-native .cs-axis {
+  position: absolute;
+  color: #385065;
+  height: 1px;
+  background: #70879b;
+  display: grid;
+  place-content: center;
+}
+.carton-native .cs-axis::before,
+.carton-native .cs-axis::after {
+  content: "";
+  position: absolute;
+  top: -5px;
+  width: 1px;
+  height: 16px;
+  background: #70879b;
+}
+.carton-native .cs-axis::after {
+  right: 0;
+}
+.carton-native .cs-axis span {
+  font-size: 12px;
+  line-height: 1.4;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--stage);
+  padding: 0 9px;
+}
+.carton-native .cs-horizontal {
+  top: -22px;
+  width: 100%;
+}
+.carton-native .cs-vertical {
+  bottom: 0;
+  left: -22px;
+  transform: rotate(-90deg);
+  transform-origin: 0 50%;
+}
+.carton-native .cs-warning {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+  max-width: min(420px, 95%);
+  position: relative;
+  padding: 12px;
+  background: #fff7ed;
+  color: #944100;
+  text-align: center;
+  border: 1px solid #ebc299;
+  border-radius: 6px;
+  line-height: 1.5;
+  cursor: default;
+}
+.carton-native .cs-warning button {
+  font-weight: 650;
+  color: var(--cs-accent);
+  text-decoration: underline;
+}
+.carton-native .cs-layer-note {
+  position: absolute;
+  inset: auto 0 0;
+  padding: 5px;
+  background: #fff7ed;
+  color: #944100;
+  text-align: center;
+  font-size: 12px;
+}
+.carton-native .cs-metrics {
+  display: flex;
+  justify-content: space-evenly;
+  align-items: center;
+  border-top: 1px solid var(--cs-line);
+  padding: 14px 0;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.carton-native .cs-metrics > div {
+  flex: 1 0 auto;
+  padding: 0 clamp(14px, 1.75vw, 64px);
+}
+.carton-native .cs-metrics > div + div {
+  border-left: 1px solid var(--cs-line);
+}
+.carton-native .cs-metrics dt {
+  font-size: 11px;
+  color: var(--cs-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 650;
+}
+.carton-native .cs-metrics dd {
+  font-weight: 670;
+  margin-top: 2px;
+  letter-spacing: -0.02em;
+  font-size: clamp(15px, 1.1vw, 19px);
+}
+.carton-native .cs-metrics dd:last-child {
+  color: var(--cs-muted);
+  font-size: 12px;
+  font-weight: 450;
+  letter-spacing: 0;
+  margin: 0;
+}
+@media (min-aspect-ratio: 5/2) and (min-width: 2100px) {
+  .carton-native .cs-preview {
+    grid-template-columns: minmax(0, 1fr) clamp(260px, 10vw, 340px);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .carton-native .cs-tools {
+    grid-column: 1/3;
+  }
+  .carton-native .cs-metrics {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 10px 24px;
+    overflow: auto;
+    border: 0;
+    border-left: 1px solid var(--cs-line);
+  }
+  .carton-native .cs-metrics > div {
+    padding: 16px 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    white-space: normal;
+  }
+  .carton-native .cs-metrics > div + div {
+    border-left: none;
+    border-top: 1px solid var(--cs-line);
+  }
+  .carton-native .cs-metrics dt {
+    font-size: 12px;
+  }
+  .carton-native .cs-metrics dd {
+    font-size: 22px;
+  }
+  .carton-native .cs-metrics dd:last-child {
+    font-size: 14px;
+  }
+}
+@container carton (max-width: 1200px) {
+  .carton-native .cs-tools {
+    gap: 7px;
+    padding: 7px;
+  }
+  .carton-native .cs-metrics > div {
+    padding: 0 12px;
+  }
+  .carton-native .cs-layers {
+    gap: 9px;
+  }
+}
+@container carton (max-width: 850px) {
+  .carton-native .cs-tools {
+    justify-content: space-between;
+    font-size: 12px;
+    gap: 4px;
+  }
+  .carton-native .cs-tools button {
+    padding: 5px;
+  }
+  .carton-native .cs-layers {
+    margin: auto;
+  }
+  .carton-native .cs-scale {
+    padding-left: 5px;
+  }
+  .carton-native .cs-scale output {
+    min-width: 38px;
+  }
+  .carton-native .cs-segment button {
+    padding: 5px 9px;
+  }
+  .carton-native .cs-metrics {
+    padding: 7px 0;
+    justify-content: flex-start;
+  }
+  .carton-native .cs-metrics dt {
+    font-size: 10px;
+  }
+  .carton-native .cs-metrics dd {
+    font-size: 13px;
+  }
+  .carton-native .cs-metrics dd:last-child {
+    font-size: 11px;
+  }
+}
+@container carton (max-width:1180px) {
+  .carton-native .cs-metrics > div {
+    padding-inline: 7px;
+  }
+  .carton-native .cs-metrics dd {
+    font-size: 13px;
+  }
+  .carton-native .cs-metrics dd:last-child {
+    font-size: 11px;
+  }
+  .carton-native .cs-metrics dt {
+    font-size: 10px;
+  }
+  .carton-native .cs-metrics {
+    padding: 9px 0;
+  }
+}

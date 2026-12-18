@@ -1,0 +1,212 @@
+.carton-native .ui-btn,
+.carton-native .ui-icon,
+.carton-native .ui-row,
+.carton-native .ui-foot,
+.carton-native .ui-error,
+.carton-native .ui-centered,
+.carton-native .ui-segment {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.carton-native .ui-btn,
+.carton-native .ui-icon,
+.carton-native .ui-segment button {
+  justify-content: center;
+  min-height: 34px;
+  padding: 6px 12px;
+  border: 1px solid var(--cs-line);
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--cs-ink);
+  background: hsl(var(--background));
+  white-space: nowrap;
+  transition:
+    background-color 0.12s,
+    border-color 0.12s,
+    color 0.12s;
+}
+.carton-native .ui-icon {
+  min-height: 30px;
+  width: 30px;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--cs-muted);
+}
+.carton-native .ui-icon[aria-pressed="true"] svg {
+  fill: #f4b43c;
+  stroke: #966512;
+}
+.carton-native .ui-btn svg,
+.carton-native .ui-icon svg,
+.carton-native .ui-segment svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.carton-native :is(.ui-icon, .ui-btn, .ui-segment button):hover:enabled,
+.carton-native .ui-btn[aria-expanded="true"] {
+  background: #ebf7f6;
+  color: #005950;
+  border-color: #8cbfb9;
+}
+.carton-native .ui-btn.ui-primary {
+  background: var(--cs-accent);
+  border-color: var(--cs-accent);
+  color: white;
+}
+.carton-native .ui-btn.ui-primary:hover:enabled {
+  background: #005d55;
+  border-color: #005d55;
+  color: white;
+}
+.carton-native .ui-segment {
+  gap: 0;
+}
+.carton-native .ui-segment button {
+  border-radius: 0;
+}
+.carton-native .ui-segment button:first-child {
+  border-radius: 6px 0 0 6px;
+}
+.carton-native .ui-segment button:last-child {
+  border-radius: 0 6px 6px 0;
+}
+.carton-native .ui-segment button + button {
+  margin-left: -1px;
+}
+.carton-native .ui-segment button[aria-pressed="true"] {
+  position: relative;
+  background: #dff3f0;
+  color: #00645a;
+  border-color: #87bfb7;
+}
+.carton-native .ui-centered {
+  height: 100%;
+  min-height: 230px;
+  justify-content: center;
+  color: var(--cs-muted);
+  flex-wrap: wrap;
+}
+.carton-native .ui-error {
+  color: #913415;
+  background: #fff1e9;
+  padding: 10px 12px;
+  border-radius: 6px;
+  font-weight: 500;
+  margin-block: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.carton-native .ui-error svg {
+  flex-shrink: 0;
+}
+.carton-native .ui-surface h1 {
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.8px;
+  line-height: 1.2;
+}
+.carton-native .ui-surface h2 {
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.35px;
+}
+.carton-native .ui-surface label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-weight: 550;
+  font-size: 13px;
+  color: var(--cs-ink);
+  min-width: 0;
+}
+.carton-native .ui-surface :is(input:not([type="checkbox"]), select, textarea) {
+  padding: 7px 10px;
+  border: 1px solid var(--cs-line);
+  border-radius: 6px;
+  width: 100%;
+  font-size: 14px;
+  font-weight: 450;
+  color: var(--cs-ink);
+  background: hsl(var(--background));
+  min-height: 36px;
+  min-width: 0;
+}
+.carton-native .ui-surface :is(input, textarea)::placeholder {
+  color: #647787;
+}
+.carton-native .ui-surface :is(input, textarea, select):focus {
+  border-color: var(--cs-accent);
+  outline: 2px solid #00877930;
+  outline-offset: 0;
+}
+.carton-native .ui-surface .ui-check {
+  flex-direction: row;
+  align-items: center;
+  margin-top: 20px;
+  gap: 8px;
+}
+.carton-native .ui-surface input[type="checkbox"] {
+  accent-color: var(--cs-accent);
+  width: 16px;
+  height: 16px;
+}
+.carton-native .ui-surface small {
+  display: block;
+  font-size: 12px;
+  color: var(--cs-muted);
+}
+.carton-native .ui-foot {
+  justify-content: flex-end;
+  margin-top: 18px;
+}
+.carton-native .ui-row {
+  flex-wrap: wrap;
+}
+.carton-native .ui-muted {
+  color: var(--cs-muted);
+}
+.carton-native .ui-fill {
+  flex: 1;
+  min-width: 0;
+}
+.carton-native .ui-modal {
+  background: hsl(var(--background));
+  color: var(--cs-ink);
+  margin: auto;
+  width: min(430px, 94vw);
+  max-height: 94dvh;
+  border: 0;
+  border-radius: 10px;
+  box-shadow: 0 18px 64px #0b283b35;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.carton-native .ui-modal.ui-wide {
+  width: min(740px, 94vw);
+}
+.carton-native .ui-modal::backdrop {
+  background: #08243267;
+}
+.carton-native .ui-modal > header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  position: sticky;
+  top: 0;
+  background: hsl(var(--background));
+  border-bottom: 1px solid var(--cs-line);
+  padding: 14px 20px;
+  z-index: 1;
+}
+.carton-native .ui-modal > section {
+  padding: 20px;
+}
+.carton-native .ui-modal .ui-error:only-child {
+  margin: 0;
+}

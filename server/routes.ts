@@ -274,6 +274,7 @@ import { registerDeveloperPortalImpersonationRoutes } from './routes/developerPo
   import { registerProductionBulletReconciliationRoutes } from './routes/productionBulletReconciliation.routes';
 import { registerPrinterProfileRoutes } from './routes/printerProfiles.routes';
 import { registerProductionItemLabelRoutes } from './routes/productionItemLabels.routes';
+import { registerCartonStudio } from './modules/cartonStudio/routes';
 import { registerInkMasterRoutes } from './routes/inkMaster.routes';
 import { registerDailyProductionReportRoutes } from './routes/dailyProductionReport.routes';
 import { registerAccountsReceivableReportRoutes } from './routes/accountsReceivableReport.routes';
@@ -473,6 +474,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   registerPrinterProfileRoutes(app, { isAuthenticated, tenantContext, isAdminOrOwner: requireOrgAdminOrOwner, assertInternalUser });
   registerProductionItemLabelRoutes(app, { isAuthenticated, tenantContext, assertInternalUser });
   registerInkMasterRoutes(app, { isAuthenticated, tenantContext });
+  registerCartonStudio(app, { isAuthenticated, tenantContext });
   registerDailyProductionReportRoutes(app, { isAuthenticated, tenantContext });
   registerAccountsReceivableReportRoutes(app, { isAuthenticated, tenantContext });
   // Production jobs routes extracted to ./routes/productionJobs.routes.ts (do NOT re-add here)

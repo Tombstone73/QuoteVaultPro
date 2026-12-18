@@ -1,0 +1,89 @@
+.carton-native .cs-ship {
+  font-size: 12px;
+  line-height: 1.55;
+  background: hsl(var(--background));
+  border: 1px solid var(--cs-line);
+  border-left: 4px solid #ca8c21;
+  border-radius: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.carton-native .cs-ship.red {
+  border-left-color: #df4734;
+}
+.carton-native .cs-ship.green {
+  border-left-color: #149660;
+}
+.carton-native .cs-ship summary {
+  font-size: 12px;
+  padding: 8px 10px;
+  font-weight: 500;
+}
+.carton-native .cs-ship-info {
+  padding: 0 12px 10px;
+  display: grid;
+  gap: 6px;
+}
+.carton-native .cs-ship-manual {
+  flex: none;
+  max-height: 38%;
+  overflow: auto;
+}
+.carton-native .cs-ship-manual details {
+  border-radius: 0;
+}
+.carton-native .cs-ship-fields {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.carton-native .cs-ship-fields label {
+  display: grid;
+  font-size: 12px;
+  gap: 3px;
+}
+.carton-native .cs-ship-fields :is(select, input) {
+  background: var(--cs-canvas);
+  border: 1px solid var(--cs-line);
+  padding: 5px;
+  border-radius: 5px;
+  width: 135px;
+}
+.carton-native .fit-sku {
+  display: flex;
+  gap: 7px;
+}
+.carton-native .fit-material {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  background: hsl(var(--muted) / 0.55);
+  border-radius: 6px;
+  padding: 10px;
+  overflow-wrap: anywhere;
+}
+.carton-native .fit-checks {
+  display: grid;
+  gap: 6px;
+}
+.carton-native .fit-checks label {
+  flex-direction: row;
+  align-items: center;
+}
+.carton-native .fit-rates {
+  padding: 12px;
+  border: 1px solid var(--cs-line);
+  border-radius: 8px;
+  background: var(--cs-canvas);
+  font-size: 13px;
+}
+.carton-native .fit-rates > div {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+.carton-native .fit-rates label {
+  flex-direction: row;
+  align-items: center;
+}

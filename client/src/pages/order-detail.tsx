@@ -1,3 +1,4 @@
+import OrderPackaging from "@/modules/cartonStudio/OrderPackaging";
 import { ShippingCarrierField } from '@/components/orders/ShippingCarrierField';
 import { normalizeShippingCarrier } from '@shared/shippingCarrier';
 import { UpsPayerFields, upsPayerDraft, upsPayerLabel } from '@/components/orders/UpsPayerFields';
@@ -3795,6 +3796,7 @@ export default function OrderDetail() {
               </DetailTotalsCard>
 
             <div className="space-y-2 xl:order-3">
+            <OrderPackaging key={order.id} orderId={order.id} active={workspace.active} />
             <OrderUtilitySection title="Order Documents" icon={<FileText className="h-4 w-4 text-muted-foreground" />}>
               <div className="flex flex-wrap items-center gap-2">
                 <Button variant="outline" size="sm" className="h-8 px-2" onClick={() => void handleOrderPdfAction("preview")} disabled={!canUseOrderPdf || isOrderPdfBusy !== null} aria-label="Preview Order" title="Preview Order">
