@@ -1,0 +1,154 @@
+import {
+  consolidate,
+  dimensions,
+  slotted,
+  engineVersion,
+  validate,
+  type Blank,
+} from "./geometry";
+import {
+  rounded,
+  type Design,
+  type Snapshot,
+  type Page,
+  type Operation,
+  type Line,
+} from "./shared";
+export interface Layout {
+  sheet: Page | null;
+  count: number;
+  rotated: boolean;
+  warning: string;
+}
+export type Nester = (blank: Blank, d: Design) => Layout;
+export const grid: Nester = (blank, d) => {
+  const { sheetWidth: X, sheetHeight: Y, margin } = d;
+  // Separate copies by one slot width when the operator disables shared cuts.
+  const gap = d.commonLine ? 0 : d.slot;
+  function candidate(rotated: boolean) {
+    const w = rotated ? blank.height : blank.width,
+      h = rotated ? blank.width : blank.height;
+    const fit = (size: number, span: number) =>
+      Math.max(0, Math.floor((size - 2 * margin + gap + 1e-10) / (span + gap)));
+    const nx = fit(X, w),
+      ny = fit(Y, h);
+    return { rotated, w, h, nx, ny, count: nx * ny };
+  }
+  const allowed =
+    d.orientation === "Auto" ? [false, true] : [d.orientation === "X"];
+  const { rotated, w, h, nx, ny, count } = allowed
+    .map(candidate)
+    .sort((a, b) => b.count - a.count)[0];
+  if (!count || count > 500)
+    return {
+      sheet: null,
+      count: 0,
+      rotated,
+      warning: count
+        ? "Layout exceeds 500 cartons per sheet."
+        : "No fit. Check sheet dimensions, margins and flute direction or switch to Blank.",
+    };
+  const left = d.preserveRemnant ? margin : (X - nx * w - (nx - 1) * gap) / 2;
+  const bottom = d.preserveRemnant ? margin : (Y - ny * h - (ny - 1) * gap) / 2;
+  const lines: Line[] = [];
+  for (let i = 0; i < nx; i++)
+    for (let j = 0; j < ny; j++) {
+      const ox = left + i * (w + gap),
+        oy = bottom + j * (h + gap);
+      const place = (x: number, y: number): [number, number] =>
+        rotated
+          ? [rounded(ox + blank.height - y), rounded(oy + x)]
+          : [rounded(ox + x), rounded(oy + y)];
+      for (const [op, x, y, u, v] of blank.lines)
+        lines.push([op, ...place(x, y), ...place(u, v)]);
+    }
+  return {
+    count,
+    rotated,
+    sheet: { width: X, height: Y, lines: consolidate(lines) },
+    warning: "",
+  };
+};
+// Measure the clear stock beyond the actual paths, including saved layouts.
+// Top and right strips overlap at the corner, so report only the larger one.
+export function largestEdgeStrip(sheet: Page) {
+  let maxX = 0;
+  let maxY = 0;
+  for (const [, x, y, u, v] of sheet.lines) {
+    maxX = Math.max(maxX, x, u);
+    maxY = Math.max(maxY, y, v);
+  }
+  const top = rounded(sheet.height - maxY);
+  const right = rounded(sheet.width - maxX);
+  return top * sheet.width >= right * sheet.height
+    ? { edge: "Top", width: sheet.width, height: top }
+    : { edge: "Right", width: right, height: sheet.height };
+}
+
+export function stats(page: Page, op: Operation) {
+  const paths = page.lines.filter((line) => line[0] === op);
+  return {
+    count: paths.length,
+    inches: paths.reduce(
+      (sum, [, x, y, u, v]) => sum + Math.hypot(u - x, v - y),
+      0,
+    ),
+  };
+}
+export function manufacture(input: Design, nest: Nester = grid): Snapshot {
+  const design = validate(input),
+    structure = dimensions(design),
+    raw = slotted(design, structure);
+  const { sheet, count, rotated, warning } = nest(raw, design);
+  const cartons = Math.ceil(design.quantity / design.pieces),
+    sheets = count ? Math.ceil(cartons / count) : 0,
+    total = rounded(sheets * design.cost);
+  return {
+    schemaVersion: 1,
+    category: "Standard Boxes",
+    fefco: design.style,
+    units: "in",
+    engineVersion,
+    design,
+    structure,
+    blank: {
+      width: raw.width,
+      height: raw.height,
+      lines: consolidate(raw.lines),
+    },
+    sheet,
+    warning,
+    metrics: {
+      yield: count,
+      utilization:
+        (100 * count * raw.area) / (design.sheetWidth * design.sheetHeight),
+      rotated,
+      cartons,
+      sheets,
+      total,
+      perCarton: total / cartons,
+    },
+  };
+}
+import { sameStructure } from "./shared";
+export function reprice(snapshot: Snapshot, input: Design): Snapshot {
+  const design = validate(input);
+  if (!sameStructure(snapshot.design, design))
+    throw Error("Structural change requires a new calculation.");
+  const cartons = Math.ceil(design.quantity / design.pieces),
+    count = snapshot.metrics.yield,
+    sheets = count ? Math.ceil(cartons / count) : 0,
+    total = rounded(sheets * design.cost);
+  return {
+    ...snapshot,
+    design,
+    metrics: {
+      ...snapshot.metrics,
+      cartons,
+      sheets,
+      total,
+      perCarton: total / cartons,
+    },
+  };
+}
+
