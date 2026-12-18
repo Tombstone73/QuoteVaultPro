@@ -239,6 +239,48 @@ export function cartonOperations(database: Database) {
       },
     });
   }
+  const rateBox = z
+    .object({
+      outside: z.array(z.number().positive().max(240)).length(3),
+      full: z.number().positive(),
+      last: z.number().positive(),
+      cartons: z.number().int().min(1).max(20),
+    })
+    .strict();
+  const rates = defineStaffProtected({
+    id: "cartonStudio.compareUps",
+    version: "1",
+    description:
+      "Compare negotiated US UPS rates for up to three shortlisted packaging plans using an existing company-paid UPS draft. Confirm before transmitting.",
+    effects: [
+      "Send draft addresses and proposed package dimensions and weights to UPS for estimates only",
+    ],
+    transports: route("POST", "/compare-ups"),
+    input: empty.extend({
+      shipmentId: ref,
+      options: z.array(rateBox).min(1).max(3),
+    }),
+    available: writer,
+    authorize: async (a, _i, tx) => {
+      if (!(await writer(a, tx))) fail(403, "Operator access required.");
+    },
+    preview: async (a, i, tx) => {
+      const before = await (
+        await import("./rates")
+      ).previewRates(ctx(a, tx), i.shipmentId);
+      const details = { before, options: i.options };
+      return {
+        summary:
+          "Request UPS estimates for " +
+          i.options.length +
+          " packaging options. No purchase or draft changes.",
+        details,
+        revision: fingerprint(details),
+      };
+    },
+    execute: async (a, i, tx) =>
+      (await import("./rates")).compareRates(ctx(a, tx), i),
+  });
   const settings = async (c: Context) =>
     (
       await one<{ settings: unknown }>(
@@ -318,6 +360,19 @@ export function cartonOperations(database: Database) {
       "/materials",
       empty,
       async (c) => (await integrations()).profiles(c),
+    ),
+    rates,
+    read(
+      "productMaterial",
+      "Look up one active product material by exact SKU or ID for packing.",
+      "/product-material",
+      empty
+        .extend({
+          id: ref.optional(),
+          sku: z.string().trim().min(1).max(100).optional(),
+        })
+        .refine((i) => !!i.id !== !!i.sku, "Supply one SKU or material ID."),
+      async (c, i) => (await import("./product")).product(c, i),
     ),
     read(
       "inventory",

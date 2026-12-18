@@ -44,6 +44,25 @@ test("native Carton Studio migration, HTTP and staff registry", async (t) => {
   };
   await call("access", "get", undefined, 401, "anonymous");
   await call("materials", "get", undefined, 403, "portal");
+  const { packagesFor } = await import("../rates.ts");
+  const entry = { outside: [8.1, 24, 2], full: 35.2, last: 7.1, cartons: 3 };
+  const rated = packagesFor(entry);
+  assert.deepEqual(
+    rated.map((p) => p.weightLbs),
+    [36, 36, 8],
+  );
+  assert.deepEqual(
+    [rated[0].lengthIn, rated[0].widthIn, rated[0].heightIn],
+    [24, 9, 2],
+  );
+  assert.throws(() => packagesFor({ ...entry, full: 150.1 }));
+  await call(
+    "compare-ups",
+    "post",
+    { shipmentId: "none", options: [entry] },
+    404,
+    "member",
+  );
   const boards = await call("materials");
   assert.equal(boards.length, 4);
   const design = {
@@ -151,12 +170,34 @@ test("native Carton Studio migration, HTTP and staff registry", async (t) => {
   await call(path, "patch", { revision: 3, archived: true });
   assert.equal((await call("designs?archived=true")).total, 1);
   await call(path, "patch", { revision: 3, archived: false });
+  await call("product-material?id=outside", "get", undefined, 404);
+  await call("product-material?sku=KEMI", "get", undefined, 403, "portal");
+  const spec = await call("product-material?sku=kemi");
+  assert.equal(spec.thicknessIn, 4 / 25.4);
+  assert.equal(spec.lb, 8);
+  assert.equal(spec.basis, "sheet");
+  assert.ok(!("cost" in spec));
+  assert.deepEqual(spec, await call("product-material?id=stock"));
+  const incomplete = await call("product-material?id=unknown");
+  assert.equal(incomplete.lb, null);
+  assert.equal(incomplete.thicknessIn, null);
+  await call("product-material", "get", undefined, 400);
+  await call("product-material?sku=%25", "get", undefined, 404);
+  await call("compare-ups", "post", { shipmentId: "order", options: [] }, 400);
   const inventory = await call("inventory");
   assert.equal(inventory.length, 2);
   assert.equal(inventory.find((i) => i.id === "unknown").cost, null);
-  const profile = { ...boards[0], inventoryId: "stock" };
+  const profile = {
+    ...boards[0],
+    inventoryId: "stock",
+    assembly: { "0427": 42 },
+  };
   await call("materials", "post", { ...profile, inventoryId: "outside" }, 409);
   const board = await call("materials", "post", profile);
+  assert.equal(
+    (await call("materials")).find((m) => m.id === board.id).assembly["0427"],
+    42,
+  );
   assert.equal(board.cost, 5);
   const stockDesign = newDesign("0201", board, defaults);
   const second = await call("designs", "post", { design: stockDesign });

@@ -161,7 +161,16 @@ export async function saveProfile(c: Context, m: Material, id?: string) {
     ...m,
     id: id ?? crypto.randomUUID(),
   });
-  if (id && !(await profiles(c)).some((m) => m.id === id))
+  if (
+    id &&
+    !presets().some((m) => m.id === id) &&
+    !(
+      await rows(
+        c,
+        sql`select id from carton_material_profiles where organization_id=${c.org} and id=${id}`,
+      )
+    ).length
+  )
     return fail(404, "Profile not found");
   await c.db
     .execute(sql`insert into carton_material_profiles (organization_id,id,profile,material_id) values (${c.org},${profile.id},${JSON.stringify(profile)},${profile.inventoryId ?? null})

@@ -18,6 +18,9 @@ import {
   type Request,
 } from "@shared/cartonStudio/finder/inputs";
 import type { Result } from "@shared/cartonStudio/finder/search";
+import { type PackInfo } from "@shared/cartonStudio/shipping";
+import { closures, modes, titan } from "@shared/cartonStudio/policy";
+import { ProductFields, useProduct, type Source } from "./ProductFields";
 import { PackageArt } from "../PackageArt";
 import { ImportLine, type Line } from "./ImportLine";
 import { Recommendations } from "./Recommendations";
@@ -25,6 +28,12 @@ import "./finder.css";
 
 type Fields = Record<string, string>;
 export type FinderMemory = {
+  source: Source;
+  line?: Line;
+  mode: NonNullable<Request["mode"]>;
+  corners: boolean;
+  enclosed: boolean;
+  closures: NonNullable<Request["closures"]>;
   boardId: string;
   unit: Unit;
   values: Fields;
@@ -42,7 +51,7 @@ type Props = {
   orderId: string | null;
   settings: Settings;
   readOnly: boolean;
-  open: (d: Design, unit: Unit) => void;
+  open: (d: Design, unit: Unit, info: PackInfo) => void;
 };
 const distances = [
   "length",
@@ -55,10 +64,19 @@ const distances = [
   "sheetWidth",
   "sheetHeight",
   "maxHeight",
+  "maxLength",
+  "maxWidth",
+  "maxCartonHeight",
 ];
 const shown = (n: number, unit: Unit) => String(display(n, unit));
 function stock(board: Material, unit: Unit) {
   return {
+    ...Object.fromEntries(
+      codes.map((s) => [
+        "seconds" + s,
+        String(board.assembly?.[s] ?? trialSeconds[s]),
+      ]),
+    ),
     sheetWidth: shown(board.sheetWidth, unit),
     sheetHeight: shown(board.sheetHeight, unit),
     sheetPrice: String(board.cost),
@@ -69,9 +87,15 @@ function initial(
   board: Material,
   unit: Unit,
   fingerprint: string,
+  settings: Settings,
 ): FinderMemory {
   const extra = shown(0.25, unit);
   return {
+    source: {},
+    mode: (settings.shipping ?? titan).mode,
+    corners: false,
+    enclosed: false,
+    closures: [...closures],
     boardId: board.id,
     unit,
     orientation: "Either",
@@ -84,9 +108,7 @@ function initial(
       clearX: extra,
       clearY: extra,
       clearZ: extra,
-      ...Object.fromEntries(
-        codes.map((s) => ["seconds" + s, String(trialSeconds[s])]),
-      ),
+      preferredWeight: String((settings.shipping ?? titan).preferred),
     },
   };
 }
@@ -124,7 +146,7 @@ function Search({
   const [form, setForm] = useState(() =>
     cache.current?.fingerprint === fingerprint
       ? cache.current
-      : initial(first, settings.unit, fingerprint),
+      : initial(first, settings.unit, fingerprint, settings),
   );
   const {
     boardId,
@@ -139,11 +161,9 @@ function Search({
   const board = boards.find((m) => m.id === boardId)!;
   const [error, setError] = useState(""),
     [status, setStatus] = useState("");
-  const [importing, setImporting] = useState(false),
-    [line, setLine] = useState<Line>();
-  const linked = boards.filter(
-    (m) => line?.materialId && m.inventoryId === line.materialId,
-  );
+  const [importing, setImporting] = useState(false);
+  const product = useProduct(user, form);
+  const { line } = form;
   const task = useRef<Worker | null>(null),
     timer = useRef<number>(),
     panel = useRef<HTMLDivElement>(null);
@@ -160,10 +180,13 @@ function Search({
     stop();
     setStatus("");
     setError("");
+    const next = { ...values, ...fields };
+    if (next.pieceWeight === "") delete next.pieceWeight;
+    if (next.thickness === "") delete next.thickness;
     setForm({
       ...form,
       ...patch,
-      values: { ...values, ...fields },
+      values: next,
       result: undefined,
     });
   }
@@ -193,9 +216,9 @@ function Search({
   }
   function apply(l: Line) {
     setImporting(false);
-    setLine(l);
+
     change(
-      { stacks: 1, orientation: "Either" },
+      { line: l, source: l.materialId ? { key: { id: l.materialId } } : {} },
       {
         length: l.width ? shown(l.width, unit) : "",
         width: l.height ? shown(l.height, unit) : "",
@@ -213,15 +236,28 @@ function Search({
     const raw: Record<string, number | undefined> = {};
     const seconds: Record<string, number | undefined> = {};
     for (const [k, s] of Object.entries(values)) {
+      if (s == null) continue;
       const n = s === "" ? undefined : Number(s);
       if (k.startsWith("seconds")) {
         if (n != null) seconds[k.slice(7)] = n;
       } else
         raw[k] = n != null && distances.includes(k) ? toInches(n, unit) : n;
     }
+    if (product.pending) return;
+    if (product.invalid) {
+      setError("Check product weight, sample count or full sheet dimensions.");
+      return;
+    }
+    if (raw.thickness == null && product.thickness)
+      raw.thickness = product.thickness;
+    if (raw.pieceWeight == null) raw.pieceWeight = product.derived;
     if (!values.sheetPrice) raw.sheetPrice = 0;
     const parsed = requestSchema.safeParse({
       ...raw,
+      mode: form.mode,
+      corners: form.corners,
+      enclosed: form.enclosed,
+      closures: form.closures,
       board,
       settings,
       stacks,
@@ -297,7 +333,14 @@ function Search({
         step="any"
         readOnly={locked}
         placeholder={placeholder}
-        value={values[key] ?? ""}
+        value={
+          values[key] ??
+          (key === "thickness"
+            ? product.label
+            : key === "pieceWeight" && product.derived
+              ? String(+product.derived.toPrecision(10))
+              : "")
+        }
         onChange={(e) => {
           const fields: Fields = { [key]: e.target.value };
           if (
@@ -335,15 +378,6 @@ function Search({
             <div className="bf-imported">
               Imported {line.description}{" "}
               {line.materialName && " · " + line.materialName}
-              {linked.length === 1 && linked[0].id !== board.id && (
-                <button
-                  type="button"
-                  className="ui-btn"
-                  onClick={() => selectBoard(linked[0])}
-                >
-                  Apply {linked[0].name}
-                </button>
-              )}
             </div>
           )}
           <header>
@@ -369,6 +403,18 @@ function Search({
             {field("pack", "Pieces per carton", "Automatic")}
             {field("pieceWeight", "Weight / piece (lb)", "Optional")}
           </div>
+          <ProductFields
+            form={form}
+            state={product}
+            select={(source, reset) =>
+              change(
+                { source, ...(reset ? { line: undefined } : {}) },
+                reset
+                  ? { sample: "", measured: "", pieceWeight: "", thickness: "" }
+                  : {},
+              )
+            }
+          />
           <h3>Measured stack</h3>
           <div className="bf-pair">
             {field("measured", "Stack height (" + unit + ")", "Optional")}
@@ -402,9 +448,30 @@ function Search({
             {field("sheetWidth", "Sheet X (" + unit + ")")}
             {field("sheetHeight", "Sheet Y (" + unit + ")")}
           </div>
+          <label>
+            Fulfillment
+            <select
+              value={form.mode}
+              onChange={(e) =>
+                change({ mode: e.target.value as FinderMemory["mode"] })
+              }
+            >
+              {modes.map((m) => (
+                <option key={m}>{m}</option>
+              ))}
+            </select>
+          </label>
           <details>
             <summary>Clearance &amp; packing limits</summary>
-            <small>Total inside clearance per axis ({unit})</small>
+            <small>Preferences · ranking only</small>
+            <div className="bf-pair">
+              {field("preferredWeight", "Preferred lb")}
+              {field("preferredPack", "Preferred pieces")}
+            </div>
+            <small>
+              Required · total inside clearance per axis ({unit}). Only reduce
+              after confirming protection.
+            </small>
             <div className="bf-triple">
               {field("clearX", "Length extra")}
               {field("clearY", "Width extra")}
@@ -439,6 +506,50 @@ function Search({
                   ))}
                 </select>
               </label>
+            </div>
+            <small>
+              Required · estimated outside limits ({unit}), in carton axis
+              order. Verify on a folded sample.
+            </small>
+            <div className="bf-triple">
+              {field("maxLength", "Max length")}
+              {field("maxWidth", "Max width")}
+              {field("maxCartonHeight", "Max height")}
+            </div>
+            <div className="fit-checks">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={form.corners}
+                  onChange={(e) => change({ corners: e.target.checked })}
+                />
+                Reinforced corners required
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={form.enclosed}
+                  onChange={(e) => change({ enclosed: e.target.checked })}
+                />
+                Enclosed sides required
+              </label>
+              <small>Permitted primary closures</small>
+              {closures.map((c) => (
+                <label key={c}>
+                  <input
+                    type="checkbox"
+                    checked={form.closures.includes(c)}
+                    onChange={(e) =>
+                      change({
+                        closures: e.target.checked
+                          ? [...form.closures, c]
+                          : form.closures.filter((x) => x !== c),
+                      })
+                    }
+                  />
+                  {c}
+                </label>
+              ))}
             </div>
           </details>
           <details>
@@ -479,7 +590,8 @@ function Search({
               Styles &amp; assembly ({allowed.length}/{codes.length})
             </summary>
             <small>
-              Allowed constructions and provisional assembly seconds per carton
+              Assembly seconds per carton · board measurements where marked,
+              otherwise provisional or manually edited.
             </small>
             <button
               type="button"
@@ -506,7 +618,11 @@ function Search({
                       })
                     }
                   />
-                  {heading(s)}
+                  {heading(s)}{" "}
+                  {board.assembly?.[s] != null &&
+                  +values["seconds" + s] === board.assembly[s]
+                    ? " · Profile"
+                    : ""}
                 </label>
                 <input
                   type="number"
@@ -540,7 +656,7 @@ function Search({
               Cancel search
             </button>
           ) : (
-            <button className="ui-btn ui-primary">
+            <button className="ui-btn ui-primary" disabled={product.pending}>
               <PackageSearch />
               Find boxes
             </button>
@@ -553,7 +669,16 @@ function Search({
             result={result}
             elapsed={elapsed}
             unit={unit}
-            open={(d) => open(d, unit)}
+            open={(o) =>
+              open(o.design, unit, {
+                load: o.load,
+                preferences: {
+                  ...(settings.shipping ?? titan),
+                  mode: form.mode,
+                  preferred: o.shipping.preferred,
+                },
+              })
+            }
             readOnly={readOnly}
           />
         ) : (

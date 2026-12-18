@@ -284,8 +284,20 @@ export default function Studio({
       setBusy(false);
     }
   }
-  function open(saved: Saved, history = false, unit: Unit = defaults.unit) {
-    setWork({ saved, history, design: saved.design, dirty: false, unit });
+  function open(
+    saved: Saved,
+    history = false,
+    unit: Unit = defaults.unit,
+    packInfo?: Session["packInfo"],
+  ) {
+    setWork({
+      saved,
+      history,
+      design: saved.design,
+      dirty: false,
+      unit,
+      packInfo,
+    });
     setRoute("designer");
     drafts.clear();
   }
@@ -370,7 +382,7 @@ export default function Studio({
     // The editor shows the new revision and save state beside the design name.
     refreshLibrary();
     setNotice("");
-    open(row, false, work?.unit);
+    open(row, false, work?.unit, work?.packInfo);
   }
   function onSave(asNew: boolean, design: Design) {
     if (!work || viewer) return;
@@ -503,7 +515,7 @@ export default function Studio({
                 settings={defaults}
                 boards={boardList.filter((m) => m.active)}
                 readOnly={viewer}
-                open={(design, unit) =>
+                open={(design, unit, packInfo) =>
                   guard(() => {
                     drafts.clear();
                     setWork({
@@ -511,6 +523,7 @@ export default function Studio({
                       design,
                       unit,
                       dirty: true,
+                      packInfo,
                       initialGrid: design.optimization ? undefined : design,
                     });
                     setRoute("designer");
@@ -532,11 +545,32 @@ export default function Studio({
               <Designer
                 key={work.history ? work.saved?.revision : "edit"}
                 {...work}
+                shippingDefaults={defaults.shipping}
                 orderId={orderId}
                 canLink={!viewer}
                 readOnly={readOnly}
                 busy={busy}
-                onChange={(design) => setWork({ ...work, design, dirty: true })}
+                onChange={(design) => {
+                  const old = work.design.material,
+                    b = design.material;
+                  const changed =
+                    old.id !== b.id ||
+                    old.sheetWidth !== b.sheetWidth ||
+                    old.sheetHeight !== b.sheetHeight ||
+                    old.caliper !== b.caliper ||
+                    old.weight !== b.weight;
+                  const packInfo =
+                    changed && work.packInfo
+                      ? {
+                          ...work.packInfo,
+                          load: {
+                            ...work.packInfo.load,
+                            sheetWeight: undefined,
+                          },
+                        }
+                      : work.packInfo;
+                  setWork({ ...work, design, packInfo, dirty: true });
+                }}
                 onUnit={(unit) => setWork({ ...work, unit })}
                 materials={boardList}
                 onSave={onSave}

@@ -10,6 +10,7 @@ import {
 
 export type Session = {
   initialGrid?: Design;
+  packInfo?: import("@shared/cartonStudio/shipping").PackInfo;
   saved: Saved | null;
   design: Design;
   unit: Unit;

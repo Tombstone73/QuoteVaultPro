@@ -35,6 +35,7 @@ export async function checkFinder({
   await click("mm");
   assert.equal(await input("Length (mm)").inputValue(), "914.4");
   await click("in");
+  assert.ok(!calls.some((u) => u.includes("/product-material?")));
   await shot("finder-input");
   assert.ok(!calls.some((u) => u.includes("finder.worker-")));
   await page.route("**/finder.worker-*.js", async (route) => {
@@ -65,6 +66,8 @@ export async function checkFinder({
       .some((u) => /carton-studio\/(orders|targets|links)/.test(u)),
   );
   assert.deepEqual(writes, []);
+  await card.locator(".cs-ship summary").click();
+  assert.match(await card.locator(".cs-ship").innerText(), /Billable unknown/);
   await shot("finder-oppboga");
   await button("Open in designer").first().click();
   await button("Compare").waitFor();
@@ -92,9 +95,25 @@ export async function checkFinder({
     [36.25, 8.25, 8.5, 9100, 100, "0201", 46, 91, 230],
   );
   assert.ok(d.optimization);
+  const panel = page.locator(".cs-ship-manual");
+  await panel.locator("summary").click();
+  await fill("Product lb/pc", 0.4);
+  await fill("Supplies lb/box", 0.25);
+  await fill("Board lb/sheet", 4);
+  assert.match(await panel.innerText(), /Billable 4/);
+  await shot("manual-shipping");
+  await fill("Outside L", 37);
+  await fill("Outside W", 9);
+  await fill("Outside H", 10);
+  await fill("Packed lb", 42);
+  await panel.locator(".green").waitFor();
+  await fill("Packed lb", 51);
+  await panel.locator(".red").waitFor();
+  await panel.locator("summary").click();
   await input("Design name").fill("Calculated Oppboga");
   await click("Save");
   await page.locator(".cad-state").getByText(/Rev 1/).waitFor();
+  assert.match(await panel.innerText(), /Scale 51 lb/);
   await shot("finder-designer");
   await click("Find a Box");
   await card.waitFor();
@@ -105,7 +124,7 @@ export async function checkFinder({
   for (const k of ["Stack height (in)", "Sample pieces", "Pieces per carton"])
     await fill(k, "");
   await search();
-  assert.match(await card.innerText(), /0300/);
+  await page.getByText("FEFCO 0300", { exact: true }).first().waitFor();
   await page.getByText(/Excluded designs/).click();
   await shot("finder-trays");
   await page.getByText("Costs & packed weight", { exact: true }).click();
@@ -117,7 +136,7 @@ export async function checkFinder({
   await fill("Supplies (lb)", 0.1);
   await search();
   await page.getByText("Lowest estimated cost", { exact: true }).waitFor();
-  await card.locator("summary").click();
+  await card.locator(".bf-action summary").click();
   assert.doesNotMatch(await card.innerText(), /Unknown/);
   await shot("finder-cost");
   await fill("Sheet X (in)", 80);
@@ -136,9 +155,31 @@ export async function checkFinder({
   await click(/Oppboga signs/);
   assert.equal(await input("Length (in)").inputValue(), "36");
   assert.equal(await input("Total pieces").inputValue(), "9100");
-  assert.equal(await input("Thickness (in)").inputValue(), "");
+  await page.getByText(/Inventory · 4 mm/).waitFor();
+  assert.ok(
+    Math.abs(Number(await input("Thickness (in)").inputValue()) - 4 / 25.4) <
+      1e-9,
+  );
+  assert.equal(await input("Weight / piece (lb)").inputValue(), "0.5");
+  await fill("Weight / piece (lb)", 0.4);
+  await fill("Length (in)", 35);
+  assert.equal(await input("Weight / piece (lb)").inputValue(), "0.4");
+  await fill("Length (in)", 36);
+  await fill("Weight / piece (lb)", "");
+  await page.getByText("Clearance & packing limits", { exact: true }).click();
+  await fill("Packed limit (lb)", 40);
+  await fill("Pieces per carton", 50);
+  await search();
+  await card.locator(".cs-ship summary").click();
+  await shot("product-inventory");
+  assert.equal(calls.filter((u) => u.includes("/product-material?")).length, 1);
+  assert.equal(calls.filter((u) => u.includes("/compare-ups")).length, 0);
   await page.reload();
   await click("Find a Box");
+  await input("Product SKU").fill("kemi");
+  await click("Use inventory");
+  await page.getByText(/Inventory · 4 mm/).waitFor();
+  await click("Clear product");
   await fill("Length (in)", 8.5);
   await fill("Width (in)", 5.5);
   await fill("Total pieces", 120);

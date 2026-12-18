@@ -1,3 +1,4 @@
+import { closures, modes } from "../policy";
 import { z } from "zod";
 import {
   materialSchema,
@@ -54,6 +55,18 @@ export const requestSchema = z
     clearZ: amount,
     maxHeight: span.optional(),
     maxWeight: mass.optional(),
+    preferredWeight: mass.optional(),
+    preferredPack: count.optional(),
+    mode: z.enum(modes).optional(),
+    maxLength: span.optional(),
+    maxWidth: span.optional(),
+    maxCartonHeight: span.optional(),
+    corners: z.boolean().optional(),
+    enclosed: z.boolean().optional(),
+    closures: z
+      .array(z.enum(closures))
+      .min(1, "Select a permitted closure.")
+      .optional(),
     stacks: z.number().int().min(1).max(4),
     orientation: z.enum(["Either", "As entered", "Quarter turn"]),
     allowed: z.array(styleSchema).min(1, "Choose at least one construction."),

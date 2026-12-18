@@ -1,6 +1,6 @@
 # Find a Box
 
-Open Carton Studio → Find a Box. Start with product dimensions or choose Import order line to read a single order through Carton Studio's existing scoped services. Applying a line copies its size and quantity and clears the previous product thickness, measured stack, pack count and piece weight. The operator may separately choose the matching inventory board. This never creates an order link.
+Open Carton Studio → Find a Box. Start with product dimensions or choose Import order line to read a single order through Carton Studio's existing scoped services. Applying a line copies its size and quantity and clears the previous product thickness, measured stack, pack count and piece weight. A linked material can supply product specifications. Select packaging stock independently. See [Production planning](PRODUCTION.md) for weight sources, UPS rules and shipping priorities. This never creates an order link.
 
 ## Packing assumptions
 
@@ -15,13 +15,13 @@ Open Carton Studio → Find a Box. Start with product dimensions or choose Impor
 
 Board cost comes from Carton Studio manufacturing metrics for the purchased sheets. A resized unlinked sheet needs its price confirmed. Linked stock keeps its inventory price and size limit. Machine time uses native path lengths, lifts and handling over all production sheets. Assembly seconds are provisional per completed carton and editable by style. Supply cost is per carton. The finished-piece denominator includes all pieces exactly once.
 
-A positive sheet price, both hourly rates and per-carton supplies cost are required to compare totals. Rates and supplies can explicitly be zero. With incomplete costs the search ranks by sheets and handling and suppresses the lowest-cost award. The practical score multiplies total or sheets by one plus 8% per additional stack, 25% per unit of stack height to shortest side ratio above one, and 12% times the unused capacity fraction. Equal scores favor lower total, fewer sheets, fewer cartons and shorter machine time. Each distinct winner has one card.
+A positive sheet price, both hourly rates and per-carton supplies cost are required to compare totals. Rates and supplies can explicitly be zero. With incomplete costs the search ranks by sheets and handling and suppresses the lowest-cost award. Before adding per-job preference penalties, the practical score multiplies total or sheets by one plus 8% per additional stack, 25% per unit of stack height to shortest side ratio above one, and 12% times the unused capacity fraction. Equal scores favor lower total, fewer sheets, fewer cartons and shorter machine time. Each distinct winner has one card.
 
 ## Isolation and bounds
 
-The lazy Finder view starts a module worker on submit. Up to eight rectangular arrangements, two orientations, 16 automatic pack sizes for one stack and seven per additional arrangement give at most 130 pack candidates per style. Limits and stock footprint precede native grid checks. The best practical option per feasible style plus distinct global leaders enter quick nesting. Only primary contenders get deep nesting. An optimized layout that raises the evaluated cost is discarded. These are sampled optima. A no-fit result applies to the sampled configurations.
+The lazy Finder view starts a module worker on submit. Up to eight rectangular arrangements, two orientations, 16 automatic pack sizes for one stack and seven per additional arrangement form the base sample. The search includes preferred sizes and even splits and may add up to 12 weight refinements per style. Limits and stock footprint precede native grid checks. The best practical option per feasible style plus distinct global leaders enter quick nesting. Only primary contenders get deep nesting. An optimized layout that raises the evaluated cost is discarded. These are sampled optima. A no-fit result applies to the sampled configurations.
 
-Cancel, edits, unmount or a 30-second deadline terminate the worker. Only a selected design and its layout choice go to Designer. Search data stays in tab memory. Saving and exporting use the existing design and revision schema. Rates, product measurements and rejected candidates stay out of the saved record. No host routes, tables, polling or services were added.
+Cancel, edits, unmount or a 30-second deadline terminate the worker. A selected design, layout choice and transient packing inputs go to Designer. Search data stays in tab memory. Saving and exporting use the existing design and revision schema. Rates, product measurements and rejected candidates stay out of the saved record. No host routes, tables, polling or services were added.
 
 ## Reproduce
 

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { shippingSettings } from "./policy";
 import {
   titanSample,
   referenceWithDust,
@@ -222,6 +223,16 @@ export const materialSchema = z.strictObject({
   ...stock,
   orientation: z.enum(["X", "Y"]),
   weight: z.number().positive().max(10000).nullable(),
+  assembly: z
+    .strictObject(
+      Object.fromEntries(
+        styleSchema.options.map((k) => [
+          k,
+          z.number().nonnegative().max(1000000).optional(),
+        ]),
+      ) as Record<Style, z.ZodOptional<z.ZodNumber>>,
+    )
+    .optional(),
   notes,
   active: z.boolean(),
   jointProfiles: profiles.optional(),
@@ -239,6 +250,7 @@ const machineSchema = z.strictObject({
 });
 export type Machine = z.infer<typeof machineSchema>;
 export const settingsSchema = z.strictObject({
+  shipping: shippingSettings.optional(),
   unit: z.enum(["in", "mm"]),
   machine: machineSchema,
 });

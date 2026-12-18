@@ -15,6 +15,9 @@ import { serialize } from "@shared/cartonStudio/exporters";
 import Viewer, { type Mode } from "./Viewer";
 import OrderLinks from "./OrderLinks";
 import { Inspector } from "./Inspector";
+import { DesignerShipping } from "./Shipping";
+import { titan, type Preferences } from "@shared/cartonStudio/policy";
+import type { PackInfo } from "@shared/cartonStudio/shipping";
 import "./designer.css";
 
 function withoutRecipe({ optimization: _recipe, ...rest }: Design) {
@@ -55,6 +58,8 @@ export function download(snapshot: Snapshot, mode: Mode, format: Format) {
 
 type Props = {
   initialGrid?: Design;
+  shippingDefaults?: Preferences;
+  packInfo?: PackInfo;
   orderId: string | null;
   canLink: boolean;
   saved: Saved | null;
@@ -73,6 +78,8 @@ type Props = {
 
 export default function Designer({
   initialGrid,
+  shippingDefaults,
+  packInfo,
   saved,
   orderId,
   canLink,
@@ -284,6 +291,22 @@ export default function Designer({
         </div>
       </div>
       {!readOnly && grid && <NestBar nest={nest} design={design} edit={edit} />}
+      {snapshot && (
+        <DesignerShipping
+          key={JSON.stringify([
+            snapshot.design.style,
+            snapshot.design.material.id,
+            snapshot.design.caliper,
+            snapshot.design.material.sheetWidth,
+            snapshot.design.material.sheetHeight,
+            snapshot.design.material.weight,
+          ])}
+          snapshot={snapshot}
+          unit={unit}
+          info={packInfo}
+          defaults={shippingDefaults ?? titan}
+        />
+      )}
       {exportError && (
         <div className="cad-error" role="alert">
           {exportError}

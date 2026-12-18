@@ -8,6 +8,9 @@ import {
 } from "@shared/cartonStudio/shared";
 import { heading } from "@shared/cartonStudio/finder/inputs";
 import type { Option, Result } from "@shared/cartonStudio/finder/search";
+import { ShippingLine } from "../Shipping";
+import { CompareRates } from "./CompareRates";
+import { features } from "@shared/cartonStudio/shipping";
 import { PackageArt } from "../PackageArt";
 const usd = (n: number | null, digits = 2) =>
   n === null
@@ -27,7 +30,7 @@ const inside = (d: Design, unit: Unit) =>
     .join(" × ") +
   " " +
   unit;
-type Props = { unit: Unit; open: (d: Design) => void; readOnly: boolean };
+type Props = { unit: Unit; open: (o: Option) => void; readOnly: boolean };
 function Card({
   o,
   labels,
@@ -81,8 +84,8 @@ function Card({
       <p className="bf-note">
         {labels.includes("Recommended")
           ? c.total == null
-            ? "Best balance of sheets and stack handling. "
-            : "Best balance of estimated cost and stack handling. "
+            ? "Balances sheet use, handling and shipping exposure. "
+            : "Balances packaging cost, handling and shipping exposure. "
           : ""}
         {explanation} {p.turned ? "Product turned 90°. " : ""}
         {o.last < p.pieces
@@ -102,6 +105,16 @@ function Card({
           {number(p.perStack)} pcs
         </span>
       </div>
+      <ShippingLine s={o.shipping} unit={unit} />
+      <small>
+        {features[d.style].closures.join(" / ")} ·{" "}
+        {features[d.style].corners
+          ? "Reinforced corners"
+          : "No rated corner protection"}{" "}
+        · Weight{" "}
+        {o.heaviest == null ? "unverified" : "calculated, scale check pending"}{" "}
+        · Untested · Unapproved
+      </small>
       <div className="bf-action">
         <details>
           <summary>Cost &amp; packing details</summary>
@@ -149,7 +162,12 @@ function Card({
                 : [["Sheet yield", o.up + " up"]]),
               ["Cut / crease", mins(t.cut) + " / " + mins(t.crease)],
               ["Machine incl. handling", mins(t.machine)],
-              ["Assembly · provisional", mins(t.assembly)],
+              [
+                d.material.assembly?.[d.style] === t.assembly / o.cartons
+                  ? "Assembly · profile"
+                  : "Assembly · estimate",
+                mins(t.assembly),
+              ],
               ["Board", usd(c.board)],
               ["Sheet price", usd(c.board == null ? null : d.cost)],
               ["Machine", usd(c.machine)],
@@ -168,7 +186,7 @@ function Card({
         </details>
         <span className="bf-trial">Geometric fit · Trial fold required</span>
         {!readOnly && (
-          <button className="ui-btn ui-primary" onClick={() => open(d)}>
+          <button className="ui-btn ui-primary" onClick={() => open(o)}>
             Open in designer <ArrowRight />
           </button>
         )}
@@ -197,6 +215,11 @@ export function Recommendations({
           </p>
         </div>
       </header>
+      {r.warnings.map((w) => (
+        <p key={w} className="bf-alert">
+          {w}
+        </p>
+      ))}
       {!r.primary.length ? (
         <p className="bf-alert">
           No sampled layout meets all constraints. Check the stock, pack size
@@ -207,7 +230,7 @@ export function Recommendations({
           {!!r.missing.length && (
             <p className="bf-alert">
               Incomplete cost · Enter {r.missing.join(", ")} for a total.
-              Options are ranked by sheets and handling.
+              Packaging comparisons use sheet counts.
             </p>
           )}
           <div className="bf-list">
@@ -215,6 +238,9 @@ export function Recommendations({
               <Card key={i} {...props} o={option} labels={labels} />
             ))}
           </div>
+          {!props.readOnly && (
+            <CompareRates options={r.primary.map((p) => p.option)} />
+          )}
           {r.others.length > 0 && (
             <details className="bf-more">
               <summary>More options ({r.others.length})</summary>
@@ -239,11 +265,11 @@ export function Recommendations({
         </details>
       )}
       <p className="bf-foot">
-        Bounded search · Recommendations favor lower estimated cost or fewer
-        sheets, with penalties for tall stacks, multiple stacks and unused
-        capacity. For packed weight, enter piece, profile sheet and supplies
-        weights. Use 0 lb for no supplies. Check compression, handling and
-        protection on real stock.
+        Bounded search · UPS ranking considers parcel eligibility, order-wide
+        surcharge counts and billable pounds. Cost awards cover packaging only.
+        For packed weight, enter piece, profile sheet and supplies weights. Use
+        0 lb for no supplies. Check compression, handling and protection on real
+        stock.
       </p>
     </>
   );

@@ -78,6 +78,9 @@ try {
             code.includes("No bounded exterior.") ||
             code.includes("Double-cover wrap") ||
             code.includes("Find a Box") ||
+            code.includes("UPS US Daily 2026") ||
+            code.includes("Provisional folded dimensions") ||
+            code.includes("Compare negotiated UPS rates") ||
             code.includes("Provisional 04-series fit"),
         ),
       );

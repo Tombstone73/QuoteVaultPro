@@ -1,3 +1,6 @@
+import { daily, titan } from "../policy";
+import { features, boardArea, shipment, exterior } from "../shipping";
+import { enclosed } from "../shipping";
 import { newDesign, type Style, type Snapshot, type Design } from "../shared";
 import { manufacture } from "../baseline";
 import { optimize } from "../optimizer/plan";
@@ -24,6 +27,7 @@ export type Result = {
   refined: number;
   missing: string[];
   measured: boolean;
+  warnings: string[];
 };
 const up = (inches: number) => Math.ceil(inches * 1e9 - 0.00005) / 1e9;
 const layer = (v: Request, count: number) =>
@@ -32,7 +36,12 @@ const layer = (v: Request, count: number) =>
 function sizes(v: Request, stacks: number) {
   if (v.pack != null) return [v.pack];
   const layers = Math.floor(
-    Math.min(v.maxHeight ?? 200, 200 - v.clearZ) / layer(v, 1) + 1e-10,
+    Math.min(
+      v.maxHeight ?? 200,
+      (v.maxCartonHeight ?? 200) - v.clearZ - 2 * v.board.caliper,
+    ) /
+      layer(v, 1) +
+      1e-10,
   );
   const capacity = Math.min(
     v.quantity,
@@ -56,12 +65,34 @@ function sizes(v: Request, stacks: number) {
     .filter((n) => n >= stacks && n <= capacity)
     .sort((a, b) => b - a);
   const limit = stacks === 1 ? 16 : 7;
-  return sorted.length <= limit
-    ? sorted
-    : Array.from(
-        { length: limit },
-        (_, i) => sorted[Math.round((i * (sorted.length - 1)) / (limit - 1))],
-      );
+  const selected =
+    sorted.length <= limit
+      ? sorted
+      : Array.from(
+          { length: limit },
+          (_, i) => sorted[Math.round((i * (sorted.length - 1)) / (limit - 1))],
+        );
+  if (
+    v.preferredPack &&
+    v.preferredPack <= capacity &&
+    v.preferredPack >= stacks &&
+    !selected.includes(v.preferredPack)
+  )
+    selected.push(v.preferredPack);
+  // Preserve even splits when a weight ceiling changes the sampling range.
+  for (const n of [2, 3, 4, 5, 6, 8, 10]) {
+    const k = Math.ceil(v.quantity / n);
+    if (k >= stacks && k <= capacity && !selected.includes(k)) selected.push(k);
+  }
+  return selected;
+}
+function preferences(v: Request) {
+  const p = v.settings.shipping ?? titan;
+  return {
+    ...p,
+    mode: v.mode ?? p.mode,
+    preferred: v.preferredWeight ?? p.preferred,
+  };
 }
 
 function arrangements(v: Request) {
@@ -117,20 +148,16 @@ function quote(v: Request, p: Packing, s: Snapshot) {
     d = s.design,
     n = s.metrics.cartons,
     last = v.quantity - (n - 1) * p.pieces;
-  const area = s.components
-    ? s.components.base.area + s.components.lid.area
-    : ((e.utilization / 100) * d.sheetWidth * d.sheetHeight) / s.metrics.yield;
-  const weight = v.board.weight ?? v.sheetWeight;
-  const tare =
-    weight == null
-      ? null
-      : (weight * area) / (v.board.sheetWidth * v.board.sheetHeight);
+  const area = boardArea(s)!;
   const product = v.pieceWeight;
-  const packed = (count: number) =>
-    tare == null || product == null || v.extraWeight == null
-      ? null
-      : tare + product * count + v.extraWeight;
-  const heaviest = packed(Math.min(v.quantity, p.pieces));
+  const load = {
+    pieceWeight: v.pieceWeight,
+    extraWeight: v.extraWeight,
+    sheetWeight: v.sheetWeight,
+  };
+  const shipping = shipment(s, load, preferences(v));
+  const { tare } = shipping;
+  const heaviest = shipping.full.actual;
   const assemblySeconds = n * v.seconds[d.style]!;
   const board = d.cost > 0 && !d.material.costWarning ? e.total : null;
   const machine = v.machine == null ? null : (v.machine * e.seconds) / 3600;
@@ -148,7 +175,10 @@ function quote(v: Request, p: Packing, s: Snapshot) {
     area,
     tare,
     heaviest,
-    lastWeight: packed(last),
+    lastWeight: shipping.last.actual,
+    shipping,
+    load,
+    preferredPack: v.preferredPack,
     productLoad:
       product == null ? null : product * Math.min(v.quantity, p.pieces),
     sheets: e.sheets,
@@ -177,10 +207,22 @@ function practical(o: Option) {
   const p = o.pack;
   const tall = Math.max(0, p.height / Math.min(p.length, p.width) - 1);
   const unused = 1 - o.design.quantity / (o.cartons * p.pieces);
-  // Prefer simpler packing, stable stacks and less unused capacity.
+  const packPenalty = o.preferredPack
+    ? Math.abs(p.pieces - o.preferredPack) / o.preferredPack
+    : 0;
+  const weightPenalty = Math.max(
+    0,
+    o.shipping.full.lower / o.shipping.preferred - 1,
+  );
+  // Dimensionless handling penalties. No dollar estimate for unrated shipping.
   return (
     (o.cost.total ?? o.sheets) *
-    (1 + 0.08 * (p.rows * p.columns - 1) + 0.25 * tall + 0.12 * unused)
+    (1 +
+      0.08 * (p.rows * p.columns - 1) +
+      0.25 * tall +
+      0.12 * unused +
+      0.5 * packPenalty +
+      2 * weightPenalty)
   );
 }
 const economic = (a: Option, b: Option) =>
@@ -188,17 +230,44 @@ const economic = (a: Option, b: Option) =>
   a.sheets - b.sheets ||
   a.cartons - b.cartons ||
   a.tooling.machine - b.tooling.machine;
-const recommended = (a: Option, b: Option) =>
-  practical(a) - practical(b) || economic(a, b);
+function recommended(a: Option, b: Option) {
+  const x = a.shipping,
+    y = b.shipping;
+  // Compare counts across the shipment, with one charge category per parcel.
+  // A soft weight target is not a parcel rejection.
+  const limits =
+    Number(!!x.over) - Number(!!y.over) ||
+    x.over - y.over ||
+    x.large - y.large ||
+    x.handling - y.handling;
+  if (limits) return limits;
+  const cost = practical(a),
+    other = practical(b);
+  if (x.billable != null && y.billable != null) {
+    const sum = x.billable + y.billable;
+    // A symmetric trade-off between packaging and billed pounds.
+    return (
+      cost * Math.sqrt(x.billable / sum) -
+        other * Math.sqrt(y.billable / sum) || economic(a, b)
+    );
+  }
+  return cost - other || economic(a, b);
+}
 const fewest = (a: Option, b: Option) =>
   a.cartons - b.cartons || recommended(a, b);
-function leaders(list: Option[]) {
+function leaders(options: Option[]) {
+  const list = options.filter((o) => !o.shipping.over);
   const best = (compare: typeof economic) =>
     list.reduce((a, b) => (compare(a, b) <= 0 ? a : b));
   const top = new Map<Option, string[]>();
   const add = (o: Option, label: string) =>
     top.set(o, [...(top.get(o) ?? []), label]);
-  if (list.length) {
+  if (!list.length && options.length) {
+    add(
+      options.reduce((a, b) => (recommended(a, b) <= 0 ? a : b)),
+      "Repack or use freight",
+    );
+  } else if (list.length) {
     add(best(recommended), "Recommended");
     if (list.every((o) => o.cost.total != null))
       add(best(economic), "Lowest estimated cost");
@@ -213,6 +282,31 @@ export function findBoxes(
 ): Result {
   const v = requestSchema.parse(input);
   const packs = arrangements(v);
+  const prefs = preferences(v),
+    warnings: string[] = [];
+  if (
+    !v.pieceWeight ||
+    !(v.board.weight ?? v.sheetWeight) ||
+    v.extraWeight == null
+  )
+    warnings.push(
+      "Packed weight and the " +
+        prefs.preferred +
+        " lb preference cannot be verified. Supply product, sheet and supplies weights.",
+    );
+  if (prefs.mode === "UPS") {
+    const [a, b] = [v.length, v.width].sort((x, y) => y - x);
+    if (
+      a >= daily.handling.length ||
+      b >= daily.handling.second ||
+      a + 2 * b >= daily.handling.girth
+    )
+      warnings.push(
+        "UPS size exposure is unavoidable for this flat product. Splitting cannot remove the dimensional trigger.",
+      );
+  }
+  if (v.pack && v.preferredPack && v.pack !== v.preferredPack)
+    warnings.push("Fixed capacity overrides preferred pieces.");
   const excluded: Reason[] = [],
     shortlist: Option[] = [];
   let checked = 0,
@@ -233,14 +327,36 @@ export function findBoxes(
       excluded.push({ style, reason: "Outside selected styles." });
       continue;
     }
+    const f = features[style];
+    const conflict =
+      v.corners && !f.corners
+        ? "Reinforced corners required."
+        : v.enclosed && !f.enclosed
+          ? "Fully enclosed sides required."
+          : v.closures && !f.closures.some((k) => v.closures!.includes(k))
+            ? "Closure not permitted."
+            : "";
+    if (conflict) {
+      excluded.push({ style, reason: conflict });
+      continue;
+    }
     const base = newDesign(style, v.board, v.settings);
+    if (v.enclosed && !enclosed(base)) {
+      excluded.push({
+        style,
+        reason: "Open seam conflicts with required enclosure.",
+      });
+      continue;
+    }
     const feasible: Option[] = [];
     let reason = !packs.length
-      ? "Pack size exceeds the stack or payload limit."
+      ? "Check stack height, exterior height and payload limits."
       : "Product footprint exceeds the available sheet.";
     let weightFailed = false,
       stockFailed = false;
-    for (const p of packs) {
+    const trials = [...packs],
+      seen = new Set(packs.map((p) => [p.length, p.width, p.pieces].join()));
+    for (const p of trials) {
       const margin = 2 * base.margin;
       if (
         Math.max(p.length, p.width) >
@@ -260,6 +376,15 @@ export function findBoxes(
         quantity: v.quantity,
         pieces: p.pieces,
       };
+      const [x, y, z] = exterior(d);
+      if (
+        x > (v.maxLength ?? Infinity) ||
+        y > (v.maxWidth ?? Infinity) ||
+        z > (v.maxCartonHeight ?? Infinity)
+      ) {
+        reason = "Estimated outside dimensions exceed your limit.";
+        continue;
+      }
       checked++;
       let s: Snapshot;
       try {
@@ -277,6 +402,33 @@ export function findBoxes(
         continue;
       }
       const option = quote(v, p, s);
+      // Refine near attainable loaded-weight boundaries with net board tare.
+      if (
+        !v.pack &&
+        option.tare != null &&
+        v.pieceWeight &&
+        v.extraWeight != null
+      ) {
+        for (const limit of [
+          v.maxWeight,
+          prefs.preferred,
+          ...(prefs.mode === "UPS" ? [daily.handling.weight] : []),
+        ]) {
+          if (limit == null || trials.length >= packs.length + 12) continue;
+          const pieces = Math.floor(
+            (limit - option.tare - v.extraWeight) / v.pieceWeight,
+          );
+          const stacks = p.columns * p.rows,
+            key = [p.length, p.width, pieces].join();
+          if (pieces < stacks || pieces > v.quantity || seen.has(key)) continue;
+          const perStack = Math.ceil(pieces / stacks),
+            height = up(layer(v, perStack));
+          if (height > (v.maxHeight ?? 200) + 1e-9 || height + v.clearZ > 200)
+            continue;
+          seen.add(key);
+          trials.push({ ...p, pieces, perStack, height });
+        }
+      }
       if (
         v.maxWeight != null &&
         (option.heaviest == null || option.heaviest > v.maxWeight + 1e-9)
@@ -340,5 +492,6 @@ export function findBoxes(
     refined,
     missing,
     measured: v.measured != null,
+    warnings,
   };
 }

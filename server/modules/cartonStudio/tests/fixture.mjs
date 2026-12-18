@@ -45,7 +45,10 @@ export async function fixture() {
  update order_line_items set material_id='stock' where id='line';
  insert into materials values('stock','alpha','Kemi Milk White 48 × 96','KEMI','sheet','sheet','sheet','case',125,25,5,48,96,true,'Vendor',150),
  ('outside','beta','Private','P','sheet','sheet','sheet','sheet',8,1,8,48,96,true,'Other',100),
- ('unknown','alpha','Incomplete pack','INC','sheet','sheet','sheet','pack',50,null,50,48,96,true,'Vendor',10);`);
+ ('unknown','alpha','Incomplete pack','INC','sheet','sheet','sheet','pack',50,null,50,48,96,true,'Vendor',10);
+ alter table materials add column thickness numeric,add column thickness_unit text,add column weight_value numeric,add column weight_unit text,add column weight_basis text,add column weight_oz_per_basis numeric;
+ update materials set thickness=4,thickness_unit='mm',weight_value=8,weight_unit='lb',weight_basis='sheet',weight_oz_per_basis=128 where id='stock';
+ update materials set thickness=80,thickness_unit='gauge',weight_value=1,weight_unit='oz',weight_basis='sqft',weight_oz_per_basis=18 where id='unknown';`);
     await pool.query(
       await readFile(
         new URL(

@@ -79,9 +79,9 @@ export function ImportLine({
             #{order.data.number} · {order.data.customer}
           </h2>
           <p>
-            Apply finished size and quantity. A uniquely linked board can be
-            selected separately. Thickness and packing inputs reset. No order
-            link is created.
+            Apply finished size, quantity and available product specifications.
+            Measurements reset. Corrugated stock stays separate. No order link
+            is created.
           </p>
           {!order.data.lines.length && <p>No lines available.</p>}
           {order.data.lines.map((l) => (

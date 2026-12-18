@@ -16,6 +16,9 @@ import { useForm } from "react-hook-form";
 import { Copy, Layers, PenLine, Plus, Save, Settings2 } from "lucide-react";
 import {
   display,
+  styleLabel,
+  styles,
+  type Style,
   inches,
   materialSchema,
   folderProfile,
@@ -29,6 +32,7 @@ import {
 } from "@shared/cartonStudio/shared";
 import { Failure, Modal, messageOf } from "./controls";
 
+import { titan, modes } from "@shared/cartonStudio/policy";
 import { TrayAllowances } from "./TrayFields";
 import { titanSample } from "@shared/cartonStudio/reference";
 import { FoldAllowances } from "./FolderFields";
@@ -59,6 +63,7 @@ function MaterialEditor({
   save: SaveMaterial;
   readOnly: boolean;
 }) {
+  const [assembly, setAssembly] = useState(initial?.assembly ?? {});
   const [error, setError] = useState("");
   const [folderStock, setFolderStock] = useState(initial?.folderStock);
   const [tray0300, setTray] = useState(initial?.tray0300);
@@ -97,7 +102,7 @@ function MaterialEditor({
   const stock = useQuery({
     queryKey: [...prefix, "stock", term],
     queryFn: () => api<Stock[]>("inventory?q=" + encodeURIComponent(term)),
-    enabled: selecting,
+    enabled: selecting && term.length >= 2 && term === search.trim(),
     staleTime: 30_000,
   });
   function selectStock(item: Stock) {
@@ -115,7 +120,13 @@ function MaterialEditor({
   }
   const submit = handleSubmit(async (data) => {
     try {
-      const next = { ...data, folderStock, tray0300, jointProfiles: profiles };
+      const next = {
+        ...data,
+        assembly: Object.keys(assembly).length ? assembly : undefined,
+        folderStock,
+        tray0300,
+        jointProfiles: profiles,
+      };
       if (
         profiles &&
         (!initial?.id ||
@@ -199,7 +210,9 @@ function MaterialEditor({
                   />
                 </label>
                 <div className="cs-stock">
-                  {stock.isPending ? (
+                  {search.trim().length < 2 ? (
+                    "Enter at least two characters."
+                  ) : stock.isPending ? (
                     "Searching…"
                   ) : stock.error ? (
                     <Failure message={messageOf(stock.error)} />
@@ -298,6 +311,29 @@ function MaterialEditor({
             <input type="checkbox" {...register("active")} />
             Active
           </label>
+          <details className="ui-all tray-profile">
+            <summary>Measured assembly seconds per carton</summary>
+            <small>Blank styles use provisional estimates in Find a Box.</small>
+            <div className="ui-form">
+              {(Object.keys(styles) as Style[]).map((s) => (
+                <label key={s}>
+                  {styleLabel(s)}
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={assembly[s] ?? ""}
+                    onChange={(e) => {
+                      const next = { ...assembly };
+                      if (e.target.value) next[s] = +e.target.value;
+                      else delete next[s];
+                      setAssembly(next);
+                    }}
+                  />
+                </label>
+              ))}
+            </div>
+          </details>
           <details className="ui-all tray-profile">
             <summary>FEFCO 0300 · Provisional · {unit}</summary>
             <TrayAllowances
@@ -574,7 +610,9 @@ export function Preferences({
     register,
     handleSubmit,
     formState: { isSubmitting, isDirty },
-  } = useForm<Settings>({ defaultValues: settings });
+  } = useForm<Settings>({
+    defaultValues: { ...settings, shipping: settings.shipping ?? titan },
+  });
   const [error, setError] = useState("");
   const submit = handleSubmit(async (data) => {
     try {
@@ -642,6 +680,52 @@ export function Preferences({
                 {...register("machine.tolerance", { valueAsNumber: true })}
               />
             </label>
+            <details className="ui-all tray-profile">
+              <summary>Shipping defaults · US domestic</summary>
+              <p>
+                Earlier alerts are optional. They never disable UPS limits or
+                surcharges.
+              </p>
+              <div className="ui-form">
+                <label>
+                  Fulfillment
+                  <select {...register("shipping.mode")}>
+                    {modes.map((m) => (
+                      <option key={m}>{m}</option>
+                    ))}
+                  </select>
+                </label>
+                {(
+                  [
+                    "preferred",
+                    "divisor",
+                    "weight",
+                    "length",
+                    "second",
+                  ] as const
+                ).map((k, i) => (
+                  <label key={k}>
+                    {
+                      [
+                        "Preferred packed lb",
+                        "Account DIM divisor",
+                        "Weight alert (lb)",
+                        "Longest alert (in)",
+                        "Second alert (in)",
+                      ][i]
+                    }
+                    <input
+                      type="number"
+                      step="any"
+                      {...register(
+                        ("shipping." + k) as `shipping.${typeof k}`,
+                        { valueAsNumber: true },
+                      )}
+                    />
+                  </label>
+                ))}
+              </div>
+            </details>
           </fieldset>
           {error && <Failure message={error} />}
           {readOnly ? (
