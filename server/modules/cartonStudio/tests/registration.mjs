@@ -26,6 +26,16 @@ test("the staff inventory can resolve each authenticated Carton Studio transport
     sites.map(key).sort(),
     operations.flatMap((op) => op.transports.map(key)).sort(),
   );
-  for (const site of sites)
+  const { normalRegistration } = await import(
+    "../../../../scripts/coverage/check-staff-surface.mjs"
+  );
+  const { runtimeSites } = normalRegistration();
+  for (const site of sites) {
     assert.deepEqual(site.guards, ["isAuthenticated", "tenantContext"]);
+    const attached = runtimeSites.filter(
+      (row) => row.at === site.allocation && row.transport === key(site),
+    );
+    assert.equal(attached.length, 1, key(site));
+    assert.equal(attached[0].stack.length, site.guards.length + 1, key(site));
+  }
 });
