@@ -1,4 +1,11 @@
-import { useEffect, useState, useRef, type ReactNode } from "react";
+import {
+  useEffect,
+  useState,
+  useRef,
+  lazy,
+  Suspense,
+  type ReactNode,
+} from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Maximize2,
@@ -28,10 +35,11 @@ import { api, scope } from "./api";
 import { useDrafts, type Session, type Recovery } from "./drafts";
 import Catalog from "./Catalog";
 import { useQuickStyles } from "./useQuickStyles";
-import Designer from "./Designer";
 import Library, { HistoryDialog, type LibraryAction } from "./Library";
 import { Materials, Preferences } from "./Profiles";
 import { Failure, Loading, Modal, messageOf } from "./controls";
+
+const Designer = lazy(() => import("./Designer"));
 
 const nav = {
   catalog: ["New Design", FilePlus2],
@@ -172,7 +180,10 @@ export default function Studio({
 }) {
   const prefix = scope(user);
   const cache = useQueryClient();
+  const [route, setRoute] = useState<Route>("catalog");
+  const needsBoards = route !== "catalog" && route !== "settings";
   const materials = useQuery({
+    enabled: needsBoards,
     queryKey: [...prefix, "materials"],
     staleTime: 30_000,
     queryFn: () => api<Material[]>("materials"),
@@ -182,10 +193,13 @@ export default function Studio({
     staleTime: 60_000,
     queryFn: () => api<Settings>("settings"),
   });
-  const [route, setRoute] = useState<Route>("catalog");
+
   const [catalogId, setCatalogId] = useState(0);
   const [work, setWork] = useState<Session>();
-  const quick = useQuickStyles(prefix, route === "designer" ? work?.design.style : undefined);
+  const quick = useQuickStyles(
+    prefix,
+    route === "designer" ? work?.design.style : undefined,
+  );
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [failure, setFailure] = useState("");
@@ -228,7 +242,7 @@ export default function Studio({
       setRoute("designer");
     });
   }, [designId, revision, settings.data]);
-  if (materials.error || settings.error)
+  if ((needsBoards && materials.error) || settings.error)
     return (
       <div className="ui-centered">
         <Failure
@@ -237,7 +251,7 @@ export default function Studio({
         <button
           className="ui-btn"
           onClick={() => {
-            materials.refetch();
+            if (needsBoards) materials.refetch();
             settings.refetch();
           }}
         >
@@ -246,8 +260,8 @@ export default function Studio({
         </button>
       </div>
     );
-  if (!materials.data || !settings.data) return <Loading />;
-  const boardList = materials.data;
+  if ((needsBoards && !materials.data) || !settings.data) return <Loading />;
+  const boardList = materials.data ?? [];
   const defaults = settings.data;
 
   function navigate(to: Route) {
@@ -278,9 +292,12 @@ export default function Studio({
     guard(() =>
       run(async () => {
         // Recheck linked purchasing costs on a new estimate, never while typing.
-        const current = boardList.some((m) => m.inventoryId)
-          ? (await materials.refetch({ throwOnError: true })).data
-          : boardList;
+        const current =
+          !materials.data ||
+          materials.isStale ||
+          boardList.some((m) => m.inventoryId)
+            ? (await materials.refetch({ throwOnError: true })).data
+            : boardList;
         const stock = (current ?? []).filter((m) => m.active);
         const board =
           stock.find((m) => m.name === "Kemi/Milk White B-flute") ?? stock[0];
@@ -350,9 +367,9 @@ export default function Studio({
     setNotice("");
     open(row, false, work?.unit);
   }
-  function onSave(asNew: boolean) {
+  function onSave(asNew: boolean, design: Design) {
     if (!work || viewer) return;
-    const { design, saved } = work;
+    const { saved } = work;
     if (asNew)
       setNaming({
         title: "Save as",
@@ -481,20 +498,22 @@ export default function Studio({
             />
           )}
           {route === "designer" && work && (
-            <Designer
-              key={work.history ? work.saved?.revision : "edit"}
-              {...work}
-              orderId={orderId}
-              canLink={!viewer}
-              readOnly={readOnly}
-              busy={busy}
-              onChange={(design) => setWork({ ...work, design, dirty: true })}
-              onUnit={(unit) => setWork({ ...work, unit })}
-              materials={boardList}
-              onSave={onSave}
-              onHistory={() => setHistory(work.saved?.id ?? "")}
-              onCatalog={() => navigate("catalog")}
-            />
+            <Suspense fallback={<Loading />}>
+              <Designer
+                key={work.history ? work.saved?.revision : "edit"}
+                {...work}
+                orderId={orderId}
+                canLink={!viewer}
+                readOnly={readOnly}
+                busy={busy}
+                onChange={(design) => setWork({ ...work, design, dirty: true })}
+                onUnit={(unit) => setWork({ ...work, unit })}
+                materials={boardList}
+                onSave={onSave}
+                onHistory={() => setHistory(work.saved?.id ?? "")}
+                onCatalog={() => navigate("catalog")}
+              />
+            </Suspense>
           )}
           {(route === "library" ||
             route === "recent" ||

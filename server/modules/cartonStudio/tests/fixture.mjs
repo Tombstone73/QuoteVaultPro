@@ -34,7 +34,7 @@ export async function fixture() {
  create table materials(id varchar primary key,organization_id text,name text,sku text,type text,material_form text,inventory_unit text,vendor_cost_unit text,vendor_cost_per_unit numeric,inventory_units_per_purchase_unit numeric,cost_per_unit numeric,width numeric,height numeric,is_active boolean default true,preferred_vendor_name text,stock_quantity numeric);
  create table customers(id varchar primary key,organization_id text,company_name text);
  create table orders(id varchar primary key,organization_id text,order_number text,customer_id text,created_at timestamptz default now(),status text default 'new');
- create table order_line_items(id varchar primary key,order_id text,description text,width numeric,height numeric,quantity integer,status text default 'new');
+ create table order_line_items(id varchar primary key,order_id text,material_id text,description text,width numeric,height numeric,quantity integer,status text default 'new');
  create table audit_logs(organization_id text,user_id text,action_type text,entity_type text,entity_id text,description text,new_values jsonb);
  create table order_audit_log(order_id text,user_id text,action_type text,note text,metadata jsonb);
  insert into organizations values ('alpha','Titan Graphics'),('beta','Second shop');
@@ -42,6 +42,7 @@ export async function fixture() {
  insert into customers values('customer','alpha','Example Sign Co.'),('other','beta','Private customer');
  insert into orders (id,organization_id,order_number,customer_id) values ('order','alpha','12345','customer'),('outside','beta','99999','other');
  insert into order_line_items (id,order_id,description,width,height,quantity) values('line','order','Oppboga signs',36,8,9100);
+ update order_line_items set material_id='stock' where id='line';
  insert into materials values('stock','alpha','Kemi Milk White 48 × 96','KEMI','sheet','sheet','sheet','case',125,25,5,48,96,true,'Vendor',150),
  ('outside','beta','Private','P','sheet','sheet','sheet','sheet',8,1,8,48,96,true,'Other',100),
  ('unknown','alpha','Incomplete pack','INC','sheet','sheet','sheet','pack',50,null,50,48,96,true,'Vendor',10);`);

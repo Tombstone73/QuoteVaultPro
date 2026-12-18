@@ -1,0 +1,109 @@
+.carton-native .nest-bar,
+.carton-native .nest-dialog header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.carton-native .nest-bar {
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--cs-line);
+  font-size: 12px;
+}
+.carton-native .nest-bar span {
+  color: var(--cs-muted);
+  margin-left: 5px;
+}
+.carton-native :is(.nest-bar, .nest-dialog) :is(button, select) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--cs-line);
+  border-radius: 6px;
+  padding: 5px 10px;
+  color: var(--cs-ink);
+  background: hsl(var(--background));
+  font-weight: 550;
+}
+.carton-native :is(.nest-bar, .nest-dialog) button:hover,
+.carton-native .nest-dialog button[aria-pressed="true"] {
+  color: white;
+  background: var(--cs-accent);
+}
+.carton-native .nest-dialog {
+  margin: auto;
+  padding: 20px;
+  border: 1px solid var(--cs-line);
+  border-radius: 12px;
+  color: var(--cs-ink);
+  width: min(790px, 96vw);
+  max-height: 90vh;
+  overflow: auto;
+  background: hsl(var(--background));
+}
+.carton-native .nest-dialog::backdrop {
+  background: #14243b88;
+}
+.carton-native .nest-dialog header {
+  justify-content: space-between;
+  font-size: 18px;
+  font-weight: 650;
+  margin-bottom: 16px;
+}
+.carton-native .nest-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+}
+.carton-native .nest-pair h3 {
+  font-weight: 600;
+  min-height: 2.5em;
+}
+.carton-native .nest-mini {
+  display: flex;
+  gap: 6px;
+  height: 140px;
+  align-items: center;
+  background: #ecf2f5;
+  padding: 8px;
+}
+.carton-native .nest-mini svg {
+  flex: 1;
+  min-width: 0;
+  max-height: 100%;
+  background: white;
+}
+.carton-native .nest-pair dl {
+  margin: 10px 0;
+}
+.carton-native .nest-pair dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--cs-line);
+}
+.carton-native .nest-pair dd {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.carton-native .nest-dialog p {
+  margin-top: 10px;
+  color: var(--cs-muted);
+}
+@container carton (max-width:740px) {
+  .carton-native .nest-bar {
+    gap: 4px;
+    padding: 4px;
+  }
+  .carton-native .nest-bar span {
+    display: none;
+  }
+  .carton-native .nest-bar select {
+    max-width: 125px;
+  }
+  .carton-native .nest-pair {
+    font-size: 11px;
+    gap: 8px;
+  }
+}

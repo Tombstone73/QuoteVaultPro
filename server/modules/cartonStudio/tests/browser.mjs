@@ -1,7 +1,8 @@
 import { checkTrays } from "./tray.browser.mjs";
 import { checkBlank } from "../../../../shared/cartonStudio/tests/centerJoint/verify.mjs";
 import { serialize } from "../../../../shared/cartonStudio/exporters.ts";
-/* global document, innerHeight, innerWidth */
+/* global window, document, innerHeight, innerWidth */
+import { setTimeout } from "node:timers";
 import { chromium } from "playwright";
 import { mkdir, readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
@@ -48,8 +49,106 @@ try {
       console.log(name);
     };
     try {
+      const calls = [];
+      page.on("request", (r) => calls.push(r.url()));
+      await page.goto(origin + "/orders/order");
+      await page.getByText("Packaging", { exact: true }).first().waitFor();
+      assert.ok(
+        !calls.some(
+          (url) =>
+            url.includes("/api/mini-apps/carton-studio/") ||
+            url.includes("nesting.worker-"),
+        ),
+      );
+      const scripts = await Promise.all(
+        calls
+          .filter(
+            (url) => url.startsWith(origin + "/assets/") && url.endsWith(".js"),
+          )
+          .map((url) =>
+            readFile("dist/public" + new URL(url).pathname, "utf8"),
+          ),
+      );
+      assert.ok(
+        !scripts.some(
+          (code) =>
+            code.includes("tray-0300/1.0.0") ||
+            code.includes("No bounded exterior."),
+        ),
+      );
+      console.log("isolated order route", scripts.length, "scripts");
       await page.goto(origin + "/carton-studio");
       await button(/Standard Boxes/).waitFor();
+      assert.ok(!calls.some((url) => url.includes("nesting.worker-")));
+      assert.ok(!calls.some((url) => url.endsWith("/carton-studio/materials")));
+      await click(/^Center Joint/);
+      await click(/Without dust flaps/);
+      await page.getByText("Sheet & order", { exact: true }).click();
+      await input("Order pieces").fill("100");
+      await page.getByText("Sheet & order", { exact: true }).click();
+      await button("Compare").waitFor();
+      await page.route("**/nesting.worker-*.js", async (route) => {
+        await new Promise((r) => setTimeout(r, 500));
+        await route.continue().catch(() => {});
+      });
+      await click("Optimize");
+      await click("Cancel search");
+      await page.getByText(/Search canceled/).waitFor();
+      await page.unroute("**/nesting.worker-*.js");
+      await click("Optimize");
+      await click("Compare");
+      await page.getByText("Compare sheet layouts").waitFor();
+      await shot("comparison");
+      await click("Use original grid");
+      await input("Design name").fill("Benchmark returns");
+      await page.getByText("10 up", { exact: true }).waitFor();
+      await click("Compare");
+      await click("Use recommendation");
+      await page.getByText("15 up", { exact: true }).waitFor();
+      await shot("interlock");
+      await input("Export format").selectOption("dxf");
+      const [dl] = await Promise.all([
+        page.waitForEvent("download"),
+        click("Export sheet"),
+      ]);
+      await dl.saveAs(dir + "/interlock.dxf");
+      assert.ok(calls.some((url) => url.includes("nesting.worker-")));
+      assert.ok(
+        !calls.some(
+          (url) =>
+            url.includes("/api/mini-apps/carton-studio/designs") &&
+            !url.includes("?"),
+        ),
+      );
+      assert.equal(
+        await page.evaluate(
+          () =>
+            Object.keys(window.localStorage).filter((k) =>
+              k.includes("carton.draft."),
+            ).length,
+        ),
+        0,
+      );
+      await click("Save");
+      await page.locator(".cad-state").getByText(/Rev 1/).waitFor();
+      await click("Design Library");
+      await click("Open Benchmark returns");
+      await input("Export format").selectOption("dxf");
+      const [reopened] = await Promise.all([
+        page.waitForEvent("download"),
+        click("Export sheet"),
+      ]);
+      assert.deepEqual(
+        await readFile(await reopened.path()),
+        await readFile(dir + "/interlock.dxf"),
+      );
+      await page.getByText("15 up", { exact: true }).waitFor();
+      await click("Optimize");
+      await click("Compare");
+      await click("Use recommendation");
+      await click("Save");
+      await page.locator(".cad-state").getByText(/Rev 2/).waitFor();
+      await click("All categories");
       await checkTrays({ page, dir, button, click, input, shot });
       const nav = page.getByText("Mini Apps", { exact: true }).first();
       await nav.scrollIntoViewIfNeeded();
@@ -168,6 +267,9 @@ try {
       await shot("association");
       await linked.click();
       await page.locator(".cad-state").getByText(/Rev 1/).waitFor();
+      await page.locator(".cad-page").waitFor();
+      assert.ok(await button("Export sheet").isEnabled());
+      assert.equal(await button("Optimize").count(), 0);
       await shot("pinned");
       await page.goto(origin + "/carton-studio");
       await click("Settings");
@@ -275,6 +377,36 @@ try {
       await input("Box style").selectOption("CJ-N");
       assert.equal(await input("End return").inputValue(), "2");
 
+      // Import only the selected values. Loading a saved line never creates a link.
+      const materialsURL = origin + "/api/mini-apps/carton-studio/materials";
+      const available = (await (await page.request.get(materialsURL)).json())
+        .data;
+      const profile = await page.request.post(materialsURL, {
+        data: {
+          ...available[0],
+          name: "Fixture B board",
+          inventoryId: "stock",
+        },
+      });
+      assert.ok(profile.ok());
+      await page.goto(origin + "/carton-studio?orderId=order");
+      await click(/Standard Boxes/);
+      await click(/0201/);
+      await page
+        .getByRole("combobox", { name: /Use saved order line/ })
+        .selectOption("line");
+      await click(/Apply board/);
+      await page
+        .getByRole("spinbutton", { name: "Pieces per carton", exact: true })
+        .fill("100");
+      await input("Measured stack height (in)").fill("8.25");
+      await input("Total extra per dimension (in)").fill("0.25");
+      await click("Apply size and quantity");
+      assert.equal(await input("Length").inputValue(), "36.25");
+      assert.equal(await input("Width").inputValue(), "8.25");
+      assert.equal(await input("Height").inputValue(), "8.5");
+      await button("Compare").waitFor();
+      await shot("order-import");
       assert.deepEqual(errors, []);
     } catch (e) {
       console.error(

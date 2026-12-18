@@ -21,7 +21,7 @@ import {
   type Style,
   type Unit,
 } from "@shared/cartonStudio/shared";
-import { largestEdgeStrip } from "@shared/cartonStudio/nesting";
+import { largestEdgeStrip } from "@shared/cartonStudio/measures";
 import { PackageArt } from "./PackageArt";
 
 import { TrayAllowances, TrayHeights, TrayPlanning } from "./TrayFields";
@@ -444,7 +444,12 @@ export function Inspector({
           </label>
           {d.orientation === "Auto" && snapshot?.sheet && (
             <p>
-              Layout uses sheet {snapshot.metrics.rotated ? "X" : "Y"}
+              Layout uses sheet{" "}
+              {snapshot.metrics.mixedAxes
+                ? "X and Y"
+                : snapshot.metrics.rotated
+                  ? "X"
+                  : "Y"}
               {snapshot.lidSheet &&
                 " · Lid sheet " + (snapshot.plan?.lidRotated ? "X" : "Y")}
               .
@@ -458,12 +463,23 @@ export function Inspector({
                 <input
                   type="checkbox"
                   checked={d.commonLine}
-                  onChange={(e) => patch({ commonLine: e.target.checked })}
+                  onChange={(e) =>
+                    patch({
+                      commonLine: e.target.checked,
+                      clearance: undefined,
+                    })
+                  }
                 />
                 Common-line cutting
               </label>
               {!d.commonLine && (
-                <p>Gap between blanks · {size(d.slot ?? d.caliper)}</p>
+                <NumberField
+                  key={unit + "gap"}
+                  unit={unit}
+                  label="Gap between blanks"
+                  value={d.clearance ?? d.slot ?? d.caliper}
+                  onEdit={(clearance) => patch({ clearance })}
+                />
               )}
             </>
           )}

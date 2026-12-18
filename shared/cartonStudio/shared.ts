@@ -1,6 +1,9 @@
 import { z } from "zod";
-import { titanSample } from "./tray0300";
-import { referenceWithDust, referenceWithoutDust } from "./centerJoint";
+import {
+  titanSample,
+  referenceWithDust,
+  referenceWithoutDust,
+} from "./reference";
 export const slottedStyles = {
   "0201": {
     name: "Regular Slotted Container",
@@ -171,6 +174,17 @@ const traySchema = z.strictObject({
   gap: distance.max(10),
   planning: z.enum(["Auto", "Mixed", "Separate", "Base", "Lid"]),
 });
+export const strategies = [
+  "Balanced",
+  "Maximum yield",
+  "Preserve remnant",
+  "Minimum cutting time",
+] as const;
+const optimizeSchema = z.strictObject({
+  strategy: z.enum(strategies),
+  deep: z.boolean(),
+});
+export type Optimization = z.infer<typeof optimizeSchema>;
 export const designSchema = z
   .strictObject({
     name,
@@ -201,9 +215,16 @@ export const designSchema = z
     quantity: count,
     pieces: count,
     commonLine: z.boolean(),
+    clearance: distance.max(10).optional(),
+    optimization: optimizeSchema.optional(),
     preserveRemnant: z.boolean().optional(),
   })
   .refine((d) => {
+    if (
+      d.clearance !== undefined &&
+      (d.tray || d.commonLine || d.clearance < d.machine.tolerance)
+    )
+      return false;
     const slotted = [d.tab, d.flap, d.panel, d.body, d.slot];
     if (d.style === "0300")
       return (
@@ -329,7 +350,7 @@ export function initialMaterials(): Material[] {
   }));
 }
 // Compare snapshots in schema order, independent of PostgreSQL JSONB key order.
-function structural(d: Design) {
+export function structural(d: Design) {
   const {
     style,
     material,
@@ -368,6 +389,9 @@ function structural(d: Design) {
     orientation,
     commonLine,
     d.preserveRemnant ?? false,
+    d.clearance,
+    d.optimization?.strategy,
+    d.optimization?.deep,
     d.tray && (traySchema.safeParse(d.tray).data ?? d.tray),
     d.centerJoint && {
       ...(profileSchema.safeParse(d.centerJoint).data ?? d.centerJoint),
@@ -454,6 +478,7 @@ export type Snapshot = {
     total: number;
     perCarton: number;
     rotated: boolean;
+    mixedAxes?: boolean;
   };
   structure:
     SlottedStructure | JointStructure | { baseWall: number; lidWall: number };

@@ -8,8 +8,7 @@ import {
   type Saved,
   type Snapshot,
 } from "@shared/cartonStudio/shared";
-import { manufacture, reprice } from "@shared/cartonStudio/nesting";
-import { svg } from "@shared/cartonStudio/exporters";
+const engine = () => import("@shared/cartonStudio/nesting");
 import { one, rows, fail, type Context } from "./context";
 import { reviewedProfile } from "./integrations";
 
@@ -116,7 +115,8 @@ export async function current(
     return fail(409, "Restore the archived design before editing.");
   return row;
 }
-export function compute(d: Design, prior?: Snapshot) {
+export async function compute(d: Design, prior?: Snapshot) {
+  const { manufacture, reprice } = await engine();
   try {
     if (prior && sameStructure(prior.design, d)) return reprice(prior, d);
     return manufacture(prior ? { ...d, tested: false, approved: false } : d);
@@ -130,7 +130,7 @@ export function reset(s: Snapshot, name = s.design.name): Snapshot {
     design: { ...s.design, name, approved: false, tested: false },
   };
 }
-export function imported(raw: string) {
+export async function imported(raw: string) {
   let input: unknown;
   try {
     input = JSON.parse(raw);
@@ -139,7 +139,7 @@ export function imported(raw: string) {
   }
   const parsed = designSchema.safeParse((input as Snapshot)?.design);
   if (!parsed.success) return fail(400, "Invalid Carton Studio design");
-  const snapshot = compute(parsed.data);
+  const snapshot = await compute(parsed.data);
   if (!isDeepStrictEqual(input, snapshot))
     return fail(
       422,
@@ -190,7 +190,7 @@ export async function duplicate(
     material,
     cost: material.inventoryId ? material.cost : s.design.cost,
   };
-  return reprice({ ...s, design }, design);
+  return (await engine()).reprice({ ...s, design }, design);
 }
 // The caller holds the organization's transaction lock. Only this function advances the head.
 export async function append(c: Context, s: Snapshot, previous?: Saved) {
@@ -218,12 +218,14 @@ export async function append(c: Context, s: Snapshot, previous?: Saved) {
       ? previous.thumbnail
       : "data:image/svg+xml;base64," +
         Buffer.from(
-          svg(s.blank).replaceAll(
-            'stroke-width=".045"',
-            'stroke-width="' +
-              Math.max(s.blank.width, s.blank.height) / 170 +
-              '"',
-          ),
+          (await import("@shared/cartonStudio/exporters"))
+            .svg(s.blank)
+            .replaceAll(
+              'stroke-width=".045"',
+              'stroke-width="' +
+                Math.max(s.blank.width, s.blank.height) / 170 +
+                '"',
+            ),
         ).toString("base64");
   await c.db
     .execute(sql`insert into carton_design_revisions(organization_id,design_id,revision,snapshot,thumbnail,modified_by)

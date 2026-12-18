@@ -40,13 +40,12 @@ function readDrafts(prefix: string) {
       }
     }
   } catch {
-    /* Report unavailable storage on first edit. */
+    /* Legacy recovery is optional when storage is disabled. */
   }
   return result.sort((a, b) => b.timestamp - a.timestamp);
 }
 
-// Keep each editor's unsaved work separate from other tabs. Only local parameters
-// are cached. Recovery reloads the immutable base revision under the current session.
+// Recover pre-existing local drafts without writing new unsaved work or search attempts.
 export function useDrafts(user: User, work?: Session) {
   const prefix =
     "printershero.carton.draft.v1." + user.orgId + "." + user.id + ".";
@@ -66,22 +65,6 @@ export function useDrafts(user: User, work?: Session) {
       e.returnValue = true;
     };
     window.addEventListener("beforeunload", warnOnExit);
-    try {
-      // Keep the last recoverable input while an operator clears a field.
-      if (designSchema.safeParse(work.design).success) {
-        const data = {
-          design: work.design,
-          id: work.saved?.id,
-          revision: work.saved?.revision,
-          unit: work.unit,
-          timestamp: Date.now(),
-        };
-        localStorage.setItem(key, JSON.stringify(data));
-        setWritten(true);
-      }
-    } catch {
-      warn();
-    }
     return () => window.removeEventListener("beforeunload", warnOnExit);
   }, [key, work, user.role]);
 
@@ -99,6 +82,7 @@ export function useDrafts(user: User, work?: Session) {
     if (resume) {
       clear();
       setKey(draft.key);
+      setWritten(true);
     } else {
       try {
         localStorage.removeItem(draft.key);

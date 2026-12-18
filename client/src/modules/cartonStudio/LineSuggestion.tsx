@@ -1,16 +1,24 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { display, type Design, type Unit } from "@shared/cartonStudio/shared";
+import {
+  applyMaterial,
+  type Material,
+  display,
+  type Design,
+  type Unit,
+} from "@shared/cartonStudio/shared";
 import type { CartonOrder } from "./orderData";
 import { suggestSize } from "./suggestSize";
 
 export function LineSuggestion({
   order,
+  materials,
   design,
   unit,
   onChange,
 }: {
   order: CartonOrder;
+  materials: Material[];
   design: Design;
   unit: Unit;
   onChange: (design: Design) => void;
@@ -58,6 +66,32 @@ export function LineSuggestion({
                 unit
               : " · No finished size"}
           </strong>
+          {line.materialId && (
+            <>
+              <span>Order material · {line.materialName}</span>
+              {materials.some(
+                (m) => m.active && m.inventoryId === line.materialId,
+              ) ? (
+                materials
+                  .filter((m) => m.active && m.inventoryId === line.materialId)
+                  .map((m) => (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      key={m.id}
+                      onClick={() => onChange(applyMaterial(design, m))}
+                    >
+                      Apply board · {m.name}
+                    </Button>
+                  ))
+              ) : (
+                <span>
+                  No linked board profile. Choose a packaging board separately.
+                </span>
+              )}
+            </>
+          )}
           {sized ? (
             <>
               <label>

@@ -3,7 +3,13 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, Link2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useDebouncedValue } from "@/hooks/useCustomerSearch";
-import type { Design, Saved, Unit, User } from "@shared/cartonStudio/shared";
+import type {
+  Material,
+  Design,
+  Saved,
+  Unit,
+  User,
+} from "@shared/cartonStudio/shared";
 import { api, useCartonAccess } from "./api";
 import {
   cartonKey,
@@ -17,6 +23,7 @@ import { Unlink } from "./Unlink";
 type Props = {
   orderId?: string | null;
   design: Design;
+  materials: Material[];
   saved: Saved | null;
   unit: Unit;
   dirty: boolean;
@@ -62,6 +69,7 @@ function Connections({
   saved,
   unit,
   design,
+  materials,
   dirty,
   canLink,
   readOnly,
@@ -124,6 +132,7 @@ function Connections({
             <LineSuggestion
               key={order.data.id + unit}
               order={order.data}
+              materials={materials}
               design={design}
               unit={unit}
               onChange={onChange}

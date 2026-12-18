@@ -4,15 +4,8 @@ export type Path = {
   op: "Cut" | "Crease";
   points: [Point, Point] | [Point, Point, Point, Point];
 };
-export const titanSample = {
-  baseSpanExtra: 0.125,
-  lidSpanIncrease: 0.3125,
-  baseWallExtra: 0.0625,
-  lidWallExtra: 0.1875,
-  tabSetback: 0.125,
-  tabTaper: 0.0625,
-  cornerRadius: 0.0625,
-};
+import { titanSample } from "./reference.ts";
+export { titanSample };
 export function tray0300(
   size: { length: number; width: number; height: number; lidHeight?: number },
   profile = titanSample,

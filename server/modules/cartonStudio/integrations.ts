@@ -215,7 +215,8 @@ export async function order(c: Context, id: string) {
   );
   const lines = await rows(
     c,
-    sql`select l.id,l.description,l.width::float8,l.height::float8,l.quantity from order_line_items l join orders o on l.order_id=o.id
+    sql`select l.id,l.description,l.width::float8,l.height::float8,l.quantity,m.id as "materialId",m.name as "materialName" from order_line_items l join orders o on l.order_id=o.id
+ left join materials m on m.id=l.material_id and m.organization_id=o.organization_id and m.is_active
  where o.organization_id=${c.org} and o.id=${id} and l.status not in ('canceled','cancelled') order by l.id`,
   );
   return { ...head, lines, links: await links(c, { orderId: id }) };

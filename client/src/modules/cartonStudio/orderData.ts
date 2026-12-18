@@ -22,6 +22,8 @@ export type CartonOrder = {
   lines: {
     id: string;
     description: string;
+    materialId?: string | null;
+    materialName?: string | null;
     width: number | null;
     height: number | null;
     quantity: number;

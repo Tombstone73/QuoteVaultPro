@@ -1,36 +1,7 @@
-import { rounded, type Cubic, type Page, type TrayPart } from "./shared";
+import { rounded, type Page, type TrayPart } from "./shared";
 import type { Point, tray0300 } from "./tray0300";
 
-// Gauss-Legendre integrates x dy exactly for a cubic (degree five).
-// Subdivide only for length measurement. No flattening in any manufacturing file.
-function integrate(c: Cubic, area: boolean) {
-  const [, x, y, a, b, u, v, h, k] = c;
-  function at(t: number) {
-    const s = 1 - t;
-    const derivative = (p: number, q: number, r: number, z: number) =>
-      3 * (s * s * (q - p) + 2 * s * t * (r - q) + t * t * (z - r));
-    const dy = derivative(y, b, v, k);
-    if (area)
-      return (
-        (s * s * s * x +
-          3 * s * s * t * a +
-          3 * s * t * t * u +
-          t * t * t * h) *
-        dy
-      );
-    return Math.hypot(derivative(x, a, u, h), dy);
-  }
-  const n = area ? 1 : 8;
-  let sum = 0;
-  for (let i = 0; i < n; i++) {
-    const mid = (i + 0.5) / n,
-      delta = Math.sqrt(0.6) / (2 * n);
-    sum += (5 * (at(mid - delta) + at(mid + delta)) + 8 * at(mid)) / (18 * n);
-  }
-  return sum;
-}
-export const cubicLength = (c: Cubic) => integrate(c, false);
-
+import { integrate } from "./measures";
 function cutArea(page: Page) {
   type Edge = { a: string; b: string; integral: number };
   const nodes = new Map<string, Edge[]>();

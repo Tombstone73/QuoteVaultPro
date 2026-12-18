@@ -9,13 +9,17 @@ import {
   type Snapshot,
   type Unit,
 } from "@shared/cartonStudio/shared";
-import { manufacture, reprice } from "@shared/cartonStudio/nesting";
+import { manufacture, reprice } from "@shared/cartonStudio/baseline";
+import { NestBar, useNesting } from "./Optimization";
 import { serialize } from "@shared/cartonStudio/exporters";
 import Viewer, { type Mode } from "./Viewer";
 import OrderLinks from "./OrderLinks";
 import { Inspector } from "./Inspector";
 import "./designer.css";
 
+function withoutRecipe({ optimization: _recipe, ...rest }: Design) {
+  return rest;
+}
 const mime = {
   dxf: "application/dxf",
   pdf: "application/pdf",
@@ -61,7 +65,7 @@ type Props = {
   unit: Unit;
   onUnit: (u: Unit) => void;
   readOnly: boolean;
-  onSave: (asNew: boolean) => void;
+  onSave: (asNew: boolean, design: Design) => void;
   onHistory: () => void;
   onCatalog: () => void;
 };
@@ -87,23 +91,52 @@ export default function Designer({
   const [format, setFormat] = useState<Format>("dxf");
   const [exportError, setExportError] = useState("");
   const mustSave = !!saved && !sameStructure(saved.design, design);
-  const { snapshot, error } = useMemo(() => {
+  const recalculate =
+    !saved ||
+    mustSave ||
+    (!!design.optimization &&
+      Math.ceil(design.quantity / design.pieces) !==
+        saved.snapshot.metrics.cartons);
+  const { snapshot: grid, error } = useMemo(() => {
     try {
       // A historical revision must retain its original paths, including after
       // an engine update or edits limited to pricing or order information.
       const snapshot =
-        saved && !mustSave
+        saved && !recalculate
           ? dirty
             ? reprice(saved.snapshot, design)
             : saved.snapshot
-          : manufacture(design);
+          : manufacture(withoutRecipe(design));
       return { snapshot, error: "" };
     } catch (e) {
       return {
         error: e instanceof Error ? e.message : "Invalid carton settings.",
       };
     }
-  }, [design, saved, mustSave, dirty]);
+  }, [design, saved, recalculate, dirty]);
+  const nest = useNesting(
+    design,
+    readOnly ? undefined : grid,
+    recalculate,
+    saved ? saved.id + "/" + saved.revision : "new",
+  );
+  // Pinned and viewer-only sessions bypass search and always use the saved revision.
+  const selected = readOnly ? grid : nest.snapshot;
+  const layoutChanged = !!(
+    saved &&
+    selected &&
+    !sameStructure(saved.design, selected.design)
+  );
+  const snapshot =
+    selected &&
+    layoutChanged &&
+    (selected.design.tested || selected.design.approved)
+      ? {
+          ...selected,
+          design: { ...selected.design, tested: false, approved: false },
+        }
+      : selected;
+  const displayed = snapshot?.design ?? design;
   const mode: Mode = design.tray
     ? requestedMode === "blank"
       ? "base"
@@ -172,9 +205,9 @@ export default function Designer({
           )}
           <span className={dirty ? "cad-caution" : ""}>{status}</span>
           <span className="cad-approval">
-            {design.approved
+            {displayed.approved
               ? "Approved"
-              : design.tested
+              : displayed.tested
                 ? "Physically tested"
                 : design.stage}
           </span>
@@ -188,13 +221,18 @@ export default function Designer({
           )}
           {!readOnly && (
             <>
-              <button disabled={!snapshot || busy} onClick={() => onSave(true)}>
+              <button
+                disabled={!snapshot || busy || nest.working}
+                onClick={() => snapshot && onSave(true, snapshot.design)}
+              >
                 <FilePlus2 size={16} />
                 Save As
               </button>
               <button
-                disabled={!snapshot || busy || (!dirty && !!saved)}
-                onClick={() => onSave(false)}
+                disabled={
+                  !snapshot || busy || nest.working || (!dirty && !!saved)
+                }
+                onClick={() => snapshot && onSave(false, snapshot.design)}
               >
                 <Save size={16} />
                 Save
@@ -219,7 +257,9 @@ export default function Designer({
             className="cad-export"
             onClick={runExport}
             disabled={
-              !snapshot || (format !== "json" && !pageFor(snapshot, mode))
+              !snapshot ||
+              nest.working ||
+              (format !== "json" && !pageFor(snapshot, mode))
             }
           >
             <Download size={16} />
@@ -234,6 +274,7 @@ export default function Designer({
           </button>
         </div>
       </div>
+      {!readOnly && grid && <NestBar nest={nest} design={design} edit={edit} />}
       {exportError && (
         <div className="cad-error" role="alert">
           {exportError}
@@ -244,7 +285,16 @@ export default function Designer({
           <Inspector
             links={
               <OrderLinks
-                {...{ orderId, saved, design, unit, dirty, readOnly, canLink }}
+                {...{
+                  orderId,
+                  saved,
+                  design,
+                  unit,
+                  dirty,
+                  readOnly,
+                  canLink,
+                  materials,
+                }}
                 onChange={edit}
               />
             }
@@ -255,7 +305,7 @@ export default function Designer({
             onUnit={onUnit}
             onChange={edit}
             disabled={readOnly || busy}
-            mustSave={mustSave}
+            mustSave={mustSave || layoutChanged}
           />
         )}
         <Viewer

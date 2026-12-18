@@ -20,8 +20,9 @@ import {
   type Saved,
   type Snapshot,
 } from "@shared/cartonStudio/shared";
-import { stats, largestEdgeStrip } from "@shared/cartonStudio/nesting";
-import { serialize } from "@shared/cartonStudio/exporters";
+import { stats, largestEdgeStrip } from "@shared/cartonStudio/measures";
+import { estimate } from "@shared/cartonStudio/optimizer/score";
+
 import {
   type Actor,
   type Context,
@@ -37,8 +38,9 @@ import {
   fail,
   one,
 } from "./context";
-import * as lib from "./library";
-import * as erp from "./integrations";
+// Only registration, access policy and dispatch projections are needed by the host.
+const library = () => import("./library");
+const integrations = () => import("./integrations");
 
 export const base = "/api/mini-apps/carton-studio";
 const id = z.string().uuid(),
@@ -85,6 +87,7 @@ function summary(s: Snapshot) {
     style: s.design.style,
     structure: s.structure,
     metrics: s.metrics,
+    production: estimate(s),
     ...(s.components
       ? {
           plan: s.plan,
@@ -244,7 +247,7 @@ export function cartonOperations(database: Database) {
       )
     ).settings ?? defaults;
   const inspectHead = async (c: Context, i: { id: string; revision: number }) =>
-    compact(await lib.current(c, i.id, i.revision, true));
+    compact(await (await library()).current(c, i.id, i.revision, true));
   return [
     read(
       "access",
@@ -314,14 +317,14 @@ export function cartonOperations(database: Database) {
       "Read packaging material profiles and current sheet costs.",
       "/materials",
       empty,
-      erp.profiles,
+      async (c) => (await integrations()).profiles(c),
     ),
     read(
       "inventory",
       "Find sheet inventory for packaging profiles.",
       "/inventory",
       search,
-      (c, i) => erp.inventory(c, i.q),
+      async (c, i) => (await integrations()).inventory(c, i.q),
     ),
     write(
       "createProfile",
@@ -329,8 +332,8 @@ export function cartonOperations(database: Database) {
       "POST",
       "/materials",
       materialSchema,
-      erp.reviewedProfile,
-      (c, i) => erp.saveProfile(c, i),
+      async (c, i) => (await integrations()).reviewedProfile(c, i),
+      async (c, i) => (await integrations()).saveProfile(c, i),
       true,
     ),
     write(
@@ -341,11 +344,12 @@ export function cartonOperations(database: Database) {
       key.extend({ profile: materialSchema }),
       async (c, i) => ({
         before:
-          (await erp.profiles(c)).find((p) => p.id === i.id) ??
-          fail(404, "Profile not found"),
-        after: await erp.reviewedProfile(c, i.profile),
+          (await (await integrations()).profiles(c)).find(
+            (p) => p.id === i.id,
+          ) ?? fail(404, "Profile not found"),
+        after: await (await integrations()).reviewedProfile(c, i.profile),
       }),
-      (c, i) => erp.saveProfile(c, i.profile, i.id),
+      async (c, i) => (await integrations()).saveProfile(c, i.profile, i.id),
       true,
     ),
     read(
@@ -353,7 +357,7 @@ export function cartonOperations(database: Database) {
       "Search carton designs by name, material, internal dimensions in inches, customer, job, status and favorites.",
       "/designs",
       filter,
-      lib.list,
+      async (c, i) => (await library()).list(c, i),
     ),
     read(
       "compatible",
@@ -364,35 +368,35 @@ export function cartonOperations(database: Database) {
         width: z.coerce.number().positive(),
         height: z.coerce.number().positive(),
       }),
-      (c, i) => lib.list(c, { ...i, minimum: true }),
+      async (c, i) => (await library()).list(c, { ...i, minimum: true }),
     ),
     read(
       "design",
       "Read current packaging design and manufacturing requirements.",
       "/designs/:id",
       key,
-      (c, i) => lib.get(c, i.id),
+      async (c, i) => (await library()).get(c, i.id),
     ),
     read(
       "history",
       "List immutable packaging revisions.",
       "/designs/:id/history",
       key,
-      (c, i) => lib.history(c, i.id),
+      async (c, i) => (await library()).history(c, i.id),
     ),
     read(
       "revision",
       "Read an exact saved packaging revision.",
       "/designs/:id/history/:rev",
       head,
-      (c, i) => lib.get(c, i.id, i.revision),
+      async (c, i) => (await library()).get(c, i.id, i.revision),
     ),
     read(
       "calculate",
       "Calculate carton yield, distances, cost and sheets without saving.",
       "/calculate",
       designInput,
-      async (_c, i) => summary(lib.compute(i.design)),
+      async (_c, i) => summary(await (await library()).compute(i.design)),
       "POST",
     ),
     read(
@@ -401,7 +405,7 @@ export function cartonOperations(database: Database) {
       "/preview",
       designInput,
       async (_c, i) => {
-        const s = lib.compute(i.design);
+        const s = await (await library()).compute(i.design);
         return {
           ...summary(s),
           blank: s.blank,
@@ -422,11 +426,15 @@ export function cartonOperations(database: Database) {
         format: z.enum(["dxf", "svg", "pdf", "json"]),
       }),
       async (c, i) => {
-        const { snapshot } = await lib.get(c, i.id, i.revision);
+        const { snapshot } = await (await library()).get(c, i.id, i.revision);
         try {
           return {
             format: i.format,
-            content: serialize(snapshot, i.mode, i.format),
+            content: (await import("@shared/cartonStudio/exporters")).serialize(
+              snapshot,
+              i.mode,
+              i.format,
+            ),
           };
         } catch {
           return fail(
@@ -443,8 +451,11 @@ export function cartonOperations(database: Database) {
       "POST",
       "/designs",
       designInput,
-      async (c, i) => summary(await lib.checked(c, i.design)),
-      async (c, i) => lib.append(c, await lib.checked(c, i.design)),
+      async (c, i) => summary(await (await library()).checked(c, i.design)),
+      async (c, i) => {
+        const lib = await library();
+        return lib.append(c, await lib.checked(c, i.design));
+      },
     ),
     write(
       "saveRevision",
@@ -453,6 +464,7 @@ export function cartonOperations(database: Database) {
       "/designs/:id",
       head.extend({ design: designSchema }),
       async (c, i) => {
+        const lib = await library();
         const current = await lib.current(c, i.id, i.revision);
         return {
           current: compact(current),
@@ -460,6 +472,7 @@ export function cartonOperations(database: Database) {
         };
       },
       async (c, i) => {
+        const lib = await library();
         const current = await lib.current(c, i.id, i.revision);
         return lib.append(
           c,
@@ -474,8 +487,11 @@ export function cartonOperations(database: Database) {
       "POST",
       "/designs/:id/duplicate",
       head.extend({ name: z.string().trim().min(1).max(160) }),
-      async (c, i) => summary(await lib.duplicate(c, i)),
-      async (c, i) => lib.append(c, await lib.duplicate(c, i)),
+      async (c, i) => summary(await (await library()).duplicate(c, i)),
+      async (c, i) => {
+        const lib = await library();
+        return lib.append(c, await lib.duplicate(c, i));
+      },
     ),
     write(
       "archiveOrRestore",
@@ -484,7 +500,7 @@ export function cartonOperations(database: Database) {
       "/designs/:id",
       head.extend({ archived: z.boolean() }),
       inspectHead,
-      lib.mark,
+      async (c, i) => (await library()).mark(c, i),
     ),
     write(
       "favorite",
@@ -492,8 +508,8 @@ export function cartonOperations(database: Database) {
       "PATCH",
       "/designs/:id/favorite",
       key.extend({ favorite: z.boolean() }),
-      async (c, i) => compact(await lib.get(c, i.id)),
-      lib.mark,
+      async (c, i) => compact(await (await library()).get(c, i.id)),
+      async (c, i) => (await library()).mark(c, i),
     ),
     write(
       "restoreRevision",
@@ -503,9 +519,10 @@ export function cartonOperations(database: Database) {
       head.extend({ source: revision }),
       async (c, i) => ({
         head: await inspectHead(c, i),
-        source: compact(await lib.get(c, i.id, i.source)),
+        source: compact(await (await library()).get(c, i.id, i.source)),
       }),
       async (c, i) => {
+        const lib = await library();
         const current = await lib.current(c, i.id, i.revision);
         return lib.append(
           c,
@@ -520,29 +537,32 @@ export function cartonOperations(database: Database) {
       "POST",
       "/import",
       empty.extend({ json: z.string().min(1).max(2800299) }),
-      async (_c, i) => summary(lib.imported(i.json)),
-      async (c, i) => lib.append(c, lib.imported(i.json)),
+      async (_c, i) => summary(await (await library()).imported(i.json)),
+      async (c, i) => {
+        const lib = await library();
+        return lib.append(c, await lib.imported(i.json));
+      },
     ),
     read(
       "targets",
       "Search for order or customer packaging links.",
       "/targets",
       search.extend({ kind: z.enum(["order", "customer"]) }),
-      (c, i) => erp.targets(c, i.kind, i.q ?? ""),
+      async (c, i) => (await integrations()).targets(c, i.kind, i.q ?? ""),
     ),
     read(
       "orderPackaging",
       "Read packaging links and product size suggestions for an order.",
       "/orders/:orderId",
       empty.extend({ orderId: ref }),
-      (c, i) => erp.order(c, i.orderId),
+      async (c, i) => (await integrations()).order(c, i.orderId),
     ),
     read(
       "links",
       "List orders and customers associated with a carton.",
       "/links",
       empty.extend({ designId: id }),
-      erp.links,
+      async (c, i) => (await integrations()).links(c, i),
     ),
     write(
       "associate",
@@ -558,10 +578,10 @@ export function cartonOperations(database: Database) {
         })
         .refine((i) => !!i.orderId !== !!i.customerId),
       async (c, i) => ({
-        target: await erp.target(c, i),
-        design: compact(await lib.get(c, i.designId, i.revision)),
+        target: await (await integrations()).target(c, i),
+        design: compact(await (await library()).get(c, i.designId, i.revision)),
       }),
-      erp.link,
+      async (c, i) => (await integrations()).link(c, i),
     ),
     write(
       "unlink",
@@ -569,10 +589,13 @@ export function cartonOperations(database: Database) {
       "DELETE",
       "/links/:id",
       key,
-      async (c, i) => (await erp.links(c, i))[0] ?? fail(404, "Link not found"),
+      async (c, i) =>
+        (await (await integrations()).links(c, i))[0] ??
+        fail(404, "Link not found"),
       async (c, i) => {
         const before =
-          (await erp.links(c, i))[0] ?? fail(404, "Link not found");
+          (await (await integrations()).links(c, i))[0] ??
+          fail(404, "Link not found");
         await c.db.execute(
           sql`delete from carton_design_links where organization_id=${c.org} and id=${i.id}`,
         );

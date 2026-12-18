@@ -29,7 +29,7 @@ import {
 import { Failure, Modal, messageOf } from "./controls";
 
 import { TrayAllowances } from "./TrayFields";
-import { titanSample } from "@shared/cartonStudio/tray0300";
+import { titanSample } from "@shared/cartonStudio/reference";
 import { JointFields } from "./JointFields";
 const fields = {
   caliper: "Actual caliper",

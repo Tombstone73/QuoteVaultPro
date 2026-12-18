@@ -15,7 +15,7 @@ import {
   type Unit,
   display,
 } from "@shared/cartonStudio/shared";
-import { stats } from "@shared/cartonStudio/nesting";
+import { stats } from "@shared/cartonStudio/measures";
 import "./viewer.css";
 
 export type Mode = PageMode;

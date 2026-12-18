@@ -20,7 +20,8 @@ test("native Carton Studio migration, HTTP and staff registry", async (t) => {
     role = "admin",
     org = "alpha",
   ) => {
-    const res = await request(app)[method](base + path)
+    const client = request(app);
+    const res = await client[method](base + path)
       .set("x-fixture-role", role)
       .set("x-fixture-org", org)
       .send(body);
@@ -382,4 +383,41 @@ test("native Carton Studio migration, HTTP and staff registry", async (t) => {
     ),
     150,
   );
+
+  const importedLine = (await call("orders/order")).lines[0];
+  assert.equal(importedLine.materialId, "stock");
+  assert.equal(importedLine.materialName, "Kemi Milk White 48 × 96");
+  await pool.query(
+    "update order_line_items set material_id='outside' where id='line'",
+  );
+  const hiddenLine = (await call("orders/order")).lines[0];
+  assert.equal(hiddenLine.materialName, null);
+  assert.equal(hiddenLine.materialId, null);
+  const opt = {
+    ...newDesign("CJ-N", boards[0], defaults),
+    quantity: 100,
+    optimization: { strategy: "Balanced", deep: true },
+  };
+  const beforeCount = (await call("designs")).total;
+  const quote = await registry.read("cartonStudio.calculate", actor, {
+    design: opt,
+  });
+  assert.equal(quote.metrics.yield, 15);
+  assert.equal(quote.production.sheets, 7);
+  await registry.preview("cartonStudio.create", actor, { design: opt });
+  assert.equal((await call("designs")).total, beforeCount);
+  const layout = await call("designs", "post", { design: opt });
+  const savedUrl = "designs/" + layout.id;
+  assert.deepEqual(layout.snapshot, manufacture(opt));
+  const revised = await call(savedUrl, "put", {
+    design: { ...opt, quantity: 120 },
+    revision: 1,
+  });
+  assert.equal(revised.snapshot.metrics.cartons, 120);
+  const previous = await call(savedUrl + "/history/1");
+  assert.deepEqual(previous.snapshot, layout.snapshot);
+  const importedOptimized = await call("import", "post", previous.snapshot);
+  assert.deepEqual(importedOptimized.snapshot.sheet, layout.snapshot.sheet);
+  previous.snapshot.sheet.lines[0][2] += 0.1;
+  await call("import", "post", previous.snapshot, 422);
 });
