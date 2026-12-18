@@ -95,6 +95,7 @@ function compactRow(row: Record<string, unknown>) {
   const { thumbnail: _thumbnail, snapshot: _snapshot, ...details } = row;
   return details;
 }
+type Schema = z.ZodType<Record<string, unknown>, z.ZodTypeDef, unknown>;
 export function cartonOperations(database: Database) {
   const ctx = (a: Actor, tx?: Tx) => context(a, tx ?? database);
   // Shared policy functions are memoized by the live registry per enumeration.
@@ -114,7 +115,6 @@ export function cartonOperations(database: Database) {
   const route = (method: StaffOperationTransport["method"], path: string) => [
     { method, path: base + path },
   ];
-  type Schema = z.ZodType<Record<string, unknown>, z.ZodTypeDef, unknown>;
   function read<S extends Schema>(
     name: string,
     description: string,

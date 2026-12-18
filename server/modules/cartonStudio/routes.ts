@@ -41,50 +41,44 @@ export function registerCartonStudio(
   for (const op of cartonOperations(database)) {
     registry.register(op);
     const { method, path } = op.transports[0];
-    const verb = method.toLowerCase() as "get" | "put" | "patch" | "post" | "delete";
-    app.route(path)[verb](
-        isAuthenticated,
-        tenantContext,
-        async (req, res) => {
-          try {
-            const actor = staffActorFromRequest(req),
-              body = input(req, op.id);
-            const data =
-              op.kind === "read"
-                ? await registry.read(op.id, actor, body)
-                : await database.transaction((tx: Tx) =>
-                    registry.execute(op.id, actor, body, tx),
-                  );
-            res.json({ success: true, data });
-          } catch (e) {
-            if (e instanceof StaffOperationError) {
-              res
-                .status(e.status)
-                .json({
-                  success: false,
-                  error: e.message,
-                  code: "CARTON_OPERATION_ERROR",
-                });
-              return;
-            }
-            const code =
-              (e as { cause?: { code?: string } })?.cause?.code ??
-              (e as { code?: string })?.code;
-            if (code === "23503" || code === "23505") {
-              res
-                .status(409)
-                .json({
-                  success: false,
-                  error: "Already linked or referenced record changed.",
-                });
-              return;
-            }
-            console.error("[Carton Studio]", op.id, code ?? "request failed");
-            res
-              .status(500)
-              .json({ success: false, error: "Carton Studio request failed." });
-          }
-        },
-      );
+    const verb = method.toLowerCase() as
+      "get" | "put" | "patch" | "post" | "delete";
+    const endpoint = app.route(path);
+    endpoint[verb](isAuthenticated, tenantContext, async (req, res) => {
+      try {
+        const actor = staffActorFromRequest(req),
+          body = input(req, op.id);
+        const data =
+          op.kind === "read"
+            ? await registry.read(op.id, actor, body)
+            : await database.transaction((tx: Tx) =>
+                registry.execute(op.id, actor, body, tx),
+              );
+        res.json({ success: true, data });
+      } catch (e) {
+        if (e instanceof StaffOperationError) {
+          res.status(e.status).json({
+            success: false,
+            error: e.message,
+            code: "CARTON_OPERATION_ERROR",
+          });
+          return;
+        }
+        const code =
+          (e as { cause?: { code?: string } })?.cause?.code ??
+          (e as { code?: string })?.code;
+        if (code === "23503" || code === "23505") {
+          res.status(409).json({
+            success: false,
+            error: "Already linked or referenced record changed.",
+          });
+          return;
+        }
+        console.error("[Carton Studio]", op.id, code ?? "request failed");
+        res
+          .status(500)
+          .json({ success: false, error: "Carton Studio request failed." });
+      }
+    });
   }
 }
