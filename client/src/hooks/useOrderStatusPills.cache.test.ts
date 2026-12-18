@@ -51,6 +51,12 @@ describe("status-pill assignment cache synchronization", () => {
     ]);
   });
 
+  test("scopes cached rows to their tenant and invoice filter", () => {
+    const filter = { page: 1, organizationId: "tenant-one", invoice: "no_invoice" } as const;
+    expect(ordersListQueryKey(filter)).not.toEqual(ordersListQueryKey({ ...filter, invoice: "has_invoice" }));
+    expect(ordersListQueryKey(filter)).not.toEqual(ordersListQueryKey({ ...filter, organizationId: "tenant-two" }));
+  });
+
   test("keeps a dashboard due-window request in its own list cache entry", () => {
     expect(ordersListQueryKey({ page: 1, pageSize: 25, due: "tomorrow" })).toEqual([
       "orders",
