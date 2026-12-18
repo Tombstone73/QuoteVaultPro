@@ -111,7 +111,8 @@ describe("Invoices List payment entry point", () => {
     expect(invoicesPageSource).toContain("Reset Table");
     expect(invoicesPageSource).toContain('id: "invoiceNumber"');
     expect(invoicesPageSource).toContain('id: "actions"');
-    expect(invoicesPageSource).toContain("visibleColumns.map");
+    expect(invoicesPageSource).toContain("dataColumns.map(renderInvoiceHead)");
+    expect(invoicesPageSource).toContain("renderInvoiceHead(actionsColumn)");
   });
 
   it("renders compact accounting approval labels in the Global Invoices table", () => {
@@ -134,7 +135,9 @@ describe("Invoices List payment entry point", () => {
     expect(toolbar).toContain('onClick={() => setColumnsOpen(true)}');
     expect(toolbar).toContain('>Columns');
     expect(invoicesPageSource).toContain('style={{ width: tableWidth, tableLayout: "fixed" }}');
-    expect(invoicesPageSource).toContain('<colgroup>{visibleColumns.map((column) => <col key={column.id} style={{ width: column.width ?? 120 }} />)}</colgroup>');
+    expect(invoicesPageSource).toContain('dataColumns.map((column) => <col key={column.id} style={{ width: column.width ?? 120 }} />)');
+    expect(invoicesPageSource).toContain('<col style={{ width: spareWidth }} /><col style={{ width: actionsWidth }} />');
+    expect(invoicesPageSource).toContain('edge={isActions ? "left" : "right"}');
     expect(invoicesPageSource).toContain('<InvoiceColumnResizeHandle');
     expect(invoicesPageSource).not.toContain('{false && <>');
   });

@@ -2,7 +2,7 @@ import { InvoiceCustomerReleaseAction } from "@/components/InvoiceCustomerReleas
 import { READY_TO_FINALIZE_JOB_STATUSES, READY_TO_FINALIZE_SEND_STATUS } from "@shared/invoiceReadyToFinalize";
 import { formatInvoiceDocumentDate, formatInvoiceDueDate } from "@/lib/invoiceDocumentDate";
 import { InvoiceEmailQueueDialog } from "@/components/invoices/InvoiceEmailQueueDialog";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
@@ -343,16 +343,61 @@ export default function InvoicesListPage() {
     `global_invoices:org_${user?.lastActiveOrgId ?? "unknown"}:user_${user?.id ?? "anonymous"}`,
     GLOBAL_INVOICE_COLUMNS,
   );
-  const visibleColumns = invoiceTableConfig.columns.filter((column) => column.visible);
-  const tableWidth = visibleColumns.reduce((total, column) => total + (column.width ?? 120), 0);
-  const renderResizeHandle = (column: ColumnConfig) => (
-    <InvoiceColumnResizeHandle
-      label={column.label}
-      width={column.width ?? 120}
-      onPreview={(width) => invoiceTableConfig.setColumnWidth(column.id, width, false)}
-      onCommit={(width) => invoiceTableConfig.setColumnWidth(column.id, width)}
-    />
-  );
+  const tableViewport = useRef<HTMLDivElement>(null);
+  const keepRightEdge = useRef(false);
+  const [viewportWidth, setViewportWidth] = useState(0);
+  useLayoutEffect(() => {
+    const viewport = tableViewport.current;
+    if (!viewport) return;
+    const measure = () => setViewportWidth(viewport.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    const viewport = tableViewport.current;
+    if (viewport && keepRightEdge.current) viewport.scrollLeft = viewport.scrollWidth;
+    keepRightEdge.current = false;
+  });
+
+  const dataColumns = invoiceTableConfig.columns.filter((column) => column.visible && column.id !== "actions");
+  const actionsColumn = invoiceTableConfig.columns.find((column) => column.visible && column.id === "actions");
+  const savedActionsWidth = actionsColumn ? actionsColumn.width ?? 120 : 0;
+  // Retain room to reach the data and its resize handles on a narrow viewport.
+  const actionsWidth = viewportWidth
+    ? Math.min(savedActionsWidth, Math.max(viewportWidth - 96, Math.floor(viewportWidth / 2)))
+    : savedActionsWidth;
+  const dataWidth = dataColumns.reduce((total, column) => total + (column.width ?? 120), 0);
+  // Absorb extra viewport width without stretching any saved column.
+  const spareWidth = actionsColumn ? Math.max(0, viewportWidth - dataWidth - actionsWidth) : 0;
+  const tableWidth = dataWidth + spareWidth + actionsWidth;
+  const columnCount = dataColumns.length + (actionsColumn ? 2 : 0);
+  const lastDataColumnId = dataColumns[dataColumns.length - 1]?.id;
+  const renderResizeHandle = (column: ColumnConfig) => {
+    const isActions = column.id === "actions";
+    const width = isActions ? actionsWidth : column.width ?? 120;
+    const resize = (nextWidth: number, save: boolean) => {
+      const viewport = tableViewport.current;
+      if (viewport && (isActions || column.id === lastDataColumnId)) {
+        keepRightEdge.current = viewport.scrollWidth - viewport.clientWidth - viewport.scrollLeft <= 1;
+      }
+      // An already capped Actions column keeps its desktop preference until dragged narrower.
+      const preferredWidth = isActions && savedActionsWidth > width && nextWidth >= width
+        ? savedActionsWidth
+        : nextWidth;
+      invoiceTableConfig.setColumnWidth(column.id, preferredWidth, save);
+    };
+    return (
+      <InvoiceColumnResizeHandle
+        label={column.label}
+        width={width}
+        edge={isActions ? "left" : "right"}
+        onPreview={(nextWidth) => resize(nextWidth, false)}
+        onCommit={(nextWidth) => resize(nextWidth, true)}
+      />
+    );
+  };
   useEffect(() => {
     if (!user?.id || !invoicePreferenceScope) return;
     const visitKey = `${invoicePreferenceScope}:${searchParams.toString()}`;
@@ -768,7 +813,7 @@ export default function InvoicesListPage() {
   const renderSortableHead = (column: ColumnConfig) => (
     <TitanTableHead
       key={column.id}
-      className={`relative select-none transition-colors hover:bg-muted/60 focus-within:bg-muted/60 ${["total", "paid", "balance"].includes(column.id) ? "text-right" : ""}`}
+      className={`relative z-0 select-none transition-colors hover:bg-muted/60 focus-within:bg-muted/60 ${["total", "paid", "balance"].includes(column.id) ? "text-right" : ""}`}
       aria-sort={sortKey === column.id ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
     >
       <button
@@ -955,8 +1000,8 @@ export default function InvoicesListPage() {
   const renderInvoiceHead = (column: ColumnConfig) => {
     switch (column.id) {
       case "select":
-        return <TitanTableHead key={column.id} className="relative px-2"><Checkbox checked={allVisibleApprovableSelected} onCheckedChange={(checked) => toggleAllVisible(checked === true)} aria-label="Select all visible accounting-approvable invoices" />{renderResizeHandle(column)}</TitanTableHead>;
-      case "actions": return <TitanTableHead key={column.id} className="sticky right-0 z-10 bg-background px-2 text-center">Actions{renderResizeHandle(column)}</TitanTableHead>;
+        return <TitanTableHead key={column.id} className="relative z-0 px-2"><Checkbox checked={allVisibleApprovableSelected} onCheckedChange={(checked) => toggleAllVisible(checked === true)} aria-label="Select all visible accounting-approvable invoices" />{renderResizeHandle(column)}</TitanTableHead>;
+      case "actions": return <TitanTableHead key={column.id} className="sticky right-0 z-10 bg-background px-2 text-right">Actions{renderResizeHandle(column)}</TitanTableHead>;
       default: return renderSortableHead(column);
     }
   };
@@ -979,7 +1024,7 @@ export default function InvoicesListPage() {
       case "total": return <TitanTableCell key={column.id} className="text-right">{formatCurrency(invoice.displayTotal ?? invoice.total)}</TitanTableCell>;
       case "paid": return <TitanTableCell key={column.id} className="text-right">{formatCurrency(invoice.displayPaid ?? invoice.amountPaid)}</TitanTableCell>;
       case "balance": return <TitanTableCell key={column.id} className="text-right font-semibold">{formatCurrency(invoice.displayRemaining ?? invoice.balanceDue ?? Number(invoice.total) - Number(invoice.amountPaid))}</TitanTableCell>;
-      case "actions": return <TitanTableCell key={column.id} className="sticky right-0 bg-background px-2" onClick={(event) => event.stopPropagation()}><TooltipProvider delayDuration={250}><div className="flex flex-wrap items-center justify-start gap-1"><InvoiceCustomerReleaseAction invoice={invoice} canRelease={Boolean(isAdminOrOwner)} compact />{renderInvoiceEmailButton(invoice)}<CloseJobOverrideAction target={invoice.orderId ? { orderId: invoice.orderId, orderNumber: invoice.orderNumber, jobName: invoice.jobName || invoice.orderName, purchaseOrderNumber: invoice.purchaseOrderNumber, customerName: invoice.companyName || invoice.customerName, invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, jobStatus: getOrderJobStatus(invoice) } : null} isAdminOrOwner={Boolean(isAdminOrOwner)} onOpen={setOverrideTarget} className="h-8 px-2" label="Close Job" />{canTakePaymentFromInvoiceList(invoice) ? <Tooltip><TooltipTrigger asChild><Button variant="outline" size="icon" className="h-8 w-8 text-base font-semibold" aria-label={`Take payment for invoice ${invoice.invoiceNumber}`} onClick={() => navigate(getInvoiceListTakePaymentPath(invoice.id))}>$</Button></TooltipTrigger><TooltipContent>Take Payment</TooltipContent></Tooltip> : null}<Tooltip><TooltipTrigger asChild><Button variant="outline" size="icon" className="h-8 w-8" asChild><Link to={`/invoices/${invoice.id}`} aria-label={`View invoice ${invoice.invoiceNumber}`}><Eye className="h-4 w-4" /></Link></Button></TooltipTrigger><TooltipContent>View Invoice</TooltipContent></Tooltip></div></TooltipProvider></TitanTableCell>;
+      case "actions": return <TitanTableCell key={column.id} className="sticky right-0 z-10 bg-background px-2" onClick={(event) => event.stopPropagation()}><TooltipProvider delayDuration={250}><div className="flex flex-wrap items-center justify-end gap-1"><InvoiceCustomerReleaseAction invoice={invoice} canRelease={Boolean(isAdminOrOwner)} compact />{renderInvoiceEmailButton(invoice)}<CloseJobOverrideAction target={invoice.orderId ? { orderId: invoice.orderId, orderNumber: invoice.orderNumber, jobName: invoice.jobName || invoice.orderName, purchaseOrderNumber: invoice.purchaseOrderNumber, customerName: invoice.companyName || invoice.customerName, invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, jobStatus: getOrderJobStatus(invoice) } : null} isAdminOrOwner={Boolean(isAdminOrOwner)} onOpen={setOverrideTarget} className="h-8 px-2" label="Close Job" />{canTakePaymentFromInvoiceList(invoice) ? <Tooltip><TooltipTrigger asChild><Button variant="outline" size="icon" className="h-8 w-8 text-base font-semibold" aria-label={`Take payment for invoice ${invoice.invoiceNumber}`} onClick={() => navigate(getInvoiceListTakePaymentPath(invoice.id))}>$</Button></TooltipTrigger><TooltipContent>Take Payment</TooltipContent></Tooltip> : null}<Tooltip><TooltipTrigger asChild><Button variant="outline" size="icon" className="h-8 w-8" asChild><Link to={`/invoices/${invoice.id}`} aria-label={`View invoice ${invoice.invoiceNumber}`}><Eye className="h-4 w-4" /></Link></Button></TooltipTrigger><TooltipContent>View Invoice</TooltipContent></Tooltip></div></TooltipProvider></TitanTableCell>;
       default: return null;
     }
   };
@@ -1165,18 +1210,30 @@ export default function InvoicesListPage() {
 
         {/* Invoices Table */}
         <TitanTableContainer>
-          <TitanTable style={{ width: tableWidth, tableLayout: "fixed" }}>
-            <colgroup>{visibleColumns.map((column) => <col key={column.id} style={{ width: column.width ?? 120 }} />)}</colgroup>
-            <TitanTableHeader>
-              <TitanTableRow>{visibleColumns.map(renderInvoiceHead)}</TitanTableRow>
-            </TitanTableHeader>
-            <TitanTableBody>
-              {isLoading && <TitanTableLoading colSpan={visibleColumns.length} message="Loading invoices..." />}
-              {!isLoading && filteredInvoices.length === 0 && <TitanTableEmpty colSpan={visibleColumns.length} icon={<FileText className="h-12 w-12" />} message="No invoices found" action={isAdminOrOwner ? <Button variant="outline" size="sm" asChild><Link to={ROUTES.orders.list}><Plus className="mr-2 h-4 w-4" />Create from Order</Link></Button> : undefined} />}
-              {!isLoading && filteredInvoices.map((invoice) => <TitanTableRow key={invoice.id} clickable onClick={() => navigate(invoiceDetailPath(invoice))}>{visibleColumns.map((column) => renderInvoiceCell(invoice, column))}</TitanTableRow>)}
-            </TitanTableBody>
-
-          </TitanTable>
+          <div ref={tableViewport} role="region" aria-label="Invoice table" tabIndex={0} className="overflow-x-auto" style={{ scrollPaddingRight: actionsWidth }}>
+            <TitanTable scrollInParent style={{ width: tableWidth, tableLayout: "fixed" }}>
+              <colgroup>
+                {dataColumns.map((column) => <col key={column.id} style={{ width: column.width ?? 120 }} />)}
+                {actionsColumn && <><col style={{ width: spareWidth }} /><col style={{ width: actionsWidth }} /></>}
+              </colgroup>
+              <TitanTableHeader>
+                <TitanTableRow>
+                  {dataColumns.map(renderInvoiceHead)}
+                  {actionsColumn && <><th aria-hidden="true" className="p-0" />{renderInvoiceHead(actionsColumn)}</>}
+                </TitanTableRow>
+              </TitanTableHeader>
+              <TitanTableBody>
+                {isLoading && <TitanTableLoading colSpan={columnCount} message="Loading invoices..." />}
+                {!isLoading && filteredInvoices.length === 0 && <TitanTableEmpty colSpan={columnCount} icon={<FileText className="h-12 w-12" />} message="No invoices found" action={isAdminOrOwner ? <Button variant="outline" size="sm" asChild><Link to={ROUTES.orders.list}><Plus className="mr-2 h-4 w-4" />Create from Order</Link></Button> : undefined} />}
+                {!isLoading && filteredInvoices.map((invoice) => (
+                  <TitanTableRow key={invoice.id} clickable onClick={() => navigate(invoiceDetailPath(invoice))}>
+                    {dataColumns.map((column) => renderInvoiceCell(invoice, column))}
+                    {actionsColumn && <><td aria-hidden="true" className="p-0" />{renderInvoiceCell(invoice, actionsColumn)}</>}
+                  </TitanTableRow>
+                ))}
+              </TitanTableBody>
+            </TitanTable>
+          </div>
         </TitanTableContainer>
 
         {renderPagination("bottom")}

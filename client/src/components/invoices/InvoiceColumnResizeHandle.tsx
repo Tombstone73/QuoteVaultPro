@@ -3,11 +3,13 @@ import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from "react
 type Props = {
   label: string;
   width: number;
+  edge?: "left" | "right";
   onPreview: (width: number) => void;
   onCommit: (width: number) => void;
 };
 
-export function InvoiceColumnResizeHandle({ label, width, onPreview, onCommit }: Props) {
+export function InvoiceColumnResizeHandle({ label, width, edge = "right", onPreview, onCommit }: Props) {
+  const direction = edge === "left" ? -1 : 1;
   const cleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => () => cleanupRef.current?.(), []);
 
@@ -22,7 +24,7 @@ export function InvoiceColumnResizeHandle({ label, width, onPreview, onCommit }:
     const previousUserSelect = document.body.style.userSelect;
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
-    const widthAt = (clientX: number) => width + clientX - startX;
+    const widthAt = (clientX: number) => width + direction * (clientX - startX);
     const move = (moveEvent: PointerEvent) => {
       if (moveEvent.pointerId === pointerId) onPreview(widthAt(moveEvent.clientX));
     };
@@ -56,14 +58,14 @@ export function InvoiceColumnResizeHandle({ label, width, onPreview, onCommit }:
       aria-orientation="vertical"
       aria-label={`Resize ${label} column`}
       tabIndex={0}
-      className="absolute inset-y-0 right-0 z-20 w-2 cursor-col-resize touch-none border-r border-transparent hover:border-primary focus-visible:border-primary focus-visible:outline-none"
+      className={`absolute inset-y-0 z-20 cursor-col-resize touch-none border-transparent hover:border-primary focus-visible:border-primary focus-visible:outline-none ${edge === "left" ? "left-0 w-2.5 border-l" : "right-0 w-2 border-r"}`}
       onPointerDown={startResize}
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
         event.preventDefault();
         event.stopPropagation();
-        onCommit(width + (event.key === "ArrowRight" ? 10 : -10));
+        onCommit(width + direction * (event.key === "ArrowRight" ? 10 : -10));
       }}
     />
   );

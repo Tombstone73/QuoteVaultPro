@@ -8,7 +8,7 @@ function pointer(type: string, clientX: number) {
   return event;
 }
 
-test("drag previews width, persists on release, and never activates the header sort", () => {
+test.each([["right", 1], ["left", -1]] as const)("%s edge drag previews and commits without activating sort", (edge, direction) => {
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   const host = document.createElement("div");
   document.body.appendChild(host);
@@ -18,20 +18,20 @@ test("drag previews width, persists on release, and never activates the header s
   const commit = jest.fn();
   act(() => root.render(
     <div onClick={sort}>
-      <InvoiceColumnResizeHandle label="Customer" width={220} onPreview={preview} onCommit={commit} />
+      <InvoiceColumnResizeHandle label="Customer" width={220} edge={edge} onPreview={preview} onCommit={commit} />
     </div>,
   ));
   const handle = host.querySelector('[role="separator"]') as HTMLElement;
 
   act(() => {
     handle.dispatchEvent(pointer("pointerdown", 100));
-    window.dispatchEvent(pointer("pointermove", 125));
+    window.dispatchEvent(pointer("pointermove", 100 + 25 * direction));
   });
   expect(preview).toHaveBeenLastCalledWith(245);
   expect(commit).not.toHaveBeenCalled();
 
   act(() => {
-    window.dispatchEvent(pointer("pointerup", 130));
+    window.dispatchEvent(pointer("pointerup", 100 + 30 * direction));
     handle.click();
   });
   expect(commit).toHaveBeenLastCalledWith(250);
@@ -41,7 +41,7 @@ test("drag previews width, persists on release, and never activates the header s
   host.remove();
 });
 
-test("keyboard resizing commits without sorting", () => {
+test.each([["right", "ArrowRight"], ["left", "ArrowLeft"]] as const)("%s edge keyboard resizing commits without sorting", (edge, key) => {
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   const host = document.createElement("div");
   document.body.appendChild(host);
@@ -50,11 +50,11 @@ test("keyboard resizing commits without sorting", () => {
   const commit = jest.fn();
   act(() => root.render(
     <div onKeyDown={sort}>
-      <InvoiceColumnResizeHandle label="Customer" width={220} onPreview={() => {}} onCommit={commit} />
+      <InvoiceColumnResizeHandle label="Customer" width={220} edge={edge} onPreview={() => {}} onCommit={commit} />
     </div>,
   ));
   const handle = host.querySelector('[role="separator"]') as HTMLElement;
-  act(() => handle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
+  act(() => handle.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })));
   expect(commit).toHaveBeenCalledWith(230);
   expect(sort).not.toHaveBeenCalled();
   act(() => root.unmount());
