@@ -10,14 +10,45 @@ import {
 } from "./contours";
 type Row = { shape: Shape; points: Point[]; width: number; height: number };
 function row(shape: Shape, swap: boolean): Row {
+  // Thin only the pitch proposal on long curved ears. Keep every straight
+  // vertex. render() validates candidates with the complete collision mesh.
+  let vertices = shape.polygon;
+  if (
+    vertices.length > 200 &&
+    [2, 6].includes(shape.page.cubics?.length ?? 0)
+  ) {
+    const ends = new Set(
+      shape.page.lines.flatMap(([, x, y, u, v]) =>
+        [
+          [x, y],
+          [u, v],
+        ].map(([a, b]) => {
+          const { width: w, height: h } = shape.page;
+          const pair =
+            shape.angle === 0
+              ? [a, b]
+              : shape.angle === 90
+                ? [h - b, a]
+                : shape.angle === 180
+                  ? [w - a, h - b]
+                  : [b, w - a];
+          return pair.map(rounded).join();
+        }),
+      ),
+    );
+    const stride = Math.ceil(vertices.length / 32);
+    vertices = vertices.filter(
+      (p, i) => i % stride === 0 || ends.has(p.join()),
+    );
+  }
   return swap
     ? {
         shape,
-        points: shape.polygon.map(([x, y]) => [y, x]),
+        points: vertices.map(([x, y]) => [y, x]),
         width: shape.h,
         height: shape.w,
       }
-    : { shape, points: shape.polygon, width: shape.w, height: shape.h };
+    : { shape, points: vertices, width: shape.w, height: shape.h };
 }
 // Upper boundary of the translational obstacle at a fixed horizontal offset.
 // The maximum of two linear spans occurs at a vertex or strip boundary.

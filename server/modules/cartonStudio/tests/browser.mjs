@@ -1,3 +1,4 @@
+import { checkFolders } from "./folders.browser.mjs";
 import { checkTrays } from "./tray.browser.mjs";
 import { checkBlank } from "../../../../shared/cartonStudio/tests/centerJoint/verify.mjs";
 import { serialize } from "../../../../shared/cartonStudio/exporters.ts";
@@ -73,7 +74,9 @@ try {
         !scripts.some(
           (code) =>
             code.includes("tray-0300/1.0.0") ||
-            code.includes("No bounded exterior."),
+            code.includes("No bounded exterior.") ||
+            code.includes("Double-cover wrap") ||
+            code.includes("Provisional 04-series fit"),
         ),
       );
       console.log("isolated order route", scripts.length, "scripts");
@@ -407,6 +410,8 @@ try {
       assert.equal(await input("Height").inputValue(), "8.5");
       await button("Compare").waitFor();
       await shot("order-import");
+      await page.goto(origin + "/carton-studio");
+      await checkFolders({ page, dir, shot, click, input, button });
       assert.deepEqual(errors, []);
     } catch (e) {
       console.error(

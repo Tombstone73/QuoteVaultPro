@@ -3,6 +3,7 @@ import {
   rounded,
   slottedStyles,
   isJoint,
+  isFolder,
   type SlottedStructure,
   type JointStructure,
   type Design,
@@ -71,6 +72,7 @@ export function jointBlank(d: Design) {
 }
 export function dimensions(d: Design): SlottedStructure {
   if (
+    isFolder(d.style) ||
     d.style === "0300" ||
     isJoint(d.style) ||
     d.tab === undefined ||

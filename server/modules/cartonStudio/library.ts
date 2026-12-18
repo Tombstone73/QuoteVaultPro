@@ -2,6 +2,8 @@ import { sql, type SQL } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import {
   designSchema,
+  folderStyles,
+  folderCodes,
   sameStructure,
   type Design,
   type Row,
@@ -12,6 +14,14 @@ const engine = () => import("@shared/cartonStudio/nesting");
 import { one, rows, fail, type Context } from "./context";
 import { reviewedProfile } from "./integrations";
 
+const folderKeywords = JSON.stringify(
+  Object.fromEntries(
+    folderCodes.map((code) => {
+      const style = folderStyles[code];
+      return [code, ["FEFCO", code, style.family, style.name].join(" ")];
+    }),
+  ),
+);
 export type Filter = {
   minimum?: boolean;
   limit?: number;
@@ -76,7 +86,7 @@ function query(
     .filter(Boolean)
     .slice(0, 10)) {
     conditions.push(
-      sql`concat_ws(' ',${number},p->>'name',p->>'job',p->>'customer',p->>'style',case p->>'style' when '0300' then 'Trays FEFCO 0300 Base and lid' when 'CJ-D' then 'Center Joint with dust flaps' when 'CJ-N' then 'Center Joint without dust flaps' end,p->>'tags',p->>'description',p#>>'{material,name}',p#>>'{material,sku}',p->>'length',p->>'width',p->>'height') ilike ${"%" + part + "%"}`,
+      sql`concat_ws(' ',${number},p->>'name',p->>'job',p->>'customer',p->>'style',case p->>'style' when '0300' then 'Trays FEFCO 0300 Base and lid' when 'CJ-D' then 'Center Joint with dust flaps' when 'CJ-N' then 'Center Joint without dust flaps' else ${folderKeywords}::jsonb->>(p->>'style') end,p->>'tags',p->>'description',p#>>'{material,name}',p#>>'{material,sku}',p->>'length',p->>'width',p->>'height') ilike ${"%" + part + "%"}`,
     );
   }
   return sql`select d.id,${number} as number,d.archived,d.created_at as "createdAt",coalesce(nullif(trim(concat_ws(' ',a.first_name,a.last_name)),''),a.email,a.id) as "createdBy",

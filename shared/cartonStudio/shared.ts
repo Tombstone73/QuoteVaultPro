@@ -31,7 +31,58 @@ export const jointStyles = {
 export const trayStyles = {
   "0300": { name: "Base and lid", caption: "Two-piece telescoping tray" },
 } as const;
-export const styles = { ...slottedStyles, ...jointStyles, ...trayStyles };
+export const folderStyles = {
+  "0400": {
+    name: "Book wrap",
+    caption: "Continuous wrap with a full underlap for books and binders",
+    family: "Wraparound Folders",
+  },
+  "0401": {
+    name: "One-piece folder",
+    caption: "Short end returns and meeting covers for flat prints",
+    family: "Wraparound Folders",
+  },
+  "0402": {
+    name: "Full inner folder",
+    caption: "Two layers of meeting flaps protect the top of a print stack",
+    family: "Wraparound Folders",
+  },
+  "0403": {
+    name: "Air-cell book wrap",
+    caption: "Hollow end buffers protect book spines and corners",
+    family: "Wraparound Folders",
+  },
+  "0407": {
+    name: "Double-cover wrap",
+    caption: "Overlapping full covers for mounted graphics",
+    family: "Wraparound Folders",
+  },
+  "0409": {
+    name: "Five-panel folder",
+    caption: "Full side overlap and slotted ends for rails and narrow signs",
+    family: "Wraparound Folders",
+  },
+  "0426": {
+    name: "Front rollover mailer",
+    caption: "Three floor locks and a tuck lid for literature kits",
+    family: "1 Piece Rollover",
+  },
+  "0427": {
+    name: "Roll-end locking mailer",
+    caption: "Twin rollover walls and locking ears for sample kits",
+    family: "Locking Tab Mailers",
+  },
+} as const;
+export type FolderStyle = keyof typeof folderStyles;
+export const isFolder = (code: string): code is FolderStyle =>
+  Object.hasOwn(folderStyles, code);
+export const folderCodes = Object.keys(folderStyles) as FolderStyle[];
+export const styles = {
+  ...slottedStyles,
+  ...jointStyles,
+  ...trayStyles,
+  ...folderStyles,
+};
 export type JointStyle = keyof typeof jointStyles;
 export const isJoint = (style: Style): style is JointStyle =>
   style === "CJ-D" || style === "CJ-N";
@@ -44,6 +95,7 @@ export const styleSchema = z.enum([
   "CJ-D",
   "CJ-N",
   "0300",
+  ...folderCodes,
 ]);
 export type Style = keyof typeof styles;
 export type Unit = "in" | "mm";
@@ -134,6 +186,32 @@ export type TrayProfile = z.infer<typeof trayProfileSchema>;
 export const trayProfile = (material: Material): TrayProfile => ({
   ...(material.tray0300 ?? titanSample),
 });
+// Folders use a one-bend score allowance plus explicit extra board layers.
+const folderStock = z.strictObject({
+  bend: allowance,
+  rise: allowance,
+  relief: distance.max(5),
+  play: distance.max(1),
+});
+const folderSchema = folderStock.extend({
+  returnDepth: distance.optional(),
+  cell: distance.optional(),
+  lockWidth: distance.optional(),
+  seam: allowance.optional(),
+});
+export type FolderProfile = z.infer<typeof folderSchema>;
+export function folderProfile(
+  board: Pick<Material, "caliper" | "panel" | "slot" | "body" | "folderStock">,
+): FolderProfile {
+  return {
+    ...(board.folderStock ?? {
+      bend: board.panel,
+      rise: rounded(board.body / 2),
+      relief: board.slot,
+      play: rounded(Math.max(board.caliper * 0.15, 0.01)),
+    }),
+  };
+}
 export const materialSchema = z.strictObject({
   id: z.string().uuid(),
   name,
@@ -148,6 +226,7 @@ export const materialSchema = z.strictObject({
   active: z.boolean(),
   jointProfiles: profiles.optional(),
   tray0300: trayProfileSchema.optional(),
+  folderStock: folderStock.optional(),
   inventoryId: z.string().min(1).max(160).nullable().optional(),
   costWarning: z.string().max(500).optional(),
   calibration: z.enum(["Provisional", "Prototype", "Verified"]),
@@ -199,6 +278,7 @@ export const designSchema = z
     style: styleSchema,
     centerJoint: profileSchema.optional(),
     tray: traySchema.optional(),
+    folder: folderSchema.optional(),
     material: materialSchema,
     machine: machineSchema,
     length: distance,
@@ -226,6 +306,23 @@ export const designSchema = z
     )
       return false;
     const slotted = [d.tab, d.flap, d.panel, d.body, d.slot];
+    if (isFolder(d.style)) {
+      const p = d.folder;
+      return (
+        !!p &&
+        !d.tray &&
+        !d.centerJoint &&
+        slotted.every((v) => v === undefined) &&
+        (p.cell === undefined || d.style === "0403") &&
+        (p.lockWidth === undefined ||
+          d.style === "0426" ||
+          d.style === "0427") &&
+        (p.returnDepth === undefined ||
+          ["0400", "0401", "0407"].includes(d.style)) &&
+        (p.seam === undefined || ["0401", "0402", "0403"].includes(d.style))
+      );
+    }
+    if (d.folder) return false;
     if (d.style === "0300")
       return (
         !!d.tray &&
@@ -257,11 +354,13 @@ function stockValues(material: Material, style: Style) {
   return {
     material,
     caliper,
-    ...(style === "0300"
-      ? {}
-      : isJoint(style)
-        ? { centerJoint: jointProfile(style, material) }
-        : { panel, body, slot }),
+    ...(isFolder(style)
+      ? { folder: folderProfile(material) }
+      : style === "0300"
+        ? {}
+        : isJoint(style)
+          ? { centerJoint: jointProfile(style, material) }
+          : { panel, body, slot }),
     sheetWidth,
     sheetHeight,
     cost,
@@ -293,28 +392,32 @@ export function newDesign(
     stage: "Draft",
     tested: false,
     approved: false,
-    ...(style === "0300"
-      ? {
-          length: 24,
-          width: 18,
-          height: 3,
-          tray: {
-            lidHeight: null,
-            profile: trayProfile(material),
-            gap: 0.125,
-            planning: "Auto" as const,
-          },
-        }
-      : isJoint(style)
-        ? style === "CJ-D"
-          ? { length: 20, width: 18.5, height: 1 }
-          : { length: 8.5, width: 6.25, height: 2.25 }
-        : { length: 36.25, width: 8.25, height: 8.5, tab: 1.25, flap: null }),
+    ...(isFolder(style)
+      ? style === "0409"
+        ? { length: 36, width: 4, height: 2 }
+        : { length: 12, width: 9, height: 2 }
+      : style === "0300"
+        ? {
+            length: 24,
+            width: 18,
+            height: 3,
+            tray: {
+              lidHeight: null,
+              profile: trayProfile(material),
+              gap: 0.125,
+              planning: "Auto" as const,
+            },
+          }
+        : isJoint(style)
+          ? style === "CJ-D"
+            ? { length: 20, width: 18.5, height: 1 }
+            : { length: 8.5, width: 6.25, height: 2.25 }
+          : { length: 36.25, width: 8.25, height: 8.5, tab: 1.25, flap: null }),
     ...stockValues(material, style),
     machine: settings.machine,
     margin: settings.machine.margin,
-    quantity: style === "0300" || isJoint(style) ? 1 : 9100,
-    pieces: style === "0300" || isJoint(style) ? 1 : 100,
+    quantity: style === "0300" || isJoint(style) || isFolder(style) ? 1 : 9100,
+    pieces: style === "0300" || isJoint(style) || isFolder(style) ? 1 : 100,
     commonLine: style !== "0300",
   };
 }
@@ -392,6 +495,7 @@ export function structural(d: Design) {
     d.clearance,
     d.optimization?.strategy,
     d.optimization?.deep,
+    d.folder && (folderSchema.safeParse(d.folder).data ?? d.folder),
     d.tray && (traySchema.safeParse(d.tray).data ?? d.tray),
     d.centerJoint && {
       ...(profileSchema.safeParse(d.centerJoint).data ?? d.centerJoint),
@@ -458,13 +562,34 @@ export type JointStructure = {
   endReturn: number;
   dustReach: number;
 };
+export type FolderStructure = {
+  floorX: number;
+  floorY: number;
+  wall: number;
+  outerWall: number;
+  cover: number;
+  endReturn: number;
+  cell: number;
+  bridge: number;
+  lockWidth: number;
+  lockDepth: number;
+  slotDepth: number;
+  locks: number;
+  dust: number;
+  tuck: number;
+  netArea: number;
+};
 export type Snapshot = {
   schemaVersion: 1;
-  category: "Standard Boxes" | "Center Joint" | "Trays";
+  category:
+    | "Standard Boxes"
+    | "Center Joint"
+    | "Trays"
+    | (typeof folderStyles)[FolderStyle]["family"];
   components?: { base: TrayPart; lid: TrayPart };
   plan?: TrayPlan;
   lidSheet?: Page;
-  fefco?: keyof typeof slottedStyles | "0300";
+  fefco?: keyof typeof slottedStyles | "0300" | FolderStyle;
   units: "in";
   engineVersion: string;
   design: Design;
@@ -481,7 +606,10 @@ export type Snapshot = {
     mixedAxes?: boolean;
   };
   structure:
-    SlottedStructure | JointStructure | { baseWall: number; lidWall: number };
+    | SlottedStructure
+    | JointStructure
+    | FolderStructure
+    | { baseWall: number; lidWall: number };
   warning: string;
 };
 export type Row = {

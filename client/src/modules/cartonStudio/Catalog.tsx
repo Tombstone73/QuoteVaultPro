@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ArrowLeft, ArrowRight, ChevronRight, Pin, Undo2 } from "lucide-react";
 import {
-  slottedStyles,
+  slottedStyles, folderCodes, folderStyles,
   isJoint,
   jointStyles,
   styles,
@@ -13,6 +13,9 @@ import "./catalog.css";
 
 type Item = { title: string; art: Illustration; style?: Style };
 type Family = { name: string; items: Item[] };
+function folderFamily(name:(typeof folderStyles)[keyof typeof folderStyles]["family"]):Family{
+ return {name,items:folderCodes.filter(code=>folderStyles[code].family===name).map(style=>({title:folderStyles[style].name,art:style,style}))};
+}
 const families: Family[] = [
   {
     name: "Standard Boxes",
@@ -28,20 +31,9 @@ const families: Family[] = [
       (style) => ({ title: styles[style].name, art: style, style }),
     ),
   },
-  {
-    name: "1 Piece Rollover",
-    items: [
-      { title: "Rollover sides", art: "roll" },
-      { title: "Hinged rollover", art: "hinged" },
-    ],
-  },
-  {
-    name: "Locking Tab Mailers",
-    items: [
-      { title: "Side locking tabs", art: "tabs" },
-      { title: "Front locking tab", art: "front" },
-    ],
-  },
+  folderFamily("Wraparound Folders"),
+  folderFamily("1 Piece Rollover"),
+  folderFamily("Locking Tab Mailers"),
   {
     name: "Inserts",
     items: [
@@ -194,7 +186,7 @@ export default function Catalog({ onSelect, onResume, quick }: CatalogProps) {
         </div>
         {family && !previewOnly && (
           <p>
-            {family.name === "Center Joint"
+            {family.items.some(item=>item.style && item.style in folderStyles) ? "Provisional fold allowances. Trial fold on your chosen board before production." : family.name === "Center Joint"
               ? "Enter usable inside dimensions. Trial the folds on your stock before production."
               : "Based on Titan’s prototype rules. Verify the fit on your board before production."}
           </p>

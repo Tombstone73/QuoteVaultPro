@@ -243,7 +243,7 @@ test("No eager geometry or search in order, registry or designer imports", async
     if (!entry.endsWith("Designer.tsx"))
       assert.ok(
         !inputs.some((f) =>
-          /\/(nesting|baseline|geometry|trayPlan|curves|centerJoint|exporters|tray0300|library|integrations)\.ts/.test(
+          /\/(nesting|baseline|geometry|trayPlan|curves|centerJoint|exporters|tray0300|library|integrations|folders\/(generate|panels))\.ts/.test(
             f,
           ),
         ),

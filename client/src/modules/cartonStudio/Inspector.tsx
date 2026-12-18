@@ -13,6 +13,9 @@ import {
   isJoint,
   jointStyles,
   slottedStyles,
+  isFolder,
+  folderStyles,
+  folderProfile,
   trayStyles,
   jointProfile,
   type Design,
@@ -22,6 +25,7 @@ import {
   type Unit,
 } from "@shared/cartonStudio/shared";
 import { largestEdgeStrip } from "@shared/cartonStudio/measures";
+import { FolderFields } from "./FolderFields";
 import { PackageArt } from "./PackageArt";
 
 import { TrayAllowances, TrayHeights, TrayPlanning } from "./TrayFields";
@@ -153,6 +157,7 @@ export function Inspector({
     current &&
     JSON.stringify(materialSchema.parse(current)) ===
       JSON.stringify(materialSchema.parse(stock));
+  const folder = d.folder;
   const joint = d.centerJoint;
   const tray = d.tray;
   const change = (tray: NonNullable<Design["tray"]>) => patch({ tray });
@@ -162,7 +167,9 @@ export function Inspector({
         (k) => stock[k] !== d[k],
       );
   const ratio =
-    d.style === "0300" || isJoint(d.style) ? 0 : slottedStyles[d.style].ratio;
+    d.style === "0300" || isFolder(d.style) || isJoint(d.style)
+      ? 0
+      : slottedStyles[d.style].ratio;
   const flap = d.flap ?? ratio * d.width;
   const lidStrip =
     d.preserveRemnant && snapshot?.lidSheet
@@ -198,20 +205,31 @@ export function Inspector({
                 aria-label="Box style"
                 value={d.style}
                 onChange={(e) =>
-                  isJoint(e.target.value as Style)
+                  isFolder(e.target.value)
                     ? patch({
-                        style: e.target.value as Style,
-                        centerJoint: jointProfile(
-                          e.target.value as keyof typeof jointStyles,
-                          stock,
-                          d.caliper,
-                        ),
+                        style: e.target.value,
+                        folder: folderProfile(stock),
                       })
-                    : patch({ style: e.target.value as Style, flap: null })
+                    : isJoint(e.target.value as Style)
+                      ? patch({
+                          style: e.target.value as Style,
+                          centerJoint: jointProfile(
+                            e.target.value as keyof typeof jointStyles,
+                            stock,
+                            d.caliper,
+                          ),
+                        })
+                      : patch({ style: e.target.value as Style, flap: null })
                 }
               >
                 {Object.keys(
-                  tray ? trayStyles : joint ? jointStyles : slottedStyles,
+                  folder
+                    ? folderStyles
+                    : tray
+                      ? trayStyles
+                      : joint
+                        ? jointStyles
+                        : slottedStyles,
                 ).map((code) => (
                   <option key={code} value={code}>
                     {joint ? styles[code as Style].name : "FEFCO " + code}
@@ -223,7 +241,9 @@ export function Inspector({
           </div>
           <div>
             <h3>
-              {tray || joint ? "Usable inside dimensions" : "Inside dimensions"}{" "}
+              {tray || joint || folder
+                ? "Usable inside dimensions"
+                : "Inside dimensions"}{" "}
               · {unit}
             </h3>
             <div className="cad-row cad-three">
@@ -232,7 +252,12 @@ export function Inspector({
               {number("height", tray ? "Base height" : "Height")}
             </div>
           </div>
-          {tray ? (
+          {folder ? (
+            <p className="cad-caution">
+              Provisional fit · Trial fold and measure the tightest inside
+              clearance.
+            </p>
+          ) : tray ? (
             <TrayHeights
               {...{ tray, unit, change }}
               height={d.height}
@@ -297,14 +322,17 @@ export function Inspector({
               }
             >
               {size(d.caliper)} caliper ·{" "}
-              {tray
-                ? "Provisional 0300 · Trial fold both parts"
-                : joint
-                  ? joint.calibration
-                  : overridden
-                    ? "Custom settings"
-                    : stock.calibration}
+              {folder
+                ? "04 series · Trial stock"
+                : tray
+                  ? "Provisional 0300 · Trial fold both parts"
+                  : joint
+                    ? joint.calibration
+                    : overridden
+                      ? "Custom settings"
+                      : stock.calibration}
               {!tray &&
+                !folder &&
                 !joint &&
                 (stock.calibration === "Provisional" || overridden) &&
                 " · Verify before cutting"}
@@ -327,7 +355,25 @@ export function Inspector({
           icon={<SlidersHorizontal size={16} />}
           title="Advanced settings"
         >
-          {tray ? (
+          {folder ? (
+            <>
+              <h3>
+                FEFCO {d.style} · {unit}
+              </h3>
+              {number("caliper", "Actual caliper")}
+              <FolderFields
+                key={d.style + stock.id + unit}
+                design={d}
+                unit={unit}
+                structure={
+                  snapshot && "floorX" in snapshot.structure
+                    ? snapshot.structure
+                    : undefined
+                }
+                change={(folder) => patch({ folder })}
+              />
+            </>
+          ) : tray ? (
             <>
               <h3>FEFCO 0300 · {unit}</h3>
               <TrayAllowances

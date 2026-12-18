@@ -9,6 +9,9 @@ import {
 } from "./geometry";
 import {
   rounded,
+  isFolder,
+  folderStyles,
+  type Cubic,
   isJoint,
   type Design,
   type Snapshot,
@@ -16,6 +19,7 @@ import {
   type Line,
 } from "./shared";
 
+import { folderBlank } from "./folders/generate";
 import { planTrays, priceTrays } from "./trayPlan";
 export interface Layout {
   sheet: Page | null;
@@ -53,7 +57,8 @@ export const grid: Nester = (blank, d) => {
     };
   const left = d.preserveRemnant ? margin : (X - nx * w - (nx - 1) * gap) / 2;
   const bottom = d.preserveRemnant ? margin : (Y - ny * h - (ny - 1) * gap) / 2;
-  const lines: Line[] = [];
+  const lines: Line[] = [],
+    cubics: Cubic[] = [];
   for (let i = 0; i < nx; i++)
     for (let j = 0; j < ny; j++) {
       const ox = left + i * (w + gap),
@@ -64,44 +69,69 @@ export const grid: Nester = (blank, d) => {
           : [rounded(ox + x), rounded(oy + y)];
       for (const [op, x, y, u, v] of blank.lines)
         lines.push([op, ...place(x, y), ...place(u, v)]);
+      for (const [op, x, y, a, b, c, e, u, v] of blank.cubics ?? [])
+        cubics.push([
+          op,
+          ...place(x, y),
+          ...place(a, b),
+          ...place(c, e),
+          ...place(u, v),
+        ]);
     }
   return {
     count,
     rotated,
-    sheet: { width: X, height: Y, lines: consolidate(lines) },
+    sheet: {
+      width: X,
+      height: Y,
+      lines: consolidate(lines),
+      ...(cubics.length ? { cubics } : {}),
+    },
     warning: "",
   };
 };
 export function manufacture(input: Design, nest: Nester = grid): Snapshot {
   const design = validate(input);
   if (design.style === "0300") return planTrays(design);
-  const { raw, structure } = isJoint(design.style)
-    ? jointBlank(design)
-    : (() => {
-        const structure = dimensions(design);
-        return { raw: slotted(design, structure), structure };
-      })();
+  const { raw, structure } = isFolder(design.style)
+    ? folderBlank(design)
+    : isJoint(design.style)
+      ? jointBlank(design)
+      : (() => {
+          const structure = dimensions(design);
+          return { raw: slotted(design, structure), structure };
+        })();
   const { sheet, count, rotated, warning } = nest(raw, design);
   const cartons = Math.ceil(design.quantity / design.pieces),
     sheets = count ? Math.ceil(cartons / count) : 0,
     total = rounded(sheets * design.cost);
   return {
     schemaVersion: 1,
-    ...(isJoint(design.style)
-      ? { category: "Center Joint" as const }
-      : { category: "Standard Boxes" as const, fefco: design.style }),
+    ...(isFolder(design.style)
+      ? { category: folderStyles[design.style].family, fefco: design.style }
+      : isJoint(design.style)
+        ? { category: "Center Joint" as const }
+        : { category: "Standard Boxes" as const, fefco: design.style }),
     units: "in",
-    engineVersion: isJoint(design.style) ? "center-joint/1.0.0" : engineVersion,
+    engineVersion: isFolder(design.style)
+      ? "folders/1.0.0"
+      : isJoint(design.style)
+        ? "center-joint/1.0.0"
+        : engineVersion,
     design,
     structure,
     blank: {
       width: raw.width,
       height: raw.height,
       lines: consolidate(raw.lines),
+      ...(raw.cubics?.length ? { cubics: raw.cubics } : {}),
     },
     sheet,
     warning: [
       warning,
+      design.folder
+        ? "Provisional 04-series fit. Trial fold this board and check the usable inside size and closure."
+        : "",
       design.centerJoint?.calibration === "Provisional"
         ? "Provisional folded allowances. Check the tightest corners, height under returns and center seam on this board."
         : "",

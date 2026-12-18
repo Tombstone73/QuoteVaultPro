@@ -4,7 +4,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import request from "supertest";
 import { fixture } from "./fixture.mjs";
-import { newDesign, defaults } from "../../../../shared/cartonStudio/shared.ts";
+import {
+  newDesign,
+  defaults,
+  folderCodes,
+} from "../../../../shared/cartonStudio/shared.ts";
 import { readFile } from "node:fs/promises";
 import { manufacture } from "../../../../shared/cartonStudio/nesting.ts";
 
@@ -420,4 +424,33 @@ test("native Carton Studio migration, HTTP and staff registry", async (t) => {
   assert.deepEqual(importedOptimized.snapshot.sheet, layout.snapshot.sheet);
   previous.snapshot.sheet.lines[0][2] += 0.1;
   await call("import", "post", previous.snapshot, 422);
+  for (const style of folderCodes) {
+    const d = newDesign(style, boards[0], defaults);
+    const calc = await registry.read("cartonStudio.calculate", actor, {
+      design: d,
+    });
+    assert.ok(calc.structure.netArea > 0);
+    const first = await call("designs", "post", { design: d });
+    assert.deepEqual(first.snapshot, manufacture(d));
+    await call("designs/" + first.id, "put", {
+      revision: 1,
+      design: { ...d, length: d.length + 1 },
+    });
+    const old = await call("designs/" + first.id + "/history/1");
+    assert.deepEqual(first.snapshot, old.snapshot);
+    assert.deepEqual(
+      (await call("import", "post", old.snapshot)).snapshot.blank,
+      old.snapshot.blank,
+    );
+    assert.ok(
+      (await call("designs?style=" + style)).items.some(
+        (item) => item.id === first.id,
+      ),
+    );
+  }
+  assert.ok(
+    (await call("designs?q=air-cell")).items.some(
+      (item) => item.design.style === "0403",
+    ),
+  );
 });

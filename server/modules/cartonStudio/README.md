@@ -4,6 +4,8 @@ Carton Studio runs at `/carton-studio`. Organizations start enabled. An owner or
 
 See [Sheet optimization](NESTING.md) for contour safety, strategies, limits, benchmarks and the dependency review.
 
+See [Folders and locking mailers](FOLDERS.md) for the 04-series catalog, provisional layer model, shop checks and regression tests.
+
 ## Boundaries
 
 - `shared/cartonStudio` owns the strict portable schemas, geometry, nesting, costing, manufacturing serializers and frozen files. These packages need no ERP, React, database or server runtime. Keep existing fixture bytes intact.

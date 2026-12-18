@@ -18,6 +18,7 @@ import {
   display,
   inches,
   materialSchema,
+  folderProfile,
   jointStyles,
   jointProfile,
   type JointStyle,
@@ -30,6 +31,7 @@ import { Failure, Modal, messageOf } from "./controls";
 
 import { TrayAllowances } from "./TrayFields";
 import { titanSample } from "@shared/cartonStudio/reference";
+import { FoldAllowances } from "./FolderFields";
 import { JointFields } from "./JointFields";
 const fields = {
   caliper: "Actual caliper",
@@ -58,6 +60,7 @@ function MaterialEditor({
   readOnly: boolean;
 }) {
   const [error, setError] = useState("");
+  const [folderStock, setFolderStock] = useState(initial?.folderStock);
   const [tray0300, setTray] = useState(initial?.tray0300);
   const [profiles, setProfiles] = useState<Material["jointProfiles"]>(
     initial?.jointProfiles,
@@ -112,7 +115,7 @@ function MaterialEditor({
   }
   const submit = handleSubmit(async (data) => {
     try {
-      const next = { ...data, tray0300, jointProfiles: profiles };
+      const next = { ...data, folderStock, tray0300, jointProfiles: profiles };
       if (
         profiles &&
         (!initial?.id ||
@@ -302,6 +305,40 @@ function MaterialEditor({
               unit={unit}
               change={setTray}
             />
+          </details>
+          <details className="ui-all tray-profile">
+            <summary>04 series · Folders and mailers · {unit}</summary>
+            <label className="ui-check">
+              <input
+                type="checkbox"
+                checked={!!folderStock}
+                onChange={(e) =>
+                  setFolderStock(
+                    e.target.checked
+                      ? folderProfile({
+                          panel: inches(watch("panel") || 0, unit),
+                          body: inches(watch("body") || 0, unit),
+                          slot: inches(watch("slot") || 0, unit),
+                          caliper: inches(watch("caliper") || 0, unit),
+                        })
+                      : undefined,
+                  )
+                }
+              />
+              Override board defaults for folders
+            </label>
+            {folderStock ? (
+              <FoldAllowances
+                profile={folderStock}
+                unit={unit}
+                change={setFolderStock}
+              />
+            ) : (
+              <p>
+                Uses panel allowance, half the body allowance, slot width and
+                caliper-based fit clearance.
+              </p>
+            )}
           </details>
           <h3>Center Joint allowances · {unit}</h3>
           {(Object.keys(jointStyles) as JointStyle[]).map((style) => {

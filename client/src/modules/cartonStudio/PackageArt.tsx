@@ -1,6 +1,9 @@
+import { isFolder, type FolderStyle } from "@shared/cartonStudio/shared";
+import { FolderArt } from "./FolderArt";
 import { useId } from "react";
 
 export type Illustration =
+  | FolderStyle
   | "roll"
   | "hinged"
   | "tabs"
@@ -55,7 +58,9 @@ export function PackageArt({ kind }: { kind: Illustration }) {
           <stop offset="1" stopColor="#d7a264" />
         </linearGradient>
       </defs>
-      {kind === "CJ-D" || kind === "CJ-N" ? (
+      {isFolder(kind) ? (
+        <FolderArt code={kind} kraft={kraft} light={light} />
+      ) : kind === "CJ-D" || kind === "CJ-N" ? (
         <g>
           {/* End returns fold beneath the two opposing covers. */}
           <path fill={kraft} d="M18 67L125 94L182 61L75 34Z" />

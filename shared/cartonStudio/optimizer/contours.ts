@@ -108,7 +108,13 @@ export function exterior(page: Page) {
     graph.set(near.join(), list);
     if (list.length === 1) leaves.push(near.join());
   }
-  const start = graph.values().next().value?.[0];
+  // Start at a global extreme so a floor lock cannot become the outline.
+  const start = Array.from(graph.values())
+    .flat()
+    .reduce<Point | undefined>(
+      (min, p) => (!min || p[0] < min[0] ? p : min),
+      undefined,
+    );
   if (!start || graph.size > 900) throw Error("No bounded exterior.");
   const polygon: Point[] = [];
   let p: Point = start,
@@ -122,7 +128,29 @@ export function exterior(page: Page) {
     prev = p.join();
     p = next;
   } while (p.join() !== start.join());
-  if (polygon.length !== graph.size) throw Error("Disconnected outline.");
+  // Interior punch loops occupy no nestable space. Keep all their cuts,
+  // but require them to close, lie strictly inside and avoid every crease.
+  if (polygon.length !== graph.size) {
+    const outer = new Set(polygon.map((p) => p.join()));
+    for (const [key, list] of Array.from(graph.entries())) {
+      if (outer.has(key)) continue;
+      if (list.length !== 2) throw Error("Invalid internal cutout.");
+      const a = list[0];
+      const punch = list[1];
+      for (const [op, x, y, u, v] of page.lines) {
+        if (op !== "Crease") continue;
+        const center = key.split(",").map(Number) as Point;
+        if (
+          crosses(center, punch, [x, y], [u, v]) ||
+          dist(mid(center, punch), [x, y], [u, v]) < 1e-9 ||
+          dist(mid([x, y], [u, v]), center, punch) < 1e-9
+        )
+          throw Error("Fold crosses an internal slot.");
+      }
+      if (intervals(polygon, a[1]).filter((x) => x > a[0]).length % 2 !== 1)
+        throw Error("Disconnected outline.");
+    }
+  }
   const segments = edges(polygon);
   for (const [a, b] of segments)
     for (const [c, d] of segments)
