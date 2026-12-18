@@ -3,7 +3,7 @@ import { auditLogs, customers, orders } from '@shared/schema';
 import { deriveOrderCreditHold, isForwardProductionOrder, type OrderCreditHold } from '@shared/orderCreditHold';
 import { parseMoneyToCents } from '@shared/customerCreditExposure';
 import { db } from '../db';
-import { getCustomerCreditExposures } from './customerCreditExposureService';
+import { getCustomerCreditExposures, getListCustomerCreditExposures } from './customerCreditExposureService';
 import { canOverrideCustomerCredit } from './customerCreditPolicyService';
 
 type CreditOrder = { id: string; customerId?: string | null; total?: unknown; state?: string | null; status?: string | null; canceledAt?: unknown };
@@ -19,12 +19,13 @@ export function creditOverrideMatches(current: OverrideEvidence, saved: Partial<
     && saved.creditLimitCents === current.creditLimitCents && saved.exposureCents === current.exposureCents;
 }
 
-export async function projectOrderCreditHolds<T extends CreditOrder>(organizationId: string, orderRows: T[], runner: any = db): Promise<Array<T & { creditHold: OrderCreditHold }>> {
+export async function projectOrderCreditHolds<T extends CreditOrder>(organizationId: string, orderRows: T[], runner: any = db, source: 'canonical' | 'list' = 'canonical'): Promise<Array<T & { creditHold: OrderCreditHold }>> {
   const active = orderRows.filter(isForwardProductionOrder);
   const ids = Array.from(new Set(active.map(row => row.customerId).filter((id): id is string => Boolean(id))));
   const customerRows = ids.length ? await runner.select({ id: customers.id, creditLimit: customers.creditLimit, creditLimitConfiguredAt: customers.creditLimitConfiguredAt })
     .from(customers).where(and(eq(customers.organizationId, organizationId), inArray(customers.id, ids))) : [];
-  const positions = await getCustomerCreditExposures(organizationId, customerRows, runner);
+  const readExposure = source === 'list' ? getListCustomerCreditExposures : getCustomerCreditExposures;
+  const positions = await readExposure(organizationId, customerRows, runner);
   const activeIds = active.map(row => row.id);
   const overrides = activeIds.length ? await runner.select({ entityId: auditLogs.entityId, newValues: auditLogs.newValues })
     .from(auditLogs).where(and(eq(auditLogs.organizationId, organizationId), eq(auditLogs.entityType, 'order'),

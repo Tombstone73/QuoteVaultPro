@@ -11,7 +11,7 @@ import { customerProductionFolderReferenceRepository } from '../storage/customer
 import { db } from '../db';
 import { storage } from '../storage';
 import { CustomersRepository } from '../storage/customers.repo';
-import { getCustomerCreditExposure, getCustomerCreditExposures } from '../services/customerCreditExposureService';
+import { getCustomerCreditExposure, getListCustomerCreditExposures } from '../services/customerCreditExposureService';
 import { canManageCustomerCommercialConfiguration } from '../services/customerCommercialConfigurationAccess';
 import { updateCustomersCommercialConfigurationInTransaction } from '../services/customerBulkCommercialConfiguration.service';
 import { canonicalCustomerContactOperations } from '../services/customers/canonicalCustomerContactOperations';
@@ -103,7 +103,7 @@ export const customerList = defineStaffRead({
       if(searchScope) searchScopes.set(result,searchScope);
       return result;
     }
-    const exposures = commercial ? await getCustomerCreditExposures(org, rows) : new Map();
+    const exposures = commercial ? await getListCustomerCreditExposures(org, rows) : new Map();
     const items = rows.map(row => projectCustomerForList({ ...row, ...exposures.get(row.id) }, commercial));
     return page ? { success: true, data: { customers: items, pagination: { page: page.page, pageSize: page.pageSize, total: page.total, totalPages: page.totalPages } } } : items;
   },

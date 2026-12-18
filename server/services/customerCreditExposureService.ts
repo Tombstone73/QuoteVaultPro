@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, notInArray } from "drizzle-orm";
 
-import { invoices, orderLineItems, orders, payments, products } from "@shared/schema";
-import { buildCustomerCreditExposure, parseMoneyToCents, type CustomerCreditExposure, type CustomerExposureInvoice } from "@shared/customerCreditExposure";
+import { customerCreditSummaries, invoices, orderLineItems, orders, payments, products } from "@shared/schema";
+import { buildCustomerCreditExposure, creditExposureFromTotals, parseMoneyToCents, type CustomerCreditExposure, type CustomerExposureInvoice } from "@shared/customerCreditExposure";
 import { resolveHistoricalArState } from "@shared/historicalArAuthority";
 import { normalizeInvoiceAccountingDisplay } from "@shared/invoiceAccountingDisplay";
 import { unbilledOrderExposureCents } from "@shared/orderCreditHold";
@@ -9,7 +9,8 @@ import { db } from "../db";
 import { isInvoiceApprovedForAccounting } from "../lib/invoiceAccountingApproval";
 import { canonicalInvoiceCustomerId } from "./invoiceCustomerProjection";
 
-type CreditCustomer = { id: string; creditLimit?: unknown; creditLimitConfiguredAt?: unknown };
+export type CreditCustomer = { id: string; creditLimit?: unknown; creditLimitConfiguredAt?: unknown };
+type ExposureReader = Pick<typeof db, 'select'>;
 
 const inactiveInvoiceStatuses = ["void", "voided", "cancelled", "canceled"];
 const activeOrderStates = ["open", "production_complete"];
@@ -25,7 +26,7 @@ function emptyExposure(customer: CreditCustomer): CustomerCreditExposure {
   });
 }
 
-async function paymentRowsByInvoice(organizationId: string, invoiceIds: string[], runner: typeof db) {
+async function paymentRowsByInvoice(organizationId: string, invoiceIds: string[], runner: ExposureReader) {
   const result = new Map<string, any[]>();
   for (let index = 0; index < invoiceIds.length; index += 500) {
     const batch = invoiceIds.slice(index, index + 500);
@@ -46,7 +47,7 @@ async function paymentRowsByInvoice(organizationId: string, invoiceIds: string[]
 export async function getCustomerCreditExposures(
   organizationId: string,
   customers: CreditCustomer[],
-  runner: typeof db = db,
+  runner: ExposureReader = db,
 ): Promise<Map<string, CustomerCreditExposure>> {
   const result = new Map<string, CustomerCreditExposure>();
   if (customers.length === 0) return result;
@@ -58,7 +59,7 @@ export async function getCustomerCreditExposures(
     runner.select({ invoice: invoices, canonicalCustomerId: canonicalInvoiceCustomerId })
       .from(invoices)
       .leftJoin(orders, and(eq(orders.id, invoices.orderId), eq(orders.organizationId, organizationId)))
-      .where(eq(invoices.organizationId, organizationId)),
+      .where(and(eq(invoices.organizationId, organizationId), inArray(canonicalInvoiceCustomerId, customerIds))),
     runner.select({ id: orders.id, customerId: orders.customerId, total: orders.total })
       .from(orders).where(and(
         eq(orders.organizationId, organizationId),
@@ -84,6 +85,8 @@ export async function getCustomerCreditExposures(
   ]);
 
   const paymentsByInvoice = await paymentRowsByInvoice(organizationId, invoiceRows.map((row) => row.invoice.id), runner);
+  // Coverage for one customer cannot depend on who else was on the same page.
+  const activeOrderOwners = new Map(activeOrders.map((order) => [order.id, order.customerId]));
   const activeInvoiceTotals = new Map<string, number>();
   const invoiceRowsByCustomer = new Map<string, CustomerExposureInvoice[]>();
   for (const row of invoiceRows) {
@@ -93,7 +96,7 @@ export async function getCustomerCreditExposures(
     const customerId = row.canonicalCustomerId;
     if (!customerId || !customerIds.includes(customerId)) continue;
     const display = normalizeInvoiceAccountingDisplay({ ...invoice, payments: paymentsByInvoice.get(invoice.id) ?? [] });
-    if (!inactiveInvoiceStatuses.includes(status) && invoice.orderId) {
+    if (invoice.orderId && activeOrderOwners.get(invoice.orderId) === customerId && !inactiveInvoiceStatuses.includes(status)) {
       activeInvoiceTotals.set(invoice.orderId, (activeInvoiceTotals.get(invoice.orderId) ?? 0) + display.totalCents);
     }
     const customerInvoices = invoiceRowsByCustomer.get(customerId) ?? [];
@@ -131,6 +134,41 @@ export async function getCustomerCreditExposures(
   return result;
 }
 
-export async function getCustomerCreditExposure(organizationId: string, customer: CreditCustomer, runner: typeof db = db) {
+/** Read the ready projection only. Missing rows must never appear as zero debt. */
+export async function getPersistedCustomerCreditExposures(
+  organizationId: string,
+  customers: CreditCustomer[],
+  runner: ExposureReader = db,
+): Promise<Map<string, CustomerCreditExposure>> {
+  if (!customers.length) return new Map();
+
+  const rows = await runner.select().from(customerCreditSummaries).where(and(
+    eq(customerCreditSummaries.organizationId, organizationId),
+    inArray(customerCreditSummaries.customerId, customers.map((customer) => customer.id)),
+  ));
+  const byCustomer = new Map(rows.map((row) => [row.customerId, row]));
+  const result = new Map<string, CustomerCreditExposure>();
+  for (const customer of customers) {
+    const row = byCustomer.get(customer.id);
+    if (!row) {
+      throw Object.assign(new Error("Customer credit totals are unavailable. Retry or contact support."), { statusCode: 503 });
+    }
+    result.set(customer.id, creditExposureFromTotals(customer.creditLimit, row, isCreditLimitConfigured(customer)));
+  }
+  return result;
+}
+
+export async function getListCustomerCreditExposures(
+  organizationId: string,
+  customers: CreditCustomer[],
+  runner: ExposureReader = db,
+) {
+  const enabled = (process.env.CUSTOMER_CREDIT_SUMMARY_LIST_ORGANIZATIONS ?? "").split(",").map((id) => id.trim());
+  return enabled.includes(organizationId)
+    ? getPersistedCustomerCreditExposures(organizationId, customers, runner)
+    : getCustomerCreditExposures(organizationId, customers, runner);
+}
+
+export async function getCustomerCreditExposure(organizationId: string, customer: CreditCustomer, runner: ExposureReader = db) {
   return (await getCustomerCreditExposures(organizationId, [customer], runner)).get(customer.id) ?? emptyExposure(customer);
 }
