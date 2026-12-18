@@ -13,7 +13,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Plus, Search, Calendar, DollarSign, Package, Check, X, Eye, ChevronUp, ChevronDown, Copy, Edit, Printer, Loader2, Download, RotateCcw, Ban } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
-import { useOrders, type OrderRow, type OrdersFilterParams, type OrdersListResponse, openOrderCountQueryKey, orderDetailQueryKey, orderTimelineQueryKey } from "@/hooks/useOrders";
+import { useOrders, useOrderListPreviews, type OrderRow, type OrdersFilterParams, type OrdersListResponse, openOrderCountQueryKey, orderDetailQueryKey, orderTimelineQueryKey } from "@/hooks/useOrders";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "@/lib/queryClient";
 import { OrderPriorityBadge } from "@/components/order-status-badge";
@@ -323,6 +323,7 @@ export default function Orders() {
       readPersistedOrdersListPreferences(user.id, ordersOrganizationId),
     );
     setStickySorting(preferences.stickySorting);
+    setPage(1);
     setPageSize(preferences.pageSize);
     setSortKey(preferences.sortKey);
     setSortDirection(preferences.sortDirection);
@@ -368,16 +369,13 @@ export default function Orders() {
   }, [stateFilter, columnSettings, setColumnSettings]);
 
   const pillFilterEnabled = true;
-  const { data: pillsForFilter, isLoading: pillsForFilterLoading, error: statusPillError, refetch: refetchStatusPills } = useOrderStatusPills();
+  const { data: pillsForFilter, dataUpdatedAt: catalogUpdatedAt, isLoading: pillsForFilterLoading } = useOrderStatusPills(undefined, { organizationId: ordersOrganizationId });
   const activeStatusPills = useMemo(() => activeOrderStatusPills(pillsForFilter), [pillsForFilter]);
   const selectedStatusPillIds = useMemo(
     () => selectedOrderStatusPillIds(isDashboardDueDrilldown ? null : statusPillSelection, activeStatusPills),
     [activeStatusPills, isDashboardDueDrilldown, statusPillSelection],
   );
-  const statusPillIdsForQuery = useMemo(
-    () => orderStatusPillIdsForQuery(isDashboardDueDrilldown ? null : statusPillSelection, activeStatusPills),
-    [activeStatusPills, isDashboardDueDrilldown, statusPillSelection],
-  );
+  const statusPillSelectionForQuery = isDashboardDueDrilldown ? undefined : statusPillSelection ?? undefined;
   const statusPillFilterLabel = useMemo(
     () => orderStatusPillFilterLabel(isDashboardDueDrilldown ? null : statusPillSelection, activeStatusPills),
     [activeStatusPills, isDashboardDueDrilldown, statusPillSelection],
@@ -426,27 +424,25 @@ export default function Orders() {
     // Due-window links use the Dashboard's active-order predicate, which
     // includes production-complete Orders until they are closed/canceled.
     state: isDashboardDueDrilldown || stateFilter === "all" ? undefined : stateFilter,
-    statusPillIds: statusPillIdsForQuery,
+    statusPillSelection: statusPillSelectionForQuery,
     priority: isDashboardDueDrilldown || priorityFilter === "all" ? undefined : priorityFilter,
     due: dueFilter,
     invoice: invoiceFilter === "all" ? undefined : invoiceFilter,
     page,
     pageSize,
-    includeThumbnails,
+    includeThumbnails: false,
     sortBy: sortKey,
     sortDir: sortDirection,
-  }), [ordersOrganizationId, debouncedSearch, dueFilter, invoiceFilter, isDashboardDueDrilldown, stateFilter, statusPillIdsForQuery, priorityFilter, page, pageSize, includeThumbnails, sortKey, sortDirection]);
+  }), [ordersOrganizationId, debouncedSearch, dueFilter, invoiceFilter, isDashboardDueDrilldown, stateFilter, statusPillSelectionForQuery, priorityFilter, page, pageSize, sortKey, sortDirection]);
 
   // Every change to the server query shape starts at the first matching page.
   useEffect(() => {
     setPage(1);
-  }, [debouncedSearch, dueFilter, invoiceFilter, stateFilter, statusPillIdsForQuery, priorityFilter, productionFilter, proofFilter, pageSize, sortKey, sortDirection]);
+  }, [debouncedSearch, dueFilter, invoiceFilter, stateFilter, statusPillSelectionForQuery, priorityFilter, productionFilter, proofFilter, pageSize, sortKey, sortDirection]);
 
   // Fetch orders with pagination support
-  const waitingForSelectedPills = !isDashboardDueDrilldown && Boolean(statusPillSelection?.length) && !pillsForFilter;
-  const listReady = !organizationLoading && Boolean(ordersPreferenceScope && preferencesLoadedScope === ordersPreferenceScope) && !waitingForSelectedPills;
-  const { data: ordersData, isLoading, error, refetch } = useOrders(ordersFilters, { enabled: listReady });
-  const loadError = waitingForSelectedPills ? statusPillError : error;
+  const listReady = !organizationLoading && Boolean(ordersPreferenceScope && preferencesLoadedScope === ordersPreferenceScope);
+  const { data: ordersData, dataUpdatedAt: ordersUpdatedAt, isLoading, error, refetch } = useOrders(ordersFilters, { enabled: listReady });
 
   const isOrdersListResponse = (data: unknown): data is OrdersListResponse => {
     return !!data && typeof data === 'object' && !Array.isArray(data) && 'items' in data;
@@ -456,6 +452,17 @@ export default function Orders() {
   const orders: OrderRow[] = isPaginated
     ? (ordersData.items as OrderRow[])
     : ((ordersData as OrderRow[] | undefined) ?? []);
+  const artworkPreviews = useOrderListPreviews(ordersOrganizationId, orders.map(row => row.id), listReady && includeThumbnails);
+  const effectiveStatusPillIds = isPaginated ? ordersData.effectiveStatusPillIds : undefined;
+  useEffect(() => {
+    if (!listReady || statusPillSelectionForQuery === undefined || effectiveStatusPillIds === undefined
+        || !pillsForFilter || catalogUpdatedAt <= ordersUpdatedAt) return;
+    const current = orderStatusPillIdsForQuery(statusPillSelectionForQuery, pillsForFilter) ?? null;
+    const matches = current === null || effectiveStatusPillIds === null
+      ? current === effectiveStatusPillIds
+      : current.length === effectiveStatusPillIds.length && current.every(id => effectiveStatusPillIds.includes(id));
+    if (!matches) void refetch({ cancelRefetch: false });
+  }, [listReady, statusPillSelectionForQuery, effectiveStatusPillIds, pillsForFilter, catalogUpdatedAt, ordersUpdatedAt, refetch]);
   const totalCount = isPaginated ? ordersData.totalCount : orders.length;
   const canonicalOpenCount = canonicalOpenCountQuery.data?.count ?? totalCount;
   const totalPages = isPaginated ? ordersData.totalPages : 1;
@@ -466,7 +473,7 @@ export default function Orders() {
     const params = new URLSearchParams();
     if (debouncedSearch) params.set("search", debouncedSearch);
     if (!isDashboardDueDrilldown && stateFilter !== "all") params.set("state", stateFilter);
-    if (statusPillIdsForQuery !== undefined) params.set("statusPillIds", statusPillIdsForQuery.join(","));
+    if (statusPillSelectionForQuery !== undefined) params.set("statusPillSelection", statusPillSelectionForQuery.join(","));
     if (!isDashboardDueDrilldown && priorityFilter !== "all") params.set("priority", priorityFilter);
     if (dueFilter) params.set("due", dueFilter);
     if (invoiceFilter !== "all") params.set("invoice", invoiceFilter);
@@ -475,7 +482,7 @@ export default function Orders() {
     params.set("sortBy", sortKey);
     params.set("sortDir", sortDirection);
     return `/orders?${params.toString()}`;
-  }, [debouncedSearch, dueFilter, invoiceFilter, isDashboardDueDrilldown, page, pageSize, priorityFilter, sortDirection, sortKey, stateFilter, statusPillIdsForQuery]);
+  }, [debouncedSearch, dueFilter, invoiceFilter, isDashboardDueDrilldown, page, pageSize, priorityFilter, sortDirection, sortKey, stateFilter, statusPillSelectionForQuery]);
   const orderDetailPath = (row: OrderRow) => {
     // Production and proof are currently client-side projections of one
     // bounded page. Do not present misleading cross-page navigation for them.
@@ -846,8 +853,9 @@ export default function Orders() {
       case "thumbnails":
         return (
           <OrdersArtworkPreviewCell
-            row={row}
+            row={{ ...row, ...artworkPreviews.data?.[row.id] }}
             includeThumbnails={includeThumbnails}
+            previewsPending={artworkPreviews.isLoading}
             loading={loadingAttachments === row.id}
             onOpenArtwork={(orderId, target) => void openArtworkViewer(orderId, target)}
           />
@@ -1331,11 +1339,11 @@ export default function Orders() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {loadError && !ordersData ? (
+                {error && !ordersData ? (
                   <TableRow>
                     <TableCell colSpan={visibleColumnCount} className="text-center py-8 text-muted-foreground">
-                      <p>{waitingForSelectedPills ? "Could not load saved status filters." : "Could not load orders."}</p>
-                      <Button variant="ghost" onClick={() => void (waitingForSelectedPills ? refetchStatusPills() : refetch())}>Try again</Button>
+                      <p>Could not load orders.</p>
+                      <Button variant="ghost" onClick={() => void refetch()}>Try again</Button>
                     </TableCell>
                   </TableRow>
                 ) : !listReady || isLoading ? (
@@ -1352,8 +1360,8 @@ export default function Orders() {
                     <TableCell colSpan={visibleColumnCount} className="text-center py-6 text-muted-foreground">
                       <div className="flex flex-col items-center gap-2">
                         <Package className="w-8 h-8 text-muted-foreground" />
-                        <p>{debouncedSearch || stateFilter !== "all" || statusPillIdsForQuery !== undefined || priorityFilter !== "all" || invoiceFilter !== "all" || productionFilter !== "all" || proofFilter !== "all" ? "No orders match your search" : "No orders yet"}</p>
-                        {!debouncedSearch && stateFilter === "all" && statusPillIdsForQuery === undefined && priorityFilter === "all" && invoiceFilter === "all" && productionFilter === "all" && proofFilter === "all" ? (
+                        <p>{debouncedSearch || stateFilter !== "all" || statusPillSelectionForQuery !== undefined || priorityFilter !== "all" || invoiceFilter !== "all" || productionFilter !== "all" || proofFilter !== "all" ? "No orders match your search" : "No orders yet"}</p>
+                        {!debouncedSearch && stateFilter === "all" && statusPillSelectionForQuery === undefined && priorityFilter === "all" && invoiceFilter === "all" && productionFilter === "all" && proofFilter === "all" ? (
                           <Link to={ROUTES.orders.new}>
                             <Button variant="outline" size="sm">
                               <Plus className="w-4 h-4 mr-2" />

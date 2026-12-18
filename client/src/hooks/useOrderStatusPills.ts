@@ -52,10 +52,12 @@ export function patchOrderStatusPillCacheData(
   if (!old) return old;
   const patchRow = <T extends Record<string, any>>(row: T): T =>
     String(row.id) === orderId ? { ...row, ...patch } : row;
+  const effectiveStatusPillIds = !Array.isArray(old) ? (old as OrdersListResponse).effectiveStatusPillIds : undefined;
   const matches = (row: Record<string, any>) => String(row.id) !== orderId || (
     (!filters?.state || orderWorkQueueState({ state: row.state, statusPillKey: row.statusPillKey, statusPillValue: row.statusPillValue }) === filters.state)
     && (!filters?.statusPillId || row.statusPillId === filters.statusPillId)
     && (filters?.statusPillIds === undefined || filters.statusPillIds.includes(row.statusPillId))
+    && (!effectiveStatusPillIds || effectiveStatusPillIds.includes(row.statusPillId))
   );
   if (Array.isArray(old)) return old.map((row) => patchRow(row)).filter(matches);
   if (Array.isArray((old as OrdersListResponse).items)) {
@@ -147,7 +149,7 @@ export async function requestOrderStatusPillAssignment(
  * Fetch the full active tenant catalog by default. State-scoped reads remain
  * available for lifecycle-specific displays, not Orders assignment controls.
  */
-export function useOrderStatusPills(stateScope?: OrderState, options?: { includeInactive?: boolean }) {
+export function useOrderStatusPills(stateScope?: OrderState, options?: { includeInactive?: boolean; organizationId?: string | null }) {
   const includeInactive = options?.includeInactive === true;
   const queryKey = includeInactive
     ? ['/api', 'orders', 'status-pills', 'settings-all-v2']
@@ -155,7 +157,8 @@ export function useOrderStatusPills(stateScope?: OrderState, options?: { include
       ? ['/api', 'orders', 'status-pills', 'state', stateScope]
       : ['/api', 'orders', 'status-pills', 'active-catalog-v2'];
   return useQuery<OrderStatusPill[]>({
-    queryKey,
+    queryKey: options?.organizationId ? [...queryKey, options.organizationId] : queryKey,
+    enabled: options?.organizationId !== null,
     queryFn: async () => {
       const baseUrl = buildOrderStatusPillsUrl(stateScope);
       const url = includeInactive ? '/api/settings/order-status-pills' : baseUrl;
