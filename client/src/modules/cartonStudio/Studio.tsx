@@ -27,6 +27,7 @@ import {
 import { api, scope } from "./api";
 import { useDrafts, type Session, type Recovery } from "./drafts";
 import Catalog from "./Catalog";
+import { useQuickStyles } from "./useQuickStyles";
 import Designer from "./Designer";
 import Library, { HistoryDialog, type LibraryAction } from "./Library";
 import { Materials, Preferences } from "./Profiles";
@@ -184,6 +185,7 @@ export default function Studio({
   const [route, setRoute] = useState<Route>("catalog");
   const [catalogId, setCatalogId] = useState(0);
   const [work, setWork] = useState<Session>();
+  const quick = useQuickStyles(prefix, route === "designer" ? work?.design.style : undefined);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [failure, setFailure] = useState("");
@@ -473,6 +475,7 @@ export default function Studio({
           {route === "catalog" && (
             <Catalog
               key={catalogId}
+              quick={quick}
               onSelect={start}
               onResume={work ? () => navigate("designer") : undefined}
             />
