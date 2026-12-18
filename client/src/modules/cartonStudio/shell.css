@@ -1,0 +1,474 @@
+.carton-native {
+  --cs-ink: hsl(var(--foreground));
+  --cs-navy: hsl(var(--foreground));
+  --cs-muted: hsl(var(--muted-foreground));
+  --cs-line: hsl(var(--border));
+  --cs-canvas: hsl(var(--card));
+  --cs-accent: #00766c;
+  --cs-orange: #b9500e;
+  background: var(--cs-canvas);
+  color: var(--cs-ink);
+  font-size: 14px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  position: relative;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  container: carton / inline-size;
+}
+.carton-native.cs-maximized {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+}
+.carton-native :focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+.carton-native button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.carton-native :is(select, summary) {
+  cursor: pointer;
+}
+.carton-native .ui-surface input[readonly] {
+  background: hsl(var(--muted));
+  color: var(--cs-muted);
+}
+.carton-native .ui-frame {
+  position: absolute;
+  inset: 0;
+}
+@container carton (max-width:1100px) {
+  .carton-native .ui-top nav button {
+    padding: 10px 6px;
+    font-size: 12px;
+  }
+  .carton-native .ui-top nav button svg {
+    display: none;
+  }
+}
+.carton-native .ui-frame {
+  display: grid;
+  height: 100%;
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+}
+.carton-native .ui-route {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.carton-native .ui-top,
+.carton-native .ui-top nav,
+.carton-native .ui-top button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.carton-native .ui-top {
+  background: hsl(var(--background));
+  border-bottom: 1px solid var(--cs-line);
+  justify-content: space-between;
+  padding: 0 13px;
+  font-size: 13px;
+  font-weight: 550;
+}
+.carton-native .ui-top nav {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.carton-native .ui-top button {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 12px 8px;
+  color: var(--cs-muted);
+}
+.carton-native .ui-top button svg {
+  width: 16px;
+  height: 16px;
+}
+.carton-native .ui-top button:hover {
+  color: var(--cs-ink);
+}
+.carton-native .ui-top button[aria-current="page"] {
+  color: hsl(var(--primary));
+  box-shadow: inset 0 -2px currentColor;
+}
+.carton-native .ui-top > button {
+  color: var(--cs-ink);
+}
+.carton-native .cs-access {
+  margin: 20px auto;
+  max-width: 100%;
+}
+.carton-native .cs-stock {
+  display: grid;
+  max-height: 180px;
+  overflow: auto;
+}
+.carton-native .cs-stock button {
+  padding: 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--cs-line);
+}
+.carton-native .cs-stock button:hover {
+  background: hsl(var(--accent));
+}
+.carton-native .ui-toast {
+  position: absolute;
+  z-index: 20;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: #162b40;
+  color: white;
+  font-weight: 550;
+  font-size: 13px;
+  box-shadow: 0 3px 12px #11263620;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 92vw;
+}
+.carton-native .ui-page {
+  min-height: 0;
+  overflow: auto;
+}
+.carton-native .ui-body {
+  max-width: 3200px;
+  margin: auto;
+  padding: clamp(16px, 3vh, 36px) clamp(16px, 2vw, 55px);
+}
+.carton-native .ui-bounded {
+  max-width: 1600px;
+}
+.carton-native .ui-narrow {
+  max-width: 920px;
+}
+.carton-native .ui-heading,
+.carton-native .ui-tools,
+.carton-native .ui-actions,
+.carton-native .ui-history,
+.carton-native .ui-material,
+.carton-native .ui-settings h2 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.carton-native .ui-heading {
+  margin-bottom: 20px;
+}
+.carton-native .ui-tools {
+  margin-bottom: 18px;
+}
+.carton-native .ui-panel {
+  background: hsl(var(--background));
+  border: 1px solid var(--cs-line);
+  border-radius: 8px;
+  box-shadow: 0 2px 3px #18395306;
+}
+.carton-native .ui-tools .ui-search {
+  flex: 1 1 275px;
+  max-width: 450px;
+  position: relative;
+}
+.carton-native .ui-tools .ui-search input[type="search"] {
+  padding-left: 34px;
+}
+.carton-native .ui-search svg {
+  pointer-events: none;
+  position: absolute;
+  left: 10px;
+  top: 9px;
+  width: 17px;
+  height: 17px;
+  color: var(--cs-muted);
+}
+.carton-native .ui-filters {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  margin-bottom: 20px;
+  padding: 16px;
+}
+.carton-native .ui-empty {
+  padding: 54px 20px;
+  text-align: center;
+  display: grid;
+  gap: 10px;
+  justify-items: center;
+  color: var(--cs-muted);
+}
+.carton-native .ui-empty h2 {
+  color: var(--cs-ink);
+}
+.carton-native .ui-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 285px), 1fr));
+  gap: 14px;
+}
+.carton-native .ui-design {
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.carton-native .ui-design:hover {
+  border-color: #a9c5cb;
+}
+.carton-native .ui-cards .ui-design {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.carton-native .ui-cards .ui-design > :not(.ui-thumb, .ui-actions) {
+  padding: 0 16px;
+}
+.carton-native .ui-thumb {
+  background:
+    radial-gradient(#d7e4e9 0.8px, transparent 1px) 0 0/12px 12px,
+    #f9fbfc;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 130px;
+  border-bottom: 1px solid var(--cs-line);
+  margin-bottom: 5px;
+  padding: 18px;
+}
+.carton-native .ui-thumb:focus-visible {
+  outline-offset: -3px;
+}
+.carton-native .ui-thumb img {
+  height: 100%;
+  width: 100%;
+  object-fit: contain;
+}
+.carton-native .ui-link {
+  display: block;
+  text-align: left;
+  color: var(--cs-ink);
+  font-size: 16px;
+  letter-spacing: -0.2px;
+  font-weight: 650;
+  margin-top: 3px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.carton-native .ui-link:hover {
+  text-decoration: underline;
+  color: var(--cs-accent);
+}
+.carton-native .ui-design .ui-spec {
+  font-size: 13px;
+}
+.carton-native .ui-spec strong {
+  font-weight: 550;
+}
+.carton-native .ui-tags {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.carton-native .ui-tags span {
+  display: inline-flex;
+  padding: 3px 7px;
+  font-weight: 600;
+  font-size: 11.5px;
+  border-radius: 4px;
+  color: #486076;
+  background: #edf2f7;
+}
+.carton-native .ui-tags .ui-verified {
+  color: #076050;
+  background: #def5ec;
+}
+.carton-native .ui-tags .ui-tested {
+  color: #23518a;
+  background: #e5effd;
+}
+.carton-native .ui-tags .ui-provisional {
+  color: #8b4906;
+  background: #fff0db;
+}
+.carton-native .ui-meta small {
+  margin-top: 5px;
+}
+.carton-native .ui-cards .ui-date {
+  margin-top: auto;
+}
+.carton-native .ui-actions {
+  gap: 4px;
+}
+.carton-native .ui-cards .ui-actions {
+  border-top: 1px solid var(--cs-line);
+  padding: 6px 10px;
+}
+.carton-native .ui-cards .ui-actions button:first-child {
+  margin-right: auto;
+}
+.carton-native .ui-list {
+  display: grid;
+  gap: 5px;
+}
+.carton-native .ui-list .ui-design {
+  display: grid;
+  grid-template-columns: 100px 1.5fr 1fr 1fr 1fr auto;
+  align-items: center;
+  gap: 15px;
+  padding: 12px 14px;
+}
+.carton-native .ui-list .ui-thumb {
+  height: 62px;
+  padding: 6px;
+  border: 1px solid #e3ebef;
+  border-radius: 5px;
+  margin: 0;
+}
+.carton-native .ui-history {
+  border-top: 1px solid var(--cs-line);
+  padding-top: 14px;
+  margin-top: 14px;
+  gap: 12px;
+}
+.carton-native .ui-history img {
+  width: 92px;
+  height: 66px;
+  object-fit: contain;
+}
+.carton-native .ui-history .ui-tags {
+  margin-top: 7px;
+}
+.carton-native .ui-table {
+  margin-top: 18px;
+  overflow-x: auto;
+}
+.carton-native .ui-table table {
+  width: 100%;
+  text-align: left;
+  font-size: 13px;
+}
+.carton-native .ui-table :is(th, td) {
+  padding: 16px;
+  border-bottom: 1px solid var(--cs-line);
+}
+.carton-native .ui-table tr:last-child td {
+  border-bottom: 0;
+}
+.carton-native .ui-table th {
+  background: hsl(var(--muted));
+  font-size: 12px;
+  color: var(--cs-muted);
+  font-weight: 650;
+  white-space: nowrap;
+}
+.carton-native .ui-table td {
+  overflow-wrap: anywhere;
+  min-width: 88px;
+}
+.carton-native .ui-material {
+  flex-wrap: nowrap;
+  min-width: 172px;
+}
+.carton-native .ui-material svg {
+  color: var(--cs-accent);
+  flex-shrink: 0;
+  width: 20px;
+}
+.carton-native .ui-form {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px 16px;
+}
+.carton-native .ui-form .ui-span {
+  grid-column: span 2;
+}
+.carton-native .ui-form .ui-all,
+.carton-native .ui-form h3 {
+  grid-column: 1/-1;
+}
+.carton-native .ui-form h3 {
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--cs-line);
+  font-weight: 650;
+}
+.carton-native .ui-settings {
+  padding: 24px;
+}
+.carton-native .ui-settings p {
+  margin: 7px 0 22px;
+}
+.carton-native .ui-settings small {
+  margin-top: 18px;
+}
+@container carton (min-width: 2200px) {
+  .carton-native .ui-top {
+    font-size: 14px;
+  }
+  .carton-native .ui-top nav {
+    gap: 8px;
+  }
+  .carton-native .ui-cards {
+    grid-template-columns: repeat(auto-fill, minmax(335px, 1fr));
+  }
+}
+@container carton (max-width: 1150px) {
+  .carton-native .ui-top nav button {
+    padding: 0 9px;
+  }
+  .carton-native .ui-list .ui-design {
+    grid-template-columns: 90px 1.6fr 1.2fr 1fr auto;
+  }
+  .carton-native .ui-list .ui-date {
+    display: none;
+  }
+}
+@container carton (max-width: 980px) {
+  .carton-native .ui-list .ui-design {
+    grid-template-columns: 74px 1fr 1fr;
+  }
+  .carton-native .ui-list .ui-actions {
+    grid-column: span 2;
+  }
+  .carton-native .ui-list .ui-meta {
+    grid-column: span 1;
+  }
+}
+@container carton (max-width: 660px) {
+  .carton-native .ui-body {
+    padding: 20px 12px;
+  }
+  .carton-native .ui-heading h1 {
+    flex-basis: 100%;
+  }
+  .carton-native .ui-heading .ui-fill,
+  .carton-native .ui-tools .ui-fill {
+    display: none;
+  }
+  .carton-native .ui-history img {
+    display: none;
+  }
+  .carton-native .ui-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .carton-native .ui-modal > section,
+  .carton-native .ui-settings {
+    padding: 14px;
+  }
+  .carton-native .ui-list .ui-design {
+    grid-template-columns: 72px 1fr;
+  }
+  .carton-native .ui-list .ui-meta,
+  .carton-native .ui-list .ui-spec {
+    grid-column: span 2;
+  }
+  .carton-native .ui-history .ui-fill {
+    flex-basis: 100%;
+  }
+}

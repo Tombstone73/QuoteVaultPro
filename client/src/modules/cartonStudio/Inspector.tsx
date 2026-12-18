@@ -1,0 +1,458 @@
+import { useState, type ReactNode } from "react";
+import {
+  ChevronDown,
+  ClipboardList,
+  LayoutTemplate,
+  SlidersHorizontal,
+} from "lucide-react";
+import {
+  applyMaterial,
+  display,
+  inches,
+  materialSchema,
+  styles,
+  type Design,
+  type Material,
+  type Snapshot,
+  type Style,
+  type Unit,
+} from "@shared/cartonStudio/shared";
+import { largestEdgeStrip } from "@shared/cartonStudio/nesting";
+import { PackageArt } from "./PackageArt";
+
+type InputProps = {
+  label: string;
+  value: number;
+  unit?: Unit;
+  onEdit: (v: number) => void;
+  disabled?: boolean;
+};
+// Keep the typed decimal while editing (especially in mm). A change of display
+// units must never write rounded measurements back to the design.
+function NumberField({ label, value, unit, onEdit, disabled }: InputProps) {
+  const [editing, setEditing] = useState<string>();
+  const shown = unit ? display(value, unit) : value;
+  return (
+    <label>
+      {label}
+      <input
+        type="number"
+        step="any"
+        min="0"
+        disabled={disabled}
+        value={editing ?? (Number.isFinite(shown) ? shown : "")}
+        onBlur={() => setEditing(undefined)}
+        onChange={(e) => {
+          setEditing(e.target.value);
+          const n = e.target.valueAsNumber;
+          onEdit(unit ? inches(n, unit) : n);
+        }}
+      />
+    </label>
+  );
+}
+
+function Tags({
+  tags,
+  onEdit,
+}: {
+  tags: string[];
+  onEdit: (value: string[]) => void;
+}) {
+  const [editing, setEditing] = useState<string>();
+  return (
+    <label>
+      Tags
+      <input
+        placeholder="Comma separated"
+        value={editing ?? tags.join(", ")}
+        onChange={(e) => {
+          setEditing(e.target.value);
+          onEdit(
+            e.target.value
+              .split(",")
+              .map((v) => v.trim())
+              .filter(Boolean),
+          );
+        }}
+        onBlur={() => setEditing(undefined)}
+      />
+    </label>
+  );
+}
+
+function Section({
+  icon,
+  title,
+  children,
+}: {
+  icon: ReactNode;
+  title: string;
+  children: ReactNode;
+}) {
+  return (
+    <details
+      onToggle={(e) => {
+        if (e.currentTarget.open)
+          e.currentTarget.scrollIntoView({ block: "nearest" });
+      }}
+    >
+      <summary>
+        {icon}
+        {title}
+        <ChevronDown size={16} />
+      </summary>
+      <div className="cad-group">{children}</div>
+    </details>
+  );
+}
+
+type Props = {
+  links: ReactNode;
+  design: Design;
+  materials: Material[];
+  unit: Unit;
+  onUnit: (unit: Unit) => void;
+  onChange: (d: Design) => void;
+  disabled: boolean;
+  snapshot?: Snapshot;
+  mustSave: boolean;
+};
+
+export function Inspector({
+  design: d,
+  links,
+  materials,
+  unit,
+  onUnit,
+  onChange,
+  disabled,
+  snapshot,
+  mustSave,
+}: Props) {
+  const patch = (data: Partial<Design>) => onChange({ ...d, ...data });
+  const number = (
+    key:
+      | "length"
+      | "width"
+      | "height"
+      | "tab"
+      | "caliper"
+      | "slot"
+      | "panel"
+      | "body"
+      | "sheetWidth"
+      | "sheetHeight"
+      | "margin"
+      | "cost"
+      | "quantity"
+      | "pieces",
+    label: string,
+  ) => (
+    <NumberField
+      disabled={
+        key === "cost" && !!d.material.inventoryId && !d.material.costWarning
+      }
+      key={key + unit}
+      label={label}
+      value={d[key]}
+      unit={["cost", "quantity", "pieces"].includes(key) ? undefined : unit}
+      onEdit={(v) => patch({ [key]: v })}
+    />
+  );
+  const stock = d.material;
+  const active = materials.filter((m) => m.active);
+  const current = active.find((m) => m.id === stock.id);
+  const isCurrent =
+    current &&
+    JSON.stringify(materialSchema.parse(current)) ===
+      JSON.stringify(materialSchema.parse(stock));
+  const overridden = (["caliper", "slot", "panel", "body"] as const).some(
+    (k) => stock[k] !== d[k],
+  );
+  const flap = d.flap ?? styles[d.style].ratio * d.width;
+  const strip =
+    d.preserveRemnant && snapshot?.sheet
+      ? largestEdgeStrip(snapshot.sheet)
+      : null;
+  const size = (n: number) =>
+    Number.isFinite(n) ? display(n, unit) + " " + unit : "—";
+
+  return (
+    <aside className="cad-inspector">
+      <div className="cad-heading">
+        <h2>Carton setup</h2>
+        <select
+          aria-label="Units"
+          value={unit}
+          onChange={(e) => onUnit(e.target.value as Unit)}
+        >
+          <option value="in">in</option>
+          <option value="mm">mm</option>
+        </select>
+      </div>
+      {links}
+      <fieldset disabled={disabled}>
+        <div className="cad-group">
+          <div className="cad-style">
+            <PackageArt kind={d.style} />
+            <div>
+              <select
+                aria-label="Box style"
+                value={d.style}
+                onChange={(e) =>
+                  patch({ style: e.target.value as Style, flap: null })
+                }
+              >
+                {Object.keys(styles).map((code) => (
+                  <option key={code} value={code}>
+                    FEFCO {code}
+                  </option>
+                ))}
+              </select>
+              <p>{styles[d.style].name}</p>
+            </div>
+          </div>
+          <div>
+            <h3>Inside dimensions · {unit}</h3>
+            <div className="cad-row cad-three">
+              {number("length", "Length")}
+              {number("width", "Width")}
+              {number("height", "Height")}
+            </div>
+          </div>
+          <div className="cad-row">
+            {number("tab", "Glue tab")}
+            <div className="cad-computed">
+              Flap · {d.flap === null ? "auto" : "manual"}
+              <strong>{size(flap)}</strong>
+            </div>
+          </div>
+          <div>
+            <label>
+              Board material
+              <select
+                value={isCurrent ? stock.id : ""}
+                onChange={(e) => {
+                  const material = active.find((m) => m.id === e.target.value);
+                  if (material) onChange(applyMaterial(d, material));
+                }}
+              >
+                {!isCurrent && (
+                  <option value="" disabled>
+                    {stock.name} (saved)
+                  </option>
+                )}
+                {active.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p
+              className={
+                stock.calibration === "Provisional" || overridden
+                  ? "cad-caution"
+                  : ""
+              }
+            >
+              {size(d.caliper)} caliper ·{" "}
+              {overridden ? "Custom settings" : stock.calibration}
+              {(stock.calibration === "Provisional" || overridden) &&
+                " · Verify before cutting"}
+            </p>
+            <p>
+              {stock.inventoryId ? "Inventory linked" : "Unlinked profile"}
+              {stock.sku ? " · " + stock.sku : ""}
+            </p>
+            {stock.costWarning && (
+              <p className="cad-caution">{stock.costWarning}</p>
+            )}
+            {!isCurrent && current && (
+              <p className="cad-caution">
+                Profile updated. Select the current board to apply new settings.
+              </p>
+            )}
+          </div>
+        </div>
+        <Section
+          icon={<SlidersHorizontal size={16} />}
+          title="Advanced settings"
+        >
+          <div className="cad-row">
+            {number("caliper", "Actual caliper")}
+            {number("slot", "Slot width")}
+            {number("panel", "Panel allowance")}
+            {number("body", "Body allowance")}
+          </div>
+          <label className="cad-check">
+            <input
+              type="checkbox"
+              checked={d.flap === null}
+              onChange={(e) => patch({ flap: e.target.checked ? null : flap })}
+            />
+            Auto flap depth
+          </label>
+          <NumberField
+            key={"flap" + unit}
+            value={flap}
+            label="Flap depth"
+            unit={unit}
+            disabled={d.flap === null}
+            onEdit={(v) => patch({ flap: v })}
+          />
+          <p>
+            {d.flap === null
+              ? styles[d.style].ratio * 100 + "% of inside width. "
+              : "Fixed depth. "}
+            Prototype rule. Verify fit before cutting.
+          </p>
+          {snapshot && (
+            <div className="cad-structure">
+              <strong>Score to score · {unit}</strong>
+              <p>
+                Panels {display(snapshot.structure.long, unit)} ×{" "}
+                {display(snapshot.structure.short, unit)} · Body{" "}
+                {display(snapshot.structure.body, unit)}
+              </p>
+            </div>
+          )}
+          <p>
+            {d.machine.name} · Minimum web {size(d.machine.tolerance)}
+          </p>
+        </Section>
+
+        <Section icon={<LayoutTemplate size={16} />} title="Sheet &amp; order">
+          <div className="cad-row">
+            {number("sheetWidth", "Sheet width")}
+            {number("sheetHeight", "Sheet height")}
+            {number("margin", "Edge margin")}
+            {number("cost", "Sheet cost ($)")}
+          </div>
+          <label>
+            Flute direction
+            <select
+              value={d.orientation}
+              onChange={(e) =>
+                patch({ orientation: e.target.value as Design["orientation"] })
+              }
+            >
+              <option value="Y">Sheet Y · 0°</option>
+              <option value="X">Sheet X · 90°</option>
+              <option value="Auto">Either direction · best yield</option>
+            </select>
+          </label>
+          {d.orientation === "Auto" && snapshot?.sheet && (
+            <p>Layout uses sheet {snapshot.metrics.rotated ? "X" : "Y"}.</p>
+          )}
+          <label className="cad-check">
+            <input
+              type="checkbox"
+              checked={d.commonLine}
+              onChange={(e) => patch({ commonLine: e.target.checked })}
+            />
+            Common-line cutting
+          </label>
+          {!d.commonLine && <p>Gap between blanks · {size(d.slot)}</p>}
+          <label className="cad-check">
+            <input
+              type="checkbox"
+              checked={d.preserveRemnant ?? false}
+              onChange={(e) => patch({ preserveRemnant: e.target.checked })}
+            />
+            Preserve remnant
+          </label>
+          {d.preserveRemnant && (
+            <p>
+              Aligned to lower-left margin.{" "}
+              {strip && (
+                <>
+                  {strip.edge} strip · {size(strip.width)} ×{" "}
+                  {size(strip.height)} before trimming. No trim cut added.
+                </>
+              )}
+            </p>
+          )}
+          <div className="cad-row">
+            {number("quantity", "Order pieces")}
+            {number("pieces", "Pieces per carton")}
+          </div>
+        </Section>
+
+        <Section icon={<ClipboardList size={16} />} title="Design details">
+          <label>
+            Legacy customer reference
+            <input
+              value={d.customer}
+              maxLength={300}
+              onChange={(e) => patch({ customer: e.target.value })}
+            />
+          </label>
+          <label>
+            Legacy job reference
+            <input
+              value={d.job}
+              maxLength={300}
+              onChange={(e) => patch({ job: e.target.value })}
+            />
+          </label>
+          <label>
+            Description
+            <textarea
+              value={d.description}
+              rows={2}
+              maxLength={8000}
+              onChange={(e) => patch({ description: e.target.value })}
+            />
+          </label>
+          <Tags tags={d.tags} onEdit={(tags) => patch({ tags })} />
+          <label>
+            Operator notes
+            <textarea
+              value={d.notes}
+              rows={3}
+              maxLength={8000}
+              onChange={(e) => patch({ notes: e.target.value })}
+            />
+          </label>
+          <label>
+            Stage
+            <select
+              value={d.stage}
+              onChange={(e) =>
+                patch({ stage: e.target.value as Design["stage"] })
+              }
+            >
+              <option>Draft</option>
+              <option>Prototype</option>
+            </select>
+          </label>
+          <label className="cad-check">
+            <input
+              type="checkbox"
+              disabled={mustSave}
+              checked={d.tested}
+              onChange={(e) => patch({ tested: e.target.checked })}
+            />
+            Physically tested
+          </label>
+          <label className="cad-check">
+            <input
+              type="checkbox"
+              disabled={mustSave}
+              checked={d.approved}
+              onChange={(e) => patch({ approved: e.target.checked })}
+            />
+            Approved
+          </label>
+          {mustSave && (
+            <p className="cad-caution">
+              Save structural changes before recording tests or approval.
+            </p>
+          )}
+        </Section>
+      </fieldset>
+    </aside>
+  );
+}

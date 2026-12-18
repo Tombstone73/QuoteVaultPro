@@ -230,6 +230,7 @@ export const ROUTES = {
     adminDashboard: "/system/admin",
   },
   inkMaster: "/mini-apps/ink-master",
+  cartonStudio: "/carton-studio",
   
   users: {
     list: "/users",

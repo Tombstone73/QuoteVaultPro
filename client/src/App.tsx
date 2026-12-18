@@ -2,7 +2,7 @@ import { workspaceRoutes } from "@/features/workspaces/workspaceRoutes";
 import { WorkspaceEditor } from "@/features/workspaces/WorkspaceEditor";
 import { WorkspaceLinkPathContext } from "@/features/workspaces/WorkspaceLinkActions";
 import { isWorkspaceShellPath } from "@/features/workspaces/workspacePersistence";
-import { useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { Routes, Route, Navigate, createRoutesFromElements, matchRoutes, useLocation, useParams } from "react-router-dom";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { SettingsLayout, CompanySettings, PreferencesSettings, AccountingSettings, ProductionSettings, InventorySettings, NotificationsSettings, AppearanceSettings } from "@/pages/settings/SettingsLayout";
@@ -118,6 +118,7 @@ import DailyProductionListPage from "@/pages/daily-production-list";
 import AccountsReceivableReportPage from "@/pages/accounts-receivable-report";
 import ReportStudioRoute from "@/pages/report-studio";
 import InkMasterPage from "@/pages/ink-master";
+const CartonStudioPage = lazy(() => import("@/modules/cartonStudio"));
 import BulkFileRenamerPage from "@/pages/tools/BulkFileRenamerPage";
 import SharedReportPage from "@/pages/shared-report";
 import FinancePage from "@/pages/finance";
@@ -271,6 +272,7 @@ function Router() {
         {/* Admin dashboard */}
         <Route path="/system/admin" element={<AdminDashboard />} />
         <Route path={ROUTES.inkMaster} element={<InkMasterPage />} />
+        <Route path={ROUTES.cartonStudio} element={<Suspense fallback={<div role="status" className="p-4 text-sm">Loading Carton Studio…</div>}><CartonStudioPage /></Suspense>} />
 
         {/* Dashboard route compatibility */}
         <Route path="/dashboard" element={<TitanDashboard />} />

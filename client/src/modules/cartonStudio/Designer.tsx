@@ -1,0 +1,246 @@
+import { useMemo, useState } from "react";
+import { ChevronLeft, Download, FilePlus2, History, Save } from "lucide-react";
+import {
+  sameStructure,
+  type Design,
+  type Material,
+  type Saved,
+  type Snapshot,
+  type Unit,
+} from "@shared/cartonStudio/shared";
+import { manufacture, reprice } from "@shared/cartonStudio/nesting";
+import { serialize } from "@shared/cartonStudio/exporters";
+import Viewer, { type Mode } from "./Viewer";
+import OrderLinks from "./OrderLinks";
+import { Inspector } from "./Inspector";
+import "./designer.css";
+
+const mime = {
+  dxf: "application/dxf",
+  pdf: "application/pdf",
+  svg: "image/svg+xml",
+  json: "application/json",
+};
+type Format = keyof typeof mime;
+export function download(snapshot: Snapshot, mode: Mode, format: Format) {
+  const file = serialize(snapshot, mode, format);
+  const link = document.createElement("a");
+  const name = snapshot.design.name.replace(/[\\/:*?"<>|]/g, "-").slice(0, 96);
+  link.href = URL.createObjectURL(new Blob([file], { type: mime[format] }));
+  link.download =
+    [name, snapshot.design.style, format === "json" ? "design" : mode].join(
+      "-",
+    ) +
+    "." +
+    format;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
+
+type Props = {
+  orderId: string | null;
+  canLink: boolean;
+  saved: Saved | null;
+  design: Design;
+  onChange: (d: Design) => void;
+  materials: Material[];
+  dirty: boolean;
+  busy: boolean;
+  unit: Unit;
+  onUnit: (u: Unit) => void;
+  readOnly: boolean;
+  onSave: (asNew: boolean) => void;
+  onHistory: () => void;
+  onCatalog: () => void;
+};
+
+export default function Designer({
+  saved,
+  orderId,
+  canLink,
+  design,
+  onChange,
+  materials,
+  dirty,
+  busy,
+  unit,
+  onUnit,
+  readOnly,
+  onSave,
+  onHistory,
+  onCatalog,
+}: Props) {
+  const [inspector, setInspector] = useState(true);
+  const [mode, setMode] = useState<Mode>("sheet");
+  const [format, setFormat] = useState<Format>("dxf");
+  const [exportError, setExportError] = useState("");
+  const mustSave = !!saved && !sameStructure(saved.design, design);
+  const { snapshot, error } = useMemo(() => {
+    try {
+      // A historical revision must retain its original paths, including after
+      // an engine update or edits limited to pricing or order information.
+      const snapshot =
+        saved && !mustSave
+          ? dirty
+            ? reprice(saved.snapshot, design)
+            : saved.snapshot
+          : manufacture(design);
+      return { snapshot, error: "" };
+    } catch (e) {
+      return {
+        error: e instanceof Error ? e.message : "Invalid carton settings.",
+      };
+    }
+  }, [design, saved, mustSave, dirty]);
+  const status = saved?.archived
+    ? "Archived"
+    : readOnly
+      ? "Read only"
+      : dirty
+        ? "Unsaved changes"
+        : saved
+          ? "Saved"
+          : "New design";
+  const edit = (next: Design) => {
+    setExportError("");
+    onChange(
+      sameStructure(design, next)
+        ? next
+        : { ...next, approved: false, tested: false },
+    );
+  };
+  const runExport = () => {
+    if (!snapshot) return;
+    try {
+      download(snapshot, mode, format);
+      setExportError("");
+    } catch (e) {
+      setExportError(
+        e instanceof Error ? e.message : "Could not create the file.",
+      );
+    }
+  };
+
+  return (
+    <section className="cad">
+      <div className="cad-bar">
+        <button
+          aria-label="All categories"
+          title="All categories"
+          onClick={onCatalog}
+        >
+          <ChevronLeft size={18} />
+        </button>
+        <input
+          className="cad-name"
+          aria-label="Design name"
+          value={design.name}
+          maxLength={160}
+          readOnly={readOnly}
+          placeholder="Design name"
+          onFocus={(e) => e.target.select()}
+          onChange={(e) => edit({ ...design, name: e.target.value })}
+        />
+        <div className="cad-state">
+          {saved && (
+            <strong>
+              {saved.number} · Rev {saved.revision}
+            </strong>
+          )}
+          <span className={dirty ? "cad-caution" : ""}>{status}</span>
+          <span className="cad-approval">
+            {design.approved
+              ? "Approved"
+              : design.tested
+                ? "Physically tested"
+                : design.stage}
+          </span>
+        </div>
+        <div className="cad-actions">
+          {saved && (
+            <button onClick={onHistory}>
+              <History size={16} />
+              History
+            </button>
+          )}
+          {!readOnly && (
+            <>
+              <button disabled={!snapshot || busy} onClick={() => onSave(true)}>
+                <FilePlus2 size={16} />
+                Save As
+              </button>
+              <button
+                disabled={!snapshot || busy || (!dirty && !!saved)}
+                onClick={() => onSave(false)}
+              >
+                <Save size={16} />
+                Save
+              </button>
+            </>
+          )}
+          <select
+            aria-label="Export format"
+            value={format}
+            onChange={(e) => {
+              setFormat(e.target.value as Format);
+              setExportError("");
+            }}
+          >
+            {Object.keys(mime).map((f) => (
+              <option value={f} key={f}>
+                {f.toUpperCase()}
+              </option>
+            ))}
+          </select>
+          <button
+            className="cad-export"
+            onClick={runExport}
+            disabled={!snapshot || (format !== "json" && !snapshot[mode])}
+          >
+            <Download size={16} />
+            Export {format === "json" ? "design" : mode}
+          </button>
+        </div>
+      </div>
+      {exportError && (
+        <div className="cad-error" role="alert">
+          {exportError}
+        </div>
+      )}
+      <div className="cad-work">
+        {inspector && (
+          <Inspector
+            links={
+              <OrderLinks
+                {...{ orderId, saved, design, unit, dirty, readOnly, canLink }}
+                onChange={edit}
+              />
+            }
+            design={design}
+            materials={materials}
+            snapshot={snapshot}
+            unit={unit}
+            onUnit={onUnit}
+            onChange={edit}
+            disabled={readOnly || busy}
+            mustSave={mustSave}
+          />
+        )}
+        <Viewer
+          snapshot={snapshot}
+          error={error}
+          mode={mode}
+          onMode={(m) => {
+            setMode(m);
+            setExportError("");
+          }}
+          unit={unit}
+          inspector={inspector}
+          onToggle={() => setInspector(!inspector)}
+        />
+      </div>
+    </section>
+  );
+}

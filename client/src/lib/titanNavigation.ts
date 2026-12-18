@@ -144,6 +144,7 @@ export const NAV_CONFIG: NavSectionConfig[] = [
       { id: "customer-portal", name: "Customer Portal", icon: KeyRound, path: ROUTES.settings.customerPortal, roles: ["admin", "owner"] },
       { id: "users", name: "Users", icon: UserCog, path: ROUTES.users.list, roles: ["admin", "owner"] },
       { id: "ink-master", name: "Ink Master", icon: Droplets, path: ROUTES.inkMaster, groupLabel: "Mini Apps" },
+      { id: "carton-studio", name: "Carton Studio", icon: Package, path: ROUTES.cartonStudio },
     ],
   },
   {
