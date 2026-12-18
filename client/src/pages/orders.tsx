@@ -208,7 +208,7 @@ const ORDER_COLUMNS: ColumnDefinition[] = [
 
 export default function Orders() {
   const { user } = useAuth();
-  const { activeOrgId } = useActiveOrganizationRole({ enabled: Boolean(user) });
+  const { activeOrgId, isLoading: organizationLoading } = useActiveOrganizationRole({ enabled: Boolean(user) });
   const { toast } = useToast();
   const navigate = useNavigate();
   const location = useLocation();
@@ -305,8 +305,9 @@ export default function Orders() {
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("desc");
   const [stickySorting, setStickySorting] = useState(false);
   const [preferencesLoadedScope, setPreferencesLoadedScope] = useState<string | null>(null);
+  const ordersOrganizationId = activeOrgId ?? user?.lastActiveOrgId ?? null;
   const ordersPreferenceScope = user?.id
-    ? `${user.lastActiveOrgId ?? "unknown"}:${user.id}`
+    ? `${ordersOrganizationId ?? "unknown"}:${user.id}`
     : null;
 
   // Restore only this user's active-organization preference. The status-pill
@@ -319,7 +320,7 @@ export default function Orders() {
     }
 
     const preferences = resolveOrdersListViewPreferences(
-      readPersistedOrdersListPreferences(user.id, user.lastActiveOrgId ?? null),
+      readPersistedOrdersListPreferences(user.id, ordersOrganizationId),
     );
     setStickySorting(preferences.stickySorting);
     setPageSize(preferences.pageSize);
@@ -328,12 +329,12 @@ export default function Orders() {
     setStatusPillSelection(preferences.statusPillSelection);
     setIncludeThumbnails(preferences.includeThumbnails);
     setPreferencesLoadedScope(ordersPreferenceScope);
-  }, [ordersPreferenceScope, user?.id, user?.lastActiveOrgId]);
+  }, [ordersPreferenceScope, user?.id, ordersOrganizationId]);
 
   useEffect(() => {
     if (!user?.id || !ordersPreferenceScope || preferencesLoadedScope !== ordersPreferenceScope) return;
 
-    persistOrdersListPreferences(user.id, user.lastActiveOrgId ?? null, {
+    persistOrdersListPreferences(user.id, ordersOrganizationId, {
       version: 1,
       stickySorting,
       // Turning sticky sorting off deliberately clears the remembered sort.
@@ -345,7 +346,7 @@ export default function Orders() {
       statusPillSelection: stickySorting ? statusPillSelection : null,
       includeThumbnails,
     });
-  }, [includeThumbnails, ordersPreferenceScope, pageSize, preferencesLoadedScope, sortDirection, sortKey, statusPillSelection, stickySorting, user?.id, user?.lastActiveOrgId]);
+  }, [includeThumbnails, ordersPreferenceScope, pageSize, preferencesLoadedScope, sortDirection, sortKey, statusPillSelection, stickySorting, user?.id, ordersOrganizationId]);
 
   // Auto-show Payment Status column for closed/canceled views
   useEffect(() => {
@@ -367,7 +368,7 @@ export default function Orders() {
   }, [stateFilter, columnSettings, setColumnSettings]);
 
   const pillFilterEnabled = true;
-  const { data: pillsForFilter, isLoading: pillsForFilterLoading } = useOrderStatusPills();
+  const { data: pillsForFilter, isLoading: pillsForFilterLoading, error: statusPillError, refetch: refetchStatusPills } = useOrderStatusPills();
   const activeStatusPills = useMemo(() => activeOrderStatusPills(pillsForFilter), [pillsForFilter]);
   const selectedStatusPillIds = useMemo(
     () => selectedOrderStatusPillIds(isDashboardDueDrilldown ? null : statusPillSelection, activeStatusPills),
@@ -420,6 +421,7 @@ export default function Orders() {
 
   // Stable filters object for query key consistency
   const ordersFilters = useMemo(() => ({
+    organizationId: ordersOrganizationId ?? undefined,
     search: isDashboardDueDrilldown ? undefined : debouncedSearch || undefined,
     // Due-window links use the Dashboard's active-order predicate, which
     // includes production-complete Orders until they are closed/canceled.
@@ -433,7 +435,7 @@ export default function Orders() {
     includeThumbnails,
     sortBy: sortKey,
     sortDir: sortDirection,
-  }), [debouncedSearch, dueFilter, invoiceFilter, isDashboardDueDrilldown, stateFilter, statusPillIdsForQuery, priorityFilter, page, pageSize, includeThumbnails, sortKey, sortDirection]);
+  }), [ordersOrganizationId, debouncedSearch, dueFilter, invoiceFilter, isDashboardDueDrilldown, stateFilter, statusPillIdsForQuery, priorityFilter, page, pageSize, includeThumbnails, sortKey, sortDirection]);
 
   // Every change to the server query shape starts at the first matching page.
   useEffect(() => {
@@ -441,7 +443,10 @@ export default function Orders() {
   }, [debouncedSearch, dueFilter, invoiceFilter, stateFilter, statusPillIdsForQuery, priorityFilter, productionFilter, proofFilter, pageSize, sortKey, sortDirection]);
 
   // Fetch orders with pagination support
-  const { data: ordersData, isLoading, error } = useOrders(ordersFilters);
+  const waitingForSelectedPills = !isDashboardDueDrilldown && Boolean(statusPillSelection?.length) && !pillsForFilter;
+  const listReady = !organizationLoading && Boolean(ordersPreferenceScope && preferencesLoadedScope === ordersPreferenceScope) && !waitingForSelectedPills;
+  const { data: ordersData, isLoading, error, refetch } = useOrders(ordersFilters, { enabled: listReady });
+  const loadError = waitingForSelectedPills ? statusPillError : error;
 
   const isOrdersListResponse = (data: unknown): data is OrdersListResponse => {
     return !!data && typeof data === 'object' && !Array.isArray(data) && 'items' in data;
@@ -1326,7 +1331,14 @@ export default function Orders() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {isLoading ? (
+                {loadError && !ordersData ? (
+                  <TableRow>
+                    <TableCell colSpan={visibleColumnCount} className="text-center py-8 text-muted-foreground">
+                      <p>{waitingForSelectedPills ? "Could not load saved status filters." : "Could not load orders."}</p>
+                      <Button variant="ghost" onClick={() => void (waitingForSelectedPills ? refetchStatusPills() : refetch())}>Try again</Button>
+                    </TableCell>
+                  </TableRow>
+                ) : !listReady || isLoading ? (
                   <TableRow>
                     <TableCell colSpan={visibleColumnCount} className="text-center py-8 text-muted-foreground">
                       <div className="flex items-center justify-center gap-2">

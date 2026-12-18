@@ -38,6 +38,8 @@ export const ordersListQueryKey = (filters?: OrdersQueryParams) => {
     startDate: filters.startDate,
     endDate: filters.endDate,
     due: filters.due,
+    invoice: filters.invoice,
+    organizationId: filters.organizationId,
   } : undefined;
   return ["orders", "list", stableFilters] as const;
 };
@@ -511,6 +513,8 @@ export interface OrdersFilterParams {
 
 // Query params type for paginated queries (includes pagination fields)
 export interface OrdersQueryParams extends OrdersFilterParams {
+  /** Cache scope for the Orders screen. The server still resolves the tenant. */
+  organizationId?: string;
   page?: number;
   pageSize?: number;
   includeThumbnails?: boolean;
@@ -518,22 +522,25 @@ export interface OrdersQueryParams extends OrdersFilterParams {
   sortDir?: 'asc' | 'desc';
 }
 
+type OrdersQueryOptions = { enabled: boolean };
+
 // Function overloads for backward compatibility
 // Legacy: no args or only filter params (no pagination) -> returns Order[]
 export function useOrders(): ReturnType<typeof useQuery<Order[], Error>>;
 export function useOrders(filters: OrdersFilterParams): ReturnType<typeof useQuery<Order[], Error>>;
 // Paginated: includes page/pageSize -> returns OrdersListResponse
-export function useOrders(filters: OrdersQueryParams & { page: number }): ReturnType<typeof useQuery<OrdersListResponse, Error>>;
-export function useOrders(filters: OrdersQueryParams & { pageSize: number }): ReturnType<typeof useQuery<OrdersListResponse, Error>>;
+export function useOrders(filters: OrdersQueryParams & { page: number }, options?: OrdersQueryOptions): ReturnType<typeof useQuery<OrdersListResponse, Error>>;
+export function useOrders(filters: OrdersQueryParams & { pageSize: number }, options?: OrdersQueryOptions): ReturnType<typeof useQuery<OrdersListResponse, Error>>;
 
 // Implementation
-export function useOrders(filters?: OrdersQueryParams): any {
+export function useOrders(filters?: OrdersQueryParams, options?: OrdersQueryOptions): any {
   // Determine if paginated request
   const isPaginated = filters?.page !== undefined || filters?.pageSize !== undefined;
 
   return useQuery({
     queryKey: ordersListQueryKey(filters),
-    queryFn: async () => {
+    enabled: options?.enabled,
+    queryFn: async ({ signal }) => {
       const params = new URLSearchParams();
       if (filters?.search) params.append("search", filters.search);
       if (filters?.status) params.append("status", filters.status);
@@ -555,7 +562,7 @@ export function useOrders(filters?: OrdersQueryParams): any {
       if (filters?.sortDir) params.append("sortDir", filters.sortDir);
 
       const url = `/api/orders${params.toString() ? `?${params.toString()}` : ""}`;
-      const response = await apiFetch(url, { credentials: "include" });
+      const response = await apiFetch(url, { credentials: "include", signal });
       if (!response.ok) throw new Error("Failed to fetch orders");
       const data = await response.json();
       
@@ -568,7 +575,7 @@ export function useOrders(filters?: OrdersQueryParams): any {
     },
     staleTime: 60_000,
     refetchOnMount: 'always', // Invoice settlement can change outside this screen.
-    placeholderData: (prev) => prev,
+    placeholderData: options ? undefined : (prev) => prev,
   });
 }
 

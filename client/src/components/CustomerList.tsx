@@ -865,7 +865,8 @@ export default function CustomerList({
 
       {!collapse && (
         <div data-testid="customer-list-body">
-          {isLoading ? loadingState : (isError || Boolean(error)) ? errorState : customers.length === 0 ? emptyState : viewMode === "enhanced" ? enhancedTable : splitList}
+          {(isError || Boolean(error)) && errorState}
+          {isLoading ? loadingState : data ? (customers.length === 0 ? emptyState : viewMode === "enhanced" ? enhancedTable : splitList) : null}
         </div>
       )}
 
