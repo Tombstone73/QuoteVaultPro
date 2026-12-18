@@ -1,6 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import type { OrderAttachment, InsertOrderAttachment, UpdateOrderAttachment, JobFile, InsertJobFile } from "@shared/schema";
-import { orderDetailQueryKey, orderTimelineQueryKey } from "./useOrders";
+import { invalidateOrderListPreviews, orderDetailQueryKey, orderTimelineQueryKey } from "./useOrders";
 import { normalizeOrderFileRows } from "@/lib/attachments/orderFileRows";
 import { apiFetch } from "@/lib/queryClient";
 import { invalidateCachedAssetUrl } from "@/lib/assetUrlCache";
@@ -113,6 +113,7 @@ export function useAttachFileToOrder(orderId: string) {
     onSuccess: () => {
       // Invalidate order files query to refetch
       queryClient.invalidateQueries({ queryKey: ['/api/orders', orderId, 'files'] });
+      void invalidateOrderListPreviews(queryClient, orderId);
       queryClient.invalidateQueries({ queryKey: ['/api/orders', orderId, 'artwork-summary'] });
       queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(orderId) });
     },
@@ -144,6 +145,7 @@ export function useUpdateOrderFile(orderId: string) {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/orders', orderId, 'files'] });
+      void invalidateOrderListPreviews(queryClient, orderId);
       queryClient.invalidateQueries({ queryKey: ['/api/orders', orderId, 'artwork-summary'] });
       queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(orderId) });
     },
@@ -173,6 +175,7 @@ export function useDetachOrderFile(orderId: string) {
     onSuccess: (_, fileId) => {
       invalidateCachedAssetUrl(fileId);
       queryClient.invalidateQueries({ queryKey: ['/api/orders', orderId, 'files'] });
+      void invalidateOrderListPreviews(queryClient, orderId);
       queryClient.invalidateQueries({ queryKey: ['/api/orders', orderId, 'artwork-summary'] });
       queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(orderId) });
     },
@@ -311,6 +314,7 @@ export function useAttachFileToOrderLineItem(orderId: string, lineItemId: string
       // Invalidate relevant queries
       queryClient.invalidateQueries({ queryKey: ['/api/orders', orderId, 'line-items', lineItemId, 'files'] });
       queryClient.invalidateQueries({ queryKey: ['/api/orders', orderId, 'files'] });
+      void invalidateOrderListPreviews(queryClient, orderId);
       queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId) });
     },
   });
@@ -340,6 +344,7 @@ export function useDetachOrderLineItemFile(orderId: string, lineItemId: string) 
       invalidateCachedAssetUrl(fileId);
       queryClient.invalidateQueries({ queryKey: ['/api/orders', orderId, 'line-items', lineItemId, 'files'] });
       queryClient.invalidateQueries({ queryKey: ['/api/orders', orderId, 'files'] });
+      void invalidateOrderListPreviews(queryClient, orderId);
       queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId) });
     },
   });

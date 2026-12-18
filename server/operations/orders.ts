@@ -67,7 +67,7 @@ export const closeStaffOrder=defineStaffProtected({...staff,id:'orders.close',ve
 const text = z.string().optional();
 export const orderListInput = z.object({ search: text, status: text, state: text, priority: text, customerId: text,
   view:z.literal('summary').optional(),
-  startDate: text, endDate: text, statusPillId: text, statusPillIds: z.array(z.string()).optional(), sortBy: text,
+  startDate: text, endDate: text, statusPillId: text, statusPillIds: z.array(z.string()).optional(), statusPillSelection: z.array(z.string()).optional(), sortBy: text,
   sortDir: z.enum(['asc','desc']).optional(), page: z.number().int().min(1).optional(), pageSize: z.number().int().min(1).max(200).optional(),
   due: z.enum(['today','tomorrow','overdue']).optional(), invoice: z.enum(['no_invoice','has_invoice']).optional(),
 }).strict();

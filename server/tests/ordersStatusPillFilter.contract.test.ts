@@ -14,7 +14,7 @@ describe("Orders status-pill multi-select contract", () => {
   it("applies selected pills, including an explicit empty selection, before count and pagination", () => {
     const repository = read("server/storage/orders.repo.ts");
     const filterIndex = repository.indexOf("if (opts.statusPillIds !== undefined)");
-    const countIndex = repository.indexOf("const [{ totalCount }]");
+    const countIndex = repository.indexOf("const [count]");
     const paginationIndex = repository.indexOf(".limit(pageSize)");
 
     expect(repository).toContain("? inArray(orders.statusPillId, opts.statusPillIds)");
@@ -27,7 +27,7 @@ describe("Orders status-pill multi-select contract", () => {
   it("applies explicit persisted lifecycle selection to the same native count and page population", () => {
     const repository = read("server/storage/orders.repo.ts");
     const filterIndex = repository.indexOf("if (opts.states !== undefined)");
-    const countIndex = repository.indexOf("const [{ totalCount }]");
+    const countIndex = repository.indexOf("const [count]");
     const paginationIndex = repository.indexOf(".limit(pageSize)");
     expect(repository).toContain("opts.states.length > 0 ? inArray(orders.state, opts.states) : sql`false`");
     expect(filterIndex).toBeGreaterThan(-1);

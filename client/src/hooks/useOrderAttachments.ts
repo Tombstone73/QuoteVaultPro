@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
+  invalidateOrderListPreviews,
   orderDetailQueryKey,
   ordersListQueryKey,
   orderTimelineQueryKey,
@@ -32,6 +33,7 @@ export function useDeleteOrderAttachment(orderId: string) {
       queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId) });
       queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(orderId) });
       queryClient.invalidateQueries({ queryKey: ordersListQueryKey() });
+      void invalidateOrderListPreviews(queryClient, orderId);
     },
   });
 }

@@ -33,6 +33,7 @@ export const ordersListQueryKey = (filters?: OrdersQueryParams) => {
     state: filters.state,
     statusPillId: filters.statusPillId,
     statusPillIds: filters.statusPillIds ? [...filters.statusPillIds].sort() : filters.statusPillIds,
+    statusPillSelection: filters.statusPillSelection && Array.from(new Set(filters.statusPillSelection)).sort(),
     priority: filters.priority,
     customerId: filters.customerId,
     startDate: filters.startDate,
@@ -73,6 +74,13 @@ export function isNonWorkflowOrderHeaderPatch(patch: Record<string, unknown>): b
   return Object.keys(patch).every((field) => NON_WORKFLOW_ORDER_HEADER_FIELDS.has(field));
 }
 
+export function invalidateOrderListPreviews(queryClient: QueryClient, orderId?: string) {
+  return queryClient.invalidateQueries({
+    queryKey: ["orders", "list-previews"],
+    predicate: query => !orderId || (Array.isArray(query.queryKey[3]) && query.queryKey[3].includes(orderId)),
+  });
+}
+
 export function invalidateOrderOperationalQueries(queryClient: QueryClient, orderId?: string, options?: { detailAlreadyRefreshed?: boolean }) {
   if (orderId) {
     // List Close Job actions subscribe to this canonical preview separately
@@ -86,6 +94,7 @@ export function invalidateOrderOperationalQueries(queryClient: QueryClient, orde
   }
 
   queryClient.invalidateQueries({ queryKey: ["orders", "list"] });
+  void invalidateOrderListPreviews(queryClient, orderId);
   queryClient.invalidateQueries({ queryKey: ["/api/operational-summary"] });
   queryClient.invalidateQueries({ queryKey: ["/api/prepress/queue"] });
   queryClient.invalidateQueries({ queryKey: ["/api/design/queue"] });
@@ -486,6 +495,8 @@ export type OrderRow = Order & {
 // Paginated response (matches Quotes pattern)
 export type OrdersListResponse = {
   items: OrderRow[];
+  /** Server-resolved status filter. Null means every active status was selected. */
+  effectiveStatusPillIds?: string[] | null;
   page: number;
   pageSize: number;
   totalCount: number;
@@ -501,6 +512,8 @@ export interface OrdersFilterParams {
   state?: string;
   statusPillId?: string;
   statusPillIds?: string[];
+  /** Saved Orders filter. The server resolves this selection against active tenant statuses. */
+  statusPillSelection?: string[];
   priority?: string;
   customerId?: string;
   startDate?: string;
@@ -547,6 +560,7 @@ export function useOrders(filters?: OrdersQueryParams, options?: OrdersQueryOpti
       if (filters?.state) params.append("state", filters.state);
       if (filters?.statusPillId) params.append("statusPillId", filters.statusPillId);
       if (filters?.statusPillIds !== undefined) params.append("statusPillIds", filters.statusPillIds.join(","));
+      if (filters?.statusPillSelection !== undefined) params.append("statusPillSelection", filters.statusPillSelection.join(","));
       if (filters?.priority) params.append("priority", filters.priority);
       if (filters?.customerId) params.append("customerId", filters.customerId);
       if (filters?.startDate) params.append("startDate", filters.startDate);
@@ -565,7 +579,10 @@ export function useOrders(filters?: OrdersQueryParams, options?: OrdersQueryOpti
       const response = await apiFetch(url, { credentials: "include", signal });
       if (!response.ok) throw new Error("Failed to fetch orders");
       const data = await response.json();
-      
+      if (filters?.statusPillSelection !== undefined && !(data && typeof data === "object" && "effectiveStatusPillIds" in data)) {
+        throw new Error("Could not apply the saved status filter");
+      }
+
       // If legacy call (no pagination params) and server returns paginated shape, extract items
       if (!isPaginated && data && typeof data === 'object' && 'items' in data) {
         return data.items as Order[];
@@ -576,6 +593,26 @@ export function useOrders(filters?: OrdersQueryParams, options?: OrdersQueryOpti
     staleTime: 60_000,
     refetchOnMount: 'always', // Invoice settlement can change outside this screen.
     placeholderData: options ? undefined : (prev) => prev,
+  });
+}
+
+type OrderListPreviews = Record<string, Pick<OrderRow,
+  "attachmentsSummary" | "previewThumbnailUrl" | "previewThumbnailUrls" | "previewThumbnailCount" | "previewImageUrl"
+>>;
+
+export function useOrderListPreviews(organizationId: string | null, orderIds: string[], enabled: boolean) {
+  const ids = [...orderIds].sort();
+  return useQuery<OrderListPreviews>({
+    queryKey: ["orders", "list-previews", organizationId, ids],
+    enabled: enabled && Boolean(organizationId) && ids.length > 0,
+    staleTime: 60_000,
+    refetchOnMount: "always",
+    queryFn: async ({ signal }) => {
+      const params = new URLSearchParams({ orderIds: ids.join(",") });
+      const response = await apiFetch(`/api/orders/list-previews?${params}`, { credentials: "include", signal });
+      if (!response.ok) throw new Error("Could not load artwork previews");
+      return response.json();
+    },
   });
 }
 

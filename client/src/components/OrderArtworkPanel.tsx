@@ -25,6 +25,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { FileIcon, Edit2, Trash2, Upload, Image as ImageIcon, Star, FileText, Loader2 } from "lucide-react";
+import { invalidateOrderListPreviews } from "@/hooks/useOrders";
 import { useOrderFiles, useUpdateOrderFile, useDetachOrderFile } from "@/hooks/useOrderFiles";
 import type { OrderFileWithUser } from "@/hooks/useOrderFiles";
 import { useToast } from "@/hooks/use-toast";
@@ -78,6 +79,7 @@ export function OrderArtworkPanel({ orderId, isAdminOrOwner }: OrderArtworkPanel
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "files"] });
+      void invalidateOrderListPreviews(queryClient, orderId);
       queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "artwork-summary"] });
       queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "timeline"] });
     },
@@ -129,6 +131,7 @@ export function OrderArtworkPanel({ orderId, isAdminOrOwner }: OrderArtworkPanel
 
       // Ensure list refresh even for local_dev branch (bypasses the hook mutation)
       queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "files"] });
+      void invalidateOrderListPreviews(queryClient, orderId);
       queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "artwork-summary"] });
       queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "timeline"] });
 

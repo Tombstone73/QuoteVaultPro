@@ -61,7 +61,7 @@ import {
     type CustomerContact,
     type InsertJobStatusLog,
 } from "@shared/schema";
-import { eq, and, or, ilike, gte, lte, asc, desc, sql, isNull, inArray, ne } from "drizzle-orm";
+import { eq, and, or, ilike, gte, lte, asc, desc, sql, isNull, inArray, notInArray, ne } from "drizzle-orm";
 import { deriveLineItemProofSummary, deriveOrderProofSummary, type LineItemProofSummary, type OrderProofSummary } from "@shared/orderProofStatus";
 import { deriveOrderInvoiceState, type OrderInvoiceStateSummary } from "@shared/orderInvoiceState";
 import { deriveOrderPaymentSummary, type OrderPaymentSummary } from "@shared/orderPaymentSummary";
@@ -776,7 +776,7 @@ export class OrdersRepository {
         return val != null ? Number(val) : null;
     }
 
-    private async getPreviewThumbnailsForOrderIds(organizationId: string, orderIds: string[]) {
+    async getPreviewThumbnailsForOrderIds(organizationId: string, orderIds: string[]) {
         const previewData: Map<string, {
             thumbnails: string[];
             totalCount: number;
@@ -879,6 +879,7 @@ export class OrdersRepository {
         states?: Array<"open" | "production_complete" | "closed" | "canceled">;
         statusPillId?: string;
         statusPillIds?: string[];
+        statusPillSelection?: string[];
         priority?: string;
         customerId?: string;
         startDate?: string;
@@ -935,6 +936,31 @@ export class OrdersRepository {
             conditions.push(opts.statusPillIds.length > 0
                 ? inArray(orders.statusPillId, opts.statusPillIds)
                 : sql`false`);
+        }
+        let effectiveStatusPillIds = sql<string[] | null>`null`;
+        if (opts.statusPillSelection !== undefined) {
+            const ids = opts.statusPillSelection;
+            if (!ids.length) {
+                conditions.push(sql`false`);
+                effectiveStatusPillIds = sql`array[]::varchar[]`;
+            } else {
+                // Resolve the saved selection with the page and count queries.
+                // Selecting every active status keeps the unfiltered list, as
+                // before, even when a saved ID was retired after selection.
+                const activeScope = and(eq(orderStatusPills.organizationId, organizationId), eq(orderStatusPills.isActive, true));
+                const selected = this.dbInstance.select({ id: orderStatusPills.id }).from(orderStatusPills)
+                    .where(and(activeScope, inArray(orderStatusPills.id, ids)));
+                const unselected = this.dbInstance.select({ id: orderStatusPills.id }).from(orderStatusPills)
+                    .where(and(activeScope, notInArray(orderStatusPills.id, ids)));
+                const selectedId = inArray(orderStatusPills.id, ids);
+                const effectiveSelection = this.dbInstance.select({ ids: sql`case
+                    when count(*) > 0 and bool_and(${selectedId}) then null
+                    else coalesce(array_agg(${orderStatusPills.id}) filter (where ${selectedId}), array[]::varchar[])
+                    end` }).from(orderStatusPills).where(activeScope);
+                effectiveStatusPillIds = sql`(${effectiveSelection})`;
+                conditions.push(sql`(${orders.statusPillId} in (${selected}) or
+                    (exists (${selected}) and not exists (${unselected})))`);
+            }
         }
         if (opts.priority) conditions.push(eq(orders.priority, opts.priority));
         if (opts.customerId) conditions.push(eq(orders.customerId, opts.customerId));
@@ -1078,8 +1104,8 @@ export class OrdersRepository {
             }
         }
 
-        const [{ totalCount }] = await this.dbInstance
-            .select({ totalCount: sql<number>`count(*)::int` })
+        const [count] = await this.dbInstance
+            .select({ totalCount: sql<number>`count(*)::int`, effectiveStatusPillIds })
             .from(orders)
             .where(whereClause);
 
@@ -1268,9 +1294,11 @@ export class OrdersRepository {
             proofLineItemId: orderSummaries.get(order.id)?.proofLineItemId ?? null,
         }});
 
+        const totalCount = count.totalCount;
         const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
         return {
             items,
+            ...(opts.statusPillSelection !== undefined && { effectiveStatusPillIds: count.effectiveStatusPillIds }),
             page,
             pageSize,
             totalCount,

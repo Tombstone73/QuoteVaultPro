@@ -10,6 +10,7 @@ type OrdersArtworkPreviewCellProps = {
   row: OrderRow;
   includeThumbnails: boolean;
   loading: boolean;
+  previewsPending?: boolean;
   onOpenArtwork: (orderId: string, target?: OrdersArtworkViewerTarget) => void;
 };
 
@@ -21,6 +22,7 @@ export function OrdersArtworkPreviewCell({
   row,
   includeThumbnails,
   loading,
+  previewsPending,
   onOpenArtwork,
 }: OrdersArtworkPreviewCellProps) {
   const summary = row.attachmentsSummary;
@@ -41,6 +43,10 @@ export function OrdersArtworkPreviewCell({
   };
 
   const stopPointerPropagation = (event: PointerEvent<HTMLButtonElement>) => event.stopPropagation();
+
+  if (includeThumbnails && previewsPending) {
+    return <span className="flex h-8 items-center text-muted-foreground" role="img" aria-label="Loading artwork previews"><Loader2 className="h-4 w-4 animate-spin" /></span>;
+  }
 
   if (!includeThumbnails || ((!summary || totalCount === 0) && !rowThumbSrc)) {
     return (

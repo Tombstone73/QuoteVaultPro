@@ -1959,9 +1959,208 @@ export async function registerOrderRoutes(
     });
 
     // Orders routes
+    type ListArtworkSummary = NonNullable<Awaited<ReturnType<typeof storage.getAllOrdersPaginated>>["items"][number]["attachmentsSummary"]>;
+
+    async function readOrderListArtwork(organizationId: string, summaries: Map<string, ListArtworkSummary>) {
+        const orderIds = Array.from(summaries.keys());
+        const previewUrlByOrderId: Record<string, string | null> = {};
+        const previewUrlsByOrderId: Record<string, string[]> = {};
+        const previewCountByOrderId: Record<string, number> = {};
+
+        for (const orderId of orderIds) {
+            const attachmentsSummary = summaries.get(orderId) ?? { totalCount: 0, previews: [] };
+            const previews = attachmentsSummary.previews ?? [];
+            const totalCount = attachmentsSummary.totalCount ?? 0;
+
+            previewCountByOrderId[orderId] = totalCount;
+
+            const urls = Array.from(
+                new Set(
+                    previews
+                        .map((p) => p.thumbnailUrl)
+                        .filter((u): u is string => typeof u === 'string' && u.length > 0)
+                )
+            ).slice(0, 3);
+
+            previewUrlsByOrderId[orderId] = urls;
+            previewUrlByOrderId[orderId] = urls[0] ?? null;
+        }
+
+        // Fallback: if an order has no order-level attachment previews,
+        // use the first available order_line_item asset thumbnail (batched; no N+1).
+        const needsFallbackOrderIds = orderIds.filter((id) => (previewUrlsByOrderId[id]?.length ?? 0) === 0);
+        if (needsFallbackOrderIds.length) {
+            try {
+                const lineItemRows = await db
+                    .select({
+                        orderId: orderLineItems.orderId,
+                        lineItemId: orderLineItems.id,
+                    })
+                    .from(orderLineItems)
+                    .innerJoin(orders, eq(orders.id, orderLineItems.orderId))
+                    .where(
+                        and(
+                            inArray(orderLineItems.orderId, needsFallbackOrderIds),
+                            eq(orders.organizationId, organizationId),
+                            sql`lower(trim(coalesce(${orderLineItems.status}, ''))) not in ('canceled', 'cancelled', 'void', 'voided')`,
+                        )
+                    );
+
+                const lineItemIds = lineItemRows.map((r) => r.lineItemId).filter(Boolean) as string[];
+                if (lineItemIds.length) {
+                    const linkRows = await db
+                        .select({
+                            orderId: orderLineItems.orderId,
+                            assetId: assetLinks.assetId,
+                            role: assetLinks.role,
+                            createdAt: assetLinks.createdAt,
+                        })
+                        .from(assetLinks)
+                        .innerJoin(orderLineItems, eq(orderLineItems.id, assetLinks.parentId))
+                        .innerJoin(orders, eq(orders.id, orderLineItems.orderId))
+                        .where(
+                            and(
+                                eq(assetLinks.organizationId, organizationId),
+                                eq(assetLinks.parentType, 'order_line_item'),
+                                inArray(assetLinks.parentId, lineItemIds),
+                                inArray(orderLineItems.orderId, needsFallbackOrderIds),
+                                eq(orders.organizationId, organizationId),
+                                sql`lower(trim(coalesce(${orderLineItems.status}, ''))) not in ('canceled', 'cancelled', 'void', 'voided')`,
+                            )
+                        )
+                        .orderBy(desc(assetLinks.createdAt));
+
+                    const assetIds = Array.from(
+                        new Set(linkRows.map((r) => r.assetId).filter(Boolean) as string[])
+                    );
+
+                    if (assetIds.length) {
+                        const [assetRows, variantRows] = await Promise.all([
+                            db
+                                .select()
+                                .from(assets)
+                                .where(and(eq(assets.organizationId, organizationId), inArray(assets.id, assetIds))),
+                            db
+                                .select()
+                                .from(assetVariants)
+                                .where(
+                                    and(
+                                        eq(assetVariants.organizationId, organizationId),
+                                        inArray(assetVariants.assetId, assetIds)
+                                    )
+                                ),
+                        ]);
+
+                        const variantsByAssetId = new Map<string, any[]>();
+                        for (const v of variantRows as any[]) {
+                            const key = String(v.assetId);
+                            const list = variantsByAssetId.get(key) ?? [];
+                            list.push(v);
+                            variantsByAssetId.set(key, list);
+                        }
+
+                        const assetsById = new Map<string, any>();
+                        for (const a of assetRows as any[]) {
+                            assetsById.set(String(a.id), {
+                                ...a,
+                                variants: variantsByAssetId.get(String(a.id)) ?? [],
+                            });
+                        }
+
+                        const { enrichAssetPreviewUrls } = await import('../services/assets/enrichAssetWithUrls');
+
+                        const thumbByAssetId = new Map<string, string | null>();
+                        await Promise.all(assetIds.map(async (assetId) => {
+                            const asset = assetsById.get(assetId);
+                            if (!asset) return;
+                            const enriched = await enrichAssetPreviewUrls(asset);
+                            const thumb =
+                                (enriched as any).previewThumbnailUrl ??
+                                (enriched as any).thumbnailUrl ??
+                                (enriched as any).thumbUrl ??
+                                null;
+                            thumbByAssetId.set(assetId, typeof thumb === 'string' && thumb.length ? thumb : null);
+                        }));
+
+                        const linksByOrderId: Record<string, Array<{ assetId: string; role: string }>> = {};
+                        for (const row of linkRows as any[]) {
+                            const orderId = String(row.orderId);
+                            const assetId = String(row.assetId);
+                            const role = String(row.role ?? 'other');
+                            if (!linksByOrderId[orderId]) linksByOrderId[orderId] = [];
+                            linksByOrderId[orderId].push({ assetId, role });
+                        }
+
+                        // For overflow indicator: count distinct assets per order (even if thumb not ready).
+                        for (const orderId of needsFallbackOrderIds) {
+                            if ((previewCountByOrderId[orderId] ?? 0) > 0) continue;
+                            const links = linksByOrderId[orderId] ?? [];
+                            const uniqueAssetCount = new Set(links.map((l) => l.assetId).filter(Boolean)).size;
+                            if (uniqueAssetCount > 0) previewCountByOrderId[orderId] = uniqueAssetCount;
+                        }
+
+                        const logOnce = createRequestLogOnce();
+                        let appliedFallbackCount = 0;
+
+                        for (const orderId of needsFallbackOrderIds) {
+                            if ((previewUrlsByOrderId[orderId]?.length ?? 0) > 0) continue;
+
+                            const links = linksByOrderId[orderId] ?? [];
+                            if (!links.length) continue;
+
+                            const primaryLinks = links.filter((l) => l.role === 'primary');
+                            const otherLinks = links.filter((l) => l.role !== 'primary');
+                            const candidates = [...primaryLinks, ...otherLinks];
+
+                            const picked: string[] = [];
+                            const seen = new Set<string>();
+                            for (const c of candidates) {
+                                const url = thumbByAssetId.get(c.assetId) ?? null;
+                                if (!url) continue;
+                                if (seen.has(url)) continue;
+                                seen.add(url);
+                                picked.push(url);
+                                if (picked.length >= 3) break;
+                            }
+
+                            if (picked.length) {
+                                previewUrlsByOrderId[orderId] = picked;
+                                previewUrlByOrderId[orderId] = picked[0] ?? null;
+                                appliedFallbackCount += 1;
+                            }
+                        }
+
+                        if (appliedFallbackCount > 0) {
+                            logOnce(
+                                'orders-list-line-item-thumb-fallback',
+                                '[OrdersList] Using line-item asset thumbnails as fallback for',
+                                appliedFallbackCount,
+                                'orders'
+                            );
+                        }
+                    }
+                }
+            } catch (fallbackError: any) {
+                // Fail-soft: thumbnails are optional.
+                console.warn(
+                    '[OrdersList] Line-item asset thumbnail fallback failed (fail-soft):',
+                    fallbackError?.message || String(fallbackError)
+                );
+            }
+        }
+
+        return Object.fromEntries(Array.from(summaries, ([id, { totalCount, previews }]) => [id, {
+            attachmentsSummary: { totalCount, previews },
+            previewThumbnailUrl: previewUrlByOrderId[id] ?? null,
+            previewThumbnailUrls: previewUrlsByOrderId[id] ?? [],
+            previewThumbnailCount: previewCountByOrderId[id] ?? 0,
+            previewImageUrl: previewUrlByOrderId[id] ?? null,
+        }]));
+    }
+
     async function readOrderList(organizationId: string, input: z.infer<typeof orderListInput>, includeThumbnails = false, onlyIds?:string[]) {
-            const { due: dueFilter, invoice: invoiceFilter, sortBy, sortDir = 'desc', statusPillIds } = input;
-            if (input.page !== undefined || input.pageSize !== undefined) {
+            const { due: dueFilter, invoice: invoiceFilter, sortBy, sortDir = 'desc', statusPillIds, statusPillSelection } = input;
+            if (input.page !== undefined || input.pageSize !== undefined || statusPillSelection !== undefined) {
                 const { page = 1, pageSize = 25 } = input;
                 const result = await readOrderPage(storage, organizationId, {
                     ...(onlyIds && {onlyIds}),
@@ -1970,6 +2169,7 @@ export async function registerOrderRoutes(
                     state: input.state,
                     statusPillId: input.statusPillId,
                     ...(statusPillIds !== undefined ? { statusPillIds } : {}),
+                    statusPillSelection,
                     priority: input.priority,
                     customerId: input.customerId,
                     startDate: input.startDate,
@@ -1983,234 +2183,10 @@ export async function registerOrderRoutes(
                     includeThumbnails,
                 });
 
-                // If thumbnails are requested, return:
-                // - attachmentsSummary: totalCount + up to 3 preview thumbs per order
-                // - previewThumbnailUrl: back-compat single preview (first preview thumb)
-                // - previewThumbnailUrls: up to 3 preview thumbs per order (prefer attachments, else line-item assets)
-                // Server generates usable URLs (no client-side URL construction).
-                if (includeThumbnails && result?.items?.length) {
-                    try {
-                        const orderIds = result.items.map((o: any) => o.id).filter(Boolean);
-                        if (orderIds.length) {
-                            const attachmentsSummaryByOrderId: Record<
-                                string,
-                                { totalCount: number; previews: Array<{ id: string; filename: string; mimeType?: string | null; thumbnailUrl?: string | null }> }
-                            > = {};
-
-                            const previewUrlByOrderId: Record<string, string | null> = {};
-                            const previewUrlsByOrderId: Record<string, string[]> = {};
-                            const previewCountByOrderId: Record<string, number> = {};
-
-                            for (const orderId of orderIds) {
-                                const item = result.items.find((entry: any) => entry.id === orderId);
-                                const attachmentsSummary = item?.attachmentsSummary ?? { totalCount: 0, previews: [] };
-                                const previews = attachmentsSummary.previews ?? [];
-                                const totalCount = attachmentsSummary.totalCount ?? 0;
-
-                                attachmentsSummaryByOrderId[orderId] = {
-                                    totalCount,
-                                    previews,
-                                };
-
-                                previewCountByOrderId[orderId] = totalCount;
-
-                                const urls = Array.from(
-                                    new Set(
-                                        previews
-                                            .map((p) => p.thumbnailUrl)
-                                            .filter((u): u is string => typeof u === 'string' && u.length > 0)
-                                    )
-                                ).slice(0, 3);
-
-                                previewUrlsByOrderId[orderId] = urls;
-                                previewUrlByOrderId[orderId] = urls[0] ?? null;
-                            }
-
-                            // Fallback: if an order has no order-level attachment previews,
-                            // use the first available order_line_item asset thumbnail (batched; no N+1).
-                            const needsFallbackOrderIds = orderIds.filter((id) => (previewUrlsByOrderId[id]?.length ?? 0) === 0);
-                            if (needsFallbackOrderIds.length) {
-                                try {
-                                    const lineItemRows = await db
-                                        .select({
-                                            orderId: orderLineItems.orderId,
-                                            lineItemId: orderLineItems.id,
-                                        })
-                                        .from(orderLineItems)
-                                        .innerJoin(orders, eq(orders.id, orderLineItems.orderId))
-                                        .where(
-                                            and(
-                                                inArray(orderLineItems.orderId, needsFallbackOrderIds),
-                                                eq(orders.organizationId, organizationId),
-                                                sql`lower(trim(coalesce(${orderLineItems.status}, ''))) not in ('canceled', 'cancelled', 'void', 'voided')`,
-                                            )
-                                        );
-
-                                    const lineItemIds = lineItemRows.map((r) => r.lineItemId).filter(Boolean) as string[];
-                                    if (lineItemIds.length) {
-                                        const linkRows = await db
-                                            .select({
-                                                orderId: orderLineItems.orderId,
-                                                assetId: assetLinks.assetId,
-                                                role: assetLinks.role,
-                                                createdAt: assetLinks.createdAt,
-                                            })
-                                            .from(assetLinks)
-                                            .innerJoin(orderLineItems, eq(orderLineItems.id, assetLinks.parentId))
-                                            .innerJoin(orders, eq(orders.id, orderLineItems.orderId))
-                                            .where(
-                                                and(
-                                                    eq(assetLinks.organizationId, organizationId),
-                                                    eq(assetLinks.parentType, 'order_line_item'),
-                                                    inArray(assetLinks.parentId, lineItemIds),
-                                                    inArray(orderLineItems.orderId, needsFallbackOrderIds),
-                                                    eq(orders.organizationId, organizationId),
-                                                    sql`lower(trim(coalesce(${orderLineItems.status}, ''))) not in ('canceled', 'cancelled', 'void', 'voided')`,
-                                                )
-                                            )
-                                            .orderBy(desc(assetLinks.createdAt));
-
-                                        const assetIds = Array.from(
-                                            new Set(linkRows.map((r) => r.assetId).filter(Boolean) as string[])
-                                        );
-
-                                        if (assetIds.length) {
-                                            const [assetRows, variantRows] = await Promise.all([
-                                                db
-                                                    .select()
-                                                    .from(assets)
-                                                    .where(and(eq(assets.organizationId, organizationId), inArray(assets.id, assetIds))),
-                                                db
-                                                    .select()
-                                                    .from(assetVariants)
-                                                    .where(
-                                                        and(
-                                                            eq(assetVariants.organizationId, organizationId),
-                                                            inArray(assetVariants.assetId, assetIds)
-                                                        )
-                                                    ),
-                                            ]);
-
-                                            const variantsByAssetId = new Map<string, any[]>();
-                                            for (const v of variantRows as any[]) {
-                                                const key = String(v.assetId);
-                                                const list = variantsByAssetId.get(key) ?? [];
-                                                list.push(v);
-                                                variantsByAssetId.set(key, list);
-                                            }
-
-                                            const assetsById = new Map<string, any>();
-                                            for (const a of assetRows as any[]) {
-                                                assetsById.set(String(a.id), {
-                                                    ...a,
-                                                    variants: variantsByAssetId.get(String(a.id)) ?? [],
-                                                });
-                                            }
-
-                                            const { enrichAssetPreviewUrls } = await import('../services/assets/enrichAssetWithUrls');
-
-                                            const thumbByAssetId = new Map<string, string | null>();
-                                            await Promise.all(assetIds.map(async (assetId) => {
-                                                const asset = assetsById.get(assetId);
-                                                if (!asset) return;
-                                                const enriched = await enrichAssetPreviewUrls(asset);
-                                                const thumb =
-                                                    (enriched as any).previewThumbnailUrl ??
-                                                    (enriched as any).thumbnailUrl ??
-                                                    (enriched as any).thumbUrl ??
-                                                    null;
-                                                thumbByAssetId.set(assetId, typeof thumb === 'string' && thumb.length ? thumb : null);
-                                            }));
-
-                                            const linksByOrderId: Record<string, Array<{ assetId: string; role: string }>> = {};
-                                            for (const row of linkRows as any[]) {
-                                                const orderId = String(row.orderId);
-                                                const assetId = String(row.assetId);
-                                                const role = String(row.role ?? 'other');
-                                                if (!linksByOrderId[orderId]) linksByOrderId[orderId] = [];
-                                                linksByOrderId[orderId].push({ assetId, role });
-                                            }
-
-                                            // For overflow indicator: count distinct assets per order (even if thumb not ready).
-                                            for (const orderId of needsFallbackOrderIds) {
-                                                if ((previewCountByOrderId[orderId] ?? 0) > 0) continue;
-                                                const links = linksByOrderId[orderId] ?? [];
-                                                const uniqueAssetCount = new Set(links.map((l) => l.assetId).filter(Boolean)).size;
-                                                if (uniqueAssetCount > 0) previewCountByOrderId[orderId] = uniqueAssetCount;
-                                            }
-
-                                            const logOnce = createRequestLogOnce();
-                                            let appliedFallbackCount = 0;
-
-                                            for (const orderId of needsFallbackOrderIds) {
-                                                if ((previewUrlsByOrderId[orderId]?.length ?? 0) > 0) continue;
-
-                                                const links = linksByOrderId[orderId] ?? [];
-                                                if (!links.length) continue;
-
-                                                const primaryLinks = links.filter((l) => l.role === 'primary');
-                                                const otherLinks = links.filter((l) => l.role !== 'primary');
-                                                const candidates = [...primaryLinks, ...otherLinks];
-
-                                                const picked: string[] = [];
-                                                const seen = new Set<string>();
-                                                for (const c of candidates) {
-                                                    const url = thumbByAssetId.get(c.assetId) ?? null;
-                                                    if (!url) continue;
-                                                    if (seen.has(url)) continue;
-                                                    seen.add(url);
-                                                    picked.push(url);
-                                                    if (picked.length >= 3) break;
-                                                }
-
-                                                if (picked.length) {
-                                                    previewUrlsByOrderId[orderId] = picked;
-                                                    previewUrlByOrderId[orderId] = picked[0] ?? null;
-                                                    appliedFallbackCount += 1;
-                                                }
-                                            }
-
-                                            if (appliedFallbackCount > 0) {
-                                                logOnce(
-                                                    'orders-list-line-item-thumb-fallback',
-                                                    '[OrdersList] Using line-item asset thumbnails as fallback for',
-                                                    appliedFallbackCount,
-                                                    'orders'
-                                                );
-                                            }
-                                        }
-                                    }
-                                } catch (fallbackError: any) {
-                                    // Fail-soft: thumbnails are optional.
-                                    console.warn(
-                                        '[OrdersList] Line-item asset thumbnail fallback failed (fail-soft):',
-                                        fallbackError?.message || String(fallbackError)
-                                    );
-                                }
-                            }
-
-                            result.items = result.items.map((o: any) => ({
-                                ...o,
-                                attachmentsSummary: attachmentsSummaryByOrderId[o.id] ?? { totalCount: 0, previews: [] },
-                                previewThumbnailUrl: previewUrlByOrderId[o.id] ?? null,
-                                previewThumbnailUrls: previewUrlsByOrderId[o.id] ?? [],
-                                previewThumbnailCount: previewCountByOrderId[o.id] ?? 0,
-                                // Back-compat: keep existing field aligned.
-                                previewImageUrl: previewUrlByOrderId[o.id] ?? null,
-                            }));
-                        }
-                    } catch (error: any) {
-                        // Fail-soft: list should still render even if signing fails.
-                        console.warn('[OrdersList] Failed to enrich previewThumbnailUrl (fail-soft):', error?.message || String(error));
-                        result.items = result.items.map((o: any) => ({
-                            ...o,
-                            attachmentsSummary: { totalCount: 0, previews: [] },
-                            previewThumbnailUrl: null,
-                            previewThumbnailUrls: [],
-                            previewThumbnailCount: 0,
-                            previewImageUrl: null,
-                        }));
-                    }
+                if (includeThumbnails && result.items.length) {
+                    const summaries = new Map(result.items.map(order => [order.id, order.attachmentsSummary ?? { totalCount: 0, previews: [] }]));
+                    const artwork = await readOrderListArtwork(organizationId, summaries);
+                    result.items = result.items.map(order => ({ ...order, ...artwork[order.id] }));
                 }
 
                 // Contract: always include previewThumbnailUrl; null when not available/requested.
@@ -2242,6 +2218,23 @@ export async function registerOrderRoutes(
 
     const listOrders = orderListContract(readOrderList);
     staffOps.register(listOrders);
+    app.get("/api/orders/list-previews", isAuthenticated, tenantContext, async (req, res) => {
+        try {
+            const { organizationId } = staffActorFromRequest(req);
+            const ids = z.array(z.string().min(1).max(128)).min(1).max(200)
+                .parse(parseOrderStatusPillIdsQuery(req.query.orderIds));
+            const owned = await db.select({ id: orders.id }).from(orders)
+                .where(and(eq(orders.organizationId, organizationId), inArray(orders.id, ids)));
+            const summaries = await storage.getPreviewThumbnailsForOrderIds(organizationId, owned.map(order => order.id));
+            res.json(await readOrderListArtwork(organizationId, summaries));
+        } catch (error) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
+            if (error instanceof z.ZodError) return res.status(400).json({ message: "Invalid order preview selection" });
+            console.warn("[OrdersList] Could not load optional artwork previews");
+            res.status(500).json({ message: "Could not load artwork previews" });
+        }
+    });
+
     app.get("/api/orders", isAuthenticated, tenantContext, async (req: any, res) => {
         try {
             const actor = staffActorFromRequest(req);
@@ -2249,6 +2242,7 @@ export async function registerOrderRoutes(
             if (q.invoice !== undefined && q.invoice !== 'no_invoice' && q.invoice !== 'has_invoice') return res.status(400).json({ message: 'invoice must be one of: no_invoice, has_invoice' });
             if (q.due !== undefined && !isOrderDueFilter(q.due)) return res.status(400).json({ message: 'due must be one of: today, tomorrow, overdue' });
             const input = orderListInput.parse({ search: q.search, status: q.status, state: q.state, statusPillId: q.statusPillId, statusPillIds: parseOrderStatusPillIdsQuery(req.query.statusPillIds),
+                statusPillSelection: parseOrderStatusPillIdsQuery(req.query.statusPillSelection),
                 ...(q.view==='summary' && {view:'summary'}),
                 priority: q.priority, customerId: q.customerId, startDate: q.startDate, endDate: q.endDate, invoice: q.invoice, due: q.due, sortBy: q.sortBy, sortDir: q.sortDir === 'asc' ? 'asc' : 'desc',
                 page: q.page === undefined ? undefined : Math.max(1, parseInt(q.page, 10) || 1), pageSize: q.pageSize === undefined ? undefined : Math.min(200, Math.max(1, parseInt(q.pageSize, 10) || 25)) });

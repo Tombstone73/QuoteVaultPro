@@ -298,6 +298,7 @@ export const updateQuoteWorkflowState = quotesRepo.updateQuoteWorkflowState.bind
 export const getMaxOrderNumber = ordersRepo.getMaxOrderNumber.bind(ordersRepo);
 export const getAllOrders = ordersRepo.getAllOrders.bind(ordersRepo);
 export const getAllOrdersPaginated = ordersRepo.getAllOrdersPaginated.bind(ordersRepo);
+export const getPreviewThumbnailsForOrderIds = ordersRepo.getPreviewThumbnailsForOrderIds.bind(ordersRepo);
 export const getOrderById = ordersRepo.getOrderById.bind(ordersRepo);
 export const createOrder = ordersRepo.createOrder.bind(ordersRepo);
 export const updateOrder = ordersRepo.updateOrder.bind(ordersRepo);
@@ -554,6 +555,7 @@ export const storage = {
     getMaxOrderNumber,
     getAllOrders,
     getAllOrdersPaginated,
+    getPreviewThumbnailsForOrderIds,
     getOrderById,
     createOrder,
     updateOrder,
