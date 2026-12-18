@@ -1,0 +1,196 @@
+/* global document, innerHeight, innerWidth */
+import { chromium } from "playwright";
+import { mkdir, readFile } from "node:fs/promises";
+import assert from "node:assert/strict";
+import { openFixture } from "./preview.mjs";
+
+const dir = process.env.CARTON_SCREENSHOTS || "test-results/carton-studio";
+await mkdir(dir, { recursive: true });
+const { origin, close } = await openFixture();
+try {
+  const browser = await chromium.launch({
+    channel: process.env.BROWSER_CHANNEL || "chrome",
+  });
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1366, height: 768 },
+    });
+    await page.route("**/*", (r) =>
+      r
+        .request()
+        .url()
+        .startsWith(origin + "/")
+        ? r.continue()
+        : r.abort(),
+    );
+    page.setDefaultTimeout(10000);
+    const errors = [];
+    page.on("pageerror", (e) => {
+      console.warn(e.message);
+      errors.push(e.message);
+    });
+    page.on("response", (r) => {
+      if (r.status() >= 400) console.warn(r.url(), r.status());
+    });
+    const button = (name) =>
+      page.getByRole("button", { name, exact: typeof name === "string" });
+    const click = (name) => button(name).click();
+    const input = (name) => page.getByLabel(name, { exact: true });
+    const shot = async (name) => {
+      await page.evaluate(() => document.fonts.ready);
+      await page.screenshot({
+        path: dir + "/" + name + ".png",
+        animations: "disabled",
+      });
+      console.log(name);
+    };
+    try {
+      await page.goto(origin + "/carton-studio");
+      await button(/Standard Boxes/).waitFor();
+      const nav = page.getByText("Mini Apps", { exact: true }).first();
+      await nav.scrollIntoViewIfNeeded();
+      await shot("navigation");
+      await page
+        .getByText("Dashboard", { exact: true })
+        .first()
+        .scrollIntoViewIfNeeded();
+      await shot("categories");
+      await click(/Standard Boxes/);
+      await button(/0201/).waitFor();
+      await shot("styles");
+      await click(/0201/);
+      const name = "Oppboga 100 Pack";
+      await input("Design name").fill(name);
+      for (const [key, n] of [
+        ["Length", "36.25"],
+        ["Width", "8.25"],
+        ["Height", "8.5"],
+      ])
+        await input(key).fill(n);
+      await click("Blank");
+      await page.locator(".cad-page").waitFor();
+      await shot("designer");
+      await click("Sheet");
+      const save = async (rev) => {
+        await click("Save");
+        await page
+          .locator(".cad-state")
+          .getByText(new RegExp("Rev " + rev))
+          .waitFor();
+      };
+      await page.getByText("Sheet & order", { exact: true }).click();
+      const remnant = page.getByRole("checkbox", { name: "Preserve remnant" });
+      await remnant.check();
+      await page.getByText(/Top strip.*13[.]875/).waitFor();
+      await shot("remnant");
+      await save(1);
+      await click("Design Library");
+      await button("Open " + name)
+        .first()
+        .waitFor();
+      await shot("library");
+      await click("List view");
+      await click("Grid view");
+      await button("Open " + name)
+        .first()
+        .click();
+      await page.getByText("Sheet & order", { exact: true }).click();
+      assert.ok(await remnant.isChecked());
+      await remnant.uncheck();
+      await page.getByText("Sheet & order", { exact: true }).click();
+      await input("Design name").fill(name + " · revised");
+      await save(2);
+      await click("History");
+      await page.getByText("Revision history", { exact: true }).waitFor();
+      await shot("history");
+      await page.keyboard.press("Escape");
+      for (const [width, height] of [
+        [1366, 768],
+        [1920, 1080],
+        [3840, 1080],
+        [5120, 1440],
+      ]) {
+        await page.setViewportSize({ width, height });
+        await page.waitForFunction(() => {
+          const stage = document
+              .querySelector(".cs-stage")
+              .getBoundingClientRect(),
+            art = document.querySelector(".cad-page").getBoundingClientRect();
+          return (
+            art.width > 200 &&
+            art.top >= stage.top - 1 &&
+            art.left >= stage.left - 1 &&
+            art.bottom <= stage.bottom + 1 &&
+            art.right <= stage.right + 1 &&
+            stage.bottom <= innerHeight + 1 &&
+            stage.right <= innerWidth + 1
+          );
+        });
+        await shot("nested-" + width);
+      }
+      await page.setViewportSize({ width: 1920, height: 1080 });
+      await click("Focus mode");
+      await shot("focus");
+      await page.keyboard.press("Escape");
+      for (const mode of ["Blank", "Sheet"]) {
+        await click(mode);
+        for (const format of ["pdf", "dxf", "svg"]) {
+          await input("Export format").selectOption(format);
+          const [dl] = await Promise.all([
+            page.waitForEvent("download"),
+            click("Export " + mode.toLowerCase()),
+          ]);
+          const file = "B-" + mode.toLowerCase() + "." + format;
+          assert.ok(
+            (await readFile(await dl.path())).equals(
+              await readFile("shared/cartonStudio/tests/fixtures/" + file),
+            ),
+            file,
+          );
+          console.log("verified", file);
+        }
+      }
+      await click("Material Profiles");
+      await shot("materials");
+      await page.goto(origin + "/orders/order");
+      await page.getByText("Packaging", { exact: true }).first().click();
+      await click("Link existing design");
+      await input("Packaging design").selectOption({ index: 1 });
+      await input("Packaging revision").selectOption("1");
+      await click("Link revision 1");
+      const linked = page.getByText(/Rev 1 · Open and export/).first();
+      await linked.waitFor();
+      await linked.scrollIntoViewIfNeeded();
+      await shot("association");
+      await linked.click();
+      await page.locator(".cad-state").getByText(/Rev 1/).waitFor();
+      await shot("pinned");
+      await page.goto(origin + "/carton-studio");
+      await click("Settings");
+      await click(/Disable Carton Studio for/);
+      await button(/Enable Carton Studio for/).waitFor();
+      await page.goto(origin + "/orders/order");
+      await page.getByText("Packaging", { exact: true }).first().click();
+      await page
+        .getByText(/disabled/i)
+        .first()
+        .waitFor();
+      assert.equal(await button("Link existing design").count(), 0);
+      await page.goto(origin + "/carton-studio");
+      await click(/Enable Carton Studio for/);
+      await button(/Standard Boxes/).waitFor();
+      assert.deepEqual(errors, []);
+    } catch (e) {
+      console.error(
+        page.url(),
+        (await page.locator("body").innerText()).slice(-1500),
+      );
+      await shot("debug");
+      throw e;
+    }
+  } finally {
+    await browser.close();
+  }
+} finally {
+  await close();
+}

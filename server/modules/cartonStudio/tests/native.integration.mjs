@@ -1,0 +1,216 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import request from "supertest";
+import { fixture } from "./fixture.mjs";
+import { newDesign, defaults } from "../../../../shared/cartonStudio/shared.ts";
+import { readFile } from "node:fs/promises";
+import { manufacture } from "../../../../shared/cartonStudio/nesting.ts";
+
+test("native Carton Studio migration, HTTP and staff registry", async (t) => {
+  const { app, pool, db, registry, dispose } = await fixture();
+  t.after(dispose);
+  const base = "/api/mini-apps/carton-studio/";
+  const call = async (
+    path,
+    method = "get",
+    body,
+    expected = 200,
+    role = "admin",
+    org = "alpha",
+  ) => {
+    const res = await request(app)[method](base + path)
+      .set("x-fixture-role", role)
+      .set("x-fixture-org", org)
+      .send(body);
+    assert.equal(
+      res.status,
+      expected,
+      method + " " + path + " returned " + res.status + " " + res.body.error,
+    );
+    return res.body.data;
+  };
+  const actor = {
+    organizationId: "alpha",
+    userId: "operator",
+    organizationRole: "admin",
+    permissions: ["assistant.internal_staff"],
+  };
+  await call("access", "get", undefined, 401, "anonymous");
+  await call("materials", "get", undefined, 403, "portal");
+  const boards = await call("materials");
+  assert.equal(boards.length, 4);
+  const design = {
+    ...newDesign("0201", boards[0], defaults),
+    name: "Oppboga",
+    approved: true,
+    tested: true,
+  };
+  const ops = await registry.modelCatalog(actor);
+  assert.ok(ops.filter((o) => o.id.startsWith("cartonStudio.")).length >= 25);
+  const { createCleanCapabilityGateway } =
+    await import("../../../services/assistant/cleanCapabilityGateway.ts");
+  const gateway = createCleanCapabilityGateway({
+    vision: false,
+    staffOperations: registry,
+  });
+  const dispatch = await gateway.execute({
+    toolName: "application.dispatch",
+    arguments: { operation: "cartonStudio.search", arguments: {} },
+    context: { scope: actor, actor, permissions: actor.permissions },
+  });
+  assert.equal(dispatch.status, "succeeded");
+  const calc = await registry.read("cartonStudio.calculate", actor, { design });
+  assert.equal(calc.metrics.total, 230);
+  assert.equal((await call("designs")).total, 0);
+  await call("designs", "post", { design }, 404, "member");
+  await call("materials", "post", boards[0], 404, "employee");
+  await call("designs", "post", { design, organizationId: "beta" }, 400);
+  const preview = await registry.preview("cartonStudio.create", actor, {
+    design,
+  });
+  assert.ok(preview.revision);
+  assert.equal((await call("designs")).total, 0);
+  const saved = await call("designs", "post", { design }, 200, "employee");
+  const path = "designs/" + saved.id;
+  await call(path, "get", undefined, 404, "admin", "beta");
+  await call(path, "put", { revision: 1, design }, 404, "admin", "beta");
+  await call("orders/outside", "get", undefined, 404);
+  assert.equal((await call("designs?q=Oppboga&archived=false")).total, 1);
+  assert.equal((await call("compatible?length=36&width=8&height=8")).total, 1);
+  assert.equal((await call("compatible?length=37&width=8&height=8")).total, 0);
+  const pin = { designId: saved.id, revision: 1, orderId: "order" };
+  await call("links", "post", { ...pin, orderId: "outside" }, 404);
+  await call("links", "post", pin, 404, "member");
+  await call(
+    "links",
+    "post",
+    { designId: saved.id, revision: 1, customerId: "other" },
+    404,
+  );
+  const link = await call("links", "post", pin);
+  assert.equal((await call("orders/order")).links[0].id, link.id);
+  assert.equal((await call("designs?customer=Sign&job=12345")).total, 1);
+  const proposal = await registry.preview("cartonStudio.saveRevision", actor, {
+    id: saved.id,
+    revision: 1,
+    design: { ...design, height: 9 },
+  });
+  assert.ok(proposal.revision);
+  const results = await Promise.all(
+    [9, 10].map((height) =>
+      request(app)
+        .put(base + path)
+        .send({ revision: 1, design: { ...design, height } }),
+    ),
+  );
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 409]);
+  const next = await call(path);
+  assert.equal(next.design.approved, false);
+  assert.equal(next.design.tested, false);
+  assert.equal((await call(path + "/history/1")).design.approved, true);
+  assert.equal((await call("orders/order")).links[0].revision, 1);
+  const file = await call("export", "post", {
+    id: saved.id,
+    revision: 1,
+    mode: "sheet",
+    format: "dxf",
+  });
+  assert.equal(
+    file.content,
+    await readFile("shared/cartonStudio/tests/fixtures/B-sheet.dxf", "utf8"),
+  );
+  await call("links/" + link.id, "delete", undefined, 404, "member");
+  await call("links/" + link.id, "delete", undefined, 404, "admin", "beta");
+  await call("links/" + link.id, "delete");
+  assert.equal((await call("orders/order")).links.length, 0);
+  assert.equal((await pool.query("select * from order_audit_log")).rowCount, 2);
+  assert.equal(
+    (await pool.query("select * from orders where status<>'new'")).rowCount,
+    0,
+  );
+  const restored = await call(path + "/restore", "post", {
+    revision: 2,
+    source: 1,
+  });
+  assert.equal(restored.revision, 3);
+  assert.equal(restored.design.approved, false);
+  assert.deepEqual(restored.snapshot.sheet, saved.snapshot.sheet);
+  await assert.rejects(
+    pool.query("delete from carton_design_revisions"),
+    /immutable/,
+  );
+  await call(path + "/favorite", "patch", { favorite: true });
+  assert.equal((await call("designs?favorite=true")).total, 1);
+  await call(path, "patch", { revision: 3, archived: true });
+  assert.equal((await call("designs?archived=true")).total, 1);
+  await call(path, "patch", { revision: 3, archived: false });
+  const inventory = await call("inventory");
+  assert.equal(inventory.length, 2);
+  assert.equal(inventory.find((i) => i.id === "unknown").cost, null);
+  const profile = { ...boards[0], inventoryId: "stock" };
+  await call("materials", "post", { ...profile, inventoryId: "outside" }, 409);
+  const board = await call("materials", "post", profile);
+  assert.equal(board.cost, 5);
+  const stockDesign = newDesign("0201", board, defaults);
+  const second = await call("designs", "post", { design: stockDesign });
+  await pool.query(
+    "update materials set vendor_cost_per_unit=150 where id='stock'",
+  );
+  assert.equal(
+    (await call("materials")).find((m) => m.id === board.id).cost,
+    6,
+  );
+  assert.equal((await call("designs/" + second.id)).design.material.cost, 5);
+  await call("designs", "post", { design: stockDesign }, 409);
+  await call(
+    "designs/" + second.id,
+    "put",
+    { revision: 1, design: { ...stockDesign, quantity: 1000 } },
+    409,
+  );
+  const copy = await call("designs/" + second.id + "/duplicate", "post", {
+    revision: 1,
+    name: "New estimate",
+  });
+  assert.equal(copy.design.cost, 6);
+  assert.equal(copy.snapshot.metrics.total, 276);
+  assert.equal(second.snapshot.metrics.total, 230);
+  await call(
+    "designs",
+    "post",
+    { design: { ...copy.design, sheetWidth: 110 } },
+    422,
+  );
+  assert.equal(
+    Number(
+      (
+        await pool.query(
+          "select stock_quantity from materials where id='stock'",
+        )
+      ).rows[0].stock_quantity,
+    ),
+    150,
+  );
+  const imported = await call("import", "post", manufacture(design));
+  assert.equal(imported.design.approved, false);
+  await call("import", "post", { ...saved.snapshot, sheet: null }, 422);
+  await call("access", "put", { enabled: false }, 404, "employee");
+  await call("access", "put", { enabled: false });
+  assert.equal((await call("access")).enabled, false);
+  await call("materials", "get", undefined, 404);
+  await call("designs", "post", { design }, 404);
+  assert.equal(
+    (await call("access", "get", undefined, 200, "admin", "beta")).enabled,
+    true,
+  );
+  assert.equal(
+    (await registry.modelCatalog(actor)).some(
+      (o) => o.id === "cartonStudio.search",
+    ),
+    false,
+  );
+  await db.transaction((tx) =>
+    registry.execute("cartonStudio.setEnabled", actor, { enabled: true }, tx),
+  );
+  assert.equal((await call(path)).revision, 3);
+});
