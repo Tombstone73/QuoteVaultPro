@@ -93,8 +93,8 @@ function Metrics({
         <>
           <div>
             <dt>Order</dt>
-            <dd>{metrics.cartons} cartons</dd>
-            <dd>{metrics.sheets} sheets</dd>
+            <dd>{metrics.cartons} {metrics.cartons === 1 ? "carton" : "cartons"}</dd>
+            <dd>{metrics.sheets} {metrics.sheets === 1 ? "sheet" : "sheets"}</dd>
           </div>
           <div>
             <dt>Board cost</dt>

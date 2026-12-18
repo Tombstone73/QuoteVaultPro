@@ -2,12 +2,14 @@ import {
   consolidate,
   dimensions,
   slotted,
+  jointBlank,
   engineVersion,
   validate,
   type Blank,
 } from "./geometry";
 import {
   rounded,
+  isJoint,
   type Design,
   type Snapshot,
   type Page,
@@ -23,8 +25,8 @@ export interface Layout {
 export type Nester = (blank: Blank, d: Design) => Layout;
 export const grid: Nester = (blank, d) => {
   const { sheetWidth: X, sheetHeight: Y, margin } = d;
-  // Separate copies by one slot width when the operator disables shared cuts.
-  const gap = d.commonLine ? 0 : d.slot;
+  // Unshared Center Joint blanks have a one-caliper gap, with no slot geometry.
+  const gap = d.commonLine ? 0 : (d.slot ?? d.caliper);
   function candidate(rotated: boolean) {
     const w = rotated ? blank.height : blank.width,
       h = rotated ? blank.width : blank.height;
@@ -96,19 +98,24 @@ export function stats(page: Page, op: Operation) {
   };
 }
 export function manufacture(input: Design, nest: Nester = grid): Snapshot {
-  const design = validate(input),
-    structure = dimensions(design),
-    raw = slotted(design, structure);
+  const design = validate(input);
+  const { raw, structure } = isJoint(design.style)
+    ? jointBlank(design)
+    : (() => {
+        const structure = dimensions(design);
+        return { raw: slotted(design, structure), structure };
+      })();
   const { sheet, count, rotated, warning } = nest(raw, design);
   const cartons = Math.ceil(design.quantity / design.pieces),
     sheets = count ? Math.ceil(cartons / count) : 0,
     total = rounded(sheets * design.cost);
   return {
     schemaVersion: 1,
-    category: "Standard Boxes",
-    fefco: design.style,
+    ...(isJoint(design.style)
+      ? { category: "Center Joint" as const }
+      : { category: "Standard Boxes" as const, fefco: design.style }),
     units: "in",
-    engineVersion,
+    engineVersion: isJoint(design.style) ? "center-joint/1.0.0" : engineVersion,
     design,
     structure,
     blank: {
@@ -117,7 +124,14 @@ export function manufacture(input: Design, nest: Nester = grid): Snapshot {
       lines: consolidate(raw.lines),
     },
     sheet,
-    warning,
+    warning: [
+      warning,
+      design.centerJoint?.calibration === "Provisional"
+        ? "Provisional folded allowances. Check the tightest corners, height under returns and center seam on this board."
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" "),
     metrics: {
       yield: count,
       utilization:

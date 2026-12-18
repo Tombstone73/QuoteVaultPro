@@ -1,3 +1,4 @@
+import { checkBlank } from "../../../../shared/cartonStudio/tests/centerJoint/verify.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import request from "supertest";
@@ -213,4 +214,90 @@ test("native Carton Studio migration, HTTP and staff registry", async (t) => {
     registry.execute("cartonStudio.setEnabled", actor, { enabled: true }, tx),
   );
   assert.equal((await call(path)).revision, 3);
+  const activeBoard = await call("materials", "post", {
+    ...board,
+    jointProfiles: {
+      "CJ-D": {
+        ...newDesign("CJ-D", board, defaults).centerJoint,
+        endReturn: 1.75,
+      },
+      "CJ-N": {
+        ...newDesign("CJ-N", board, defaults).centerJoint,
+        endReturn: 1.5,
+      },
+    },
+  });
+  assert.equal(activeBoard.inventoryId, "stock");
+  for (const style of ["CJ-D", "CJ-N"]) {
+    const name = style === "CJ-D" ? "with" : "without";
+    const draft = {
+      ...newDesign(style, activeBoard, defaults),
+      name: "Center Joint trial",
+      approved: true,
+      tested: true,
+    };
+    assert.equal(draft.centerJoint.endReturn, style === "CJ-D" ? 1.75 : 1.5);
+    const design = {
+      ...draft,
+      centerJoint: { ...draft.centerJoint, endReturn: 2 },
+    };
+    const preview = await registry.read("cartonStudio.preview", actor, {
+      design,
+    });
+    assert.equal(preview.category, "Center Joint");
+    const proposal = await registry.preview("cartonStudio.create", actor, {
+      design,
+    });
+    assert.ok(proposal.revision);
+    await call("designs", "post", { design }, 404, "member");
+    const item = await call("designs", "post", { design });
+    const url = "designs/" + item.id;
+    assert.equal((await call("designs?style=" + style)).total, 1);
+    await call(url, "get", undefined, 404, "admin", "beta");
+    const pinned = await call("links", "post", {
+      designId: item.id,
+      revision: 1,
+      orderId: "order",
+    });
+    const next = await call(url, "put", { design: draft, revision: 1 });
+    assert.equal(next.design.approved, false);
+    assert.equal(next.design.tested, false);
+    await call(url, "patch", { revision: 2, archived: true });
+    const old = await call(url + "/history/1");
+    assert.equal(old.snapshot.design.centerJoint.endReturn, 2);
+    assert.ok(old.archived && old.design.approved);
+    assert.equal(
+      (await call("orders/order")).links.find((r) => r.id === pinned.id)
+        .revision,
+      1,
+    );
+    const { content } = await call("export", "post", {
+      id: item.id,
+      revision: 1,
+      format: "dxf",
+      mode: "blank",
+    });
+    checkBlank(name, "dxf", content);
+    const copy = await call("import", "post", old.snapshot);
+    assert.deepEqual(copy.snapshot.blank, old.snapshot.blank);
+    assert.equal(copy.design.approved, false);
+    await call(url, "patch", { revision: 2, archived: false });
+    const restoredJoint = await call(url + "/restore", "post", {
+      revision: 2,
+      source: 1,
+    });
+    assert.deepEqual(restoredJoint.snapshot.blank, old.snapshot.blank);
+    assert.equal(restoredJoint.revision, 3);
+    assert.equal(restoredJoint.design.approved, false);
+  }
+  assert.equal(
+    Number(
+      (
+        await pool.query(
+          "select stock_quantity from materials where id='stock'",
+        )
+      ).rows[0].stock_quantity,
+    ),
+    150,
+  );
 });

@@ -337,3 +337,32 @@
     display: none;
   }
 }
+
+.carton-native .cj-fields {
+  display: grid;
+  gap: 10px;
+  margin: 8px 0;
+}
+.carton-native .cj-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.carton-native .cj-fields p {
+  font-size: 12px;
+  color: var(--cs-muted);
+  line-height: 1.5;
+}
+.carton-native .cj-profile {
+  border: 1px solid var(--cs-line);
+  border-radius: 6px;
+  padding: 10px;
+}
+.carton-native .cj-profile summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+}
+.carton-native .cj-profile .cj-grid {
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+}

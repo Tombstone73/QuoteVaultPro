@@ -1,6 +1,12 @@
 import { useState } from "react";
 import { ArrowLeft, ArrowRight, ChevronRight, Undo2 } from "lucide-react";
-import { styles, type Style } from "@shared/cartonStudio/shared";
+import {
+  slottedStyles,
+  isJoint,
+  jointStyles,
+  styles,
+  type Style,
+} from "@shared/cartonStudio/shared";
 import { PackageArt, type Illustration } from "./PackageArt";
 import "./catalog.css";
 
@@ -9,11 +15,17 @@ type Family = { name: string; items: Item[] };
 const families: Family[] = [
   {
     name: "Standard Boxes",
-    items: (Object.keys(styles) as Style[]).map((style) => ({
+    items: (Object.keys(slottedStyles) as Style[]).map((style) => ({
       title: styles[style].name,
       art: style,
       style,
     })),
+  },
+  {
+    name: "Center Joint",
+    items: (Object.keys(jointStyles) as Array<keyof typeof jointStyles>).map(
+      (style) => ({ title: styles[style].name, art: style, style }),
+    ),
   },
   {
     name: "1 Piece Rollover",
@@ -106,7 +118,11 @@ export default function Catalog({ onSelect, onResume }: CatalogProps) {
                   disabled={!style}
                   onClick={() => style && onSelect(style)}
                 >
-                  {style && <span className="cs-code">FEFCO {style}</span>}
+                  {style && (
+                    <span className="cs-code">
+                      {isJoint(style) ? "Center Joint" : "FEFCO " + style}
+                    </span>
+                  )}
                   <PackageArt kind={art} />
                   <span className="cs-caption">
                     <strong>{title}</strong>
@@ -124,8 +140,9 @@ export default function Catalog({ onSelect, onResume }: CatalogProps) {
         </div>
         {family && !previewOnly && (
           <p>
-            Based on Titan’s prototype rules. Verify the fit on your board
-            before production.
+            {family.name === "Center Joint"
+              ? "Enter usable inside dimensions. Trial the folds on your stock before production."
+              : "Based on Titan’s prototype rules. Verify the fit on your board before production."}
           </p>
         )}
       </div>

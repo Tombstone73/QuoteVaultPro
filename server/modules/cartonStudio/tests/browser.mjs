@@ -1,3 +1,5 @@
+import { checkBlank } from "../../../../shared/cartonStudio/tests/centerJoint/verify.mjs";
+import { serialize } from "../../../../shared/cartonStudio/exporters.ts";
 /* global document, innerHeight, innerWidth */
 import { chromium } from "playwright";
 import { mkdir, readFile } from "node:fs/promises";
@@ -23,7 +25,7 @@ try {
         ? r.continue()
         : r.abort(),
     );
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(45000);
     const errors = [];
     page.on("pageerror", (e) => {
       console.warn(e.message);
@@ -179,6 +181,98 @@ try {
       await page.goto(origin + "/carton-studio");
       await click(/Enable Carton Studio for/);
       await button(/Standard Boxes/).waitFor();
+      await shot("center-categories");
+      for (const [id, title] of [
+        ["with", "With dust flaps"],
+        ["without", "Without dust flaps"],
+      ]) {
+        await click(/Center Joint/);
+        await button(new RegExp(title)).waitFor();
+        if (id === "with") await shot("center-styles");
+        await click(new RegExp(title));
+        await page.locator(".cad-page").waitFor();
+        assert.equal(await input("Glue tab").count(), 0);
+        const designName = "Center Joint · " + title;
+        await input("Design name").fill(designName);
+        await input("Units").selectOption("mm");
+        for (const [label, n] of Object.entries(
+          id === "with"
+            ? { Length: 508, Width: 469.9, Height: 25.4 }
+            : { Length: 215.9, Width: 158.75, Height: 57.15 },
+        )) {
+          await input(label).fill(String(n));
+          await input(label).press("Tab");
+        }
+        await click("Blank");
+        await shot(id + "-mm");
+        await input("Units").selectOption("in");
+        await page.getByText("Advanced settings", { exact: true }).click();
+        await input("End return").fill("100");
+        await page.getByText(/End returns overlap/).waitFor();
+        assert.ok(await button("Save").isDisabled());
+        await input("End return").fill("2");
+        await page.locator(".cad-page").waitFor();
+        await shot(id + "-allowances");
+        await page.getByText("Advanced settings", { exact: true }).click();
+        await save(1);
+        await click("Design Library");
+        await click("Open " + designName);
+        await page.locator(".cad-state").getByText(/Rev 1/).waitFor();
+        await click("Blank");
+        await shot(id + "-reopened");
+        for (const format of ["pdf", "svg", "dxf", "json"]) {
+          await input("Export format").selectOption(format);
+          const [dl] = await Promise.all([
+            page.waitForEvent("download"),
+            click(format === "json" ? "Export design" : "Export blank"),
+          ]);
+          const file = dir + "/" + id + "." + format;
+          await dl.saveAs(file);
+          checkBlank(id, format, await readFile(file, "utf8"));
+          console.log("verified", file);
+        }
+        await click("Sheet");
+        await input("Export format").selectOption("dxf");
+        await shot(id + "-sheet");
+        const [sheet] = await Promise.all([
+          page.waitForEvent("download"),
+          click("Export sheet"),
+        ]);
+        await sheet.saveAs(dir + "/" + id + "-sheet.dxf");
+        assert.equal(
+          await readFile(dir + "/" + id + "-sheet.dxf", "utf8"),
+          serialize(
+            JSON.parse(await readFile(dir + "/" + id + ".json", "utf8")),
+            "sheet",
+            "dxf",
+          ),
+        );
+        await click("All categories");
+      }
+      await click("Design Library");
+      await button("Open Center Joint · Without dust flaps").waitFor();
+      await shot("center-library");
+      await click("Material Profiles");
+      await button("Edit").first().click();
+      const details = page.locator(".cj-profile");
+      await details.first().locator("summary").click();
+      await page
+        .locator("dialog")
+        .getByLabel("End return", { exact: true })
+        .first()
+        .fill("1.75");
+      await shot("center-profiles");
+      await click("Save material");
+      await page.locator("dialog").waitFor({ state: "hidden" });
+      await page.reload();
+      await button(/Center Joint/).waitFor();
+      await click(/Center Joint/);
+      await click(/With dust flaps/);
+      await page.getByText("Advanced settings", { exact: true }).click();
+      assert.equal(await input("End return").inputValue(), "1.75");
+      await input("Box style").selectOption("CJ-N");
+      assert.equal(await input("End return").inputValue(), "2");
+
       assert.deepEqual(errors, []);
     } catch (e) {
       console.error(

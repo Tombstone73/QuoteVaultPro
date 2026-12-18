@@ -8,9 +8,12 @@ import {
 import {
   applyMaterial,
   display,
-  inches,
   materialSchema,
   styles,
+  isJoint,
+  jointStyles,
+  slottedStyles,
+  jointProfile,
   type Design,
   type Material,
   type Snapshot,
@@ -20,38 +23,7 @@ import {
 import { largestEdgeStrip } from "@shared/cartonStudio/nesting";
 import { PackageArt } from "./PackageArt";
 
-type InputProps = {
-  label: string;
-  value: number;
-  unit?: Unit;
-  onEdit: (v: number) => void;
-  disabled?: boolean;
-};
-// Keep the typed decimal while editing (especially in mm). A change of display
-// units must never write rounded measurements back to the design.
-function NumberField({ label, value, unit, onEdit, disabled }: InputProps) {
-  const [editing, setEditing] = useState<string>();
-  const shown = unit ? display(value, unit) : value;
-  return (
-    <label>
-      {label}
-      <input
-        type="number"
-        step="any"
-        min="0"
-        disabled={disabled}
-        value={editing ?? (Number.isFinite(shown) ? shown : "")}
-        onBlur={() => setEditing(undefined)}
-        onChange={(e) => {
-          setEditing(e.target.value);
-          const n = e.target.valueAsNumber;
-          onEdit(unit ? inches(n, unit) : n);
-        }}
-      />
-    </label>
-  );
-}
-
+import { JointFields, NumberField } from "./JointFields";
 function Tags({
   tags,
   onEdit,
@@ -130,7 +102,19 @@ export function Inspector({
   snapshot,
   mustSave,
 }: Props) {
-  const patch = (data: Partial<Design>) => onChange({ ...d, ...data });
+  const patch = (data: Partial<Design>) =>
+    onChange({
+      ...d,
+      ...data,
+      ...(d.centerJoint && data.caliper !== undefined
+        ? {
+            centerJoint: {
+              ...d.centerJoint,
+              calibration: "Provisional" as const,
+            },
+          }
+        : {}),
+    });
   const number = (
     key:
       | "length"
@@ -155,7 +139,7 @@ export function Inspector({
       }
       key={key + unit}
       label={label}
-      value={d[key]}
+      value={d[key] ?? 0}
       unit={["cost", "quantity", "pieces"].includes(key) ? undefined : unit}
       onEdit={(v) => patch({ [key]: v })}
     />
@@ -167,10 +151,14 @@ export function Inspector({
     current &&
     JSON.stringify(materialSchema.parse(current)) ===
       JSON.stringify(materialSchema.parse(stock));
-  const overridden = (["caliper", "slot", "panel", "body"] as const).some(
-    (k) => stock[k] !== d[k],
-  );
-  const flap = d.flap ?? styles[d.style].ratio * d.width;
+  const joint = d.centerJoint;
+  const overridden = joint
+    ? joint.calibration === "Provisional"
+    : (["caliper", "slot", "panel", "body"] as const).some(
+        (k) => stock[k] !== d[k],
+      );
+  const ratio = isJoint(d.style) ? 0 : slottedStyles[d.style].ratio;
+  const flap = d.flap ?? ratio * d.width;
   const strip =
     d.preserveRemnant && snapshot?.sheet
       ? largestEdgeStrip(snapshot.sheet)
@@ -201,33 +189,69 @@ export function Inspector({
                 aria-label="Box style"
                 value={d.style}
                 onChange={(e) =>
-                  patch({ style: e.target.value as Style, flap: null })
+                  isJoint(e.target.value as Style)
+                    ? patch({
+                        style: e.target.value as Style,
+                        centerJoint: jointProfile(
+                          e.target.value as keyof typeof jointStyles,
+                          stock,
+                          d.caliper,
+                        ),
+                      })
+                    : patch({ style: e.target.value as Style, flap: null })
                 }
               >
-                {Object.keys(styles).map((code) => (
-                  <option key={code} value={code}>
-                    FEFCO {code}
-                  </option>
-                ))}
+                {Object.keys(joint ? jointStyles : slottedStyles).map(
+                  (code) => (
+                    <option key={code} value={code}>
+                      {joint ? styles[code as Style].name : "FEFCO " + code}
+                    </option>
+                  ),
+                )}
               </select>
-              <p>{styles[d.style].name}</p>
+              <p>{joint ? "Center Joint" : styles[d.style].name}</p>
             </div>
           </div>
           <div>
-            <h3>Inside dimensions · {unit}</h3>
+            <h3>
+              {joint ? "Usable inside dimensions" : "Inside dimensions"} ·{" "}
+              {unit}
+            </h3>
             <div className="cad-row cad-three">
               {number("length", "Length")}
               {number("width", "Width")}
               {number("height", "Height")}
             </div>
           </div>
-          <div className="cad-row">
-            {number("tab", "Glue tab")}
-            <div className="cad-computed">
-              Flap · {d.flap === null ? "auto" : "manual"}
-              <strong>{size(flap)}</strong>
+          {joint ? (
+            <div>
+              <div className="cad-row">
+                <div className="cad-computed">
+                  End return<strong>{size(joint.endReturn)}</strong>
+                </div>
+                <div className="cad-computed">
+                  Dust reach
+                  <strong>
+                    {joint.dust ? size(joint.dust.reach) : "None"}
+                  </strong>
+                </div>
+              </div>
+              {joint.calibration === "Provisional" && (
+                <p className="cad-caution">
+                  Provisional allowances · Check height under returns, corner
+                  clearance and the center seam on folded stock.
+                </p>
+              )}
             </div>
-          </div>
+          ) : (
+            <div className="cad-row">
+              {number("tab", "Glue tab")}
+              <div className="cad-computed">
+                Flap · {d.flap === null ? "auto" : "manual"}
+                <strong>{size(flap)}</strong>
+              </div>
+            </div>
+          )}
           <div>
             <label>
               Board material
@@ -258,8 +282,13 @@ export function Inspector({
               }
             >
               {size(d.caliper)} caliper ·{" "}
-              {overridden ? "Custom settings" : stock.calibration}
-              {(stock.calibration === "Provisional" || overridden) &&
+              {joint
+                ? joint.calibration
+                : overridden
+                  ? "Custom settings"
+                  : stock.calibration}
+              {!joint &&
+                (stock.calibration === "Provisional" || overridden) &&
                 " · Verify before cutting"}
             </p>
             <p>
@@ -280,43 +309,72 @@ export function Inspector({
           icon={<SlidersHorizontal size={16} />}
           title="Advanced settings"
         >
-          <div className="cad-row">
-            {number("caliper", "Actual caliper")}
-            {number("slot", "Slot width")}
-            {number("panel", "Panel allowance")}
-            {number("body", "Body allowance")}
-          </div>
-          <label className="cad-check">
-            <input
-              type="checkbox"
-              checked={d.flap === null}
-              onChange={(e) => patch({ flap: e.target.checked ? null : flap })}
-            />
-            Auto flap depth
-          </label>
-          <NumberField
-            key={"flap" + unit}
-            value={flap}
-            label="Flap depth"
-            unit={unit}
-            disabled={d.flap === null}
-            onEdit={(v) => patch({ flap: v })}
-          />
-          <p>
-            {d.flap === null
-              ? styles[d.style].ratio * 100 + "% of inside width. "
-              : "Fixed depth. "}
-            Prototype rule. Verify fit before cutting.
-          </p>
-          {snapshot && (
-            <div className="cad-structure">
-              <strong>Score to score · {unit}</strong>
+          {joint ? (
+            <>
+              <h3>Center Joint · {unit}</h3>
+              {number("caliper", "Actual caliper")}
+              <JointFields
+                key={d.style + stock.id}
+                unit={unit}
+                profile={joint}
+                change={(centerJoint) => patch({ centerJoint })}
+              />
+              {snapshot && "baseLength" in snapshot.structure && (
+                <div className="cad-structure">
+                  <strong>Score to score · {unit}</strong>
+                  <p>
+                    Base {display(snapshot.structure.baseLength, unit)} ×{" "}
+                    {display(snapshot.structure.baseWidth, unit)} · End wall{" "}
+                    {size(snapshot.structure.endWall)} · Cover wall{" "}
+                    {size(snapshot.structure.coverWall)} · Closure{" "}
+                    {size(snapshot.structure.closureDepth)}
+                  </p>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="cad-row">
+                {number("caliper", "Actual caliper")}
+                {number("slot", "Slot width")}
+                {number("panel", "Panel allowance")}
+                {number("body", "Body allowance")}
+              </div>
+              <label className="cad-check">
+                <input
+                  type="checkbox"
+                  checked={d.flap === null}
+                  onChange={(e) =>
+                    patch({ flap: e.target.checked ? null : flap })
+                  }
+                />
+                Auto flap depth
+              </label>
+              <NumberField
+                key={"flap" + unit}
+                value={flap}
+                label="Flap depth"
+                unit={unit}
+                disabled={d.flap === null}
+                onEdit={(v) => patch({ flap: v })}
+              />
               <p>
-                Panels {display(snapshot.structure.long, unit)} ×{" "}
-                {display(snapshot.structure.short, unit)} · Body{" "}
-                {display(snapshot.structure.body, unit)}
+                {d.flap === null
+                  ? ratio * 100 + "% of inside width. "
+                  : "Fixed depth. "}
+                Prototype rule. Verify fit before cutting.
               </p>
-            </div>
+              {snapshot && "long" in snapshot.structure && (
+                <div className="cad-structure">
+                  <strong>Score to score · {unit}</strong>
+                  <p>
+                    Panels {display(snapshot.structure.long, unit)} ×{" "}
+                    {display(snapshot.structure.short, unit)} · Body{" "}
+                    {display(snapshot.structure.body, unit)}
+                  </p>
+                </div>
+              )}
+            </>
           )}
           <p>
             {d.machine.name} · Minimum web {size(d.machine.tolerance)}
@@ -354,7 +412,9 @@ export function Inspector({
             />
             Common-line cutting
           </label>
-          {!d.commonLine && <p>Gap between blanks · {size(d.slot)}</p>}
+          {!d.commonLine && (
+            <p>Gap between blanks · {size(d.slot ?? d.caliper)}</p>
+          )}
           <label className="cad-check">
             <input
               type="checkbox"

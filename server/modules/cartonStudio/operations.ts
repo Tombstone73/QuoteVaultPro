@@ -13,6 +13,7 @@ import {
 import {
   defaults,
   designSchema,
+  styleSchema,
   materialSchema,
   settingsSchema,
   type Saved,
@@ -52,7 +53,7 @@ const filter = search.extend({
   limit: z.coerce.number().int().min(1).max(100).optional(),
   archived: z.boolean().optional(),
   favorite: z.boolean().optional(),
-  style: designSchema.shape.style.optional(),
+  style: styleSchema.optional(),
   status: z.string().max(40).optional(),
   material: ref.optional(),
   customer: z.string().max(300).optional(),
@@ -66,6 +67,7 @@ function summary(s: Snapshot) {
   const page = s.sheet ?? s.blank;
   return {
     name: s.design.name,
+    category: s.category,
     style: s.design.style,
     structure: s.structure,
     metrics: s.metrics,

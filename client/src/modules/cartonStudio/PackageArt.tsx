@@ -11,6 +11,8 @@ export type Illustration =
   | "double"
   | "tray"
   | "lid"
+  | "CJ-D"
+  | "CJ-N"
   | "0201"
   | "0202"
   | "0203";
@@ -53,7 +55,35 @@ export function PackageArt({ kind }: { kind: Illustration }) {
           <stop offset="1" stopColor="#d7a264" />
         </linearGradient>
       </defs>
-      {flap ? (
+      {kind === "CJ-D" || kind === "CJ-N" ? (
+        <g>
+          {/* End returns fold beneath the two opposing covers. */}
+          <path fill={kraft} d="M18 67L125 94L182 61L75 34Z" />
+          <path fill={side} d="M18 67V86L125 114V94Z" />
+          <path fill={side} d="M125 94V114L182 80V61Z" />
+          <path d="M18 67L75 34L94 39L37 72Z" />
+          <path d="M105 89L162 56L182 61L125 94Z" />
+          <path fill={kraft} d="M75 34L182 61L175 32L68 5Z" />
+          <path d="M18 67L125 94L113 124L6 97Z" />
+          <path
+            strokeDasharray="3 3"
+            fill="none"
+            d="M18 67L125 94M75 34L182 61"
+          />
+          {kind === "CJ-D" && (
+            <g fill="#c88b4d">
+              <path d="M75 34L68 5L49 15L56 45Z" />
+              <path d="M182 61L175 32L190 42L197 70Z" />
+              <path d="M125 94L113 124L138 111L149 81Z" />
+              <path d="M18 67L6 97L2 76L14 48Z" />
+              <path
+                strokeDasharray="3 2"
+                d="M125 94L149 81M18 67L14 48M75 34L56 45M182 61L197 70"
+              />
+            </g>
+          )}
+        </g>
+      ) : flap ? (
         <g>
           <path fill={kraft} d="M14 53l114 27v48L14 101Z" />
           <path fill={side} d="M128 80l58-32v48l-58 32Z" />

@@ -1,5 +1,6 @@
 import { z } from "zod";
-export const styles = {
+import { referenceWithDust, referenceWithoutDust } from "./centerJoint";
+export const slottedStyles = {
   "0201": {
     name: "Regular Slotted Container",
     ratio: 0.5,
@@ -16,6 +17,20 @@ export const styles = {
     caption: "Full-width flap",
   },
 } as const;
+export const jointStyles = {
+  "CJ-D": { name: "With dust flaps", caption: "Wraparound corner protection" },
+  "CJ-N": {
+    name: "Without dust flaps",
+    caption: "Open corners and end returns",
+  },
+} as const;
+export const styles = { ...slottedStyles, ...jointStyles };
+export type JointStyle = keyof typeof jointStyles;
+export const isJoint = (style: Style): style is JointStyle =>
+  style === "CJ-D" || style === "CJ-N";
+export const styleLabel = (style: Style) =>
+  isJoint(style) ? "Center Joint · " + styles[style].name : "FEFCO " + style;
+export const styleSchema = z.enum(["0201", "0202", "0203", "CJ-D", "CJ-N"]);
 export type Style = keyof typeof styles;
 export type Unit = "in" | "mm";
 export const rounded = (value: number) => Number(value.toFixed(9));
@@ -40,6 +55,58 @@ const stock = {
   sheetHeight: distance,
   cost,
 };
+// Effective score allowances already include folded layers. Never add generic caliper again.
+const profileSchema = z.strictObject({
+  version: z.literal(1),
+  baseLengthExtra: allowance,
+  baseWidthExtra: allowance,
+  endWallExtra: allowance,
+  coverWallExtra: allowance,
+  endReturn: distance,
+  endInset: allowance,
+  shoulderRise: allowance,
+  shoulderRun: allowance,
+  jointGap: allowance,
+  dust: z.strictObject({ reach: distance, recess: allowance }).nullable(),
+  calibration: z.enum(["Provisional", "Measured"]),
+  notes,
+});
+export type JointProfile = z.infer<typeof profileSchema>;
+function matchesStyle(style: JointStyle, p: JointProfile) {
+  return style === "CJ-D"
+    ? !!p.dust && p.shoulderRise > 0 && p.shoulderRun > 0 && p.endInset > 0
+    : p.dust === null && p.shoulderRise === 0 && p.shoulderRun === 0;
+}
+const profiles = z.strictObject({
+  "CJ-D": profileSchema
+    .refine(
+      (p) =>
+        matchesStyle("CJ-D", p) &&
+        !!p.dust &&
+        p.dust.recess > 0 &&
+        p.dust.reach > p.shoulderRise,
+      "Check dust relief and reach",
+    )
+    .optional(),
+  "CJ-N": profileSchema
+    .refine((p) => matchesStyle("CJ-N", p), "Remove dust wings and shoulders")
+    .optional(),
+});
+export function jointProfile(
+  style: JointStyle,
+  board: Pick<Material, "jointProfiles"> & Partial<Pick<Material, "caliper">>,
+  actualCaliper = board.caliper,
+): JointProfile {
+  const profile: JointProfile = board.jointProfiles?.[style] ?? {
+    ...(style === "CJ-D" ? referenceWithDust : referenceWithoutDust),
+    version: 1,
+    calibration: "Provisional",
+    notes: "",
+  };
+  return actualCaliper === board.caliper
+    ? profile
+    : { ...profile, calibration: "Provisional" };
+}
 export const materialSchema = z.strictObject({
   id: z.string().uuid(),
   name,
@@ -52,6 +119,7 @@ export const materialSchema = z.strictObject({
   weight: z.number().positive().max(10000).nullable(),
   notes,
   active: z.boolean(),
+  jointProfiles: profiles.optional(),
   inventoryId: z.string().min(1).max(160).nullable().optional(),
   costWarning: z.string().max(500).optional(),
   calibration: z.enum(["Provisional", "Prototype", "Verified"]),
@@ -72,34 +140,49 @@ export const defaults: Settings = {
   unit: "in",
   machine: { name: "Kongsberg XL24", margin: 0.125, tolerance: 0.001 },
 };
-export const designSchema = z.strictObject({
-  name,
-  description: notes,
-  customer: text,
-  job: text,
-  tags: z.array(name).max(50),
-  notes,
-  stage: z.enum(["Draft", "Prototype"]),
-  tested: z.boolean(),
-  approved: z.boolean(),
-  style: z.enum(["0201", "0202", "0203"]),
-  material: materialSchema,
-  machine: machineSchema,
-  length: distance,
-  width: distance,
-  height: distance,
-  tab: distance,
-  ...stock,
-  flap: distance.nullable(),
-  margin: allowance,
-  orientation: z.enum(["X", "Y", "Auto"]),
-  quantity: count,
-  pieces: count,
-  commonLine: z.boolean(),
-  preserveRemnant: z.boolean().optional(),
-});
+export const designSchema = z
+  .strictObject({
+    name,
+    description: notes,
+    customer: text,
+    job: text,
+    tags: z.array(name).max(50),
+    notes,
+    stage: z.enum(["Draft", "Prototype"]),
+    tested: z.boolean(),
+    approved: z.boolean(),
+    style: styleSchema,
+    centerJoint: profileSchema.optional(),
+    material: materialSchema,
+    machine: machineSchema,
+    length: distance,
+    width: distance,
+    height: distance,
+    tab: distance.optional(),
+    ...stock,
+    slot: stock.slot.optional(),
+    panel: allowance.optional(),
+    body: allowance.optional(),
+    flap: distance.nullable().optional(),
+    margin: allowance,
+    orientation: z.enum(["X", "Y", "Auto"]),
+    quantity: count,
+    pieces: count,
+    commonLine: z.boolean(),
+    preserveRemnant: z.boolean().optional(),
+  })
+  .refine((d) => {
+    const slotted = [d.tab, d.flap, d.panel, d.body, d.slot];
+    return isJoint(d.style)
+      ? d.centerJoint !== undefined &&
+          matchesStyle(d.style, d.centerJoint) &&
+          (d.caliper === d.material.caliper ||
+            d.centerJoint.calibration === "Provisional") &&
+          slotted.every((v) => v === undefined)
+      : d.centerJoint === undefined && slotted.every((v) => v !== undefined);
+  }, "Use only the settings for the selected carton family.");
 export type Design = z.infer<typeof designSchema>;
-function stockValues(material: Material) {
+function stockValues(material: Material, style: Style) {
   const {
     caliper,
     panel,
@@ -113,9 +196,9 @@ function stockValues(material: Material) {
   return {
     material,
     caliper,
-    panel,
-    body,
-    slot,
+    ...(isJoint(style)
+      ? { centerJoint: jointProfile(style, material) }
+      : { panel, body, slot }),
     sheetWidth,
     sheetHeight,
     cost,
@@ -123,7 +206,12 @@ function stockValues(material: Material) {
   };
 }
 export function applyMaterial(d: Design, material: Material): Design {
-  return { ...d, ...stockValues(material), approved: false, tested: false };
+  return {
+    ...d,
+    ...stockValues(material, d.style),
+    approved: false,
+    tested: false,
+  };
 }
 export function newDesign(
   style: Style,
@@ -141,17 +229,17 @@ export function newDesign(
     stage: "Draft",
     tested: false,
     approved: false,
-    length: 36.25,
-    width: 8.25,
-    height: 8.5,
-    tab: 1.25,
-    ...stockValues(material),
+    ...(isJoint(style)
+      ? style === "CJ-D"
+        ? { length: 20, width: 18.5, height: 1 }
+        : { length: 8.5, width: 6.25, height: 2.25 }
+      : { length: 36.25, width: 8.25, height: 8.5, tab: 1.25, flap: null }),
+    ...stockValues(material, style),
     machine: settings.machine,
     margin: settings.machine.margin,
-    quantity: 9100,
-    pieces: 100,
+    quantity: isJoint(style) ? 1 : 9100,
+    pieces: isJoint(style) ? 1 : 100,
     commonLine: true,
-    flap: null,
   };
 }
 export function initialMaterials(): Material[] {
@@ -225,6 +313,10 @@ function structural(d: Design) {
     orientation,
     commonLine,
     d.preserveRemnant ?? false,
+    d.centerJoint && {
+      ...(profileSchema.safeParse(d.centerJoint).data ?? d.centerJoint),
+      notes: undefined,
+    },
   ];
 }
 export const sameStructure = (a: Design, b: Design) =>
@@ -232,10 +324,25 @@ export const sameStructure = (a: Design, b: Design) =>
 export type Operation = "Cut" | "Crease";
 export type Line = [Operation, number, number, number, number];
 export type Page = { width: number; height: number; lines: Line[] };
+export type SlottedStructure = {
+  flap: number;
+  long: number;
+  short: number;
+  body: number;
+};
+export type JointStructure = {
+  baseLength: number;
+  baseWidth: number;
+  endWall: number;
+  coverWall: number;
+  closureDepth: number;
+  endReturn: number;
+  dustReach: number;
+};
 export type Snapshot = {
   schemaVersion: 1;
-  category: "Standard Boxes";
-  fefco: Style;
+  category: "Standard Boxes" | "Center Joint";
+  fefco?: keyof typeof slottedStyles;
   units: "in";
   engineVersion: string;
   design: Design;
@@ -250,7 +357,7 @@ export type Snapshot = {
     perCarton: number;
     rotated: boolean;
   };
-  structure: { flap: number; long: number; short: number; body: number };
+  structure: SlottedStructure | JointStructure;
   warning: string;
 };
 export type Row = {

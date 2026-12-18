@@ -1,12 +1,15 @@
 import {
   designSchema,
   rounded,
-  styles,
+  slottedStyles,
+  isJoint,
+  type SlottedStructure,
+  type JointStructure,
   type Design,
   type Line,
   type Page,
-  type Snapshot,
 } from "./shared";
+import { centerJoint } from "./centerJoint";
 export const engineVersion = "1.0.0";
 export type Blank = Page & { area: number };
 export function validate(input: Design) {
@@ -17,11 +20,68 @@ export function validate(input: Design) {
   }
   return parsed.data;
 }
-export function dimensions(d: Design): Snapshot["structure"] {
+export function jointBlank(d: Design) {
+  const p = d.centerJoint;
+  if (!p || !isJoint(d.style)) throw Error("Select a Center Joint profile.");
+  const { tolerance } = d.machine;
+  const baseLength = rounded(d.length + p.baseLengthExtra),
+    baseWidth = rounded(d.width + p.baseWidthExtra);
+  const endWall = rounded(d.height + p.endWallExtra),
+    coverWall = rounded(d.height + p.coverWallExtra);
+  const closureDepth = rounded(
+    (baseWidth + 2 * p.shoulderRise - p.jointGap) / 2,
+  );
+  if (p.endReturn * 2 > d.length)
+    throw Error("End returns overlap. Reduce the return at each end.");
+  if (
+    closureDepth < tolerance ||
+    baseWidth - 2 * p.endInset < tolerance ||
+    Math.min(endWall, coverWall, p.endReturn) < tolerance
+  )
+    throw Error(
+      "Impossible joint. Check the closure gap, tongue inset and wall heights.",
+    );
+  if (
+    p.dust &&
+    Math.min(
+      p.dust.recess,
+      p.endInset,
+      p.shoulderRun,
+      p.shoulderRise,
+      endWall - p.dust.recess - p.shoulderRun,
+      p.dust.reach - p.shoulderRise,
+      p.shoulderRise + coverWall + closureDepth - p.dust.reach,
+    ) <
+      tolerance - 1e-10
+  )
+    throw Error(
+      "Insufficient dust relief. Check the reach, recess, shoulder and minimum web.",
+    );
+  const structure: JointStructure = {
+    baseLength,
+    baseWidth,
+    endWall,
+    coverWall,
+    closureDepth,
+    endReturn: p.endReturn,
+    dustReach: p.dust?.reach ?? 0,
+  };
+  const raw = centerJoint(d, p);
+  return { raw, structure };
+}
+export function dimensions(d: Design): SlottedStructure {
+  if (
+    isJoint(d.style) ||
+    d.tab === undefined ||
+    d.slot === undefined ||
+    d.panel === undefined ||
+    d.body === undefined
+  )
+    throw Error("Choose a slotted carton.");
   const long = rounded(d.length + d.panel),
     short = rounded(d.width + d.panel);
   const body = rounded(d.height + d.body),
-    flap = rounded(d.flap ?? d.width * styles[d.style].ratio);
+    flap = rounded(d.flap ?? d.width * slottedStyles[d.style].ratio);
   const min = Math.min(long, short);
   if (body <= 0.5)
     throw Error("Body must exceed the two ¼-inch glue tab bevels.");
@@ -36,7 +96,10 @@ export function dimensions(d: Design): Snapshot["structure"] {
   return { long, short, body, flap };
 }
 // Lower-left origin. Keep panel score runs separate from the slot shoulders.
-export function slotted(d: Design, s: Snapshot["structure"]): Blank {
+export function slotted(d: Design, s: SlottedStructure): Blank {
+  if (isJoint(d.style) || d.tab === undefined || d.slot === undefined)
+    throw Error("Choose a slotted carton.");
+  const tab = d.tab;
   const { long, short, body, flap } = s;
   const height = rounded(body + 2 * flap),
     half = d.slot / 2;
@@ -44,7 +107,7 @@ export function slotted(d: Design, s: Snapshot["structure"]): Blank {
   function add(op: Line[0], x: number, y: number, u: number, v: number) {
     lines.push([op, rounded(x), rounded(y), rounded(u), rounded(v)]);
   }
-  let x = rounded(d.tab);
+  let x = rounded(tab);
   for (const width of [long, short, long, short]) {
     const next = rounded(x + width),
       left = x + half,

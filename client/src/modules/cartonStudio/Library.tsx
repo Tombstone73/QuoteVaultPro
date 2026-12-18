@@ -20,6 +20,9 @@ import {
   display,
   inches,
   styles,
+  styleLabel,
+  isJoint,
+  type Style,
   type Row,
   type Design,
   type Unit,
@@ -238,7 +241,9 @@ export default function Library({
                 <option value="">All styles</option>
                 {Object.entries(styles).map(([code, s]) => (
                   <option key={code} value={code}>
-                    {code} · {s.name}
+                    {isJoint(code as Style)
+                      ? styleLabel(code as Style)
+                      : code + " · " + s.name}
                   </option>
                 ))}
               </select>
@@ -381,7 +386,7 @@ export default function Library({
                   </button>
                   <div className="ui-title">
                     <small>
-                      {row.number} · Rev {row.revision} · FEFCO {d.style}
+                      {row.number} · Rev {row.revision} · {styleLabel(d.style)}
                     </small>
                     <button
                       className="ui-link"

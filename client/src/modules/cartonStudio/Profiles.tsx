@@ -18,6 +18,9 @@ import {
   display,
   inches,
   materialSchema,
+  jointStyles,
+  jointProfile,
+  type JointStyle,
   settingsSchema,
   type Material,
   type Settings,
@@ -25,6 +28,7 @@ import {
 } from "@shared/cartonStudio/shared";
 import { Failure, Modal, messageOf } from "./controls";
 
+import { JointFields } from "./JointFields";
 const fields = {
   caliper: "Actual caliper",
   panel: "Panel allowance",
@@ -52,6 +56,9 @@ function MaterialEditor({
   readOnly: boolean;
 }) {
   const [error, setError] = useState("");
+  const [profiles, setProfiles] = useState<Material["jointProfiles"]>(
+    initial?.jointProfiles,
+  );
   const defaults: Partial<Material> = initial
     ? { ...initial, id: initial.id || crypto.randomUUID() }
     : {
@@ -102,7 +109,20 @@ function MaterialEditor({
   }
   const submit = handleSubmit(async (data) => {
     try {
-      const next = { ...data };
+      const next = { ...data, jointProfiles: profiles };
+      if (
+        profiles &&
+        (!initial?.id ||
+          initial.inventoryId !== data.inventoryId ||
+          display(initial.caliper, unit) !== data.caliper)
+      ) {
+        next.jointProfiles = Object.fromEntries(
+          Object.entries(profiles).map(([key, p]) => [
+            key,
+            { ...p, calibration: "Provisional" },
+          ]),
+        );
+      }
       for (const key of dimensions) next[key] = inches(data[key], unit);
       if (!Number.isFinite(next.weight)) next.weight = null;
       const result = materialSchema.safeParse(next);
@@ -272,6 +292,25 @@ function MaterialEditor({
             <input type="checkbox" {...register("active")} />
             Active
           </label>
+          <h3>Center Joint allowances · {unit}</h3>
+          {(Object.keys(jointStyles) as JointStyle[]).map((style) => {
+            const p = jointProfile(style, { jointProfiles: profiles });
+            return (
+              <details key={style} className="ui-all cj-profile">
+                <summary>
+                  {jointStyles[style].name} · {p.calibration}
+                </summary>
+                <JointFields
+                  unit={unit}
+                  profile={p}
+                  board
+                  change={(value) =>
+                    setProfiles((prev) => ({ ...prev, [style]: value }))
+                  }
+                />
+              </details>
+            );
+          })}
           <label className="ui-all">
             Notes
             <textarea rows={2} {...register("notes")} />

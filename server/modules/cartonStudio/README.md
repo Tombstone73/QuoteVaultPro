@@ -32,3 +32,20 @@ node --import tsx server/modules/cartonStudio/tests/browser.mjs
 ```
 
 The browser test requires Chrome and saves screenshots in `test-results/carton-studio` or CARTON_SCREENSHOTS. Real DEV authentication, cloud migrations and physical cutting require separate evidence.
+
+## Center Joint
+
+Choose **New Design → Center Joint** and select **With dust flaps** (CJ-D) or **Without dust flaps** (CJ-N). These designs have no glue tab. Their initial inside dimensions and effective folded allowances reproduce the supplied reference cases. A default order starts at one carton. Set the required quantity, clearance, board and orientation for the job.
+
+Enter the usable internal length, width and height at the tightest occupied points. These measurements include any desired product clearance. The effective score allowances already compensate for folded layers. Caliper is recorded separately and sets the gap between blanks with common-line cutting off. Adding caliper to the allowances again would double count those layers.
+
+Under **Material Profiles → Edit → Center Joint allowances**, save separate defaults for each style on each stock. **Advanced settings** in a design changes only that design. Each snapshot stores the active version 1 allowance profile, engine version, design inputs and manufactured paths. The staff API uses the existing design operations and style filters. The portable schema keeps standard carton fields for 0201–0203 only.
+
+The reference stock and folded clearance remain unconfirmed. The two-inch returns and five-inch dust reach are editable job assumptions. Make samples of both styles using identical stock and inside dimensions. Measure actual caliper, the tightest side and corner clearances, the clear height beneath each end return and at the center, and the loaded seam gap. Record the measurements and corrections in the trial notes. Verify the revised folds before marking the stock and style measured. Physical testing and design approval remain separate manual actions.
+
+The supplied README, comparison and unmodified JSON fixtures are under `shared/cartonStudio/tests/centerJoint`. Run the following from the repository root. The existing database and browser commands above also exercise Center Joint. The browser test retains downloaded exports next to its screenshots.
+
+```powershell
+node shared/cartonStudio/tests/centerJoint/check.mjs
+node --import tsx --test shared/cartonStudio/tests/centerJoint/manufacture.mjs
+```

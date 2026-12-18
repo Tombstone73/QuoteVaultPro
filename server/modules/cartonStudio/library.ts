@@ -77,7 +77,7 @@ function query(
     .filter(Boolean)
     .slice(0, 10)) {
     conditions.push(
-      sql`concat_ws(' ',${number},p->>'name',p->>'job',p->>'customer',p->>'style',p->>'tags',p->>'description',p#>>'{material,name}',p#>>'{material,sku}',p->>'length',p->>'width',p->>'height') ilike ${"%" + part + "%"}`,
+      sql`concat_ws(' ',${number},p->>'name',p->>'job',p->>'customer',p->>'style',case p->>'style' when 'CJ-D' then 'Center Joint with dust flaps' when 'CJ-N' then 'Center Joint without dust flaps' end,p->>'tags',p->>'description',p#>>'{material,name}',p#>>'{material,sku}',p->>'length',p->>'width',p->>'height') ilike ${"%" + part + "%"}`,
     );
   }
   return sql`select d.id,${number} as number,d.archived,d.created_at as "createdAt",coalesce(nullif(trim(concat_ws(' ',a.first_name,a.last_name)),''),a.email,a.id) as "createdBy",
