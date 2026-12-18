@@ -9,6 +9,7 @@ import {
 } from "@shared/cartonStudio/shared";
 
 export type Session = {
+  initialGrid?: Design;
   saved: Saved | null;
   design: Design;
   unit: Unit;

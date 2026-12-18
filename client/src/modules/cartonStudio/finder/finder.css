@@ -1,0 +1,309 @@
+.carton-native .bf-root {
+  display: grid;
+  grid-template-columns: 355px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  background: hsl(var(--muted) / 0.35);
+}
+.carton-native .bf-root > form {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  background: var(--cs-canvas);
+  border-right: 1px solid var(--cs-line);
+}
+.carton-native .bf-fields,
+.carton-native .bf-panel {
+  overflow: auto;
+  scrollbar-width: thin;
+  padding: 18px;
+}
+.carton-native .bf-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.carton-native .bf-fields > * {
+  flex-shrink: 0;
+}
+.carton-native .bf-fields header,
+.carton-native .bf-import,
+.carton-native .bf-style,
+.carton-native .bf-card dl div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.carton-native .bf-fields header:nth-of-type(2),
+.carton-native .bf-fields > h3 {
+  padding-top: 10px;
+  border-top: 1px solid var(--cs-line);
+  margin-top: 3px;
+}
+.carton-native .bf-root h3 {
+  font-size: 15px;
+  font-weight: 650;
+}
+.carton-native .bf-fields label {
+  font-size: 12px;
+}
+.carton-native .bf-pair,
+.carton-native .bf-triple {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+.carton-native .bf-triple {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.carton-native .bf-fields details {
+  border-top: 1px solid var(--cs-line);
+  padding-top: 10px;
+}
+.carton-native .bf-root summary {
+  font-weight: 600;
+  font-size: 13px;
+}
+.carton-native .bf-fields details > * + * {
+  margin-top: 10px;
+}
+.carton-native .bf-style label {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.carton-native .bf-style input {
+  flex-shrink: 0;
+}
+.carton-native .bf-style input[type="number"] {
+  max-width: 70px;
+}
+.carton-native .bf-root footer {
+  padding: 12px 18px;
+  border-top: 1px solid var(--cs-line);
+}
+.carton-native .bf-root footer button {
+  width: 100%;
+  min-height: 40px;
+}
+.carton-native .bf-panel {
+  padding: clamp(16px, 2vw, 34px);
+  container: results / inline-size;
+}
+.carton-native .bf-panel > * {
+  max-width: 1400px;
+  margin: 0 auto 18px;
+}
+.carton-native .bf-empty {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  text-align: center;
+  min-height: 85%;
+  gap: 8px;
+}
+.carton-native .bf-empty div {
+  display: flex;
+  width: min(100%, 440px);
+  gap: 4%;
+}
+.carton-native .bf-empty svg {
+  width: 30%;
+  height: auto;
+}
+.carton-native .bf-empty p {
+  max-width: 410px;
+}
+.carton-native .bf-root p,
+.carton-native .bf-foot,
+.carton-native .bf-imported {
+  color: var(--cs-muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.carton-native .bf-root .bf-alert {
+  background: #fff3de;
+  color: #754109;
+  border-radius: 7px;
+  padding: 10px 14px;
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+.carton-native .bf-list {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr));
+  align-items: start;
+}
+.carton-native .bf-card,
+.carton-native .bf-more {
+  background: var(--cs-canvas);
+  border: 1px solid var(--cs-line);
+  border-radius: 10px;
+  padding: 18px;
+}
+.carton-native .bf-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.carton-native .bf-title,
+.carton-native .bf-badges,
+.carton-native .bf-facts,
+.carton-native .bf-facts span,
+.carton-native .bf-action {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.carton-native .bf-title svg {
+  width: 100px;
+  height: 80px;
+  flex-shrink: 0;
+}
+.carton-native .bf-title h3 {
+  font-size: 18px;
+  letter-spacing: -0.35px;
+}
+.carton-native .bf-title small {
+  font-weight: 600;
+}
+.carton-native .bf-title p {
+  color: var(--cs-ink);
+  font-size: 14px;
+}
+.carton-native .bf-badges,
+.carton-native .bf-facts,
+.carton-native .bf-action {
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.carton-native .bf-badges {
+  gap: 6px;
+}
+.carton-native .bf-badges strong {
+  background: #def4ee;
+  color: #075f52;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 650;
+  border-radius: 5px;
+}
+.carton-native .bf-counts {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  background: hsl(var(--muted) / 0.6);
+  padding: 12px;
+  border-radius: 6px;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--cs-muted);
+}
+.carton-native .bf-counts b {
+  display: block;
+  font-size: 20px;
+  font-weight: 650;
+  color: var(--cs-ink);
+  overflow-wrap: anywhere;
+}
+.carton-native .bf-facts,
+.carton-native .bf-trial {
+  font-size: 12px;
+  font-weight: 550;
+}
+.carton-native .bf-facts span {
+  gap: 6px;
+}
+.carton-native .bf-facts svg {
+  height: 15px;
+  width: 15px;
+  color: var(--cs-muted);
+}
+.carton-native .bf-action {
+  justify-content: space-between;
+  border-top: 1px solid var(--cs-line);
+  padding-top: 12px;
+}
+.carton-native .bf-action details[open] {
+  width: 100%;
+}
+.carton-native .bf-trial {
+  color: var(--cs-muted);
+}
+.carton-native .bf-card dl {
+  margin: 10px 0;
+  font-size: 13px;
+}
+.carton-native .bf-card dl div,
+.carton-native .bf-exclusion {
+  border-top: 1px solid var(--cs-line);
+  padding: 6px 0;
+}
+.carton-native .bf-card dd {
+  text-align: right;
+  font-weight: 600;
+}
+.carton-native .bf-more summary {
+  font-size: 14px;
+}
+.carton-native .bf-more[open] > summary {
+  margin-bottom: 12px;
+}
+.carton-native .bf-exclusion {
+  display: grid;
+  grid-template-columns: 2fr 3fr;
+  gap: 10px;
+  font-size: 13px;
+}
+.carton-native .bf-exclusion strong {
+  font-weight: 550;
+}
+.carton-native .bf-import {
+  align-items: flex-end;
+  margin-bottom: 12px;
+}
+.carton-native .bf-import label {
+  flex: 1;
+}
+.carton-native .bf-line {
+  white-space: normal;
+  width: 100%;
+  margin-top: 10px;
+  text-align: left;
+  justify-content: flex-start;
+}
+@container results (max-width:780px) {
+  .carton-native .bf-list {
+    grid-template-columns: 1fr;
+  }
+}
+@container results (max-width:510px) or (781px <= width <= 1080px) {
+  .carton-native .bf-counts {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+@container carton (max-width:800px) {
+  .carton-native .bf-root {
+    display: block;
+    overflow: auto;
+  }
+  .carton-native .bf-root > form {
+    display: block;
+    border-right: 0;
+  }
+  .carton-native .bf-panel {
+    min-height: 280px;
+  }
+  .carton-native .bf-empty {
+    min-height: 250px;
+  }
+  .carton-native .bf-fields header {
+    flex-wrap: wrap;
+  }
+  .carton-native .bf-card,
+  .carton-native .bf-more {
+    padding: 12px;
+  }
+  .carton-native .bf-title svg {
+    width: 68px;
+  }
+}

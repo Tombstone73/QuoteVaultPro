@@ -1,3 +1,4 @@
+import { checkFinder } from "./finder.browser.mjs";
 import { checkFolders } from "./folders.browser.mjs";
 import { checkTrays } from "./tray.browser.mjs";
 import { checkBlank } from "../../../../shared/cartonStudio/tests/centerJoint/verify.mjs";
@@ -76,6 +77,7 @@ try {
             code.includes("tray-0300/1.0.0") ||
             code.includes("No bounded exterior.") ||
             code.includes("Double-cover wrap") ||
+            code.includes("Find a Box") ||
             code.includes("Provisional 04-series fit"),
         ),
       );
@@ -412,6 +414,16 @@ try {
       await shot("order-import");
       await page.goto(origin + "/carton-studio");
       await checkFolders({ page, dir, shot, click, input, button });
+      await checkFinder({
+        page,
+        dir,
+        shot,
+        click,
+        button,
+        input,
+        calls,
+        origin,
+      });
       assert.deepEqual(errors, []);
     } catch (e) {
       console.error(

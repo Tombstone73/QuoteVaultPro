@@ -9,6 +9,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Maximize2,
+  PackageSearch,
   Minimize2,
   Star,
   Clock3,
@@ -39,10 +40,13 @@ import Library, { HistoryDialog, type LibraryAction } from "./Library";
 import { Materials, Preferences } from "./Profiles";
 import { Failure, Loading, Modal, messageOf } from "./controls";
 
+import type { FinderMemory } from "./finder/Finder";
+const Finder = lazy(() => import("./finder/Finder"));
 const Designer = lazy(() => import("./Designer"));
 
 const nav = {
   catalog: ["New Design", FilePlus2],
+  finder: ["Find a Box", PackageSearch],
   library: ["Design Library", Folder],
   recent: ["Recent Designs", Clock3],
   favorites: ["Favorites", Star],
@@ -194,6 +198,7 @@ export default function Studio({
     queryFn: () => api<Settings>("settings"),
   });
 
+  const finder = useRef<FinderMemory | null>(null);
   const [catalogId, setCatalogId] = useState(0);
   const [work, setWork] = useState<Session>();
   const quick = useQuickStyles(
@@ -489,6 +494,31 @@ export default function Studio({
           }
         />
         <div className="ui-route">
+          {route === "finder" && (
+            <Suspense fallback={<Loading />}>
+              <Finder
+                cache={finder}
+                user={user}
+                orderId={orderId}
+                settings={defaults}
+                boards={boardList.filter((m) => m.active)}
+                readOnly={viewer}
+                open={(design, unit) =>
+                  guard(() => {
+                    drafts.clear();
+                    setWork({
+                      saved: null,
+                      design,
+                      unit,
+                      dirty: true,
+                      initialGrid: design.optimization ? undefined : design,
+                    });
+                    setRoute("designer");
+                  })
+                }
+              />
+            </Suspense>
+          )}
           {route === "catalog" && (
             <Catalog
               key={catalogId}

@@ -54,6 +54,7 @@ export function download(snapshot: Snapshot, mode: Mode, format: Format) {
 }
 
 type Props = {
+  initialGrid?: Design;
   orderId: string | null;
   canLink: boolean;
   saved: Saved | null;
@@ -71,6 +72,7 @@ type Props = {
 };
 
 export default function Designer({
+  initialGrid,
   saved,
   orderId,
   canLink,
@@ -114,10 +116,17 @@ export default function Designer({
       };
     }
   }, [design, saved, recalculate, dirty]);
+  // A quoted grid may be cheaper than a denser layout. Keep that choice
+  // until the operator edits the job or explicitly starts optimization.
+  const keepGrid =
+    !!initialGrid &&
+    initialGrid.quantity === design.quantity &&
+    initialGrid.pieces === design.pieces &&
+    sameStructure(initialGrid, design);
   const nest = useNesting(
     design,
     readOnly ? undefined : grid,
-    recalculate,
+    recalculate && !keepGrid,
     saved ? saved.id + "/" + saved.revision : "new",
   );
   // Pinned and viewer-only sessions bypass search and always use the saved revision.

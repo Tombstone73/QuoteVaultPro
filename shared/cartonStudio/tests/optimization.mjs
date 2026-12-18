@@ -205,6 +205,7 @@ test("No eager geometry or search in order, registry or designer imports", async
     "server/modules/cartonStudio/routes.ts",
     "client/src/modules/cartonStudio/index.tsx",
     "client/src/modules/cartonStudio/Designer.tsx",
+    "client/src/modules/cartonStudio/finder/Finder.tsx",
   ]) {
     const result = await build({
       entryPoints: [entry],
@@ -236,7 +237,9 @@ test("No eager geometry or search in order, registry or designer imports", async
     const inputs = Object.keys(result.metafile.inputs);
     assert.ok(
       !inputs.some((f) =>
-        /optimizer\/(search|plan|contours)|nesting.worker/.test(f),
+        /optimizer\/(search|plan|contours)|nesting.worker|finder\/(search|finder.worker)/.test(
+          f,
+        ),
       ),
       inputs.join(),
     );
