@@ -107,7 +107,7 @@ describe("Invoices List payment entry point", () => {
   it("uses a separate persisted Global Invoice column layout with required Invoice and Actions columns", () => {
     expect(invoicesPageSource).toContain("GLOBAL_INVOICE_COLUMNS");
     expect(invoicesPageSource).toContain("global_invoices:org_");
-    expect(invoicesPageSource).toContain("<ConfiguredColumnEditor columns={invoiceTableConfig.columns}");
+    expect(invoicesPageSource).toContain("<ConfiguredColumnEditor {...sizing.editorProps}");
     expect(invoicesPageSource).toContain("onReset={resetTable}");
     expect(invoicesPageSource).toContain('id: "invoiceNumber"');
     expect(invoicesPageSource).toContain('id: "actions"');
@@ -136,7 +136,7 @@ describe("Invoices List payment entry point", () => {
     expect(invoicesPageSource).toContain('style={{ width: tableWidth, tableLayout: "fixed" }}');
     expect(invoicesPageSource).toContain('dataColumns.map((column) => <col key={column.id} style={{ width: column.width ?? 120 }} />)');
     expect(invoicesPageSource).toContain('<col style={{ width: spareWidth }} /><col style={{ width: actionsWidth }} />');
-    expect(invoicesPageSource).toContain("useInvoiceTableWidths(renderedColumns, invoiceTableConfig.setColumnWidth)");
+    expect(invoicesPageSource).toContain("useInvoiceTableWidths(renderedColumns, sizing.resize)");
     expect(invoicesPageSource).not.toContain("InvoiceColumnWidthInput");
     expect(invoicesPageSource).not.toContain('{false && <>');
   });

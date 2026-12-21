@@ -1,5 +1,5 @@
 import { ConfiguredColumnHead, configuredTableClassName } from "@/components/titan/ConfiguredTableColumns";
-import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnWidths } from "@/components/titan/ConfiguredColumnEditor";
+import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnLayout } from "@/components/titan/ConfiguredColumnEditor";
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
 import { WorkspaceLabel, WorkspaceLink } from "@/contexts/WorkspaceContext";
 import { PortalRoleDialog } from './PortalRoleDialog';
@@ -1816,9 +1816,9 @@ function CustomerStatsGrid({
 const CUSTOMER_ORDER_COLUMNS: (ColumnConfig & { sortable: boolean })[] = [
   { id: "orderNumber", label: "Order #", visible: true, sortable: true, order: 0, width: 150, maxWidth: null },
   { id: "poNumber", label: "PO #", visible: true, sortable: true, order: 1, width: 150, maxWidth: null },
-  { id: "jobName", label: "Job Name", visible: true, sortable: true, order: 2, width: 230, maxWidth: null },
+  { id: "jobName", label: "Job Name", visible: true, sortable: true, order: 2, width: 230, autoSizing: { grow: 3 }, maxWidth: null },
   { id: "date", label: "Date", visible: true, sortable: true, order: 3, width: 150, maxWidth: null },
-  { id: "product", label: "Product", visible: true, sortable: true, order: 4, width: 200, maxWidth: null },
+  { id: "product", label: "Product", visible: true, sortable: true, order: 4, width: 200, autoSizing: { grow: 2 }, maxWidth: null },
   { id: "amount", label: "Amount", visible: true, sortable: true, order: 5, width: 150, maxWidth: null },
   { id: "status", label: "Status", visible: true, sortable: true, order: 6, width: 150, maxWidth: null },
   { id: "invoice", label: "Invoice", visible: true, sortable: false, order: 7, width: 180, maxWidth: null },
@@ -1869,11 +1869,12 @@ function OrdersTable({
   const isAdminOrOwner = Boolean(isAdmin || ["owner", "admin"].includes(String(user?.role || "").toLowerCase()));
   const orderTableRef = useRef<HTMLTableElement>(null);
   const layout = useTableColumnConfig("customerOrders", CUSTOMER_ORDER_COLUMNS, readCustomerOrderColumns);
-  const renderedColumns = useConfiguredColumnWidths(layout.columns, orderTableRef);
+  const sizing = useConfiguredColumnLayout(layout, orderTableRef, { hiddenColumn: compact ? "product" : undefined });
+  const { renderedColumns } = sizing;
   const [sorting, setSorting] = useState<Array<{ id: string; desc: boolean }>>([]);
   const [draggedColumn, setDraggedColumn] = useState<string | null>(null);
   const resetToDefault = () => {
-    layout.reset();
+    sizing.editorProps.onReset();
     setSorting([]);
   };
 
@@ -2107,8 +2108,7 @@ function OrdersTable({
   return (
     <>
       <div className="flex justify-end pb-2">
-        <ConfiguredColumnEditor columns={layout.columns} renderedColumns={renderedColumns}
-          onChange={layout.setColumns} onReset={resetToDefault} />
+        <ConfiguredColumnEditor {...sizing.editorProps} onReset={resetToDefault} />
       </div>
       <div role="region" aria-label="Customer orders table" tabIndex={0} className="w-full min-w-0 overflow-x-auto rounded-titan-xl border border-titan-border-subtle bg-titan-bg-card">
         <table ref={orderTableRef} className={configuredTableClassName} style={{ width: tableWidth }}>
@@ -2129,7 +2129,7 @@ function OrdersTable({
                   onSort={sortable ? shift => handleSort(id, shift) : undefined}
                   onDragOver={handleDragOver} onDrop={() => handleDrop(id)}
                   className={draggedColumn === id ? "opacity-50" : undefined}
-                  resize={column.fixedWidth ? undefined : (width, save) => layout.setColumnWidth(id, width, save)}
+                  resize={column.fixedWidth ? undefined : (width, save) => sizing.resize(id, width, save)}
                   accessory={id === "actions" ? undefined : (
                     <span draggable title={`Reorder ${label}`} className="inline-flex shrink-0 cursor-grab"
                       onDragStart={event => handleDragStart(event, id)} onDragEnd={() => setDraggedColumn(null)}>
@@ -2441,7 +2441,7 @@ const CUSTOMER_INVOICE_PAYMENT_COLUMN_WIDTH = 48;
 
 const CUSTOMER_INVOICE_COLUMNS: ColumnConfig[] = [
   { id: "invoiceNumber", label: "Invoice #", visible: true, order: 0, locked: true, width: 140, maxWidth: null },
-  { id: "jobOrder", label: "Job / Order", visible: true, order: 1, width: 220, maxWidth: null },
+  { id: "jobOrder", label: "Job / Order", visible: true, order: 1, width: 220, autoSizing: { grow: 1 }, maxWidth: null },
   { id: "poNumber", label: "PO #", visible: true, order: 2, width: 130, maxWidth: null },
   { id: "orderNumber", label: "Order #", visible: true, order: 3, width: 130, maxWidth: null },
   { id: "invoiceDate", label: "Invoice Date", visible: true, order: 4, width: 145, maxWidth: null },
@@ -2490,7 +2490,10 @@ export function InvoicesTable({
   const [paymentDialog, setPaymentDialog] = useState<{ scope: string; ids: string[] } | null>(null);
   const columnConfig = useTableColumnConfig(`customer_detail_invoices:org_${organizationId || "unknown"}:user_${user?.id || "anonymous"}`, CUSTOMER_INVOICE_COLUMNS);
   const invoiceTableRef = useRef<HTMLTableElement>(null);
-  const renderedColumns = useConfiguredColumnWidths(columnConfig.columns, invoiceTableRef);
+  const sizing = useConfiguredColumnLayout(columnConfig, invoiceTableRef, {
+    leadingWidth: canTakePayment ? CUSTOMER_INVOICE_PAYMENT_COLUMN_WIDTH : 0,
+  });
+  const { renderedColumns } = sizing;
   const [overrideTarget, setOverrideTarget] = useState<CloseJobOverrideTarget | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
@@ -2520,7 +2523,7 @@ export function InvoicesTable({
   };
 
   const resetTable = () => {
-    columnConfig.reset();
+    sizing.editorProps.onReset();
     clearCustomerInvoiceTableSortPreference(user?.id, organizationId);
     setSortPreference(DEFAULT_CUSTOMER_INVOICE_TABLE_SORT);
     setPage(1);
@@ -2565,7 +2568,7 @@ export function InvoicesTable({
     ]) void queryClient.invalidateQueries({ queryKey });
   };
   const { setTableViewport, dataColumns, actionsColumn, tableWidth, actionsWidth, spareWidth, columnCount, renderResizeHandle } =
-    useInvoiceTableWidths(renderedColumns, columnConfig.setColumnWidth, canTakePayment ? CUSTOMER_INVOICE_PAYMENT_COLUMN_WIDTH : 0);
+    useInvoiceTableWidths(renderedColumns, sizing.resize, canTakePayment ? CUSTOMER_INVOICE_PAYMENT_COLUMN_WIDTH : 0);
   const tableColumns = actionsColumn ? [...dataColumns, null, actionsColumn] : dataColumns;
   const invoiceNavigationSource = useMemo(() => {
     const params = new URLSearchParams({ customerId, page: String(page), pageSize: String(pageSize), sortBy: customerInvoiceSortApiField(sortPreference.sortBy), sortDir: sortPreference.sortDir });
@@ -2623,8 +2626,7 @@ export function InvoicesTable({
     <>
     <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-3">
       <p className="text-sm text-titan-text-secondary">Invoice layout and sorting apply across all customers.</p>
-      <ConfiguredColumnEditor columns={columnConfig.columns} renderedColumns={renderedColumns}
-        onChange={columnConfig.setColumns} onReset={resetTable} />
+      <ConfiguredColumnEditor {...sizing.editorProps} onReset={resetTable} />
     </div>
     {canTakePayment && selectedPaymentIds.length > 0 ? <div role="toolbar" aria-label="Selected invoice payments" className="mb-3 flex flex-wrap items-center gap-3">
       <span className="text-sm">{selectedPaymentIds.length} invoices selected</span>

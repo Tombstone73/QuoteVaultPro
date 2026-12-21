@@ -40,7 +40,7 @@ test('the rendered Customer Detail invoice table owns its persistent layout and 
   expect(invoiceTable).toContain('onReset={resetTable}');
   expect(invoiceTable).toContain('<ConfiguredColumnEditor');
   expect(invoiceTable).toContain('sticky right-0');
-  expect(invoiceTable).toContain('useInvoiceTableWidths(renderedColumns, columnConfig.setColumnWidth');
+  expect(invoiceTable).toContain('useInvoiceTableWidths(renderedColumns, sizing.resize');
   expect(invoiceTable).toContain('renderResizeHandle(column)');
   expect(invoiceTable).not.toContain('InvoiceColumnWidthInput');
   expect(invoiceTable).toContain('pageSize');
@@ -105,7 +105,7 @@ test('Customer Detail tables preserve primary identifiers and dates while allowi
 test('Customer Orders exposes separate sort, reorder, and resize controls using existing preferences', () => {
   expect(ordersTable).toContain('title={`Reorder ${label}`}');
   expect(ordersTable).toContain('onSort={sortable ? shift => handleSort(id, shift)');
-  expect(ordersTable).toContain('layout.setColumnWidth(id, width, save)');
+  expect(ordersTable).toContain('sizing.resize(id, width, save)');
   for (const preference of ['visibleColumns', 'columnOrder', 'columnSizing']) {
     expect(source).toContain(`customerOrders_${preference}`);
   }

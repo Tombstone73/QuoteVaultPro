@@ -1,3 +1,4 @@
+import type { ColumnWidthMode, ColumnAutoSizing } from "@/lib/tableColumnSizing";
 import * as React from "react";
 
 export type ColumnConfig = {
@@ -15,7 +16,8 @@ export type ColumnConfig = {
   maxWidth?: number | null;
   fixedWidth?: boolean;
   defaultWidth?: number;
-  widthMode?: "auto" | "manual";
+  widthMode?: ColumnWidthMode;
+  autoSizing?: ColumnAutoSizing;
   displayName?: string;
 };
 
@@ -57,9 +59,9 @@ export function mergeTableColumnConfig(defaults: ColumnConfig[], saved: unknown)
       ...column,
       visible: column.locked || column.required ? true : typeof prior?.visible === "boolean" ? prior.visible : column.visible,
       width: typeof prior?.width === "number" && Number.isFinite(prior.width) && prior.width > 0
-        ? clampTableColumnWidth(column, prior.width)
+        ? prior.widthMode === "fitted" ? Math.max(MIN_TABLE_COLUMN_WIDTH, Math.round(prior.width)) : clampTableColumnWidth(column, prior.width)
         : column.width,
-      widthMode: prior?.widthMode === "manual" || prior?.widthMode === "auto" ? prior.widthMode : column.widthMode,
+      widthMode: prior?.widthMode === "manual" || prior?.widthMode === "auto" || prior?.widthMode === "fitted" ? prior.widthMode : column.widthMode,
       displayName: typeof prior?.displayName === "string" ? prior.displayName
         : typeof prior?.label === "string" && prior.label !== column.label ? prior.label : column.displayName,
       order: index,
@@ -79,6 +81,16 @@ export function useTableColumnConfig(tableKey: string, defaults: ColumnConfig[],
   }, [defaults, readLegacy, storageKey]);
 
   const [columns, setColumns] = React.useState<ColumnConfig[]>(load);
+  const fitKey = storageKey + ":auto-fit";
+  const [fitPreference, setFitPreference] = React.useState<{ key: string; enabled: boolean }>();
+  const loadAutoFit = () => {
+    try { return localStorage.getItem(fitKey) === "true"; } catch { return false; }
+  };
+  const autoFit = fitPreference?.key === fitKey ? fitPreference.enabled : loadAutoFit();
+  const setAutoFit = (enabled: boolean) => {
+    setFitPreference({ key: fitKey, enabled });
+    try { localStorage.setItem(fitKey, String(enabled)); } catch {}
+  };
 
   React.useEffect(() => {
     setColumns(load());
@@ -126,6 +138,9 @@ export function useTableColumnConfig(tableKey: string, defaults: ColumnConfig[],
 
   return {
     columns: columns.sort(sortByOrder),
+    storageKey,
+    autoFit,
+    setAutoFit,
     setColumns: (next: ColumnConfig[]) => persist(mergeTableColumnConfig(defaults, next)),
     setColumnVisibility,
     moveColumn,

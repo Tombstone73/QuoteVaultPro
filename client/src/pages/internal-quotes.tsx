@@ -1,3 +1,7 @@
+import { ConfiguredColumnHead, configuredTableClassName } from "@/components/titan/ConfiguredTableColumns";
+import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
+import { TableAutoFitControls } from "@/components/titan/ConfiguredColumnEditor";
+import { useColumnSettingsFit } from "@/hooks/useColumnSettingsFit";
 import { quoteFileAccess } from '@shared/quoteFileAccess';
 import { useState, useMemo, useEffect, Fragment, useRef } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -32,8 +36,6 @@ import {
 import {
   Table,
   TableBody,
-  TableCell,
-  TableHead,
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
@@ -74,7 +76,6 @@ import {
   getColumnOrder,
   getColumnDisplayName,
   type ColumnDefinition,
-  type ColumnState,
 } from "@/components/titan";
 import type { QuoteWithRelations, Product } from "@shared/schema";
 import type { Organization } from "@shared/schema";
@@ -117,19 +118,19 @@ type QuotesListResponse = {
 
 // Column definitions for quotes table
 const QUOTE_COLUMNS: ColumnDefinition[] = [
-  { key: "quoteNumber", label: "Quote #", defaultVisible: true, defaultWidth: 100, minWidth: 80, maxWidth: 150, sortable: true },
-  { key: "listLabel", label: "List Note", defaultVisible: true, defaultWidth: 150, minWidth: 100, maxWidth: 250, sortable: true },
-  { key: "jobLabel", label: "Job Label", defaultVisible: true, defaultWidth: 150, minWidth: 100, maxWidth: 250, sortable: true },
-  { key: "thumbnails", label: "Preview", defaultVisible: true, defaultWidth: 140, minWidth: 120, maxWidth: 200 },
-  { key: "status", label: "Status", defaultVisible: true, defaultWidth: 110, minWidth: 90, maxWidth: 150 },
-  { key: "portalVisibility", label: "Portal", defaultVisible: true, defaultWidth: 145, minWidth: 120, maxWidth: 180 },
-  { key: "date", label: "Date", defaultVisible: true, defaultWidth: 110, minWidth: 90, maxWidth: 150, sortable: true },
-  { key: "customer", label: "Customer", defaultVisible: true, defaultWidth: 180, minWidth: 120, maxWidth: 300, sortable: true },
-  { key: "items", label: "Items", defaultVisible: true, defaultWidth: 80, minWidth: 60, maxWidth: 120, sortable: true },
-  { key: "source", label: "Source", defaultVisible: true, defaultWidth: 100, minWidth: 80, maxWidth: 150, sortable: true },
-  { key: "createdBy", label: "Created By", defaultVisible: true, defaultWidth: 140, minWidth: 100, maxWidth: 200, sortable: true },
-  { key: "total", label: "Total", defaultVisible: true, defaultWidth: 110, minWidth: 80, maxWidth: 150, sortable: true, align: "right" },
-  { key: "actions", label: "Actions", defaultVisible: true, defaultWidth: 200, minWidth: 150, maxWidth: 280 },
+  { key: "quoteNumber", label: "Quote #", defaultVisible: true, defaultWidth: 100, autoSizing: { minWidth: 70 }, sortable: true },
+  { key: "listLabel", label: "List Note", defaultVisible: true, defaultWidth: 150, sortable: true },
+  { key: "jobLabel", label: "Job Label", defaultVisible: true, defaultWidth: 150, autoSizing: { grow: 3, minWidth: 92 }, sortable: true },
+  { key: "thumbnails", label: "Preview", defaultVisible: true, defaultWidth: 140, autoSizing: { preferredWidth: 140, measure: false } },
+  { key: "status", label: "Status", defaultVisible: true, defaultWidth: 110, autoSizing: { minWidth: 95 } },
+  { key: "portalVisibility", label: "Portal", defaultVisible: true, defaultWidth: 145 },
+  { key: "date", label: "Date", defaultVisible: true, defaultWidth: 110, sortable: true },
+  { key: "customer", label: "Customer", defaultVisible: true, defaultWidth: 180, autoSizing: { grow: 2, minWidth: 95 }, sortable: true },
+  { key: "items", label: "Items", defaultVisible: true, defaultWidth: 80, sortable: true },
+  { key: "source", label: "Source", defaultVisible: true, defaultWidth: 100, sortable: true },
+  { key: "createdBy", label: "Created By", defaultVisible: true, defaultWidth: 140, sortable: true },
+  { key: "total", label: "Total", defaultVisible: true, defaultWidth: 110, sortable: true, align: "right" },
+  { key: "actions", label: "Actions", defaultVisible: true, defaultWidth: 200, fixedWidth: false, minWidth: 36, maxWidth: 320 },
 ];
 
 function NewQuoteButton() {
@@ -308,15 +309,9 @@ export default function InternalQuotes() {
   // Check if approval workflow is enabled
   const requireApproval = preferences?.quotes?.requireApproval || false;
   
-  // Helper to get column width style
-  const getColStyle = (key: string) => {
-    const raw = columnSettings[key];
-    const settings: ColumnState | undefined =
-      raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as ColumnState) : undefined;
-    if (!settings?.visible) return { display: "none" as const };
-    return { width: settings.width, minWidth: settings.width };
-  };
-  
+  const tableRef = useRef<HTMLTableElement>(null);
+  const fit = useColumnSettingsFit(tableRef, QUOTE_COLUMNS, columnSettings, setColumnSettings, storageKey);
+
   // Helper to check column visibility
   const isVisible = (key: string) => isColumnVisible(columnSettings, key);
   
@@ -326,9 +321,6 @@ export default function InternalQuotes() {
     [columnSettings]
   );
   
-  // Count visible columns for colspan
-  const visibleColumnCount = orderedColumns.filter(col => isVisible(col.key)).length;
-
   const {
     data: quotesResponse,
     isLoading,
@@ -692,14 +684,6 @@ export default function InternalQuotes() {
     }
   };
 
-  const SortIcon = ({ columnKey }: { columnKey: SortKey }) => {
-    if (sortKey !== columnKey) return null;
-    return sortDirection === "asc" 
-      ? <ChevronUp className="inline w-4 h-4 ml-1" />
-      : <ChevronDown className="inline w-4 h-4 ml-1" />;
-  };
-
-  // Render cell content based on column key
   const renderCell = (quote: QuoteRow, columnKey: string) => {
     const workflowState = quote.workflowState ?? useQuoteWorkflowState(quote);
     const isApprovedLocked = workflowState === 'approved' || workflowState === 'converted';
@@ -712,7 +696,7 @@ export default function InternalQuotes() {
     switch (columnKey) {
       case "quoteNumber":
         return (
-          <TableCell style={getColStyle("quoteNumber")}>
+          <ResizableTableCell columnId="quoteNumber">
             <div className="flex min-w-0 flex-col gap-1">
               <span className="font-medium text-titan-accent hover:text-titan-accent-hover hover:underline cursor-pointer block truncate">
                 {resolveDocumentDisplayNumber({
@@ -723,13 +707,12 @@ export default function InternalQuotes() {
               </span>
               <InboundReviewBadge inboundReview={quote.inboundReview} />
             </div>
-          </TableCell>
+          </ResizableTableCell>
         );
       
       case "listLabel":
         return (
-          <TableCell 
-            style={getColStyle("listLabel")}
+          <ResizableTableCell columnId="listLabel"
             onClick={(e) => e.stopPropagation()}
           >
             {editingQuoteId === quote.id && editingField === 'listLabel' ? (
@@ -772,13 +755,12 @@ export default function InternalQuotes() {
                 onEdit={() => handleStartLabelEdit(quote.id, quote.listLabel || "", 'listLabel')}
               />
             )}
-          </TableCell>
+          </ResizableTableCell>
         );
       
       case "jobLabel":
         return (
-          <TableCell 
-            style={getColStyle("jobLabel")}
+          <ResizableTableCell columnId="jobLabel"
             onClick={(e) => e.stopPropagation()}
           >
             {editingQuoteId === quote.id && editingField === 'jobLabel' ? (
@@ -835,13 +817,12 @@ export default function InternalQuotes() {
                 )}
               </div>
             )}
-          </TableCell>
+          </ResizableTableCell>
         );
       
       case "thumbnails":
         return (
-          <TableCell 
-            style={getColStyle("thumbnails")}
+          <ResizableTableCell columnId="thumbnails"
             onClick={(e) => e.stopPropagation()}
           >
             {!includeThumbnails ? (
@@ -906,20 +887,19 @@ export default function InternalQuotes() {
             ) : (
               <span className="text-xs text-muted-foreground">—</span>
             )}
-          </TableCell>
+          </ResizableTableCell>
         );
       
       case "date":
         return (
-          <TableCell style={getColStyle("date")}>
+          <ResizableTableCell columnId="date">
             {format(new Date(quote.createdAt), "MM/dd/yy")}
-          </TableCell>
+          </ResizableTableCell>
         );
       
       case "customer":
         return (
-          <TableCell
-            style={getColStyle("customer")}
+          <ResizableTableCell columnId="customer"
             onClick={(e) => e.stopPropagation()}
           >
             {quote.customerId ? (
@@ -933,22 +913,22 @@ export default function InternalQuotes() {
             ) : (
               <span className="text-muted-foreground">—</span>
             )}
-          </TableCell>
+          </ResizableTableCell>
         );
       
       case "status":
         return (
-          <TableCell style={getColStyle("status")}>
+          <ResizableTableCell columnId="status">
             <div className="flex flex-col items-start gap-1">
               {workflowState && <QuoteWorkflowBadge state={workflowState} />}
               <InboundReviewBadge inboundReview={quote.inboundReview} />
             </div>
-          </TableCell>
+          </ResizableTableCell>
         );
 
       case "portalVisibility":
         return (
-          <TableCell style={getColStyle("portalVisibility")}>
+          <ResizableTableCell columnId="portalVisibility">
             {quote.visibleInCustomerPortal ? (
               <Badge variant="default" title="This quote is visible in the customer portal.">
                 Visible
@@ -958,28 +938,28 @@ export default function InternalQuotes() {
                 Hidden from customer
               </Badge>
             )}
-          </TableCell>
+          </ResizableTableCell>
         );
       
       case "items":
         return (
-          <TableCell style={getColStyle("items")}>
+          <ResizableTableCell columnId="items">
             <Badge variant="secondary">
               {(quote.lineItemsCount ?? quote.lineItems?.length ?? 0)} items
             </Badge>
-          </TableCell>
+          </ResizableTableCell>
         );
       
       case "source":
         return (
-          <TableCell style={getColStyle("source")}>
+          <ResizableTableCell columnId="source">
             <QuoteSourceBadge source={quote.source} />
-          </TableCell>
+          </ResizableTableCell>
         );
       
       case "createdBy":
         return (
-          <TableCell style={getColStyle("createdBy")}>
+          <ResizableTableCell columnId="createdBy">
             <span className="text-sm truncate" title={quote.user ? (`${quote.user.firstName || ""} ${quote.user.lastName || ""}`.trim() || quote.user.email || undefined) : undefined}>
               {quote.user
                 ? (
@@ -989,20 +969,19 @@ export default function InternalQuotes() {
                   )
                 : "—"}
             </span>
-          </TableCell>
+          </ResizableTableCell>
         );
       
       case "total":
         return (
-          <TableCell className="text-right font-mono font-medium" style={getColStyle("total")}>
+          <ResizableTableCell className="text-right font-mono font-medium" columnId="total">
             ${parseFloat(quote.totalPrice).toFixed(2)}
-          </TableCell>
+          </ResizableTableCell>
         );
       
       case "actions":
         return (
-          <TableCell
-            style={getColStyle("actions")}
+          <ResizableTableCell columnId="actions" className="sticky right-0 z-10 bg-background [--resizable-table-gutter:0.25rem]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex gap-1 flex-nowrap">
@@ -1032,11 +1011,11 @@ export default function InternalQuotes() {
                 <Package className="h-4 w-4" />
               </Button>
             </div>
-          </TableCell>
+          </ResizableTableCell>
         );
       
       default:
-        return <TableCell key={columnKey}>—</TableCell>;
+        return <ResizableTableCell key={columnKey}>—</ResizableTableCell>;
     }
   };
 
@@ -1451,8 +1430,11 @@ export default function InternalQuotes() {
                 columns={QUOTE_COLUMNS}
                 storageKey={storageKey}
                 settings={columnSettings}
-                onSettingsChange={setColumnSettings}
-                footerActions={
+                onSettingsChange={fit.onSettingsChange}
+                onAutoWidth={fit.onAutoWidth}
+                renderedWidths={fit.widths}
+                footerActions={<div className="space-y-2">
+                  <TableAutoFitControls enabled={fit.autoFit} onChange={fit.setAutoFit} onReset={fit.resetAndFit} />
                   <Button
                     type="button"
                     variant="outline"
@@ -1465,7 +1447,7 @@ export default function InternalQuotes() {
                   >
                     Export CSV
                   </Button>
-                }
+                </div>}
               />
             </div>
           }
@@ -1485,27 +1467,29 @@ export default function InternalQuotes() {
           ) : (
             <>
               <div className="overflow-x-auto">
-                <Table className="table-dense">
+                <Table ref={tableRef} className={configuredTableClassName} style={{ width: fit.dataWidth + (isVisible("actions") ? fit.spareWidth : 0) }}>
+                <colgroup>
+                  {orderedColumns.filter(col => isVisible(col.key)).map(col => <Fragment key={col.key}>
+                    {col.key === "actions" && <col style={{ width: fit.spareWidth }} />}
+                    <col style={{ width: fit.widths[col.key] }} />
+                  </Fragment>)}
+                </colgroup>
                 <TableHeader>
                   <TableRow>
                     {orderedColumns.map((col) => {
                       if (!isVisible(col.key)) return null;
                       
                       const isSortable = col.sortable !== false;
-                      const isRightAligned = col.align === "right";
-                      const displayName = getColumnDisplayName(columnSettings, col.key, col.label);
-                      
-                      return (
-                        <TableHead
-                          key={col.key}
-                          className={`${isSortable ? "cursor-pointer hover:bg-muted/50 select-none" : ""} ${isRightAligned ? "text-right" : ""}`}
-                          style={getColStyle(col.key)}
-                          onClick={isSortable ? () => handleSort(col.key as SortKey) : undefined}
-                        >
-                          {displayName}
-                          {isSortable && <SortIcon columnKey={col.key as SortKey} />}
-                        </TableHead>
-                      );
+                      const actions = col.key === "actions";
+                      return <Fragment key={col.key}>
+                        {actions && <th aria-hidden="true" />}
+                        <ConfiguredColumnHead label={getColumnDisplayName(columnSettings, col.key, col.label)} align={col.align}
+                          sort={sortKey === col.key ? sortDirection : "none"}
+                          onSort={isSortable && !actions ? () => handleSort(col.key as SortKey) : undefined}
+                          width={fit.widths[col.key]} resize={(width, save) => fit.resize(col.key, width, save)}
+                          resizeEdge={actions ? "left" : "right"}
+                          className={actions ? "sticky right-0 z-20 bg-background" : undefined} />
+                      </Fragment>;
                     })}
                   </TableRow>
                 </TableHeader>
@@ -1518,7 +1502,7 @@ export default function InternalQuotes() {
                     >
                       {orderedColumns.map((col) => {
                         if (!isVisible(col.key)) return null;
-                        return <Fragment key={col.key}>{renderCell(quote, col.key)}</Fragment>;
+                        return <Fragment key={col.key}>{col.key === "actions" && <td aria-hidden="true" />}{renderCell(quote, col.key)}</Fragment>;
                       })}
                     </TableRow>
                   ))}

@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { useTableColumnConfig, type ColumnConfig } from "@/hooks/useTableColumnConfig";
-import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnWidths } from "@/components/titan/ConfiguredColumnEditor";
+import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnLayout } from "@/components/titan/ConfiguredColumnEditor";
 import { ConfiguredColumnHead, configuredTableClassName } from "@/components/titan/ConfiguredTableColumns";
 import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
 /*
@@ -61,10 +61,10 @@ import BackNavControls from "@/components/BackNavControls";
 type ContactRelationshipFilter = "all" | "unlinked" | "linked" | "former" | "archived";
 
 const defaultColumns: ColumnConfig[] = [
-  { id: "firstName", label: "First Name", visible: true, order: 0, width: 135, maxWidth: null },
-  { id: "lastName", label: "Last Name", visible: true, order: 1, width: 145, maxWidth: null },
-  { id: "company", label: "Company", visible: true, order: 2, width: 210, maxWidth: null },
-  { id: "email", label: "Email", visible: true, order: 3, width: 235, maxWidth: null },
+  { id: "firstName", label: "First Name", visible: true, order: 0, width: 135, autoSizing: { grow: 1 }, maxWidth: null },
+  { id: "lastName", label: "Last Name", visible: true, order: 1, width: 145, autoSizing: { grow: 1 }, maxWidth: null },
+  { id: "company", label: "Company", visible: true, order: 2, width: 210, autoSizing: { grow: 2 }, maxWidth: null },
+  { id: "email", label: "Email", visible: true, order: 3, width: 235, autoSizing: { grow: 2 }, maxWidth: null },
   { id: "phone", label: "Phone", visible: true, order: 4, width: 155, maxWidth: null },
   { id: "orders", label: "Orders", visible: true, order: 5, width: 90, maxWidth: null },
   { id: "quotes", label: "Quotes", visible: true, order: 6, width: 90, maxWidth: null },
@@ -98,7 +98,8 @@ export default function ContactsPage() {
   
   const table = useRef<HTMLTableElement>(null);
   const layout = useTableColumnConfig("contacts-list", defaultColumns, undefined, "titanos:list:contacts-list");
-  const widths = useConfiguredColumnWidths(layout.columns, table);
+  const sizing = useConfiguredColumnLayout(layout, table);
+  const widths = sizing.renderedColumns;
   const visibleColumns = widths.filter(column => column.visible);
 
   // Debounce search
@@ -410,8 +411,7 @@ export default function ContactsPage() {
 
         {/* Contacts Table */}
         <DataCard noPadding className="bg-titan-bg-card border-titan-border-subtle"
-          headerActions={<ConfiguredColumnEditor columns={layout.columns} renderedColumns={widths}
-            onChange={layout.setColumns} onReset={layout.reset} />}>
+          headerActions={<ConfiguredColumnEditor {...sizing.editorProps} />}>
           {isLoading ? (
             <div className="flex items-center justify-center p-5 py-8">
               <div className="w-8 h-8 border-4 border-titan-accent border-t-transparent rounded-full animate-spin" />
@@ -440,7 +440,7 @@ export default function ContactsPage() {
                           width={col.width} align={isCentered ? "center" : isRight ? "right" : "left"}
                           sort={isActive ? sortDirection : "none"}
                           onSort={isSortable ? () => handleSort(col.id) : undefined}
-                          resize={col.fixedWidth ? undefined : (width, save) => layout.setColumnWidth(col.id, width, save)} />
+                          resize={col.fixedWidth ? undefined : (width, save) => sizing.resize(col.id, width, save)} />
                       );
                     })}
                   </TableRow>

@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useRef } from "react";
 import { useTableColumnConfig } from "@/hooks/useTableColumnConfig";
-import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnWidths } from "@/components/titan/ConfiguredColumnEditor";
+import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnLayout } from "@/components/titan/ConfiguredColumnEditor";
 import { ConfiguredColumnHead, configuredTableClassName } from "@/components/titan/ConfiguredTableColumns";
 import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
 import { WorkspaceLabel } from "@/contexts/WorkspaceContext";
@@ -239,9 +239,9 @@ export default function CustomerList({
   const [editError, setEditError] = useState<string | null>(null);
   const columnPreferenceKey = `${CUSTOMER_COLUMN_PREFERENCE_PREFIX}.${preferenceUserId || "current"}`;
   const supportedColumns = useMemo(() => [
-    { id: "company", label: "Company Name", visible: true, width: 225 },
-    { id: "primaryContact", label: "Primary Contact", visible: true, width: 180 },
-    { id: "email", label: "Email", visible: true, width: 220 },
+    { id: "company", label: "Company Name", visible: true, width: 225, autoSizing: { grow: 3 } },
+    { id: "primaryContact", label: "Primary Contact", visible: true, width: 180, autoSizing: { grow: 2 } },
+    { id: "email", label: "Email", visible: true, width: 220, autoSizing: { grow: 2 } },
     { id: "phone", label: "Phone", visible: true, width: 150 },
     { id: "status", label: "Status", visible: true, width: 120 },
     { id: "taxStatus", label: "Tax Status", visible: false, width: 125 },
@@ -264,7 +264,8 @@ export default function CustomerList({
   }, [columnPreferenceKey, supportedColumns]);
   const enhancedTableRef = useRef<HTMLTableElement>(null);
   const layout = useTableColumnConfig(columnPreferenceKey, supportedColumns, readLegacyColumns);
-  const renderedColumns = useConfiguredColumnWidths(layout.columns, enhancedTableRef);
+  const sizing = useConfiguredColumnLayout(layout, enhancedTableRef, { leadingWidth: selectionEnabled ? 40 : 0 });
+  const { renderedColumns } = sizing;
   const visibleColumns = renderedColumns.filter(column => column.visible);
   const orderedVisibleColumns = visibleColumns.map(column => column.id);
 
@@ -561,8 +562,7 @@ export default function CustomerList({
       )}
       {viewMode === "enhanced" && (
         <div className="flex justify-end border-b border-border/40 px-2 py-1.5">
-          <ConfiguredColumnEditor columns={layout.columns} renderedColumns={renderedColumns}
-            onChange={layout.setColumns} onReset={layout.reset} />
+          <ConfiguredColumnEditor {...sizing.editorProps} />
         </div>
       )}
       {pagination && (
@@ -673,7 +673,7 @@ export default function CustomerList({
             return <ConfiguredColumnHead key={column.id} label={columnHeading(column)} width={column.width}
               sort={sortBy === sort ? sortDir : "none"}
               onSort={sort ? () => handleSort(sort, sort === "updatedAt" ? "desc" : "asc") : undefined}
-              resize={(width, save) => layout.setColumnWidth(column.id, width, save)} />;
+              resize={(width, save) => sizing.resize(column.id, width, save)} />;
           })}
         </TableRow>
       </TableHeader>
