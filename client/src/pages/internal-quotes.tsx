@@ -1,7 +1,15 @@
 import { ConfiguredColumnHead, configuredTableClassName } from "@/components/titan/ConfiguredTableColumns";
 import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
-import { TableAutoFitControls } from "@/components/titan/ConfiguredColumnEditor";
 import { useColumnSettingsFit } from "@/hooks/useColumnSettingsFit";
+import {
+  DEFAULT_QUOTES_LIST_PREFERENCES,
+  QUOTE_PAGE_SIZES,
+  isQuotesListSortKey,
+  persistQuotesListPreferences,
+  readQuotesListPreferences,
+  type QuotesListPreferences,
+  type QuotesListSortKey as SortKey,
+} from "@/lib/quotesListPreferences";
 import { quoteFileAccess } from '@shared/quoteFileAccess';
 import { useState, useMemo, useEffect, Fragment, useRef } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -50,8 +58,6 @@ import {
   Edit,
   Package,
   Eye,
-  ChevronUp,
-  ChevronDown,
   Check,
   X,
   Loader2,
@@ -67,7 +73,6 @@ import { useOrgPreferences } from "@/hooks/useOrgPreferences";
 import { buildCsv, type CsvValue } from "@shared/csv";
 import {
   Page,
-  PageHeader,
   ContentLayout,
   DataCard,
   ColumnConfig,
@@ -83,8 +88,6 @@ import type { QuoteWorkflowState } from "@shared/quoteWorkflow";
 import { useSmartBack } from "@/hooks/useSmartBack";
 import BackNavControls from "@/components/BackNavControls";
 import { resolveDocumentDisplayNumber } from "@shared/documentNumbering";
-
-type SortKey = "date" | "quoteNumber" | "customer" | "total" | "items" | "source" | "createdBy" | "listLabel" | "jobLabel";
 
 type InboundReviewLink = {
   inboundRecordId: string;
@@ -121,7 +124,7 @@ const QUOTE_COLUMNS: ColumnDefinition[] = [
   { key: "quoteNumber", label: "Quote #", defaultVisible: true, defaultWidth: 100, autoSizing: { minWidth: 70 }, sortable: true },
   { key: "listLabel", label: "List Note", defaultVisible: true, defaultWidth: 150, sortable: true },
   { key: "jobLabel", label: "Job Label", defaultVisible: true, defaultWidth: 150, autoSizing: { grow: 3, minWidth: 92 }, sortable: true },
-  { key: "thumbnails", label: "Preview", defaultVisible: true, defaultWidth: 140, autoSizing: { preferredWidth: 140, measure: false } },
+  { key: "thumbnails", label: "Preview", defaultVisible: true, defaultWidth: 140, autoSizing: { preferredWidth: 74, measure: false } },
   { key: "status", label: "Status", defaultVisible: true, defaultWidth: 110, autoSizing: { minWidth: 95 } },
   { key: "portalVisibility", label: "Portal", defaultVisible: true, defaultWidth: 145 },
   { key: "date", label: "Date", defaultVisible: true, defaultWidth: 110, sortable: true },
@@ -139,11 +142,12 @@ function NewQuoteButton() {
   return (
     <Button
       size="sm"
+      className="h-8 gap-1.5 px-2 text-xs"
       onClick={() => {
         navigate(ROUTES.quotes.new);
       }}
     >
-      <Plus className="mr-2 h-4 w-4" />
+      <Plus className="size-4" aria-hidden="true" />
       New Quote
     </Button>
   );
@@ -171,12 +175,12 @@ function InboundReviewBadge({ inboundReview }: { inboundReview?: InboundReviewLi
 export default function InternalQuotes() {
   const { toast } = useToast();
   const { user } = useAuth();
-  const { preferences, isLoading: prefsLoading } = useOrgPreferences();
+  const { preferences } = useOrgPreferences();
   const navigate = useNavigate();
   const { onSmartBack } = useSmartBack();
   const queryClient = useQueryClient();
 
-  const { data: organization } = useQuery<Organization>({
+  const { data: organization, isLoading: organizationLoading } = useQuery<Organization>({
     queryKey: ["/api/organization/current"],
     queryFn: async () => {
       const response = await fetch("/api/organization/current", { credentials: "include" });
@@ -195,10 +199,7 @@ export default function InternalQuotes() {
   const [statusFilter, setStatusFilter] = useState<QuoteWorkflowState | "all">("all");
   const [portalVisibilityFilter, setPortalVisibilityFilter] = useState<"all" | "visible" | "hidden">("all");
 
-  // Pagination + performance controls (persisted per org+user)
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(25);
-  const [includeThumbnails, setIncludeThumbnails] = useState(false);
   const [convertDialogOpen, setConvertDialogOpen] = useState(false);
   const [selectedQuoteId, setSelectedQuoteId] = useState<string | null>(null);
   const [orderDueDate, setOrderDueDate] = useState("");
@@ -244,42 +245,22 @@ export default function InternalQuotes() {
   }, [viewerAttachments]);
 
   const orgIdForPrefs = organization?.id;
-  const pageSizeKey = orgIdForPrefs && user?.id ? `titan:list:internalQuotes:pageSize:org_${orgIdForPrefs}:user_${user.id}` : null;
-
-  useEffect(() => {
-    if (!pageSizeKey) return;
-    try {
-      const savedPageSize = window.localStorage.getItem(pageSizeKey);
-      if (savedPageSize) {
-        const n = parseInt(savedPageSize, 10);
-        if (Number.isFinite(n) && n >= 1 && n <= 200) setPageSize(n);
-      }
-    } catch {
-      // ignore
-    }
-    setIncludeThumbnails(false);
-    // Reset paging when org/user changes
-    setPage(1);
-  }, [pageSizeKey]);
-
-  useEffect(() => {
-    if (!pageSizeKey) return;
-    try {
-      window.localStorage.setItem(pageSizeKey, String(pageSize));
-    } catch {
-      // ignore
-    }
-  }, [pageSizeKey, pageSize]);
-
-  // Sorting state
-  const [sortKey, setSortKey] = useState<SortKey>("date");
-  const [sortDirection, setSortDirection] = useState<"asc" | "desc">("desc");
+  const preferenceScope = orgIdForPrefs && user?.id ? "org_" + orgIdForPrefs + ":user_" + user.id : null;
+  const [viewOverride, setViewOverride] = useState<{ scope: string | null; preferences: QuotesListPreferences }>();
+  const savedView = useMemo(() => preferenceScope ? readQuotesListPreferences(preferenceScope) : DEFAULT_QUOTES_LIST_PREFERENCES, [preferenceScope]);
+  const view = viewOverride?.scope === preferenceScope ? viewOverride.preferences : savedView;
+  const { stickySorting, sortKey, sortDirection, pageSize, includeThumbnails } = view;
+  const updateView = (changes: Partial<QuotesListPreferences>) => {
+    const next = { ...view, ...changes };
+    setViewOverride({ scope: preferenceScope, preferences: next });
+    if (preferenceScope) persistQuotesListPreferences(preferenceScope, next);
+  };
 
   // Reset page on any filter/sort/perf control changes
   useEffect(() => {
     setPage(1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchText, searchProduct, startDate, endDate, statusFilter, portalVisibilityFilter, sortKey, sortDirection, pageSize, includeThumbnails]);
+  }, [preferenceScope, searchText, searchProduct, startDate, endDate, statusFilter, portalVisibilityFilter, sortKey, sortDirection, pageSize, includeThumbnails]);
 
   const hasWarnedPerf = useRef(false);
   useEffect(() => {
@@ -310,7 +291,10 @@ export default function InternalQuotes() {
   const requireApproval = preferences?.quotes?.requireApproval || false;
   
   const tableRef = useRef<HTMLTableElement>(null);
-  const fit = useColumnSettingsFit(tableRef, QUOTE_COLUMNS, columnSettings, setColumnSettings, storageKey);
+  const fitColumns = useMemo(() => includeThumbnails ? QUOTE_COLUMNS.map(column => column.key === "thumbnails"
+    ? { ...column, autoSizing: { preferredWidth: 176, minWidth: 176, maxMeasuredWidth: 176, measure: false } }
+    : column) : QUOTE_COLUMNS, [includeThumbnails]);
+  const fit = useColumnSettingsFit(tableRef, fitColumns, columnSettings, setColumnSettings, storageKey);
 
   // Helper to check column visibility
   const isVisible = (key: string) => isColumnVisible(columnSettings, key);
@@ -330,6 +314,7 @@ export default function InternalQuotes() {
     queryKey: [
       "/api/quotes",
       {
+        organizationId: orgIdForPrefs,
         source: "internal",
         search: searchText,
         searchProduct,
@@ -372,19 +357,14 @@ export default function InternalQuotes() {
 
       return response.json();
     },
-    enabled: !!user,
+    enabled: Boolean(user && !organizationLoading),
     staleTime: 60_000,
-    placeholderData: (prev) => prev,
+    placeholderData: (prev, previousQuery) => {
+      const previousFilters = previousQuery?.queryKey[1] as { organizationId?: string } | undefined;
+      return previousFilters?.organizationId === orgIdForPrefs ? prev : undefined;
+    },
     retry: false,
   });
-
-  const [hasEverLoaded, setHasEverLoaded] = useState(false);
-
-  useEffect(() => {
-    if (!hasEverLoaded && quotesResponse !== undefined) {
-      setHasEverLoaded(true);
-    }
-  }, [quotesResponse, hasEverLoaded]);
 
   const quotesList: QuoteRow[] = (quotesResponse?.items ?? []) as QuoteRow[];
   const { data: products } = useQuery<Product[]>({
@@ -392,17 +372,11 @@ export default function InternalQuotes() {
   });
 
   const hasQuotes = quotesList.length > 0;
-  const isInitialLoading = isLoading && !hasQuotes;
+  const isInitialLoading = (organizationLoading || isLoading) && !hasQuotes;
   const isRefreshing = isFetching && hasQuotes;
-
-  console.log("[InternalQuotes] state", {
-    isLoading,
-    isFetching,
-    hasQuotes,
-    isInitialLoading,
-    isRefreshing,
-    hasError: !!error,
-  });
+  const pendingApprovalCount = requireApproval
+    ? quotesList.filter(quote => quote.status === "pending_approval" && !quote.convertedToOrderId).length
+    : 0;
 
   // Server already filters by status, so we just use the returned list directly
   const filteredAndSortedQuotes = quotesList;
@@ -675,13 +649,12 @@ export default function InternalQuotes() {
   };
 
   const handleSort = (key: SortKey) => {
-    if (sortKey === key) {
-      setSortDirection(prev => prev === "asc" ? "desc" : "asc");
-    } else {
-      setSortKey(key);
-      // Default direction based on column type
-      setSortDirection(key === "customer" || key === "quoteNumber" || key === "source" || key === "createdBy" || key === "listLabel" || key === "jobLabel" ? "asc" : "desc");
-    }
+    const alphabetic = key === "customer" || key === "quoteNumber" || key === "source"
+      || key === "createdBy" || key === "listLabel" || key === "jobLabel";
+    updateView({
+      sortKey: key,
+      sortDirection: sortKey === key ? (sortDirection === "asc" ? "desc" : "asc") : (alphabetic ? "asc" : "desc"),
+    });
   };
 
   const renderCell = (quote: QuoteRow, columnKey: string) => {
@@ -826,7 +799,7 @@ export default function InternalQuotes() {
             onClick={(e) => e.stopPropagation()}
           >
             {!includeThumbnails ? (
-              <span className="text-xs text-muted-foreground">Off</span>
+              <div className="flex h-8 items-center text-muted-foreground">—</div>
             ) : quote.previewThumbnails && quote.previewThumbnails.length > 0 ? (
               <div className="flex items-center gap-1">
                 {quote.previewThumbnails.slice(0, 3).map((thumbKey, idx) => {
@@ -837,7 +810,7 @@ export default function InternalQuotes() {
                     <button
                       key={idx}
                       type="button"
-                      className="w-10 h-10 rounded border border-border bg-muted overflow-hidden hover:ring-2 hover:ring-primary cursor-pointer transition-shadow p-0 disabled:opacity-50 disabled:cursor-wait"
+                      className="size-8 shrink-0 rounded border border-border bg-muted overflow-hidden hover:ring-2 hover:ring-primary cursor-pointer transition-shadow p-0 disabled:opacity-50 disabled:cursor-wait"
                       onClick={(e) => {
                         e.stopPropagation();
                         e.preventDefault();
@@ -885,7 +858,7 @@ export default function InternalQuotes() {
                 )}
               </div>
             ) : (
-              <span className="text-xs text-muted-foreground">—</span>
+              <div className="flex h-8 items-center text-muted-foreground">—</div>
             )}
           </ResizableTableCell>
         );
@@ -984,9 +957,10 @@ export default function InternalQuotes() {
           <ResizableTableCell columnId="actions" className="sticky right-0 z-10 bg-background [--resizable-table-gutter:0.25rem]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex gap-1 flex-nowrap">
+            <div className="flex flex-nowrap justify-end gap-1">
               <Button
                 size="sm"
+                className="size-7 shrink-0 p-0"
                 variant="outline"
                 onClick={() => navigate(quoteDetailPath(quote.id))}
                 title="View quote"
@@ -995,6 +969,7 @@ export default function InternalQuotes() {
               </Button>
               <Button
                 size="sm"
+                className="size-7 shrink-0 p-0"
                 variant="outline"
                 onClick={() => navigate(ROUTES.quotes.edit(quote.id))}
                 disabled={isApprovedLocked}
@@ -1004,6 +979,7 @@ export default function InternalQuotes() {
               </Button>
               <Button
                 size="sm"
+                className="size-7 shrink-0 p-0"
                 variant="outline"
                 onClick={() => handleConvertToOrder(quote.id)}
                 title="Convert to order"
@@ -1204,134 +1180,86 @@ export default function InternalQuotes() {
     );
   }
 
-  if (error) {
-    return (
-      <Page maxWidth="full">
-        <PageHeader
-          title="Quotes"
-          subtitle="Manage internal quotes and convert them to orders"
-          className="pb-3"
-          backButton={
-            <BackNavControls onBack={onSmartBack} />
-          }
-          actions={<NewQuoteButton />}
-        />
-        <ContentLayout className="space-y-3">
-          <DataCard
-            title="Quotes"
-            description="There was a problem loading quotes."
-            className="mt-0"
-          >
-            <div className="text-sm text-destructive">
-              Failed to load quotes. Please refresh the page or try again later.
-            </div>
-          </DataCard>
-        </ContentLayout>
-      </Page>
-    );
-  }
-
-  if (!hasEverLoaded && isInitialLoading) {
-    return (
-      <Page maxWidth="full">
-        <PageHeader
-          title="Quotes"
-          subtitle="Loading internal quotes..."
-          className="pb-3"
-          backButton={
-            <BackNavControls onBack={onSmartBack} />
-          }
-          actions={<NewQuoteButton />}
-        />
-        <ContentLayout className="space-y-3">
-          <Skeleton className="h-10 w-[420px] max-w-full" />
-          <div className="flex flex-row items-center gap-3 flex-wrap">
-            <Skeleton className="flex-1 min-w-[200px] h-9" />
-            <Skeleton className="w-[180px] h-9" />
-            <Skeleton className="w-[140px] h-9" />
-            <Skeleton className="w-[140px] h-9" />
-            <Skeleton className="w-[160px] h-9" />
-            <Skeleton className="w-[120px] h-9" />
-          </div>
-
-          <DataCard
-            title="Quotes"
-            description="Loading quotes…"
-            className="mt-0"
-            headerActions={<Skeleton className="h-8 w-24" />}
-          >
-            <div className="space-y-2">
-              {[...Array(6)].map((_, idx) => (
-                <Skeleton key={idx} className="h-12 w-full" />
-              ))}
-            </div>
-          </DataCard>
-        </ContentLayout>
-      </Page>
-    );
-  }
+  const compactSwitchClassName = "h-4 w-7 [&>span]:size-3 [&>span[data-state=checked]]:translate-x-3";
 
   return (
-    <Page maxWidth="full">
-      <PageHeader
-        title="Quotes"
-        subtitle="Manage internal quotes and convert them to orders"
-        className="pb-3"
-        backButton={
-          <BackNavControls onBack={onSmartBack} />
-        }
-        actions={
-          <NewQuoteButton />
-        }
-      />
-
-      <ContentLayout className="space-y-3">
-        {isInternalUser && (
-          <Tabs value={statusFilter} onValueChange={(value) => setStatusFilter(value as QuoteWorkflowState | "all")}>
-            <TabsList className="h-auto flex-wrap justify-start">
-              <TabsTrigger value="all">All</TabsTrigger>
-              <TabsTrigger value="draft">Draft</TabsTrigger>
-              {requireApproval && (
-                <TabsTrigger value="pending_approval">Pending Approval</TabsTrigger>
-              )}
-              <TabsTrigger value="sent">Sent</TabsTrigger>
-              <TabsTrigger value="approved">Approved</TabsTrigger>
-              <TabsTrigger value="converted">Converted</TabsTrigger>
-            </TabsList>
-          </Tabs>
-        )}
-
-        {isInternalUser && requireApproval && (() => {
-          const pendingApprovalCount = quotesList.filter((q: QuoteRow) => {
-            return q.status === 'pending_approval' && !q.convertedToOrderId;
-          }).length;
-
-          if (typeof window !== 'undefined' && process.env.NODE_ENV === 'development' && quotesList.length > 0) {
-            console.log('[InternalQuotes] Approval status check:', {
-              totalRows: quotesList.length,
-              pendingApprovalCount,
-              currentFilter: statusFilter,
-            });
-          }
-
-          return pendingApprovalCount > 0 ? (
-            <div className="flex flex-wrap items-center gap-3 text-sm">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setStatusFilter('pending_approval')}
-                title="Click to filter Pending Approval quotes"
-              >
-                <div className="h-2 w-2 rounded-full bg-amber-500" />
-                <span>{pendingApprovalCount} need{pendingApprovalCount === 1 ? 's' : ''} approval (on this page)</span>
-              </Button>
+    <Page maxWidth="full" className="py-3">
+      <h1 className="sr-only">Quotes</h1>
+      <ContentLayout className="space-y-2">
+        <div className="[container-type:inline-size]">
+          <div role="group" aria-label="Quotes controls" className="flex flex-wrap items-center gap-x-2 gap-y-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <BackNavControls onBack={onSmartBack} />
+              <Tabs className="min-w-0" value={statusFilter} onValueChange={value => setStatusFilter(value as QuoteWorkflowState | "all")}>
+                <TabsList aria-label="Quote states" className="flex h-auto flex-wrap justify-start [&>[role=tab]]:px-1 [&>[role=tab]]:text-xs">
+                  <TabsTrigger value="all">All</TabsTrigger>
+                  <TabsTrigger value="draft">Draft</TabsTrigger>
+                  {requireApproval && (
+                    <TabsTrigger value="pending_approval">
+                      Pending Approval
+                      {pendingApprovalCount > 0 && (
+                        <Badge variant="secondary" className="ml-1 px-1.5 py-0" title="Quotes needing approval on this page">
+                          {pendingApprovalCount}<span className="sr-only"> on this page</span>
+                        </Badge>
+                      )}
+                    </TabsTrigger>
+                  )}
+                  <TabsTrigger value="sent">Sent</TabsTrigger>
+                  <TabsTrigger value="approved">Approved</TabsTrigger>
+                  <TabsTrigger value="converted">Converted</TabsTrigger>
+                </TabsList>
+              </Tabs>
             </div>
-          ) : null;
-        })()}
+            <div role="group" aria-label="Quote list preferences" className="order-last flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-2 whitespace-nowrap [@container_(min-width:69rem)]:order-none [@container_(min-width:69rem)]:w-auto">
+              <div className="flex items-center gap-1" title="Fit Quotes columns to the available workspace width.">
+                <Switch id="quotes-auto-fit" checked={fit.autoFit} onCheckedChange={fit.setAutoFit} className={compactSwitchClassName} />
+                <Label htmlFor="quotes-auto-fit" className="cursor-pointer text-xs text-muted-foreground">Auto Fit</Label>
+              </div>
+              <div className="flex items-center gap-1" title="Remember this sort when returning to Quotes.">
+                <Switch id="quotes-sticky-sorting" checked={stickySorting} onCheckedChange={checked => updateView({ stickySorting: checked })} className={compactSwitchClassName} />
+                <Label htmlFor="quotes-sticky-sorting" className="cursor-pointer text-xs text-muted-foreground">Sticky sorting</Label>
+              </div>
+              <div className="flex items-center gap-1">
+                <Switch id="quotes-include-thumbnails" checked={includeThumbnails} onCheckedChange={checked => updateView({ includeThumbnails: checked })} className={compactSwitchClassName} />
+                <Label htmlFor="quotes-include-thumbnails" className="cursor-pointer text-xs text-muted-foreground">Thumbnails</Label>
+              </div>
+              <div className="flex items-center gap-1">
+                <Label htmlFor="quotes-rows-per-page" className="text-xs text-muted-foreground">Rows per page</Label>
+                <Select value={String(pageSize)} onValueChange={value => updateView({ pageSize: Number(value) })}>
+                  <SelectTrigger id="quotes-rows-per-page" className="h-8 w-14 px-1.5 text-xs">
+                    <SelectValue>{pageSize}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {QUOTE_PAGE_SIZES.map(size => <SelectItem key={size} value={String(size)}>{size}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            <div className="ml-auto flex shrink-0 items-center gap-2">
+              <ColumnConfig
+                columns={QUOTE_COLUMNS}
+                storageKey={storageKey}
+                settings={columnSettings}
+                onSettingsChange={fit.onSettingsChange}
+                onAutoWidth={fit.onAutoWidth}
+                renderedWidths={fit.widths}
+                footerActions={<div className="flex flex-wrap gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={fit.resetAndFit}>Reset widths &amp; fit</Button>
+                  <Button type="button" variant="outline" size="sm" onClick={() => {
+                    setExportFilename(defaultExportFilename);
+                    setExportOpen(true);
+                  }}>
+                    Export CSV
+                  </Button>
+                </div>}
+              />
+              <NewQuoteButton />
+            </div>
+          </div>
+        </div>
 
-        <div className="flex flex-row items-center gap-3 flex-wrap">
-          <div className="relative flex-1 min-w-[220px]">
+        <div role="group" aria-label="Quote filters" className="flex flex-wrap items-center gap-3">
+          <div className="relative min-w-0 flex-1 basis-[220px]">
             <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               placeholder="Search quotes, customers, jobs, or PO numbers..."
@@ -1342,7 +1270,7 @@ export default function InternalQuotes() {
             />
           </div>
           <Select value={searchProduct} onValueChange={setSearchProduct}>
-            <SelectTrigger className="h-9 w-[180px]">
+            <SelectTrigger className="h-9 w-[180px] max-w-full" aria-label="Filter by product">
               <SelectValue placeholder="All Products" />
             </SelectTrigger>
             <SelectContent>
@@ -1355,7 +1283,7 @@ export default function InternalQuotes() {
             </SelectContent>
           </Select>
           <Select value={portalVisibilityFilter} onValueChange={(value) => setPortalVisibilityFilter(value as "all" | "visible" | "hidden")}>
-            <SelectTrigger className="h-9 w-[180px]">
+            <SelectTrigger className="h-9 w-[180px] max-w-full" aria-label="Filter by portal visibility">
               <SelectValue placeholder="Portal visibility" />
             </SelectTrigger>
             <SelectContent>
@@ -1368,106 +1296,41 @@ export default function InternalQuotes() {
             type="date"
             value={startDate}
             onChange={(e) => setStartDate(e.target.value)}
-            placeholder="Start date"
-            className="h-9 w-[140px]"
+            aria-label="Start date"
+            className="h-9 w-[140px] max-w-full"
           />
           <Input
             type="date"
             value={endDate}
             onChange={(e) => setEndDate(e.target.value)}
-            placeholder="End date"
-            className="h-9 w-[140px]"
+            aria-label="End date"
+            className="h-9 w-[140px] max-w-full"
           />
-          <div className="flex flex-wrap items-center gap-3 whitespace-nowrap md:ml-auto">
-            <div className="flex items-center gap-2 rounded-md border border-border bg-background/40 px-3 py-2">
-              <Switch
-                id="quotes-include-thumbnails"
-                checked={includeThumbnails}
-                onCheckedChange={(checked) => setIncludeThumbnails(checked === true)}
-                aria-label="Toggle quote thumbnails"
-              />
-              <Label htmlFor="quotes-include-thumbnails" className="cursor-pointer text-sm text-foreground">
-                Thumbnails
-              </Label>
-              <Badge variant={includeThumbnails ? "default" : "secondary"} className="pointer-events-none text-[10px] uppercase tracking-wide">
-                {includeThumbnails ? "On" : "Off"}
-              </Badge>
-            </div>
-            <div className="flex items-center gap-3">
-              <Label className="text-sm text-muted-foreground">Rows per page</Label>
-              <Select value={String(pageSize)} onValueChange={(v) => setPageSize(parseInt(v, 10))}>
-                <SelectTrigger className="h-9 w-[100px]">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="10">10</SelectItem>
-                  <SelectItem value="25">25</SelectItem>
-                  <SelectItem value="50">50</SelectItem>
-                  <SelectItem value="100">100</SelectItem>
-                  <SelectItem value="200">200</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
         </div>
 
-
-        {/* Quotes List */}
-        <DataCard
-          title="Quotes"
-          description={
-            quotesResponse
-              ? `${quotesList.length} quote${quotesList.length !== 1 ? "s" : ""} on this page • ${quotesResponse.totalCount} total matching quotes`
-              : `${quotesList.length ?? 0} quote${quotesList.length !== 1 ? "s" : ""} found`
-          }
-          className="mt-0"
-          headerActions={
-            <div className="flex items-center gap-2">
-              {isRefreshing && (
-                <span className="text-xs text-muted-foreground">Refreshing…</span>
-              )}
-              <ColumnConfig
-                columns={QUOTE_COLUMNS}
-                storageKey={storageKey}
-                settings={columnSettings}
-                onSettingsChange={fit.onSettingsChange}
-                onAutoWidth={fit.onAutoWidth}
-                renderedWidths={fit.widths}
-                footerActions={<div className="space-y-2">
-                  <TableAutoFitControls enabled={fit.autoFit} onChange={fit.setAutoFit} onReset={fit.resetAndFit} />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="w-full"
-                    onClick={() => {
-                      setExportFilename(defaultExportFilename);
-                      setExportOpen(true);
-                    }}
-                  >
-                    Export CSV
-                  </Button>
-                </div>}
-              />
+        <DataCard noPadding>
+          {error ? (
+            <p className="p-8 text-center text-sm text-destructive" role="alert">
+              Failed to load quotes. Please refresh the page or try again later.
+            </p>
+          ) : isInitialLoading ? (
+            <div className="space-y-2 p-2" aria-label="Loading quotes" role="status">
+              {Array.from({ length: 6 }, (_, index) => <Skeleton key={index} className="h-12 w-full" />)}
             </div>
-          }
-          noPadding
-        >
-          {quotesList.length === 0 ? (
+          ) : quotesList.length === 0 ? (
             <div className="p-8 text-center">
               <FileText className="mx-auto mb-3 h-8 w-8 text-muted-foreground" />
               <p className="mb-2 text-muted-foreground">No quotes found</p>
               <p className="mb-4 text-sm text-muted-foreground">
-              {searchText || searchProduct || startDate || endDate
+                {searchText || searchProduct !== "all" || startDate || endDate || statusFilter !== "all" || portalVisibilityFilter !== "all"
                   ? "Try adjusting your filters"
                   : "Create your first internal quote"}
               </p>
               <NewQuoteButton />
             </div>
           ) : (
-            <>
-              <div className="overflow-x-auto">
-                <Table ref={tableRef} className={configuredTableClassName} style={{ width: fit.dataWidth + (isVisible("actions") ? fit.spareWidth : 0) }}>
+            <div className="min-w-0">
+              <Table ref={tableRef} className={configuredTableClassName} style={{ width: fit.dataWidth + (isVisible("actions") ? fit.spareWidth : 0) }}>
                 <colgroup>
                   {orderedColumns.filter(col => isVisible(col.key)).map(col => <Fragment key={col.key}>
                     {col.key === "actions" && <col style={{ width: fit.spareWidth }} />}
@@ -1478,14 +1341,14 @@ export default function InternalQuotes() {
                   <TableRow>
                     {orderedColumns.map((col) => {
                       if (!isVisible(col.key)) return null;
-                      
-                      const isSortable = col.sortable !== false;
+
+                      const sortColumn = isQuotesListSortKey(col.key) ? col.key : null;
                       const actions = col.key === "actions";
                       return <Fragment key={col.key}>
                         {actions && <th aria-hidden="true" />}
                         <ConfiguredColumnHead label={getColumnDisplayName(columnSettings, col.key, col.label)} align={col.align}
                           sort={sortKey === col.key ? sortDirection : "none"}
-                          onSort={isSortable && !actions ? () => handleSort(col.key as SortKey) : undefined}
+                          onSort={sortColumn ? () => handleSort(sortColumn) : undefined}
                           width={fit.widths[col.key]} resize={(width, save) => fit.resize(col.key, width, save)}
                           resizeEdge={actions ? "left" : "right"}
                           className={actions ? "sticky right-0 z-20 bg-background" : undefined} />
@@ -1508,43 +1371,29 @@ export default function InternalQuotes() {
                   ))}
                 </TableBody>
               </Table>
-              </div>
+            </div>
+          )}
 
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t px-5 py-3">
-                <div className="text-sm text-muted-foreground">
-                  Showing {quotesList.length} on this page
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={!quotesResponse?.hasPrev}
-                    onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  >
-                    Prev
-                  </Button>
-                  {quotesResponse ? (
-                    <span className="min-w-[100px] text-center text-sm text-muted-foreground">
-                      Page {quotesResponse.page} of {quotesResponse.totalPages}
-                    </span>
-                  ) : (
-                    <span className="min-w-[100px] text-center text-sm text-muted-foreground">
-                      Page —
-                    </span>
-                  )}
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={!quotesResponse?.hasNext}
-                    onClick={() => setPage((p) => p + 1)}
-                  >
-                    Next
-                  </Button>
-                </div>
+          {quotesResponse && !error && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t px-5 py-3">
+              <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
+                <span>
+                  Showing {quotesList.length === 0 ? 0 : (quotesResponse.page - 1) * quotesResponse.pageSize + 1}
+                  {quotesList.length > 0 && `–${(quotesResponse.page - 1) * quotesResponse.pageSize + quotesList.length}`}
+                  {" of "}{quotesResponse.totalCount} matching quotes
+                </span>
+                {isRefreshing && <span className="text-xs" role="status">Refreshing…</span>}
               </div>
-            </>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="outline" size="sm" disabled={!quotesResponse.hasPrev}
+                  onClick={() => setPage(p => Math.max(1, p - 1))}>Prev</Button>
+                <span className="text-sm text-muted-foreground">
+                  Page {quotesResponse.page} of {Math.max(1, quotesResponse.totalPages)}
+                </span>
+                <Button type="button" variant="outline" size="sm" disabled={!quotesResponse.hasNext}
+                  onClick={() => setPage(p => p + 1)}>Next</Button>
+              </div>
+            </div>
           )}
         </DataCard>
       </ContentLayout>
