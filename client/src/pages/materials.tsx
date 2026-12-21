@@ -14,8 +14,10 @@ import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
 import { Copy, Pencil, Boxes, Plus, ChevronDown, ChevronUp, ClipboardCheck, Eye, Printer, Save, X } from "lucide-react";
-import { useListViewSettings } from "@/hooks/useListViewSettings";
-import { ListViewSettings } from "@/components/list/ListViewSettings";
+import { useTableColumnConfig, type ColumnConfig } from "@/hooks/useTableColumnConfig";
+import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnLayout } from "@/components/titan/ConfiguredColumnEditor";
+import { ConfiguredColumnHead } from "@/components/titan/ConfiguredTableColumns";
+import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
 import { materialFamilyActionLabel } from "@/lib/materialFamilyAssignment";
 import {
   Page,
@@ -26,29 +28,25 @@ import {
   TitanTableContainer,
   TitanTable,
   TitanTableHeader,
-  TitanTableHead,
   TitanTableBody,
   TitanTableRow,
-  TitanTableCell,
   TitanTableEmpty,
   TitanTableLoading,
   TitanIconButton,
 } from "@/components/titan";
 
-const defaultColumns = [
-  { id: "name", label: "Name", visible: true },
-  { id: "sku", label: "SKU", visible: true },
-  { id: "type", label: "Type", visible: true },
-  { id: "stock", label: "Stock Quantity", visible: true },
-  { id: "reorder", label: "Reorder Point", visible: true },
-  { id: "unit", label: "Inventory Unit", visible: true },
-  { id: "cost", label: "Material Cost", visible: true },
-  { id: "vendor", label: "Vendor", visible: true },
-  { id: "alerts", label: "Alerts", visible: true },
-  { id: "actions", label: "Actions", visible: true },
+const defaultColumns: ColumnConfig[] = [
+  { id: "name", label: "Name", visible: true, order: 0, width: 220, maxWidth: null, autoSizing: { grow: 3 } },
+  { id: "sku", label: "SKU", visible: true, order: 1, width: 135, maxWidth: null },
+  { id: "type", label: "Type", visible: true, order: 2, width: 105, maxWidth: null },
+  { id: "stock", label: "Stock Quantity", visible: true, order: 3, width: 125, maxWidth: null },
+  { id: "reorder", label: "Reorder Point", visible: true, order: 4, width: 125, maxWidth: null },
+  { id: "unit", label: "Inventory Unit", visible: true, order: 5, width: 125, maxWidth: null },
+  { id: "cost", label: "Material Cost", visible: true, order: 6, width: 140, maxWidth: null },
+  { id: "vendor", label: "Vendor", visible: true, order: 7, width: 165, maxWidth: null, autoSizing: { grow: 2 } },
+  { id: "alerts", label: "Alerts", visible: true, order: 8, width: 96, maxWidth: null },
+  { id: "actions", label: "Actions", visible: true, order: 9, width: 136, minWidth: 36, maxWidth: 320 },
 ];
-
-const defaultColumnLabels = new Map(defaultColumns.map((column) => [column.id, column.label]));
 
 type SortDirection = "asc" | "desc";
 type SortableColumnId = "name" | "sku" | "type" | "stock" | "reorder" | "unit" | "cost" | "vendor" | "alerts";
@@ -244,22 +242,12 @@ export default function MaterialsListPage() {
   const { data: vendors = [] } = useVendors();
   const duplicateMaterialMutation = useDuplicateMaterial();
   
-  const {
-    columns,
-    toggleVisibility,
-    setColumnOrder,
-    setColumnWidth,
-  } = useListViewSettings("materials-list", defaultColumns);
-
-  const normalizedColumns = useMemo(
-    () => columns.map((column) => ({
-      ...column,
-      label: defaultColumnLabels.get(column.id) ?? column.label,
-    })),
-    [columns]
-  );
-
-  const visibleColumns = normalizedColumns.filter((c) => c.visible && (!countMode || c.id !== "actions"));
+  const inventoryViewport = useRef<HTMLDivElement>(null);
+  const inventoryTable = useRef<HTMLTableElement>(null);
+  const columnConfig = useTableColumnConfig("materials-list", defaultColumns, undefined, "titanos:list:materials-list");
+  const sizing = useConfiguredColumnLayout(columnConfig, inventoryTable, { hiddenColumn: countMode ? "actions" : undefined, viewportRef: inventoryViewport });
+  const visibleColumns = sizing.renderedColumns.filter(col => col.visible && (!countMode || col.id !== "actions"));
+  const tableWidth = visibleColumns.reduce((sum, col) => sum + (col.width ?? 120), 0);
   const vendorNamesById = useMemo(
     () => new Map(vendors.map((vendor) => [vendor.id, vendor.name])),
     [vendors]
@@ -543,15 +531,7 @@ export default function MaterialsListPage() {
   };
   const refreshFamilyData = async () => { await queryClient.invalidateQueries({ queryKey: ["/api/materials"] }); await queryClient.invalidateQueries({ queryKey: ["/api/material-families"] }); };
   const selectedAssignmentFamily = materialFamilies.find((family) => family.id === familyAssignmentId) ?? null;
-  const renderSortIcon = (columnId: SortableColumnId) => {
-    if (sortKey !== columnId) return null;
 
-    return sortDirection === "asc" ? (
-      <ChevronUp className="h-3.5 w-3.5 text-titan-text-primary" />
-    ) : (
-      <ChevronDown className="h-3.5 w-3.5 text-titan-text-primary" />
-    );
-  };
 
   const renderCell = (m: Material, columnId: string, familyLabel?: string) => {
     const stock = parseFloat(m.stockQuantity || "0");
@@ -720,12 +700,7 @@ export default function MaterialsListPage() {
                 <Eye className="w-4 h-4 mr-2" />
                 Preview Sheet
               </Button>
-              <ListViewSettings
-                columns={normalizedColumns}
-                onToggleVisibility={toggleVisibility}
-                onReorder={setColumnOrder}
-                onWidthChange={setColumnWidth}
-              />
+              <ConfiguredColumnEditor {...sizing.editorProps} />
               {countMode ? (
                 <>
                   <Button variant="outline" onClick={cancelCountMode} disabled={isSavingInventory}>
@@ -806,24 +781,16 @@ export default function MaterialsListPage() {
           </div>
         )}
         {/* The workspace scrolls both axes so this header can stick under the navigation. */}
-        <TitanTableContainer className="w-fit min-w-full overflow-visible">
-          <TitanTable scrollInParent>
+        <div ref={inventoryViewport} className="min-w-0">
+        <TitanTableContainer className="w-fit overflow-visible">
+          <TitanTable ref={inventoryTable} scrollInParent className="table-fixed" style={{ width: tableWidth }}>
+            <colgroup>{visibleColumns.map(col => <col key={col.id} style={{ width: col.width }} />)}</colgroup>
             <TitanTableHeader className="sticky top-0 z-10 shadow-[0_1px_0_hsl(var(--border))]">
               <TitanTableRow>
-                {visibleColumns.map((col) => (
-                  <TitanTableHead
-                    key={col.id}
-                    sortable={sortableColumnIds.has(col.id as SortableColumnId)}
-                    style={{ width: col.width ? `${col.width}px` : undefined }}
-                    onClick={sortableColumnIds.has(col.id as SortableColumnId) ? () => handleSort(col.id as SortableColumnId) : undefined}
-                    title={col.id === "cost" ? "Displayed pricing may use sell price unit, vendor cost unit, or derived roll sqft cost depending on material type." : undefined}
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <span>{col.label}</span>
-                      {sortableColumnIds.has(col.id as SortableColumnId) && renderSortIcon(col.id as SortableColumnId)}
-                    </span>
-                  </TitanTableHead>
-                ))}
+                {visibleColumns.map(col => <ConfiguredColumnHead key={col.id} label={columnHeading(col)} width={col.width}
+                  sort={sortKey === col.id ? sortDirection : "none"}
+                  onSort={sortableColumnIds.has(col.id as SortableColumnId) ? () => handleSort(col.id as SortableColumnId) : undefined}
+                  resize={(width, save) => sizing.resize(col.id, width, save)} />)}
               </TitanTableRow>
             </TitanTableHeader>
             <TitanTableBody>
@@ -853,7 +820,7 @@ export default function MaterialsListPage() {
                       const expanded = revealMatchingVariants || expandedFamilyIds.has(group.family.id);
                       const types = new Set(group.family.variants.map((variant) => variant.type));
                       return (
-                        <TitanTableCell key={col.id} style={{ width: col.width ? `${col.width}px` : undefined }}>
+                        <ResizableTableCell key={col.id} columnId={col.id}>
                           {showIdentity ? <div className="flex min-w-36 items-center gap-2">
                             <button type="button" aria-label={`${expanded ? "Collapse" : "Expand"} ${group.family.name}`} aria-expanded={expanded} disabled={revealMatchingVariants} onClick={() => toggleFamily(group.family.id)} className="rounded p-1 hover:bg-muted focus-visible:outline-primary disabled:opacity-50">
                               {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronDown className="h-4 w-4 -rotate-90" />}
@@ -863,7 +830,7 @@ export default function MaterialsListPage() {
                               <div className="text-xs text-titan-text-muted">{group.family.variants.length} {group.family.variants.length === 1 ? "variant" : "variants"}{hasActiveFilter && group.variants.length !== group.family.variants.length ? ` · ${group.variants.length} matching` : ""}</div>
                             </div>
                           </div> : col.id === "type" && types.size === 1 ? <span className="capitalize text-titan-text-secondary">{types.values().next().value}</span> : col.id === "actions" ? <Link to={`/materials/families/${group.family.id}`} className="text-sm text-primary hover:underline">Open Family</Link> : null}
-                        </TitanTableCell>
+                        </ResizableTableCell>
                       );
                     })}
                   </TitanTableRow>
@@ -875,9 +842,9 @@ export default function MaterialsListPage() {
                       onClick={() => { if (!countMode) navigate(`/materials/${m.id}`); }}
                     >
                       {visibleColumns.map((col) => (
-                        <TitanTableCell key={col.id} style={{ width: col.width ? `${col.width}px` : undefined }}>
+                        <ResizableTableCell key={col.id} columnId={col.id}>
                           {renderCell(m, col.id, getVariantLabel(m, group.family))}
-                        </TitanTableCell>
+                        </ResizableTableCell>
                       ))}
                     </TitanTableRow>
                   ))}
@@ -892,18 +859,16 @@ export default function MaterialsListPage() {
                   }}
                 >
                   {visibleColumns.map((col) => (
-                    <TitanTableCell
-                      key={col.id}
-                      style={{ width: col.width ? `${col.width}px` : undefined }}
-                    >
+                    <ResizableTableCell key={col.id} columnId={col.id}>
                       {renderCell(group.material, col.id)}
-                    </TitanTableCell>
+                    </ResizableTableCell>
                   ))}
                 </TitanTableRow>
               ))}
             </TitanTableBody>
           </TitanTable>
         </TitanTableContainer>
+        </div>
       </ContentLayout>
 
       <MaterialForm open={showCreate} onOpenChange={setShowCreate} />

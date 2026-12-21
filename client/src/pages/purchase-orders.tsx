@@ -1,41 +1,40 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { usePurchaseOrder, usePurchaseOrders, type PurchaseOrderListRow } from "@/hooks/usePurchaseOrders";
 import { useVendors } from "@/hooks/useVendors";
 import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
 import { useAuth } from "@/hooks/useAuth";
 import { useTableColumnConfig, type ColumnConfig } from "@/hooks/useTableColumnConfig";
-import { InvoiceColumnResizeHandle } from "@/components/invoices/InvoiceColumnResizeHandle";
+import { ConfiguredColumnHead } from "@/components/titan/ConfiguredTableColumns";
+import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnLayout } from "@/components/titan/ConfiguredColumnEditor";
+import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
 import { PurchaseOrderLink, PurchaseOrderSummary, purchaseActualTotalLabel, purchaseMoney, purchaseVarianceLabel } from "@/components/PurchaseOrderSummary";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Label } from "@/components/ui/label";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
-import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Plus, ClipboardList, Settings2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, ClipboardList } from "lucide-react";
 import {
   Page, PageHeader, ContentLayout, DataCard, TitanSearchInput, TitanTableContainer, TitanTable,
-  TitanTableHeader, TitanTableHead, TitanTableBody, TitanTableRow, TitanTableCell,
+  TitanTableHeader, TitanTableBody, TitanTableRow, TitanTableCell,
   TitanTableEmpty, TitanTableLoading, StatusPill, getStatusVariant,
 } from "@/components/titan";
 import { purchaseHeaderCharges, purchasePaymentMethodLabel, purchasePaymentTermsLabel, purchaseVariance } from "@shared/purchaseOrderWorkflow";
 
 const columns: ColumnConfig[] = [
-  { id: "number", label: "PO Number", required: true, visible: true, order: 0, width: 150 },
-  { id: "vendor", label: "Vendor", visible: true, order: 1, width: 150 },
-  { id: "order", label: "Related Order", visible: true, order: 2, width: 140 },
-  { id: "items", label: "Item Summary", visible: true, order: 3, width: 230 },
-  { id: "status", label: "Status", visible: true, order: 4, width: 120 },
-  { id: "issue", label: "Issue Date", visible: true, order: 5, width: 122 },
-  { id: "delivery", label: "Expected Delivery", visible: true, order: 6, width: 146 },
-  { id: "terms", label: "Payment Terms", visible: false, order: 7, width: 145 },
-  { id: "method", label: "Payment Method", visible: false, order: 8, width: 155 },
-  { id: "original", label: "Original Total", visible: false, order: 9, width: 138 },
-  { id: "expected", label: "Current Expected", visible: true, order: 10, width: 160 },
-  { id: "actual", label: "Actual Total", visible: false, order: 11, width: 148 },
-  { id: "variance", label: "Cost Variance", visible: false, order: 12, width: 160 },
-  { id: "charges", label: "Expected Charges", visible: false, order: 13, width: 176 },
-  { id: "actions", label: "Actions", required: true, visible: true, order: 14, width: 90 },
+  { id: "number", label: "PO Number", required: true, visible: true, order: 0, width: 150, maxWidth: null },
+  { id: "vendor", label: "Vendor", visible: true, order: 1, width: 150, maxWidth: null, autoSizing: { grow: 2 } },
+  { id: "order", label: "Related Order", visible: true, order: 2, width: 140, maxWidth: null },
+  { id: "items", label: "Item Summary", visible: true, order: 3, width: 230, maxWidth: null, autoSizing: { grow: 3 } },
+  { id: "status", label: "Status", visible: true, order: 4, width: 120, maxWidth: null },
+  { id: "issue", label: "Issue Date", visible: true, order: 5, width: 122, maxWidth: null },
+  { id: "delivery", label: "Expected Delivery", visible: true, order: 6, width: 146, maxWidth: null },
+  { id: "terms", label: "Payment Terms", visible: false, order: 7, width: 145, maxWidth: null },
+  { id: "method", label: "Payment Method", visible: false, order: 8, width: 155, maxWidth: null },
+  { id: "original", label: "Original Total", visible: false, order: 9, width: 138, maxWidth: null },
+  { id: "expected", label: "Current Expected", visible: true, order: 10, width: 160, maxWidth: null },
+  { id: "actual", label: "Actual Total", visible: false, order: 11, width: 148, maxWidth: null },
+  { id: "variance", label: "Cost Variance", visible: false, order: 12, width: 160, maxWidth: null },
+  { id: "charges", label: "Expected Charges", visible: false, order: 13, width: 176, maxWidth: null },
+  { id: "actions", label: "Actions", required: true, visible: true, order: 14, width: 90, locked: true, minWidth: 36, maxWidth: 320 },
 ];
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const statuses = [
@@ -122,7 +121,12 @@ export default function PurchaseOrdersPage() {
   const { data: pos = [], isLoading, isError, refetch } = usePurchaseOrders({
     search: search || undefined, vendorId: vendorId !== "all" ? vendorId : undefined, status: status !== "all" ? status : undefined,
   });
-  const visible = config.columns.filter(column => column.visible);
+  const table = useRef<HTMLTableElement>(null);
+  const sizing = useConfiguredColumnLayout(config, table);
+  const visible = sizing.renderedColumns.filter(column => column.visible);
+  const dataWidth = visible.reduce((sum, column) => sum + (column.width ?? 120), 0);
+  const spareWidth = Math.max(0, sizing.viewportWidth - dataWidth);
+  const columnCount = visible.length + 1;
   const rows = sort ? [...pos].sort((left, right) => {
     const a = sortValue(left, sort.id);
     const b = sortValue(right, sort.id);
@@ -134,21 +138,7 @@ export default function PurchaseOrdersPage() {
   return <Page maxWidth="full">
     <PageHeader title="Purchase Orders" subtitle="Manage vendor orders and track deliveries" actions={
       <div className="flex flex-wrap gap-2">
-        <Popover>
-          <PopoverTrigger asChild><Button variant="outline"><Settings2 className="mr-2 h-4 w-4" />Columns</Button></PopoverTrigger>
-          <PopoverContent align="end" className="max-h-[70vh] w-72 overflow-y-auto">
-            {config.columns.map(column => <div key={column.id} className="flex items-center gap-2">
-              <Checkbox id={"po-column-" + column.id} checked={column.visible} disabled={column.required}
-                onCheckedChange={checked => config.setColumnVisibility(column.id, checked === true)} />
-              <Label htmlFor={"po-column-" + column.id} className="flex-1">{column.label}</Label>
-              <Button type="button" size="icon" variant="ghost" className="h-7 w-7" disabled={!config.canMoveColumn(column.id, "up")}
-                onClick={() => config.moveColumn(column.id, "up")} aria-label={"Move " + column.label + " up"}><ArrowUp className="h-4 w-4" /></Button>
-              <Button type="button" size="icon" variant="ghost" className="h-7 w-7" disabled={!config.canMoveColumn(column.id, "down")}
-                onClick={() => config.moveColumn(column.id, "down")} aria-label={"Move " + column.label + " down"}><ArrowDown className="h-4 w-4" /></Button>
-            </div>)}
-            <Button type="button" size="sm" variant="outline" className="mt-2" onClick={config.reset}>Reset columns</Button>
-          </PopoverContent>
-        </Popover>
+        <ConfiguredColumnEditor {...sizing.editorProps} />
         {isAdminOrOwner && <Button onClick={() => navigate("/purchase-orders/new")}><Plus className="mr-2 h-4 w-4" />New PO</Button>}
       </div>
     } />
@@ -167,30 +157,38 @@ export default function PurchaseOrdersPage() {
         </div>
       </DataCard>
       <TitanTableContainer>
-        <TitanTable className="table-fixed" style={{ minWidth: visible.reduce((sum, column) => sum + (column.width ?? 120), 0) }}>
-          <colgroup>{visible.map(column => <col key={column.id} style={{ width: column.width }} />)}</colgroup>
+        <TitanTable ref={table} className="table-fixed" style={{ width: dataWidth + spareWidth }}>
+          <colgroup>{visible.map(column => <Fragment key={column.id}>
+            {column.id === "actions" && <col style={{ width: spareWidth }} />}
+            <col style={{ width: column.width }} />
+          </Fragment>)}</colgroup>
           <TitanTableHeader><TitanTableRow>
-            {visible.map(column => <TitanTableHead key={column.id} className="relative pr-4" aria-sort={sort?.id === column.id ? sort.descending ? "descending" : "ascending" : undefined}>
-              {column.id === "actions" ? column.label : <button type="button" className="flex items-center gap-1 text-left"
-                onClick={() => setSort({ id: column.id, descending: sort?.id === column.id && !sort.descending })}>
-                {column.label}
-                {sort?.id === column.id && (sort.descending ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
-              </button>}
-              <InvoiceColumnResizeHandle label={column.label} width={column.width ?? 120}
-                onPreview={width => config.setColumnWidth(column.id, width, false)} onCommit={width => config.setColumnWidth(column.id, width)} />
-            </TitanTableHead>)}
+            {visible.map(column => {
+              const actions = column.id === "actions";
+              return <Fragment key={column.id}>
+                {actions && <th aria-hidden="true" />}
+                <ConfiguredColumnHead label={columnHeading(column)} width={column.width}
+                  sort={sort?.id === column.id ? sort.descending ? "desc" : "asc" : "none"}
+                  onSort={actions ? undefined : () => setSort({ id: column.id, descending: sort?.id === column.id && !sort.descending })}
+                  resize={(width, save) => sizing.resize(column.id, width, save)} resizeEdge={actions ? "left" : "right"}
+                  className={actions ? "sticky right-0 z-20 bg-background" : undefined} />
+              </Fragment>;
+            })}
           </TitanTableRow></TitanTableHeader>
           <TitanTableBody>
-            {isLoading && <TitanTableLoading colSpan={visible.length} message="Loading purchase orders…" />}
-            {isError && <TitanTableEmpty colSpan={visible.length} message="Could not load purchase orders" action={<Button onClick={() => void refetch()}>Retry</Button>} />}
-            {!isLoading && !isError && !rows.length && <TitanTableEmpty colSpan={visible.length} icon={<ClipboardList className="h-10 w-10" />} message="No purchase orders found" />}
+            {isLoading && <TitanTableLoading colSpan={columnCount} message="Loading purchase orders…" />}
+            {isError && <TitanTableEmpty colSpan={columnCount} message="Could not load purchase orders" action={<Button onClick={() => void refetch()}>Retry</Button>} />}
+            {!isLoading && !isError && !rows.length && <TitanTableEmpty colSpan={columnCount} icon={<ClipboardList className="h-10 w-10" />} message="No purchase orders found" />}
             {rows.map(po => <Fragment key={po.id}>
               <TitanTableRow>
-                {visible.map(column => <TitanTableCell key={column.id} className="break-words">
-                  {cellContent(po, column.id, expanded === po.id, () => setExpanded(expanded === po.id ? null : po.id))}
-                </TitanTableCell>)}
+                {visible.map(column => <Fragment key={column.id}>
+                  {column.id === "actions" && <td aria-hidden="true" />}
+                  <ResizableTableCell columnId={column.id} className={column.id === "actions" ? "sticky right-0 z-10 bg-background [--resizable-table-gutter:0.25rem]" : undefined}>
+                    {cellContent(po, column.id, expanded === po.id, () => setExpanded(expanded === po.id ? null : po.id))}
+                  </ResizableTableCell>
+                </Fragment>)}
               </TitanTableRow>
-              {expanded === po.id && <ExpandedPurchaseOrder id={po.id} colSpan={visible.length} />}
+              {expanded === po.id && <ExpandedPurchaseOrder id={po.id} colSpan={columnCount} />}
             </Fragment>)}
           </TitanTableBody>
         </TitanTable>

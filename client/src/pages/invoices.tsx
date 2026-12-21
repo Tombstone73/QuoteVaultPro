@@ -1,5 +1,5 @@
 import { ConfiguredColumnHead, configuredTableClassName } from "@/components/titan/ConfiguredTableColumns";
-import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnWidths } from "@/components/titan/ConfiguredColumnEditor";
+import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnLayout } from "@/components/titan/ConfiguredColumnEditor";
 import { InvoiceCustomerReleaseAction } from "@/components/InvoiceCustomerReleaseAction";
 import { READY_TO_FINALIZE_JOB_STATUSES, READY_TO_FINALIZE_SEND_STATUS } from "@shared/invoiceReadyToFinalize";
 import { formatInvoiceDocumentDate, formatInvoiceDueDate } from "@/lib/invoiceDocumentDate";
@@ -67,9 +67,9 @@ const EMPTY_VALUE = "\u2014";
 
 const GLOBAL_INVOICE_COLUMNS: ColumnConfig[] = [
   { id: "select", label: "Select", visible: true, order: 0, locked: true, width: 48, minWidth: 48, maxWidth: 80 },
-  { id: "customer", label: "Customer", visible: true, order: 1, width: 220, maxWidth: null },
-  { id: "contact", label: "Contact", visible: true, order: 2, width: 190, maxWidth: null },
-  { id: "jobName", label: "Job / Order Name", visible: true, order: 3, width: 260, maxWidth: null },
+  { id: "customer", label: "Customer", visible: true, order: 1, width: 220, autoSizing: { grow: 2 }, maxWidth: null },
+  { id: "contact", label: "Contact", visible: true, order: 2, width: 190, autoSizing: { grow: 1 }, maxWidth: null },
+  { id: "jobName", label: "Job / Order Name", visible: true, order: 3, width: 260, autoSizing: { grow: 3 }, maxWidth: null },
   { id: "purchaseOrderNumber", label: "PO #", visible: true, order: 4, width: 140, maxWidth: null },
   { id: "orderNumber", label: "Order #", visible: true, order: 5, width: 130, maxWidth: null },
   { id: "invoiceNumber", label: "Invoice #", visible: true, order: 6, required: true, width: 140, maxWidth: null },
@@ -319,9 +319,10 @@ export default function InvoicesListPage() {
     GLOBAL_INVOICE_COLUMNS,
   );
   const table = useRef<HTMLTableElement>(null);
-  const renderedColumns = useConfiguredColumnWidths(invoiceTableConfig.columns, table);
+  const sizing = useConfiguredColumnLayout(invoiceTableConfig, table);
+  const { renderedColumns } = sizing;
   const { setTableViewport, dataColumns, actionsColumn, tableWidth, actionsWidth, spareWidth, columnCount, renderResizeHandle } =
-    useInvoiceTableWidths(renderedColumns, invoiceTableConfig.setColumnWidth);
+    useInvoiceTableWidths(renderedColumns, sizing.resize);
   useEffect(() => {
     if (!user?.id || !invoicePreferenceScope) return;
     const visitKey = `${invoicePreferenceScope}:${searchParams.toString()}`;
@@ -720,7 +721,7 @@ export default function InvoicesListPage() {
   };
 
   const resetTable = () => {
-    invoiceTableConfig.reset();
+    sizing.editorProps.onReset();
     resetSort();
   };
 
@@ -1095,8 +1096,7 @@ export default function InvoicesListPage() {
             </Button> : null}
             <div className="ml-auto flex flex-wrap items-center gap-2" data-testid="invoice-pagination-top">
               {renderPaginationControls("top")}
-              <ConfiguredColumnEditor columns={invoiceTableConfig.columns} renderedColumns={renderedColumns}
-                onChange={invoiceTableConfig.setColumns} onReset={resetTable} testId="invoice-columns-open" />
+              <ConfiguredColumnEditor {...sizing.editorProps} onReset={resetTable} testId="invoice-columns-open" />
             </div>
             </div>
             {activeFilters.length > 0 && (

@@ -1,4 +1,4 @@
-import { ConfiguredColumnHead, configuredTableClassName, useColumnAutoWidths } from "@/components/titan/ConfiguredTableColumns";
+import { ConfiguredColumnHead, configuredTableClassName } from "@/components/titan/ConfiguredTableColumns";
 import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
 import { useState, useMemo, useEffect, useRef, Fragment } from "react";
 import { OrderPaymentBadge } from '@/components/orders/OrderPaymentBadge';
@@ -21,7 +21,7 @@ import { apiFetch } from "@/lib/queryClient";
 import { OrderPriorityBadge } from "@/components/order-status-badge";
 import { format } from "date-fns";
 import { useToast } from "@/hooks/use-toast";
-import { Page, ContentLayout, DataCard, ColumnConfig, useColumnSettings, isColumnVisible, getColumnOrder, getColumnDisplayName, type ColumnDefinition, type ColumnState } from "@/components/titan";
+import { Page, ContentLayout, DataCard, ColumnConfig, useColumnSettings, isColumnVisible, getColumnOrder, getColumnDisplayName, type ColumnDefinition } from "@/components/titan";
 import { ROUTES } from "@/config/routes";
 import { buildReferrer } from "@/lib/nav/smartBack";
 import { buildListDetailPath } from "@/lib/listDetailNavigationContext";
@@ -61,7 +61,7 @@ import {
   type OrdersListPageSize,
   type OrdersListSortKey,
 } from "@/lib/ordersListPreferences";
-import { resolveOrdersColumnWidths } from "@/lib/ordersTableLayout";
+import { useColumnSettingsFit } from "@/hooks/useColumnSettingsFit";
 import { hasHorizontalOverflow, syncHorizontalScroll } from "@/lib/ordersHorizontalScroll";
 
 type SortKey = OrdersListSortKey;
@@ -189,23 +189,23 @@ function ProofSummaryBadge({
 
 // Column definitions for orders table (matches Quotes pattern)
 const ORDER_COLUMNS: ColumnDefinition[] = [
-  { key: "orderNumber", label: "Order #", defaultVisible: true, defaultWidth: 100, minWidth: 80, maxWidth: 150, sortable: true },
-  { key: "listLabel", label: "List Note", defaultVisible: true, defaultWidth: 150, minWidth: 100, maxWidth: 250, sortable: true },
-  { key: "label", label: "Job Label", defaultVisible: true, defaultWidth: 150, minWidth: 100, maxWidth: 250, sortable: true },
-  { key: "thumbnails", label: "Preview", defaultVisible: true, defaultWidth: 140, minWidth: 120, maxWidth: 200 },
-  { key: "poNumber", label: "PO #", defaultVisible: true, defaultWidth: 120, minWidth: 80, maxWidth: 180, sortable: true },
-  { key: "customer", label: "Customer", defaultVisible: true, defaultWidth: 180, minWidth: 120, maxWidth: 300, sortable: true },
-  { key: "status", label: "Status", defaultVisible: true, defaultWidth: 130, minWidth: 100, maxWidth: 180, sortable: true },
-  { key: "production", label: "Production", defaultVisible: true, defaultWidth: 160, minWidth: 120, maxWidth: 200 },
-  { key: "proof", label: "Proof", defaultVisible: true, defaultWidth: 210, minWidth: 150, maxWidth: 280 },
-  { key: "invoiceStatus", label: "Invoice", defaultVisible: true, defaultWidth: 130, minWidth: 110, maxWidth: 180, sortable: false },
-  { key: "paymentStatus", label: "Payment", defaultVisible: false, defaultWidth: 110, minWidth: 90, maxWidth: 150, sortable: true },
-  { key: "priority", label: "Priority", defaultVisible: true, defaultWidth: 100, minWidth: 80, maxWidth: 150, sortable: true },
-  { key: "dueDate", label: "Due Date", defaultVisible: true, defaultWidth: 120, minWidth: 100, maxWidth: 180, sortable: true },
-  { key: "items", label: "Items", defaultVisible: true, defaultWidth: 80, minWidth: 60, maxWidth: 120, sortable: true },
-  { key: "total", label: "Total", defaultVisible: true, defaultWidth: 110, minWidth: 80, maxWidth: 150, sortable: true, align: "right" },
-  { key: "created", label: "Created", defaultVisible: true, defaultWidth: 110, minWidth: 90, maxWidth: 150, sortable: true },
-  { key: "actions", label: "Actions", defaultVisible: true, defaultWidth: 112, minWidth: 112, maxWidth: 140 },
+  { key: "orderNumber", label: "Order #", defaultVisible: true, defaultWidth: 100, autoSizing: { preferredWidth: 88, minWidth: 68, maxMeasuredWidth: 110 }, sortable: true },
+  { key: "listLabel", label: "List Note", defaultVisible: true, defaultWidth: 150, autoSizing: { preferredWidth: 95, maxMeasuredWidth: 155 }, sortable: true },
+  { key: "label", label: "Job Label", defaultVisible: true, defaultWidth: 150, autoSizing: { preferredWidth: 138, minWidth: 92, maxMeasuredWidth: 220, grow: 50 }, sortable: true },
+  { key: "thumbnails", label: "Preview", defaultVisible: true, defaultWidth: 140, autoSizing: { preferredWidth: 74, minWidth: 74, measure: false } },
+  { key: "poNumber", label: "PO #", defaultVisible: true, defaultWidth: 120, autoSizing: { preferredWidth: 80, maxMeasuredWidth: 112 }, sortable: true },
+  { key: "customer", label: "Customer", defaultVisible: true, defaultWidth: 180, autoSizing: { preferredWidth: 134, minWidth: 90, maxMeasuredWidth: 180, grow: 25 }, sortable: true },
+  { key: "status", label: "Status", defaultVisible: true, defaultWidth: 130, autoSizing: { preferredWidth: 120, minWidth: 100, maxMeasuredWidth: 150 }, sortable: true },
+  { key: "production", label: "Production", defaultVisible: true, defaultWidth: 160, autoSizing: { preferredWidth: 135, minWidth: 100, maxMeasuredWidth: 175, grow: 25 } },
+  { key: "proof", label: "Proof", defaultVisible: true, defaultWidth: 210, autoSizing: { preferredWidth: 125, minWidth: 92, maxMeasuredWidth: 160 } },
+  { key: "invoiceStatus", label: "Invoice", defaultVisible: true, defaultWidth: 130, autoSizing: { preferredWidth: 95, minWidth: 68, maxMeasuredWidth: 130 }, sortable: false },
+  { key: "paymentStatus", label: "Payment", defaultVisible: false, defaultWidth: 110, autoSizing: { preferredWidth: 100, maxMeasuredWidth: 120 }, sortable: true },
+  { key: "priority", label: "Priority", defaultVisible: true, defaultWidth: 100, autoSizing: { preferredWidth: 70, minWidth: 58, maxMeasuredWidth: 88 }, sortable: true },
+  { key: "dueDate", label: "Due Date", defaultVisible: true, defaultWidth: 120, autoSizing: { preferredWidth: 95, minWidth: 80, maxMeasuredWidth: 115 }, sortable: true },
+  { key: "items", label: "Items", defaultVisible: true, defaultWidth: 80, autoSizing: { preferredWidth: 50, minWidth: 45, maxMeasuredWidth: 65 }, sortable: true },
+  { key: "total", label: "Total", defaultVisible: true, defaultWidth: 110, autoSizing: { preferredWidth: 85, minWidth: 65, maxMeasuredWidth: 110 }, sortable: true, align: "right" },
+  { key: "created", label: "Created", defaultVisible: true, defaultWidth: 110, autoSizing: { preferredWidth: 95, minWidth: 80, maxMeasuredWidth: 115 }, sortable: true },
+  { key: "actions", label: "Actions", defaultVisible: true, defaultWidth: 112, minWidth: 36, maxWidth: 320, fixedWidth: false },
 ];
 
 export default function Orders() {
@@ -283,40 +283,15 @@ export default function Orders() {
     ? `titan:listview:orders:user_${user.id}`
     : "orders_column_settings"; // fallback for loading state
   const [columnSettings, setColumnSettings] = useColumnSettings(ORDER_COLUMNS, storageKey);
-  const tableViewportRef = useRef<HTMLDivElement>(null);
   const tableScrollRef = useRef<HTMLDivElement>(null);
   const tableElementRef = useRef<HTMLTableElement>(null);
   const persistentScrollRef = useRef<HTMLDivElement>(null);
-  const [tableViewportWidth, setTableViewportWidth] = useState(0);
   const [persistentScroll, setPersistentScroll] = useState({ visible: false, width: 0, left: 0, scrollWidth: 0 });
-  const autoFit = columnSettings._autoFit === true;
-  const [widthPreview, setWidthPreview] = useState<{ key: string; width: number } | null>(null);
-  const measuredWidths = useColumnAutoWidths(tableElementRef, ORDER_COLUMNS.filter(column => {
-    const state = columnSettings[column.key] as ColumnState | undefined;
-    return state?.visible && state.widthMode === "auto";
-  }).map(column => column.key));
-  const setWidthMode = (key: string, mode: "auto" | "manual", width?: number) => {
-    setColumnSettings(current => ({
-      ...current,
-      [key]: { ...current[key] as ColumnState, ...(width === undefined ? {} : { width }), widthMode: mode },
-    }));
-  };
-  const resizeColumn = (key: string, requestedWidth: number, save: boolean) => {
-    const width = Math.max(1, Math.round(requestedWidth));
-    setWidthPreview(save ? null : { key, width });
-    if (save) setWidthMode(key, "manual", width);
-  };
-
-  useEffect(() => {
-    const viewport = tableViewportRef.current;
-    if (!viewport) return;
-    const measure = () => setTableViewportWidth(Math.floor(viewport.clientWidth));
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(viewport);
-    return () => observer.disconnect();
-  }, []);
+  const fitColumns = useMemo(() => includeThumbnails ? ORDER_COLUMNS.map(column => column.key === "thumbnails"
+    ? { ...column, autoSizing: { preferredWidth: 176, minWidth: 176, maxMeasuredWidth: 176, measure: false } }
+    : column) : ORDER_COLUMNS, [includeThumbnails]);
+  const columnFit = useColumnSettingsFit(tableElementRef, fitColumns, columnSettings, setColumnSettings, storageKey);
+  const { autoFit, widths: resolvedColumnWidths, dataWidth, spareWidth: spacerWidth } = columnFit;
 
   // Sorting state
   const [sortKey, setSortKey] = useState<SortKey>("date");
@@ -404,22 +379,6 @@ export default function Orders() {
 
   // Computed ordered columns (ensures Actions column always last)
   const orderedColumns = useMemo(() => getColumnOrder(ORDER_COLUMNS, columnSettings), [columnSettings]);
-  const resolvedColumnWidths = useMemo(() => {
-    const effective = { ...columnSettings };
-    for (const column of orderedColumns) {
-      const state = effective[column.key] as ColumnState | undefined;
-      if (state?.widthMode === "auto") {
-        effective[column.key] = { ...state, width: measuredWidths[column.key] ?? column.defaultWidth ?? 150 };
-      }
-    }
-    if (widthPreview) {
-      effective[widthPreview.key] = { ...effective[widthPreview.key] as ColumnState, width: widthPreview.width, widthMode: "manual" };
-    }
-    return resolveOrdersColumnWidths(orderedColumns, effective, tableViewportWidth, autoFit);
-  }, [orderedColumns, columnSettings, measuredWidths, widthPreview, tableViewportWidth, autoFit]);
-  const dataWidth = Object.values(resolvedColumnWidths).reduce((sum, width) => sum + width, 0);
-  const spacerWidth = Math.max(0, tableViewportWidth - dataWidth);
-
   useEffect(() => {
     const tableScroll = tableScrollRef.current;
     const table = tableElementRef.current;
@@ -1108,7 +1067,7 @@ export default function Orders() {
                 <Switch
                   id="orders-auto-fit"
                   checked={autoFit}
-                  onCheckedChange={(checked) => setColumnSettings((current) => ({ ...current, _autoFit: checked === true }))}
+                  onCheckedChange={columnFit.setAutoFit}
                   className={compactSwitchClassName}
                 />
                 <Label htmlFor="orders-auto-fit" className="cursor-pointer text-xs text-muted-foreground">Auto Fit</Label>
@@ -1159,12 +1118,13 @@ export default function Orders() {
             </div>
             <div className="ml-auto flex shrink-0 items-center gap-2">
               <ColumnConfig
-                columns={ORDER_COLUMNS.map(column => column.key === "actions" ? column : { ...column, minWidth: undefined, maxWidth: undefined })}
+                columns={ORDER_COLUMNS}
                 renderedWidths={resolvedColumnWidths}
-                onAutoWidth={key => setWidthMode(key, "auto")}
+                onAutoWidth={columnFit.onAutoWidth}
+                footerActions={<Button type="button" size="sm" variant="outline" onClick={columnFit.resetAndFit}>Reset widths & fit</Button>}
                 storageKey={storageKey}
                 settings={columnSettings}
-                onSettingsChange={setColumnSettings}
+                onSettingsChange={columnFit.onSettingsChange}
               />
               <Button asChild size="sm" className="h-8 gap-1.5 px-2 text-xs">
                 <Link to={ROUTES.orders.new}>
@@ -1318,7 +1278,7 @@ export default function Orders() {
 
         {/* Orders Table */}
         <DataCard noPadding>
-          <div ref={tableViewportRef} className="min-w-0">
+          <div className="min-w-0">
             <Table ref={tableElementRef} scrollContainerRef={tableScrollRef} className={configuredTableClassName} style={{ width: dataWidth + spacerWidth }}>
               <colgroup>{orderedColumns.filter(col => isVisible(col.key)).map(col => (
                 col.key === "actions" ? <Fragment key={col.key}><col style={{ width: spacerWidth }} /><col style={{ width: resolvedColumnWidths[col.key] }} /></Fragment>
@@ -1336,7 +1296,8 @@ export default function Orders() {
                         sort={sortKey === col.key ? sortDirection : "none"}
                         onSort={isSortable ? () => handleSort(col.key as SortKey) : undefined}
                         width={resolvedColumnWidths[col.key]}
-                        resize={isAction ? undefined : (width, save) => resizeColumn(col.key, width, save)}
+                        resize={(width, save) => columnFit.resize(col.key, width, save)}
+                        resizeEdge={isAction ? "left" : "right"}
                         className={isAction ? "sticky right-0 z-20 bg-background" : undefined} />
                     </Fragment>;
                   })}

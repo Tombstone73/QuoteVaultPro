@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState, type RefObject, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type RefObject, type ReactNode } from "react";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { TableHead } from "@/components/ui/table";
@@ -51,8 +51,16 @@ export function measureColumnWidth(table: HTMLTableElement | null, key: string):
 export function useColumnAutoWidths(table: RefObject<HTMLTableElement>, keys: string[]) {
   const [widths, setWidths] = useState<Record<string, number>>({});
   const activeKeys = JSON.stringify(keys);
+  const observed = useRef<{ node: HTMLTableElement | null; keys: string; disconnect?: () => void }>();
+  useLayoutEffect(() => () => {
+    observed.current?.disconnect?.();
+    observed.current = undefined;
+  }, []);
   useLayoutEffect(() => {
     const node = table.current;
+    if (observed.current?.node === node && observed.current.keys === activeKeys) return;
+    observed.current?.disconnect?.();
+    observed.current = { node, keys: activeKeys };
     const columns: string[] = JSON.parse(activeKeys);
     if (!columns.length) return;
     if (!node) {
@@ -77,7 +85,7 @@ export function useColumnAutoWidths(table: RefObject<HTMLTableElement>, keys: st
     observer.observe(node, { subtree: true, childList: true, characterData: true });
     node.addEventListener("load", schedule, true);
     update();
-    return () => {
+    observed.current.disconnect = () => {
       observer.disconnect();
       node.removeEventListener("load", schedule, true);
       cancelAnimationFrame(frame);
@@ -98,11 +106,12 @@ type ColumnHeaderProps = {
   children?: ReactNode;
   divider?: ReactNode;
   align?: "left" | "right" | "center";
+  resizeEdge?: "left" | "right";
   onDragOver?: React.DragEventHandler<HTMLTableCellElement>;
   onDrop?: React.DragEventHandler<HTMLTableCellElement>;
 };
 
-export function ConfiguredColumnHead({ label, sort, sortIndex, onSort, resize, width, className, accessory, children, divider, align, onDragOver, onDrop }: ColumnHeaderProps) {
+export function ConfiguredColumnHead({ label, sort, sortIndex, onSort, resize, width, className, accessory, children, divider, align, resizeEdge, onDragOver, onDrop }: ColumnHeaderProps) {
   const Icon = sort === "asc" ? ChevronUp : sort === "desc" ? ChevronDown : null;
   return (
     <TableHead onDragOver={onDragOver} onDrop={onDrop} title={label} aria-sort={onSort ? sort === "asc" ? "ascending" : sort === "desc" ? "descending" : "none" : undefined}
@@ -120,7 +129,7 @@ export function ConfiguredColumnHead({ label, sort, sortIndex, onSort, resize, w
       </div>
       {divider}
       {resize && width !== undefined && (
-        <InvoiceColumnResizeHandle label={label} width={width} alwaysVisible
+        <InvoiceColumnResizeHandle label={label} width={width} edge={resizeEdge} alwaysVisible
           onPreview={value => resize(value, false)} onCommit={value => resize(value, true)} />
       )}
     </TableHead>

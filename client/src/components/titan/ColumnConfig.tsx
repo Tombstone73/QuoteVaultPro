@@ -1,3 +1,4 @@
+import type { ColumnAutoSizing, ColumnWidthMode } from "@/lib/tableColumnSizing";
 import React, { useState, useEffect } from "react";
 import { MIN_TABLE_COLUMN_WIDTH } from "@/hooks/useTableColumnConfig";
 import { Button } from "@/components/ui/button";
@@ -39,6 +40,7 @@ export interface ColumnDefinition {
   required?: boolean;
   fixedOrder?: boolean;
   fixedWidth?: boolean;
+  autoSizing?: ColumnAutoSizing;
   fixedName?: boolean;
   align?: "left" | "center" | "right";
 }
@@ -46,7 +48,7 @@ export interface ColumnDefinition {
 export interface ColumnState {
   visible: boolean;
   width: number;
-  widthMode?: "auto" | "manual";
+  widthMode?: ColumnWidthMode;
   displayName?: string; // Optional override for column header display text
 }
 
