@@ -103,8 +103,10 @@ test('Customer Detail tables preserve primary identifiers and dates while allowi
 
   expect(invoiceTable).toContain('w-full min-w-0 overflow-x-auto');
   expect(invoiceTable).toContain('style={{ width: tableWidth, tableLayout: "fixed" }}');
-  expect(source).toMatch(/id: "invoiceDate"[^}]+minWidth: 132/);
-  expect(source).toMatch(/id: "orderNumber"[^}]+minWidth: 120/);
+  expect(source).toMatch(/id: "invoiceDate"[^}]+width: 145/);
+  expect(source).toMatch(/id: "orderNumber"[^}]+width: 130/);
+  expect(invoiceTable).toContain("title={column.label}");
+  expect(invoiceTable).toContain("invoiceColumnContentClassName");
 });
 
 test('Customer Detail Orders renders the canonical Job Name field without changing the working-set navigation', () => {
@@ -128,11 +130,11 @@ test('Customer Detail Orders reuse the canonical Global Orders status selector',
   expect(ordersTable).not.toContain('formatStatusLabel(order.status)');
 });
 
-test('Customer Detail Invoice numbers are canonical, fully readable, and open the canonical detail route', () => {
+test('Customer Detail Invoice numbers preserve their full value and open the canonical detail route', () => {
   expect(invoiceTable).toContain('resolveDocumentDisplayNumber({ displayNumber: inv.displayNumber, numberCore: inv.numberCore, legacyNumber: inv.invoiceNumber })');
   expect(invoiceTable).toContain('<WorkspaceLink to={invoiceDetailPath(inv)}');
   expect(invoiceTable).toContain('title={`Open invoice ${number}`}');
-  expect(source).toMatch(/id: "invoiceNumber"[^}]+minWidth: 132/);
+  expect(source).toMatch(/id: "invoiceNumber"[^}]+width: 140/);
 });
 
 test('Customer Detail rows open canonical workspaces with customer-scoped list context and a safe customer return path', () => {

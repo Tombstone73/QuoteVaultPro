@@ -58,27 +58,28 @@ import { CloseJobOverrideAction, CloseJobOverrideDialog, type CloseJobOverrideTa
 import { OrderNumberLink } from "@/components/orders/OrderNumberLink";
 import { MultiInvoicePaymentDialog } from "@/components/invoices/MultiInvoicePaymentDialog";
 import { useInvoiceTableWidths } from "@/components/invoices/useInvoiceTableWidths";
+import { InvoiceDataCell, invoiceColumnContentClassName } from "@/components/invoices/InvoiceDataCell";
 import { useAssistantWorkspace } from "@/features/assistant/AssistantWorkspaceProvider";
 
 const EMPTY_VALUE = "\u2014";
 
 const GLOBAL_INVOICE_COLUMNS: ColumnConfig[] = [
   { id: "select", label: "Select", visible: true, order: 0, locked: true, width: 48, minWidth: 48, maxWidth: 80 },
-  { id: "customer", label: "Customer", visible: true, order: 1, width: 220, minWidth: 120 },
-  { id: "contact", label: "Contact", visible: true, order: 2, width: 190, minWidth: 120 },
-  { id: "jobName", label: "Job / Order Name", visible: true, order: 3, width: 260, minWidth: 140 },
-  { id: "purchaseOrderNumber", label: "PO #", visible: true, order: 4, width: 140, minWidth: 90 },
-  { id: "orderNumber", label: "Order #", visible: true, order: 5, width: 130, minWidth: 90 },
-  { id: "invoiceNumber", label: "Invoice #", visible: true, order: 6, required: true, width: 140, minWidth: 100 },
-  { id: "issueDate", label: "Issue Date", visible: true, order: 7, width: 130, minWidth: 105 },
-  { id: "dueDate", label: "Due Date", visible: true, order: 8, width: 130, minWidth: 105 },
-  { id: "status", label: "Invoice Status", visible: true, order: 9, width: 150, minWidth: 110 },
-  { id: "approval", label: "Approval", visible: true, order: 10, width: 130, minWidth: 116 },
-  { id: "jobStatus", label: "Job Status", visible: true, order: 11, width: 160, minWidth: 120 },
-  { id: "lastSentAt", label: "Last Sent", visible: true, order: 12, width: 160, minWidth: 130 },
-  { id: "total", label: "Total", visible: true, order: 13, width: 120, minWidth: 90 },
-  { id: "paid", label: "Paid", visible: true, order: 14, width: 110, minWidth: 90 },
-  { id: "balance", label: "Balance", visible: true, order: 15, width: 130, minWidth: 100 },
+  { id: "customer", label: "Customer", visible: true, order: 1, width: 220 },
+  { id: "contact", label: "Contact", visible: true, order: 2, width: 190 },
+  { id: "jobName", label: "Job / Order Name", visible: true, order: 3, width: 260 },
+  { id: "purchaseOrderNumber", label: "PO #", visible: true, order: 4, width: 140 },
+  { id: "orderNumber", label: "Order #", visible: true, order: 5, width: 130 },
+  { id: "invoiceNumber", label: "Invoice #", visible: true, order: 6, required: true, width: 140 },
+  { id: "issueDate", label: "Issue Date", visible: true, order: 7, width: 130 },
+  { id: "dueDate", label: "Due Date", visible: true, order: 8, width: 130 },
+  { id: "status", label: "Invoice Status", visible: true, order: 9, width: 150 },
+  { id: "approval", label: "Approval", visible: true, order: 10, width: 130 },
+  { id: "jobStatus", label: "Job Status", visible: true, order: 11, width: 160 },
+  { id: "lastSentAt", label: "Last Sent", visible: true, order: 12, width: 160 },
+  { id: "total", label: "Total", visible: true, order: 13, width: 120 },
+  { id: "paid", label: "Paid", visible: true, order: 14, width: 110 },
+  { id: "balance", label: "Balance", visible: true, order: 15, width: 130 },
   { id: "actions", label: "Actions", visible: true, order: 16, locked: true, width: 230, minWidth: 220, maxWidth: 500 },
 ];
 
@@ -732,18 +733,21 @@ export default function InvoicesListPage() {
   const renderSortableHead = (column: ColumnConfig) => (
     <TitanTableHead
       key={column.id}
-      className={`relative z-0 select-none transition-colors hover:bg-muted/60 focus-within:bg-muted/60 ${["total", "paid", "balance"].includes(column.id) ? "text-right" : ""}`}
+      className={`relative z-0 select-none px-0 transition-colors hover:bg-muted/60 focus-within:bg-muted/60 ${["total", "paid", "balance"].includes(column.id) ? "text-right" : ""}`}
+      title={column.label}
       aria-sort={sortKey === column.id ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
     >
-      <button
-        type="button"
-        className={`flex min-h-8 w-full items-center gap-1 rounded-sm px-1 py-1 font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring ${["total", "paid", "balance"].includes(column.id) ? "justify-end text-right" : "text-left"}`}
-        aria-label={`Sort by ${column.label} ${sortKey === column.id && sortDir === "asc" ? "descending" : "ascending"}`}
-        onClick={() => handleSort(column.id as InvoiceSortKey)}
-      >
-        <span className="truncate">{column.label}</span>
-        {renderSortIcon(column.id as InvoiceSortKey)}
-      </button>
+      <div className={invoiceColumnContentClassName}>
+        <button
+          type="button"
+          className={`flex min-h-8 w-full items-center gap-1 rounded-sm px-1 py-1 font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring ${["total", "paid", "balance"].includes(column.id) ? "justify-end text-right" : "text-left"}`}
+          aria-label={`Sort by ${column.label} ${sortKey === column.id && sortDir === "asc" ? "descending" : "ascending"}`}
+          onClick={() => handleSort(column.id as InvoiceSortKey)}
+        >
+          <span className="truncate">{column.label}</span>
+          {renderSortIcon(column.id as InvoiceSortKey)}
+        </button>
+      </div>
       {renderResizeHandle(column)}
     </TitanTableHead>
   );
@@ -928,21 +932,21 @@ export default function InvoicesListPage() {
   const renderInvoiceCell = (invoice: InvoiceListItem, column: ColumnConfig) => {
     switch (column.id) {
       case "select": return <TitanTableCell key={column.id} className="px-2" onClick={(event) => event.stopPropagation()}><Checkbox checked={selectedInvoiceIds.has(invoice.id)} disabled={!isInvoiceSelectable(invoice)} onClickCapture={(event) => { invoiceCheckboxClickRef.current = { invoiceId: invoice.id, shiftKey: event.shiftKey }; }} onCheckedChange={(checked) => { const click = invoiceCheckboxClickRef.current; invoiceCheckboxClickRef.current = null; toggleSelected(invoice.id, checked === true, click?.invoiceId === invoice.id && click.shiftKey); }} aria-label={`Select invoice ${invoice.invoiceNumber}`} /></TitanTableCell>;
-      case "customer": return <TitanTableCell key={column.id}><div className="truncate font-medium" title={textOrEmpty(invoice.customerName || invoice.companyName)}>{textOrEmpty(invoice.customerName || invoice.companyName)}</div></TitanTableCell>;
-      case "contact": return <TitanTableCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.contactName)}>{textOrEmpty(invoice.contactName)}</div>{invoice.contactEmail && <div className="truncate text-xs text-muted-foreground" title={invoice.contactEmail}>{invoice.contactEmail}</div>}</TitanTableCell>;
-      case "jobName": return <TitanTableCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.jobName || invoice.orderName)}>{textOrEmpty(invoice.jobName || invoice.orderName)}</div></TitanTableCell>;
-      case "purchaseOrderNumber": return <TitanTableCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.purchaseOrderNumber)}>{textOrEmpty(invoice.purchaseOrderNumber)}</div></TitanTableCell>;
-      case "orderNumber": return <TitanTableCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.orderNumber)}><OrderNumberLink orderId={invoice.orderId} orderNumber={invoice.orderNumber} /></div></TitanTableCell>;
-      case "invoiceNumber": return <TitanTableCell key={column.id} className="font-medium"><Link to={invoiceDetailPath(invoice)} className="block truncate text-titan-accent hover:underline" onClick={(event) => event.stopPropagation()}>{resolveDocumentDisplayNumber({ displayNumber: invoice.displayNumber, numberCore: invoice.numberCore, legacyNumber: invoice.invoiceNumber }) || invoice.invoiceNumber}</Link></TitanTableCell>;
-      case "issueDate": return <TitanTableCell key={column.id}>{formatInvoiceDate(invoice)}</TitanTableCell>;
-      case "dueDate": return <TitanTableCell key={column.id}>{formatInvoiceDueDate(invoice as unknown as Record<string, unknown>, formatDate)}</TitanTableCell>;
-      case "status": return <TitanTableCell key={column.id}><StatusPill variant={getStatusVariant(invoice.status)}>{invoice.displayStatus || statusLabels[invoice.status] || invoice.status}</StatusPill></TitanTableCell>;
-      case "approval": return <TitanTableCell key={column.id} onClick={(event) => event.stopPropagation()}>{approvalState(invoice) === "Approved for Accounting" ? <StatusPill variant="info">Approved</StatusPill> : isAdminOrOwner ? <Button type="button" variant="outline" size="sm" className="h-7 whitespace-nowrap px-2 text-xs" aria-label={`Approve invoice ${invoice.invoiceNumber} for accounting`} disabled={approveInvoices.isPending} onClick={(event) => { event.stopPropagation(); void handleApproveInvoice(invoice); }}><Check className="mr-1 h-3.5 w-3.5" aria-hidden="true" />{approvingInvoiceId === invoice.id && approveInvoices.isPending ? "Approving…" : "Approve"}</Button> : <StatusPill variant={approvalState(invoice) === "Needs Reapproval" ? "warning" : "muted"}>Not Approved</StatusPill>}</TitanTableCell>;
-      case "jobStatus": return <TitanTableCell key={column.id}>{getOrderJobStatus(invoice)}</TitanTableCell>;
-      case "lastSentAt": return <TitanTableCell key={column.id}><div className="space-y-1"><div>{invoice.lastSentAt ? formatDate(invoice.lastSentAt) : EMPTY_VALUE}</div><span title={invoice.emailDeliveryStatus === "failed" ? invoice.emailDeliveryFailureReason || "Invoice delivery failed" : undefined}><StatusPill variant={getEmailDeliveryStatus(invoice).variant}>{getEmailDeliveryStatus(invoice).label}</StatusPill></span></div></TitanTableCell>;
-      case "total": return <TitanTableCell key={column.id} className="text-right">{formatCurrency(invoice.displayTotal ?? invoice.total)}</TitanTableCell>;
-      case "paid": return <TitanTableCell key={column.id} className="text-right">{formatCurrency(invoice.displayPaid ?? invoice.amountPaid)}</TitanTableCell>;
-      case "balance": return <TitanTableCell key={column.id} className="text-right font-semibold">{formatCurrency(invoice.displayRemaining ?? invoice.balanceDue ?? Number(invoice.total) - Number(invoice.amountPaid))}</TitanTableCell>;
+      case "customer": return <InvoiceDataCell key={column.id}><div className="truncate font-medium" title={textOrEmpty(invoice.customerName || invoice.companyName)}>{textOrEmpty(invoice.customerName || invoice.companyName)}</div></InvoiceDataCell>;
+      case "contact": return <InvoiceDataCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.contactName)}>{textOrEmpty(invoice.contactName)}</div>{invoice.contactEmail && <div className="truncate text-xs text-muted-foreground" title={invoice.contactEmail}>{invoice.contactEmail}</div>}</InvoiceDataCell>;
+      case "jobName": return <InvoiceDataCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.jobName || invoice.orderName)}>{textOrEmpty(invoice.jobName || invoice.orderName)}</div></InvoiceDataCell>;
+      case "purchaseOrderNumber": return <InvoiceDataCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.purchaseOrderNumber)}>{textOrEmpty(invoice.purchaseOrderNumber)}</div></InvoiceDataCell>;
+      case "orderNumber": return <InvoiceDataCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.orderNumber)}><OrderNumberLink orderId={invoice.orderId} orderNumber={invoice.orderNumber} /></div></InvoiceDataCell>;
+      case "invoiceNumber": return <InvoiceDataCell key={column.id} className="font-medium"><Link to={invoiceDetailPath(invoice)} className="block truncate text-titan-accent hover:underline" onClick={(event) => event.stopPropagation()}>{resolveDocumentDisplayNumber({ displayNumber: invoice.displayNumber, numberCore: invoice.numberCore, legacyNumber: invoice.invoiceNumber }) || invoice.invoiceNumber}</Link></InvoiceDataCell>;
+      case "issueDate": return <InvoiceDataCell key={column.id}>{formatInvoiceDate(invoice)}</InvoiceDataCell>;
+      case "dueDate": return <InvoiceDataCell key={column.id}>{formatInvoiceDueDate(invoice as unknown as Record<string, unknown>, formatDate)}</InvoiceDataCell>;
+      case "status": return <InvoiceDataCell key={column.id}><StatusPill variant={getStatusVariant(invoice.status)}>{invoice.displayStatus || statusLabels[invoice.status] || invoice.status}</StatusPill></InvoiceDataCell>;
+      case "approval": return <InvoiceDataCell key={column.id} onClick={(event) => event.stopPropagation()}>{approvalState(invoice) === "Approved for Accounting" ? <StatusPill variant="info">Approved</StatusPill> : isAdminOrOwner ? <Button type="button" variant="outline" size="sm" className="h-7 whitespace-nowrap px-2 text-xs" aria-label={`Approve invoice ${invoice.invoiceNumber} for accounting`} disabled={approveInvoices.isPending} onClick={(event) => { event.stopPropagation(); void handleApproveInvoice(invoice); }}><Check className="mr-1 h-3.5 w-3.5" aria-hidden="true" />{approvingInvoiceId === invoice.id && approveInvoices.isPending ? "Approving…" : "Approve"}</Button> : <StatusPill variant={approvalState(invoice) === "Needs Reapproval" ? "warning" : "muted"}>Not Approved</StatusPill>}</InvoiceDataCell>;
+      case "jobStatus": return <InvoiceDataCell key={column.id}>{getOrderJobStatus(invoice)}</InvoiceDataCell>;
+      case "lastSentAt": return <InvoiceDataCell key={column.id}><div className="space-y-1"><div>{invoice.lastSentAt ? formatDate(invoice.lastSentAt) : EMPTY_VALUE}</div><span title={invoice.emailDeliveryStatus === "failed" ? invoice.emailDeliveryFailureReason || "Invoice delivery failed" : undefined}><StatusPill variant={getEmailDeliveryStatus(invoice).variant}>{getEmailDeliveryStatus(invoice).label}</StatusPill></span></div></InvoiceDataCell>;
+      case "total": return <InvoiceDataCell key={column.id} className="text-right">{formatCurrency(invoice.displayTotal ?? invoice.total)}</InvoiceDataCell>;
+      case "paid": return <InvoiceDataCell key={column.id} className="text-right">{formatCurrency(invoice.displayPaid ?? invoice.amountPaid)}</InvoiceDataCell>;
+      case "balance": return <InvoiceDataCell key={column.id} className="text-right font-semibold">{formatCurrency(invoice.displayRemaining ?? invoice.balanceDue ?? Number(invoice.total) - Number(invoice.amountPaid))}</InvoiceDataCell>;
       case "actions": return <TitanTableCell key={column.id} className="sticky right-0 z-10 bg-background px-2" onClick={(event) => event.stopPropagation()}><TooltipProvider delayDuration={250}><div className="flex flex-wrap items-center justify-end gap-1"><InvoiceCustomerReleaseAction invoice={invoice} canRelease={Boolean(isAdminOrOwner)} compact />{renderInvoiceEmailButton(invoice)}<CloseJobOverrideAction target={invoice.orderId ? { orderId: invoice.orderId, orderNumber: invoice.orderNumber, jobName: invoice.jobName || invoice.orderName, purchaseOrderNumber: invoice.purchaseOrderNumber, customerName: invoice.companyName || invoice.customerName, invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, jobStatus: getOrderJobStatus(invoice) } : null} isAdminOrOwner={Boolean(isAdminOrOwner)} onOpen={setOverrideTarget} className="h-8 px-2" label="Close Job" />{canTakePaymentFromInvoiceList(invoice) ? <Tooltip><TooltipTrigger asChild><Button variant="outline" size="icon" className="h-8 w-8 text-base font-semibold" aria-label={`Take payment for invoice ${invoice.invoiceNumber}`} onClick={() => navigate(getInvoiceListTakePaymentPath(invoice.id))}>$</Button></TooltipTrigger><TooltipContent>Take Payment</TooltipContent></Tooltip> : null}<Tooltip><TooltipTrigger asChild><Button variant="outline" size="icon" className="h-8 w-8" asChild><Link to={`/invoices/${invoice.id}`} aria-label={`View invoice ${invoice.invoiceNumber}`}><Eye className="h-4 w-4" /></Link></Button></TooltipTrigger><TooltipContent>View Invoice</TooltipContent></Tooltip></div></TooltipProvider></TitanTableCell>;
       default: return null;
     }
@@ -1130,7 +1134,7 @@ export default function InvoicesListPage() {
         {/* Invoices Table */}
         <TitanTableContainer>
           <div ref={setTableViewport} role="region" aria-label="Invoice table" tabIndex={0} className="overflow-x-auto" style={{ scrollPaddingRight: actionsWidth }}>
-            <TitanTable scrollInParent style={{ width: tableWidth, tableLayout: "fixed" }}>
+            <TitanTable scrollInParent className="[--invoice-column-gutter:1rem]" style={{ width: tableWidth, tableLayout: "fixed" }}>
               <colgroup>
                 {dataColumns.map((column) => <col key={column.id} style={{ width: column.width ?? 120 }} />)}
                 {actionsColumn && <><col style={{ width: spareWidth }} /><col style={{ width: actionsWidth }} /></>}

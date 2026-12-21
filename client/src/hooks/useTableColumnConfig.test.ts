@@ -32,6 +32,14 @@ describe("table column configuration", () => {
     expect(merged.find((column) => column.id === "invoice")?.visible).toBe(true);
   });
 
+  test("restores a narrow manual width without reapplying an old saved minimum", () => {
+    const columns: ColumnConfig[] = [{ id: "order", label: "Order #", visible: true, order: 0, width: 130 }];
+    const [restored] = mergeTableColumnConfig(columns, [{ id: "order", width: 8, minWidth: 120 }]);
+
+    expect(restored.width).toBe(8);
+    expect(clampTableColumnWidth(columns[0], -10)).toBe(1);
+  });
+
   test("restores persisted widths while clamping invalid or out-of-range values", () => {
     const merged = mergeTableColumnConfig(defaults, [
       { id: "invoice", width: 40, order: 0 },
