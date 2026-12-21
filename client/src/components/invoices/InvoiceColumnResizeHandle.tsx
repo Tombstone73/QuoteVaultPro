@@ -4,11 +4,13 @@ type Props = {
   label: string;
   width: number;
   edge?: "left" | "right";
+  alwaysVisible?: boolean;
+  widthRange?: { min: number; max: number };
   onPreview: (width: number) => void;
   onCommit: (width: number) => void;
 };
 
-export function InvoiceColumnResizeHandle({ label, width, edge = "right", onPreview, onCommit }: Props) {
+export function InvoiceColumnResizeHandle({ label, width, edge = "right", alwaysVisible = false, widthRange, onPreview, onCommit }: Props) {
   const direction = edge === "left" ? -1 : 1;
   const cleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => () => cleanupRef.current?.(), []);
@@ -57,8 +59,13 @@ export function InvoiceColumnResizeHandle({ label, width, edge = "right", onPrev
       role="separator"
       aria-orientation="vertical"
       aria-label={`Resize ${label} column`}
+      aria-valuemin={widthRange?.min}
+      aria-valuemax={widthRange?.max}
+      aria-valuenow={widthRange ? width : undefined}
       tabIndex={0}
-      className={`absolute inset-y-0 z-20 cursor-col-resize touch-none border-transparent hover:border-primary focus-visible:border-primary focus-visible:outline-none ${edge === "left" ? "left-0 w-2.5 border-l" : "right-0 w-2 border-r"}`}
+      className={`absolute inset-y-0 z-20 cursor-col-resize touch-none hover:border-primary focus-visible:border-primary focus-visible:outline-none ${
+        edge === "left" ? "left-0 border-l" : "right-0 border-r"
+      } ${alwaysVisible ? "w-3 border-muted-foreground/45" : edge === "left" ? "w-2.5 border-transparent" : "w-2 border-transparent"}`}
       onPointerDown={startResize}
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
