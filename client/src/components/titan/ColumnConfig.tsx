@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { MIN_TABLE_COLUMN_WIDTH } from "@/hooks/useTableColumnConfig";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -35,12 +36,17 @@ export interface ColumnDefinition {
   minWidth?: number;
   maxWidth?: number;
   sortable?: boolean;
+  required?: boolean;
+  fixedOrder?: boolean;
+  fixedWidth?: boolean;
+  fixedName?: boolean;
   align?: "left" | "center" | "right";
 }
 
 export interface ColumnState {
   visible: boolean;
   width: number;
+  widthMode?: "auto" | "manual";
   displayName?: string; // Optional override for column header display text
 }
 
@@ -54,10 +60,14 @@ export interface ColumnSettings {
 
 interface ColumnConfigProps {
   columns: ColumnDefinition[];
-  storageKey: string;
+  storageKey?: string;
   settings: ColumnSettings;
   onSettingsChange: (settings: ColumnSettings) => void;
   footerActions?: React.ReactNode;
+  onAutoWidth?: (key: string) => void;
+  onReset?: () => void;
+  renderedWidths?: Record<string, number>;
+  testId?: string;
 }
 
 export function useColumnSettings(
@@ -78,7 +88,7 @@ export function useColumnSettings(
     return defaults;
   };
 
-  const [settings, setSettings] = useState<ColumnSettings>(() => {
+  const read = () => {
     try {
       const saved = localStorage.getItem(storageKey);
       if (saved) {
@@ -102,15 +112,25 @@ export function useColumnSettings(
       console.error("Failed to load column settings:", e);
     }
     return getDefaultSettings();
-  });
+  };
+  const [stored, setStored] = useState(() => ({ key: storageKey, settings: read() }));
+  const settings = stored.key === storageKey ? stored.settings : read();
+  const setSettings: React.Dispatch<React.SetStateAction<ColumnSettings>> = React.useCallback((action) => {
+    setStored(current => {
+      const existing = current.key === storageKey ? current.settings : read();
+      return { key: storageKey, settings: typeof action === "function" ? action(existing) : action };
+    });
+  }, [columns, storageKey]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(settings));
-    } catch (e) {
-      console.error("Failed to save column settings:", e);
+    if (stored.key !== storageKey) {
+      setStored({ key: storageKey, settings: read() });
+      return;
     }
-  }, [settings, storageKey]);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(stored.settings));
+    } catch {}
+  }, [stored, storageKey]);
 
   return [settings, setSettings];
 }
@@ -123,6 +143,7 @@ interface SortableColumnItemProps {
   onWidthChange: (key: string, width: number) => void;
   onDisplayNameChange: (key: string, displayName: string) => void;
   isActionsColumn: boolean;
+  onAutoWidth?: (key: string) => void;
 }
 
 function SortableColumnItem({
@@ -132,15 +153,22 @@ function SortableColumnItem({
   onWidthChange,
   onDisplayNameChange,
   isActionsColumn,
+  onAutoWidth,
 }: SortableColumnItemProps) {
+  const fixedOrder = col.fixedOrder ?? isActionsColumn;
+  const required = col.required ?? isActionsColumn;
+  const fixedWidth = col.fixedWidth ?? isActionsColumn;
+  const fixedName = col.fixedName ?? isActionsColumn;
+  const inputId = React.useId();
   const {
     attributes,
     listeners,
     setNodeRef,
+    setActivatorNodeRef,
     transform,
     transition,
     isDragging,
-  } = useSortable({ id: col.key, disabled: isActionsColumn });
+  } = useSortable({ id: col.key, disabled: fixedOrder });
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -155,74 +183,86 @@ function SortableColumnItem({
         "space-y-2 p-2 rounded-md border transition-all",
         isDragging && "opacity-50 border-titan-accent z-50",
         !isDragging && "border-transparent hover:border-border/50 hover:bg-muted/30",
-        isActionsColumn && "opacity-60 cursor-not-allowed"
+        fixedOrder && fixedWidth && fixedName && "opacity-60"
       )}
     >
       <div className="flex items-center gap-2">
-        <div
+        <button
+          type="button"
+          ref={setActivatorNodeRef}
+          disabled={fixedOrder}
           {...attributes}
           {...listeners}
+          aria-label={`Reorder ${col.label}`}
           className={cn(
             "shrink-0",
-            isActionsColumn ? "cursor-not-allowed" : "cursor-move"
+            fixedOrder ? "cursor-not-allowed" : "cursor-grab touch-none"
           )}
         >
-          <GripVertical className="h-4 w-4 text-muted-foreground" />
-        </div>
+          <GripVertical className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+        </button>
         <Checkbox
-          id={`col-${col.key}`}
+          id={`${inputId}-visible`}
           checked={colSettings.visible}
-          disabled={isActionsColumn}
+          disabled={required}
           onCheckedChange={(checked) =>
             onVisibilityChange(col.key, checked === true)
           }
           onClick={(e) => e.stopPropagation()}
         />
         <Label
-          htmlFor={`col-${col.key}`}
+          htmlFor={`${inputId}-visible`}
           className={cn(
             "text-sm font-medium flex-1",
-            !isActionsColumn && "cursor-pointer"
+            !required && "cursor-pointer"
           )}
           onClick={(e) => e.stopPropagation()}
         >
           {col.label}
-          {isActionsColumn && (
+          {required && (
             <span className="ml-2 text-xs text-muted-foreground">(always visible)</span>
           )}
         </Label>
       </div>
-      {colSettings.visible && !isActionsColumn && (
+      {colSettings.visible && (!fixedName || !fixedWidth) && (
         <div className="pl-9 space-y-3">
-          <div className="space-y-1">
-            <Label htmlFor={`col-displayname-${col.key}`} className="text-xs text-muted-foreground">
+          {!fixedName && <div className="space-y-1">
+            <Label htmlFor={`${inputId}-name`} className="text-xs text-muted-foreground">
               Display name
             </Label>
             <Input
-              id={`col-displayname-${col.key}`}
+              id={`${inputId}-name`}
               type="text"
               value={colSettings.displayName || ''}
               onChange={(e) => onDisplayNameChange(col.key, e.target.value)}
               placeholder={col.label}
+              aria-label={`${col.label} display name`}
               className="h-8 text-xs"
               onClick={(e) => e.stopPropagation()}
             />
-          </div>
-          <div className="space-y-1">
+          </div>}
+          {!fixedWidth && <div className="space-y-1">
             <div className="flex items-center justify-between text-xs text-muted-foreground">
               <span>Width</span>
-              <span>{colSettings.width}px</span>
+              <span>{colSettings.width}px{colSettings.widthMode === "auto" && " · Auto"}</span>
             </div>
-            <Slider
-              value={[colSettings.width]}
-              onValueChange={([value]) => onWidthChange(col.key, value)}
-              min={col.minWidth || 60}
-              max={col.maxWidth || 300}
-              step={10}
-              className="w-full"
-              onClick={(e) => e.stopPropagation()}
-            />
-          </div>
+            <div className="flex items-center gap-2">
+              <Slider
+                value={[colSettings.width]}
+                onValueChange={([value]) => onWidthChange(col.key, value)}
+                min={onAutoWidth ? col.minWidth ?? MIN_TABLE_COLUMN_WIDTH : col.minWidth ?? 60}
+                max={Math.max(colSettings.width, col.maxWidth ?? (onAutoWidth ? 600 : 300))}
+                step={onAutoWidth ? 1 : 10}
+                ariaLabel={`${col.label} width`}
+                className="w-full"
+                onClick={(e) => e.stopPropagation()}
+              />
+              {onAutoWidth && !isActionsColumn && (
+                <Button type="button" variant={colSettings.widthMode === "auto" ? "secondary" : "outline"} size="sm" className="h-7 px-2 text-xs"
+                  aria-label={`Auto size ${col.label}`} aria-pressed={colSettings.widthMode === "auto"} onClick={() => onAutoWidth(col.key)}>Auto</Button>
+              )}
+            </div>
+          </div>}
         </div>
       )}
     </div>
@@ -231,10 +271,13 @@ function SortableColumnItem({
 
 export function ColumnConfig({
   columns,
-  storageKey,
   settings,
   onSettingsChange,
   footerActions,
+  onAutoWidth,
+  onReset,
+  renderedWidths,
+  testId,
 }: ColumnConfigProps) {
   const [open, setOpen] = useState(false);
 
@@ -277,7 +320,7 @@ export function ColumnConfig({
   const handleWidthChange = (key: string, width: number) => {
     onSettingsChange({
       ...settings,
-      [key]: { ...getColumnState(key, columns.find(c => c.key === key)), width },
+      [key]: { ...getColumnState(key, columns.find(c => c.key === key)), width, widthMode: "manual" },
     });
   };
 
@@ -289,6 +332,7 @@ export function ColumnConfig({
   };
 
   const handleReset = () => {
+    if (onReset) return onReset();
     const defaults: ColumnSettings = {};
     columns.forEach((col) => {
       defaults[col.key] = {
@@ -308,8 +352,8 @@ export function ColumnConfig({
       return;
     }
 
-    // Don't allow reordering if dragging or dropping on Actions column
-    if (active.id === 'actions' || over.id === 'actions') {
+    const fixed = (column: ColumnDefinition) => column.fixedOrder ?? column.key === "actions";
+    if ([active.id, over.id].some(id => orderedColumns.some(column => column.key === id && fixed(column)))) {
       return;
     }
 
@@ -320,14 +364,11 @@ export function ColumnConfig({
       return;
     }
 
-    const newOrder = arrayMove(orderedColumns, oldIndex, newIndex);
-
-    // Ensure Actions column stays last
-    const actionsIndex = newOrder.findIndex(col => col.key === 'actions');
-    if (actionsIndex !== -1 && actionsIndex !== newOrder.length - 1) {
-      const [actionsCol] = newOrder.splice(actionsIndex, 1);
-      newOrder.push(actionsCol);
-    }
+    const movable = orderedColumns.filter(column => !fixed(column));
+    const from = movable.findIndex(column => column.key === active.id);
+    const to = movable.findIndex(column => column.key === over.id);
+    const reordered = arrayMove(movable, from, to);
+    const newOrder = orderedColumns.map(column => fixed(column) ? column : reordered.shift()!);
 
     onSettingsChange({
       ...settings,
@@ -341,15 +382,18 @@ export function ColumnConfig({
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Button
-          variant="ghost"
-          size="icon"
-          className="h-8 w-8"
+          type="button"
+          variant={onAutoWidth ? "outline" : "ghost"}
+          size={onAutoWidth ? "sm" : "icon"}
+          className={onAutoWidth ? "h-8 gap-1.5 px-2.5 text-xs" : "h-8 w-8"}
           title="Configure columns"
+          data-testid={testId}
         >
-          <Settings2 className="h-4 w-4" />
+          <Settings2 className="h-4 w-4" aria-hidden="true" />
+          {onAutoWidth && "Columns"}
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-80" align="end">
+      <PopoverContent className="w-80" align="end" aria-label="Column Settings">
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
@@ -371,7 +415,7 @@ export function ColumnConfig({
           </div>
 
           <div className="text-xs text-muted-foreground px-1">
-            Drag to reorder columns (Actions column always stays last)
+            Drag the grips to reorder columns.
           </div>
 
           <DndContext
@@ -392,11 +436,12 @@ export function ColumnConfig({
                     <SortableColumnItem
                       key={col.key}
                       col={col}
-                      colSettings={colSettings}
+                      colSettings={{ ...colSettings, width: renderedWidths?.[col.key] ?? colSettings.width }}
                       onVisibilityChange={handleVisibilityChange}
                       onWidthChange={handleWidthChange}
                       onDisplayNameChange={handleDisplayNameChange}
                       isActionsColumn={isActionsColumn}
+                      onAutoWidth={onAutoWidth}
                     />
                   );
                 })}

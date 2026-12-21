@@ -21,7 +21,11 @@ export function resolveOrdersColumnWidths(
   autoFit: boolean,
 ): Record<string, number> {
   const visible = columns.filter((column) => stateFor(settings, column).visible);
-  const dataColumns = visible.filter((column) => column.key !== "actions");
+  const dataColumns = visible.filter((column) => {
+    if (column.key === "actions") return false;
+    const state = stateFor(settings, column);
+    return !state.widthMode && state.width === (column.defaultWidth ?? 150);
+  });
   const actions = visible.find((column) => column.key === "actions");
   const normal = Object.fromEntries(visible.map((column) => [
     column.key,
@@ -30,10 +34,11 @@ export function resolveOrdersColumnWidths(
 
   if (!autoFit || !actions || viewportWidth <= 0) return normal;
 
-  const available = Math.max(0, viewportWidth - ORDERS_ACTIONS_WIDTH);
+  const fixed = visible.filter(column => !dataColumns.includes(column)).reduce((sum, column) => sum + normal[column.key], 0);
+  const available = Math.max(0, viewportWidth - fixed);
   const minimum = dataColumns.reduce((sum, column) => sum + (column.minWidth ?? 60), 0);
   const preferred = dataColumns.reduce((sum, column) => sum + stateFor(settings, column).width, 0);
-  const widthByKey: Record<string, number> = { actions: ORDERS_ACTIONS_WIDTH };
+  const widthByKey = { ...normal };
 
   if (available <= minimum) {
     for (const column of dataColumns) widthByKey[column.key] = column.minWidth ?? 60;

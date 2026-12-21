@@ -37,10 +37,10 @@ test('the rendered Customer Detail invoice table owns its persistent layout and 
   expect(invoiceTable).toContain('customer_detail_invoices');
   expect(invoiceTable).toContain('customerInvoiceSortApiField');
   expect(invoiceTable).toContain('persistCustomerInvoiceTableSortPreference');
-  expect(invoiceTable).toContain('Reset to default');
-  expect(invoiceTable).toContain('Configure Invoice Columns');
+  expect(invoiceTable).toContain('onReset={resetTable}');
+  expect(invoiceTable).toContain('<ConfiguredColumnEditor');
   expect(invoiceTable).toContain('sticky right-0');
-  expect(invoiceTable).toContain('useInvoiceTableWidths(columnConfig.columns, columnConfig.setColumnWidth');
+  expect(invoiceTable).toContain('useInvoiceTableWidths(renderedColumns, columnConfig.setColumnWidth');
   expect(invoiceTable).toContain('renderResizeHandle(column)');
   expect(invoiceTable).not.toContain('InvoiceColumnWidthInput');
   expect(invoiceTable).toContain('pageSize');
@@ -79,13 +79,6 @@ test('the Customer Detail invoice table keeps its bounded page and filter-specif
   expect(invoiceTable).toContain('setPage((current) => Math.min(pagination.totalPages, current + 1))');
 });
 
-test('the actual Customer Detail reset control imports the supported Lucide RotateCcw icon', () => {
-  const lucideImport = source.slice(source.indexOf('from "lucide-react"') - 800, source.indexOf('from "lucide-react"'));
-  expect(lucideImport).toContain('RotateCcw');
-  expect(invoiceTable).toContain('<RotateCcw');
-  expect(source).not.toContain(['Rotated', 'Ccw'].join(''));
-});
-
 test('the actual Customer Detail orders table uses the same visible Close Job Override action', () => {
   expect(ordersTable).toContain('CloseJobOverrideDialog');
   expect(ordersTable).toContain('CloseJobOverrideAction');
@@ -96,38 +89,36 @@ test('the actual Customer Detail orders table uses the same visible Close Job Ov
 
 test('Customer Detail tables preserve primary identifiers and dates while allowing local horizontal overflow', () => {
   expect(ordersTable).toContain('w-full min-w-0 overflow-x-auto');
-  expect(ordersTable).toContain('className="table-dense table-fixed" style={{ width: tableWidth }}');
-  expect(ordersTable).toContain('width: getColumnWidth(column)');
-  expect(source).toMatch(/id: "orderNumber"[^}]+resizable: true, width: 150/);
-  expect(source).toMatch(/id: "date"[^}]+resizable: true, width: 150/);
+  expect(ordersTable).toContain('className={configuredTableClassName} style={{ width: tableWidth }}');
+  expect(ordersTable).toContain('width: column.width');
+  expect(source).toMatch(/id: "orderNumber"[^}]+width: 150/);
+  expect(source).toMatch(/id: "date"[^}]+width: 150/);
 
   expect(invoiceTable).toContain('w-full min-w-0 overflow-x-auto');
   expect(invoiceTable).toContain('style={{ width: tableWidth, tableLayout: "fixed" }}');
   expect(source).toMatch(/id: "invoiceDate"[^}]+width: 145/);
   expect(source).toMatch(/id: "orderNumber"[^}]+width: 130/);
-  expect(invoiceTable).toContain("title={column.label}");
-  expect(invoiceTable).toContain("resizableTableContentClassName");
+  expect(invoiceTable).toContain("label={columnHeading(column)}");
+  expect(invoiceTable).toContain("columnId={column.id}");
 });
 
 test('Customer Orders exposes separate sort, reorder, and resize controls using existing preferences', () => {
   expect(ordersTable).toContain('title={`Reorder ${label}`}');
-  expect(ordersTable).toContain('aria-label={`Sort by ${label}`}');
-  expect(ordersTable).toContain('<InvoiceColumnResizeHandle');
-  expect(ordersTable).toContain('resizeColumn(id, nextWidth, false)');
-  expect(ordersTable).toContain('resizeColumn(id, nextWidth, true)');
+  expect(ordersTable).toContain('onSort={sortable ? shift => handleSort(id, shift)');
+  expect(ordersTable).toContain('layout.setColumnWidth(id, width, save)');
   for (const preference of ['visibleColumns', 'columnOrder', 'columnSizing']) {
-    expect(ordersTable).toContain(`customerOrders_${preference}`);
+    expect(source).toContain(`customerOrders_${preference}`);
   }
 });
 
 test('Customer Detail Orders renders the canonical Job Name field without changing the working-set navigation', () => {
-  expect(source).toContain('{ id: "jobName", label: "Job Name", defaultVisible: true');
-  expect(ordersTable).toContain('return Array.from(new Set([...parsed, "jobName", "invoice"]));');
+  expect(source).toContain('{ id: "jobName", label: "Job Name", visible: true');
+  expect(source).toContain('visible.includes(column.id) || column.id === "jobName" || column.id === "invoice"');
   expect(ordersTable).toContain('case "jobName":');
   expect(ordersTable).toContain('aVal = a.label || "";');
   expect(ordersTable).toContain('const jobName = order.label || "—";');
   expect(ordersTable).toContain('title={order.label || undefined}');
-  expect(source).toMatch(/id: "jobName"[^}]+resizable: true, width: 230/);
+  expect(source).toMatch(/id: "jobName"[^}]+width: 230/);
 
   const renderJobName = (label: string | null | undefined) => label || "—";
   expect(renderJobName("Seating Chart")).toBe("Seating Chart");

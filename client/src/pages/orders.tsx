@@ -1,3 +1,5 @@
+import { ConfiguredColumnHead, configuredTableClassName, useColumnAutoWidths } from "@/components/titan/ConfiguredTableColumns";
+import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
 import { useState, useMemo, useEffect, useRef, Fragment } from "react";
 import { OrderPaymentBadge } from '@/components/orders/OrderPaymentBadge';
 import { Link, useLocation, useNavigate } from "react-router-dom";
@@ -6,11 +8,11 @@ import { PrintTicketButton } from "@/components/production/PrintTicketButton";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableHeader, TableRow } from "@/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Plus, Search, Calendar, DollarSign, Package, Check, X, Eye, ChevronUp, ChevronDown, Copy, Edit, Printer, Loader2, Download, RotateCcw, Ban } from "lucide-react";
+import { Plus, Search, Calendar, DollarSign, Package, Check, X, Eye, ChevronDown, Copy, Edit, Printer, Loader2, Download, RotateCcw, Ban } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
 import { useOrders, useOrderListPreviews, type OrderRow, type OrdersFilterParams, type OrdersListResponse, openOrderCountQueryKey, orderDetailQueryKey, orderTimelineQueryKey } from "@/hooks/useOrders";
@@ -288,6 +290,22 @@ export default function Orders() {
   const [tableViewportWidth, setTableViewportWidth] = useState(0);
   const [persistentScroll, setPersistentScroll] = useState({ visible: false, width: 0, left: 0, scrollWidth: 0 });
   const autoFit = columnSettings._autoFit === true;
+  const [widthPreview, setWidthPreview] = useState<{ key: string; width: number } | null>(null);
+  const measuredWidths = useColumnAutoWidths(tableElementRef, ORDER_COLUMNS.filter(column => {
+    const state = columnSettings[column.key] as ColumnState | undefined;
+    return state?.visible && state.widthMode === "auto";
+  }).map(column => column.key));
+  const setWidthMode = (key: string, mode: "auto" | "manual", width?: number) => {
+    setColumnSettings(current => ({
+      ...current,
+      [key]: { ...current[key] as ColumnState, ...(width === undefined ? {} : { width }), widthMode: mode },
+    }));
+  };
+  const resizeColumn = (key: string, requestedWidth: number, save: boolean) => {
+    const width = Math.max(1, Math.round(requestedWidth));
+    setWidthPreview(save ? null : { key, width });
+    if (save) setWidthMode(key, "manual", width);
+  };
 
   useEffect(() => {
     const viewport = tableViewportRef.current;
@@ -386,10 +404,21 @@ export default function Orders() {
 
   // Computed ordered columns (ensures Actions column always last)
   const orderedColumns = useMemo(() => getColumnOrder(ORDER_COLUMNS, columnSettings), [columnSettings]);
-  const resolvedColumnWidths = useMemo(
-    () => resolveOrdersColumnWidths(orderedColumns, columnSettings, tableViewportWidth, autoFit),
-    [autoFit, columnSettings, orderedColumns, tableViewportWidth],
-  );
+  const resolvedColumnWidths = useMemo(() => {
+    const effective = { ...columnSettings };
+    for (const column of orderedColumns) {
+      const state = effective[column.key] as ColumnState | undefined;
+      if (state?.widthMode === "auto") {
+        effective[column.key] = { ...state, width: measuredWidths[column.key] ?? column.defaultWidth ?? 150 };
+      }
+    }
+    if (widthPreview) {
+      effective[widthPreview.key] = { ...effective[widthPreview.key] as ColumnState, width: widthPreview.width, widthMode: "manual" };
+    }
+    return resolveOrdersColumnWidths(orderedColumns, effective, tableViewportWidth, autoFit);
+  }, [orderedColumns, columnSettings, measuredWidths, widthPreview, tableViewportWidth, autoFit]);
+  const dataWidth = Object.values(resolvedColumnWidths).reduce((sum, width) => sum + width, 0);
+  const spacerWidth = Math.max(0, tableViewportWidth - dataWidth);
 
   useEffect(() => {
     const tableScroll = tableScrollRef.current;
@@ -547,13 +576,6 @@ export default function Orders() {
       setSortKey(DEFAULT_ORDERS_LIST_PREFERENCES.sortKey);
       setSortDirection(DEFAULT_ORDERS_LIST_PREFERENCES.sortDirection);
     }
-  };
-
-  const SortIcon = ({ columnKey }: { columnKey: SortKey }) => {
-    if (sortKey !== columnKey) return null;
-    return sortDirection === "asc" 
-      ? <ChevronUp className="inline w-4 h-4 ml-1" />
-      : <ChevronDown className="inline w-4 h-4 ml-1" />;
   };
 
   // List-Label mutation (updates order_list_notes table)
@@ -823,7 +845,7 @@ export default function Orders() {
         title="Click to edit list note"
         data-stop-row-nav="true"
       >
-        {row.listLabel || <span className="text-muted-foreground italic text-xs">Add note...</span>}
+        {row.listLabel || <span data-column-placeholder className="text-muted-foreground italic text-xs">Add note...</span>}
       </div>
     );
   };
@@ -1038,17 +1060,9 @@ export default function Orders() {
   };
 
   // Helper functions
-  const getColStyle = (key: string) => {
-    const raw = columnSettings[key];
-    const settings: ColumnState | undefined =
-      raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as ColumnState) : undefined;
-    if (!settings?.visible) return { display: "none" as const };
-    return { width: settings.width, minWidth: settings.width };
-  };
-
   const isVisible = (key: string) => isColumnVisible(columnSettings, key);
 
-  const visibleColumnCount = orderedColumns.filter((col) => isVisible(col.key)).length;
+  const visibleColumnCount = orderedColumns.filter((col) => isVisible(col.key)).length + 1;
 
   // Format helpers
   const formatDate = (date: string | Date) => format(new Date(date), "MMM d, yyyy");
@@ -1305,7 +1319,9 @@ export default function Orders() {
           className="mt-0"
           headerActions={
             <ColumnConfig
-              columns={ORDER_COLUMNS}
+              columns={ORDER_COLUMNS.map(column => column.key === "actions" ? column : { ...column, minWidth: undefined, maxWidth: undefined })}
+              renderedWidths={resolvedColumnWidths}
+              onAutoWidth={key => setWidthMode(key, "auto")}
               storageKey={storageKey}
               settings={columnSettings}
               onSettingsChange={setColumnSettings}
@@ -1314,27 +1330,26 @@ export default function Orders() {
           noPadding
         >
           <div ref={tableViewportRef} className="min-w-0">
-            <Table ref={tableElementRef} scrollContainerRef={tableScrollRef} className="table-dense table-fixed" style={{ minWidth: autoFit ? undefined : `${orderedColumns.filter((col) => isVisible(col.key)).reduce((sum, col) => sum + (resolvedColumnWidths[col.key] ?? 0), 0)}px` }}>
+            <Table ref={tableElementRef} scrollContainerRef={tableScrollRef} className={configuredTableClassName} style={{ width: dataWidth + spacerWidth }}>
+              <colgroup>{orderedColumns.filter(col => isVisible(col.key)).map(col => (
+                col.key === "actions" ? <Fragment key={col.key}><col style={{ width: spacerWidth }} /><col style={{ width: resolvedColumnWidths[col.key] }} /></Fragment>
+                  : <col key={col.key} style={{ width: resolvedColumnWidths[col.key] }} />
+              ))}</colgroup>
               <TableHeader>
                 <TableRow>
                   {orderedColumns.map((col) => {
                     if (!isVisible(col.key)) return null;
                     
-                    const isSortable = col.sortable !== false;
-                    const isRightAligned = col.align === "right";
-                    const displayName = getColumnDisplayName(columnSettings, col.key, col.label);
-                    
-                    return (
-                      <TableHead
-                        key={col.key}
-                        className={`${isSortable ? "cursor-pointer hover:bg-muted/50 select-none" : ""} ${isRightAligned ? "text-right" : ""} ${col.key === "actions" ? "sticky right-0 z-20 bg-background shadow-[-8px_0_8px_-8px_rgba(15,23,42,0.35)]" : ""}`}
-                        style={{ ...getColStyle(col.key), width: resolvedColumnWidths[col.key], minWidth: resolvedColumnWidths[col.key] }}
-                        onClick={isSortable ? () => handleSort(col.key as SortKey) : undefined}
-                      >
-                        {displayName}
-                        {isSortable && <SortIcon columnKey={col.key as SortKey} />}
-                      </TableHead>
-                    );
+                    const isAction = col.key === "actions";
+                    const isSortable = !isAction && col.sortable !== false;
+                    return <Fragment key={col.key}>{isAction && <th aria-hidden="true" />}
+                      <ConfiguredColumnHead label={getColumnDisplayName(columnSettings, col.key, col.label)} align={col.align}
+                        sort={sortKey === col.key ? sortDirection : "none"}
+                        onSort={isSortable ? () => handleSort(col.key as SortKey) : undefined}
+                        width={resolvedColumnWidths[col.key]}
+                        resize={isAction ? undefined : (width, save) => resizeColumn(col.key, width, save)}
+                        className={isAction ? "sticky right-0 z-20 bg-background" : undefined} />
+                    </Fragment>;
                   })}
                 </TableRow>
               </TableHeader>
@@ -1385,16 +1400,17 @@ export default function Orders() {
                     >
                       {orderedColumns.map((col) => {
                         if (!isVisible(col.key)) return null;
+                        const isAction = col.key === "actions";
                         return (
-                          <TableCell 
-                            key={col.key}
-                            style={{ ...getColStyle(col.key), width: resolvedColumnWidths[col.key], minWidth: resolvedColumnWidths[col.key] }}
-                            className={`${col.align === "right" ? "text-right" : ""} ${col.key === "actions" ? "sticky right-0 z-10 bg-background px-1 shadow-[-8px_0_8px_-8px_rgba(15,23,42,0.25)]" : ""}`}
-                            data-stop-row-nav={col.key === "status" ? "true" : undefined}
-                            data-testid={col.key === "status" ? `order-status-cell-${order.id}` : undefined}
-                          >
-                            {renderCell(order, col.key)}
-                          </TableCell>
+                          <Fragment key={col.key}>
+                            {isAction && <td aria-hidden="true" />}
+                            <ResizableTableCell columnId={col.key}
+                              className={`${col.align === "right" ? "text-right" : ""} ${isAction ? "sticky right-0 z-10 bg-background [--resizable-table-gutter:0.25rem]" : ""}`}
+                              data-stop-row-nav={col.key === "status" ? "true" : undefined}
+                              data-testid={col.key === "status" ? `order-status-cell-${order.id}` : undefined}>
+                              {renderCell(order, col.key)}
+                            </ResizableTableCell>
+                          </Fragment>
                         );
                       })}
                     </TableRow>

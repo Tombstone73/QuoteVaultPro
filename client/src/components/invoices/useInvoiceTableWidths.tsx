@@ -15,6 +15,7 @@ export function useInvoiceTableWidths(
     if (!viewport) return;
     const measure = () => setViewportWidth(viewport.clientWidth);
     measure();
+    if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
     observer.observe(viewport);
     return () => observer.disconnect();
@@ -53,13 +54,13 @@ export function useInvoiceTableWidths(
     };
     return (
       <InvoiceColumnResizeHandle
-        label={column.label}
+        label={column.displayName?.trim() || column.label}
         width={width}
         edge={isActions ? "left" : "right"}
         alwaysVisible
         widthRange={{
           min: Math.min(width, column.minWidth ?? MIN_TABLE_COLUMN_WIDTH),
-          max: Math.min(column.maxWidth ?? 600, isActions ? actionsWidthLimit : Infinity),
+          max: Math.min(column.maxWidth ?? Math.max(600, width), isActions ? actionsWidthLimit : Infinity),
         }}
         onPreview={(nextWidth) => resize(nextWidth, false)}
         onCommit={(nextWidth) => resize(nextWidth, true)}

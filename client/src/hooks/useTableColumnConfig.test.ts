@@ -7,6 +7,19 @@ const defaults: ColumnConfig[] = [
 ];
 
 describe("table column configuration", () => {
+  test("keeps the legacy array order, names, and widths while treating an empty width as the default", () => {
+    const cols: ColumnConfig[] = [
+      { id: "first", label: "First Name", order: 0, visible: true, width: 130, maxWidth: null },
+      { id: "last", label: "Last Name", order: 1, visible: true, width: 140 },
+    ];
+    const saved = [
+      { id: "last", label: "Surname", visible: true, width: 0 },
+      { id: "first", label: "First Name", visible: true, width: 720, widthMode: "manual" },
+    ];
+    expect(mergeTableColumnConfig(cols, saved).map(c => [c.id, c.displayName, c.width, c.widthMode]))
+      .toEqual([["last", "Surname", 140, undefined], ["first", undefined, 720, "manual"]]);
+  });
+
   test("keeps required columns visible, ignores removed columns, and appends future columns", () => {
     const merged = mergeTableColumnConfig(defaults, [
       { id: "total", visible: false, order: 0 },
