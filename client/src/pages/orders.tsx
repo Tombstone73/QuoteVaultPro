@@ -1068,53 +1068,111 @@ export default function Orders() {
   const formatDate = (date: string | Date) => format(new Date(date), "MMM d, yyyy");
   const formatCurrency = (amount: string | number) => `$${parseFloat(String(amount) || "0").toFixed(2)}`;
 
+  const compactSwitchClassName = "h-4 w-7 [&>span]:size-3 [&>span[data-state=checked]]:translate-x-3";
+
   return (
     <Page maxWidth="full" className="py-3">
       <h1 className="sr-only">Orders</h1>
       <ContentLayout className="space-y-2">
-        <div role="group" aria-label="Orders controls" className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <BackNavControls onBack={onSmartBack} />
-            <Tabs className="min-w-0" value={isDashboardDueDrilldown ? "all" : stateFilter} onValueChange={(value) => setStateFilter(value as OrderState | "all")}>
-              <TabsList aria-label="Order states" className="flex h-auto flex-wrap justify-start">
-                <TabsTrigger value="open">
-                  Open
-                  {!isDashboardDueDrilldown && stateFilter === "open" && (
-                    <Badge variant="secondary" className="ml-2">
-                      {canonicalOpenCount}
-                    </Badge>
-                  )}
-                </TabsTrigger>
-                <TabsTrigger value="production_complete">
-                  Prod Complete
-                </TabsTrigger>
-                <TabsTrigger value="closed">
-                  Closed
-                </TabsTrigger>
-                <TabsTrigger value="canceled">
-                  Canceled
-                </TabsTrigger>
-                <TabsTrigger value="all">
-                  All States
-                </TabsTrigger>
-              </TabsList>
-            </Tabs>
-          </div>
-          <div className="ml-auto flex shrink-0 items-center gap-2">
-            <ColumnConfig
-              columns={ORDER_COLUMNS.map(column => column.key === "actions" ? column : { ...column, minWidth: undefined, maxWidth: undefined })}
-              renderedWidths={resolvedColumnWidths}
-              onAutoWidth={key => setWidthMode(key, "auto")}
-              storageKey={storageKey}
-              settings={columnSettings}
-              onSettingsChange={setColumnSettings}
-            />
-            <Button asChild size="sm" className="h-8">
-              <Link to={ROUTES.orders.new}>
-                <Plus className="size-4" aria-hidden="true" />
-                New Order
-              </Link>
-            </Button>
+        <div className="[container-type:inline-size]">
+          <div role="group" aria-label="Orders controls" className="flex flex-wrap items-center gap-x-2 gap-y-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <BackNavControls onBack={onSmartBack} />
+              <Tabs className="min-w-0" value={isDashboardDueDrilldown ? "all" : stateFilter} onValueChange={(value) => setStateFilter(value as OrderState | "all")}>
+                <TabsList aria-label="Order states" className="flex h-auto flex-wrap justify-start [&>[role=tab]]:px-1.5 [&>[role=tab]]:text-xs">
+                  <TabsTrigger value="open">
+                    Open
+                    {!isDashboardDueDrilldown && stateFilter === "open" && (
+                      <Badge variant="secondary" className="ml-2">
+                        {canonicalOpenCount}
+                      </Badge>
+                    )}
+                  </TabsTrigger>
+                  <TabsTrigger value="production_complete">
+                    Prod Complete
+                  </TabsTrigger>
+                  <TabsTrigger value="closed">
+                    Closed
+                  </TabsTrigger>
+                  <TabsTrigger value="canceled">
+                    Canceled
+                  </TabsTrigger>
+                  <TabsTrigger value="all">
+                    All States
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+            </div>
+            <div role="group" aria-label="Order list preferences" className="order-last flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-2 whitespace-nowrap [@container_(min-width:69rem)]:order-none [@container_(min-width:69rem)]:w-auto">
+              <div className="flex items-center gap-1" title="Fit Orders columns to the available workspace width.">
+                <Switch
+                  id="orders-auto-fit"
+                  checked={autoFit}
+                  onCheckedChange={(checked) => setColumnSettings((current) => ({ ...current, _autoFit: checked === true }))}
+                  className={compactSwitchClassName}
+                />
+                <Label htmlFor="orders-auto-fit" className="cursor-pointer text-xs text-muted-foreground">Auto Fit</Label>
+              </div>
+              <div
+                className="flex items-center gap-1"
+                title="Remember this sort when returning to Orders."
+              >
+                <Switch
+                  id="orders-sticky-sorting"
+                  checked={stickySorting}
+                  onCheckedChange={(checked) => handleStickySortingChange(checked === true)}
+                  className={compactSwitchClassName}
+                />
+                <Label htmlFor="orders-sticky-sorting" className="cursor-pointer text-xs text-muted-foreground">
+                  Sticky sorting
+                </Label>
+              </div>
+              <div className="flex items-center gap-1">
+                <Switch
+                  id="orders-include-thumbnails"
+                  checked={includeThumbnails}
+                  onCheckedChange={(checked) => setIncludeThumbnails(checked === true)}
+                  className={compactSwitchClassName}
+                />
+                <Label htmlFor="orders-include-thumbnails" className="cursor-pointer text-xs text-muted-foreground">
+                  Thumbnails
+                </Label>
+              </div>
+              <div className="flex items-center gap-1">
+                <Label htmlFor="orders-rows-per-page" className="text-xs text-muted-foreground">Rows per page</Label>
+                <Select value={String(pageSize)} onValueChange={(value) => {
+                  const nextPageSize = ORDER_PAGE_SIZES.find((candidate) => String(candidate) === value);
+                  if (nextPageSize !== undefined) setPageSize(nextPageSize);
+                }}>
+                  <SelectTrigger id="orders-rows-per-page" className="h-8 w-14 px-1.5 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="10">10</SelectItem>
+                    <SelectItem value="25">25</SelectItem>
+                    <SelectItem value="50">50</SelectItem>
+                    <SelectItem value="100">100</SelectItem>
+                    <SelectItem value="200">200</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            <div className="ml-auto flex shrink-0 items-center gap-2">
+              <ColumnConfig
+                columns={ORDER_COLUMNS.map(column => column.key === "actions" ? column : { ...column, minWidth: undefined, maxWidth: undefined })}
+                renderedWidths={resolvedColumnWidths}
+                onAutoWidth={key => setWidthMode(key, "auto")}
+                storageKey={storageKey}
+                settings={columnSettings}
+                onSettingsChange={setColumnSettings}
+              />
+              <Button asChild size="sm" className="h-8 gap-1.5 px-2 text-xs">
+                <Link to={ROUTES.orders.new}>
+                  <Plus className="size-4" aria-hidden="true" />
+                  New Order
+                </Link>
+              </Button>
+            </div>
           </div>
         </div>
 
@@ -1255,67 +1313,7 @@ export default function Orders() {
               {actionNeededCount}
             </span>
           </button>
-          <div className="flex min-w-0 flex-wrap items-center gap-3 whitespace-nowrap">
-            <div className="flex items-center gap-2 rounded-md border border-border bg-background/40 px-3 py-2" title="Fit Orders columns to the available workspace width.">
-              <Switch
-                id="orders-auto-fit"
-                checked={autoFit}
-                onCheckedChange={(checked) => setColumnSettings((current) => ({ ...current, _autoFit: checked === true }))}
-                aria-label="Toggle Orders auto fit"
-              />
-              <Label htmlFor="orders-auto-fit" className="cursor-pointer text-sm text-foreground">Auto Fit</Label>
-              <Badge variant={autoFit ? "default" : "secondary"} className="pointer-events-none text-[10px] uppercase tracking-wide">{autoFit ? "On" : "Off"}</Badge>
-            </div>
-            <div
-              className="flex items-center gap-2 rounded-md border border-border bg-background/40 px-3 py-2"
-              title="Remember this sort when returning to Orders."
-            >
-              <Switch
-                id="orders-sticky-sorting"
-                checked={stickySorting}
-                onCheckedChange={(checked) => handleStickySortingChange(checked === true)}
-                aria-label="Toggle sticky sorting"
-              />
-              <Label htmlFor="orders-sticky-sorting" className="cursor-pointer text-sm text-foreground">
-                Sticky sorting
-              </Label>
-              <Badge variant={stickySorting ? "default" : "secondary"} className="pointer-events-none text-[10px] uppercase tracking-wide">
-                {stickySorting ? "On" : "Off"}
-              </Badge>
-            </div>
-            <div className="flex items-center gap-2 rounded-md border border-border bg-background/40 px-3 py-2">
-              <Switch
-                id="orders-include-thumbnails"
-                checked={includeThumbnails}
-                onCheckedChange={(checked) => setIncludeThumbnails(checked === true)}
-                aria-label="Toggle order thumbnails"
-              />
-              <Label htmlFor="orders-include-thumbnails" className="cursor-pointer text-sm text-foreground">
-                Thumbnails
-              </Label>
-              <Badge variant={includeThumbnails ? "default" : "secondary"} className="pointer-events-none text-[10px] uppercase tracking-wide">
-                {includeThumbnails ? "On" : "Off"}
-              </Badge>
-            </div>
-            <div className="flex items-center gap-2">
-              <Label className="text-sm text-muted-foreground">Rows per page</Label>
-              <Select value={String(pageSize)} onValueChange={(value) => {
-                const nextPageSize = ORDER_PAGE_SIZES.find((candidate) => String(candidate) === value);
-                if (nextPageSize !== undefined) setPageSize(nextPageSize);
-              }}>
-                <SelectTrigger className="w-[100px] h-9">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="10">10</SelectItem>
-                  <SelectItem value="25">25</SelectItem>
-                  <SelectItem value="50">50</SelectItem>
-                  <SelectItem value="100">100</SelectItem>
-                  <SelectItem value="200">200</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
+
         </div>
 
         {/* Orders Table */}
