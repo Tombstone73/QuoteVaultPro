@@ -273,7 +273,7 @@ describe("Invoices List payment entry point", () => {
 
   it("uses the canonical accounting-approval mutation for a compact inline approval control", () => {
     expect(invoicesPageSource).toContain('id: "approval", label: "Approval"');
-    expect(invoicesPageSource).toContain('case "approval": return <TitanTableCell');
+    expect(invoicesPageSource).toContain('case "approval": return <InvoiceDataCell');
     expect(invoicesPageSource).toContain("const handleApproveInvoice = async (invoice: InvoiceListItem)");
     expect(invoicesPageSource).toContain("await approveInvoices.mutateAsync([invoice.id])");
     expect(invoicesPageSource).toContain("if (approveInvoices.isPending) return");

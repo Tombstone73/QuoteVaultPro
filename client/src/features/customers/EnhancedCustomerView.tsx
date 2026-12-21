@@ -98,6 +98,7 @@ import { useOrders, type Order } from "@/hooks/useOrders";
 import { useApproveInvoicesForAccounting, useInvoicesPage, type InvoiceListItem } from "@/hooks/useInvoices";
 import { useTableColumnConfig, type ColumnConfig } from "@/hooks/useTableColumnConfig";
 import { useInvoiceTableWidths } from "@/components/invoices/useInvoiceTableWidths";
+import { InvoiceDataCell, invoiceColumnContentClassName } from "@/components/invoices/InvoiceDataCell";
 import {
   CUSTOMER_INVOICE_SORT_FIELDS,
   DEFAULT_CUSTOMER_INVOICE_TABLE_SORT,
@@ -2660,18 +2661,18 @@ function QuotesTable({
 const CUSTOMER_INVOICE_PAYMENT_COLUMN_WIDTH = 48;
 
 const CUSTOMER_INVOICE_COLUMNS: ColumnConfig[] = [
-  { id: "invoiceNumber", label: "Invoice #", visible: true, order: 0, locked: true, width: 140, minWidth: 132 },
-  { id: "jobOrder", label: "Job / Order", visible: true, order: 1, width: 220, minWidth: 140 },
-  { id: "poNumber", label: "PO #", visible: true, order: 2, width: 130, minWidth: 90 },
-  { id: "orderNumber", label: "Order #", visible: true, order: 3, width: 130, minWidth: 120 },
-  { id: "invoiceDate", label: "Invoice Date", visible: true, order: 4, width: 145, minWidth: 132 },
-  { id: "lastSent", label: "Last Sent", visible: true, order: 5, width: 145, minWidth: 110 },
-  { id: "dueDate", label: "Due Date", visible: true, order: 6, width: 135, minWidth: 110 },
-  { id: "approval", label: "Approval", visible: true, order: 7, width: 130, minWidth: 115 },
-  { id: "jobStatus", label: "Job Status", visible: true, order: 8, width: 150, minWidth: 120 },
-  { id: "total", label: "Total", visible: true, order: 9, width: 120, minWidth: 90 },
-  { id: "balance", label: "Balance", visible: true, order: 10, width: 130, minWidth: 100 },
-  { id: "invoiceStatus", label: "Invoice Status", visible: true, order: 11, width: 150, minWidth: 110 },
+  { id: "invoiceNumber", label: "Invoice #", visible: true, order: 0, locked: true, width: 140 },
+  { id: "jobOrder", label: "Job / Order", visible: true, order: 1, width: 220 },
+  { id: "poNumber", label: "PO #", visible: true, order: 2, width: 130 },
+  { id: "orderNumber", label: "Order #", visible: true, order: 3, width: 130 },
+  { id: "invoiceDate", label: "Invoice Date", visible: true, order: 4, width: 145 },
+  { id: "lastSent", label: "Last Sent", visible: true, order: 5, width: 145 },
+  { id: "dueDate", label: "Due Date", visible: true, order: 6, width: 135 },
+  { id: "approval", label: "Approval", visible: true, order: 7, width: 130 },
+  { id: "jobStatus", label: "Job Status", visible: true, order: 8, width: 150 },
+  { id: "total", label: "Total", visible: true, order: 9, width: 120 },
+  { id: "balance", label: "Balance", visible: true, order: 10, width: 130 },
+  { id: "invoiceStatus", label: "Invoice Status", visible: true, order: 11, width: 150 },
   { id: "actions", label: "Actions", visible: true, order: 12, locked: true, width: 270, minWidth: 200, maxWidth: 500 },
 ];
 
@@ -2876,29 +2877,34 @@ export function InvoicesTable({
                 <th
                   key={column.id}
                   className={cn(
-                    "whitespace-nowrap px-3 py-3 text-titan-xs font-semibold uppercase tracking-wider text-titan-text-muted",
+                    "whitespace-nowrap py-3 text-titan-xs font-semibold uppercase tracking-wider text-titan-text-muted",
                     alignRight ? "text-right" : "text-left",
-                    isActions ? "sticky right-0 z-10 bg-titan-bg-card-elevated" : "relative z-0",
+                    isActions ? "sticky right-0 z-10 bg-titan-bg-card-elevated px-3" : "relative z-0 px-0",
                   )}
+                  title={column.label}
                   aria-sort={sortable ? active ? (sortPreference.sortDir === "asc" ? "ascending" : "descending") : "none" : undefined}
                 >
-                  {sortable ? (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className={cn(
-                        "h-auto w-full gap-1 px-0 py-0 text-titan-xs font-semibold uppercase tracking-wider text-titan-text-muted hover:text-titan-text-primary",
-                        alignRight ? "justify-end" : "justify-start",
-                      )}
-                      onClick={() => updateSort(column.id as CustomerInvoiceSortField)}
-                      aria-label={`Sort by ${column.label}`}
-                    >
-                      <span className="truncate">{column.label}</span>
-                      {active
-                        ? (sortPreference.sortDir === "asc" ? <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" /> : <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />)
-                        : <ArrowUpDown className="h-3.5 w-3.5 opacity-50" aria-hidden="true" />}
-                    </Button>
-                  ) : <span className="block truncate">{column.label}</span>}
+                  {isActions ? column.label : (
+                    <div className={invoiceColumnContentClassName}>
+                      {sortable ? (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className={cn(
+                            "h-auto w-full gap-1 px-0 py-0 text-titan-xs font-semibold uppercase tracking-wider text-titan-text-muted hover:text-titan-text-primary",
+                            alignRight ? "justify-end" : "justify-start",
+                          )}
+                          onClick={() => updateSort(column.id as CustomerInvoiceSortField)}
+                          aria-label={`Sort by ${column.label}`}
+                        >
+                          <span className="truncate">{column.label}</span>
+                          {active
+                            ? (sortPreference.sortDir === "asc" ? <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" /> : <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />)
+                            : <ArrowUpDown className="h-3.5 w-3.5 opacity-50" aria-hidden="true" />}
+                        </Button>
+                      ) : <span className="block truncate">{column.label}</span>}
+                    </div>
+                  )}
                   {renderResizeHandle(column)}
                 </th>
               );
@@ -2919,25 +2925,25 @@ export function InvoicesTable({
                 switch (column.id) {
                   case "invoiceNumber": {
                     const number = resolveDocumentDisplayNumber({ displayNumber: inv.displayNumber, numberCore: inv.numberCore, legacyNumber: inv.invoiceNumber }) || inv.invoiceNumber;
-                    return <td key={column.id} className="whitespace-nowrap px-3 py-3">
+                    return <InvoiceDataCell key={column.id}>
                       <WorkspaceLink to={invoiceDetailPath(inv)} className="text-titan-sm font-medium text-titan-accent hover:underline"
                         onClick={event => event.stopPropagation()} title={`Open invoice ${number}`}>{number}</WorkspaceLink>
                       {inv.isHistorical && inv.qbDocNumber && inv.qbDocNumber !== String(number) && (
                         <div className="text-xs text-titan-text-secondary">QuickBooks {inv.qbDocNumber}</div>
                       )}
-                    </td>;
+                    </InvoiceDataCell>;
                   }
-                  case "jobOrder": { const jobOrder = inv.jobName || inv.orderName || inv.orderNumber || "—"; return <td key={column.id} className="px-3 py-3 text-titan-sm text-titan-text-secondary"><span className="block truncate" title={jobOrder}>{jobOrder}</span></td>; }
-                  case "poNumber": return <td key={column.id} className="px-3 py-3 text-titan-sm text-titan-text-secondary"><span className="block truncate" title={inv.purchaseOrderNumber || undefined}>{inv.purchaseOrderNumber || "—"}</span></td>;
-                  case "orderNumber": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{inv.orderNumber || "—"}</td>;
-                  case "invoiceDate": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{formatInvoiceDocumentDate(inv as unknown as Record<string, unknown>, formatDate)}</td>;
-                  case "lastSent": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{inv.lastSentAt ? formatDate(inv.lastSentAt) : "Not sent"}</td>;
-                  case "dueDate": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{formatInvoiceDueDate(inv as unknown as Record<string, unknown>, formatDate)}</td>;
-                  case "approval": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{approvalLabel(inv)}</td>;
-                  case "jobStatus": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{getOrderJobStatus(inv)}</td>;
-                  case "total": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-right text-titan-sm font-medium text-titan-text-primary">{formatCurrency(inv.displayTotal || inv.total)}</td>;
-                  case "balance": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-right text-titan-sm font-medium text-titan-warning">{formatCurrency(inv.displayRemaining ?? inv.balanceDue ?? inv.total)}</td>;
-                  case "invoiceStatus": return <td key={column.id} className="whitespace-nowrap px-3 py-3"><span className={cn("inline-flex items-center px-2 py-0.5 rounded-full text-titan-xs font-medium border", getStatusStyle(inv.status))}>{inv.displayStatus || formatStatusLabel(inv.status)}</span></td>;
+                  case "jobOrder": { const jobOrder = inv.jobName || inv.orderName || inv.orderNumber || "—"; return <InvoiceDataCell key={column.id} className="text-titan-text-secondary"><span className="block truncate" title={jobOrder}>{jobOrder}</span></InvoiceDataCell>; }
+                  case "poNumber": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary"><span className="block truncate" title={inv.purchaseOrderNumber || undefined}>{inv.purchaseOrderNumber || "—"}</span></InvoiceDataCell>;
+                  case "orderNumber": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{inv.orderNumber || "—"}</InvoiceDataCell>;
+                  case "invoiceDate": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{formatInvoiceDocumentDate(inv as unknown as Record<string, unknown>, formatDate)}</InvoiceDataCell>;
+                  case "lastSent": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{inv.lastSentAt ? formatDate(inv.lastSentAt) : "Not sent"}</InvoiceDataCell>;
+                  case "dueDate": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{formatInvoiceDueDate(inv as unknown as Record<string, unknown>, formatDate)}</InvoiceDataCell>;
+                  case "approval": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{approvalLabel(inv)}</InvoiceDataCell>;
+                  case "jobStatus": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{getOrderJobStatus(inv)}</InvoiceDataCell>;
+                  case "total": return <InvoiceDataCell key={column.id} className="text-right font-medium text-titan-text-primary">{formatCurrency(inv.displayTotal || inv.total)}</InvoiceDataCell>;
+                  case "balance": return <InvoiceDataCell key={column.id} className="text-right font-medium text-titan-warning">{formatCurrency(inv.displayRemaining ?? inv.balanceDue ?? inv.total)}</InvoiceDataCell>;
+                  case "invoiceStatus": return <InvoiceDataCell key={column.id}><span className={cn("inline-flex items-center px-2 py-0.5 rounded-full text-titan-xs font-medium border", getStatusStyle(inv.status))}>{inv.displayStatus || formatStatusLabel(inv.status)}</span></InvoiceDataCell>;
                   case "actions": return <td key={column.id} className="sticky right-0 z-10 bg-titan-bg-card px-3 py-3" onClick={(event) => event.stopPropagation()}><div className="flex flex-wrap items-center justify-end gap-2"><Button variant="outline" size="sm" onClick={() => navigate(invoiceDetailPath(inv))} aria-label={`View invoice ${inv.invoiceNumber}`}><Eye className="mr-1.5 h-4 w-4" />View</Button>{canTakePayment && canTakePaymentFromInvoiceList(inv) ? <Button variant="outline" size="sm" disabled={paymentOpen} onClick={() => openPayment([inv.id])} aria-label={`Take payment for invoice ${inv.invoiceNumber}`}><DollarSign className="mr-1.5 h-4 w-4" aria-hidden="true" />Take Payment</Button> : null}{isAdminOrOwner && canApprove(inv) ? <Button variant="outline" size="sm" disabled={approveInvoices.isPending} onClick={() => void approve(inv)}><Check className="mr-1.5 h-4 w-4" />Approve</Button> : null}{isAdminOrOwner && String(inv.importSource || "").toLowerCase() !== "quickbooks" ? <InvoiceSendQuickAction invoiceId={inv.id} invoiceNumber={inv.invoiceNumber} alreadySent={Boolean(inv.lastSentAt)} /> : null}<CloseJobOverrideAction target={inv.orderId ? { orderId: inv.orderId, orderNumber: inv.orderNumber, jobName: inv.jobName || inv.orderName, purchaseOrderNumber: inv.purchaseOrderNumber, customerName: inv.companyName || customerName || null, invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, jobStatus: getOrderJobStatus(inv) } : null} isAdminOrOwner={isAdminOrOwner} onOpen={setOverrideTarget} /></div></td>;
                   default: return null;
                 }

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import type { ColumnConfig } from "@/hooks/useTableColumnConfig";
+import { MIN_TABLE_COLUMN_WIDTH, type ColumnConfig } from "@/hooks/useTableColumnConfig";
 import { InvoiceColumnResizeHandle } from "./InvoiceColumnResizeHandle";
 
 export function useInvoiceTableWidths(
@@ -58,7 +58,7 @@ export function useInvoiceTableWidths(
         edge={isActions ? "left" : "right"}
         alwaysVisible
         widthRange={{
-          min: Math.min(width, column.minWidth ?? 60),
+          min: Math.min(width, column.minWidth ?? MIN_TABLE_COLUMN_WIDTH),
           max: Math.min(column.maxWidth ?? 600, isActions ? actionsWidthLimit : Infinity),
         }}
         onPreview={(nextWidth) => resize(nextWidth, false)}

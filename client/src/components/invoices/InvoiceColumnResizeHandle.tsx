@@ -65,7 +65,7 @@ export function InvoiceColumnResizeHandle({ label, width, edge = "right", always
       tabIndex={0}
       className={`absolute inset-y-0 z-20 cursor-col-resize touch-none hover:border-primary focus-visible:border-primary focus-visible:outline-none ${
         edge === "left" ? "left-0 border-l" : "right-0 border-r"
-      } ${alwaysVisible ? "w-3 border-muted-foreground/45" : edge === "left" ? "w-2.5 border-transparent" : "w-2 border-transparent"}`}
+      } ${alwaysVisible ? "w-3 max-w-full border-muted-foreground/45" : edge === "left" ? "w-2.5 border-transparent" : "w-2 border-transparent"}`}
       onPointerDown={startResize}
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {

@@ -15,8 +15,11 @@ export type ColumnConfig = {
   maxWidth?: number;
 };
 
+// A positive width leaves an edge available for widening the column again.
+export const MIN_TABLE_COLUMN_WIDTH = 1;
+
 export function clampTableColumnWidth(column: ColumnConfig, width: number): number {
-  const minimum = column.minWidth ?? 60;
+  const minimum = column.minWidth ?? MIN_TABLE_COLUMN_WIDTH;
   const maximum = Math.max(minimum, column.maxWidth ?? 600);
   return Math.min(maximum, Math.max(minimum, Math.round(width)));
 }
