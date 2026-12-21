@@ -21,7 +21,7 @@ import { apiFetch } from "@/lib/queryClient";
 import { OrderPriorityBadge } from "@/components/order-status-badge";
 import { format } from "date-fns";
 import { useToast } from "@/hooks/use-toast";
-import { Page, PageHeader, ContentLayout, DataCard, ColumnConfig, useColumnSettings, isColumnVisible, getColumnOrder, getColumnDisplayName, type ColumnDefinition, type ColumnState } from "@/components/titan";
+import { Page, ContentLayout, DataCard, ColumnConfig, useColumnSettings, isColumnVisible, getColumnOrder, getColumnDisplayName, type ColumnDefinition, type ColumnState } from "@/components/titan";
 import { ROUTES } from "@/config/routes";
 import { buildReferrer } from "@/lib/nav/smartBack";
 import { buildListDetailPath } from "@/lib/listDetailNavigationContext";
@@ -1069,54 +1069,58 @@ export default function Orders() {
   const formatCurrency = (amount: string | number) => `$${parseFloat(String(amount) || "0").toFixed(2)}`;
 
   return (
-    <Page maxWidth="full">
-      <PageHeader
-        title="Orders"
-        subtitle="Manage production orders and track fulfillment"
-        className="pb-3"
-        backButton={
-          <BackNavControls onBack={onSmartBack} />
-        }
-        actions={
-          <Link to={ROUTES.orders.new}>
-            <Button size="sm">
-              <Plus className="w-4 h-4 mr-2" />
-              New Order
+    <Page maxWidth="full" className="py-3">
+      <h1 className="sr-only">Orders</h1>
+      <ContentLayout className="space-y-2">
+        <div role="group" aria-label="Orders controls" className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <BackNavControls onBack={onSmartBack} />
+            <Tabs className="min-w-0" value={isDashboardDueDrilldown ? "all" : stateFilter} onValueChange={(value) => setStateFilter(value as OrderState | "all")}>
+              <TabsList aria-label="Order states" className="flex h-auto flex-wrap justify-start">
+                <TabsTrigger value="open">
+                  Open
+                  {!isDashboardDueDrilldown && stateFilter === "open" && (
+                    <Badge variant="secondary" className="ml-2">
+                      {canonicalOpenCount}
+                    </Badge>
+                  )}
+                </TabsTrigger>
+                <TabsTrigger value="production_complete">
+                  Prod Complete
+                </TabsTrigger>
+                <TabsTrigger value="closed">
+                  Closed
+                </TabsTrigger>
+                <TabsTrigger value="canceled">
+                  Canceled
+                </TabsTrigger>
+                <TabsTrigger value="all">
+                  All States
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+          </div>
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            <ColumnConfig
+              columns={ORDER_COLUMNS.map(column => column.key === "actions" ? column : { ...column, minWidth: undefined, maxWidth: undefined })}
+              renderedWidths={resolvedColumnWidths}
+              onAutoWidth={key => setWidthMode(key, "auto")}
+              storageKey={storageKey}
+              settings={columnSettings}
+              onSettingsChange={setColumnSettings}
+            />
+            <Button asChild size="sm" className="h-8">
+              <Link to={ROUTES.orders.new}>
+                <Plus className="size-4" aria-hidden="true" />
+                New Order
+              </Link>
             </Button>
-          </Link>
-        }
-      />
+          </div>
+        </div>
 
-      <ContentLayout className="space-y-3">
-        {/* TitanOS State Tabs */}
-        <Tabs value={isDashboardDueDrilldown ? "all" : stateFilter} onValueChange={(value) => setStateFilter(value as OrderState | "all")}>
-          <TabsList>
-            <TabsTrigger value="open">
-              Open
-              {!isDashboardDueDrilldown && stateFilter === "open" && (
-                <Badge variant="secondary" className="ml-2">
-                  {canonicalOpenCount}
-                </Badge>
-              )}
-            </TabsTrigger>
-            <TabsTrigger value="production_complete">
-              Prod Complete
-            </TabsTrigger>
-            <TabsTrigger value="closed">
-              Closed
-            </TabsTrigger>
-            <TabsTrigger value="canceled">
-              Canceled
-            </TabsTrigger>
-            <TabsTrigger value="all">
-              All States
-            </TabsTrigger>
-          </TabsList>
-        </Tabs>
-        
         {/* Inline Filters */}
         <div className="flex flex-row items-center gap-3 flex-wrap">
-          <div className="relative flex-1 min-w-[200px]">
+          <div className="relative min-w-0 flex-1 basis-[200px]">
             <Search className="absolute left-2.5 top-1/2 transform -translate-y-1/2 w-4 h-4 text-muted-foreground" />
             <Input
               placeholder="Search orders..."
@@ -1251,7 +1255,7 @@ export default function Orders() {
               {actionNeededCount}
             </span>
           </button>
-          <div className="flex items-center gap-3 whitespace-nowrap">
+          <div className="flex min-w-0 flex-wrap items-center gap-3 whitespace-nowrap">
             <div className="flex items-center gap-2 rounded-md border border-border bg-background/40 px-3 py-2" title="Fit Orders columns to the available workspace width.">
               <Switch
                 id="orders-auto-fit"
@@ -1293,42 +1297,29 @@ export default function Orders() {
                 {includeThumbnails ? "On" : "Off"}
               </Badge>
             </div>
-            <Label className="text-sm text-muted-foreground">Rows per page</Label>
-            <Select value={String(pageSize)} onValueChange={(value) => {
-              const nextPageSize = ORDER_PAGE_SIZES.find((candidate) => String(candidate) === value);
-              if (nextPageSize !== undefined) setPageSize(nextPageSize);
-            }}>
-              <SelectTrigger className="w-[100px] h-9">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="10">10</SelectItem>
-                <SelectItem value="25">25</SelectItem>
-                <SelectItem value="50">50</SelectItem>
-                <SelectItem value="100">100</SelectItem>
-                <SelectItem value="200">200</SelectItem>
-              </SelectContent>
-            </Select>
+            <div className="flex items-center gap-2">
+              <Label className="text-sm text-muted-foreground">Rows per page</Label>
+              <Select value={String(pageSize)} onValueChange={(value) => {
+                const nextPageSize = ORDER_PAGE_SIZES.find((candidate) => String(candidate) === value);
+                if (nextPageSize !== undefined) setPageSize(nextPageSize);
+              }}>
+                <SelectTrigger className="w-[100px] h-9">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="10">10</SelectItem>
+                  <SelectItem value="25">25</SelectItem>
+                  <SelectItem value="50">50</SelectItem>
+                  <SelectItem value="100">100</SelectItem>
+                  <SelectItem value="200">200</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
           </div>
         </div>
 
         {/* Orders Table */}
-        <DataCard
-          title="Orders"
-          description={`${totalCount} order${totalCount !== 1 ? 's' : ''} found`}
-          className="mt-0"
-          headerActions={
-            <ColumnConfig
-              columns={ORDER_COLUMNS.map(column => column.key === "actions" ? column : { ...column, minWidth: undefined, maxWidth: undefined })}
-              renderedWidths={resolvedColumnWidths}
-              onAutoWidth={key => setWidthMode(key, "auto")}
-              storageKey={storageKey}
-              settings={columnSettings}
-              onSettingsChange={setColumnSettings}
-            />
-          }
-          noPadding
-        >
+        <DataCard noPadding>
           <div ref={tableViewportRef} className="min-w-0">
             <Table ref={tableElementRef} scrollContainerRef={tableScrollRef} className={configuredTableClassName} style={{ width: dataWidth + spacerWidth }}>
               <colgroup>{orderedColumns.filter(col => isVisible(col.key)).map(col => (
