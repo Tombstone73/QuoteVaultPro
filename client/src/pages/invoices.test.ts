@@ -137,8 +137,8 @@ describe("Invoices List payment entry point", () => {
     expect(invoicesPageSource).toContain('style={{ width: tableWidth, tableLayout: "fixed" }}');
     expect(invoicesPageSource).toContain('dataColumns.map((column) => <col key={column.id} style={{ width: column.width ?? 120 }} />)');
     expect(invoicesPageSource).toContain('<col style={{ width: spareWidth }} /><col style={{ width: actionsWidth }} />');
-    expect(invoicesPageSource).toContain('edge={isActions ? "left" : "right"}');
-    expect(invoicesPageSource).toContain('<InvoiceColumnResizeHandle');
+    expect(invoicesPageSource).toContain("useInvoiceTableWidths(invoiceTableConfig.columns, invoiceTableConfig.setColumnWidth)");
+    expect(invoicesPageSource).not.toContain("InvoiceColumnWidthInput");
     expect(invoicesPageSource).not.toContain('{false && <>');
   });
 

@@ -40,6 +40,9 @@ test('the rendered Customer Detail invoice table owns its persistent layout and 
   expect(invoiceTable).toContain('Reset to default');
   expect(invoiceTable).toContain('Configure Invoice Columns');
   expect(invoiceTable).toContain('sticky right-0');
+  expect(invoiceTable).toContain('useInvoiceTableWidths(columnConfig.columns, columnConfig.setColumnWidth');
+  expect(invoiceTable).toContain('renderResizeHandle(column)');
+  expect(invoiceTable).not.toContain('InvoiceColumnWidthInput');
   expect(invoiceTable).toContain('pageSize');
 });
 
@@ -98,10 +101,10 @@ test('Customer Detail tables preserve primary identifiers and dates while allowi
   expect(ordersTable).toContain('min-w-[120px] whitespace-nowrap px-4 py-3');
   expect(ordersTable).toContain('min-w-[132px] whitespace-nowrap px-4 py-3');
 
-  expect(invoiceTable).toContain('w-full overflow-x-auto');
-  expect(invoiceTable).toContain('min-w-[1480px] w-full table-auto');
-  expect(invoiceTable).toContain('min-w-[132px] whitespace-nowrap px-3 py-3');
-  expect(invoiceTable).toContain('min-w-[120px] whitespace-nowrap px-3 py-3');
+  expect(invoiceTable).toContain('w-full min-w-0 overflow-x-auto');
+  expect(invoiceTable).toContain('style={{ width: tableWidth, tableLayout: "fixed" }}');
+  expect(source).toMatch(/id: "invoiceDate"[^}]+minWidth: 132/);
+  expect(source).toMatch(/id: "orderNumber"[^}]+minWidth: 120/);
 });
 
 test('Customer Detail Orders renders the canonical Job Name field without changing the working-set navigation', () => {
@@ -129,7 +132,7 @@ test('Customer Detail Invoice numbers are canonical, fully readable, and open th
   expect(invoiceTable).toContain('resolveDocumentDisplayNumber({ displayNumber: inv.displayNumber, numberCore: inv.numberCore, legacyNumber: inv.invoiceNumber })');
   expect(invoiceTable).toContain('<WorkspaceLink to={invoiceDetailPath(inv)}');
   expect(invoiceTable).toContain('title={`Open invoice ${number}`}');
-  expect(invoiceTable).toContain('min-w-[132px] whitespace-nowrap px-3 py-3');
+  expect(source).toMatch(/id: "invoiceNumber"[^}]+minWidth: 132/);
 });
 
 test('Customer Detail rows open canonical workspaces with customer-scoped list context and a safe customer return path', () => {

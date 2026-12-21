@@ -97,6 +97,7 @@ import { documentNumberMatchesSearch, resolveDocumentDisplayNumber } from "@shar
 import { useOrders, type Order } from "@/hooks/useOrders";
 import { useApproveInvoicesForAccounting, useInvoicesPage, type InvoiceListItem } from "@/hooks/useInvoices";
 import { useTableColumnConfig, type ColumnConfig } from "@/hooks/useTableColumnConfig";
+import { useInvoiceTableWidths } from "@/components/invoices/useInvoiceTableWidths";
 import {
   CUSTOMER_INVOICE_SORT_FIELDS,
   DEFAULT_CUSTOMER_INVOICE_TABLE_SORT,
@@ -2656,20 +2657,22 @@ function QuotesTable({
   );
 }
 
+const CUSTOMER_INVOICE_PAYMENT_COLUMN_WIDTH = 48;
+
 const CUSTOMER_INVOICE_COLUMNS: ColumnConfig[] = [
-  { id: "invoiceNumber", label: "Invoice #", visible: true, order: 0, locked: true },
-  { id: "jobOrder", label: "Job / Order", visible: true, order: 1 },
-  { id: "poNumber", label: "PO #", visible: true, order: 2 },
-  { id: "orderNumber", label: "Order #", visible: true, order: 3 },
-  { id: "invoiceDate", label: "Invoice Date", visible: true, order: 4 },
-  { id: "lastSent", label: "Last Sent", visible: true, order: 5 },
-  { id: "dueDate", label: "Due Date", visible: true, order: 6 },
-  { id: "approval", label: "Approval", visible: true, order: 7 },
-  { id: "jobStatus", label: "Job Status", visible: true, order: 8 },
-  { id: "total", label: "Total", visible: true, order: 9 },
-  { id: "balance", label: "Balance", visible: true, order: 10 },
-  { id: "invoiceStatus", label: "Invoice Status", visible: true, order: 11 },
-  { id: "actions", label: "Actions", visible: true, order: 12, locked: true },
+  { id: "invoiceNumber", label: "Invoice #", visible: true, order: 0, locked: true, width: 140, minWidth: 132 },
+  { id: "jobOrder", label: "Job / Order", visible: true, order: 1, width: 220, minWidth: 140 },
+  { id: "poNumber", label: "PO #", visible: true, order: 2, width: 130, minWidth: 90 },
+  { id: "orderNumber", label: "Order #", visible: true, order: 3, width: 130, minWidth: 120 },
+  { id: "invoiceDate", label: "Invoice Date", visible: true, order: 4, width: 145, minWidth: 132 },
+  { id: "lastSent", label: "Last Sent", visible: true, order: 5, width: 145, minWidth: 110 },
+  { id: "dueDate", label: "Due Date", visible: true, order: 6, width: 135, minWidth: 110 },
+  { id: "approval", label: "Approval", visible: true, order: 7, width: 130, minWidth: 115 },
+  { id: "jobStatus", label: "Job Status", visible: true, order: 8, width: 150, minWidth: 120 },
+  { id: "total", label: "Total", visible: true, order: 9, width: 120, minWidth: 90 },
+  { id: "balance", label: "Balance", visible: true, order: 10, width: 130, minWidth: 100 },
+  { id: "invoiceStatus", label: "Invoice Status", visible: true, order: 11, width: 150, minWidth: 110 },
+  { id: "actions", label: "Actions", visible: true, order: 12, locked: true, width: 270, minWidth: 200, maxWidth: 500 },
 ];
 
 export function InvoicesTable({
@@ -2780,7 +2783,9 @@ export function InvoicesTable({
       ["customer-current-statement", customerId], ["customerFinancialExposure"],
     ]) void queryClient.invalidateQueries({ queryKey });
   };
-  const visibleColumns = columnConfig.columns.filter((column) => column.visible);
+  const { setTableViewport, dataColumns, actionsColumn, tableWidth, actionsWidth, spareWidth, columnCount, renderResizeHandle } =
+    useInvoiceTableWidths(columnConfig.columns, columnConfig.setColumnWidth, canTakePayment ? CUSTOMER_INVOICE_PAYMENT_COLUMN_WIDTH : 0);
+  const tableColumns = actionsColumn ? [...dataColumns, null, actionsColumn] : dataColumns;
   const invoiceNavigationSource = useMemo(() => {
     const params = new URLSearchParams({ customerId, page: String(page), pageSize: String(pageSize), sortBy: customerInvoiceSortApiField(sortPreference.sortBy), sortDir: sortPreference.sortDir });
     params.set("includePaidHistorical", "1");
@@ -2844,24 +2849,64 @@ export function InvoicesTable({
       <Button size="sm" disabled={paymentOpen} onClick={() => openPayment(selectedPaymentIds)}>Add Payment</Button>
       <Button size="sm" variant="outline" disabled={paymentOpen} onClick={() => setPaymentSelection({ scope: paymentScope, ids: [] })}>Clear Selection</Button>
     </div> : null}
-    <div className="w-full overflow-x-auto rounded-titan-xl border border-titan-border-subtle bg-titan-bg-card">
-      <table className="min-w-[1480px] w-full table-auto">
+    <div
+      ref={setTableViewport}
+      role="region"
+      aria-label="Customer invoices table"
+      tabIndex={0}
+      className="w-full min-w-0 overflow-x-auto rounded-titan-xl border border-titan-border-subtle bg-titan-bg-card"
+      style={{ scrollPaddingRight: actionsWidth }}
+    >
+      <table style={{ width: tableWidth, tableLayout: "fixed" }}>
+        <colgroup>
+          {canTakePayment && <col style={{ width: CUSTOMER_INVOICE_PAYMENT_COLUMN_WIDTH }} />}
+          {dataColumns.map((column) => <col key={column.id} style={{ width: column.width }} />)}
+          {actionsColumn && <><col style={{ width: spareWidth }} /><col style={{ width: actionsWidth }} /></>}
+        </colgroup>
         <thead>
           <tr className="bg-titan-bg-card-elevated border-b border-titan-border-subtle">
-            {canTakePayment ? <th className="w-12 px-3 py-3"><Checkbox aria-label="Select all payable invoices on this page" disabled={paymentOpen || !payableInvoices.length} checked={allPayableSelected ? true : selectedPaymentIds.length ? "indeterminate" : false} onCheckedChange={checked => setPaymentSelection({ scope: paymentScope, ids: checked === true ? payableInvoices.map(invoice => invoice.id) : [] })} /></th> : null}
-            {visibleColumns.map((column) => {
+            {canTakePayment ? <th className="px-3 py-3"><Checkbox aria-label="Select all payable invoices on this page" disabled={paymentOpen || !payableInvoices.length} checked={allPayableSelected ? true : selectedPaymentIds.length ? "indeterminate" : false} onCheckedChange={checked => setPaymentSelection({ scope: paymentScope, ids: checked === true ? payableInvoices.map(invoice => invoice.id) : [] })} /></th> : null}
+            {tableColumns.map((column) => {
+              if (!column) return <th key="spacer" aria-hidden="true" className="p-0" />;
               const sortable = (CUSTOMER_INVOICE_SORT_FIELDS as readonly string[]).includes(column.id);
               const active = sortPreference.sortBy === column.id;
-              return <th key={column.id} className={cn("whitespace-nowrap px-3 py-3 text-left text-titan-xs font-semibold uppercase tracking-wider text-titan-text-muted", column.id === "actions" && "sticky right-0 z-10 bg-titan-bg-card-elevated")}>
-                {sortable ? <Button variant="ghost" size="sm" className="h-auto px-0 py-0 text-titan-xs font-semibold uppercase tracking-wider text-titan-text-muted hover:text-titan-text-primary" onClick={() => updateSort(column.id as CustomerInvoiceSortField)} aria-label={`Sort by ${column.label}`}>
-                  {column.label}{active ? (sortPreference.sortDir === "asc" ? <ArrowUp className="ml-1 h-3.5 w-3.5" aria-hidden="true" /> : <ArrowDown className="ml-1 h-3.5 w-3.5" aria-hidden="true" />) : <ArrowUpDown className="ml-1 h-3.5 w-3.5 opacity-50" aria-hidden="true" />}
-                </Button> : column.label}
-              </th>;
+              const isActions = column.id === "actions";
+              const alignRight = isActions || column.id === "total" || column.id === "balance";
+              return (
+                <th
+                  key={column.id}
+                  className={cn(
+                    "whitespace-nowrap px-3 py-3 text-titan-xs font-semibold uppercase tracking-wider text-titan-text-muted",
+                    alignRight ? "text-right" : "text-left",
+                    isActions ? "sticky right-0 z-10 bg-titan-bg-card-elevated" : "relative z-0",
+                  )}
+                  aria-sort={sortable ? active ? (sortPreference.sortDir === "asc" ? "ascending" : "descending") : "none" : undefined}
+                >
+                  {sortable ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className={cn(
+                        "h-auto w-full gap-1 px-0 py-0 text-titan-xs font-semibold uppercase tracking-wider text-titan-text-muted hover:text-titan-text-primary",
+                        alignRight ? "justify-end" : "justify-start",
+                      )}
+                      onClick={() => updateSort(column.id as CustomerInvoiceSortField)}
+                      aria-label={`Sort by ${column.label}`}
+                    >
+                      <span className="truncate">{column.label}</span>
+                      {active
+                        ? (sortPreference.sortDir === "asc" ? <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" /> : <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />)
+                        : <ArrowUpDown className="h-3.5 w-3.5 opacity-50" aria-hidden="true" />}
+                    </Button>
+                  ) : <span className="block truncate">{column.label}</span>}
+                  {renderResizeHandle(column)}
+                </th>
+              );
             })}
           </tr>
         </thead>
         <tbody>
-          {invoicePage.isLoading ? <tr><td className="px-3 py-8 text-center text-titan-text-secondary" colSpan={visibleColumns.length + (canTakePayment ? 1 : 0)}>Loading invoices…</td></tr> : null}
+          {invoicePage.isLoading ? <tr><td className="px-3 py-8 text-center text-titan-text-secondary" colSpan={columnCount + (canTakePayment ? 1 : 0)}>Loading invoices…</td></tr> : null}
           {invoices.map((inv: InvoiceListItem) => (
             <tr
               key={inv.id}
@@ -2869,11 +2914,12 @@ export function InvoicesTable({
               onClick={() => navigate(invoiceDetailPath(inv))}
             >
               {canTakePayment ? <td className="px-3 py-3" onClick={event => event.stopPropagation()}><Checkbox aria-label={`Select invoice ${inv.invoiceNumber} for payment`} disabled={paymentOpen || !canTakePaymentFromInvoiceList(inv)} checked={selectedPaymentIds.includes(inv.id)} onCheckedChange={checked => setPaymentSelection({ scope: paymentScope, ids: checked === true ? [...selectedPaymentIds.filter(id => id !== inv.id), inv.id] : selectedPaymentIds.filter(id => id !== inv.id) })} /></td> : null}
-              {visibleColumns.map((column) => {
+              {tableColumns.map((column) => {
+                if (!column) return <td key="spacer" aria-hidden="true" className="p-0" />;
                 switch (column.id) {
                   case "invoiceNumber": {
                     const number = resolveDocumentDisplayNumber({ displayNumber: inv.displayNumber, numberCore: inv.numberCore, legacyNumber: inv.invoiceNumber }) || inv.invoiceNumber;
-                    return <td key={column.id} className="min-w-[132px] whitespace-nowrap px-3 py-3">
+                    return <td key={column.id} className="whitespace-nowrap px-3 py-3">
                       <WorkspaceLink to={invoiceDetailPath(inv)} className="text-titan-sm font-medium text-titan-accent hover:underline"
                         onClick={event => event.stopPropagation()} title={`Open invoice ${number}`}>{number}</WorkspaceLink>
                       {inv.isHistorical && inv.qbDocNumber && inv.qbDocNumber !== String(number) && (
@@ -2881,10 +2927,10 @@ export function InvoicesTable({
                       )}
                     </td>;
                   }
-                  case "jobOrder": { const jobOrder = inv.jobName || inv.orderName || inv.orderNumber || "—"; return <td key={column.id} className="min-w-[180px] max-w-sm px-3 py-3 text-titan-sm text-titan-text-secondary"><span className="block truncate" title={jobOrder}>{jobOrder}</span></td>; }
-                  case "poNumber": return <td key={column.id} className="min-w-[110px] px-3 py-3 text-titan-sm text-titan-text-secondary"><span className="block truncate" title={inv.purchaseOrderNumber || undefined}>{inv.purchaseOrderNumber || "—"}</span></td>;
-                  case "orderNumber": return <td key={column.id} className="min-w-[120px] whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{inv.orderNumber || "—"}</td>;
-                  case "invoiceDate": return <td key={column.id} className="min-w-[132px] whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{formatInvoiceDocumentDate(inv as unknown as Record<string, unknown>, formatDate)}</td>;
+                  case "jobOrder": { const jobOrder = inv.jobName || inv.orderName || inv.orderNumber || "—"; return <td key={column.id} className="px-3 py-3 text-titan-sm text-titan-text-secondary"><span className="block truncate" title={jobOrder}>{jobOrder}</span></td>; }
+                  case "poNumber": return <td key={column.id} className="px-3 py-3 text-titan-sm text-titan-text-secondary"><span className="block truncate" title={inv.purchaseOrderNumber || undefined}>{inv.purchaseOrderNumber || "—"}</span></td>;
+                  case "orderNumber": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{inv.orderNumber || "—"}</td>;
+                  case "invoiceDate": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{formatInvoiceDocumentDate(inv as unknown as Record<string, unknown>, formatDate)}</td>;
                   case "lastSent": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{inv.lastSentAt ? formatDate(inv.lastSentAt) : "Not sent"}</td>;
                   case "dueDate": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{formatInvoiceDueDate(inv as unknown as Record<string, unknown>, formatDate)}</td>;
                   case "approval": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-titan-sm text-titan-text-secondary">{approvalLabel(inv)}</td>;
@@ -2892,7 +2938,7 @@ export function InvoicesTable({
                   case "total": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-right text-titan-sm font-medium text-titan-text-primary">{formatCurrency(inv.displayTotal || inv.total)}</td>;
                   case "balance": return <td key={column.id} className="whitespace-nowrap px-3 py-3 text-right text-titan-sm font-medium text-titan-warning">{formatCurrency(inv.displayRemaining ?? inv.balanceDue ?? inv.total)}</td>;
                   case "invoiceStatus": return <td key={column.id} className="whitespace-nowrap px-3 py-3"><span className={cn("inline-flex items-center px-2 py-0.5 rounded-full text-titan-xs font-medium border", getStatusStyle(inv.status))}>{inv.displayStatus || formatStatusLabel(inv.status)}</span></td>;
-                  case "actions": return <td key={column.id} className="sticky right-0 z-10 bg-titan-bg-card px-3 py-3" onClick={(event) => event.stopPropagation()}><div className="flex min-w-max flex-wrap items-center gap-2"><Button variant="outline" size="sm" onClick={() => navigate(invoiceDetailPath(inv))} aria-label={`View invoice ${inv.invoiceNumber}`}><Eye className="mr-1.5 h-4 w-4" />View</Button>{canTakePayment && canTakePaymentFromInvoiceList(inv) ? <Button variant="outline" size="sm" disabled={paymentOpen} onClick={() => openPayment([inv.id])} aria-label={`Take payment for invoice ${inv.invoiceNumber}`}><DollarSign className="mr-1.5 h-4 w-4" aria-hidden="true" />Take Payment</Button> : null}{isAdminOrOwner && canApprove(inv) ? <Button variant="outline" size="sm" disabled={approveInvoices.isPending} onClick={() => void approve(inv)}><Check className="mr-1.5 h-4 w-4" />Approve</Button> : null}{isAdminOrOwner && String(inv.importSource || "").toLowerCase() !== "quickbooks" ? <InvoiceSendQuickAction invoiceId={inv.id} invoiceNumber={inv.invoiceNumber} alreadySent={Boolean(inv.lastSentAt)} /> : null}<CloseJobOverrideAction target={inv.orderId ? { orderId: inv.orderId, orderNumber: inv.orderNumber, jobName: inv.jobName || inv.orderName, purchaseOrderNumber: inv.purchaseOrderNumber, customerName: inv.companyName || customerName || null, invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, jobStatus: getOrderJobStatus(inv) } : null} isAdminOrOwner={isAdminOrOwner} onOpen={setOverrideTarget} /></div></td>;
+                  case "actions": return <td key={column.id} className="sticky right-0 z-10 bg-titan-bg-card px-3 py-3" onClick={(event) => event.stopPropagation()}><div className="flex flex-wrap items-center justify-end gap-2"><Button variant="outline" size="sm" onClick={() => navigate(invoiceDetailPath(inv))} aria-label={`View invoice ${inv.invoiceNumber}`}><Eye className="mr-1.5 h-4 w-4" />View</Button>{canTakePayment && canTakePaymentFromInvoiceList(inv) ? <Button variant="outline" size="sm" disabled={paymentOpen} onClick={() => openPayment([inv.id])} aria-label={`Take payment for invoice ${inv.invoiceNumber}`}><DollarSign className="mr-1.5 h-4 w-4" aria-hidden="true" />Take Payment</Button> : null}{isAdminOrOwner && canApprove(inv) ? <Button variant="outline" size="sm" disabled={approveInvoices.isPending} onClick={() => void approve(inv)}><Check className="mr-1.5 h-4 w-4" />Approve</Button> : null}{isAdminOrOwner && String(inv.importSource || "").toLowerCase() !== "quickbooks" ? <InvoiceSendQuickAction invoiceId={inv.id} invoiceNumber={inv.invoiceNumber} alreadySent={Boolean(inv.lastSentAt)} /> : null}<CloseJobOverrideAction target={inv.orderId ? { orderId: inv.orderId, orderNumber: inv.orderNumber, jobName: inv.jobName || inv.orderName, purchaseOrderNumber: inv.purchaseOrderNumber, customerName: inv.companyName || customerName || null, invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, jobStatus: getOrderJobStatus(inv) } : null} isAdminOrOwner={isAdminOrOwner} onOpen={setOverrideTarget} /></div></td>;
                   default: return null;
                 }
               })}
@@ -2902,7 +2948,32 @@ export function InvoicesTable({
       </table>
     </div>
     {pagination ? <div className="flex flex-wrap items-center justify-between gap-3 px-1 pt-3 text-sm text-titan-text-secondary"><span>{pagination.totalCount === 0 ? "0 invoices" : `${(pagination.page - 1) * pagination.pageSize + 1}-${Math.min(pagination.page * pagination.pageSize, pagination.totalCount)} of ${pagination.totalCount} invoices`}</span><div className="flex items-center gap-2"><Select value={String(pageSize)} onValueChange={(value) => { setPageSize(Number(value)); setPage(1); }}><SelectTrigger className="h-8 w-[118px]"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="25">25 per page</SelectItem><SelectItem value="50">50 per page</SelectItem><SelectItem value="100">100 per page</SelectItem></SelectContent></Select><Button variant="outline" size="sm" disabled={pagination.page <= 1} onClick={() => setPage((current) => Math.max(1, current - 1))}>Previous</Button><span>Page {pagination.page} of {pagination.totalPages}</span><Button variant="outline" size="sm" disabled={pagination.page >= pagination.totalPages} onClick={() => setPage((current) => Math.min(pagination.totalPages, current + 1))}>Next</Button></div></div> : null}
-    <Dialog open={columnsOpen} onOpenChange={setColumnsOpen}><DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg"><DialogHeader><DialogTitle>Configure Invoice Columns</DialogTitle><DialogDescription>Changes apply to Customer → Invoices for every customer you open.</DialogDescription></DialogHeader><div className="space-y-2 py-2">{columnConfig.columns.map((column) => <div key={column.id} className="flex items-center gap-3"><Checkbox id={`customer-invoice-column-${column.id}`} checked={column.visible} disabled={column.locked} onCheckedChange={(value) => columnConfig.setColumnVisibility(column.id, Boolean(value))} /><Label htmlFor={`customer-invoice-column-${column.id}`} className="text-sm">{column.label}{column.locked ? " (required)" : ""}{sortPreference.sortBy === column.id ? ` · sorted ${sortPreference.sortDir}` : ""}</Label><div className="ml-auto flex items-center gap-1"><Button variant="outline" size="icon" className="h-8 w-8" disabled={!columnConfig.canMoveColumn(column.id, "up")} onClick={() => columnConfig.moveColumn(column.id, "up")} aria-label={`Move ${column.label} up`}><ArrowUp className="h-4 w-4" /></Button><Button variant="outline" size="icon" className="h-8 w-8" disabled={!columnConfig.canMoveColumn(column.id, "down")} onClick={() => columnConfig.moveColumn(column.id, "down")} aria-label={`Move ${column.label} down`}><ArrowDown className="h-4 w-4" /></Button></div></div>)}</div><DialogFooter><Button variant="outline" onClick={resetTable}><RotateCcw className="mr-1.5 h-4 w-4" aria-hidden="true" />Reset to default</Button><Button onClick={() => setColumnsOpen(false)}>Close</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog open={columnsOpen} onOpenChange={setColumnsOpen}>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Configure Invoice Columns</DialogTitle>
+          <DialogDescription>Changes apply to Customer → Invoices for every customer you open.</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-2 py-2">
+          {columnConfig.columns.map((column) => (
+            <div key={column.id} className="flex flex-wrap items-center gap-2">
+              <Checkbox id={`customer-invoice-column-${column.id}`} checked={column.visible} disabled={column.locked} onCheckedChange={(value) => columnConfig.setColumnVisibility(column.id, Boolean(value))} />
+              <Label htmlFor={`customer-invoice-column-${column.id}`} className="text-sm">
+                {column.label}{column.locked ? " (required)" : ""}{sortPreference.sortBy === column.id ? ` · sorted ${sortPreference.sortDir}` : ""}
+              </Label>
+              <div className="ml-auto flex items-center gap-1">
+                <Button variant="outline" size="icon" className="h-8 w-8" disabled={!columnConfig.canMoveColumn(column.id, "up")} onClick={() => columnConfig.moveColumn(column.id, "up")} aria-label={`Move ${column.label} up`}><ArrowUp className="h-4 w-4" /></Button>
+                <Button variant="outline" size="icon" className="h-8 w-8" disabled={!columnConfig.canMoveColumn(column.id, "down")} onClick={() => columnConfig.moveColumn(column.id, "down")} aria-label={`Move ${column.label} down`}><ArrowDown className="h-4 w-4" /></Button>
+              </div>
+            </div>
+          ))}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={resetTable}><RotateCcw className="mr-1.5 h-4 w-4" aria-hidden="true" />Reset to default</Button>
+          <Button onClick={() => setColumnsOpen(false)}>Close</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
     {paymentOpen && paymentDialog ? <MultiInvoicePaymentDialog open onOpenChange={open => { if (!open) setPaymentDialog(null); }} invoiceIds={paymentDialog.ids} onSuccess={paymentSucceeded} /> : null}
     <CloseJobOverrideDialog target={overrideTarget} onOpenChange={(open) => !open && setOverrideTarget(null)} />
     </>

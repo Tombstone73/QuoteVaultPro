@@ -2,7 +2,7 @@ import { InvoiceCustomerReleaseAction } from "@/components/InvoiceCustomerReleas
 import { READY_TO_FINALIZE_JOB_STATUSES, READY_TO_FINALIZE_SEND_STATUS } from "@shared/invoiceReadyToFinalize";
 import { formatInvoiceDocumentDate, formatInvoiceDueDate } from "@/lib/invoiceDocumentDate";
 import { InvoiceEmailQueueDialog } from "@/components/invoices/InvoiceEmailQueueDialog";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
@@ -57,7 +57,7 @@ import { InvoiceEmailSendDialog } from "@/components/invoices/InvoiceEmailSendDi
 import { CloseJobOverrideAction, CloseJobOverrideDialog, type CloseJobOverrideTarget, getOrderJobStatus } from "@/components/orders/CloseJobOverrideDialog";
 import { OrderNumberLink } from "@/components/orders/OrderNumberLink";
 import { MultiInvoicePaymentDialog } from "@/components/invoices/MultiInvoicePaymentDialog";
-import { InvoiceColumnResizeHandle } from "@/components/invoices/InvoiceColumnResizeHandle";
+import { useInvoiceTableWidths } from "@/components/invoices/useInvoiceTableWidths";
 import { useAssistantWorkspace } from "@/features/assistant/AssistantWorkspaceProvider";
 
 const EMPTY_VALUE = "\u2014";
@@ -81,34 +81,6 @@ const GLOBAL_INVOICE_COLUMNS: ColumnConfig[] = [
   { id: "balance", label: "Balance", visible: true, order: 15, width: 130, minWidth: 100 },
   { id: "actions", label: "Actions", visible: true, order: 16, locked: true, width: 230, minWidth: 220, maxWidth: 500 },
 ];
-
-function InvoiceColumnWidthInput({ column, onChange }: { column: ColumnConfig; onChange: (width: number) => void }) {
-  const [draft, setDraft] = useState(String(column.width ?? ""));
-  useEffect(() => setDraft(String(column.width ?? "")), [column.width]);
-  const commit = () => {
-    const width = Number(draft);
-    if (draft.trim() && Number.isFinite(width)) onChange(width);
-    else setDraft(String(column.width ?? ""));
-  };
-  return (
-    <div className="flex items-center gap-1">
-      <Input
-        type="number"
-        inputMode="numeric"
-        className="h-7 w-20 px-2 text-right text-xs"
-        min={column.minWidth ?? 60}
-        max={column.maxWidth ?? 600}
-        step={1}
-        value={draft}
-        onChange={(event) => setDraft(event.target.value)}
-        onBlur={commit}
-        onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); if (event.key === "Escape") setDraft(String(column.width ?? "")); }}
-        aria-label={`${column.label} width in pixels`}
-      />
-      <span className="text-xs text-muted-foreground">px</span>
-    </div>
-  );
-}
 
 const statusLabels: Record<string, string> = {
   draft: "Draft",
@@ -343,61 +315,8 @@ export default function InvoicesListPage() {
     `global_invoices:org_${user?.lastActiveOrgId ?? "unknown"}:user_${user?.id ?? "anonymous"}`,
     GLOBAL_INVOICE_COLUMNS,
   );
-  const tableViewport = useRef<HTMLDivElement>(null);
-  const keepRightEdge = useRef(false);
-  const [viewportWidth, setViewportWidth] = useState(0);
-  useLayoutEffect(() => {
-    const viewport = tableViewport.current;
-    if (!viewport) return;
-    const measure = () => setViewportWidth(viewport.clientWidth);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(viewport);
-    return () => observer.disconnect();
-  }, []);
-  useLayoutEffect(() => {
-    const viewport = tableViewport.current;
-    if (viewport && keepRightEdge.current) viewport.scrollLeft = viewport.scrollWidth;
-    keepRightEdge.current = false;
-  });
-
-  const dataColumns = invoiceTableConfig.columns.filter((column) => column.visible && column.id !== "actions");
-  const actionsColumn = invoiceTableConfig.columns.find((column) => column.visible && column.id === "actions");
-  const savedActionsWidth = actionsColumn ? actionsColumn.width ?? 120 : 0;
-  // Retain room to reach the data and its resize handles on a narrow viewport.
-  const actionsWidth = viewportWidth
-    ? Math.min(savedActionsWidth, Math.max(viewportWidth - 96, Math.floor(viewportWidth / 2)))
-    : savedActionsWidth;
-  const dataWidth = dataColumns.reduce((total, column) => total + (column.width ?? 120), 0);
-  // Absorb extra viewport width without stretching any saved column.
-  const spareWidth = actionsColumn ? Math.max(0, viewportWidth - dataWidth - actionsWidth) : 0;
-  const tableWidth = dataWidth + spareWidth + actionsWidth;
-  const columnCount = dataColumns.length + (actionsColumn ? 2 : 0);
-  const lastDataColumnId = dataColumns[dataColumns.length - 1]?.id;
-  const renderResizeHandle = (column: ColumnConfig) => {
-    const isActions = column.id === "actions";
-    const width = isActions ? actionsWidth : column.width ?? 120;
-    const resize = (nextWidth: number, save: boolean) => {
-      const viewport = tableViewport.current;
-      if (viewport && (isActions || column.id === lastDataColumnId)) {
-        keepRightEdge.current = viewport.scrollWidth - viewport.clientWidth - viewport.scrollLeft <= 1;
-      }
-      // An already capped Actions column keeps its desktop preference until dragged narrower.
-      const preferredWidth = isActions && savedActionsWidth > width && nextWidth >= width
-        ? savedActionsWidth
-        : nextWidth;
-      invoiceTableConfig.setColumnWidth(column.id, preferredWidth, save);
-    };
-    return (
-      <InvoiceColumnResizeHandle
-        label={column.label}
-        width={width}
-        edge={isActions ? "left" : "right"}
-        onPreview={(nextWidth) => resize(nextWidth, false)}
-        onCommit={(nextWidth) => resize(nextWidth, true)}
-      />
-    );
-  };
+  const { setTableViewport, dataColumns, actionsColumn, tableWidth, actionsWidth, spareWidth, columnCount, renderResizeHandle } =
+    useInvoiceTableWidths(invoiceTableConfig.columns, invoiceTableConfig.setColumnWidth);
   useEffect(() => {
     if (!user?.id || !invoicePreferenceScope) return;
     const visitKey = `${invoicePreferenceScope}:${searchParams.toString()}`;
@@ -1210,7 +1129,7 @@ export default function InvoicesListPage() {
 
         {/* Invoices Table */}
         <TitanTableContainer>
-          <div ref={tableViewport} role="region" aria-label="Invoice table" tabIndex={0} className="overflow-x-auto" style={{ scrollPaddingRight: actionsWidth }}>
+          <div ref={setTableViewport} role="region" aria-label="Invoice table" tabIndex={0} className="overflow-x-auto" style={{ scrollPaddingRight: actionsWidth }}>
             <TitanTable scrollInParent style={{ width: tableWidth, tableLayout: "fixed" }}>
               <colgroup>
                 {dataColumns.map((column) => <col key={column.id} style={{ width: column.width ?? 120 }} />)}
@@ -1264,7 +1183,6 @@ export default function InvoicesListPage() {
                 <span className="min-w-0 flex-1 truncate text-sm">{column.label}{column.locked || column.required ? " (required)" : ""}</span>
                 <Button type="button" size="icon" variant="ghost" className="h-7 w-7" disabled={!invoiceTableConfig.canMoveColumn(column.id, "up")} onClick={() => invoiceTableConfig.moveColumn(column.id, "up")} aria-label={`Move ${column.label} up`}><ArrowUp className="h-4 w-4" /></Button>
                 <Button type="button" size="icon" variant="ghost" className="h-7 w-7" disabled={!invoiceTableConfig.canMoveColumn(column.id, "down")} onClick={() => invoiceTableConfig.moveColumn(column.id, "down")} aria-label={`Move ${column.label} down`}><ArrowDown className="h-4 w-4" /></Button>
-                <InvoiceColumnWidthInput column={column} onChange={(width) => invoiceTableConfig.setColumnWidth(column.id, width)} />
               </div>
             ))}
           </div>
