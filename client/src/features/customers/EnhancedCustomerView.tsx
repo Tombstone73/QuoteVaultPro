@@ -96,9 +96,10 @@ import { useAuth } from "@/hooks/useAuth";
 import { documentNumberMatchesSearch, resolveDocumentDisplayNumber } from "@shared/documentNumbering";
 import { useOrders, type Order } from "@/hooks/useOrders";
 import { useApproveInvoicesForAccounting, useInvoicesPage, type InvoiceListItem } from "@/hooks/useInvoices";
-import { useTableColumnConfig, type ColumnConfig } from "@/hooks/useTableColumnConfig";
+import { MIN_TABLE_COLUMN_WIDTH, useTableColumnConfig, type ColumnConfig } from "@/hooks/useTableColumnConfig";
 import { useInvoiceTableWidths } from "@/components/invoices/useInvoiceTableWidths";
-import { InvoiceDataCell, invoiceColumnContentClassName } from "@/components/invoices/InvoiceDataCell";
+import { InvoiceColumnResizeHandle } from "@/components/invoices/InvoiceColumnResizeHandle";
+import { ResizableTableCell, resizableTableContentClassName } from "@/components/titan/ResizableTableCell";
 import {
   CUSTOMER_INVOICE_SORT_FIELDS,
   DEFAULT_CUSTOMER_INVOICE_TABLE_SORT,
@@ -1816,6 +1817,19 @@ function CustomerStatsGrid({
   );
 }
 
+const CUSTOMER_ORDER_COLUMNS = [
+  { id: "orderNumber", label: "Order #", defaultVisible: true, sortable: true, resizable: true, width: 150 },
+  { id: "poNumber", label: "PO #", defaultVisible: true, sortable: true, resizable: true, width: 150 },
+  { id: "jobName", label: "Job Name", defaultVisible: true, sortable: true, resizable: true, width: 230 },
+  { id: "date", label: "Date", defaultVisible: true, sortable: true, resizable: true, width: 150 },
+  { id: "product", label: "Product", defaultVisible: true, sortable: true, resizable: true, width: 200 },
+  { id: "amount", label: "Amount", defaultVisible: true, sortable: true, resizable: true, width: 150 },
+  { id: "status", label: "Status", defaultVisible: true, sortable: true, resizable: true, width: 150 },
+  { id: "invoice", label: "Invoice", defaultVisible: true, sortable: false, resizable: true, width: 180 },
+  { id: "actions", label: "Actions", defaultVisible: true, sortable: false, resizable: false, width: 370 },
+];
+const ORDER_COLUMN_SETTINGS_WIDTH = 48;
+
 function OrdersTable({
   customerId,
   orders,
@@ -1844,17 +1858,7 @@ function OrdersTable({
   const [showColumnSettings, setShowColumnSettings] = useState(false);
   
   // Column visibility configuration
-  const allColumns = [
-    { id: "orderNumber", label: "Order #", defaultVisible: true, sortable: true, resizable: true, minWidth: 100 },
-    { id: "poNumber", label: "PO #", defaultVisible: true, sortable: true, resizable: true, minWidth: 100 },
-    { id: "jobName", label: "Job Name", defaultVisible: true, sortable: true, resizable: true, minWidth: 180 },
-    { id: "date", label: "Date", defaultVisible: true, sortable: true, resizable: true, minWidth: 100 },
-    { id: "product", label: "Product", defaultVisible: true, sortable: true, resizable: true, minWidth: 150 },
-    { id: "amount", label: "Amount", defaultVisible: true, sortable: true, resizable: true, minWidth: 100 },
-    { id: "status", label: "Status", defaultVisible: true, sortable: true, resizable: true, minWidth: 100 },
-    { id: "invoice", label: "Invoice", defaultVisible: true, sortable: false, resizable: true, minWidth: 130 },
-    { id: "actions", label: "Actions", defaultVisible: true, sortable: false, resizable: false, minWidth: 320 },
-  ];
+  const allColumns = CUSTOMER_ORDER_COLUMNS;
   
   const defaultVisibleColumns = allColumns
     .filter(col => col.defaultVisible)
@@ -1899,7 +1903,8 @@ function OrdersTable({
     try {
       const stored = localStorage.getItem("customerOrders_columnSizing");
       if (stored) {
-        return JSON.parse(stored);
+        const saved = JSON.parse(stored);
+        if (saved && typeof saved === "object" && !Array.isArray(saved)) return saved;
       }
     } catch (e) {
       console.error("Failed to load column sizing:", e);
@@ -1912,10 +1917,6 @@ function OrdersTable({
   
   // Drag and drop state
   const [draggedColumn, setDraggedColumn] = useState<string | null>(null);
-  const [resizingColumn, setResizingColumn] = useState<string | null>(null);
-  const [resizeStartX, setResizeStartX] = useState<number>(0);
-  const [resizeStartWidth, setResizeStartWidth] = useState<number>(0);
-  
   // Persist to localStorage
   useEffect(() => {
     localStorage.setItem("customerOrders_visibleColumns", JSON.stringify(visibleColumns));
@@ -1925,9 +1926,16 @@ function OrdersTable({
     localStorage.setItem("customerOrders_columnOrder", JSON.stringify(columnOrder));
   }, [columnOrder]);
   
-  useEffect(() => {
-    localStorage.setItem("customerOrders_columnSizing", JSON.stringify(columnSizing));
-  }, [columnSizing]);
+  const getColumnWidth = ({ id, width }: { id: string; width: number }) => {
+    const savedWidth = columnSizing[id];
+    return Number.isFinite(savedWidth) ? Math.max(MIN_TABLE_COLUMN_WIDTH, Math.round(savedWidth)) : width;
+  };
+
+  const resizeColumn = (id: string, width: number, save: boolean) => {
+    const next = { ...columnSizing, [id]: Math.max(MIN_TABLE_COLUMN_WIDTH, Math.round(width)) };
+    setColumnSizing(next);
+    if (save) localStorage.setItem("customerOrders_columnSizing", JSON.stringify(next));
+  };
   
   const toggleColumn = (columnId: string) => {
     setVisibleColumns(prev => 
@@ -1945,6 +1953,7 @@ function OrdersTable({
     setVisibleColumns(defaultVisibleColumns);
     setColumnOrder(defaultColumnOrder);
     setColumnSizing({});
+    localStorage.removeItem("customerOrders_columnSizing");
     setSorting([]);
   };
   
@@ -1989,7 +1998,9 @@ function OrdersTable({
   };
   
   // Drag and drop handlers
-  const handleDragStart = (columnId: string) => {
+  const handleDragStart = (event: React.DragEvent, columnId: string) => {
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", columnId);
     setDraggedColumn(columnId);
   };
   
@@ -2010,9 +2021,7 @@ function OrdersTable({
       
       // Remove dragged column
       newOrder.splice(draggedIndex, 1);
-      // Insert before target
-      const insertIndex = draggedIndex < targetIndex ? targetIndex : targetIndex;
-      newOrder.splice(insertIndex, 0, draggedColumn);
+      newOrder.splice(targetIndex, 0, draggedColumn);
       
       return newOrder;
     });
@@ -2020,44 +2029,6 @@ function OrdersTable({
     setDraggedColumn(null);
   };
   
-  // Resize handlers
-  const handleResizeStart = (e: React.MouseEvent, columnId: string) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setResizingColumn(columnId);
-    setResizeStartX(e.clientX);
-    const currentWidth = columnSizing[columnId] || 150;
-    setResizeStartWidth(currentWidth);
-  };
-  
-  useEffect(() => {
-    if (!resizingColumn) return;
-    
-    const handleMouseMove = (e: MouseEvent) => {
-      const delta = e.clientX - resizeStartX;
-      const column = allColumns.find(col => col.id === resizingColumn);
-      const minWidth = column?.minWidth || 80;
-      const newWidth = Math.max(minWidth, resizeStartWidth + delta);
-      
-      setColumnSizing(prev => ({
-        ...prev,
-        [resizingColumn]: newWidth,
-      }));
-    };
-    
-    const handleMouseUp = () => {
-      setResizingColumn(null);
-    };
-    
-    document.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('mouseup', handleMouseUp);
-    
-    return () => {
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
-    };
-  }, [resizingColumn, resizeStartX, resizeStartWidth, allColumns]);
-
   const filteredOrders = useMemo(() => {
     let result = orders.filter((order: any) => {
       const matchesSearch =
@@ -2238,75 +2209,84 @@ function OrdersTable({
     );
   };
   
-  // Get ordered and visible columns
-  const orderedVisibleColumns = columnOrder
-    .filter(id => visibleColumns.includes(id))
-    .filter(id => !(compact && id === "product")); // Hide product in compact mode
+  const orderedVisibleColumns = columnOrder.flatMap(id => {
+    const column = allColumns.find(candidate => candidate.id === id);
+    return column && visibleColumns.includes(id) && !(compact && id === "product") ? [column] : [];
+  });
+  const tableWidth = orderedVisibleColumns.reduce((sum, column) => sum + getColumnWidth(column), ORDER_COLUMN_SETTINGS_WIDTH);
 
   return (
     <>
-      <div className="w-full overflow-x-auto rounded-titan-xl border border-titan-border-subtle bg-titan-bg-card">
-        <table className="min-w-[1260px] w-full table-auto">
+      <div role="region" aria-label="Customer orders table" tabIndex={0} className="w-full min-w-0 overflow-x-auto rounded-titan-xl border border-titan-border-subtle bg-titan-bg-card">
+        <table className="table-dense table-fixed" style={{ width: tableWidth }}>
+          <colgroup>
+            {orderedVisibleColumns.map((column) => <col key={column.id} style={{ width: getColumnWidth(column) }} />)}
+            <col style={{ width: ORDER_COLUMN_SETTINGS_WIDTH }} />
+          </colgroup>
           <thead>
             <tr className="bg-titan-bg-card-elevated border-b border-titan-border-subtle">
-              {orderedVisibleColumns.map((columnId) => {
-                const column = allColumns.find(col => col.id === columnId);
-                if (!column) return null;
-                
-                const width = columnSizing[columnId] || (column.minWidth + 50);
-                
+              {orderedVisibleColumns.map((column) => {
+                const { id, label, sortable, resizable } = column;
+                const width = getColumnWidth(column);
+                const primarySort = sorting[0]?.id === id ? sorting[0] : undefined;
                 return (
                   <th
-                    key={columnId}
+                    key={id}
+                    title={label}
+                    aria-sort={sortable ? primarySort ? primarySort.desc ? "descending" : "ascending" : "none" : undefined}
                     className={cn(
-                      "relative px-4 py-3 text-left text-titan-xs font-semibold text-titan-text-muted uppercase tracking-wider select-none",
-                      column.sortable && "cursor-pointer hover:bg-titan-bg-card-highlight",
-                      draggedColumn === columnId && "opacity-50"
+                      "relative !px-0 whitespace-nowrap text-left text-xs font-semibold text-titan-text-muted select-none",
+                      draggedColumn === id && "opacity-50",
                     )}
-                    style={{ width: `${width}px` }}
-                    draggable={column.id !== "actions"}
-                    onDragStart={() => handleDragStart(columnId)}
                     onDragOver={handleDragOver}
-                    onDrop={() => handleDrop(columnId)}
-                    onClick={(e) => column.sortable && handleSort(columnId, e.shiftKey)}
+                    onDrop={() => handleDrop(id)}
                   >
-                    <div className="flex items-center gap-2 justify-between">
-                      <div className="flex items-center gap-2">
-                        {column.id !== "actions" && (
-                          <GripVertical className="w-3 h-3 opacity-30 cursor-grab" />
-                        )}
-                        <span>{column.label}</span>
-                      </div>
-                      {column.sortable && renderSortIcon(columnId)}
+                    <div className={cn(resizableTableContentClassName, "flex items-center gap-1")}>
+                      {resizable && (
+                        <span
+                          draggable
+                          title={`Reorder ${label}`}
+                          className="inline-flex shrink-0 cursor-grab"
+                          onDragStart={(event) => handleDragStart(event, id)}
+                          onDragEnd={() => setDraggedColumn(null)}
+                        >
+                          <GripVertical className="size-3 text-titan-text-muted" aria-hidden="true" />
+                        </span>
+                      )}
+                      {sortable ? (
+                        <button
+                          type="button"
+                          aria-label={`Sort by ${label}`}
+                          onClick={(event) => handleSort(id, event.shiftKey)}
+                          className="flex min-w-0 flex-1 items-center gap-1 rounded-sm text-left hover:text-titan-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                        >
+                          <span className="truncate">{label}</span>
+                          <span className="shrink-0" aria-hidden="true">{renderSortIcon(id)}</span>
+                        </button>
+                      ) : <span className="truncate">{label}</span>}
                     </div>
-                    
-                    {/* Resize handle */}
-                    {column.resizable && (
-                      <div
-                        className="absolute right-0 top-0 h-full w-1 cursor-col-resize hover:bg-blue-500 group"
-                        onMouseDown={(e) => handleResizeStart(e, columnId)}
-                      >
-                        <div className="absolute right-0 top-0 h-full w-1 group-hover:bg-blue-500" />
-                      </div>
+                    {resizable && (
+                      <InvoiceColumnResizeHandle
+                        label={label}
+                        width={width}
+                        alwaysVisible
+                        onPreview={(nextWidth) => resizeColumn(id, nextWidth, false)}
+                        onCommit={(nextWidth) => resizeColumn(id, nextWidth, true)}
+                      />
                     )}
                   </th>
                 );
               })}
-              <th className="px-4 py-3 w-12">
-                <div className="flex items-center justify-end">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 text-titan-text-muted hover:text-titan-text-primary hover:bg-titan-bg-card-highlight"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setShowColumnSettings(true);
-                    }}
-                    aria-label="Edit columns"
-                  >
-                    <SlidersHorizontal className="w-4 h-4" />
-                  </Button>
-                </div>
+              <th className="!px-0 text-center">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 text-titan-text-muted hover:text-titan-text-primary hover:bg-titan-bg-card-highlight"
+                  onClick={() => setShowColumnSettings(true)}
+                  aria-label="Edit columns"
+                >
+                  <SlidersHorizontal className="size-4" />
+                </Button>
               </th>
             </tr>
           </thead>
@@ -2316,15 +2296,10 @@ function OrdersTable({
             const firstProduct = lineItems[0]?.description || lineItems[0]?.productName || "—";
             
             const renderCell = (columnId: string) => {
-              const column = allColumns.find(col => col.id === columnId);
-              if (!column) return null;
-              
-              const width = columnSizing[columnId] || (column.minWidth + 50);
-              
               switch (columnId) {
                 case "orderNumber":
                   return (
-                    <td key={columnId} className="min-w-[120px] whitespace-nowrap px-4 py-3" style={{ width: `${width}px` }}>
+                    <ResizableTableCell key={columnId}>
                       <span className="text-titan-sm font-medium text-titan-accent">
                         {resolveDocumentDisplayNumber({
                           displayNumber: order.displayNumber,
@@ -2332,78 +2307,78 @@ function OrdersTable({
                           legacyNumber: order.orderNumber,
                         }) || order.orderNumber}
                       </span>
-                    </td>
+                    </ResizableTableCell>
                   );
                 
                 case "poNumber":
                   return (
-                    <td key={columnId} className="min-w-[100px] px-4 py-3" style={{ width: `${width}px` }}>
+                    <ResizableTableCell key={columnId}>
                       <span className="block truncate text-titan-sm font-mono text-titan-text-secondary" title={order.poNumber || undefined}>
                         {order.poNumber || "—"}
                       </span>
-                    </td>
+                    </ResizableTableCell>
                   );
 
                 case "jobName": {
                   const jobName = order.label || "—";
                   return (
-                    <td key={columnId} className="min-w-[180px] max-w-sm px-4 py-3" style={{ width: `${width}px` }}>
+                    <ResizableTableCell key={columnId}>
                       <span className="block truncate text-titan-sm text-titan-text-primary" title={order.label || undefined}>
                         {jobName}
                       </span>
-                    </td>
+                    </ResizableTableCell>
                   );
                 }
                   
                 case "date":
                   return (
-                    <td key={columnId} className="min-w-[132px] whitespace-nowrap px-4 py-3 text-titan-sm text-titan-text-secondary" style={{ width: `${width}px` }}>
+                    <ResizableTableCell key={columnId} className="text-titan-text-secondary">
                       {formatDate(order.createdAt)}
-                    </td>
+                    </ResizableTableCell>
                   );
                   
                 case "product":
                   return (
-                    <td key={columnId} className="px-4 py-3" style={{ width: `${width}px` }}>
+                    <ResizableTableCell key={columnId}>
                       <div className="flex items-center gap-2">
-                        <div className="w-6 h-6 bg-purple-500/20 rounded-titan-sm flex items-center justify-center">
+                        <div className="w-6 h-6 shrink-0 bg-purple-500/20 rounded-titan-sm flex items-center justify-center">
                           <Package className="w-3 h-3 text-purple-400" />
                         </div>
-                      <span className="text-titan-sm text-titan-text-primary truncate" title={firstProduct} style={{ maxWidth: `${width - 60}px` }}>
+                      <span className="text-titan-sm text-titan-text-primary truncate" title={firstProduct}>
                           {firstProduct}
                         </span>
                       </div>
-                    </td>
+                    </ResizableTableCell>
                   );
                   
                 case "amount":
                   return (
-                    <td key={columnId} className="whitespace-nowrap px-4 py-3 text-titan-sm font-medium text-titan-success" style={{ width: `${width}px` }}>
+                    <ResizableTableCell key={columnId} className="font-medium text-titan-success">
                       {formatCurrency(order.total)}
-                    </td>
+                    </ResizableTableCell>
                   );
                   
                 case "status":
                   return (
-                    <td key={columnId} className="min-w-[176px] px-4 py-3" style={{ width: `${width}px` }}>
+                    <ResizableTableCell key={columnId} className="[&_button]:max-w-full">
                       <OrdersListStatusCell row={order} compactCompletionWarning />
-                    </td>
+                    </ResizableTableCell>
                   );
 
                 case "invoice": {
                   const linkedInvoices = order.invoiceSummary?.invoices ?? [];
                   const primaryInvoice = linkedInvoices[0];
                   if (!primaryInvoice) {
-                    return <td key={columnId} className="px-4 py-3" style={{ width: `${width}px` }}><span className="inline-flex items-center rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-titan-xs font-medium text-slate-700">No Invoice</span></td>;
+                    return <ResizableTableCell key={columnId}><span className="inline-flex items-center rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-titan-xs font-medium text-slate-700">No Invoice</span></ResizableTableCell>;
                   }
                   const invoiceLabel = primaryInvoice.displayNumber || String(primaryInvoice.invoiceNumber ?? "Invoice");
-                  return <td key={columnId} className="px-4 py-3" onClick={(event) => event.stopPropagation()} style={{ width: `${width}px` }}><div className="flex items-center gap-1.5"><WorkspaceLink to={ROUTES.invoices.detail(primaryInvoice.id)} className="text-titan-sm font-medium text-titan-accent hover:underline">{invoiceLabel}</WorkspaceLink>{linkedInvoices.length > 1 ? <span className="text-xs text-titan-text-secondary">+{linkedInvoices.length - 1}</span> : null}</div></td>;
+                  return <ResizableTableCell key={columnId} onClick={(event) => event.stopPropagation()}><div className="flex items-center gap-1.5"><WorkspaceLink to={ROUTES.invoices.detail(primaryInvoice.id)} className="text-titan-sm font-medium text-titan-accent hover:underline">{invoiceLabel}</WorkspaceLink>{linkedInvoices.length > 1 ? <span className="text-xs text-titan-text-secondary">+{linkedInvoices.length - 1}</span> : null}</div></ResizableTableCell>;
                 }
                   
                   case "actions":
                     return (
-                    <td key={columnId} className="min-w-[320px] whitespace-nowrap px-4 py-3" onClick={(e) => e.stopPropagation()} style={{ width: `${width}px` }}>
-                      <div className="flex min-w-max flex-wrap items-center gap-2">
+                    <td key={columnId} className="whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                      <div className="flex items-center gap-1 [&_button]:h-7 [&_button]:px-2 [&_button]:text-xs">
                         {(order.invoiceSummary?.invoiceCount ?? 0) === 0 ? <Button variant="outline" size="sm" disabled={!order.invoiceCreationEligibility?.canCreate || createFirstInvoiceMutation.isPending} title={order.invoiceCreationEligibility?.canCreate ? "Create the first linked invoice" : order.invoiceCreationEligibility?.reason || "This Order cannot create an invoice."} onClick={() => createFirstInvoiceMutation.mutate(order.id)}>{createFirstInvoiceMutation.isPending ? "Creating…" : "Create Invoice"}</Button> : null}
                         <Button
                           variant="outline"
@@ -2411,10 +2386,10 @@ function OrdersTable({
                           onClick={() => navigate(orderDetailPath(order))}
                           aria-label={`View order ${order.orderNumber}`}
                         >
-                          <Eye className="mr-1.5 h-4 w-4" />View Order
+                          <Eye className="size-3.5" />View Order
                         </Button>
                         <Button variant="outline" size="sm" onClick={() => window.open(ROUTES.orders.traveler(order.id), "_blank", "noopener,noreferrer")} aria-label={`Open traveler for order ${order.orderNumber}`}>
-                          <Ticket className="mr-1.5 h-4 w-4" />Traveler
+                          <Ticket className="size-3.5" />Traveler
                         </Button>
                         <CloseJobOverrideAction target={{
                             orderId: order.id,
@@ -2439,7 +2414,8 @@ function OrdersTable({
                 className="border-b border-titan-border-subtle last:border-0 hover:bg-titan-bg-table-row transition-colors cursor-pointer"
                 onClick={() => navigate(orderDetailPath(order))}
               >
-                {orderedVisibleColumns.map(columnId => renderCell(columnId))}
+                {orderedVisibleColumns.map(({ id }) => renderCell(id))}
+                <td aria-hidden="true" />
               </tr>
             );
           })}
@@ -2885,7 +2861,7 @@ export function InvoicesTable({
                   aria-sort={sortable ? active ? (sortPreference.sortDir === "asc" ? "ascending" : "descending") : "none" : undefined}
                 >
                   {isActions ? column.label : (
-                    <div className={invoiceColumnContentClassName}>
+                    <div className={resizableTableContentClassName}>
                       {sortable ? (
                         <Button
                           variant="ghost"
@@ -2925,25 +2901,25 @@ export function InvoicesTable({
                 switch (column.id) {
                   case "invoiceNumber": {
                     const number = resolveDocumentDisplayNumber({ displayNumber: inv.displayNumber, numberCore: inv.numberCore, legacyNumber: inv.invoiceNumber }) || inv.invoiceNumber;
-                    return <InvoiceDataCell key={column.id}>
+                    return <ResizableTableCell key={column.id}>
                       <WorkspaceLink to={invoiceDetailPath(inv)} className="text-titan-sm font-medium text-titan-accent hover:underline"
                         onClick={event => event.stopPropagation()} title={`Open invoice ${number}`}>{number}</WorkspaceLink>
                       {inv.isHistorical && inv.qbDocNumber && inv.qbDocNumber !== String(number) && (
                         <div className="text-xs text-titan-text-secondary">QuickBooks {inv.qbDocNumber}</div>
                       )}
-                    </InvoiceDataCell>;
+                    </ResizableTableCell>;
                   }
-                  case "jobOrder": { const jobOrder = inv.jobName || inv.orderName || inv.orderNumber || "—"; return <InvoiceDataCell key={column.id} className="text-titan-text-secondary"><span className="block truncate" title={jobOrder}>{jobOrder}</span></InvoiceDataCell>; }
-                  case "poNumber": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary"><span className="block truncate" title={inv.purchaseOrderNumber || undefined}>{inv.purchaseOrderNumber || "—"}</span></InvoiceDataCell>;
-                  case "orderNumber": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{inv.orderNumber || "—"}</InvoiceDataCell>;
-                  case "invoiceDate": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{formatInvoiceDocumentDate(inv as unknown as Record<string, unknown>, formatDate)}</InvoiceDataCell>;
-                  case "lastSent": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{inv.lastSentAt ? formatDate(inv.lastSentAt) : "Not sent"}</InvoiceDataCell>;
-                  case "dueDate": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{formatInvoiceDueDate(inv as unknown as Record<string, unknown>, formatDate)}</InvoiceDataCell>;
-                  case "approval": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{approvalLabel(inv)}</InvoiceDataCell>;
-                  case "jobStatus": return <InvoiceDataCell key={column.id} className="text-titan-text-secondary">{getOrderJobStatus(inv)}</InvoiceDataCell>;
-                  case "total": return <InvoiceDataCell key={column.id} className="text-right font-medium text-titan-text-primary">{formatCurrency(inv.displayTotal || inv.total)}</InvoiceDataCell>;
-                  case "balance": return <InvoiceDataCell key={column.id} className="text-right font-medium text-titan-warning">{formatCurrency(inv.displayRemaining ?? inv.balanceDue ?? inv.total)}</InvoiceDataCell>;
-                  case "invoiceStatus": return <InvoiceDataCell key={column.id}><span className={cn("inline-flex items-center px-2 py-0.5 rounded-full text-titan-xs font-medium border", getStatusStyle(inv.status))}>{inv.displayStatus || formatStatusLabel(inv.status)}</span></InvoiceDataCell>;
+                  case "jobOrder": { const jobOrder = inv.jobName || inv.orderName || inv.orderNumber || "—"; return <ResizableTableCell key={column.id} className="text-titan-text-secondary"><span className="block truncate" title={jobOrder}>{jobOrder}</span></ResizableTableCell>; }
+                  case "poNumber": return <ResizableTableCell key={column.id} className="text-titan-text-secondary"><span className="block truncate" title={inv.purchaseOrderNumber || undefined}>{inv.purchaseOrderNumber || "—"}</span></ResizableTableCell>;
+                  case "orderNumber": return <ResizableTableCell key={column.id} className="text-titan-text-secondary">{inv.orderNumber || "—"}</ResizableTableCell>;
+                  case "invoiceDate": return <ResizableTableCell key={column.id} className="text-titan-text-secondary">{formatInvoiceDocumentDate(inv as unknown as Record<string, unknown>, formatDate)}</ResizableTableCell>;
+                  case "lastSent": return <ResizableTableCell key={column.id} className="text-titan-text-secondary">{inv.lastSentAt ? formatDate(inv.lastSentAt) : "Not sent"}</ResizableTableCell>;
+                  case "dueDate": return <ResizableTableCell key={column.id} className="text-titan-text-secondary">{formatInvoiceDueDate(inv as unknown as Record<string, unknown>, formatDate)}</ResizableTableCell>;
+                  case "approval": return <ResizableTableCell key={column.id} className="text-titan-text-secondary">{approvalLabel(inv)}</ResizableTableCell>;
+                  case "jobStatus": return <ResizableTableCell key={column.id} className="text-titan-text-secondary">{getOrderJobStatus(inv)}</ResizableTableCell>;
+                  case "total": return <ResizableTableCell key={column.id} className="text-right font-medium text-titan-text-primary">{formatCurrency(inv.displayTotal || inv.total)}</ResizableTableCell>;
+                  case "balance": return <ResizableTableCell key={column.id} className="text-right font-medium text-titan-warning">{formatCurrency(inv.displayRemaining ?? inv.balanceDue ?? inv.total)}</ResizableTableCell>;
+                  case "invoiceStatus": return <ResizableTableCell key={column.id}><span className={cn("inline-flex items-center px-2 py-0.5 rounded-full text-titan-xs font-medium border", getStatusStyle(inv.status))}>{inv.displayStatus || formatStatusLabel(inv.status)}</span></ResizableTableCell>;
                   case "actions": return <td key={column.id} className="sticky right-0 z-10 bg-titan-bg-card px-3 py-3" onClick={(event) => event.stopPropagation()}><div className="flex flex-wrap items-center justify-end gap-2"><Button variant="outline" size="sm" onClick={() => navigate(invoiceDetailPath(inv))} aria-label={`View invoice ${inv.invoiceNumber}`}><Eye className="mr-1.5 h-4 w-4" />View</Button>{canTakePayment && canTakePaymentFromInvoiceList(inv) ? <Button variant="outline" size="sm" disabled={paymentOpen} onClick={() => openPayment([inv.id])} aria-label={`Take payment for invoice ${inv.invoiceNumber}`}><DollarSign className="mr-1.5 h-4 w-4" aria-hidden="true" />Take Payment</Button> : null}{isAdminOrOwner && canApprove(inv) ? <Button variant="outline" size="sm" disabled={approveInvoices.isPending} onClick={() => void approve(inv)}><Check className="mr-1.5 h-4 w-4" />Approve</Button> : null}{isAdminOrOwner && String(inv.importSource || "").toLowerCase() !== "quickbooks" ? <InvoiceSendQuickAction invoiceId={inv.id} invoiceNumber={inv.invoiceNumber} alreadySent={Boolean(inv.lastSentAt)} /> : null}<CloseJobOverrideAction target={inv.orderId ? { orderId: inv.orderId, orderNumber: inv.orderNumber, jobName: inv.jobName || inv.orderName, purchaseOrderNumber: inv.purchaseOrderNumber, customerName: inv.companyName || customerName || null, invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, jobStatus: getOrderJobStatus(inv) } : null} isAdminOrOwner={isAdminOrOwner} onOpen={setOverrideTarget} /></div></td>;
                   default: return null;
                 }
