@@ -156,8 +156,11 @@ describe("Invoices List payment entry point", () => {
 
   it("keeps active filter chips inside the wrapping Invoice toolbar without reserving a separate filter strip", () => {
     expect(invoicesPageSource).toContain('data-testid="invoice-active-filter-chips"');
-    expect(invoicesPageSource).toContain('className="mt-2 flex flex-wrap items-center gap-1 border-t border-border/60 pt-2" aria-label="Active invoice column filters"');
-    expect(invoicesPageSource).toContain('className="p-3" data-testid="invoice-toolbar"');
+    const filters = invoicesPageSource.slice(invoicesPageSource.indexOf('data-testid="invoice-filter-toolbar"'), invoicesPageSource.indexOf('        {/* Invoices Table */}'));
+    expect(filters).toContain('aria-label="Active invoice column filters"');
+    expect(filters).toContain('className="flex flex-wrap items-center gap-2"');
+    expect(filters).toContain('renderPaginationControls("top")');
+    expect(filters).not.toContain('renderPageSize("top")');
     expect(invoicesPageSource).toContain('onClick={() => clearActiveFilter(key)}');
     expect(invoicesPageSource).toContain('onClick={clearAllFilters}>Clear all</Button>');
     expect(invoicesPageSource).not.toContain('border-t border-titan-border-subtle px-3 pb-3 pt-2');
@@ -212,7 +215,13 @@ describe("Invoices List payment entry point", () => {
     expect(invoicesPageSource).toContain("getInvoiceTotalsVisible");
     expect(invoicesPageSource).toContain("setInvoiceTotalsVisible");
     expect(invoicesPageSource).toContain("flex flex-wrap items-center gap-2");
-    expect(invoicesPageSource).toContain("min-w-[16rem] max-w-xl flex-1 basis-[22rem]");
+    expect(invoicesPageSource).toContain('containerClassName="min-w-0 flex-1 basis-56"');
+    expect(invoicesPageSource).toContain('<h1 className="sr-only">Invoices</h1>');
+    expect(invoicesPageSource).not.toContain("Manage invoices and payments");
+    const toolbar = invoicesPageSource.slice(invoicesPageSource.indexOf('data-testid="invoice-toolbar"'), invoicesPageSource.indexOf('data-testid="invoice-summary-strip"'));
+    expect(toolbar).toContain('renderPageSize("top")');
+    expect(toolbar.indexOf('data-testid="invoice-email-queue-open"')).toBeLessThan(toolbar.indexOf('testId="invoice-columns-open"'));
+    expect(toolbar.indexOf('testId="invoice-columns-open"')).toBeLessThan(toolbar.indexOf("Create from Order"));
   });
 
   it("keeps bulk selection explicit across page navigation", () => {

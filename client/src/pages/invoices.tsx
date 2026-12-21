@@ -38,7 +38,6 @@ import { CustomerMultiSelect } from "@/components/CustomerMultiSelect";
 import { useTableColumnConfig, type ColumnConfig } from "@/hooks/useTableColumnConfig";
 import {
   Page,
-  PageHeader,
   ContentLayout,
   DataCard,
   TitanSearchInput,
@@ -936,19 +935,34 @@ export default function InvoicesListPage() {
     }
   };
 
+  const renderPageSize = (position: "top" | "bottom") => (
+    <div className="flex items-center gap-1 whitespace-nowrap">
+      {position === "top" && <Label htmlFor="invoice-rows-per-page" className="text-xs text-muted-foreground">Rows per page</Label>}
+      <Select value={String(pageSize)} onValueChange={value => setPageSize(Number(value))}>
+        <SelectTrigger id={position === "top" ? "invoice-rows-per-page" : undefined}
+          className={position === "top" ? "h-8 w-14 px-1.5 text-xs" : "h-8 w-[132px]"}
+          aria-label={position === "bottom" ? "Invoices per page (bottom)" : undefined}>
+          <SelectValue>{position === "top" ? pageSize : `${pageSize} per page`}</SelectValue>
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="25">25 per page</SelectItem>
+          <SelectItem value="50">50 per page</SelectItem>
+          <SelectItem value="100">100 per page</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
+  );
+
   const renderPaginationControls = (position: "top" | "bottom") => (
     <>
-      <div className="text-sm text-muted-foreground" aria-live="polite">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground" aria-live="polite">
         {totalCount === 0 ? "0 invoices" : `${(currentPage - 1) * (pagination?.pageSize ?? pageSize) + 1}–${Math.min(currentPage * (pagination?.pageSize ?? pageSize), totalCount)} of ${totalCount} invoices`}
-        {invoiceResponse?.totalsByCurrency?.map(t => <span className="ml-2" key={t.currency}>Filtered total: {(t.totalCents / 100).toFixed(2)} {t.currency}</span>)}
+        {invoiceResponse?.totalsByCurrency?.map(t => <span key={t.currency}>Filtered total: {(t.totalCents / 100).toFixed(2)} {t.currency}</span>)}
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <Select value={String(pageSize)} onValueChange={(value) => setPageSize(Number(value))}>
-          <SelectTrigger className="w-[132px]" aria-label={`Invoices per page (${position})`}><SelectValue /></SelectTrigger>
-          <SelectContent><SelectItem value="25">25 per page</SelectItem><SelectItem value="50">50 per page</SelectItem><SelectItem value="100">100 per page</SelectItem></SelectContent>
-        </Select>
+        {position === "bottom" && renderPageSize(position)}
         <Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={isLoading || currentPage <= 1} aria-label={`Previous invoice page (${position})`}><ChevronLeft className="h-4 w-4" /></Button>
-        <span className="min-w-[92px] text-center text-sm text-muted-foreground">Page {currentPage} of {totalPages}</span>
+        <span className="whitespace-nowrap text-center text-sm text-muted-foreground">Page {currentPage} of {totalPages}</span>
         <Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={isLoading || currentPage >= totalPages} aria-label={`Next invoice page (${position})`}><ChevronRight className="h-4 w-4" /></Button>
       </div>
     </>
@@ -961,57 +975,15 @@ export default function InvoicesListPage() {
   );
 
   return (
-    <Page maxWidth="full">
-      <PageHeader
-        title="Invoices"
-        subtitle="Manage invoices and payments"
-        actions={
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <InvoiceBulkActions selectedCount={selectedCount} permissions={bulkPermissions}
-                sending={batchSendInvoices.isPending} markingSent={bulkMarkInvoicesSent.isPending} approving={approveInvoices.isPending}
-                onSend={() => void handleBatchSend()} onMarkSent={() => setMarkSelectedSentOpen(true)}
-                onApprove={() => void handleApproveSelected()} onAddPayment={() => setCustomerPaymentOpen(true)} />
-              {isAdminOrOwner && <Button asChild>
-                <Link to={ROUTES.orders.list}>
-                  <Plus className="mr-2 h-4 w-4" />
-                  Create from Order
-                </Link>
-              </Button>}
-            </div>
-        }
-      />
-
-      <ContentLayout>
-        <MultiInvoicePaymentDialog open={customerPaymentOpen && bulkPermissions?.payment === true} onOpenChange={setCustomerPaymentOpen} invoiceIds={Array.from(selectedInvoiceIds)} onSuccess={() => setSelectedInvoiceIds(new Set())} />
-        {showTotals && (
-          <div className="grid divide-y rounded-titan-lg border border-titan-border-subtle bg-titan-bg-card shadow-titan-card sm:grid-cols-2 sm:divide-x sm:divide-y-0 lg:grid-cols-4" data-testid="invoice-summary-strip">
-            <div className="px-3 py-2.5"><div className="text-xs font-medium text-titan-text-muted">Total Outstanding</div><div className="mt-0.5 text-lg font-bold text-titan-text-primary">{summary ? formatCurrency(summary.totalOutstandingCents / 100) : EMPTY_VALUE}</div></div>
-            <div className="px-3 py-2.5"><div className="text-xs font-medium text-titan-text-muted">Overdue</div><div className="mt-0.5 text-lg font-bold text-titan-text-primary">{summary?.overdueCount ?? EMPTY_VALUE}</div></div>
-            <div className="px-3 py-2.5"><div className="text-xs font-medium text-titan-text-muted">Paid This Month</div><div className="mt-0.5 text-lg font-bold text-titan-text-primary">{summary ? formatCurrency(summary.paidThisMonthCents / 100) : EMPTY_VALUE}</div></div>
-            <div className="px-3 py-2.5"><div className="text-xs font-medium text-titan-text-muted">Total Invoices</div><div className="mt-0.5 text-lg font-bold text-titan-text-primary">{summary?.totalInvoices ?? EMPTY_VALUE}</div></div>
-          </div>
-        )}
-        {isError && (
-          <DataCard className="border-destructive/40 text-sm text-destructive">
-            <div role="alert">{error instanceof Error ? error.message : "Invoice dashboard data could not be loaded."}</div>
-          </DataCard>
-        )}
-
-        <DataCard noPadding>
-          <div className="p-3" data-testid="invoice-toolbar">
-            <div className="flex flex-wrap items-center gap-2">
-            <TitanSearchInput
-              placeholder="Search invoice, customer, contact, order, PO, or job..."
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
-              }}
-              containerClassName="min-w-[16rem] max-w-xl flex-1 basis-[22rem]"
-            />
+    <Page maxWidth="full" className="py-3">
+      <h1 className="sr-only">Invoices</h1>
+      <ContentLayout className="space-y-2">
+        <div role="group" aria-label="Invoice list controls" className="flex flex-wrap items-center gap-2" data-testid="invoice-toolbar">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button type="button" variant="outline" className="gap-1.5" data-testid="invoice-preset-menu">
-                  Preset: {activePresetLabel}<ChevronDown className="h-3.5 w-3.5" />
+                <Button type="button" variant="outline" size="sm" className="h-8 max-w-full gap-1.5 px-2 text-xs" data-testid="invoice-preset-menu">
+                  <span className="min-w-0 truncate">Preset: {activePresetLabel}</span><ChevronDown className="size-3.5 shrink-0" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="start" className="w-64">
@@ -1025,9 +997,76 @@ export default function InvoicesListPage() {
                 <DropdownMenuItem onSelect={() => setSavedViewsOpen(true)}>Manage Saved Views</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild><Button type="button" variant="outline" size="sm" className="h-8 gap-1.5 px-2 text-xs">View<ChevronDown className="h-3.5 w-3.5" /></Button></DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="w-60">
+                <DropdownMenuCheckboxItem checked={showTotals} onSelect={(event) => event.preventDefault()} onCheckedChange={toggleTotals}>Show Totals</DropdownMenuCheckboxItem>
+                <DropdownMenuCheckboxItem checked={preferences.stickySortingAndFilters} onSelect={(event) => event.preventDefault()} onCheckedChange={handleStickySortingAndFiltersChange}>Sticky Sorting &amp; Filters</DropdownMenuCheckboxItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem disabled={!hasNonDefaultSort} onSelect={resetSort}><RotateCcw className="h-4 w-4" />Reset Sort</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            {renderPageSize("top")}
+          </div>
+          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+            {isAdminOrOwner ? <Button type="button" variant="outline" size="sm" className="h-8 gap-1.5 px-2 text-xs" onClick={() => setEmailQueueOpen(true)} data-testid="invoice-email-queue-open">
+              <Mail className="size-4" aria-hidden="true" />Email &amp; Notification Queue{emailQueue.data?.counts.active ? ` (${emailQueue.data.counts.active})` : emailQueue.data?.counts.needsReview ? ` (${emailQueue.data.counts.needsReview} review)` : emailQueue.data?.counts.failed ? ` (${emailQueue.data.counts.failed})` : ''}
+            </Button> : null}
+            <ConfiguredColumnEditor {...sizing.editorProps} onReset={resetTable} testId="invoice-columns-open" />
+            {isAdminOrOwner && <Button asChild size="sm" className="h-8 gap-1.5 px-2 text-xs">
+              <Link to={ROUTES.orders.list}>
+                <Plus className="size-4" aria-hidden="true" />
+                Create from Order
+              </Link>
+            </Button>}
+          </div>
+        </div>
+        <MultiInvoicePaymentDialog open={customerPaymentOpen && bulkPermissions?.payment === true} onOpenChange={setCustomerPaymentOpen} invoiceIds={Array.from(selectedInvoiceIds)} onSuccess={() => setSelectedInvoiceIds(new Set())} />
+        {showTotals && (
+          <dl className="grid grid-cols-2 divide-x divide-titan-border-subtle rounded-titan-lg border border-titan-border-subtle bg-titan-bg-card lg:grid-cols-4" data-testid="invoice-summary-strip">
+            <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 px-3 py-1.5">
+              <dt className="text-xs font-medium text-titan-text-muted">Total Outstanding</dt>
+              <dd className="min-w-0 break-words text-sm font-semibold tabular-nums text-titan-text-primary">{summary ? formatCurrency(summary.totalOutstandingCents / 100) : EMPTY_VALUE}</dd>
+            </div>
+            <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 px-3 py-1.5">
+              <dt className="text-xs font-medium text-titan-text-muted">Overdue</dt>
+              <dd className="text-sm font-semibold tabular-nums text-titan-text-primary">{summary?.overdueCount ?? EMPTY_VALUE}</dd>
+            </div>
+            <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 px-3 py-1.5 max-lg:border-t">
+              <dt className="text-xs font-medium text-titan-text-muted">Paid This Month</dt>
+              <dd className="min-w-0 break-words text-sm font-semibold tabular-nums text-titan-text-primary">{summary ? formatCurrency(summary.paidThisMonthCents / 100) : EMPTY_VALUE}</dd>
+            </div>
+            <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 px-3 py-1.5 max-lg:border-t">
+              <dt className="text-xs font-medium text-titan-text-muted">Total Invoices</dt>
+              <dd className="text-sm font-semibold tabular-nums text-titan-text-primary">{summary?.totalInvoices ?? EMPTY_VALUE}</dd>
+            </div>
+          </dl>
+        )}
+        {isError && (
+          <DataCard className="border-destructive/40 text-sm text-destructive">
+            <div role="alert">{error instanceof Error ? error.message : "Invoice dashboard data could not be loaded."}</div>
+          </DataCard>
+        )}
+
+        <InvoiceBulkActions selectedCount={selectedCount} permissions={bulkPermissions}
+          sending={batchSendInvoices.isPending} markingSent={bulkMarkInvoicesSent.isPending} approving={approveInvoices.isPending}
+          onSend={() => void handleBatchSend()} onMarkSent={() => setMarkSelectedSentOpen(true)}
+          onApprove={() => void handleApproveSelected()} onAddPayment={() => setCustomerPaymentOpen(true)} />
+        <div role="group" aria-label="Invoice search and filters" data-testid="invoice-filter-toolbar">
+          <div className="flex flex-wrap items-center gap-2">
+            <TitanSearchInput
+              placeholder="Search invoice, customer, contact, order, PO, or job..."
+              aria-label="Search invoices"
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+              }}
+              className="h-9"
+              containerClassName="min-w-0 flex-1 basis-56"
+            />
             <Popover>
               <PopoverTrigger asChild>
-                <Button type="button" variant="outline" className="gap-2">
+                <Button type="button" variant="outline" className="h-9 gap-2">
                   <Filter className="h-4 w-4" />
                   Filters{activeFilters.length ? ` (${activeFilters.length})` : ""}
                 </Button>
@@ -1082,35 +1121,21 @@ export default function InvoicesListPage() {
                 </div>
               </PopoverContent>
             </Popover>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild><Button type="button" variant="outline" className="gap-1.5">View<ChevronDown className="h-3.5 w-3.5" /></Button></DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-60">
-                <DropdownMenuCheckboxItem checked={showTotals} onSelect={(event) => event.preventDefault()} onCheckedChange={toggleTotals}>Show Summary Cards</DropdownMenuCheckboxItem>
-                <DropdownMenuCheckboxItem checked={preferences.stickySortingAndFilters} onSelect={(event) => event.preventDefault()} onCheckedChange={handleStickySortingAndFiltersChange}>Sticky Sorting &amp; Filters</DropdownMenuCheckboxItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem disabled={!hasNonDefaultSort} onSelect={resetSort}><RotateCcw className="h-4 w-4" />Reset Sort</DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-            {isAdminOrOwner ? <Button type="button" variant="outline" size="sm" onClick={() => setEmailQueueOpen(true)} data-testid="invoice-email-queue-open">
-              <Mail className="mr-2 h-4 w-4" />Email &amp; Notification Queue{emailQueue.data?.counts.active ? ` (${emailQueue.data.counts.active})` : emailQueue.data?.counts.needsReview ? ` (${emailQueue.data.counts.needsReview} review)` : emailQueue.data?.counts.failed ? ` (${emailQueue.data.counts.failed})` : ''}
-            </Button> : null}
-            <div className="ml-auto flex flex-wrap items-center gap-2" data-testid="invoice-pagination-top">
+            <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-3 gap-y-2" data-testid="invoice-pagination-top">
               {renderPaginationControls("top")}
-              <ConfiguredColumnEditor {...sizing.editorProps} onReset={resetTable} testId="invoice-columns-open" />
             </div>
-            </div>
-            {activeFilters.length > 0 && (
-              <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-border/60 pt-2" aria-label="Active invoice column filters" data-testid="invoice-active-filter-chips">
-                {activeFilters.map(({ key, label, value }) => (
-                  <Button key={key} type="button" variant="secondary" size="sm" className="h-7 gap-1" onClick={() => clearActiveFilter(key)}>
-                    {label}: {value} <X className="h-3 w-3" />
-                  </Button>
-                ))}
-                <Button type="button" variant="ghost" size="sm" className="h-7 px-2" onClick={clearAllFilters}>Clear all</Button>
-              </div>
-            )}
           </div>
-        </DataCard>
+          {activeFilters.length > 0 && (
+            <div className="mt-1 flex flex-wrap items-center gap-1" aria-label="Active invoice column filters" data-testid="invoice-active-filter-chips">
+              {activeFilters.map(({ key, label, value }) => (
+                <Button key={key} type="button" variant="secondary" size="sm" className="h-7 gap-1" onClick={() => clearActiveFilter(key)}>
+                  {label}: {value} <X className="h-3 w-3" />
+                </Button>
+              ))}
+              <Button type="button" variant="ghost" size="sm" className="h-7 px-2" onClick={clearAllFilters}>Clear all</Button>
+            </div>
+          )}
+        </div>
 
         {/* Invoices Table */}
         <TitanTableContainer>
