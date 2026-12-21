@@ -31,14 +31,14 @@ interface TitanTableProps extends React.TableHTMLAttributes<HTMLTableElement> {
   scrollInParent?: boolean;
 }
 
-export function TitanTable({ children, className, scrollInParent, ...props }: TitanTableProps) {
+export const TitanTable = React.forwardRef<HTMLTableElement, TitanTableProps>(function TitanTable({ children, className, scrollInParent, ...props }, ref) {
   const table = (
-    <table className={cn("w-full", className)} {...props}>
+    <table ref={ref} className={cn("w-full", className)} {...props}>
       {children}
     </table>
   );
   return scrollInParent ? table : <div className="overflow-x-auto">{table}</div>;
-}
+});
 
 // ============================================================
 // TABLE HEADER

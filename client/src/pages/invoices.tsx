@@ -1,3 +1,5 @@
+import { ConfiguredColumnHead, configuredTableClassName } from "@/components/titan/ConfiguredTableColumns";
+import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnWidths } from "@/components/titan/ConfiguredColumnEditor";
 import { InvoiceCustomerReleaseAction } from "@/components/InvoiceCustomerReleaseAction";
 import { READY_TO_FINALIZE_JOB_STATUSES, READY_TO_FINALIZE_SEND_STATUS } from "@shared/invoiceReadyToFinalize";
 import { formatInvoiceDocumentDate, formatInvoiceDueDate } from "@/lib/invoiceDocumentDate";
@@ -13,7 +15,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronLeft, ChevronRight, Eye, Filter, Plus, FileText, Mail, RotateCcw, Settings2, X } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Eye, Filter, Plus, FileText, Mail, RotateCcw, X } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
 import { apiFetch } from "@/lib/queryClient";
@@ -58,28 +60,28 @@ import { CloseJobOverrideAction, CloseJobOverrideDialog, type CloseJobOverrideTa
 import { OrderNumberLink } from "@/components/orders/OrderNumberLink";
 import { MultiInvoicePaymentDialog } from "@/components/invoices/MultiInvoicePaymentDialog";
 import { useInvoiceTableWidths } from "@/components/invoices/useInvoiceTableWidths";
-import { ResizableTableCell, resizableTableContentClassName } from "@/components/titan/ResizableTableCell";
+import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
 import { useAssistantWorkspace } from "@/features/assistant/AssistantWorkspaceProvider";
 
 const EMPTY_VALUE = "\u2014";
 
 const GLOBAL_INVOICE_COLUMNS: ColumnConfig[] = [
   { id: "select", label: "Select", visible: true, order: 0, locked: true, width: 48, minWidth: 48, maxWidth: 80 },
-  { id: "customer", label: "Customer", visible: true, order: 1, width: 220 },
-  { id: "contact", label: "Contact", visible: true, order: 2, width: 190 },
-  { id: "jobName", label: "Job / Order Name", visible: true, order: 3, width: 260 },
-  { id: "purchaseOrderNumber", label: "PO #", visible: true, order: 4, width: 140 },
-  { id: "orderNumber", label: "Order #", visible: true, order: 5, width: 130 },
-  { id: "invoiceNumber", label: "Invoice #", visible: true, order: 6, required: true, width: 140 },
-  { id: "issueDate", label: "Issue Date", visible: true, order: 7, width: 130 },
-  { id: "dueDate", label: "Due Date", visible: true, order: 8, width: 130 },
-  { id: "status", label: "Invoice Status", visible: true, order: 9, width: 150 },
-  { id: "approval", label: "Approval", visible: true, order: 10, width: 130 },
-  { id: "jobStatus", label: "Job Status", visible: true, order: 11, width: 160 },
-  { id: "lastSentAt", label: "Last Sent", visible: true, order: 12, width: 160 },
-  { id: "total", label: "Total", visible: true, order: 13, width: 120 },
-  { id: "paid", label: "Paid", visible: true, order: 14, width: 110 },
-  { id: "balance", label: "Balance", visible: true, order: 15, width: 130 },
+  { id: "customer", label: "Customer", visible: true, order: 1, width: 220, maxWidth: null },
+  { id: "contact", label: "Contact", visible: true, order: 2, width: 190, maxWidth: null },
+  { id: "jobName", label: "Job / Order Name", visible: true, order: 3, width: 260, maxWidth: null },
+  { id: "purchaseOrderNumber", label: "PO #", visible: true, order: 4, width: 140, maxWidth: null },
+  { id: "orderNumber", label: "Order #", visible: true, order: 5, width: 130, maxWidth: null },
+  { id: "invoiceNumber", label: "Invoice #", visible: true, order: 6, required: true, width: 140, maxWidth: null },
+  { id: "issueDate", label: "Issue Date", visible: true, order: 7, width: 130, maxWidth: null },
+  { id: "dueDate", label: "Due Date", visible: true, order: 8, width: 130, maxWidth: null },
+  { id: "status", label: "Invoice Status", visible: true, order: 9, width: 150, maxWidth: null },
+  { id: "approval", label: "Approval", visible: true, order: 10, width: 130, maxWidth: null },
+  { id: "jobStatus", label: "Job Status", visible: true, order: 11, width: 160, maxWidth: null },
+  { id: "lastSentAt", label: "Last Sent", visible: true, order: 12, width: 160, maxWidth: null },
+  { id: "total", label: "Total", visible: true, order: 13, width: 120, maxWidth: null },
+  { id: "paid", label: "Paid", visible: true, order: 14, width: 110, maxWidth: null },
+  { id: "balance", label: "Balance", visible: true, order: 15, width: 130, maxWidth: null },
   { id: "actions", label: "Actions", visible: true, order: 16, locked: true, width: 230, minWidth: 220, maxWidth: 500 },
 ];
 
@@ -316,8 +318,10 @@ export default function InvoicesListPage() {
     `global_invoices:org_${user?.lastActiveOrgId ?? "unknown"}:user_${user?.id ?? "anonymous"}`,
     GLOBAL_INVOICE_COLUMNS,
   );
+  const table = useRef<HTMLTableElement>(null);
+  const renderedColumns = useConfiguredColumnWidths(invoiceTableConfig.columns, table);
   const { setTableViewport, dataColumns, actionsColumn, tableWidth, actionsWidth, spareWidth, columnCount, renderResizeHandle } =
-    useInvoiceTableWidths(invoiceTableConfig.columns, invoiceTableConfig.setColumnWidth);
+    useInvoiceTableWidths(renderedColumns, invoiceTableConfig.setColumnWidth);
   useEffect(() => {
     if (!user?.id || !invoicePreferenceScope) return;
     const visitKey = `${invoicePreferenceScope}:${searchParams.toString()}`;
@@ -391,7 +395,6 @@ export default function InvoicesListPage() {
   const [emailQueueOpen, setEmailQueueOpen] = useState(false);
   const [emailQueueView, setEmailQueueView] = useState<'active' | 'failed' | 'sent' | 'canceled' | 'superseded' | 'all'>('active');
   const [emailQueuePage, setEmailQueuePage] = useState(1);
-  const [columnsOpen, setColumnsOpen] = useState(false);
   const [savedViewsOpen, setSavedViewsOpen] = useState(false);
   const [saveViewOpen, setSaveViewOpen] = useState(false);
   const [savedViewName, setSavedViewName] = useState("");
@@ -725,31 +728,11 @@ export default function InvoicesListPage() {
     || sortKey !== DEFAULT_INVOICE_LIST_PREFERENCES.sortKey
     || sortDir !== DEFAULT_INVOICE_LIST_PREFERENCES.sortDir;
 
-  const renderSortIcon = (key: InvoiceSortKey) => {
-    if (sortKey !== key) return <ArrowUpDown className="h-3.5 w-3.5 opacity-50" />;
-    return sortDir === "asc" ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />;
-  };
-
   const renderSortableHead = (column: ColumnConfig) => (
-    <TitanTableHead
-      key={column.id}
-      className={`relative z-0 select-none px-0 transition-colors hover:bg-muted/60 focus-within:bg-muted/60 ${["total", "paid", "balance"].includes(column.id) ? "text-right" : ""}`}
-      title={column.label}
-      aria-sort={sortKey === column.id ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
-    >
-      <div className={resizableTableContentClassName}>
-        <button
-          type="button"
-          className={`flex min-h-8 w-full items-center gap-1 rounded-sm px-1 py-1 font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring ${["total", "paid", "balance"].includes(column.id) ? "justify-end text-right" : "text-left"}`}
-          aria-label={`Sort by ${column.label} ${sortKey === column.id && sortDir === "asc" ? "descending" : "ascending"}`}
-          onClick={() => handleSort(column.id as InvoiceSortKey)}
-        >
-          <span className="truncate">{column.label}</span>
-          {renderSortIcon(column.id as InvoiceSortKey)}
-        </button>
-      </div>
-      {renderResizeHandle(column)}
-    </TitanTableHead>
+    <ConfiguredColumnHead key={column.id} label={columnHeading(column)}
+      align={["total", "paid", "balance"].includes(column.id) ? "right" : "left"}
+      sort={sortKey === column.id ? sortDir : "none"}
+      onSort={() => handleSort(column.id as InvoiceSortKey)} divider={renderResizeHandle(column)} />
   );
 
   const textOrEmpty = (value: unknown) => {
@@ -924,7 +907,7 @@ export default function InvoicesListPage() {
     switch (column.id) {
       case "select":
         return <TitanTableHead key={column.id} className="relative z-0 px-2"><Checkbox checked={allVisibleApprovableSelected} onCheckedChange={(checked) => toggleAllVisible(checked === true)} aria-label="Select all visible accounting-approvable invoices" />{renderResizeHandle(column)}</TitanTableHead>;
-      case "actions": return <TitanTableHead key={column.id} className="sticky right-0 z-10 bg-background px-2 text-right">Actions{renderResizeHandle(column)}</TitanTableHead>;
+      case "actions": return <ConfiguredColumnHead key={column.id} label={column.label} align="right" className="sticky right-0 z-10 bg-background" divider={renderResizeHandle(column)} />;
       default: return renderSortableHead(column);
     }
   };
@@ -932,21 +915,21 @@ export default function InvoicesListPage() {
   const renderInvoiceCell = (invoice: InvoiceListItem, column: ColumnConfig) => {
     switch (column.id) {
       case "select": return <TitanTableCell key={column.id} className="px-2" onClick={(event) => event.stopPropagation()}><Checkbox checked={selectedInvoiceIds.has(invoice.id)} disabled={!isInvoiceSelectable(invoice)} onClickCapture={(event) => { invoiceCheckboxClickRef.current = { invoiceId: invoice.id, shiftKey: event.shiftKey }; }} onCheckedChange={(checked) => { const click = invoiceCheckboxClickRef.current; invoiceCheckboxClickRef.current = null; toggleSelected(invoice.id, checked === true, click?.invoiceId === invoice.id && click.shiftKey); }} aria-label={`Select invoice ${invoice.invoiceNumber}`} /></TitanTableCell>;
-      case "customer": return <ResizableTableCell key={column.id}><div className="truncate font-medium" title={textOrEmpty(invoice.customerName || invoice.companyName)}>{textOrEmpty(invoice.customerName || invoice.companyName)}</div></ResizableTableCell>;
-      case "contact": return <ResizableTableCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.contactName)}>{textOrEmpty(invoice.contactName)}</div>{invoice.contactEmail && <div className="truncate text-xs text-muted-foreground" title={invoice.contactEmail}>{invoice.contactEmail}</div>}</ResizableTableCell>;
-      case "jobName": return <ResizableTableCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.jobName || invoice.orderName)}>{textOrEmpty(invoice.jobName || invoice.orderName)}</div></ResizableTableCell>;
-      case "purchaseOrderNumber": return <ResizableTableCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.purchaseOrderNumber)}>{textOrEmpty(invoice.purchaseOrderNumber)}</div></ResizableTableCell>;
-      case "orderNumber": return <ResizableTableCell key={column.id}><div className="truncate" title={textOrEmpty(invoice.orderNumber)}><OrderNumberLink orderId={invoice.orderId} orderNumber={invoice.orderNumber} /></div></ResizableTableCell>;
-      case "invoiceNumber": return <ResizableTableCell key={column.id} className="font-medium"><Link to={invoiceDetailPath(invoice)} className="block truncate text-titan-accent hover:underline" onClick={(event) => event.stopPropagation()}>{resolveDocumentDisplayNumber({ displayNumber: invoice.displayNumber, numberCore: invoice.numberCore, legacyNumber: invoice.invoiceNumber }) || invoice.invoiceNumber}</Link></ResizableTableCell>;
-      case "issueDate": return <ResizableTableCell key={column.id}>{formatInvoiceDate(invoice)}</ResizableTableCell>;
-      case "dueDate": return <ResizableTableCell key={column.id}>{formatInvoiceDueDate(invoice as unknown as Record<string, unknown>, formatDate)}</ResizableTableCell>;
-      case "status": return <ResizableTableCell key={column.id}><StatusPill variant={getStatusVariant(invoice.status)}>{invoice.displayStatus || statusLabels[invoice.status] || invoice.status}</StatusPill></ResizableTableCell>;
-      case "approval": return <ResizableTableCell key={column.id} onClick={(event) => event.stopPropagation()}>{approvalState(invoice) === "Approved for Accounting" ? <StatusPill variant="info">Approved</StatusPill> : isAdminOrOwner ? <Button type="button" variant="outline" size="sm" className="h-7 whitespace-nowrap px-2 text-xs" aria-label={`Approve invoice ${invoice.invoiceNumber} for accounting`} disabled={approveInvoices.isPending} onClick={(event) => { event.stopPropagation(); void handleApproveInvoice(invoice); }}><Check className="mr-1 h-3.5 w-3.5" aria-hidden="true" />{approvingInvoiceId === invoice.id && approveInvoices.isPending ? "Approving…" : "Approve"}</Button> : <StatusPill variant={approvalState(invoice) === "Needs Reapproval" ? "warning" : "muted"}>Not Approved</StatusPill>}</ResizableTableCell>;
-      case "jobStatus": return <ResizableTableCell key={column.id}>{getOrderJobStatus(invoice)}</ResizableTableCell>;
-      case "lastSentAt": return <ResizableTableCell key={column.id}><div className="space-y-1"><div>{invoice.lastSentAt ? formatDate(invoice.lastSentAt) : EMPTY_VALUE}</div><span title={invoice.emailDeliveryStatus === "failed" ? invoice.emailDeliveryFailureReason || "Invoice delivery failed" : undefined}><StatusPill variant={getEmailDeliveryStatus(invoice).variant}>{getEmailDeliveryStatus(invoice).label}</StatusPill></span></div></ResizableTableCell>;
-      case "total": return <ResizableTableCell key={column.id} className="text-right">{formatCurrency(invoice.displayTotal ?? invoice.total)}</ResizableTableCell>;
-      case "paid": return <ResizableTableCell key={column.id} className="text-right">{formatCurrency(invoice.displayPaid ?? invoice.amountPaid)}</ResizableTableCell>;
-      case "balance": return <ResizableTableCell key={column.id} className="text-right font-semibold">{formatCurrency(invoice.displayRemaining ?? invoice.balanceDue ?? Number(invoice.total) - Number(invoice.amountPaid))}</ResizableTableCell>;
+      case "customer": return <ResizableTableCell key={column.id} columnId={column.id}><div className="truncate font-medium" title={textOrEmpty(invoice.customerName || invoice.companyName)}>{textOrEmpty(invoice.customerName || invoice.companyName)}</div></ResizableTableCell>;
+      case "contact": return <ResizableTableCell key={column.id} columnId={column.id}><div className="truncate" title={textOrEmpty(invoice.contactName)}>{textOrEmpty(invoice.contactName)}</div>{invoice.contactEmail && <div className="truncate text-xs text-muted-foreground" title={invoice.contactEmail}>{invoice.contactEmail}</div>}</ResizableTableCell>;
+      case "jobName": return <ResizableTableCell key={column.id} columnId={column.id}><div className="truncate" title={textOrEmpty(invoice.jobName || invoice.orderName)}>{textOrEmpty(invoice.jobName || invoice.orderName)}</div></ResizableTableCell>;
+      case "purchaseOrderNumber": return <ResizableTableCell key={column.id} columnId={column.id}><div className="truncate" title={textOrEmpty(invoice.purchaseOrderNumber)}>{textOrEmpty(invoice.purchaseOrderNumber)}</div></ResizableTableCell>;
+      case "orderNumber": return <ResizableTableCell key={column.id} columnId={column.id}><div className="truncate" title={textOrEmpty(invoice.orderNumber)}><OrderNumberLink orderId={invoice.orderId} orderNumber={invoice.orderNumber} /></div></ResizableTableCell>;
+      case "invoiceNumber": return <ResizableTableCell key={column.id} columnId={column.id} className="font-medium"><Link to={invoiceDetailPath(invoice)} className="block truncate text-titan-accent hover:underline" onClick={(event) => event.stopPropagation()}>{resolveDocumentDisplayNumber({ displayNumber: invoice.displayNumber, numberCore: invoice.numberCore, legacyNumber: invoice.invoiceNumber }) || invoice.invoiceNumber}</Link></ResizableTableCell>;
+      case "issueDate": return <ResizableTableCell key={column.id} columnId={column.id}>{formatInvoiceDate(invoice)}</ResizableTableCell>;
+      case "dueDate": return <ResizableTableCell key={column.id} columnId={column.id}>{formatInvoiceDueDate(invoice as unknown as Record<string, unknown>, formatDate)}</ResizableTableCell>;
+      case "status": return <ResizableTableCell key={column.id} columnId={column.id}><StatusPill variant={getStatusVariant(invoice.status)}>{invoice.displayStatus || statusLabels[invoice.status] || invoice.status}</StatusPill></ResizableTableCell>;
+      case "approval": return <ResizableTableCell key={column.id} columnId={column.id} onClick={(event) => event.stopPropagation()}>{approvalState(invoice) === "Approved for Accounting" ? <StatusPill variant="info">Approved</StatusPill> : isAdminOrOwner ? <Button type="button" variant="outline" size="sm" className="h-7 whitespace-nowrap px-2 text-xs" aria-label={`Approve invoice ${invoice.invoiceNumber} for accounting`} disabled={approveInvoices.isPending} onClick={(event) => { event.stopPropagation(); void handleApproveInvoice(invoice); }}><Check className="mr-1 h-3.5 w-3.5" aria-hidden="true" />{approvingInvoiceId === invoice.id && approveInvoices.isPending ? "Approving…" : "Approve"}</Button> : <StatusPill variant={approvalState(invoice) === "Needs Reapproval" ? "warning" : "muted"}>Not Approved</StatusPill>}</ResizableTableCell>;
+      case "jobStatus": return <ResizableTableCell key={column.id} columnId={column.id}>{getOrderJobStatus(invoice)}</ResizableTableCell>;
+      case "lastSentAt": return <ResizableTableCell key={column.id} columnId={column.id}><div className="space-y-1">{invoice.lastSentAt && <div>{formatDate(invoice.lastSentAt)}</div>}<span title={invoice.emailDeliveryStatus === "failed" ? invoice.emailDeliveryFailureReason || "Invoice delivery failed" : undefined}><StatusPill variant={getEmailDeliveryStatus(invoice).variant}>{getEmailDeliveryStatus(invoice).label}</StatusPill></span></div></ResizableTableCell>;
+      case "total": return <ResizableTableCell key={column.id} columnId={column.id} className="text-right">{formatCurrency(invoice.displayTotal ?? invoice.total)}</ResizableTableCell>;
+      case "paid": return <ResizableTableCell key={column.id} columnId={column.id} className="text-right">{formatCurrency(invoice.displayPaid ?? invoice.amountPaid)}</ResizableTableCell>;
+      case "balance": return <ResizableTableCell key={column.id} columnId={column.id} className="text-right font-semibold">{formatCurrency(invoice.displayRemaining ?? invoice.balanceDue ?? Number(invoice.total) - Number(invoice.amountPaid))}</ResizableTableCell>;
       case "actions": return <TitanTableCell key={column.id} className="sticky right-0 z-10 bg-background px-2" onClick={(event) => event.stopPropagation()}><TooltipProvider delayDuration={250}><div className="flex flex-wrap items-center justify-end gap-1"><InvoiceCustomerReleaseAction invoice={invoice} canRelease={Boolean(isAdminOrOwner)} compact />{renderInvoiceEmailButton(invoice)}<CloseJobOverrideAction target={invoice.orderId ? { orderId: invoice.orderId, orderNumber: invoice.orderNumber, jobName: invoice.jobName || invoice.orderName, purchaseOrderNumber: invoice.purchaseOrderNumber, customerName: invoice.companyName || invoice.customerName, invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, jobStatus: getOrderJobStatus(invoice) } : null} isAdminOrOwner={Boolean(isAdminOrOwner)} onOpen={setOverrideTarget} className="h-8 px-2" label="Close Job" />{canTakePaymentFromInvoiceList(invoice) ? <Tooltip><TooltipTrigger asChild><Button variant="outline" size="icon" className="h-8 w-8 text-base font-semibold" aria-label={`Take payment for invoice ${invoice.invoiceNumber}`} onClick={() => navigate(getInvoiceListTakePaymentPath(invoice.id))}>$</Button></TooltipTrigger><TooltipContent>Take Payment</TooltipContent></Tooltip> : null}<Tooltip><TooltipTrigger asChild><Button variant="outline" size="icon" className="h-8 w-8" asChild><Link to={`/invoices/${invoice.id}`} aria-label={`View invoice ${invoice.invoiceNumber}`}><Eye className="h-4 w-4" /></Link></Button></TooltipTrigger><TooltipContent>View Invoice</TooltipContent></Tooltip></div></TooltipProvider></TitanTableCell>;
       default: return null;
     }
@@ -1104,18 +1087,16 @@ export default function InvoicesListPage() {
                 <DropdownMenuCheckboxItem checked={showTotals} onSelect={(event) => event.preventDefault()} onCheckedChange={toggleTotals}>Show Summary Cards</DropdownMenuCheckboxItem>
                 <DropdownMenuCheckboxItem checked={preferences.stickySortingAndFilters} onSelect={(event) => event.preventDefault()} onCheckedChange={handleStickySortingAndFiltersChange}>Sticky Sorting &amp; Filters</DropdownMenuCheckboxItem>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem onSelect={() => setColumnsOpen(true)}><Settings2 className="h-4 w-4" />Configure Columns</DropdownMenuItem>
                 <DropdownMenuItem disabled={!hasNonDefaultSort} onSelect={resetSort}><RotateCcw className="h-4 w-4" />Reset Sort</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-            <Button type="button" variant="secondary" size="sm" className="gap-1.5 border" onClick={() => setColumnsOpen(true)} data-testid="invoice-columns-open">
-              <Settings2 className="h-4 w-4" aria-hidden="true" />Columns
-            </Button>
             {isAdminOrOwner ? <Button type="button" variant="outline" size="sm" onClick={() => setEmailQueueOpen(true)} data-testid="invoice-email-queue-open">
               <Mail className="mr-2 h-4 w-4" />Email &amp; Notification Queue{emailQueue.data?.counts.active ? ` (${emailQueue.data.counts.active})` : emailQueue.data?.counts.needsReview ? ` (${emailQueue.data.counts.needsReview} review)` : emailQueue.data?.counts.failed ? ` (${emailQueue.data.counts.failed})` : ''}
             </Button> : null}
             <div className="ml-auto flex flex-wrap items-center gap-2" data-testid="invoice-pagination-top">
               {renderPaginationControls("top")}
+              <ConfiguredColumnEditor columns={invoiceTableConfig.columns} renderedColumns={renderedColumns}
+                onChange={invoiceTableConfig.setColumns} onReset={resetTable} testId="invoice-columns-open" />
             </div>
             </div>
             {activeFilters.length > 0 && (
@@ -1134,7 +1115,7 @@ export default function InvoicesListPage() {
         {/* Invoices Table */}
         <TitanTableContainer>
           <div ref={setTableViewport} role="region" aria-label="Invoice table" tabIndex={0} className="overflow-x-auto" style={{ scrollPaddingRight: actionsWidth }}>
-            <TitanTable scrollInParent className="[--resizable-table-gutter:1rem]" style={{ width: tableWidth, tableLayout: "fixed" }}>
+            <TitanTable ref={table} scrollInParent className={configuredTableClassName} style={{ width: tableWidth, tableLayout: "fixed" }}>
               <colgroup>
                 {dataColumns.map((column) => <col key={column.id} style={{ width: column.width ?? 120 }} />)}
                 {actionsColumn && <><col style={{ width: spareWidth }} /><col style={{ width: actionsWidth }} /></>}
@@ -1177,22 +1158,7 @@ export default function InvoicesListPage() {
           </div>
         </DialogContent>
       </Dialog>
-      <Dialog open={columnsOpen} onOpenChange={setColumnsOpen}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader><DialogTitle>Global Invoice Columns</DialogTitle><DialogDescription>Choose the columns and order used by the Global Invoice backlog. This does not affect Customer Detail tables.</DialogDescription></DialogHeader>
-          <div className="max-h-[55vh] space-y-2 overflow-y-auto pr-1">
-            {invoiceTableConfig.columns.map((column) => (
-              <div key={column.id} className="flex items-center gap-2 rounded border p-2">
-                <Checkbox checked={column.visible} disabled={column.locked || column.required} onCheckedChange={(checked) => invoiceTableConfig.setColumnVisibility(column.id, checked === true)} aria-label={`Show ${column.label}`} />
-                <span className="min-w-0 flex-1 truncate text-sm">{column.label}{column.locked || column.required ? " (required)" : ""}</span>
-                <Button type="button" size="icon" variant="ghost" className="h-7 w-7" disabled={!invoiceTableConfig.canMoveColumn(column.id, "up")} onClick={() => invoiceTableConfig.moveColumn(column.id, "up")} aria-label={`Move ${column.label} up`}><ArrowUp className="h-4 w-4" /></Button>
-                <Button type="button" size="icon" variant="ghost" className="h-7 w-7" disabled={!invoiceTableConfig.canMoveColumn(column.id, "down")} onClick={() => invoiceTableConfig.moveColumn(column.id, "down")} aria-label={`Move ${column.label} down`}><ArrowDown className="h-4 w-4" /></Button>
-              </div>
-            ))}
-          </div>
-          <div className="flex justify-end gap-2"><Button type="button" variant="outline" onClick={resetTable}>Reset Table</Button><Button type="button" onClick={() => setColumnsOpen(false)}>Done</Button></div>
-        </DialogContent>
-      </Dialog>
+
       <Dialog open={saveViewOpen} onOpenChange={setSaveViewOpen}>
         <DialogContent className="max-w-md">
           <DialogHeader>

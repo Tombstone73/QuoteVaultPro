@@ -107,8 +107,8 @@ describe("Invoices List payment entry point", () => {
   it("uses a separate persisted Global Invoice column layout with required Invoice and Actions columns", () => {
     expect(invoicesPageSource).toContain("GLOBAL_INVOICE_COLUMNS");
     expect(invoicesPageSource).toContain("global_invoices:org_");
-    expect(invoicesPageSource).toContain("Global Invoice Columns");
-    expect(invoicesPageSource).toContain("Reset Table");
+    expect(invoicesPageSource).toContain("<ConfiguredColumnEditor columns={invoiceTableConfig.columns}");
+    expect(invoicesPageSource).toContain("onReset={resetTable}");
     expect(invoicesPageSource).toContain('id: "invoiceNumber"');
     expect(invoicesPageSource).toContain('id: "actions"');
     expect(invoicesPageSource).toContain("dataColumns.map(renderInvoiceHead)");
@@ -126,18 +126,17 @@ describe("Invoices List payment entry point", () => {
     });
     expect(invoicesPageSource).toContain("default: return renderSortableHead(column)");
     expect(invoicesPageSource).toContain("handleSort(column.id as InvoiceSortKey)");
-    expect(invoicesPageSource).toContain('aria-sort={sortKey === column.id');
+    expect(invoicesPageSource).toContain('sort={sortKey === column.id ? sortDir : "none"}');
   });
 
   it("places a direct Columns button in the toolbar and uses configured widths for the active table", () => {
     const toolbar = invoicesPageSource.slice(invoicesPageSource.indexOf('data-testid="invoice-toolbar"'), invoicesPageSource.indexOf('        {/* Invoices Table */}'));
-    expect(toolbar).toContain('data-testid="invoice-columns-open"');
-    expect(toolbar).toContain('onClick={() => setColumnsOpen(true)}');
-    expect(toolbar).toContain('>Columns');
+    expect(toolbar).toContain('testId="invoice-columns-open"');
+    expect(toolbar).toContain('<ConfiguredColumnEditor');
     expect(invoicesPageSource).toContain('style={{ width: tableWidth, tableLayout: "fixed" }}');
     expect(invoicesPageSource).toContain('dataColumns.map((column) => <col key={column.id} style={{ width: column.width ?? 120 }} />)');
     expect(invoicesPageSource).toContain('<col style={{ width: spareWidth }} /><col style={{ width: actionsWidth }} />');
-    expect(invoicesPageSource).toContain("useInvoiceTableWidths(invoiceTableConfig.columns, invoiceTableConfig.setColumnWidth)");
+    expect(invoicesPageSource).toContain("useInvoiceTableWidths(renderedColumns, invoiceTableConfig.setColumnWidth)");
     expect(invoicesPageSource).not.toContain("InvoiceColumnWidthInput");
     expect(invoicesPageSource).not.toContain('{false && <>');
   });
@@ -306,7 +305,7 @@ describe("Invoices List payment entry point", () => {
     expect(invoicesPageSource).toContain('failed: { label: "Delivery Failed"');
     expect(invoicesPageSource).toContain('needs_review: { label: "Needs Review"');
     expect(invoicesPageSource).toContain("emailDeliveryFailureReason");
-    expect(invoicesPageSource).toContain("invoice.lastSentAt ? formatDate(invoice.lastSentAt) : EMPTY_VALUE");
+    expect(invoicesPageSource).toContain("invoice.lastSentAt && <div>{formatDate(invoice.lastSentAt)}</div>");
     expect(invoiceHooksSource).toContain("refetchInterval");
     expect(invoiceHooksSource).toContain('"queued", "processing", "retrying"');
   });

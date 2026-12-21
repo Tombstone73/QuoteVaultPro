@@ -25,4 +25,16 @@ describe("resolveOrdersColumnWidths", () => {
     const widths = resolveOrdersColumnWidths(columns, settings, 250, true);
     expect(widths).toEqual({ orderNumber: 80, customer: 120, status: 100, actions: ORDERS_ACTIONS_WIDTH });
   });
+  it("keeps explicit manual, legacy custom, and content-fit widths during table Auto Fit", () => {
+    const saved: ColumnSettings = {
+      ...settings,
+      orderNumber: { visible: true, width: 8, widthMode: "manual" },
+      customer: { visible: true, width: 225 },
+      status: { visible: true, width: 72, widthMode: "auto" },
+    };
+    expect(resolveOrdersColumnWidths(columns, saved, 250, true)).toEqual({
+      orderNumber: 8, customer: 225, status: 72, actions: ORDERS_ACTIONS_WIDTH,
+    });
+  });
+
 });

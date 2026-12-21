@@ -12,7 +12,11 @@ export type ColumnConfig = {
   /** Persisted desktop table width in pixels. */
   width?: number;
   minWidth?: number;
-  maxWidth?: number;
+  maxWidth?: number | null;
+  fixedWidth?: boolean;
+  defaultWidth?: number;
+  widthMode?: "auto" | "manual";
+  displayName?: string;
 };
 
 // A positive width leaves an edge available for widening the column again.
@@ -20,7 +24,7 @@ export const MIN_TABLE_COLUMN_WIDTH = 1;
 
 export function clampTableColumnWidth(column: ColumnConfig, width: number): number {
   const minimum = column.minWidth ?? MIN_TABLE_COLUMN_WIDTH;
-  const maximum = Math.max(minimum, column.maxWidth ?? 600);
+  const maximum = Math.max(minimum, column.maxWidth === null ? Infinity : column.maxWidth ?? 600);
   return Math.min(maximum, Math.max(minimum, Math.round(width)));
 }
 
@@ -34,13 +38,13 @@ function sortByOrder(a: ColumnConfig, b: ColumnConfig) {
  * table and newly released columns remain visible for existing operators.
  */
 export function mergeTableColumnConfig(defaults: ColumnConfig[], saved: unknown): ColumnConfig[] {
-  const baseline = defaults.map((column, index) => ({ ...column, order: index }));
+  const baseline = defaults.map((column, index) => ({ ...column, defaultWidth: column.width, order: index }));
   if (!Array.isArray(saved)) return baseline;
 
   const savedById = new Map(
     saved
       .filter((column): column is Partial<ColumnConfig> & { id: string } => Boolean(column && typeof column === "object" && typeof (column as ColumnConfig).id === "string"))
-      .map((column) => [column.id, column]),
+      .map((column, index) => [column.id, { ...column, order: column.order ?? index }]),
   );
   const savedOrder = baseline
     .filter((column) => savedById.has(column.id))
@@ -52,24 +56,27 @@ export function mergeTableColumnConfig(defaults: ColumnConfig[], saved: unknown)
     return {
       ...column,
       visible: column.locked || column.required ? true : typeof prior?.visible === "boolean" ? prior.visible : column.visible,
-      width: typeof prior?.width === "number" && Number.isFinite(prior.width)
+      width: typeof prior?.width === "number" && Number.isFinite(prior.width) && prior.width > 0
         ? clampTableColumnWidth(column, prior.width)
         : column.width,
+      widthMode: prior?.widthMode === "manual" || prior?.widthMode === "auto" ? prior.widthMode : column.widthMode,
+      displayName: typeof prior?.displayName === "string" ? prior.displayName
+        : typeof prior?.label === "string" && prior.label !== column.label ? prior.label : column.displayName,
       order: index,
     };
   });
 }
 
-export function useTableColumnConfig(tableKey: string, defaults: ColumnConfig[]) {
-  const storageKey = `tableConfig:${tableKey}`;
+export function useTableColumnConfig(tableKey: string, defaults: ColumnConfig[], readLegacy?: () => unknown, storageKey = `tableConfig:${tableKey}`) {
 
   const load = React.useCallback(() => {
     try {
       const raw = localStorage.getItem(storageKey);
       if (raw) return mergeTableColumnConfig(defaults, JSON.parse(raw));
+      if (readLegacy) return mergeTableColumnConfig(defaults, readLegacy());
     } catch {}
     return mergeTableColumnConfig(defaults, null);
-  }, [defaults, storageKey]);
+  }, [defaults, readLegacy, storageKey]);
 
   const [columns, setColumns] = React.useState<ColumnConfig[]>(load);
 
@@ -106,7 +113,7 @@ export function useTableColumnConfig(tableKey: string, defaults: ColumnConfig[])
   const setColumnWidth = React.useCallback((id: string, width: number, save = true) => {
     if (!Number.isFinite(width)) return;
     const next = columns.map((column) => column.id === id
-      ? { ...column, width: clampTableColumnWidth(column, width) }
+      ? { ...column, width: clampTableColumnWidth(column, width), widthMode: "manual" as const }
       : column);
     if (save) persist(next);
     else setColumns(next);
@@ -119,6 +126,7 @@ export function useTableColumnConfig(tableKey: string, defaults: ColumnConfig[])
 
   return {
     columns: columns.sort(sortByOrder),
+    setColumns: (next: ColumnConfig[]) => persist(mergeTableColumnConfig(defaults, next)),
     setColumnVisibility,
     moveColumn,
     setColumnWidth,

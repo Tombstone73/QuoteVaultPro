@@ -1,3 +1,8 @@
+import { useRef } from "react";
+import { useTableColumnConfig, type ColumnConfig } from "@/hooks/useTableColumnConfig";
+import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnWidths } from "@/components/titan/ConfiguredColumnEditor";
+import { ConfiguredColumnHead, configuredTableClassName } from "@/components/titan/ConfiguredTableColumns";
+import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
 /*
  * CONTACTS LIST PAGE
  * 
@@ -13,15 +18,13 @@ import { useContacts, useCreateContact, useDeleteContact, useUpdateContact, type
 import { useAuth } from "@/hooks/useAuth";
 import { ContactPortalRoleField } from "@/features/customers/ContactPortalRoleField";
 import type { PortalRole } from "@shared/portalPermissions";
-import { useListViewSettings } from "@/hooks/useListViewSettings";
-import { formatPhoneForDisplay, phoneToTelHref, cn } from "@/lib/utils";
+import { formatPhoneForDisplay, phoneToTelHref } from "@/lib/utils";
 import { normalizeCustomerListResponse } from "@/lib/customerListQuery";
 import type { ContactListSortBy, ContactListSortDir } from "@/lib/contactListQuery";
-import { ListViewSettings } from "@/components/list/ListViewSettings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Search, Mail, Phone, Building2, MoreHorizontal, Pencil, Trash2, Eye, ArrowUp, ArrowDown, ArrowUpDown, ChevronLeft, ChevronRight, Plus } from "lucide-react";
+import { Table, TableBody, TableHeader, TableRow } from "@/components/ui/table";
+import { Search, Mail, Phone, Building2, MoreHorizontal, Pencil, Trash2, Eye, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { ContactFlagPill } from "@/components/ContactFlagPill";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -57,16 +60,16 @@ import BackNavControls from "@/components/BackNavControls";
 
 type ContactRelationshipFilter = "all" | "unlinked" | "linked" | "former" | "archived";
 
-const defaultColumns = [
-  { id: "firstName", label: "First Name", visible: true },
-  { id: "lastName", label: "Last Name", visible: true },
-  { id: "company", label: "Company", visible: true },
-  { id: "email", label: "Email", visible: true },
-  { id: "phone", label: "Phone", visible: true },
-  { id: "orders", label: "Orders", visible: true },
-  { id: "quotes", label: "Quotes", visible: true },
-  { id: "lastActivity", label: "Last Activity", visible: true },
-  { id: "actions", label: "Actions", visible: true },
+const defaultColumns: ColumnConfig[] = [
+  { id: "firstName", label: "First Name", visible: true, order: 0, width: 135, maxWidth: null },
+  { id: "lastName", label: "Last Name", visible: true, order: 1, width: 145, maxWidth: null },
+  { id: "company", label: "Company", visible: true, order: 2, width: 210, maxWidth: null },
+  { id: "email", label: "Email", visible: true, order: 3, width: 235, maxWidth: null },
+  { id: "phone", label: "Phone", visible: true, order: 4, width: 155, maxWidth: null },
+  { id: "orders", label: "Orders", visible: true, order: 5, width: 90, maxWidth: null },
+  { id: "quotes", label: "Quotes", visible: true, order: 6, width: 90, maxWidth: null },
+  { id: "lastActivity", label: "Last Activity", visible: true, order: 7, width: 140, maxWidth: null },
+  { id: "actions", label: "Actions", visible: true, order: 8, width: 136, minWidth: 36 },
 ];
 
 export default function ContactsPage() {
@@ -93,14 +96,10 @@ export default function ContactsPage() {
   const updateContactMutation = useUpdateContact();
   const createContactMutation = useCreateContact();
   
-  const {
-    columns,
-    toggleVisibility,
-    setColumnOrder,
-    setColumnWidth,
-  } = useListViewSettings("contacts-list", defaultColumns);
-
-  const visibleColumns = columns.filter((c) => c.visible);
+  const table = useRef<HTMLTableElement>(null);
+  const layout = useTableColumnConfig("contacts-list", defaultColumns, undefined, "titanos:list:contacts-list");
+  const widths = useConfiguredColumnWidths(layout.columns, table);
+  const visibleColumns = widths.filter(column => column.visible);
 
   // Debounce search
   const handleSearchChange = (value: string) => {
@@ -305,7 +304,7 @@ export default function ContactsPage() {
         );
       case "actions":
         return (
-          <div className="flex gap-1 justify-end flex-nowrap" onClick={(e) => e.stopPropagation()}>
+          <div className="flex flex-wrap justify-end gap-1 [&>button]:size-7 [&>button]:p-0" onClick={(e) => e.stopPropagation()}>
             <Button
               size="sm"
               variant="outline"
@@ -399,12 +398,6 @@ export default function ContactsPage() {
               <SelectItem value="archived">Archived</SelectItem>
             </SelectContent>
           </Select>
-          <ListViewSettings
-            columns={columns}
-            onToggleVisibility={toggleVisibility}
-            onReorder={setColumnOrder}
-            onWidthChange={setColumnWidth}
-          />
           <Button
             size="sm"
             onClick={() => setCreatingContact(true)}
@@ -416,7 +409,9 @@ export default function ContactsPage() {
         </div>
 
         {/* Contacts Table */}
-        <DataCard noPadding className="bg-titan-bg-card border-titan-border-subtle">
+        <DataCard noPadding className="bg-titan-bg-card border-titan-border-subtle"
+          headerActions={<ConfiguredColumnEditor columns={layout.columns} renderedColumns={widths}
+            onChange={layout.setColumns} onReset={layout.reset} />}>
           {isLoading ? (
             <div className="flex items-center justify-center p-5 py-8">
               <div className="w-8 h-8 border-4 border-titan-accent border-t-transparent rounded-full animate-spin" />
@@ -431,7 +426,8 @@ export default function ContactsPage() {
             </div>
           ) : (
             <div className="rounded-titan-lg border border-titan-border-subtle overflow-hidden">
-              <Table>
+              <Table ref={table} className={configuredTableClassName} style={{ width: visibleColumns.reduce((sum, col) => sum + (col.width ?? 120), 0) }}>
+                <colgroup>{visibleColumns.map(col => <col key={col.id} style={{ width: col.width }} />)}</colgroup>
                 <TableHeader>
                   <TableRow className="bg-titan-bg-card-elevated border-b border-titan-border-subtle">
                     {visibleColumns.map((col) => {
@@ -440,27 +436,11 @@ export default function ContactsPage() {
                       const isCentered = col.id === "orders" || col.id === "quotes";
                       const isRight = col.id === "actions";
                       return (
-                        <TableHead
-                          key={col.id}
-                          style={{ width: col.width ? `${col.width}px` : undefined }}
-                          className={cn(
-                            "text-titan-text-secondary select-none",
-                            isCentered ? "text-center" : isRight ? "text-right" : "",
-                            isSortable && "cursor-pointer hover:text-titan-text-primary"
-                          )}
-                          onClick={isSortable ? () => handleSort(col.id) : undefined}
-                        >
-                          <div className={cn("flex items-center gap-1", isCentered && "justify-center", isRight && "justify-end")}>
-                            {col.label}
-                            {isSortable && (
-                              isActive
-                                ? sortDirection === "asc"
-                                  ? <ArrowUp className="w-3 h-3 text-titan-accent flex-shrink-0" />
-                                  : <ArrowDown className="w-3 h-3 text-titan-accent flex-shrink-0" />
-                                : <ArrowUpDown className="w-3 h-3 opacity-30 flex-shrink-0" />
-                            )}
-                          </div>
-                        </TableHead>
+                        <ConfiguredColumnHead key={col.id} label={columnHeading(col)}
+                          width={col.width} align={isCentered ? "center" : isRight ? "right" : "left"}
+                          sort={isActive ? sortDirection : "none"}
+                          onSort={isSortable ? () => handleSort(col.id) : undefined}
+                          resize={col.fixedWidth ? undefined : (width, save) => layout.setColumnWidth(col.id, width, save)} />
                       );
                     })}
                   </TableRow>
@@ -475,13 +455,11 @@ export default function ContactsPage() {
                       {visibleColumns.map((col) => {
                         const cellContent = renderCell(contact, col.id);
                         return (
-                          <TableCell
-                            key={col.id}
-                            style={{ width: col.width ? `${col.width}px` : undefined }}
-                            className={col.id === "orders" || col.id === "quotes" ? "text-center" : ""}
+                          <ResizableTableCell columnId={col.id} key={col.id}
+                            className={col.id === "orders" || col.id === "quotes" ? "text-center" : col.id === "actions" ? "[--resizable-table-gutter:0.25rem]" : ""}
                           >
                             {cellContent}
-                          </TableCell>
+                          </ResizableTableCell>
                         );
                       })}
                     </TableRow>

@@ -1,3 +1,8 @@
+import { useCallback, useMemo, useRef } from "react";
+import { useTableColumnConfig } from "@/hooks/useTableColumnConfig";
+import { ConfiguredColumnEditor, columnHeading, useConfiguredColumnWidths } from "@/components/titan/ConfiguredColumnEditor";
+import { ConfiguredColumnHead, configuredTableClassName } from "@/components/titan/ConfiguredTableColumns";
+import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
 import { WorkspaceLabel } from "@/contexts/WorkspaceContext";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -27,7 +32,6 @@ import {
   Loader2,
   GitMerge,
   Pencil,
-  Settings2,
   X,
   Check,
 } from "lucide-react";
@@ -42,15 +46,6 @@ import {
   type CustomerCreditLimitFilter,
   type CustomerTermsFilter,
 } from "@shared/customerListCommercialFilters";
-import {
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   buildCustomerListQueryKey,
   buildCustomerListSearchParams,
@@ -243,65 +238,35 @@ export default function CustomerList({
   const [creditLimitDraft, setCreditLimitDraft] = useState("");
   const [editError, setEditError] = useState<string | null>(null);
   const columnPreferenceKey = `${CUSTOMER_COLUMN_PREFERENCE_PREFIX}.${preferenceUserId || "current"}`;
-  const supportedColumns = [
-    { id: "company", label: "Company Name", defaultVisible: true },
-    { id: "primaryContact", label: "Primary Contact", defaultVisible: true },
-    { id: "email", label: "Email", defaultVisible: true },
-    { id: "phone", label: "Phone", defaultVisible: true },
-    { id: "status", label: "Status", defaultVisible: true },
-    { id: "taxStatus", label: "Tax Status", defaultVisible: false },
-    { id: "customerType", label: "Customer Type", defaultVisible: true },
-    { id: "updatedAt", label: "Last Updated", defaultVisible: true },
+  const supportedColumns = useMemo(() => [
+    { id: "company", label: "Company Name", visible: true, width: 225 },
+    { id: "primaryContact", label: "Primary Contact", visible: true, width: 180 },
+    { id: "email", label: "Email", visible: true, width: 220 },
+    { id: "phone", label: "Phone", visible: true, width: 150 },
+    { id: "status", label: "Status", visible: true, width: 120 },
+    { id: "taxStatus", label: "Tax Status", visible: false, width: 125 },
+    { id: "customerType", label: "Customer Type", visible: true, width: 135 },
+    { id: "updatedAt", label: "Last Updated", visible: true, width: 145 },
     ...(canManageCommercialConfiguration ? [
-      { id: "paymentTerms", label: "Terms", defaultVisible: false },
-      { id: "credit", label: "Credit", defaultVisible: false },
+      { id: "paymentTerms", label: "Terms", visible: false, width: 150 },
+      { id: "credit", label: "Credit", visible: false, width: 210 },
     ] : []),
-  ];
-  const defaultVisibleColumns = supportedColumns.filter((column) => column.defaultVisible).map((column) => column.id);
-  const [visibleColumns, setVisibleColumns] = useState<string[]>(defaultVisibleColumns);
-  const [loadedColumnPreferenceKey, setLoadedColumnPreferenceKey] = useState<string | null>(null);
-
-  useEffect(() => {
-    try {
-      const stored = window.localStorage.getItem(columnPreferenceKey);
-      const parsed = stored ? JSON.parse(stored) : null;
-      if (Array.isArray(parsed)) {
-        const supportedIds = new Set(supportedColumns.map((column) => column.id));
-        const visible = parsed.filter((id): id is string => typeof id === "string" && supportedIds.has(id));
-        setVisibleColumns(visible.length > 0 ? visible : defaultVisibleColumns);
-      } else {
-        setVisibleColumns(defaultVisibleColumns);
-      }
-    } catch {
-      setVisibleColumns(defaultVisibleColumns);
-    }
-    setLoadedColumnPreferenceKey(columnPreferenceKey);
-  // The preference needs to be re-scoped if the authenticated user or allowed columns changes.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [columnPreferenceKey, canManageCommercialConfiguration]);
-
-  useEffect(() => {
-    if (loadedColumnPreferenceKey !== columnPreferenceKey) return;
-    try {
-      window.localStorage.setItem(columnPreferenceKey, JSON.stringify(visibleColumns));
-    } catch {
-      // Browser preference persistence is optional.
-    }
-  }, [columnPreferenceKey, loadedColumnPreferenceKey, visibleColumns]);
-
-  const isColumnVisible = (columnId: string) => visibleColumns.includes(columnId);
-  const toggleColumn = (columnId: string) => setVisibleColumns((current) =>
-    current.includes(columnId) ? current.filter((id) => id !== columnId) : [...current, columnId],
-  );
-  const moveColumn = (columnId: string, direction: -1 | 1) => setVisibleColumns((current) => {
-    const fromIndex = current.indexOf(columnId);
-    const toIndex = fromIndex + direction;
-    if (fromIndex < 0 || toIndex < 0 || toIndex >= current.length) return current;
-    const next = [...current];
-    [next[fromIndex], next[toIndex]] = [next[toIndex], next[fromIndex]];
-    return next;
-  });
-  const orderedVisibleColumns = visibleColumns.filter((columnId) => supportedColumns.some((column) => column.id === columnId));
+  ].map((column, order) => ({ ...column, order, maxWidth: null })), [canManageCommercialConfiguration]);
+  const readLegacyColumns = useCallback(() => {
+    const parsed = JSON.parse(localStorage.getItem(columnPreferenceKey) ?? "null");
+    if (!Array.isArray(parsed)) return;
+    const visible = parsed.filter(id => supportedColumns.some(column => column.id === id));
+    if (!visible.length) return;
+    return supportedColumns.map((column, index) => ({
+      id: column.id, visible: visible.includes(column.id),
+      order: visible.includes(column.id) ? visible.indexOf(column.id) : visible.length + index,
+    }));
+  }, [columnPreferenceKey, supportedColumns]);
+  const enhancedTableRef = useRef<HTMLTableElement>(null);
+  const layout = useTableColumnConfig(columnPreferenceKey, supportedColumns, readLegacyColumns);
+  const renderedColumns = useConfiguredColumnWidths(layout.columns, enhancedTableRef);
+  const visibleColumns = renderedColumns.filter(column => column.visible);
+  const orderedVisibleColumns = visibleColumns.map(column => column.id);
 
   const updateCustomerMutation = useMutation({
     mutationFn: async ({ customerId, patch }: { customerId: string; patch: Record<string, unknown> }) => {
@@ -596,33 +561,8 @@ export default function CustomerList({
       )}
       {viewMode === "enhanced" && (
         <div className="flex justify-end border-b border-border/40 px-2 py-1.5">
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button type="button" variant="outline" size="sm" className="h-7 gap-1.5 px-2 text-xs" aria-label="Manage customer list columns">
-                <Settings2 className="h-3.5 w-3.5" />
-                Columns
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-[180px]">
-              <DropdownMenuLabel>Visible columns</DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              {supportedColumns.map((column) => (
-                <div key={column.id} className="flex items-center">
-                  <DropdownMenuCheckboxItem
-                    className="flex-1"
-                    checked={isColumnVisible(column.id)}
-                    onCheckedChange={() => toggleColumn(column.id)}
-                  >
-                    {column.label}
-                  </DropdownMenuCheckboxItem>
-                  {isColumnVisible(column.id) && <>
-                    <DropdownMenuItem aria-label={`Move ${column.label} left`} disabled={orderedVisibleColumns.indexOf(column.id) === 0} onSelect={() => moveColumn(column.id, -1)}>←</DropdownMenuItem>
-                    <DropdownMenuItem aria-label={`Move ${column.label} right`} disabled={orderedVisibleColumns.indexOf(column.id) === orderedVisibleColumns.length - 1} onSelect={() => moveColumn(column.id, 1)}>→</DropdownMenuItem>
-                  </>}
-                </div>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <ConfiguredColumnEditor columns={layout.columns} renderedColumns={renderedColumns}
+            onChange={layout.setColumns} onReset={layout.reset} />
         </div>
       )}
       {pagination && (
@@ -714,41 +654,27 @@ export default function CustomerList({
     </div>
   );
 
-  const sortHeader = (label: string, column: CustomerListSortBy, defaultDir: CustomerListSortDir = "asc") => (
-    <Button
-      type="button"
-      variant="ghost"
-      size="sm"
-      className="h-7 px-1.5 text-xs font-medium"
-      onClick={() => handleSort(column, defaultDir)}
-    >
-      {label}
-      <SortIcon active={sortBy === column} direction={sortDir} />
-    </Button>
-  );
-
-  const renderEnhancedHeader = (columnId: string) => {
-    switch (columnId) {
-      case "company": return <TableHead key={columnId}>{sortHeader("Company Name", "name")}</TableHead>;
-      case "primaryContact": return <TableHead key={columnId}>{sortHeader("Primary Contact", "primaryContact")}</TableHead>;
-      case "email": return <TableHead key={columnId}>{sortHeader("Email", "email")}</TableHead>;
-      case "phone": return <TableHead key={columnId}>{sortHeader("Phone", "phone")}</TableHead>;
-      case "status": return <TableHead key={columnId}>{sortHeader("Status", "status")}</TableHead>;
-      case "taxStatus": return <TableHead key={columnId}>Tax Status</TableHead>;
-      case "customerType": return <TableHead key={columnId}>{sortHeader("Customer Type", "customerType")}</TableHead>;
-      case "updatedAt": return <TableHead key={columnId}>{sortHeader("Last Updated", "updatedAt", "desc")}</TableHead>;
-      case "paymentTerms": return <TableHead key={columnId} className="w-[150px]">Terms</TableHead>;
-      case "credit": return <TableHead key={columnId} className="w-[210px]">Credit</TableHead>;
-      default: return null;
-    }
+  const sortColumns: Partial<Record<string, CustomerListSortBy>> = {
+    company: "name", primaryContact: "primaryContact", email: "email", phone: "phone",
+    status: "status", customerType: "customerType", updatedAt: "updatedAt",
   };
-
   const enhancedTable = (
-    <Table data-testid="customer-enhanced-table">
+    <Table ref={enhancedTableRef} data-testid="customer-enhanced-table" className={configuredTableClassName}
+      style={{ width: visibleColumns.reduce((sum, column) => sum + (column.width ?? 120), selectionEnabled ? 40 : 0) }}>
+      <colgroup>
+        {selectionEnabled && <col style={{ width: 40 }} />}
+        {visibleColumns.map(column => <col key={column.id} style={{ width: column.width }} />)}
+      </colgroup>
       <TableHeader>
         <TableRow>
           {selectionEnabled && <TableHead className="w-10" onClick={(event) => event.stopPropagation()}><Checkbox aria-label="Select visible customers" checked={visibleSelectionState} onCheckedChange={toggleVisibleCustomerSelection} /></TableHead>}
-          {orderedVisibleColumns.map(renderEnhancedHeader)}
+          {visibleColumns.map(column => {
+            const sort = sortColumns[column.id];
+            return <ConfiguredColumnHead key={column.id} label={columnHeading(column)} width={column.width}
+              sort={sortBy === sort ? sortDir : "none"}
+              onSort={sort ? () => handleSort(sort, sort === "updatedAt" ? "desc" : "asc") : undefined}
+              resize={(width, save) => layout.setColumnWidth(column.id, width, save)} />;
+          })}
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -768,16 +694,16 @@ export default function CustomerList({
             >
               {selectionEnabled && <TableCell onClick={(event) => event.stopPropagation()}><Checkbox aria-label={`Select ${customer.companyName}`} checked={selectedCustomerIds.has(customer.id)} onCheckedChange={() => toggleCustomerSelection(customer.id)} /></TableCell>}
               {orderedVisibleColumns.map((columnId) => {
-                if (columnId === "company") return <TableCell key={columnId} className="font-medium">{customer.companyName}</TableCell>;
-                if (columnId === "primaryContact") return <TableCell key={columnId}>{contactName || "-"}</TableCell>;
-                if (columnId === "email") return <TableCell key={columnId} className="max-w-[220px] truncate">{email}</TableCell>;
-                if (columnId === "phone") return <TableCell key={columnId}>{phone}</TableCell>;
-                if (columnId === "status") return <TableCell key={columnId}><Badge variant="outline" className={`capitalize ${getStatusBadgeClass(status)}`}>{status.replace("_", " ")}</Badge></TableCell>;
-                if (columnId === "taxStatus") return <TableCell key={columnId}><Badge variant="outline" className={customer.isTaxExempt ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "text-muted-foreground"}>{customer.isTaxExempt ? "Exempt" : "Taxable"}</Badge></TableCell>;
-                if (columnId === "customerType") return <TableCell key={columnId} className="capitalize">{customer.customerType || "-"}</TableCell>;
-                if (columnId === "updatedAt") return <TableCell key={columnId}>{formatDate(customer.updatedAt || customer.createdAt)}</TableCell>;
+                if (columnId === "company") return <ResizableTableCell key={columnId} columnId={columnId} className="font-medium">{customer.companyName}</ResizableTableCell>;
+                if (columnId === "primaryContact") return <ResizableTableCell key={columnId} columnId={columnId}>{contactName || "-"}</ResizableTableCell>;
+                if (columnId === "email") return <ResizableTableCell key={columnId} columnId={columnId} className="truncate">{email}</ResizableTableCell>;
+                if (columnId === "phone") return <ResizableTableCell key={columnId} columnId={columnId}>{phone}</ResizableTableCell>;
+                if (columnId === "status") return <ResizableTableCell key={columnId} columnId={columnId}><Badge variant="outline" className={`capitalize ${getStatusBadgeClass(status)}`}>{status.replace("_", " ")}</Badge></ResizableTableCell>;
+                if (columnId === "taxStatus") return <ResizableTableCell key={columnId} columnId={columnId}><Badge variant="outline" className={customer.isTaxExempt ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "text-muted-foreground"}>{customer.isTaxExempt ? "Exempt" : "Taxable"}</Badge></ResizableTableCell>;
+                if (columnId === "customerType") return <ResizableTableCell key={columnId} columnId={columnId} className="capitalize">{customer.customerType || "-"}</ResizableTableCell>;
+                if (columnId === "updatedAt") return <ResizableTableCell key={columnId} columnId={columnId}>{formatDate(customer.updatedAt || customer.createdAt)}</ResizableTableCell>;
                 if (columnId === "paymentTerms") return (
-                <TableCell key={columnId} onClick={(event) => event.stopPropagation()}>
+                <ResizableTableCell key={columnId} columnId={columnId} onClick={(event) => event.stopPropagation()}>
                   <Select
                     value={customer.paymentTerms || "due_on_receipt"}
                     disabled={updateCustomerMutation.isPending}
@@ -795,11 +721,11 @@ export default function CustomerList({
                     </SelectContent>
                   </Select>
                   {editingTermsCustomerId === customer.id && editError && <p role="alert" className="mt-1 max-w-[180px] text-[10px] text-destructive">{editError}</p>}
-                </TableCell>
+                </ResizableTableCell>
                 );
                 if (columnId !== "credit") return null;
                 return (
-                <TableCell key={columnId} onClick={(event) => event.stopPropagation()}>
+                <ResizableTableCell key={columnId} columnId={columnId} onClick={(event) => event.stopPropagation()}>
                   {editingCreditCustomerId === customer.id ? (
                     <div className="flex items-center gap-1">
                       <Input
@@ -849,7 +775,7 @@ export default function CustomerList({
                     </div>
                   )}
                   {editingCreditCustomerId === customer.id && editError && <p role="alert" className="mt-1 max-w-[180px] text-[10px] text-destructive">{editError}</p>}
-                </TableCell>
+                </ResizableTableCell>
                 );
               })}
             </TableRow>
