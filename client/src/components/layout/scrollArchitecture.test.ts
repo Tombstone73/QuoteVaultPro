@@ -3,11 +3,12 @@ import { readFileSync } from "node:fs";
 const source = (path: string) => readFileSync(path, "utf8");
 
 describe("application scroll architecture", () => {
-  test("keeps the application main region as the primary page scroll owner", () => {
+  test("bounds workspace scrolling on browsers with and without dynamic viewport units", () => {
     const appLayout = source("client/src/components/layout/AppLayout.tsx");
     const styles = source("client/src/index.css");
 
-    expect(appLayout).toContain('h-dvh min-h-0 w-full overflow-hidden');
+    expect(appLayout).toContain('h-screen min-h-0 w-full overflow-hidden');
+    expect(appLayout).toContain('supports-[height:100dvh]:h-dvh');
     expect(appLayout).toContain('flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden');
     expect(appLayout).toContain('root.classList.add("app-shell-scroll-lock")');
     expect(appLayout).toContain('data-testid="app-main-content"');
