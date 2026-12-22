@@ -79,9 +79,8 @@ function InternalAppLayout() {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
-  // AppLayout has one viewport-bounded workspace scroll owner: <main>.
-  // Route content can be naturally taller than that scrollport, so clip the
-  // document/root only while this authenticated shell is mounted.
+  // Workspace panels scroll inside the viewport-bounded shell. Clip the
+  // document/root only while the authenticated shell is mounted.
   useEffect(() => {
     const root = document.documentElement;
     root.classList.add("app-shell-scroll-lock");
@@ -115,8 +114,9 @@ function InternalAppLayout() {
     location.pathname === "/settings" ||
     location.pathname.startsWith("/settings/");
 
+  // Keep the workspace bounded on browsers that do not support dynamic viewport units.
   return (
-    <div className="flex h-dvh min-h-0 w-full overflow-hidden bg-background" data-testid="app-shell">
+    <div className="flex h-screen min-h-0 w-full overflow-hidden bg-background supports-[height:100dvh]:h-dvh" data-testid="app-shell">
       {/* Desktop Sidebar */}
       <TitanSidebarNav
         isCollapsed={isSidebarCollapsed}
@@ -170,7 +170,7 @@ function InternalAppLayout() {
 function AssistantAppContent({ orderRightCol }: { orderRightCol: string }) {
   const { presentation, capabilities } = useAssistantWorkspace();
   const docked = Boolean(capabilities?.enabled && capabilities.conversationsEnabled) && (presentation === "dock_left" || presentation === "dock_right" || presentation === "dock_bottom");
-  // The application content viewport is the normal page-level vertical scroll owner.
+    // Bound the workspace panels to the application content viewport.
   const main = (
     <main data-testid="app-main-content" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain bg-background" style={{ ["--titan-order-right-col" as any]: orderRightCol }}>
       <WorkspacePanels
