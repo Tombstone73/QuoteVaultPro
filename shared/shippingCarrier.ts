@@ -10,17 +10,18 @@ export function normalizeShippingCarrier(value: string | null | undefined): stri
   return trackingCarrier(text) ?? text;
 }
 
-export const shippingCarrierSchema = z.string().trim().max(maxShippingCarrierLength)
-  .nullable().transform(normalizeShippingCarrier);
+const shipmentCarrierInputSchema = z.string().trim().max(maxShippingCarrierLength).nullable();
+export const shippingCarrierSchema = shipmentCarrierInputSchema.transform(normalizeShippingCarrier);
 
 export function allowsUpsShipping(carrier: string | null | undefined) {
   const selected = normalizeShippingCarrier(carrier);
   return selected === null || selected === "UPS";
 }
 
-export const defaultShipmentCarrierSchema = shippingCarrierSchema.refine(
+export const defaultShipmentCarrierInputSchema = shipmentCarrierInputSchema.refine(
   value => value?.toLowerCase() !== "other", "Enter the carrier name."
 );
+export const defaultShipmentCarrierSchema = defaultShipmentCarrierInputSchema.transform(normalizeShippingCarrier);
 
 export function defaultShipmentCarrierFromSettings(settings: unknown) {
   const result = z.object({ preferences: z.object({ defaultShipmentCarrier: defaultShipmentCarrierSchema }) }).safeParse(settings);

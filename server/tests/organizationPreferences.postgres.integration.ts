@@ -57,6 +57,16 @@ test('Order Intake preferences preserve routing and belong to the selected tenan
   const other = await request(app).get(path).set('x-organization-id', second).expect(200);
   expect(saved.body.orders).toEqual({ ...orderSettings, identifierPolicy: 'po_required' });
   expect(other.body.orders?.identifierPolicy).toBeUndefined();
+
+  const carrierPath = path + '/shipment-carrier';
+  await request(app).patch(carrierPath).set('X-Actor', member).send({ defaultShipmentCarrier: 'UPS' }).expect(403);
+  await request(app).patch(carrierPath).send({ defaultShipmentCarrier: ' Other ' }).expect(400);
+  await request(app).patch(carrierPath).send({ defaultShipmentCarrier: ' ups ' }).expect(200, {
+    success: true, data: { defaultShipmentCarrier: 'UPS' },
+  });
+  await request(app).put(path).send({ prepressDefaultEnabled: false }).expect(200);
+  expect((await request(app).get(path).set('x-organization-id', first).expect(200)).body.defaultShipmentCarrier).toBe('UPS');
+  expect((await request(app).get(path).set('x-organization-id', second).expect(200)).body.defaultShipmentCarrier).toBeUndefined();
 }, 175000);
 
 test('owner/admin preference DTO, private capture, stale, rollback and one committed refresh',async()=>{
@@ -105,4 +115,14 @@ test('owner/admin preference DTO, private capture, stale, rollback and one commi
     const saved=await row();expect(saved.settings).toMatchObject({unrelated:secret,emailTemplates:templates,preferences:{customPrivate:secret,fulfillment:form.fulfillment}});
     await review.go().expect(200);expect(await row()).toEqual(saved);expect(events).toEqual(['fulfillment.queue']);
   } finally { unsubscribe(); }
+
+  await expect(reg.preview(op,actor,{changes:{defaultShipmentCarrier:' Other '}})).rejects.toMatchObject({status:400});
+  const carrierChanges={changes:{defaultShipmentCarrier:' usps '}};
+  expect(await reg.preview(op,actor,carrierChanges)).toMatchObject({preview:{details:{after:{defaultShipmentCarrier:'USPS'}}}});
+  const carrierReview=await go(carrierChanges);
+  await carrierReview.go().expect(200);
+  expect((await row()).settings).toMatchObject({preferences:{defaultShipmentCarrier:'USPS'}});
+  const clearCarrier=await go({changes:{defaultShipmentCarrier:null}});
+  await clearCarrier.go().expect(200);
+  expect((await row()).settings).toMatchObject({preferences:{defaultShipmentCarrier:null}});
 },120000);

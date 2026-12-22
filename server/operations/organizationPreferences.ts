@@ -6,7 +6,7 @@ import { organizations } from '@shared/schema';
 import { ORDER_IDENTIFIER_POLICIES } from '@shared/orderIntakePolicy';
 import { BILLING_INVOICE_TRIGGER_POLICIES } from '@shared/billingInvoicePolicy';
 import { INVOICE_DUE_DATE_ON_CUSTOMER_SEND } from '@shared/invoiceSendAutomation';
-import { defaultShipmentCarrierSchema } from '@shared/shippingCarrier';
+import { defaultShipmentCarrierInputSchema, defaultShipmentCarrierSchema, normalizeShippingCarrier } from '@shared/shippingCarrier';
 import { inboundEmailIntakeSettingsPatchSchema } from '@shared/inboundEmailIntakeSettings';
 import { db } from '../db';
 import { getPickupRetentionDaysFromSettings } from '../services/fulfillment/repository';
@@ -18,7 +18,7 @@ import { tenantAdmin } from './memberships';
 const b = z.boolean();
 const group = <T extends z.ZodRawShape>(shape:T) => z.object(shape).partial().strict();
 const fields = group({
-  defaultShipmentCarrier:defaultShipmentCarrierSchema,
+  defaultShipmentCarrier:defaultShipmentCarrierInputSchema,
   prepressDefaultEnabled:b, basic:group({attachQuotePdfByDefault:b, attachOrderPdfByDefault:b}),
   quotes:group({requireApproval:b, savedQuotesVisibleInPortalByDefault:b}),
   orders:group({requireDueDateForProduction:b, requireBillingAddressForProduction:b, requireShippingAddressForProduction:b, allowCompletedOrderEdits:b,
@@ -46,7 +46,7 @@ function project(doc:Doc, schema:z.AnyZodObject):Doc {
   }
   return result;
 }
-const readable = fields.extend({enableFilePrefixTools:b.optional()});
+const readable = fields.extend({defaultShipmentCarrier:defaultShipmentCarrierSchema.optional(),enableFilePrefixTools:b.optional()});
 const forms = settingsCapture<Doc>();
 function nativeForm(body:unknown) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new StaffOperationError(400,'Expected a preference form.');
@@ -83,7 +83,9 @@ function prepare(a:StaffOperationActor,i:Input,row:Row) {
   }
   else {
     form={...current};
-    for (const [k,v] of Object.entries(i.changes!)) form[k]=v && typeof v==='object' ? {...object(current[k]),...v} : v;
+    const {defaultShipmentCarrier,...changes}=i.changes!;
+    for (const [k,v] of Object.entries(changes)) form[k]=v && typeof v==='object' ? {...object(current[k]),...v} : v;
+    if (defaultShipmentCarrier!==undefined) form.defaultShipmentCarrier=normalizeShippingCarrier(defaultShipmentCarrier);
   }
   const {emailTemplates, prepressDefaultEnabled, enableFilePrefixTools:_ignored, ...ordinary}=form;
   const preferences=Object.keys(ordinary).length ? {...ordinary,...(Object.hasOwn(current,'enableFilePrefixTools') && {enableFilePrefixTools:current.enableFilePrefixTools})} : current;
