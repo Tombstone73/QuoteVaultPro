@@ -49,7 +49,7 @@ export function UpsPayerFields({ value, saved, onChange, disabled }: {
         <div className="grid gap-2 sm:grid-cols-3">
           <label className="grid min-w-0 gap-1 text-sm font-medium">
             UPS account number
-            <Input type="password" name="ups-billing-account" autoComplete="off" spellCheck={false} maxLength={6}
+            <Input type="text" name="ups-billing-account" autoComplete="off" spellCheck={false} maxLength={6}
               placeholder={savedAccount ? `••••${savedAccount}` : undefined}
               value={value.accountNumber ?? ""}
               onChange={event => onChange({ ...value, accountNumber: event.target.value || undefined })} />

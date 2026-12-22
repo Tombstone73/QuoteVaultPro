@@ -6,6 +6,7 @@ import { organizations } from '@shared/schema';
 import { ORDER_IDENTIFIER_POLICIES } from '@shared/orderIntakePolicy';
 import { BILLING_INVOICE_TRIGGER_POLICIES } from '@shared/billingInvoicePolicy';
 import { INVOICE_DUE_DATE_ON_CUSTOMER_SEND } from '@shared/invoiceSendAutomation';
+import { defaultShipmentCarrierSchema } from '@shared/shippingCarrier';
 import { inboundEmailIntakeSettingsPatchSchema } from '@shared/inboundEmailIntakeSettings';
 import { db } from '../db';
 import { getPickupRetentionDaysFromSettings } from '../services/fulfillment/repository';
@@ -17,6 +18,7 @@ import { tenantAdmin } from './memberships';
 const b = z.boolean();
 const group = <T extends z.ZodRawShape>(shape:T) => z.object(shape).partial().strict();
 const fields = group({
+  defaultShipmentCarrier:defaultShipmentCarrierSchema,
   prepressDefaultEnabled:b, basic:group({attachQuotePdfByDefault:b, attachOrderPdfByDefault:b}),
   quotes:group({requireApproval:b, savedQuotesVisibleInPortalByDefault:b}),
   orders:group({requireDueDateForProduction:b, requireBillingAddressForProduction:b, requireShippingAddressForProduction:b, allowCompletedOrderEdits:b,
@@ -85,6 +87,11 @@ function prepare(a:StaffOperationActor,i:Input,row:Row) {
   }
   const {emailTemplates, prepressDefaultEnabled, enableFilePrefixTools:_ignored, ...ordinary}=form;
   const preferences=Object.keys(ordinary).length ? {...ordinary,...(Object.hasOwn(current,'enableFilePrefixTools') && {enableFilePrefixTools:current.enableFilePrefixTools})} : current;
+  // A full form from another settings page may predate the shipping change.
+  if (i.handle) {
+    if (Object.hasOwn(current,'defaultShipmentCarrier')) preferences.defaultShipmentCarrier=current.defaultShipmentCarrier;
+    else delete preferences.defaultShipmentCarrier;
+  }
   const next={...settings,preferences,...(emailTemplates ? {emailTemplates} : {})};
   const prepress=typeof prepressDefaultEnabled==='boolean'?prepressDefaultEnabled:row.prepressDefaultEnabled;
   return {next,prepress,dto:{success:true,preferences,emailTemplates,prepressDefaultEnabled:prepress}};

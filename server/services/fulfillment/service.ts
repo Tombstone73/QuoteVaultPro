@@ -7,7 +7,7 @@ import { db } from '../../db';
 import { emailService } from '../../emailService';
 import { auditLogs, customers, fulfillmentChecklistItems, fulfillmentEvents, orderLineItems, organizations, orders, pickupTickets, productionJobs, products, shipmentItems, shipmentOrders, shipments } from '@shared/schema';
 import { FulfillmentDashboardRepo, PickupRepo, ShipmentRepo, remainingPackageAllocations, resolveExistingActorUserId, stageFulfillmentQueue } from './repository';
-import { inheritedShipmentCarrier } from '@shared/shippingCarrier';
+import { defaultShipmentCarrierFromSettings, inheritedShipmentCarrier } from '@shared/shippingCarrier';
 import { planPackageTracking } from './packageTracking';
 import { FulfillmentHttpError } from './types';
 import { isCanceledOrder } from '@shared/operationalState';
@@ -726,11 +726,11 @@ export class FulfillmentService {
 
   async previewShipmentDraft(orgId: string, payload: { scope: 'SINGLE_ORDER' | 'MULTI_ORDER'; orderIds: string[]; primaryOrderId?: string }) {
     const { normalizedOrderIds, primaryOrderId, ordersForValidation, lineEligibility } = await this.shipmentDraftTargets(orgId, payload);
-    const { prefillPackageOne } = await this.getShippingPreferences(orgId);
+    const { prefillPackageOne, defaultShipmentCarrier } = await this.getShippingPreferences(orgId);
     const reserved = prefillPackageOne
       ? await this.shipmentRepo.listDraftReservationQuantities(orgId, lineEligibility.map(line => line.id))
       : new Map<string, number>();
-    const carrier = inheritedShipmentCarrier(ordersForValidation.map(order => effectiveOrderFulfillmentMethod(order.shippingMethod) === 'ship' ? order.carrier : null));
+    const carrier = inheritedShipmentCarrier(ordersForValidation.map(order => effectiveOrderFulfillmentMethod(order.shippingMethod) === 'ship' ? order.carrier : null), defaultShipmentCarrier);
     return { scope: payload.scope, primaryOrderId, orderIds: normalizedOrderIds, initialPackages: 1, ...carrier,
       shippingContext: await resolveShipmentShippingContext(orgId, normalizedOrderIds, this.dbInstance),
       allocations: prefillPackageOne ? remainingPackageAllocations(lineEligibility, reserved) : [] };
@@ -748,7 +748,7 @@ export class FulfillmentService {
       const tx = transaction as unknown as typeof db;
       const created = await this.shipmentRepo.createDraftShipment(orgId, {
         scope: payload.scope, orderIds: normalizedOrderIds, primaryOrderId, createdByUserId: payload.actorUserId,
-        autoInitializeAllocations: allocateReady,
+        autoInitializeAllocations: allocateReady, defaultShipmentCarrier: preferences.defaultShipmentCarrier,
       }, tx);
       if (allocateReady || payload.initializePackage) {
         const box = await this.shipmentRepo.createShipmentPackage(orgId, created.id, {}, tx);
@@ -1039,6 +1039,7 @@ export class FulfillmentService {
     const [organization] = await this.dbInstance.select({ settings: organizations.settings })
       .from(organizations).where(eq(organizations.id, orgId)).limit(1);
     return { ...fulfillmentShippingPreferences(organization?.settings),
+      defaultShipmentCarrier: defaultShipmentCarrierFromSettings(organization?.settings),
       packingMode: fulfillmentPackingModeFromSettings(organization?.settings) };
   }
 

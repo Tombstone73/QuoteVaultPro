@@ -95,7 +95,7 @@ describe("OrderFulfillmentPanel customer address copy", () => {
     ));
     const payer = container.querySelector("fieldset select") as HTMLSelectElement;
     expect(payer.value).toBe("company");
-    expect(container.querySelector("input[type=password]")).toBeNull();
+    expect(container.querySelector("input[name=ups-billing-account]")).toBeNull();
     act(() => { payer.value = "customer"; Simulate.change(payer); });
     expect(onChange).toHaveBeenCalledWith({ mode: "third_party", postalCode: "", country: "US" });
   });
@@ -103,7 +103,7 @@ describe("OrderFulfillmentPanel customer address copy", () => {
   it("reopens the saved customer billing fields without exposing the full account", () => {
     const saved = { mode: "receiver" as const, accountLast4: "A2B3", country: "US", postalCode: "90210" };
     act(() => root.render(<UpsPayerFields value={upsPayerDraft(saved)} saved={saved} onChange={jest.fn()} />));
-    const account = container.querySelector("input[type=password]") as HTMLInputElement;
+    const account = container.querySelector("input[name=ups-billing-account]") as HTMLInputElement;
     expect(account.value).toBe("");
     expect(account.placeholder).toContain("A2B3");
     expect(container.textContent).toContain("Leave the account number blank");

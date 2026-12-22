@@ -18,12 +18,22 @@ export function allowsUpsShipping(carrier: string | null | undefined) {
   return selected === null || selected === "UPS";
 }
 
-export function inheritedShipmentCarrier(preferences: Array<string | null>) {
+export const defaultShipmentCarrierSchema = shippingCarrierSchema.refine(
+  value => value?.toLowerCase() !== "other", "Enter the carrier name."
+);
+
+export function defaultShipmentCarrierFromSettings(settings: unknown) {
+  const result = z.object({ preferences: z.object({ defaultShipmentCarrier: defaultShipmentCarrierSchema }) }).safeParse(settings);
+  return result.success ? result.data.preferences.defaultShipmentCarrier : null;
+}
+
+export function inheritedShipmentCarrier(preferences: Array<string | null>, defaultCarrier: string | null = null) {
   const choices = new Map<string, string>();
   for (const value of preferences) {
     const carrier = normalizeShippingCarrier(value);
     if (carrier && carrier.length <= maxShippingCarrierLength) choices.set(carrier.toLowerCase(), carrier);
   }
+  if (!choices.size) return { carrier: defaultCarrier, carrierSelectionRequired: false };
   return {
     carrier: choices.size === 1 ? choices.values().next().value ?? null : null,
     carrierSelectionRequired: choices.size > 1,
