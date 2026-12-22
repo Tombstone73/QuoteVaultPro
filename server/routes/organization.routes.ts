@@ -31,6 +31,7 @@ import { eq } from "drizzle-orm";
 import { db } from "../db";
 import { organizations, auditLogs } from "@shared/schema";
 import { readListSettings, saveListSettings } from '../operations/listPreferences';
+import { defaultShipmentCarrierSchema } from '@shared/shippingCarrier';
 import { organizationPreferenceOperations, captureOrgPreferences, nativePreferenceResult, withNativePreferenceForm } from '../operations/organizationPreferences';
 import {
   getRequestOrganizationId,
@@ -273,6 +274,22 @@ export function registerOrganizationRoutes(
       if(error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Error updating organization preferences:", error);
       res.status(500).json({ message: "Failed to update preferences" });
+    }
+  });
+
+  const carrierPreference = z.object({ defaultShipmentCarrier: defaultShipmentCarrierSchema }).strict();
+  app.patch('/api/organization/preferences/shipment-carrier', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req, res) => {
+    const update = carrierPreference.safeParse(req.body);
+    if (!update.success) return res.status(400).json({ message: 'Select a valid default shipment carrier.' });
+    try {
+      const actor = staffActorFromRequest(req);
+      await withOperationalEventScope(() => db.transaction(tx =>
+        organizationOps.execute(preferenceOps.update.id, actor, { changes: update.data }, tx)));
+      res.json({ success: true, data: update.data });
+    } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
+      console.error("Error updating default shipment carrier:", error);
+      res.status(500).json({ message: "Failed to update default shipment carrier." });
     }
   });
 

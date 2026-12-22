@@ -4,12 +4,50 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { ShippingCarrierField } from '@/components/orders/ShippingCarrierField';
+import { defaultShipmentCarrierSchema } from '@shared/shippingCarrier';
 import { Link } from 'react-router-dom';
 import { apiCall } from '@/hooks/useFulfillment';
 import { usePrinterProfiles, useSetDefaultPrinterProfile } from '@/hooks/usePrinterProfiles';
 
 type UpsStatus = { configured: boolean; connected: boolean; verified: boolean; mode: 'test' | 'live' | null;
   accountLast4: string | null; message: string };
+
+function DefaultShipmentCarrier() {
+  const queryClient = useQueryClient();
+  const queryKey = ['/api/organization/preferences'];
+  const preferences = useQuery({
+    queryKey, queryFn: () => apiCall<{ defaultShipmentCarrier?: string | null }>(queryKey[0]),
+  });
+  const [draft, setDraft] = useState<string>();
+  const saved = preferences.data?.defaultShipmentCarrier ?? null;
+  const selection = defaultShipmentCarrierSchema.safeParse(draft ?? saved);
+  const save = useMutation({
+    mutationFn: (defaultShipmentCarrier: string | null) => apiCall<{ defaultShipmentCarrier: string | null }>(
+      '/api/organization/preferences/shipment-carrier', { method: 'PATCH', body: JSON.stringify({ defaultShipmentCarrier }) }),
+    onSuccess: data => {
+      queryClient.setQueryData(queryKey, (old: object | undefined) => ({ ...old, ...data }));
+      setDraft(undefined);
+      void queryClient.invalidateQueries({ queryKey });
+    },
+  });
+  return <Card>
+    <CardHeader><CardTitle>Shipment defaults</CardTitle>
+      <CardDescription>New shipments use this carrier when linked orders have no carrier preference. Choose Not Specified to clear the default.</CardDescription>
+    </CardHeader>
+    <CardContent className="space-y-2">
+      {preferences.isError ? <p role="alert">Could not load the default carrier.</p> :
+        <div className="flex flex-wrap items-end gap-2">
+          <ShippingCarrierField label="Default shipment carrier" value={draft ?? saved}
+            disabled={preferences.isLoading || save.isPending} onChange={value => { save.reset(); setDraft(value); }} />
+          <Button disabled={save.isPending || !selection.success || selection.data === saved}
+            onClick={() => selection.success && save.mutate(selection.data)}>{save.isPending ? 'Saving…' : 'Save carrier'}</Button>
+        </div>}
+      {save.isSuccess && <p role="status" className="text-sm">Default carrier saved.</p>}
+      {save.error && <p role="alert" className="text-sm text-destructive">{save.error.message}</p>}
+    </CardContent>
+  </Card>;
+}
 
 export default function ShippingSettings() {
   const [accountNumber, setAccountNumber] = useState('');
@@ -32,7 +70,8 @@ export default function ShippingSettings() {
     onSuccess: () => { setConfirmDisconnect(false); setCallback(null); setAccountNumber(''); void queryClient.invalidateQueries({ queryKey: ['ups', 'connection'] }); } });
   return <div className="mx-auto max-w-3xl space-y-5 p-4 md:p-6">
     <div><h1 className="text-2xl font-semibold">Shipping Settings</h1>
-      <p className="text-sm text-muted-foreground">Connect this organization’s UPS account for carrier rate estimates.</p></div>
+      <p className="text-sm text-muted-foreground">Manage shipment defaults, UPS rates and label printing.</p></div>
+    <DefaultShipmentCarrier />
     <Card><CardHeader><CardTitle>UPS account</CardTitle><CardDescription>
       Authorize your account with UPS. Your UPS password is entered on UPS’s site; PrintersHero stores encrypted authorization tokens.
     </CardDescription></CardHeader><CardContent className="space-y-4">

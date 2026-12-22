@@ -1041,7 +1041,10 @@ function enterCustomerUpsPayer(container: HTMLElement) {
   act(() => Simulate.click(button(container, 'Change UPS payer')));
   const fields = container.querySelector('section[aria-label="UPS rates"] fieldset')!;
   act(() => Simulate.change(fields.querySelector('select')!, { target: { value: 'customer' } } as any));
-  act(() => Simulate.change(fields.querySelector('input[type=password]')!, { target: { value: 'X1A2B3' } } as any));
+  const account = fields.querySelector<HTMLInputElement>('input[name=ups-billing-account]')!;
+  expect(account.type).toBe('text');
+  act(() => Simulate.change(account, { target: { value: 'X1A2B3' } } as any));
+  expect(account.value).toBe('X1A2B3');
   const postal = Array.from(fields.querySelectorAll('label')).find(label => label.textContent?.includes('billing ZIP'));
   act(() => Simulate.change(postal!.querySelector('input')!, { target: { value: '90210' } } as any));
 }

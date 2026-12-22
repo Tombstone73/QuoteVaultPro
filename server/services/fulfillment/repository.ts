@@ -372,6 +372,7 @@ export class ShipmentRepo {
     primaryOrderId?: string;
     createdByUserId?: string | null;
     autoInitializeAllocations?: boolean;
+    defaultShipmentCarrier?: string | null;
     carrier?: string | null;
     shippingContext?: ShipmentShippingContext | null;
   }, executor?: DbExecutor) {
@@ -397,7 +398,7 @@ export class ShipmentRepo {
         .where(and(eq(shipments.organizationId, orgId), eq(shipments.primaryOrderId, primaryOrderId)));
       const reference = `SH-${order?.orderNumber || 'MULTI'}-${String(Number(count || 0) + 1).padStart(2, '0')}`;
       const carrierSelection = payload.carrier === undefined
-        ? inheritedShipmentCarrier(linkedOrders.map(order => effectiveOrderFulfillmentMethod(order.shippingMethod) === 'ship' ? order.carrier : null))
+        ? inheritedShipmentCarrier(linkedOrders.map(order => effectiveOrderFulfillmentMethod(order.shippingMethod) === 'ship' ? order.carrier : null), payload.defaultShipmentCarrier)
         : { carrier: payload.carrier, carrierSelectionRequired: false };
       const [shipment] = await tx.insert(shipments).values({
         organizationId: orgId, status: 'DRAFT', scope: payload.scope, orderId: primaryOrderId,
