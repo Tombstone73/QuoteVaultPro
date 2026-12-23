@@ -14,6 +14,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { useToast } from "@/hooks/use-toast";
 import { InboundSenderException } from "@/components/inbound/InboundSenderException";
+import { ignoreSenderScope, matchInboundEmailIgnoreRule, normalizeInboundEmailIgnoreRuleValue, redactIgnoreRuleValue } from "@shared/inboundEmailIgnoreRules";
 import { senderConflict } from "@shared/inboundSenderException";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
@@ -198,6 +199,7 @@ function CollapsibleSettingsCard({
   description,
   icon,
   defaultExpanded,
+  expandRequest = 0,
   summary,
   actions,
   children,
@@ -206,6 +208,7 @@ function CollapsibleSettingsCard({
   description: string;
   icon?: ReactNode;
   defaultExpanded: boolean;
+  expandRequest?: number;
   summary?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
@@ -213,8 +216,8 @@ function CollapsibleSettingsCard({
   const [expanded, setExpanded] = useState(defaultExpanded);
 
   useEffect(() => {
-    setExpanded(defaultExpanded);
-  }, [defaultExpanded]);
+    setExpanded(defaultExpanded || expandRequest > 0);
+  }, [defaultExpanded, expandRequest]);
 
   return (
     <Card>
@@ -617,9 +620,12 @@ const inboundIgnoreRuleTypeLabels: Record<InboundEmailIgnoreRuleTypeValue, strin
   subject_contains: "Subject contains",
 };
 
-function InboundEmailIgnoreRulesCard() {
+function InboundEmailIgnoreRulesCard({ searchRequest }: { searchRequest: number }) {
   const { toast } = useToast();
   const rulesQuery = useInboundEmailIgnoreRules();
+  const trusts = useInboundEmailTrustRules();
+  const valueInput = useRef<HTMLInputElement>(null);
+  const results = useRef<HTMLDivElement>(null);
   const createRule = useCreateInboundEmailIgnoreRule();
   const updateRule = useUpdateInboundEmailIgnoreRule();
   const deleteRule = useDeleteInboundEmailIgnoreRule();
@@ -630,13 +636,36 @@ function InboundEmailIgnoreRulesCard() {
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [ruleSearch, setRuleSearch] = useState("");
   const rules = rulesQuery.data?.rules ?? [];
-  const filteredRules = rules.filter((rule) => ruleMatchesSearch(rule, ruleSearch));
+  const search = ruleSearch.trim().toLowerCase();
+  const senderEmail = /^[^@\s]+@[^@\s]+$/.test(search) ? search : null;
+  const senderDomain = /^@?[^@\s]+$/.test(search) ? search.replace(/^@/, "") : null;
+  const pair = senderConflict(senderEmail, rules, trusts.data?.rules ?? []);
+  const filteredRules = rules.flatMap(rule => {
+    const direct = matchInboundEmailIgnoreRule(rule, { senderEmail, senderDomain });
+    if (!direct && !ruleMatchesSearch(rule, search) && !inboundIgnoreRuleTypeLabels[rule.ruleType].toLowerCase().includes(search)) return [];
+    const domainForAddress = senderEmail && rule.ruleType === "sender_domain";
+    const status = !direct ? (search ? "Text match only" : "")
+      : !rule.enabled ? (senderEmail ? "Would match this sender" : "Domain rule")
+      : pair?.allowed && pair.ignoreId === rule.id ? "Sender exception · does not apply"
+      : domainForAddress && !trusts.data ? "Domain matches · exception status unknown"
+      : senderEmail ? "Applies to sender" : "Active domain rule";
+    return [{ rule, status, direct }];
+  }).sort((a, b) => Number(b.direct) - Number(a.direct));
   const isMutating = createRule.isPending || updateRule.isPending || deleteRule.isPending;
   const editingRule = rules.find((rule) => rule.id === editingRuleId) ?? null;
+  const normalizedValue = normalizeInboundEmailIgnoreRuleValue(ruleType, ruleValue);
+  const scopeError = ruleType === "sender_domain" && /[@\s]/.test(normalizedValue)
+    ? "Enter a domain without @, for example gmail.com."
+    : ruleType === "sender_email_exact" && normalizedValue && !/^[^@\s]+@[^@\s]+$/.test(normalizedValue)
+      ? "Enter one full email address. Choose Sender domain to block a whole domain." : null;
+  const scope = ignoreSenderScope(ruleType, normalizedValue);
 
-  const normalizeRuleValue = (type: InboundEmailIgnoreRuleTypeValue, value: string) => (
-    type === "sender_email_exact" || type === "sender_domain" ? value.trim().toLowerCase() : value.trim()
-  );
+  useEffect(() => {
+    if (searchRequest) setRuleSearch("");
+  }, [searchRequest]);
+  useEffect(() => {
+    if (results.current) results.current.scrollTop = 0;
+  }, [ruleSearch, searchRequest]);
 
   const resetForm = () => {
     setRuleType("sender_email_exact");
@@ -652,11 +681,12 @@ function InboundEmailIgnoreRulesCard() {
     setRuleValue(rule.ruleValue);
     setNotes(rule.notes ?? "");
     setEnabled(rule.enabled);
+    valueInput.current?.focus();
   };
 
   const submitRule = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const normalizedValue = normalizeRuleValue(ruleType, ruleValue);
+    if (scopeError) return;
     if (!normalizedValue) {
       toast({ title: "Rule value is required", description: "Enter an email, domain, exact subject, or subject fragment.", variant: "destructive" });
       return;
@@ -732,11 +762,12 @@ function InboundEmailIgnoreRulesCard() {
       description="Skip recurring non-order emails before they create TEMP_INBOUND review records."
       icon={<Inbox className="h-5 w-5" />}
       defaultExpanded={rules.length <= 10}
+      expandRequest={searchRequest}
       summary={`${rules.length} rule${rules.length === 1 ? "" : "s"} configured`}
     >
       <div className="space-y-4">
         <div className="flex justify-end">
-          <Button type="button" variant="outline" onClick={resetForm} disabled={isMutating && !editingRuleId}>
+          <Button type="button" variant="outline" onClick={() => { resetForm(); valueInput.current?.focus(); }} disabled={isMutating}>
             <Plus className="mr-2 h-4 w-4" />
             Add Ignore Rule
           </Button>
@@ -754,15 +785,21 @@ function InboundEmailIgnoreRulesCard() {
             ))}
           </select>
           <Input
+            ref={valueInput}
+            aria-label="Ignore rule value"
+            aria-invalid={Boolean(scopeError)}
             value={ruleValue}
             onChange={(event) => setRuleValue(event.target.value)}
             placeholder="notifications@example.com, example.com, Payment Received..."
             disabled={isMutating}
           />
-          <Button type="submit" disabled={isMutating || !ruleValue.trim()}>
+          <Button type="submit" disabled={isMutating || !normalizedValue || Boolean(scopeError)}>
             {editingRule ? <Edit className="mr-2 h-4 w-4" /> : <Plus className="mr-2 h-4 w-4" />}
             {editingRule ? "Save Rule" : "Add Rule"}
           </Button>
+          {scope && <p role="status" className="break-words text-sm font-medium md:col-span-3">
+            {scopeError || <>{!enabled && "When enabled · "}{scope}</>}
+          </p>}
           <label className="flex items-center gap-2 text-sm text-foreground md:col-span-3">
             <Switch checked={enabled} disabled={isMutating} onCheckedChange={setEnabled} aria-label="Ignore rule enabled" />
             Enabled
@@ -783,12 +820,25 @@ function InboundEmailIgnoreRulesCard() {
             </div>
           )}
         </form>
-        <Input
-          value={ruleSearch}
-          onChange={(event) => setRuleSearch(event.target.value)}
-          placeholder="Search ignore rules by type, value, notes, or usage"
-          aria-label="Search inbound ignore rules"
-        />
+        <div className="space-y-2 border-t pt-4">
+          <label className="block text-sm font-medium">
+            Find a rule or check a sender
+            <Input
+              key={searchRequest}
+              autoFocus={searchRequest > 0}
+              type="search"
+              className="mt-1"
+              value={ruleSearch}
+              onChange={(event) => setRuleSearch(event.target.value)}
+              placeholder="Email address, domain, rule type, value, notes, or usage"
+              aria-label="Search inbound ignore rules"
+            />
+          </label>
+          {rulesQuery.data && <p role="status" className="text-sm text-muted-foreground">
+            {filteredRules.length} of {rules.length} rules · Includes disabled rules.
+            {senderEmail && " Sender and domain matches appear first. Subject rules require a subject."}
+          </p>}
+        </div>
 
         {rulesQuery.isLoading ? (
           <Skeleton className="h-40 w-full" />
@@ -805,9 +855,9 @@ function InboundEmailIgnoreRulesCard() {
             No ignore rules match this search.
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-md border border-border">
-            <table className="w-full min-w-[760px] text-sm">
-              <thead className="bg-muted/50 text-left text-xs uppercase tracking-wide text-muted-foreground">
+          <div ref={results} className="max-h-[55vh] overflow-auto rounded-md border border-border">
+            <table aria-label="Inbound ignore rules" className="w-full min-w-[760px] text-sm">
+              <thead className="sticky top-0 z-10 bg-muted text-left text-xs uppercase tracking-wide text-muted-foreground">
                 <tr>
                   <th className="px-4 py-3 font-medium">Enabled</th>
                   <th className="px-4 py-3 font-medium">Type</th>
@@ -818,7 +868,7 @@ function InboundEmailIgnoreRulesCard() {
                 </tr>
               </thead>
               <tbody>
-                {filteredRules.map((rule) => (
+                {filteredRules.map(({ rule, direct, status }) => (
                   <tr key={rule.id} className="border-t border-border align-top">
                     <td className="px-4 py-3">
                       <Switch
@@ -829,7 +879,12 @@ function InboundEmailIgnoreRulesCard() {
                       />
                     </td>
                     <td className="px-4 py-3">{inboundIgnoreRuleTypeLabels[rule.ruleType]}</td>
-                    <td className="px-4 py-3 font-medium text-foreground">{rule.ruleValue}</td>
+                    <td className="px-4 py-3 font-medium text-foreground">
+                      <div className="break-all">{rule.ruleValue}</div>
+                      <div className={direct && rule.enabled ? "mt-1 text-xs text-primary" : "mt-1 text-xs text-muted-foreground"}>
+                        {rule.enabled ? "Enabled" : "Disabled"}{status && ` · ${status}`}
+                      </div>
+                    </td>
                     <td className="px-4 py-3 text-muted-foreground">
                       <div>{rule.matchCount} match{rule.matchCount === 1 ? "" : "es"}</div>
                       <div className="text-xs">{rule.lastMatchedAt ? formatMailboxDate(rule.lastMatchedAt) : "Never matched"}</div>
@@ -1326,7 +1381,7 @@ function GmailProcessingOutcomeList({
   );
 }
 
-function EmailPullDiagnosticsPanel() {
+function EmailPullDiagnosticsPanel({ onViewRules }: { onViewRules: () => void }) {
   const [subjectInput, setSubjectInput] = useState("");
   const [subject, setSubject] = useState("");
   const [detailsExpanded, setDetailsExpanded] = useState(false);
@@ -1334,7 +1389,12 @@ function EmailPullDiagnosticsPanel() {
   const { toast } = useToast();
   const diagnosticsQuery = useInboundEmailPullDiagnostics(subject);
   const diagnostics = diagnosticsQuery.data;
-  const collapseIgnoreRulesByDefault = (diagnostics?.activeIgnoreRules.length ?? 0) > 3;
+  const currentRules = useInboundEmailIgnoreRules();
+  // Keep the redacted preview in sync with edits without rerunning a Gmail subject search.
+  const activeRules = currentRules.data?.rules.filter(rule => rule.enabled).map(rule => ({
+    id: rule.id, ruleType: rule.ruleType, ruleValuePreview: redactIgnoreRuleValue(rule),
+  })) ?? diagnostics?.activeIgnoreRules ?? [];
+  const collapseIgnoreRulesByDefault = activeRules.length > 3;
   const resolveRuleConflict = useMutation({
     mutationFn: async ({ ruleId, keep }: { ruleId: string; keep: "trust" | "ignore" }) => {
       const url = keep === "trust"
@@ -1420,8 +1480,13 @@ function EmailPullDiagnosticsPanel() {
                 <div className="mt-1 text-2xl font-semibold text-foreground">{diagnostics.enabledMailboxCount}</div>
               </div>
               <div className="rounded-md border border-border p-3">
-                <div className="text-xs uppercase tracking-wide text-muted-foreground">Ignore Rules</div>
-                <div className="mt-1 text-2xl font-semibold text-foreground">{diagnostics.ignoreRuleCount}</div>
+                <div className="text-xs uppercase tracking-wide text-muted-foreground">Active Ignore Rules</div>
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="text-2xl font-semibold text-foreground">{activeRules.length}</span>
+                  <button type="button" className="text-left text-sm font-medium text-primary underline underline-offset-4" onClick={onViewRules}>
+                    View and search all ignore rules
+                  </button>
+                </div>
               </div>
               <div className="rounded-md border border-border p-3">
                 <div className="text-xs uppercase tracking-wide text-muted-foreground">Recent Records</div>
@@ -1763,19 +1828,19 @@ function EmailPullDiagnosticsPanel() {
                 >
                   <h4 className="text-sm font-semibold text-foreground">Active Ignore Rules</h4>
                   <span className="flex items-center gap-2 text-xs text-muted-foreground">
-                    {diagnostics.activeIgnoreRules.length}
+                    {activeRules.length}
                     {ignoreRulesExpanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
                   </span>
                 </Button>
                 {!ignoreRulesExpanded ? (
                   <div className="mt-2 text-sm text-muted-foreground">
-                    {diagnostics.activeIgnoreRules.length} active ignore rules hidden.
+                    {activeRules.length} active ignore rules hidden.
                   </div>
                 ) : (
                   <div className="mt-2 space-y-2">
-                    {diagnostics.activeIgnoreRules.length === 0 ? (
+                    {activeRules.length === 0 ? (
                     <div className="text-sm text-muted-foreground">No active ignore rules.</div>
-                    ) : diagnostics.activeIgnoreRules.map((rule) => (
+                    ) : activeRules.map((rule) => (
                     <div key={rule.id} className="rounded-md bg-muted/30 p-2 text-xs">
                       <div className="font-medium text-foreground">{rule.ruleType}</div>
                       <div className="text-muted-foreground">{rule.ruleValuePreview}</div>
@@ -2132,6 +2197,7 @@ export function EmailTemplatesCard() {
 }
 
 export function EmailSettings() {
+  const [ignoreSearchRequest, setIgnoreSearchRequest] = useState(0);
   return (
     <TitanCard className="p-6">
       <div className="space-y-6">
@@ -2147,9 +2213,9 @@ export function EmailSettings() {
         <div className="space-y-4">
           <InboundEmailIntakeControls />
           <InboundEmailMailboxSettingsCard />
-          <InboundEmailIgnoreRulesCard />
+          <InboundEmailIgnoreRulesCard searchRequest={ignoreSearchRequest} />
           <InboundEmailTrustRulesCard />
-          <EmailPullDiagnosticsPanel />
+          <EmailPullDiagnosticsPanel onViewRules={() => setIgnoreSearchRequest(value => value + 1)} />
           <div id="gmail-outbound"><EmailSettingsTab /></div>
           <EmailTemplatesCard />
         </div>

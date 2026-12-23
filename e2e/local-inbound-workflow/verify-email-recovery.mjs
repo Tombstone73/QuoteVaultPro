@@ -29,7 +29,8 @@ try {
   await page.addInitScript(() => { window.__nativeInboundFixture = true; });
   await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   await page.routeWebSocket(/.*/, socket => socket.close());
-  await page.goto(`${origin}/inbound-orders?recordId=${parentId}`, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+  const settings = process.argv[5] === 'rules';
+  await page.goto(settings ? origin + '/settings/email' : `${origin}/inbound-orders?recordId=${parentId}`, { waitUntil: 'domcontentloaded', timeout: 60_000 });
   const queue = page.getByTestId('clean-inbound-queue');
   const sourceDocs = page.getByTestId('clean-source-documents');
   const button = text => page.getByRole('button', { name: text, exact: true });
@@ -42,7 +43,52 @@ try {
     if (await imports.getAttribute('aria-expanded') === 'false') await imports.click();
   }
 
-  if (process.argv[5] === 'policy') {
+  if (settings) {
+    const viewRules = button('View and search all ignore rules');
+    await expect(viewRules).toBeVisible({ timeout: 45000 });
+    await expect(viewRules.locator('..')).toContainText('244');
+    await viewRules.click();
+    const search = page.getByRole('searchbox', { name: 'Search inbound ignore rules' });
+    await expect(search).toBeFocused();
+    await expect(search).toBeInViewport();
+    const table = page.getByRole('table', { name: 'Inbound ignore rules' });
+    const rows = table.locator('tbody tr');
+    const row = value => rows.filter({ has: page.getByText(value, { exact: true }) });
+    await expect(rows).toHaveCount(246);
+    await expect(rows.last()).toContainText('zzz@gmail.com');
+    await expect(rows.last()).toContainText('Disabled');
+    for (const domain of ['gmail.com', '@GMAIL.COM']) {
+      await search.fill(domain);
+      await expect(rows.first()).toContainText('Active domain rule');
+      await expect(row('gmail.com')).toBeInViewport();
+    }
+    await search.fill('avridgnal@gmail.com');
+    await expect(page.getByText(/3 of 246 rules/)).toBeVisible();
+    const broad = row('gmail.com');
+    await expect(broad).toContainText('Applies to sender');
+    await expect(row('avridgnal@gmail.com')).toContainText('Applies to sender');
+    await expect(row('a0.invalid')).toContainText('Text match only');
+    await broad.getByRole('button', {name: 'Edit'}).click();
+    await expect(page.getByText('Ignores every sender at gmail.com.', {exact:true})).toBeVisible();
+    await button('Cancel edit').click();
+    await expect(page.getByLabel('Ignore rule type', {exact:true})).toHaveValue('sender_email_exact');
+    await page.getByLabel('Ignore rule value', {exact:true}).fill('avridgnal@gmail.com');
+    await expect(page.getByText('Ignores only avridgnal@gmail.com.', {exact:true})).toBeVisible();
+    await button('Add Ignore Rule').click();
+    await broad.getByRole('switch').click();
+    await expect(broad).toContainText('Disabled · Would match this sender');
+    await expect(row('avridgnal@gmail.com')).toContainText('Enabled · Applies to sender');
+    await expect(viewRules.locator('..')).toContainText('243');
+    await search.fill('broad fixture block');
+    await expect(rows).toHaveCount(1);
+    await expect(broad).toContainText('Disabled');
+    await viewRules.click();
+    await expect(search).toBeFocused();
+    await expect(search).toHaveValue('');
+    await expect(rows).toHaveCount(246);
+    expect(errors).toEqual([]);
+    console.log('Verified 246 ignore rules, Diagnostics focus, scope previews, exact and domain matches, disabled and text results.');
+  } else if (process.argv[5] === 'policy') {
     await expect(page.getByRole('button', { name: /Inbox status/ })).toBeVisible({ timeout: 45_000 });
     async function search() {
       await openStatus();

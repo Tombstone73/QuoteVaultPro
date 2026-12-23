@@ -21,8 +21,8 @@ test('bulk domain blocking shows both domains and applies Spam / marketing witho
   const apply = jest.fn();
   act(() => root.render(<InboundIgnoreDialog request={{ action: 'ignore_domain', recordIds: ['one', 'two'], affected: ['news.example', 'offers.example'], scope: 'ignore domain', bulk: true }} busy={false} onClose={() => {}} onApply={apply} />));
   expect(host.textContent).toContain('2 selected messages');
-  expect(host.textContent).toContain('news.example');
-  expect(host.textContent).toContain('offers.example');
+  expect(host.textContent).toContain('Ignores every sender at news.example.');
+  expect(host.textContent).toContain('Ignores every sender at offers.example.');
   const button = Array.from(host.querySelectorAll('button')).find(element => element.textContent === 'Apply ignore rule')!;
   act(() => button.click());
   expect(apply).toHaveBeenCalledWith('Spam / marketing');

@@ -13,6 +13,7 @@ jest.mock("../services/pricing/PricingService", () => ({
 import {
   InboundOrderService,
   InboundOrderTransitionError,
+  getIgnoreRuleRequestsForAction,
 } from "../services/inboundOrders/InboundOrderService";
 
 const baseMessage: InboundEmailProviderMessage = {
@@ -29,6 +30,17 @@ const baseMessage: InboundEmailProviderMessage = {
 };
 
 describe("inbound email ignore rule matching", () => {
+  test.each(["gmail.com", "shop.example"])("Ignore Sender stays exact for %s unless Ignore Domain is chosen", domain => {
+    const sender = `operator@${domain}`;
+    const record = inboundEmailRecord({ rawPayloadJson: { sender: { email: sender.toUpperCase() } } });
+    expect(getIgnoreRuleRequestsForAction(record as any, "ignore_sender")).toEqual([
+      { ruleType: "sender_email_exact", ruleValue: sender },
+    ]);
+    expect(getIgnoreRuleRequestsForAction(record as any, "ignore_domain")).toEqual([
+      { ruleType: "sender_domain", ruleValue: domain },
+    ]);
+  });
+
   test("matches exact sender email case-insensitively", () => {
     expect(matchInboundEmailIgnoreRule({
       ruleType: "sender_email_exact",
