@@ -191,7 +191,8 @@ function serviceHarness() {
       };
     }),
   };
-  const service = new InboundEmailIngestionService({} as any, {}, repo as any, storage as any);
+  const service = new InboundEmailIngestionService({} as any, {}, repo as any, storage as any,
+    { findMessageJobs: jest.fn(async () => []) } as any);
   return { service, repo, storage, createdFiles, events };
 }
 

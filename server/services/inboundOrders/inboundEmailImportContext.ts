@@ -5,8 +5,9 @@ import { resolveInboundEmailIntakeSettingsFromPreferences } from '@shared/inboun
 import { InboundEvidenceConflictError } from './inboundEmailEvidenceFingerprint';
 import { archiveResolution, isQuarantinedArchive } from './inboundArchiveResolution';
 
-export type ImportClaim = { id: string; organizationId: string; mailboxId: string; claimToken: string | null };
-// Propagate ONLY the technical fence through the existing canonical evidence and
+export type ImportClaim = { id: string; organizationId: string; mailboxId: string; claimToken: string | null;
+  discoveryJson?: (typeof jobs.$inferSelect)['discoveryJson'] };
+// Propagate the technical fence and message-bound recovery decision through the existing canonical evidence and
 // storage-link operations. No provider call runs in a transaction or lock.
 export const inboundImportContext = new AsyncLocalStorage<ImportClaim | undefined>();
 export async function assertInboundImportClaim(tx: any, organizationId: string) {

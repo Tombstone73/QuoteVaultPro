@@ -416,8 +416,31 @@ export function registerInboundOrderRoutes(
     if (!organizationId) return res.status(401).json({ message: "Missing organization context" });
     try {
       const data = Object.keys(req.query).length
-        ? await emailIngestionService.lookupMailboxMessages(organizationId, mailboxLookupSchema.parse(req.query))
+        ? await emailIngestionService.lookupMailboxMessages(organizationId, mailboxLookupSchema.parse(req.query),
+          hasAdminOrOwnerOperationalRole(String(req.actorOrgRole ?? req.orgRole ?? "")))
         : await emailIngestionService.listRecoveryMailboxes(organizationId);
+      res.json({ success: true, data });
+    } catch (error) { sendRecoveryError(res, error); }
+  });
+  app.post('/api/inbound-orders/email/mailbox-lookup/override', isAuthenticated, tenantContext, async (req: any, res) => {
+    if (!assertInternalUser(req, res)) return;
+    const organizationId = getRequestOrganizationId(req), actorUserId = getUserId(req.user);
+    if (!organizationId || !actorUserId) return res.status(401).json({ message: "Missing tenant or staff identity" });
+    try {
+      const input = mailboxMessageSchema.extend({ jobId: recoveryId, fingerprint: z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(req.body);
+      const data = await emailIngestionService.recoverExcludedMessage(organizationId, actorUserId, input);
+      res.json({ success: true, data });
+    } catch (error) { sendRecoveryError(res, error); }
+  });
+  app.post('/api/inbound-orders/email/sender-exception', isAuthenticated, tenantContext, async (req: any, res) => {
+    if (!assertInternalUser(req, res) || !assertOwnerOrAdmin(req, res)) return;
+    const organizationId = getRequestOrganizationId(req), actorUserId = getUserId(req.user);
+    if (!organizationId || !actorUserId) return res.status(401).json({ message: "Missing tenant or staff identity" });
+    try {
+      const input = z.object({ trustId: recoveryId, ignoreId: recoveryId, sender: z.string().email().max(254),
+        domain: z.string().min(1).max(254), allowed: z.boolean() }).strict().parse(req.body);
+      const data = await eventRepository.setSenderException(organizationId, actorUserId, input);
+      if (!data) return res.status(409).json({ message: "The sender rules changed. Refresh before continuing." });
       res.json({ success: true, data });
     } catch (error) { sendRecoveryError(res, error); }
   });
@@ -654,7 +677,8 @@ export function registerInboundOrderRoutes(
       if (!organizationId) return res.status(500).json({ success: false, message: "Missing organization context" });
 
       const rules = (await service.listEmailTrustRules({ organizationId })).map(formatInboundEmailTrustRule);
-      res.json({ success: true, data: { rules } });
+      const canManage = hasAdminOrOwnerOperationalRole(String(req.actorOrgRole ?? req.orgRole ?? ""));
+      res.json({ success: true, data: { rules, canManage } });
     } catch (error) {
       console.error("Error listing inbound email trust rules:", error);
       res.status(500).json({ success: false, message: "Failed to list inbound email trust rules" });

@@ -1,3 +1,4 @@
+import { senderConflict } from "@shared/inboundSenderException";
 import { isDeepStrictEqual } from "node:util";
 import { INITIAL_ORDER_LINE_QUANTITY } from "@shared/orderLineItemInitialization";
 import { inboundArtworkSizeReview, inboundArtworkTrimBox, inboundPdfFileIdentity, readInboundPdfSizeAnalysis } from "@shared/inboundPdfSizeAnalysis";
@@ -1629,9 +1630,12 @@ export class InboundOrderService {
         ? await listEnabledIgnoreRules.call(this.repository, args.organizationId)
         : [];
       const subject = args.record ? getInboundRecordSubject(args.record) : null;
-      const matchedIgnoreRule = ignoreRules.find((rule) => inboundIgnoreRuleMatchesSender(rule, { senderEmail, senderDomain, subject })) ?? null;
+      const rules = await this.repository.listEnabledEmailTrustRules(args.organizationId);
+      const pair = senderConflict(senderEmail, ignoreRules, rules);
+      const matchedIgnoreRule = ignoreRules.find((rule) => !(pair?.allowed && pair.ignoreId === rule.id)
+        && inboundIgnoreRuleMatchesSender(rule, { senderEmail, senderDomain, subject })) ?? null;
       if (matchedIgnoreRule) {
-        const conflictingTrustRule = (await this.repository.listEnabledEmailTrustRules(args.organizationId))
+        const conflictingTrustRule = rules
           .find((rule) => inboundEmailRuleKindsConflict(matchedIgnoreRule.ruleType, matchedIgnoreRule.ruleValue, rule.ruleType, rule.ruleValue)) ?? null;
         base = {
           senderTrustStatus: "ignored",
@@ -1653,7 +1657,6 @@ export class InboundOrderService {
             : "no_attachments",
         };
       }
-      const rules = await this.repository.listEnabledEmailTrustRules(args.organizationId);
       let matchedRule: InboundEmailTrustRule | null = null;
       for (const rule of rules) {
         const value = rule.ruleValue.trim().toLowerCase();

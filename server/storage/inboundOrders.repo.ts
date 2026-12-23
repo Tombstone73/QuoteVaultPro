@@ -3,6 +3,7 @@ import type { OptionTreeV2 } from "@shared/optionTreeV2";
 import { createHash } from 'node:crypto';
 import { readInboundParseOperation } from '@shared/inboundParseLifecycle';
 import { and, asc, desc, eq, getTableColumns, inArray, isNull, or, sql } from "drizzle-orm";
+import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import { getManualInboundEvidence, inboundOrderReviewDraftPayloadSchema, type InboundPurchaseOrderReview } from "@shared/inboundOrdersApi";
 import { inboundIsPending, inboundLinkedOrderId } from "@shared/inboundAccountability";
 import { inboundPendingQueueSql, inboundQueueBucketSql, inboundQueueHasIssueSql, inboundQueueProjection } from "../services/inboundOrders/inboundQueuePolicy";
@@ -74,6 +75,8 @@ import { assertInboundEmailProcessingClaim, synchronizeInboundEmailProcessing } 
 import { inboundEmailProcessingJobs } from "@shared/schema";
 import { eligibleForAutomaticInboundDraft, type InboundEmailProcessingClaim } from "@shared/inboundEmailProcessing";
 import { defaultNewProductionArtworkAllocation } from "@shared/artworkAllocation";
+import { senderConflict } from "@shared/inboundSenderException";
+import type { SenderConflict } from "@shared/inboundEmailImport";
 import { buildInboundQuoteCreatedAuditLogValues } from "../services/inboundOrders/inboundQuoteProvenance";
 import { canonicalQuoteOperations } from '../services/quotes/canonicalQuoteOperations';
 import {
@@ -855,6 +858,7 @@ export class InboundOrdersRepository {
         ],
         set: {
           enabled: values.enabled ?? true,
+          ...(values.enabled === false ? { allowedDomainIgnoreId: null } : {}),
           notes: values.notes ?? null,
           updatedAt: new Date(),
         },
@@ -865,6 +869,28 @@ export class InboundOrdersRepository {
     return created;
   }
 
+  async setSenderException(organizationId: string, actorUserId: string, input: SenderConflict) {
+    return this.dbInstance.transaction(async tx => {
+      const ignores = await tx.select().from(inboundEmailIgnoreRules).where(and(
+        eq(inboundEmailIgnoreRules.organizationId, organizationId), eq(inboundEmailIgnoreRules.id, input.ignoreId))).for("update");
+      const trusts = await tx.select().from(inboundEmailTrustRules).where(and(
+        eq(inboundEmailTrustRules.organizationId, organizationId), eq(inboundEmailTrustRules.id, input.trustId))).for("update");
+      const pair = senderConflict(input.sender, ignores, trusts);
+      if (!pair || pair.domain !== input.domain) return null;
+      if (pair.allowed === input.allowed) return pair;
+      await tx.update(inboundEmailTrustRules).set({
+        allowedDomainIgnoreId: input.allowed ? pair.ignoreId : null, updatedAt: new Date(),
+      }).where(and(eq(inboundEmailTrustRules.organizationId, organizationId), eq(inboundEmailTrustRules.id, pair.trustId)));
+      const result = { ...pair, allowed: input.allowed };
+      await tx.insert(auditLogs).values({
+        organizationId, userId: actorUserId, actionType: "inbound_sender_exception", entityType: "inbound_email_trust_rule",
+        entityId: pair.trustId, description: input.allowed ? "Allowed exact sender through domain ignore." : "Removed sender exception.",
+        oldValues: pair, newValues: result,
+      });
+      return result;
+    });
+  }
+
   async updateEmailTrustRule(args: {
     organizationId: string;
     id: string;
@@ -873,7 +899,13 @@ export class InboundOrdersRepository {
     enabled?: boolean;
     notes?: string | null;
   }): Promise<InboundEmailTrustRule | null> {
-    const patch: Partial<typeof inboundEmailTrustRules.$inferInsert> = { updatedAt: new Date() };
+    const patch: PgUpdateSetSource<typeof inboundEmailTrustRules> = { updatedAt: new Date() };
+    if (args.enabled === false || args.ruleType || args.ruleValue !== undefined) {
+      patch.allowedDomainIgnoreId = sql`case when ${args.enabled === false}
+        or ${inboundEmailTrustRules.ruleType} <> ${args.ruleType ?? inboundEmailTrustRules.ruleType}
+        or ${inboundEmailTrustRules.ruleValue} <> ${args.ruleValue?.trim() ?? inboundEmailTrustRules.ruleValue}
+        then null else ${inboundEmailTrustRules.allowedDomainIgnoreId} end`;
+    }
     if (args.ruleType) patch.ruleType = args.ruleType;
     if (typeof args.ruleValue === "string") patch.ruleValue = args.ruleValue.trim();
     if (typeof args.enabled === "boolean") patch.enabled = args.enabled;

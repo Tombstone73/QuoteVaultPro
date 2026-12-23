@@ -1,4 +1,8 @@
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { senderConflict } from "@shared/inboundSenderException";
+import { inboundEmailMessageManifest } from "@shared/inboundEmailMessageManifest";
+import type { IgnoreSnapshot, MailboxPolicy } from "@shared/inboundEmailImport";
 import { inboundGmailClient } from './inboundOrders/inboundGmailClient';
 
 import { db } from "../db";
@@ -158,6 +162,7 @@ type InboundEmailProcessMessageResult =
     }
   | {
       status: "skippedDuplicates" | "ignored";
+      matchedRule?: IgnoreSnapshot;
       recordId?: string | null;
       processingOutcome: Exclude<InboundEmailProcessingOutcome, "created_record" | "no_subject_ingested" | "failed">;
       reason: string;
@@ -1427,9 +1432,48 @@ function assertSenderDomainTrustAllowed(domain: string | null): void {
   }
 }
 
+function snapshot({ id, ruleType, ruleValue }: InboundEmailIgnoreRule): IgnoreSnapshot {
+  return { id, ruleType, ruleValue };
+}
+
+function policyMatches(message: Pick<InboundEmailProviderMessage, "senderEmail" | "subject">,
+  ignores: InboundEmailIgnoreRule[], trusts: InboundEmailTrustRule[]) {
+  const conflict = senderConflict(message.senderEmail, ignores, trusts);
+  const matches = ignores.filter(rule => !(conflict?.allowed && conflict.ignoreId === rule.id)
+    && matchInboundEmailIgnoreRule(rule, message));
+  return { conflict, matches };
+}
+
+// Include stable fields explicitly. PostgreSQL can reorder JSON object keys.
+function recoveryFingerprint(job: InboundImportJob, message: InboundEmailProviderMessage, rule: IgnoreSnapshot | null) {
+  return createHash("sha256").update(JSON.stringify([
+    job.id, job.mailboxId, job.providerAccount, message.messageId, message.threadId, message.senderEmail, message.subject,
+    rule?.id, rule?.ruleType, rule?.ruleValue,
+  ])).digest("hex");
+}
+
+function recoveryPolicy(mailbox: InboundEmailMailbox, job: InboundImportJob, message: InboundEmailProviderMessage,
+  ignores: InboundEmailIgnoreRule[], trusts: InboundEmailTrustRule[], canManage: boolean): MailboxPolicy {
+  const original = job.discoveryJson?.exclusion ?? null;
+  const { conflict, matches } = policyMatches(message, ignores, trusts);
+  const current = matches[0] ? snapshot(matches[0]) : null;
+  const restriction = original?.processingOutcome === "internal_sender_skipped" || isInternalOutboundInboundEmailMessage(mailbox, message).internal
+    ? "Internal mail cannot be imported here."
+    : !message.senderEmail ? "No sender address is available."
+    : matches.some(rule => rule.ruleType === "sender_email_exact") ? "An exact address block applies."
+    : matches.length > 1 ? "Multiple ignore rules apply. Review them in Email Settings." : null;
+  // Bind confirmation to the displayed identity and policy without storing the subject.
+  const fingerprint = restriction ? null : recoveryFingerprint(job, message, current);
+  return { original, current, conflict, canManage, fingerprint, restriction };
+}
+
+function policySkip(job: InboundImportJob) {
+  return job.status === "skipped" && !job.inboundRecordId && !job.errorCode && job.discoveryJson?.messageOutcome === "ignored";
+}
+
 export function matchInboundEmailIgnoreRule(
   rule: Pick<InboundEmailIgnoreRule, "ruleType" | "ruleValue">,
-  message: InboundEmailProviderMessage,
+  message: Pick<InboundEmailProviderMessage, "senderEmail" | "subject">,
 ): boolean {
   const ruleValue = normalizeLower(rule.ruleValue);
   if (!ruleValue) return false;
@@ -1676,7 +1720,7 @@ export class InboundEmailIngestionService {
     return mailbox;
   }
 
-  async lookupMailboxMessages(organizationId: string, input: InboundMailboxLookup): Promise<InboundMailboxLookupResult> {
+  async lookupMailboxMessages(organizationId: string, input: InboundMailboxLookup, canManage = false): Promise<InboundMailboxLookupResult> {
     const mailbox = await this.getRecoveryMailbox(organizationId, input.mailboxId);
     const adapter = this.adapterByProvider[mailbox.provider];
     if (!adapter?.searchMessages) throw new InboundMailboxRecoveryError(503, "Mailbox lookup is unavailable for this connection.");
@@ -1687,15 +1731,63 @@ export class InboundEmailIngestionService {
       this.imports.describeJobs(organizationId, jobs),
       this.imports.findRetainedMessages(mailbox, ids.filter(id => !jobs.some(job => job.providerMessageId === id && job.inboundRecordId))),
     ]);
+    const [ignores, trusts] = jobs.some(policySkip) ? await this.readPolicy(organizationId) : [[], []];
     const byJobId = new Map(views.map(view => [view.id, view]));
     const byMessageId = new Map(jobs.map(job => [job.providerMessageId, byJobId.get(job.id)]));
     return {
       nextPageToken: page.nextPageToken,
       messages: page.messages.map(message => {
         const job = byMessageId.get(message.messageId) ?? null;
-        return { ...message, job, request: job?.linkedRequest ?? retained.get(message.messageId) ?? null };
+        const request = job?.linkedRequest ?? retained.get(message.messageId) ?? null;
+        const source = jobs.find(entry => entry.id === job?.id);
+        const policy = source && policySkip(source) && !request ? recoveryPolicy(mailbox, source, {
+          ...message, provider: mailbox.provider, senderEmail: message.sender?.includes("@") ? message.sender : null,
+          senderName: null, receivedAt: null, bodyText: null, bodyHtml: null, attachments: [],
+        }, ignores, trusts, canManage) : undefined;
+        return { ...message, job, request, policy };
       }),
     };
+  }
+
+  private readPolicy(organizationId: string) {
+    return Promise.all([this.inboundRepository.listEnabledEmailIgnoreRules(organizationId),
+      this.inboundRepository.listEnabledEmailTrustRules(organizationId)]);
+  }
+
+  async recoverExcludedMessage(organizationId: string, actorUserId: string,
+    input: { mailboxId: string; messageId: string; jobId: string; fingerprint: string }) {
+    const mailbox = await this.getRecoveryMailbox(organizationId, input.mailboxId);
+    const [job] = await this.imports.findMessageJobs(mailbox, [input.messageId]);
+    if (!job || job.id !== input.jobId) throw new InboundMailboxRecoveryError(404, "Message no longer available.");
+    const retained = (await this.imports.findRetainedMessages(mailbox, [input.messageId])).get(input.messageId);
+    if (retained) return { job: null, request: retained };
+    if (!policySkip(job)) {
+      if (job.discoveryJson?.recovery) {
+        const [view] = await this.imports.describeJobs(organizationId, [job]);
+        return { job: view, request: view.linkedRequest };
+      }
+      throw new InboundMailboxRecoveryError(409, "Only an excluded message can be recovered.");
+    }
+    await this.requireManualRecovery(organizationId);
+    await this.requireActiveStaff(organizationId, actorUserId);
+    const message = await this.adapterByProvider[mailbox.provider]?.getMessage?.(mailbox, input.messageId);
+    if (!message || message.provider !== mailbox.provider || message.messageId !== input.messageId)
+      throw new InboundMailboxRecoveryError(409, "Gmail could not verify this message.");
+    const policy = recoveryPolicy(mailbox, job, message, ...await this.readPolicy(organizationId), false);
+    if (policy.fingerprint !== input.fingerprint)
+      throw new InboundMailboxRecoveryError(409, policy.restriction ?? "The message or policy changed. Search Gmail again.");
+    await this.imports.authorizeRecovery(job, { actorUserId, messageId: message.messageId,
+      fingerprint: policy.fingerprint, rule: policy.current });
+    return this.processSelectedImport(organizationId, actorUserId, job.id);
+  }
+
+  private async requireActiveStaff(organizationId: string, actorUserId: string) {
+    const [member] = await this.dbInstance.select({ id: users.id }).from(userOrganizations)
+      .innerJoin(users, eq(users.id, userOrganizations.userId)).innerJoin(organizations, eq(organizations.id, userOrganizations.organizationId))
+      .where(and(eq(userOrganizations.organizationId, organizationId), eq(userOrganizations.userId, actorUserId),
+        eq(userOrganizations.isActive, true), eq(users.accountType, "INTERNAL_USER"),
+        eq(organizations.deleteState, "active"), eq(organizations.isArchived, false)));
+    if (!member) throw new InboundMailboxRecoveryError(403, "Active staff membership required.");
   }
 
   private async requireManualRecovery(organizationId: string) {
@@ -1888,7 +1980,9 @@ export class InboundEmailIngestionService {
         if (!mailbox || !job.actorUserId) throw Object.assign(new Error('Import source/account unavailable'), { status: 403 });
         if (mailbox.emailAddress.trim().toLowerCase() !== job.providerAccount) throw Object.assign(new Error('Import account changed'), { status: 403 });
         const staffPull=job.discoveryJson?.staffPull || (job.workKind==='message'&&(await this.dbInstance.select({id:inboundEmailImportJobs.id}).from(inboundEmailImportJobs).where(and(eq(inboundEmailImportJobs.organizationId,job.organizationId),eq(inboundEmailImportJobs.mailboxId,job.mailboxId),sql`${inboundEmailImportJobs.discoveryJson}->'staffPull'->'messageJobs' @> ${JSON.stringify([job.id])}::jsonb and ${inboundEmailImportJobs.discoveryJson}->'staffPull'->'result' is null`)).limit(1))[0]);
-        if(staffPull || staffRecovery){const [member]=await this.dbInstance.select({id:users.id}).from(userOrganizations).innerJoin(users,eq(users.id,userOrganizations.userId)).innerJoin(organizations,eq(organizations.id,userOrganizations.organizationId)).where(and(eq(userOrganizations.organizationId,job.organizationId),eq(userOrganizations.userId,job.actorUserId),eq(userOrganizations.isActive,true),eq(users.accountType,'INTERNAL_USER'),eq(organizations.deleteState,'active'),eq(organizations.isArchived,false)));if(!member)throw Object.assign(new Error('Staff pull authority changed'),{status:403});}
+        const recovery = job.discoveryJson?.recovery;
+        if (staffPull || staffRecovery || recovery) await this.requireActiveStaff(job.organizationId, job.actorUserId);
+        if (recovery && recovery.actorUserId !== job.actorUserId) await this.requireActiveStaff(job.organizationId, recovery.actorUserId);
         const [organization] = await this.dbInstance.select({ settings: organizations.settings }).from(organizations).where(eq(organizations.id, job.organizationId)).limit(1);
         const preferences = (organization?.settings as any)?.preferences;
         const settings = resolveInboundEmailIntakeSettingsFromPreferences(preferences);
@@ -1913,6 +2007,12 @@ export class InboundEmailIngestionService {
           await tx.update(inboundEmailImportJobs).set({ providerThreadId: message.threadId }).where(eq(inboundEmailImportJobs.id, job.id));
         });
         job.providerThreadId = message.threadId;
+        // The current matcher below still applies every rule except the confirmed
+        // snapshot. A later sender exception can make that bypass unnecessary.
+        if (recovery && (recovery.messageId !== message.messageId
+          || recovery.fingerprint !== recoveryFingerprint(job, message, recovery.rule))) {
+          throw new InboundMailboxRecoveryError(403, "The selected Gmail message changed.");
+        }
         const source = await this.ensureSourceForMailbox(mailbox);
         const outcome = await this.processMessage(job.organizationId, job.actorUserId!, mailbox, source, message, adapter);
         await this.finishImport(job, outcome);
@@ -1955,10 +2055,14 @@ export class InboundEmailIngestionService {
         if ((status === 'complete' || status === 'needs_attention') && !pending) await inboundImportContext.run(undefined, () => repository.completeEmailImport(job.organizationId, state.record.id, job.actorUserId!));
       }
       await tx.update(inboundEmailImportJobs).set({ status, claimToken: null, claimExpiresAt: null, updatedAt: new Date(),
-        discoveryJson:{query:'',processed:0,limit:0,messageOutcome:outcome.status},
+        discoveryJson: { query: '', processed: 0, limit: 0, ...job.discoveryJson, messageOutcome: outcome.status,
+          ...(outcome.status === 'ignored' ? { exclusion: {
+            processingOutcome: outcome.processingOutcome, reason: outcome.reason, rule: outcome.matchedRule,
+          } } : {}) },
         errorCode: status === 'needs_attention' ? 'IMPORT_EVIDENCE_UNAVAILABLE' : null,
         message: status === 'needs_attention' ? 'Some attachments are unavailable, untrusted or quarantined. Resolve them using the existing attachment controls, then retry import.' : null,
       }).where(and(eq(inboundEmailImportJobs.id, job.id), eq(inboundEmailImportJobs.organizationId, job.organizationId)));
+      if (job.discoveryJson?.recovery) await this.imports.auditRecovery(tx, job, status, outcome.recordId ?? null);
     });
   }
 
@@ -2710,7 +2814,17 @@ export class InboundEmailIngestionService {
     let messages: InboundEmailProviderMessage[] = [];
 
     if (threadId && args.adapter.getThreadMessages) {
-      messages = await args.adapter.getThreadMessages(args.mailbox, threadId);
+      const thread = await args.adapter.getThreadMessages(args.mailbox, threadId);
+      const retained = new Set(inboundEmailMessageManifest(args.record)?.messageIds ?? [messageId]);
+      const unseen = thread.filter(item => !retained.has(item.messageId));
+      const jobs = await this.imports.findMessageJobs(args.mailbox, unseen.map(item => item.messageId));
+      const excluded = new Set(jobs.filter(job => job.status === "skipped" || job.discoveryJson?.recovery)
+        .map(job => job.providerMessageId));
+      for (const item of thread) {
+        if (retained.has(item.messageId) || (!excluded.has(item.messageId)
+          && !isInternalOutboundInboundEmailMessage(args.mailbox, item).internal
+          && !await this.findMatchedIgnoreRule(args.mailbox.organizationId, item))) messages.push(item);
+      }
     } else if (messageId && args.adapter.getMessage && args.action !== "rerun_trust_attachment_download") {
       messages = [await args.adapter.getMessage(args.mailbox, messageId)];
     } else if (messageId && args.adapter.getMessage && args.storedCandidates.length === 0) {
@@ -3117,10 +3231,11 @@ export class InboundEmailIngestionService {
     message = await this.messageWithRecoveredProviderAttachments(mailbox, message, adapter);
     // Gmail message search may return an internal message from a mixed thread.
     // Hydrate first so a later external reply is evaluated on its own identity.
-    if (message.threadId && adapter.getThreadMessages) {
+    const internalSender = isInternalOutboundInboundEmailMessage(mailbox, message);
+    const recovering = inboundImportContext.getStore()?.discoveryJson?.recovery;
+    if (message.threadId && adapter.getThreadMessages && (!recovering || !internalSender.internal)) {
       return this.processThreadMessage(organizationId, actorUserId, mailbox, source, message, adapter);
     }
-    const internalSender = isInternalOutboundInboundEmailMessage(mailbox, message);
     if (internalSender.internal) {
       return {
         status: "ignored",
@@ -3134,6 +3249,7 @@ export class InboundEmailIngestionService {
       return {
         status: "ignored",
         processingOutcome: "ignored_rule",
+        matchedRule: snapshot(matchedIgnoreRule),
         reason: `Matched ignore rule ${matchedIgnoreRule.ruleType}.`,
       };
     }
@@ -3384,21 +3500,32 @@ export class InboundEmailIngestionService {
     const sortedMessages = threadMessages.slice().sort((a, b) => (
       (a.receivedAt?.getTime() ?? 0) - (b.receivedAt?.getTime() ?? 0)
     ));
-    const externalMessages = sortedMessages.filter((message) => !isInternalOutboundInboundEmailMessage(mailbox, message).internal);
+    const external = sortedMessages.filter(message => !isInternalOutboundInboundEmailMessage(mailbox, message).internal);
+    const claim = inboundImportContext.getStore();
+    const recovery = claim?.discoveryJson?.recovery;
+    const siblings = external.filter(message => message.messageId !== seedMessage.messageId).map(message => message.messageId);
+    const retained = claim ? await this.imports.findRetainedMessages(mailbox, siblings) : new Map();
+    const skipped = new Set(claim && !recovery ? (await this.imports.findMessageJobs(mailbox, siblings))
+      .filter(job => job.status === "skipped" || job.discoveryJson?.recovery).map(job => job.providerMessageId) : []);
+    const externalMessages: InboundEmailProviderMessage[] = [];
+    for (const candidate of external) {
+      const selected = candidate.messageId === seedMessage.messageId;
+      if (!selected && retained.has(candidate.messageId)) {
+        externalMessages.push(candidate);
+        continue;
+      }
+      if (!selected && (recovery || skipped.has(candidate.messageId))) continue;
+      const rule = await this.findMatchedIgnoreRule(organizationId, candidate);
+      if (!rule) {
+        externalMessages.push(candidate);
+      } else if (selected) {
+        await this.inboundRepository.recordEmailIgnoreRuleMatch(rule.id);
+        return { status: "ignored", processingOutcome: "ignored_rule", matchedRule: snapshot(rule),
+          reason: `Matched ignore rule ${rule.ruleType}.` };
+      }
+    }
     if (!externalMessages.length) {
       return { status: "ignored", processingOutcome: "internal_sender_skipped", reason: "Thread contains no eligible external inbound message." };
-    }
-    // Apply the same blacklist boundary to refreshes as to new threads. A
-    // previously imported thread must not admit newly blacklisted evidence.
-    for (const candidate of externalMessages) {
-      const matchedIgnoreRule = await this.findMatchedIgnoreRule(organizationId, candidate);
-      if (!matchedIgnoreRule) continue;
-      await this.inboundRepository.recordEmailIgnoreRuleMatch(matchedIgnoreRule.id);
-      return {
-        status: "ignored",
-        processingOutcome: "ignored_rule",
-        reason: `Thread message matched ignore rule ${matchedIgnoreRule.ruleType}.`,
-      };
     }
     const latestMessage = externalMessages.reduce<InboundEmailProviderMessage | null>((latest, message) => {
       if (!latest) return message;
@@ -3451,7 +3578,7 @@ export class InboundEmailIngestionService {
           actorUserId,
           mailbox,
           record: refreshedRecord,
-          messages: externalMessages,
+          messages: recovery ? [seedMessage] : externalMessages,
           adapter,
           skippedReason: "thread_message_attachment_backfill",
         });
@@ -3643,7 +3770,7 @@ export class InboundEmailIngestionService {
           actorUserId,
           mailbox,
           record: refreshedRecord,
-          messages: externalMessages,
+          messages: recovery ? [seedMessage] : externalMessages,
           adapter,
           skippedReason: "thread_message_attachment_backfill",
         });
@@ -3688,7 +3815,11 @@ export class InboundEmailIngestionService {
       try {
         messages = await adapter.getThreadMessages(mailbox, seedMessage.threadId);
         const claim = inboundImportContext.getStore();
-        if (claim) {
+        if (claim?.discoveryJson?.recovery) {
+          // Never discover or implicitly enqueue a sibling from a one-message override.
+          messages = messages.filter(item => item.messageId !== seedMessage.messageId && item.threadId === seedMessage.threadId);
+          messages.push(seedMessage);
+        } else if (claim) {
           const [job] = await this.dbInstance.select({ actorUserId: inboundEmailImportJobs.actorUserId }).from(inboundEmailImportJobs).where(eq(inboundEmailImportJobs.id, claim.id)).limit(1);
           if (job?.actorUserId) await this.imports.discover(mailbox, job.actorUserId,
             messages.map(message => ({ messageId: message.messageId, threadId: message.threadId })));
@@ -3704,9 +3835,10 @@ export class InboundEmailIngestionService {
       }
     }
     if (messages.length === 0) messages = [seedMessage];
-    const recovered = await Promise.all(messages.map((message) => (
-      this.messageWithRecoveredProviderAttachments(mailbox, message, adapter)
-    )));
+    // Full thread data is used for linkage. Extra attachment lookups during
+    // recovery belong only to the seed, already hydrated by processMessage.
+    const recovered = inboundImportContext.getStore()?.discoveryJson?.recovery ? messages
+      : await Promise.all(messages.map(message => this.messageWithRecoveredProviderAttachments(mailbox, message, adapter)));
     const byMessageId = new Map<string, InboundEmailProviderMessage>();
     for (const message of recovered) {
       if (!message.messageId) continue;
@@ -4865,7 +4997,16 @@ export class InboundEmailIngestionService {
     message: InboundEmailProviderMessage,
   ): Promise<InboundEmailIgnoreRule | null> {
     const rules = await this.inboundRepository.listEnabledEmailIgnoreRules(organizationId);
-    return rules.find((rule) => matchInboundEmailIgnoreRule(rule, message)) ?? null;
+    const matched = rules.filter(rule => matchInboundEmailIgnoreRule(rule, message));
+    if (!matched.length) return null;
+    const trusts = matched.some(rule => rule.ruleType === "sender_domain")
+      ? await this.inboundRepository.listEnabledEmailTrustRules(organizationId) : [];
+    const { matches } = policyMatches(message, matched, trusts);
+    const recovery = inboundImportContext.getStore()?.discoveryJson?.recovery;
+    if (recovery?.messageId === message.messageId && matches.length === 1 && recovery.rule
+      && recovery.rule.id === matches[0].id && recovery.rule.ruleType === matches[0].ruleType
+      && recovery.rule.ruleValue === matches[0].ruleValue && matches[0].ruleType !== "sender_email_exact") return null;
+    return matches[0] ?? null;
   }
 
   private async markMailboxPull(
