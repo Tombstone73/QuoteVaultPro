@@ -26,7 +26,8 @@ const endpoint = '/api/inbound-orders/email/mailbox-lookup';
 type Mailbox = { id: string; address: string };
 type ImportResult = { job: InboundEmailImportView | null; request: InboundImportLinkedRequest | null };
 
-export function InboundMailboxLookup({ pullPaused, reviewActions, onImported }: {
+export function InboundMailboxLookup({ pullPaused, reviewActions, onImported, onResults }: {
+  onResults?: (rows: InboundMailboxLookupResult['messages']) => void;
   pullPaused?: boolean;
   reviewActions: (job: InboundEmailImportView | null, request: InboundImportLinkedRequest | null, onChanged: (result: ImportResult) => void) => ReactNode;
   onImported: (result: ImportResult) => Promise<void>;
@@ -47,7 +48,7 @@ export function InboundMailboxLookup({ pullPaused, reviewActions, onImported }: 
       for (const [key, value] of Object.entries(input)) if (value) params.set(key, value);
       return requestInboundRecovery<InboundMailboxLookupResult>(`${endpoint}?${params}`);
     },
-    onSuccess: (data, input) => { setPageInput(input); setLoaded(data); },
+    onSuccess: (data, input) => { setPageInput(input); setLoaded(data); onResults?.(data.messages); },
   });
   const recover = useMutation({
     mutationFn: (row: InboundMailboxLookupResult['messages'][number]) => {

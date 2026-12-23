@@ -10,7 +10,7 @@ import { db } from "../db";
 import { hasOperationalEventScope, withOperationalEventScope } from './operationalDependencyEvents';
 import { stageInboundQueueTransition } from './inboundQueueOperationalDependencies';
 import { fingerprintInboundEmailEvidence } from "./inboundOrders/inboundEmailEvidenceFingerprint";
-import { InboundEmailImportRepository, isInboundImportRecoveryEnabled, type InboundImportJob } from "../storage/inboundEmailImport.repo";
+import { importHeaders, InboundEmailImportRepository, isInboundImportRecoveryEnabled, type InboundImportJob } from "../storage/inboundEmailImport.repo";
 import { inboundImportContext, assertInboundImportClaim, bindInboundImportRecord, unavailableInboundImportFiles } from "./inboundOrders/inboundEmailImportContext";
 import { INBOUND_IMPORT_LEASE_MS, type InboundMailboxLookup, type InboundMailboxLookupResult, type InboundMailboxMessage } from "@shared/inboundEmailImport";
 import { InboundEvidenceConflictError } from "./inboundOrders/inboundEmailEvidenceFingerprint";
@@ -1976,7 +1976,9 @@ export class InboundEmailIngestionService {
         await this.dbInstance.transaction(async tx => {
           await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`inbound-evidence:${job.organizationId}`}))`);
           await assertInboundImportClaim(tx, job.organizationId);
-          await tx.update(inboundEmailImportJobs).set({ providerThreadId: message.threadId }).where(eq(inboundEmailImportJobs.id, job.id));
+          job.discoveryJson = { query: '', processed: 0, limit: 0, ...job.discoveryJson, headers: importHeaders(message) };
+          await tx.update(inboundEmailImportJobs).set({ providerThreadId: message.threadId, discoveryJson: job.discoveryJson })
+            .where(eq(inboundEmailImportJobs.id, job.id));
         });
         job.providerThreadId = message.threadId;
         // The current matcher below still applies every rule except the confirmed
@@ -3794,7 +3796,7 @@ export class InboundEmailIngestionService {
         } else if (claim) {
           const [job] = await this.dbInstance.select({ actorUserId: inboundEmailImportJobs.actorUserId }).from(inboundEmailImportJobs).where(eq(inboundEmailImportJobs.id, claim.id)).limit(1);
           if (job?.actorUserId) await this.imports.discover(mailbox, job.actorUserId,
-            messages.map(message => ({ messageId: message.messageId, threadId: message.threadId })));
+            messages.map(message => ({ messageId: message.messageId, threadId: message.threadId, headers: importHeaders(message) })));
         }
       } catch (error) {
         if (inboundImportContext.getStore()) throw error;

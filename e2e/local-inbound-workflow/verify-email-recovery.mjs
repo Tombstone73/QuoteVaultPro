@@ -29,6 +29,10 @@ try {
   await page.addInitScript(() => { window.__nativeInboundFixture = true; });
   await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   await page.routeWebSocket(/.*/, socket => socket.close());
+  if (process.argv[5] === 'queue') {
+    await page.route('**/api/inbound-orders/gmail-acknowledgements', route =>
+      route.fulfill({ json: { enabled: false, counts: { pending: 20, failed: 0 }, jobs: [] } }));
+  }
   const settings = ['rules', 'domain-recovery'].includes(process.argv[5]);
   await page.goto(settings ? origin + '/settings/email' : `${origin}/inbound-orders?recordId=${parentId}`, { waitUntil: 'domcontentloaded', timeout: 60_000 });
   const queue = page.getByTestId('clean-inbound-queue');
@@ -52,7 +56,45 @@ try {
   }
   const messageRow = title => page.locator('p.font-medium').filter({ hasText: title }).locator('../..');
 
-  if (process.argv[5] === 'rules') {
+  if (process.argv[5] === 'queue') {
+    const inbox = page.getByRole('button', { name: /Inbox status/ });
+    await expect(inbox).toContainText('Email imports · 3 waiting', { timeout: 45000 });
+    await expect(inbox).toContainText('Gmail updates · 20 pending');
+    await expect(inbox).not.toContainText('in progress');
+    await openStatus();
+    const rows = page.getByTestId('email-import-row');
+    const row = text => rows.filter({ hasText: text });
+    await expect(rows).toHaveCount(5);
+    await expect(row('Weekly original')).toContainText('Already in the request');
+    await expect(row('Weekly original').getByRole('button', { name: 'Open inbound request' })).toBeVisible();
+    await expect(row('Unlinked signage')).toContainText('Discovered');
+    await expect(row('Unlinked signage')).toContainText('Background recovery is paused');
+    await expect(row('Unlinked signage')).toContainText('Attempts now');
+    await expect(row('Retry signage')).toContainText('Manual retry available after');
+    await expect(row('Retry signage')).toContainText('Temporary provider failure');
+    await expect(row('Retry signage').getByRole('button')).toHaveCount(0);
+    await expect(row('Check signage')).toContainText('Check the quarantined attachment');
+    await expect(row('Sender and subject pending')).toHaveCount(1);
+    const filter = page.getByRole('searchbox', { name: /Filter displayed imports/ });
+    await filter.fill('ORDERS@example.invalid');
+    await expect(rows).toHaveCount(3);
+    await filter.fill('Unlinked signage');
+    await expect(rows).toHaveCount(1);
+    await filter.clear();
+    await button('Find email in Gmail').click();
+    await page.getByLabel('Sender', { exact: true }).fill('buyer@customer.invalid');
+    await page.getByLabel('From date (UTC)').fill('2026-12-01');
+    await page.getByLabel('Through date (UTC)').fill('2026-12-30');
+    await button('Search Gmail').click();
+    await expect(row('Now identified')).toHaveCount(1);
+    const processed = responseFor('POST', '/process');
+    await row('Now identified').getByRole('button', { name: 'Process this message' }).click();
+    expect((await processed).ok()).toBe(true);
+    await expect(inbox).toContainText('Email imports · 2 waiting');
+    await expect(inbox).toContainText('Gmail updates · 20 pending');
+    expect(errors).toEqual([]);
+    console.log('Verified queue counts, metadata, retained siblings, filter, retry, attention and one manual process while recovery paused.');
+  } else if (process.argv[5] === 'rules') {
     const viewRules = button('View and search all ignore rules');
     await expect(viewRules).toBeVisible({ timeout: 45000 });
     await expect(viewRules.locator('..')).toContainText('244');
