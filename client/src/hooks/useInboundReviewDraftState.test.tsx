@@ -20,6 +20,20 @@ function render(server = fixture(), id = server.inboundOrderRecordId) { act(() =
 beforeEach(() => { container = document.createElement('div'); document.body.append(container); root = createRoot(container); });
 afterEach(() => { act(() => root.unmount()); container.remove(); });
 
+test('server-owned review history never becomes writable even after a review command', () => {
+  const saved = fixture('a', 2);
+  saved.reviewResolutionsJson = [{ issueId:'quantity', field:'lineItems.0.quantity', action:'accept_source',
+    originalInterpretation:1, confirmedValue:2, actorUserId:'staff', createdAt:'2026-12-23',
+    evidenceIdentity:'evidence', evidenceFingerprint:'source', reason:'Checked' }];
+  render();
+  act(() => state.acceptSaved('a', saved, state.form!));
+  expect(state.form).not.toHaveProperty('reviewResolutionsJson');
+  expect(cloneInboundReviewDraft(saved)).not.toHaveProperty('reviewResolutionsJson');
+  expect(saved.reviewResolutionsJson[0].actorUserId).toBe('staff');
+  expect(state.expectedSnapshotId('a')).toBe(saved.snapshotId);
+  expect(state.dirty).toBe(false);
+});
+
 test('dirty customer, contact, product, dimensions, options, quantity and exact price survive newer background snapshots', () => {
   render();
   act(() => state.updateForm(current => ({ reviewedCustomerJson: { ...current.reviewedCustomerJson, selectedCustomerId: 'staff-customer', selectedContactId: 'staff-contact' },

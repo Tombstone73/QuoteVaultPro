@@ -1,6 +1,6 @@
 import { describe, expect, test } from '@jest/globals';
-import { inboundOrderReviewDraftPayloadSchema } from '@shared/inboundOrdersApi';
-import { inboundDecisionResolvedByCurrentDraft, inboundReviewDraftProblems, validateInboundProductConfiguration, validateInboundReviewDraft, type InboundProductConfiguration } from '@shared/inboundOrderReadiness';
+import { inboundOrderArtworkLinkSchema, inboundOrderReviewDraftPayloadSchema } from '@shared/inboundOrdersApi';
+import { inboundArtworkAllocation, inboundDecisionResolvedByCurrentDraft, inboundReviewDraftProblems, validateInboundProductConfiguration, validateInboundReviewDraft, type InboundProductConfiguration } from '@shared/inboundOrderReadiness';
 import { inboundArtworkSizeReview, inboundPdfFileIdentity } from '@shared/inboundPdfSizeAnalysis';
 
 const configuration: InboundProductConfiguration = { productId: 'active-product', productName: 'Synthetic area print',
@@ -14,6 +14,25 @@ function draft() {
     missingDecisionsJson: ['product', 'quantity', 'dimensions'].map(field => ({ field: `lineItems.0.${field}`, label: `${field} missing`, reason: 'Historical AI observation', severity: 'blocking' })) });
 }
 describe('canonical working-draft readiness', () => {
+  test('file quantities stay separate from order readiness and never supply a missing sales quantity', () => {
+    const current = draft();
+    const line = current.reviewedLineItemsJson[0];
+    line.quantity = 9;
+    line.quantitySource = 'staff_selected';
+    current.reviewedArtworkJson.status = 'supplied';
+    line.artworkLinks = [inboundOrderArtworkLinkSchema.parse({fileId:'nine', filename:'nine.pdf', productionQuantity:null})];
+    current.missingDecisionsJson = [{...current.missingDecisionsJson[0],
+      field:'lineItems.0.productionQuantity',label:'Production quantity',reason:'Allocation incomplete'}];
+    for (const allocation of [null,1,9]) {
+      line.artworkLinks[0].productionQuantity = allocation;
+      expect(inboundArtworkAllocation(line)?.valid).toBe(allocation === 9);
+      expect(inboundDecisionResolvedByCurrentDraft(current,current.missingDecisionsJson[0])).toBe(allocation === 9);
+      expect(inboundReviewDraftProblems(current)).toEqual([]);
+      expect(line.quantity).toBe(9);
+    }
+    line.quantity = null;
+    expect(inboundReviewDraftProblems(current).filter(problem => problem.target !== 'pricing')).toEqual([expect.objectContaining({target:'quantity',lineIndex:0})]);
+  });
   test('either order identifier can satisfy default readiness; quotes do not require either', () => {
     const current = draft();
     expect(inboundReviewDraftProblems(current)).toEqual([]);

@@ -2484,6 +2484,9 @@ describe("InboundOrdersPage", () => {
       description: expect.stringContaining("Reparse required"),
     }));
 
+    const commercial = container.querySelector<HTMLInputElement>("[data-testid='clean-inline-quantity-input']")!;
+    act(() => { commercial.value = '9'; Simulate.change(commercial); });
+    act(() => { Simulate.blur(commercial); });
     const artworkQuantityMode = container.querySelector("select[aria-label='Artwork quantity mode for line item 1']") as HTMLSelectElement;
     act(() => {
       Simulate.change(artworkQuantityMode, { target: { value: "one_each_per_file" } } as any);
@@ -2502,7 +2505,8 @@ describe("InboundOrdersPage", () => {
       Simulate.click(assignSelectedArtwork);
     });
     await waitForText("Artwork linked · 2 files");
-    expect((container.querySelector("[data-testid='clean-inline-quantity-input']") as HTMLInputElement).value).toBe("2");
+    expect(commercial.value).toBe("9");
+    expect(container.textContent).toContain("Production allocation pending");
   });
 
   test("assigns explicit Front and Back artwork for a double-sided review line", async () => {
@@ -3504,7 +3508,7 @@ describe("InboundOrdersPage", () => {
     apiFetchMock.mockImplementation(async (url: any, options?: any) => {
       const path = String(url); const body = options?.body ? JSON.parse(options.body) : {};
       if (path.endsWith('/create-order')) {
-        latest = { ...latest, ...body, snapshotId: 'created-command-saved-2', snapshotVersion: 2, evidenceReviewRequired: true };
+        latest = { ...latest, ...body, snapshotId: 'created-command-saved-2', snapshotVersion: 2, evidenceReviewRequired: true, hasNewerParse: true };
         return jsonResponse({ success: false, message: 'Source evidence changed. Parse current evidence and deliberately refresh.', errors: ['Parse current evidence and deliberately refresh.'], reviewDraft: latest }, false, 409);
       }
       if (path.endsWith('/review-draft') && options?.method === 'PUT') {
@@ -3529,7 +3533,9 @@ describe("InboundOrdersPage", () => {
       expect(create().disabled).toBe(true);
       const qty = container.querySelector("[data-testid='clean-inline-quantity-input']") as HTMLInputElement;
       act(() => { qty.value = '29'; Simulate.change(qty); }); act(() => { Simulate.blur(qty); });
+      act(() => Simulate.click(Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Next Issue')!));
       const refresh = () => Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Refresh from Latest Parse')!;
+      await waitForCondition(() => Boolean(refresh()), 'Next Issue reveals source review');
       await act(async () => { Simulate.click(refresh()); await new Promise(resolve => setTimeout(resolve, 30)); });
       expect(calls).toEqual(['save']); expect(qty.value).toBe('29');
       expect(container.textContent).toContain('Synthetic save failure');

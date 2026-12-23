@@ -38,7 +38,6 @@ import {
   inboundOrderBulkActionSchema,
   inboundOrderIgnoreActionSchema,
   inboundOrderListQuerySchema,
-  inboundOrderReviewDraftSaveSchema,
   inboundOrderManualDraftSchema,
   inboundOrderStatusUpdateSchema,
   manualInboundOrderCreateSchema,
@@ -1685,7 +1684,7 @@ export function registerInboundOrderRoutes(
       const actorUserId = getUserId(req.user);
       if (!actorUserId) return res.status(401).json({ error: "User ID not found" });
 
-      const result=await reviewWorkflows.create(staffActorFromRequest(req),{inboundRecordId:req.params.id,draft:inboundOrderReviewDraftSaveSchema.parse(req.body??{})});
+      const result=await reviewWorkflows.create(staffActorFromRequest(req),{inboundRecordId:req.params.id,draft:req.body??{}});
 
       return res.json({
         success: true,

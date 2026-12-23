@@ -6,7 +6,7 @@ import { dateOnlyDeadline, deadlineCalendarDate, formatOrderDeadline } from "@sh
 import { OrderFulfillmentMethodField } from "@/components/orders/OrderFulfillmentPanel";
 import { InboundStatusDisclosure } from "@/components/inbound/InboundStatusDisclosure";
 import { boundedInboundParse } from '@/lib/inboundParseRequest';
-import { hasArtworkBypassForOrder, inboundReviewDraftProblems, inboundProductConfigurationProblems, validateInboundProductConfiguration, isInboundEvidenceDecision, isInboundArtworkSizeObservation } from "@shared/inboundOrderReadiness";
+import { hasArtworkBypassForOrder, isInboundAllocationDecision, inboundArtworkAllocation, inboundReviewDraftProblems, inboundProductConfigurationProblems, validateInboundProductConfiguration, isInboundEvidenceDecision, isInboundArtworkSizeObservation } from "@shared/inboundOrderReadiness";
 import { InboundAccountabilityNotice } from "@/components/inbound/InboundAccountabilityNotice";
 import { inboundAccountabilityLabel, inboundIsPending, inboundLinkedOrderId, type InboundPendingPurchaseOrder } from "@shared/inboundAccountability";
 import { type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -514,7 +514,7 @@ type CleanHighlightTarget =
   | "pricing";
 type CleanFocusOptions = { inspectSource?: boolean };
 type CleanFocusTargetHandler = (target: CleanHighlightTarget, options?: CleanFocusOptions) => void;
-type CleanResolutionTarget = CleanHighlightTarget | "product-options" | "fulfillment" | "review" | "source-review" | "saved-draft" | "jobLabel" | "priority" | "intent" | "notes";
+type CleanResolutionTarget = CleanHighlightTarget | "page-review" | "product-options" | "fulfillment" | "review" | "source-review" | "saved-draft" | "jobLabel" | "priority" | "intent" | "notes";
 type CleanReadinessIssue = { label: string; target: CleanResolutionTarget; lineIndex: number | null; description?: string; reviewIssueId?: string; fieldPath?: string };
 const cleanReadinessIssueKey = (issue: CleanReadinessIssue) => issue.reviewIssueId ? `review:${issue.reviewIssueId}` : `${issue.target}:${issue.lineIndex ?? "all"}${issue.target === "review" ? `:${issue.label}` : ""}`;
 
@@ -3208,7 +3208,8 @@ function reconcileResolvedLineItemDecisions(
     reviewedLineItemsJson,
     reviewedArtworkJson: artworkAssigned ? { ...form.reviewedArtworkJson, status: "supplied" } : form.reviewedArtworkJson,
     missingDecisionsJson: form.missingDecisionsJson.map((decision) => (
-      isArtworkDecision(decision) && decision.status === "still_blocking" && artworkDecisionIsResolvedByAssignment(reviewedLineItemsJson, decision)
+      isInboundEvidenceDecision(decision) || isInboundAllocationDecision(decision) ? decision
+      : isArtworkDecision(decision) && decision.status === "still_blocking" && artworkDecisionIsResolvedByAssignment(reviewedLineItemsJson, decision)
         ? {
           ...decision,
           status: "resolved",
@@ -6321,8 +6322,7 @@ function CleanLineItemCard({
   const productOptionsComplete = Boolean(measurement && validateInboundProductConfiguration(lineItem, measurement, index).length === 0);
   const artworkReadyForChosenPath = quoteOnly || sendToPrepress || artworkNotRequired || (activeArtworkLinks.length > 0 && doubleSidedArtworkComplete);
   const workflowComplete = Boolean(!dimensionInputPending && requiredComplete && artworkReadyForChosenPath && productOptionsComplete && hasUsableInboundLinePrice(lineItem.pricingReviewJson, lineItem.quantity) && (lineItem.pricingReviewJson?.status !== "mismatch" || Boolean(lineItem.pricingReviewJson.acknowledged && lineItem.pricingReviewJson.resolution)));
-  const allocatedArtworkTotal = activeArtworkLinks.reduce((total, link) => total + (link.productionQuantity ?? 0), 0);
-  const artworkAllocationIssue = activeArtworkLinks.length > 1 && lineItem.quantity != null && allocatedArtworkTotal !== lineItem.quantity;
+  const allocation = inboundArtworkAllocation(lineItem);
   const effectivePricing = resolveInboundLineEffectivePricing(lineItem.pricingReviewJson, lineItem.quantity);
   const pricingSummary = effectivePricing.effectiveTotalCents > 0
     ? `${formatCents(effectivePricing.effectiveTotalCents)} · ${effectivePricing.hasPriceOverride
@@ -6385,19 +6385,12 @@ function CleanLineItemCard({
         reason: "Staff assigned artwork attachment to this line item.",
       })),
     ];
-    const nextCount = nextArtworkLinks.filter(isActiveClassifiedArtworkLink).length;
-    onChange({
-      artworkLinks: nextArtworkLinks,
-      // This legacy quick action remains explicit: staff intentionally chose
-      // one finished piece per file, so it may update the line quantity.
-      quantity: lineItem.artworkQuantityMode === "one_each_per_file" ? nextCount : lineItem.quantity,
-      quantitySource: lineItem.artworkQuantityMode === "one_each_per_file" ? "staff_selected" : lineItem.quantitySource,
-    });
+    onChange({ artworkLinks: nextArtworkLinks });
     setSelectedArtworkKeys(new Set());
   };
   const updateArtworkAllocation = (link: InboundOrderArtworkLink, productionQuantity: number | null) => {
     const key = artworkLinkKey(link);
-    onChange({ artworkLinks: lineItem.artworkLinks.map((candidate) => artworkLinkKey(candidate) === key
+    onChange({ artworkQuantityMode: "same_quantity_each", artworkLinks: lineItem.artworkLinks.map((candidate) => artworkLinkKey(candidate) === key
       ? { ...candidate, productionQuantity, source: "staff_selected" as const, confidence: 100, reason: "Staff set the production quantity allocation." }
       : candidate) });
   };
@@ -6666,8 +6659,8 @@ function CleanLineItemCard({
                     </label>
                   ))}
                 </div>
-                {lineItem.quantity != null && <p className={cn("mt-2 text-[11px]", artworkAllocationIssue ? "text-amber-800 dark:text-amber-200" : "text-emerald-800 dark:text-emerald-200")}>
-                  Allocated {allocatedArtworkTotal} of {lineItem.quantity}{artworkAllocationIssue ? ". Resolve before Prepress." : "."}
+                {allocation && <p className={cn("mt-2 text-[11px]", !allocation.valid ? "text-amber-800 dark:text-amber-200" : "text-emerald-800 dark:text-emerald-200")}>
+                  {allocation.valid ? `Allocated ${allocation.allocatedTotal} of ${lineItem.quantity}.` : allocation.issue} Use Staff only notes for page ranges and copies per page.
                 </p>}
               </div>
             )}
@@ -6680,14 +6673,15 @@ function CleanLineItemCard({
                     const artworkQuantityMode = event.target.value as "one_each_per_file" | "same_quantity_each";
                     onChange({
                       artworkQuantityMode,
-                      quantity: artworkQuantityMode === "one_each_per_file" && activeArtworkLinks.length > 0 ? activeArtworkLinks.length : lineItem.quantity,
-                      quantitySource: artworkQuantityMode === "one_each_per_file" && activeArtworkLinks.length > 0 ? "staff_selected" : lineItem.quantitySource,
+                      artworkLinks: artworkQuantityMode === "one_each_per_file"
+                        ? lineItem.artworkLinks.map(link => isActiveClassifiedArtworkLink(link) ? { ...link, productionQuantity: 1, source: "staff_selected" as const } : link)
+                        : lineItem.artworkLinks,
                     });
                   }}
                   aria-label={`Artwork quantity mode for line item ${index + 1}`}
                 >
-                  <option value="same_quantity_each">Keep line quantity; assign quantities manually</option>
-                  <option value="one_each_per_file">1 each per file and set line quantity</option>
+                  <option value="same_quantity_each">Assign production quantities manually</option>
+                  <option value="one_each_per_file">1 each per file (keep order quantity)</option>
                 </select>
               </OrderEntryField>
             </div>
@@ -6803,6 +6797,7 @@ function CleanLineItemCard({
         totalLabel={formatCents(effectivePricing.effectiveTotalCents)}
         summaryFooter={<div className="space-y-0.5 break-words text-xs text-muted-foreground" data-testid="clean-line-item-header-summary">
           <div>{lineItemSummaryParts.join(" | ")}</div>
+          {!quoteOnly && allocation?.valid === false && <p className="text-amber-800 dark:text-amber-200">Production allocation pending. You can enter the order and finish allocation in Prepress before release.</p>}
           {activeArtworkLinks.some(link => link.fileId === lineItem.dimensionsArtworkFileId) && <div>Finished size proposed from {activeArtworkLinks.find(link => link.fileId === lineItem.dimensionsArtworkFileId)?.filename || "linked artwork"} · TrimBox</div>}
           {quantityProposed && <div className="flex flex-wrap items-center gap-2">
             <span>Quantity {lineItem.quantity} is an editable order entry default. Customer quantity was unspecified.</span>
@@ -7160,7 +7155,7 @@ function CleanOrderWorkstation({
   onMarkReady: (draft: ReviewDraftFormState, dirty: boolean) => Promise<void>;
   onReopen: () => Promise<void>;
   onRefreshFromLatestParse: () => Promise<void>;
-  onManualDraft: (action: "initialize" | "review_evidence") => Promise<void>;
+  onManualDraft: (action: import("@shared/inboundOrdersApi").InboundOrderManualDraftRequest["action"]) => Promise<void>;
   isPreparingManualDraft: boolean;
   onConvert: (attempt: DraftOrderConversionAttempt) => Promise<void>;
   onConvertQuote: () => Promise<void>;
@@ -7416,7 +7411,7 @@ function CleanOrderWorkstation({
     return Boolean(measurement && (!measurement.requiresEnteredDimensions || hasValidLineItemDimensions(form.reviewedLineItemsJson[index])));
   };
   const reviewInterpretation = 'reviewInterpretation' in reviewDraft ? reviewDraft.reviewInterpretation ?? null : draftPreview?.draft ?? null;
-  const workingDraft = { ...form, unsupportedRequestsJson: form.unsupportedRequestsJson ?? [], customerIntelligenceJson: form.customerIntelligenceJson ?? null, status: "draft" as const };
+  const workingDraft = { ...form, reviewResolutionsJson: reviewDraft.reviewResolutionsJson, unsupportedRequestsJson: form.unsupportedRequestsJson ?? [], customerIntelligenceJson: form.customerIntelligenceJson ?? null, status: "draft" as const };
   const reviewIssues = projectInboundReviewIssues(workingDraft, reviewInterpretation);
   const currentDraft = applyInboundReviewProjection(workingDraft, reviewInterpretation);
   const quotePurpose = form.reviewedOrderJson.intent === 'quote';
@@ -7547,11 +7542,19 @@ function CleanOrderWorkstation({
     if (!previous) issuesByDestination.set(key, issue);
     else if (previous.label !== issue.label) issuesByDestination.set(key, { ...previous, description: Array.from(new Set([previous.description ?? previous.label, issue.label])).join(" ") });
   }
-  const issueOrder: CleanResolutionTarget[] = ["saved-draft", "source-review", "jobLabel", "customer", "po", "dueDate", "fulfillment", "priority", "intent", "product", "quantity", "dimensions", "product-options", "pricing", "artwork", "notes", "review"];
+  const issueOrder: CleanResolutionTarget[] = ["saved-draft", "source-review", "page-review", "jobLabel", "customer", "po", "dueDate", "fulfillment", "priority", "intent", "product", "quantity", "dimensions", "product-options", "pricing", "artwork", "notes", "review"];
   const readinessIssues = Array.from(issuesByDestination.values()).sort((left, right) =>
     (left.lineIndex ?? -1) - (right.lineIndex ?? -1) || issueOrder.indexOf(left.target) - issueOrder.indexOf(right.target));
   const fieldIssues = (target: CleanResolutionTarget) => readinessIssues.filter(issue => issue.target === target && issue.lineIndex === null);
   const jobLabelIssues = fieldIssues("jobLabel");
+  const limitedPdfs = reviewInterpretation?.evidence?.items?.filter(item =>
+    item.warnings?.some(warning => warning.code === "pdf_visual_coverage_limited")) ?? [];
+  const issueText = (issue: CleanReadinessIssue) => {
+    const where = issue.lineIndex == null ? "" : `Line ${issue.lineIndex + 1} · `;
+    const documents = issue.target === "page-review" && limitedPdfs.length
+      ? limitedPdfs.map(item => item.fileName || item.label).join(", ") + " · " : "";
+    return where + documents + (issue.description ?? issue.label);
+  };
   const blockingDecisionCount = readinessIssues.length;
   const blockingDecisionItems = cleanUniqueItems(readinessIssues.map(issue => cleanOperatorIssueLabel(issue.label)));
   const focusResolutionTarget = (issue: CleanReadinessIssue) => {
@@ -7596,10 +7599,14 @@ function CleanOrderWorkstation({
         ?? targetElement?.querySelector<HTMLSelectElement>("[data-testid='clean-inline-artwork-select']") ?? null;
       if (issue.target === "fulfillment" && form.reviewedOrderJson.fulfillmentType === "shipping") preferredFocus = targetElement?.querySelector<HTMLInputElement>("input[aria-label='Carrier']") ?? null;
       if (issue.target === "saved-draft") preferredFocus = targetElement?.querySelector<HTMLButtonElement>("button") ?? null;
-      targetElement?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+      for (let parent = targetElement?.parentElement; parent && parent !== root; parent = parent.parentElement) {
+        if (parent instanceof HTMLDetailsElement) parent.open = true;
+      }
       targetElement?.classList.add("ring-2", "ring-sky-300", "ring-offset-2", "ring-offset-background");
       const focusable = targetElement?.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]") as HTMLElement | null;
-      (preferredFocus ?? focusable ?? targetElement)?.focus?.({ preventScroll: true });
+      const control = preferredFocus ?? focusable ?? targetElement;
+      control?.focus?.({ preventScroll: true });
+      control?.scrollIntoView?.({ block: "center", inline: "nearest" });
       window.setTimeout(() => targetElement?.classList.remove("ring-2", "ring-sky-300", "ring-offset-2", "ring-offset-background"), 1800);
     }, 40);
   };
@@ -7610,7 +7617,7 @@ function CleanOrderWorkstation({
   };
 
   return (
-    <section ref={workstationRef} tabIndex={-1} aria-label="Order Workstation" className="flex h-full min-h-0 w-full flex-1 flex-col bg-background dark:bg-slate-950 text-foreground dark:text-slate-100" data-testid="clean-order-workstation">
+    <section ref={workstationRef} tabIndex={-1} aria-label="Order Workstation" className="flex h-full min-h-0 min-w-0 w-full flex-1 flex-col bg-background dark:bg-slate-950 text-foreground dark:text-slate-100" data-testid="clean-order-workstation">
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-border dark:border-slate-700 px-3">
         <div className="text-[11px] font-bold uppercase tracking-[0.18em] text-foreground dark:text-slate-300">Order Workstation</div>
         <div className="flex items-center gap-2">
@@ -7619,16 +7626,26 @@ function CleanOrderWorkstation({
       </div>
       <div className="sticky top-0 z-10 shrink-0 border-b border-border dark:border-slate-700 bg-background dark:bg-slate-950 px-3 py-2 shadow-sm" data-testid="clean-readiness-status-bar" data-unresolved-count={readinessIssues.length} data-observation-count={informationReviewIssues.length} data-navigation-target={navigationRequest?.target ?? ""} data-navigation-issue-id={navigationRequest?.reviewIssueId ?? ""}>
         <div className="flex items-center justify-between gap-2 text-xs">
-          <div className="flex min-w-0 items-center gap-2" role="status" aria-live="polite">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2" role="status" aria-live="polite">
             <span className="shrink-0 font-bold uppercase tracking-wide text-foreground dark:text-slate-300">{quotePurpose ? 'Quote Readiness' : 'Order Readiness'}</span>
             <span className={cn("font-semibold", readinessIssues.length ? "text-destructive" : "text-emerald-800 dark:text-emerald-200")}>
-              {isConverting ? "Conversion in progress" : readinessIssues.length ? `${readinessIssues.length} requirements need attention` : (quotePurpose ? "Quote Ready - No conversion blockers" : "Order Ready - No conversion blockers")}
+              {isConverting ? "Conversion in progress" : readinessIssues.length ? `${readinessIssues.length} ${readinessIssues.length === 1 ? "requirement needs" : "requirements need"} attention` : (quotePurpose ? "Quote Ready - No conversion blockers" : "Order Ready - No conversion blockers")}
             </span>
           </div>
           <Button type="button" size="sm" variant="outline" className="h-7 shrink-0 px-2 text-xs" onClick={focusNextIssue} disabled={readinessIssues.length === 0 || isConverting}>
             Next Issue
           </Button>
         </div>
+        {draftError && <p role="alert" className="my-1 break-words text-xs text-destructive">
+          {/Invalid or oversized JSON document|reserved authority key/.test(draftError.message)
+            ? "Save Draft failed. PrintersHero rejected the draft request. Your edits are retained. Contact support if retrying fails."
+            : `Draft was not saved or refreshed: ${draftError.message} Your local edits are retained.`}
+        </p>}
+        {readinessIssues.length > 0 && <ul className="mt-1 max-h-28 space-y-1 overflow-y-auto text-xs text-destructive" data-testid="inbound-blockers">
+          {readinessIssues.map(issue => <li key={cleanReadinessIssueKey(issue)}>
+            <span className="font-medium [overflow-wrap:anywhere]">{issueText(issue)}</span>
+          </li>)}
+        </ul>}
         <div className="mt-1.5 flex max-w-full gap-1.5 overflow-x-auto pb-0.5" data-testid="clean-completion-checklist" aria-label="Order readiness requirements">
           {completionChecklist.map((item) => {
             const issue = readinessIssues.find((candidate) => candidate.target === item.target);
@@ -7675,12 +7692,18 @@ function CleanOrderWorkstation({
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-6">
         {dirty && <p role="status" className="my-2 text-sm text-amber-800 dark:text-amber-200">Unsaved changes. Use Save Draft to persist your edits. Background updates will not replace them.</p>}
-        {draftError && <p role="alert" className="my-2 text-sm text-red-800 dark:text-red-200">Draft was not saved or refreshed: {draftError.message} Your local edits are retained.</p>}
+
         {serverDraftChanged && <Alert className="my-3 border-amber-500/50 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-100" data-testid="inbound-saved-draft-changed">
           <AlertTitle>Saved draft changed</AlertTitle>
           <AlertDescription>Your local edits are retained. Saving an older version is blocked. Review the current saved draft before continuing.</AlertDescription>
           <Button type="button" size="sm" variant="outline" className="mt-3" disabled={actionPending} onClick={() => { void onReloadSavedDraft().catch(() => undefined); }}>Load current saved draft</Button>
         </Alert>}
+        {fieldIssues("page-review").length > 0 && <section className="my-2 space-y-2 rounded border p-3 text-xs" data-clean-resolution-target="page-review">
+          <p>Open the original PDFs in Source Documents and check all pages against the order.</p>
+          {limitedPdfs.map(item => <p key={item.sourceId ?? item.label} className="break-words">{item.fileName || item.label}{item.pageCount ? ` · ${item.pageCount} pages` : ""}</p>)}
+          <Button type="button" size="sm" variant="outline" disabled={actionPending || reviewDraft.evidenceReviewRequired || serverDraftChanged}
+            onClick={() => { void onManualDraft("review_pages").catch(() => undefined); }}>Confirm page review</Button>
+        </section>}
         {(reviewDraft.hasNewerParse || reviewDraft.evidenceReviewRequired) && (
           <InboundStatusDisclosure preferenceKey="titanos.inboundOrders.sourceReviewExpanded" title="Source evidence review" openRequest={navigationRequest?.target === "source-review" ? navigationRequest.sequence : undefined} summary={reviewDraft.evidenceReviewRequired ? "Needs review · Order approval remains blocked" : "Newer parse available · Staff edits retained"}>
             <p className="text-sm">
@@ -7693,7 +7716,7 @@ function CleanOrderWorkstation({
             {reviewDraft.evidenceReviewRequired && <Button type="button" size="sm" variant="outline" className="ml-2 mt-3" disabled={actionPending} onClick={() => { void onManualDraft("review_evidence").catch(() => undefined); }}>Confirm source review without AI</Button>}
           </InboundStatusDisclosure>
         )}
-            <InboundReviewIssuesPanel key={selectedRecord.id} issues={reviewIssues} blockerCount={draftOrderBlockers.length} pending={actionPending}
+            <InboundReviewIssuesPanel key={selectedRecord.id} issues={reviewIssues} blockerCount={readinessIssues.length} pending={actionPending}
               requireReason={emailReviewSettings.data?.requireAiReviewCorrectionReason ?? false}
               onEdit={issue => focusResolutionTarget(cleanReviewIssueDestination(issue))}
               onResolve={reviewAction => onSave({ ...form, reviewAction, expectedEvidenceFingerprint: reviewDraft.currentEvidenceFingerprint ?? null })} />
@@ -7996,8 +8019,9 @@ function CleanOrderWorkstation({
             primaryActionLabel="Create Order"
           />
         </div>
-        {quoteBlockers.length > 0 && <div className="mt-2 truncate text-[11px] text-amber-800 dark:text-amber-200">{quoteBlockers[0]}</div>}
-        {quoteBlockers.length === 0 && draftOrderBlockers.length > 0 && <div className="mt-2 truncate text-[11px] text-amber-800 dark:text-amber-200">{draftOrderBlockers[0]}</div>}
+        {readinessIssues.length > 0 && <button type="button" className="mt-2 text-left text-xs text-destructive underline [overflow-wrap:anywhere]" onClick={() => focusResolutionTarget(readinessIssues[0])}>
+          {issueText(readinessIssues[0])}
+        </button>}
           </div>}
         />
       </div>
@@ -9766,10 +9790,12 @@ export default function InboundOrdersPage() {
       saveReviewDraftMutation.reset(); refreshReviewDraftFromLatestParseMutation.reset();
     }
   };
-  const prepareSelectedManualDraft = async (action: "initialize" | "review_evidence") => {
+  const prepareSelectedManualDraft = async (action: import("@shared/inboundOrdersApi").InboundOrderManualDraftRequest["action"]) => {
     if (!selectedId) return;
     const recordId = selectedId;
-    const observedFingerprint = detailQuery.data?.data.record.normalizedPayloadJson?.evidenceFingerprint;
+    const observedFingerprint = action === "review_pages" ? reviewDraftData?.currentEvidenceFingerprint
+      : detailQuery.data?.data.record.normalizedPayloadJson?.evidenceFingerprint;
+    if (action === "review_pages" && !window.confirm("Have you reviewed all pages in the original PDFs against this draft? This saves your edits and records your confirmation.")) return;
     if (action === "review_evidence" && !window.confirm("Confirm you reviewed the current source email and attachments against this draft? Your edits will be saved and retained. Required files and genuine evidence conflicts still need resolution.")) return;
     const submitted = cleanForm;
     try {

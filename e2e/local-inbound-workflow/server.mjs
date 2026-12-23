@@ -9,7 +9,7 @@ export async function startFixture(port = 4187, entry = '/e2e/local-inbound-work
     name: 'local-inbound-page', configureServer(server) {
       if (apiMiddleware) server.middlewares.use(apiMount, apiMiddleware);
       server.middlewares.use(async (req, res, next) => {
-        if (req.url === '/' || req.url?.startsWith('/inbound-orders') || req.url?.startsWith('/orders') || req.url?.startsWith('/quotes') || req.url?.startsWith('/customers') || req.url?.startsWith('/settings/email') || req.url?.startsWith('/production/proofing')) {
+        if (req.url === '/' || req.url?.startsWith('/inbound-orders') || req.url?.startsWith('/orders') || req.url?.startsWith('/quotes') || req.url?.startsWith('/customers') || req.url?.startsWith('/settings/email') || req.url?.startsWith('/production/proofing') || req.url?.startsWith('/production/prepress')) {
           res.setHeader('Content-Type', 'text/html');
           res.end(await server.transformIndexHtml(req.url, `<html><head><title>Local workflow fixture</title></head><body><div id="root"></div><script type="module" src="${entry}"></script></body></html>`));
           return;

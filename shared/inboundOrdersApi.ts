@@ -365,6 +365,7 @@ export const inboundOrderParsedDraftSchema = z.object({
     optionTexts: stringArraySchema,
     finishingTexts: stringArraySchema,
     artworkRefs: stringArraySchema,
+    productionNotes: z.string().trim().max(10000).nullish(),
     confidence: confidenceSchema,
     warnings: z.array(inboundOrderParseWarningSchema).default([]),
   })).default([]),
@@ -697,13 +698,13 @@ export const inboundOrderReviewDraftPayloadSchema = z.object({
 });
 
 export const inboundOrderManualDraftSchema = z.object({
-  action: z.enum(["initialize", "review_evidence"]),
+  action: z.enum(["initialize", "review_evidence", "review_pages"]),
   expectedSnapshotId: z.string().min(1).nullable(),
   expectedEvidenceFingerprint: z.string().min(1).max(100).nullable(),
 }).strict();
 export type InboundOrderManualDraftRequest = z.infer<typeof inboundOrderManualDraftSchema>;
 
-export const inboundOrderReviewDraftSaveSchema = inboundOrderReviewDraftPayloadSchema.omit({ status: true }).extend({
+export const inboundOrderReviewDraftSaveSchema = inboundOrderReviewDraftPayloadSchema.omit({ status: true, reviewResolutionsJson: true }).extend({
   status: z.literal("draft").optional().default("draft"),
   expectedSnapshotId: z.string().min(1).nullable().optional(),
   expectedEvidenceFingerprint: z.string().min(1).nullable().optional(),

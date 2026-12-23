@@ -222,6 +222,25 @@ describe("InboundOrderParsingService", () => {
     jest.clearAllMocks();
   });
 
+  test("preserves explicit model page instructions on the matching commercial line", async () => {
+    const bodyText = "One 7 x 3 ft banner from large.pdf. Nine 4 x 2 ft banners from small.pdf, 1 each of 9, one per page.";
+    const { repo, attempts } = makeRepository(inboundRecord({ rawPayloadJson: { subject: "Banners", bodyText } }));
+    const line = parsedDraft().lineItems[0];
+    const provider = makeProvider(JSON.stringify(parsedDraft({ lineItems: [
+      { ...line, sourceText: "One 7 x 3 ft banner", quantity: 1, width: 84, height: 36, artworkRefs: ["large.pdf"] },
+      { ...line, sourceText: "Nine 4 x 2 ft banners", quantity: 9, width: 48, height: 24, artworkRefs: ["small.pdf"],
+        productionNotes: "Pages 1–9, one copy each" },
+    ] })));
+    const result = await new InboundOrderParsingService(repo as any, () => provider)
+      .parseInboundOrderRecord({ organizationId: "org_1", inboundRecordId: "inbound_1", actorUserId: "user_1" });
+    expect(result.latestAttempt.status).toBe("success");
+    expect(attempts[0].parsedDraft.lineItems).toMatchObject([
+      { quantity: 1, artworkRefs: ["large.pdf"] },
+      { quantity: 9, artworkRefs: ["small.pdf"], productionNotes: "Pages 1–9, one copy each" },
+    ]);
+    expect(attempts[0].parsedDraft.lineItems[0].productionNotes).toBeFalsy();
+  });
+
   test("stores a successful parse attempt with candidates without creating downstream records", async () => {
     const { repo, attempts } = makeRepository();
     const provider = makeProvider(JSON.stringify(parsedDraft()));

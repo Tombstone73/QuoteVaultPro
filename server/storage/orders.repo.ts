@@ -3208,9 +3208,10 @@ export class OrdersRepository {
         const role = String((attachment as any).role ?? "").toLowerCase();
         const attachmentValues = {
             ...attachment,
-            productionQuantity: (attachment as any).orderLineItemId && ((role === "artwork") || (role === "output"))
-                ? (attachment as any).productionQuantity ?? defaultNewProductionArtworkAllocation(role)
-                : (attachment as any).productionQuantity ?? null,
+            // Explicit null is an unallocated file. Only default new links with no instruction.
+            productionQuantity: attachment.productionQuantity === undefined && attachment.orderLineItemId && (role === "artwork" || role === "output")
+                ? defaultNewProductionArtworkAllocation(role)
+                : attachment.productionQuantity ?? null,
         };
         const [newAttachment] = await this.dbInstance
             .insert(orderAttachments)

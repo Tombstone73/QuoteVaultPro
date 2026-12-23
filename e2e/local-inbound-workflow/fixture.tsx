@@ -8,6 +8,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { NavigationGuardProvider } from '@/contexts/NavigationGuardContext';
 import { defaultInboundEmailIntakeSettings } from '@shared/inboundEmailIntakeSettings';
 import InboundOrdersPage from '@/pages/inbound-orders';
+import PrepressProductionPageV2 from '@/pages/PrepressProductionPageV2';
 import EmailSettings from '@/pages/settings/email';
 import OrderNewRoute from '@/pages/order-new';
 import OrderDetail from '@/pages/order-detail';
@@ -155,7 +156,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   const method = init?.method?.toUpperCase() ?? 'GET';
   const payload = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
   if (!path.startsWith('/api/')) return originalFetch(input, init);
-  if ((window.location.port === '4189' || (window as any).__nativeInboundFixture) && (path === '/api/inbound-orders' || path.startsWith('/api/inbound-orders/'))) return originalFetch(input, init);
+  if ((window.location.port === '4189' || (window as any).__nativeInboundFixture) && (path === '/api/inbound-orders' || path.startsWith('/api/inbound-orders/') || path.startsWith('/api/prepress/'))) return originalFetch(input, init);
   if ((window as any).__nativeOrderAttachmentFixture && /^\/api\/(?:orders|artwork)\//.test(path)) return originalFetch(input, init);
   if ((window as any).__nativeOrderArtworkFixture && path.startsWith("/api/uploads/")) return originalFetch(input, init);
   const raw = (data:unknown) => new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});
@@ -417,6 +418,6 @@ createRoot(document.getElementById('root')!).render(
   <ThemeProvider><QueryClientProvider client={queryClient}><BrowserRouter><NavigationGuardProvider><TooltipProvider>
     <ThemeControls /><div className="h-[calc(100vh-32px)]">{(window as any).__workspaceTabsFixture ? <WorkspaceTabsHarness/> : new URLSearchParams(location.search).has('workspace-isolation') ? <WorkspaceHarness/> : location.pathname === '/settings/email' ? <EmailSettings /> : location.pathname === '/orders/new' ? <SingleEditorWorkspace><OrderNewRoute /></SingleEditorWorkspace> : (window as any).__nativeOrderArtworkFixture ? <Routes><Route path="/orders/:id" element={<SingleEditorWorkspace><OrderDetail /></SingleEditorWorkspace>} /></Routes> : (window as any).__nativeOrderAttachmentFixture && /^\/orders\/[\w-]+$/.test(location.pathname)
       ? <section className="mx-auto max-w-2xl p-4"><h1>Attachments</h1><OrderAttachmentsPanel orderId={location.pathname.split('/').pop()!} /></section>
-      : <InboundOrdersPage />}</div>
+      : location.pathname === '/production/prepress' ? <PrepressProductionPageV2 /> : <InboundOrdersPage />}</div>
   </TooltipProvider></NavigationGuardProvider></BrowserRouter></QueryClientProvider></ThemeProvider>,
 );
