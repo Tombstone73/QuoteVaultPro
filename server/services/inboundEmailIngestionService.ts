@@ -1,5 +1,6 @@
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
+import { matchInboundEmailIgnoreRule } from "@shared/inboundEmailIgnoreRules";
 import { senderConflict } from "@shared/inboundSenderException";
 import { inboundEmailMessageManifest } from "@shared/inboundEmailMessageManifest";
 import type { IgnoreSnapshot, MailboxPolicy } from "@shared/inboundEmailImport";
@@ -1417,11 +1418,6 @@ function normalizeLower(value: string | null | undefined): string {
   return normalizeText(value).toLowerCase();
 }
 
-function senderDomainFromEmail(email: string | null | undefined): string {
-  const domain = normalizeLower(email).split("@")[1]?.trim();
-  return domain || "";
-}
-
 function assertSenderDomainTrustAllowed(domain: string | null): void {
   if (domain && isPublicFreeEmailDomain(domain)) {
     throw new InboundEmailIngestionError(
@@ -1471,31 +1467,7 @@ function policySkip(job: InboundImportJob) {
   return job.status === "skipped" && !job.inboundRecordId && !job.errorCode && job.discoveryJson?.messageOutcome === "ignored";
 }
 
-export function matchInboundEmailIgnoreRule(
-  rule: Pick<InboundEmailIgnoreRule, "ruleType" | "ruleValue">,
-  message: Pick<InboundEmailProviderMessage, "senderEmail" | "subject">,
-): boolean {
-  const ruleValue = normalizeLower(rule.ruleValue);
-  if (!ruleValue) return false;
-
-  if (rule.ruleType === "sender_email_exact") {
-    return normalizeLower(message.senderEmail) === ruleValue;
-  }
-
-  if (rule.ruleType === "sender_domain") {
-    return senderDomainFromEmail(message.senderEmail) === ruleValue;
-  }
-
-  if (rule.ruleType === "subject_exact") {
-    return normalizeLower(message.subject) === ruleValue;
-  }
-
-  if (rule.ruleType === "subject_contains") {
-    return normalizeLower(message.subject).includes(ruleValue);
-  }
-
-  return false;
-}
+export { matchInboundEmailIgnoreRule } from "@shared/inboundEmailIgnoreRules";
 
 export class GmailInboundEmailAdapter implements InboundEmailProviderAdapter {
   private lastListDiagnostics: InboundEmailListDiagnostics | null = null;

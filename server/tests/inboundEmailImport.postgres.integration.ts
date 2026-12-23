@@ -1084,6 +1084,62 @@ async function mountRecovery(app: express.Express, removedId: string, parentId: 
   } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }
 }
 
+test('ignore rule discovery reads the entire organization list and disables only the selected domain', async () => {
+  await db.insert(schema.userOrganizations).values({ organizationId: org, userId: user, role: 'owner' });
+  const domainRule = { organizationId: org, ruleType: 'sender_domain' as const, createdByUserId: user, enabled: true };
+  const addressRule = { ...domainRule, ruleType: 'sender_email_exact' as const };
+  const sender = 'avridgnal@gmail.com';
+  const secondSender = 'fixture-second@gmail.com';
+  await db.insert(schema.inboundEmailIgnoreRules).values([
+    ...Array.from({length: 241}, (_, i) => ({ ...domainRule, ruleValue: `a${i}.invalid`, notes: i === 0 ? `Mention of ${sender}` : null })),
+    { ...domainRule, ruleValue: 'gmail.com', notes: 'Broad fixture block' },
+    { ...addressRule, ruleValue: sender },
+    { ...addressRule, ruleValue: secondSender },
+    { ...domainRule, ruleValue: 'disabled.invalid', enabled: false },
+    { ...addressRule, ruleValue: 'zzz@gmail.com', enabled: false },
+  ]);
+  const foreignOrg = randomUUID();
+  await db.insert(schema.organizations).values({id: foreignOrg, name:'Excluded tenant', slug:foreignOrg});
+  await db.insert(schema.inboundEmailIgnoreRules).values({...domainRule,organizationId:foreignOrg,ruleValue:'foreign.invalid'});
+  const app = express();
+  app.use(express.json());
+  const authenticate: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, {organizationId:org,orgRole:'owner',user:{id:user,accountType:'INTERNAL_USER'}}); next();
+  };
+  const ingestion = service();
+  registerInboundOrderRoutes(app, { isAuthenticated:authenticate, tenantContext:authenticate, assertInternalUser:()=>true,
+    inboundOrdersRepository:records, inboundOrderService:new InboundOrderService(records), inboundEmailIngestionService:ingestion,
+    inboundEmailImportRepository:imports });
+  const url = '/api/inbound-orders/email/ignore-rules';
+  const read = async (): Promise<schema.InboundEmailIgnoreRule[]> => (await request(app).get(url).expect(200)).body.data.rules;
+  const before = await read();
+  expect(before).toHaveLength(246);
+  expect(before.every(rule => rule.organizationId === org)).toBe(true);
+  expect(before[245]).toMatchObject({ruleValue:'zzz@gmail.com',enabled:false});
+  expect(before[241]).toMatchObject({ruleType:'sender_domain',ruleValue:'gmail.com',enabled:true});
+  if (process.env.INBOUND_RECOVERY_BROWSER === '1') {
+    await mountRecovery(app, 'ignore', 'rules', 'rules');
+  } else {
+    await request(app).patch(url + '/' + before[241].id).send({enabled:false}).expect(200);
+  }
+  const after = await read();
+  expect(after.find(rule=>rule.id===before[241].id)).toMatchObject({enabled:false,notes:'Broad fixture block'});
+  expect(after.filter(rule=>rule.id!==before[241].id)).toEqual(before.filter(rule=>rule.id!==before[241].id));
+  expect(await jobs()).toHaveLength(0);
+  // The adapter is entirely synthetic. Evaluate actual intake after the settings change.
+  for (const senderEmail of [sender, secondSender, 'unblocked@gmail.com']) {
+    message = {...message, messageId:randomUUID(), senderEmail};
+    const result = await ingestion.recoverMailboxMessage(org,user,mailbox.id,message.messageId);
+    if (senderEmail === 'unblocked@gmail.com') {
+      expect(result.job?.status).toBe('complete');
+    } else {
+      expect(result.job?.status).toBe('skipped');
+      const job = (await jobs()).find(entry=>entry.providerMessageId===message.messageId);
+      expect(job?.discoveryJson?.exclusion?.rule).toMatchObject({ruleType:'sender_email_exact',ruleValue:senderEmail});
+    }
+  }
+}, 150_000);
+
 test('policy recovery isolates one original, preserves the exclusion and allows only future eligible mail', async () => {
   await db.insert(schema.userOrganizations).values({organizationId:org,userId:user,role:'owner'});
   const sender = 'synthetic-buyer@gmail.com';

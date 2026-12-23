@@ -977,6 +977,31 @@ describe("EmailSettings inbound mailbox settings", () => {
 });
 
 describe("EmailSettings inbound ignore rule management", () => {
+  test("checks active, disabled and text-only results against sender exceptions", async () => {
+    const sender = "case@shop.example";
+    await renderEmailSettings([], [
+      ignoreRule({ id: "domain", ruleType: "sender_domain", ruleValue: "shop.example" }),
+      ignoreRule({ id: "disabled", ruleValue: sender, enabled: false }),
+      ignoreRule({ id: "subject", ruleType: "subject_contains", ruleValue: sender }),
+    ], [trustRule({ ruleValue: sender, allowedDomainIgnoreId: "domain" })]);
+    await waitForText("View and search all ignore rules");
+    const search = container.querySelector("input[aria-label='Search inbound ignore rules']") as HTMLInputElement;
+    const table = container.querySelector("table[aria-label='Inbound ignore rules']")!;
+    await setValue(search, sender.toUpperCase());
+    expect(table.textContent).toContain("Sender exception · does not apply");
+    expect(table.textContent).toContain("Disabled · Would match this sender");
+    expect(table.textContent).toContain("Text match only");
+    expect(table.textContent).not.toContain("Applies to sender");
+    await setValue(search, "other@shop.example");
+    expect(table.textContent).toContain("Applies to sender");
+    await setValue(search, "other@sub.shop.example");
+    await waitForText("0 of 3 rules");
+    await setValue(search, "Sender domain");
+    await waitForText("1 of 3 rules");
+    await setValue(search, "subject_contains");
+    expect(container.querySelector("table[aria-label='Inbound ignore rules']")?.textContent).toContain("Subject contains");
+  });
+
   test("adds an ignore rule with trimmed lowercase sender email values", async () => {
     await renderEmailSettings([]);
 

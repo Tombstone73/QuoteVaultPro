@@ -1,3 +1,4 @@
+import { matchInboundEmailIgnoreRule, normalizeInboundEmailIgnoreRuleValue, redactIgnoreRuleValue } from "@shared/inboundEmailIgnoreRules";
 import { senderConflict } from "@shared/inboundSenderException";
 import { isDeepStrictEqual } from "node:util";
 import { INITIAL_ORDER_LINE_QUANTITY } from "@shared/orderLineItemInitialization";
@@ -1127,16 +1128,6 @@ function buildAttachmentPipelineDiagnostics(
   });
 }
 
-function redactIgnoreRuleValue(rule: Pick<InboundEmailIgnoreRule, "ruleType" | "ruleValue">): string {
-  const value = rule.ruleValue;
-  if (rule.ruleType === "sender_email_exact") {
-    const [local, domain] = value.split("@");
-    if (!domain) return value.slice(0, 3) + (value.length > 3 ? "..." : "");
-    return `${local.slice(0, 2)}${local.length > 2 ? "***" : "*"}@${domain}`;
-  }
-  return value.length > 160 ? `${value.slice(0, 157)}...` : value;
-}
-
 function quoteReference(quote: Pick<Quote, "id" | "quoteNumber">): string {
   return quote.quoteNumber != null ? `#${quote.quoteNumber}` : quote.id.slice(0, 8);
 }
@@ -1231,13 +1222,7 @@ export function getIgnoreRuleRequestsForAction(
   return rules;
 }
 
-export function normalizeInboundEmailIgnoreRuleValue(ruleType: InboundEmailIgnoreRuleType, value: string): string {
-  const trimmed = value.trim();
-  if (ruleType === "sender_email_exact" || ruleType === "sender_domain") {
-    return trimmed.toLowerCase();
-  }
-  return trimmed;
-}
+export { normalizeInboundEmailIgnoreRuleValue } from "@shared/inboundEmailIgnoreRules";
 
 export function normalizeInboundEmailTrustRuleValue(ruleType: InboundEmailTrustRuleType, value: string): string {
   const trimmed = value.trim();
@@ -1275,21 +1260,6 @@ function trustStatusForRuleType(ruleType: InboundEmailTrustRuleType): InboundSen
   if (ruleType === "sender_domain") return "trusted_domain";
   if (ruleType === "customer_contact_email") return "trusted_contact";
   return "trusted_customer_domain";
-}
-
-function inboundIgnoreRuleMatchesSender(rule: InboundEmailIgnoreRule, args: {
-  senderEmail: string | null;
-  senderDomain: string | null;
-  subject?: string | null;
-}): boolean {
-  const value = rule.ruleValue.trim().toLowerCase();
-  if (!value) return false;
-  if (rule.ruleType === "sender_email_exact") return Boolean(args.senderEmail && args.senderEmail === value);
-  if (rule.ruleType === "sender_domain") return Boolean(args.senderDomain && args.senderDomain === value);
-  const subject = args.subject?.trim().toLowerCase() ?? null;
-  if (rule.ruleType === "subject_exact") return Boolean(subject && subject === value);
-  if (rule.ruleType === "subject_contains") return Boolean(subject && subject.includes(value));
-  return false;
 }
 
 export function assertSenderDomainTrustAllowed(domain: string): void {
@@ -1633,7 +1603,7 @@ export class InboundOrderService {
       const rules = await this.repository.listEnabledEmailTrustRules(args.organizationId);
       const pair = senderConflict(senderEmail, ignoreRules, rules);
       const matchedIgnoreRule = ignoreRules.find((rule) => !(pair?.allowed && pair.ignoreId === rule.id)
-        && inboundIgnoreRuleMatchesSender(rule, { senderEmail, senderDomain, subject })) ?? null;
+        && matchInboundEmailIgnoreRule(rule, { senderEmail, senderDomain, subject })) ?? null;
       if (matchedIgnoreRule) {
         const conflictingTrustRule = rules
           .find((rule) => inboundEmailRuleKindsConflict(matchedIgnoreRule.ruleType, matchedIgnoreRule.ruleValue, rule.ruleType, rule.ruleValue)) ?? null;

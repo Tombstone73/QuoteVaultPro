@@ -793,7 +793,7 @@ export class InboundOrdersRepository {
     if (args.ruleType) patch.ruleType = args.ruleType;
     if (typeof args.ruleValue === "string") patch.ruleValue = args.ruleValue.trim();
     if (typeof args.enabled === "boolean") patch.enabled = args.enabled;
-    if ("notes" in args) patch.notes = args.notes ?? null;
+    if (args.notes !== undefined) patch.notes = args.notes;
 
     const [updated] = await this.dbInstance
       .update(inboundEmailIgnoreRules)
