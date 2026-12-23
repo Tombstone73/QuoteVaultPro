@@ -1,3 +1,4 @@
+import { startOrderTrace } from "@/lib/orderNavigationTrace";
 import { OrderArtworkSideSelect } from '@/components/orders/OrderArtworkSideSelect';
 import { isEpsArtwork, isVectorArtwork, artworkPreviewMessage } from '@shared/artworkPreview';
 import { quoteFileAccess } from '@shared/quoteFileAccess';
@@ -562,7 +563,7 @@ export function LineItemAttachmentsPanel({
     if (headerFileInputRef.current) headerFileInputRef.current.value = "";
   };
 
-  const performUpload = async (filesToUpload: File[]) => {
+  const performUpload = async (filesToUpload: File[], source: "artwork-picker" | "artwork-drop") => {
     if (parentType === "order" && !orderId && onTemporaryOrderUpload) {
       setIsUploading(true);
       try {
@@ -662,6 +663,7 @@ export function LineItemAttachmentsPanel({
 
     console.log("[LineItemAttachmentsPanel] Upload API path:", uploadApiPath);
 
+    const trace = parentType === "order" && orderId ? startOrderTrace(source) : undefined;
     setIsUploading(true);
     let successCount = 0;
     let errorCount = 0;
@@ -706,6 +708,7 @@ export function LineItemAttachmentsPanel({
       }
 
       // Refresh file list (invalidate both possible paths)
+      trace?.(successCount ? "written" : "failed");
       queryClient.invalidateQueries({ queryKey: [uploadApiPath] });
       if (filesApiPath && uploadApiPath !== filesApiPath) {
         queryClient.invalidateQueries({ queryKey: [filesApiPath] });
@@ -776,6 +779,7 @@ export function LineItemAttachmentsPanel({
     } finally {
       setIsUploading(false);
       clearFileInput();
+      trace?.(successCount ? "settled" : "failed");
     }
   };
 
@@ -785,7 +789,7 @@ export function LineItemAttachmentsPanel({
 
     const filesToUpload = Array.from(e.target.files);
 
-    await performUpload(filesToUpload);
+    await performUpload(filesToUpload, "artwork-picker");
   };
 
   // Handle file deletion
@@ -1034,7 +1038,7 @@ export function LineItemAttachmentsPanel({
     if (uploadDisabled) return;
     const droppedFiles = Array.from(event.dataTransfer.files ?? []);
     if (droppedFiles.length === 0) return;
-    void performUpload(droppedFiles);
+    void performUpload(droppedFiles, "artwork-drop");
   };
 
   return (

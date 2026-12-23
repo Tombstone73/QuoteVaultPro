@@ -724,6 +724,9 @@ test.each(['current', 'split', 'proof-versions', 'upload-navigation'] as const)(
     if (representation === 'proof-versions' || representation === 'upload-navigation') {
       await request(app).delete(url + '/' + attachment.id).expect(200);
     }
+    if (representation === 'upload-navigation') {
+      await db.insert(schema.orderLineItems).values({ ...line, id: randomUUID(), sortOrder: line.sortOrder + 1, quoteLineItemId: null });
+    }
     if (representation === 'proof-versions') {
       await db.update(schema.orderLineItems).set({ requiresProofApproval: true, width: "36", height: "8" }).where(eq(schema.orderLineItems.id, line.id));
       await db.insert(schema.stations).values({ id: randomUUID(), organizationId: org, key: 'prepress', name: 'Prepress', active: true }).onConflictDoNothing();

@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPath, resolvePath, useLocation, useNavigate, useNavigationType, useOutlet, UNSAFE_LocationContext, UNSAFE_NavigationContext, type Location, type NavigateOptions, type To } from "react-router-dom";
+import { bindOrderTrace, navigationStep } from "@/lib/orderNavigationTrace";
 import { Plus, X, FileText, ShoppingCart, Building2, ClipboardList, PanelTop } from "lucide-react";
 import { WorkspaceBoundary, type WorkspaceRoute } from "@/contexts/WorkspaceContext";
 import { NavigationGuardContext } from "@/contexts/navigationGuardRegistration";
@@ -75,6 +76,8 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
   const committedIndex = useRef<number | null>(null);
   const departurePop = useRef<{ key: string; restoredKey: string; allowed: boolean; restored: boolean; resume: () => void } | null>(null);
   const storageKey = scope ? workspaceStorageKey(scope) : undefined;
+  useLayoutEffect(() => staff && storageKey ? bindOrderTrace(storageKey) : undefined, [staff, storageKey]);
+  useLayoutEffect(() => { navigationStep("route"); }, [location.pathname, activeId]);
   const write = useCallback((update: (previous: Entry[]) => Entry[]) => {
     const next = update(entriesRef.current);
     entriesRef.current = next;
@@ -179,13 +182,18 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
 
   const activate = useCallback((entry: Entry) => {
     if (activeRef.current === entry.id) return;
+    navigationStep("navigate");
     navigate(pathOf(entry.route.location), { state: historyState(entry.route.location.state, entry.id), preventScrollReset: true });
   }, [navigate]);
   const afterExit = useCallback((entry: Entry, proceed: () => void, target?: string) => {
+    navigationStep("guard");
     const allowed = guards?.requestExit?.(entry.id, target) ?? (!guards?.isGuardActive(entry.id) || window.confirm(`Leave ${entry.title}? Unsaved changes will be lost.`));
-    if (typeof allowed === "boolean") {
-      if (allowed) proceed();
-    } else void Promise.resolve(allowed).then(ok => { if (ok) proceed(); });
+    const finish = (ok: boolean) => {
+      navigationStep(ok ? "allowed" : "blocked");
+      if (ok) proceed();
+    };
+    if (typeof allowed === "boolean") finish(allowed);
+    else void Promise.resolve(allowed).then(finish);
   }, [guards]);
   const afterActiveDeparture = useCallback((proceed: () => void) => {
     const active = entriesRef.current.find(entry => entry.id === activeRef.current);
@@ -193,6 +201,7 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
     else proceed();
   }, [afterExit, guards]);
   const switchTab = useCallback((entry: Entry) => {
+    navigationStep("tab-handler", entriesRef.current.indexOf(entry));
     if (activeRef.current !== entry.id) afterActiveDeparture(() => activate(entry));
   }, [activate, afterActiveDeparture]);
   const close = useCallback((entry: Entry) => {
@@ -242,6 +251,7 @@ export function WorkspaceTabsProvider({ children, scope, landingPath }: {
       const proceed = () => {
         const latest = entriesRef.current.find(candidate => candidate.id === id);
         if (activeRef.current === id && (currentOwner() || latest?.savedFrom === pageKey)) {
+          navigationStep("navigate");
           navigate(createPath(path), { ...options, state: remainsInShell && (staff || same) ? state : options?.state });
         }
       };

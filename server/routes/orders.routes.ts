@@ -93,6 +93,8 @@ import { calculateQuoteOrderTotals, getOrganizationTaxSettings, type LineItemInp
 import { SupabaseStorageService, isSupabaseConfigured } from "../supabaseStorage";
 import { ensureCustomerForUser } from "../db/syncUsersToCustomers";
 import { registerManualFulfillmentStatus } from '../services/fulfillment/orderStaffActions';
+import { orderNavigationBatch } from "../../shared/orderNavigationDiagnostics";
+import rateLimit from "express-rate-limit";
 import { existingTenantContext, portalContext, tenantContext, getPortalCustomer } from "../tenantContext";
 import { recomputeOrderBillingStatus } from "../services/orderBillingService";
 import { staffOperationsFor, staffActorFromRequest, StaffInputValidationError, StaffOperationError } from '../operations';
@@ -1320,6 +1322,21 @@ export async function registerOrderRoutes(
 ) {
     const { isAuthenticated, tenantContext, isAdmin, isAdminOrOwner } = deps;
     const staffOps = staffOperationsFor(app);
+    // Same bounded application-log transport as payment diagnostics. The browser
+    // cannot select the tenant, attach free text, or report another user's identity.
+    app.post("/api/orders/navigation-diagnostics", isAuthenticated, tenantContext,
+        rateLimit({ windowMs: 60_000, max: 60, standardHeaders: true, legacyHeaders: false }),
+        (req, res) => {
+            let actor;
+            try { actor = staffActorFromRequest(req); } catch { return res.sendStatus(403); }
+            if (JSON.stringify(req.body ?? {}).length > 12_288) return res.sendStatus(413);
+            const batch = orderNavigationBatch.safeParse(req.body);
+            if (!batch.success) return res.sendStatus(400);
+            console.info("[ORDER_NAVIGATION_DIAGNOSTIC]", JSON.stringify({
+                organizationId: actor.organizationId, receivedAt: new Date().toISOString(), ...batch.data,
+            }));
+            return res.sendStatus(204);
+        });
     staffOps.register(updateOrderArtifact);
     staffOps.register(updateOrderVisibility);
     staffOps.register(artworkSummary);
