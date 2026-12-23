@@ -15,7 +15,7 @@ const orderPath = '/orders/'+orderId;
 const linePath = '/order-line-items/'+lineId;
 const ui = await startFixture(4199, '/e2e/local-workspace-tabs/app-fixture.tsx', async (req, res) => {
   const url = new URL(req.url, origin);
-  if (!(url.pathname === orderPath || url.pathname.startsWith(orderPath + '/')
+  if (!((mode === 'upload-navigation' && url.pathname === '/orders') || url.pathname === orderPath || url.pathname.startsWith(orderPath + '/')
     || url.pathname === linePath || /^\/(?:artwork|uploads|proofing)(?:\/|$)/.test(url.pathname))) {
     if (req.method !== 'GET' || !url.pathname.startsWith('/')) { res.writeHead(405).end(); return; }
     const envelope = data => ({success:true, data});
@@ -89,8 +89,13 @@ try {
   const persistedFiles = async () => (await (await context.request.get(origin+files)).json()).data;
   const qty = page.getByRole('spinbutton', { name: 'Production quantity for '+filename, exact: true });
   const remove = name => page.getByRole('button', { name: 'Remove saved artwork '+name, exact: true });
-  await open();
-  await expectClean();
+  if (mode === 'upload-navigation') {
+    const { verifyUploadNavigation } = await import('./verify-upload-navigation.mjs');
+    await verifyUploadNavigation({page, origin, orderPath, panelTab, showArtwork, persistedFiles, expectClean, dialogs});
+  } else {
+    await open();
+    await expectClean();
+  }
   if (mode === 'proof-versions') {
     const upload = async (pages) => {
       const pdf = await PDFDocument.create();
@@ -240,7 +245,7 @@ try {
     await page.reload({waitUntil:'domcontentloaded'});
     await expect(page.getByText('Sent proof v2', {exact:true}).first()).toBeVisible();
     console.log('Browser verified same-name PDF uploads, side assignment, removal and reload with no proof versions; Fit Page, scrolling and page 2 at 1440/420 px; two draft revisions and controlled release of v1 then v2 with a duplicate send rejected.');
-  } else {
+  } else if (mode !== 'upload-navigation') {
   const orderTab = page.locator(`[id="${await panelTab().getAttribute('id')}"]`);
   await page.getByRole('button', {name:'New navigation tab',exact:true}).click();
   await expect(orderTab).toHaveAttribute('aria-selected','false');

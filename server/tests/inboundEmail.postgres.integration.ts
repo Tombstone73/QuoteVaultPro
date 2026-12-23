@@ -678,8 +678,8 @@ async function editablePersistenceFixture(
 }
 
 
-test.each(['current', 'split', 'proof-versions'] as const)('inbound PDF artwork stays editable and removable (%s)', async representation => {
-  if (representation === 'proof-versions' && process.env.INBOUND_LINE_ARTWORK_BROWSER !== '1') return;
+test.each(['current', 'split', 'proof-versions', 'upload-navigation'] as const)('inbound PDF artwork stays editable and removable (%s)', async representation => {
+  if (['proof-versions', 'upload-navigation'].includes(representation) && process.env.INBOUND_LINE_ARTWORK_BROWSER !== '1') return;
   await configureArchiveTestStorage();
   const filename = representation === 'proof-versions' ? 'Synthetic Sign (SKU# 1602\uF020).pdf' : 'Synthetic Sign (SKU# 1602).pdf';
   const art = await storeInboundPdf(org, user, id, filename, 'artwork', 'Fixture artwork');
@@ -721,8 +721,10 @@ test.each(['current', 'split', 'proof-versions'] as const)('inbound PDF artwork 
   const url = `/api/orders/${orderId}/line-items/${line.id}/files`;
   if (representation !== 'current' && process.env.INBOUND_LINE_ARTWORK_BROWSER === '1') {
     let sourceQuoteId: string | undefined;
-    if (representation === 'proof-versions') {
+    if (representation === 'proof-versions' || representation === 'upload-navigation') {
       await request(app).delete(url + '/' + attachment.id).expect(200);
+    }
+    if (representation === 'proof-versions') {
       await db.update(schema.orderLineItems).set({ requiresProofApproval: true, width: "36", height: "8" }).where(eq(schema.orderLineItems.id, line.id));
       await db.insert(schema.stations).values({ id: randomUUID(), organizationId: org, key: 'prepress', name: 'Prepress', active: true }).onConflictDoNothing();
       const [quote] = await db.insert(schema.quotes).values({ organizationId: org, userId: user, quoteNumber: 4001 }).returning();
@@ -768,6 +770,11 @@ test.each(['current', 'split', 'proof-versions'] as const)('inbound PDF artwork 
         child.once('exit', code => code === 0 ? resolve() : reject(new Error(log)));
       });
       console.info(log.trim());
+      if (representation === 'upload-navigation') {
+        const persisted = await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.orderLineItemId, line.id));
+        expect(persisted.map(row => row.fileName).sort()).toEqual(['Banner.jpg', 'Poster.pdf', 'Retry.jpg']);
+        return;
+      }
       if (sourceQuoteId) {
         const remaining = await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.orderLineItemId, line.id));
         const artwork = remaining.filter(row => row.role === 'artwork');

@@ -726,16 +726,17 @@ export function LineItemAttachmentsPanel({
         queryClient.invalidateQueries({ queryKey: [quoteScopedFilesApiPath] });
       }
 
-      // Invalidation marks the cache stale but does not guarantee that this
-      // mounted panel has rendered the permanent attachment before the upload
-      // spinner clears. Refetch the exact line query so a confirmed backend
-      // link always replaces the transient upload state without a page reload.
-      await Promise.all([
-        filesApiPath ? queryClient.refetchQueries({ queryKey: [filesApiPath], type: "active" }) : Promise.resolve(),
-        parentType === "order" && orderId
-          ? queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId] })
-          : Promise.resolve(),
-      ]);
+      if (parentType === "order" && orderId) {
+        // The link request has finished. The active line query was invalidated
+        // above. A slow preview or order refresh must not keep uploads disabled.
+        // Proofing reads this line through a separate, structured query key.
+        void queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "line-items", targetLineItemId, "files"] });
+        for (const key of ["files", "line-item-previews", "artwork-summary"]) {
+          void queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, key] });
+        }
+      } else if (filesApiPath) {
+        await queryClient.refetchQueries({ queryKey: [filesApiPath], type: "active" });
+      }
 
       if (successCount > 0) {
         toast({
