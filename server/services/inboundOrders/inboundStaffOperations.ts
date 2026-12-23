@@ -117,7 +117,12 @@ export function registerInboundStaffOperations(app:Express, deps:{service:typeof
   function read<S extends z.AnyZodObject>(id:string, path:string, description:string, input:S, run:(org:string,input:z.output<S>)=>Promise<unknown>) {
     registry.register(defineStaffRead({...policy,id:`inbound.${id}`,description,input,transports:[{method:'GET',path:prefix+path}],read:(a,i)=>run(a.organizationId,i)}));
   }
-  read('imports','/email-imports','List recorded import jobs without reconciling or fetching mail.',z.object({history:z.boolean().default(false)}).strict(),async(org,i)=>({enabled:isInboundImportRecoveryEnabled(org),jobs:await deps.imports.listRecorded(org,i.history)}));
+  read('imports','/email-imports','List recorded import jobs without reconciling or fetching mail.',z.object({history:z.boolean().default(false)}).strict(),async (org, i) => {
+    const rows = await deps.imports.listRecorded(org, i.history);
+    // The detailed read is capped. Only pay for an aggregate when the open page fills.
+    const full = rows.filter(row => !['complete', 'skipped'].includes(row.status)).length >= 100;
+    return { enabled: isInboundImportRecoveryEnabled(org), jobs: rows, ...(full ? { counts: await deps.imports.countOpen(org) } : {}) };
+  });
   read('download','/:id/files/:fileId/download','Get the authenticated browser download link for an existing inbound file. The server checks current access again before serving bytes.',record.extend({fileId:z.string().trim().min(1).max(160)}),async(org,i)=>(await resolveInboundDownload(deps.service,org,i.inboundRecordId,i.fileId)).link);
   read('email_settings','/email-settings','Read tenant inbound intake preferences.',empty,org=>deps.settings.getSettings(org));
   read('mailboxes','/email/mailboxes','List redacted mailbox preferences and pull status.',empty,async org=>({mailboxes:(await deps.mailboxes.listMailboxes(org)).map(m=>inboundEmailMailboxViewSchema.parse(m))}));

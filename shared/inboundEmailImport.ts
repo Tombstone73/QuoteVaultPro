@@ -1,11 +1,27 @@
 export type InboundEmailImportStatus = 'waiting' | 'importing' | 'retrying' | 'complete' | 'needs_attention' | 'failed' | 'skipped';
 export const inboundEmailImportLabels: Record<InboundEmailImportStatus, string> = {
-  waiting: 'Waiting to import', importing: 'Importing email evidence', retrying: 'Import retry scheduled',
+  waiting: 'Waiting to import', importing: 'Importing email evidence', retrying: 'Waiting to retry',
   complete: 'Email evidence imported', needs_attention: 'Import needs attention', failed: 'Import failed', skipped: 'Excluded by intake policy',
 };
 export const INBOUND_IMPORT_LEASE_MS = 5 * 60_000;
 export const INBOUND_IMPORT_MAX_ATTEMPTS = 3;
+export type ImportHeaders = { sender: string | null; subject: string | null };
+export type ImportCounts = Record<'waiting' | 'importing' | 'retrying' | 'needs_attention' | 'failed', number>;
+export type ImportQueue = { enabled: boolean; jobs: InboundEmailImportView[]; counts?: ImportCounts };
+
+export function countImports(rows: Pick<InboundEmailImportView, 'status'>[]): ImportCounts {
+  const counts = { waiting: 0, importing: 0, retrying: 0, needs_attention: 0, failed: 0 };
+  for (const { status } of rows) {
+    if (status !== 'complete' && status !== 'skipped') counts[status]++;
+  }
+  return counts;
+}
+
 export type InboundEmailImportView = {
+  discoveredAt?: string;
+  headers?: ImportHeaders;
+  staffPullPending?: boolean;
+  mailboxUnavailable?: boolean;
   workKind: 'message' | 'discovery';
   id: string; mailboxId: string; inboundRecordId: string | null; status: InboundEmailImportStatus;
   linkedRequest?: InboundImportLinkedRequest | null;
@@ -16,6 +32,7 @@ export type InboundImportLinkedRequest = {
   id: string;
   subject: string | null;
   sender: string | null;
+  senderName?: string;
   messageIdentified: boolean;
   disposition: import('./inboundAccountability').InboundQueueBucket;
 };

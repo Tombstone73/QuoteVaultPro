@@ -10526,6 +10526,7 @@ export const inboundEmailImportJobs = pgTable("inbound_email_import_jobs", {
   workKind: varchar("work_kind", { length: 16 }).$type<'message' | 'discovery'>().notNull().default('message'),
   discoveryJson: jsonb("discovery_json").$type<{ query: string; labelIds?: string[]; pageToken?: string; processed: number; limit: number; drainWindow?: boolean; scheduledThrough?: number;
     staffPull?: { messageJobs:string[]; result?:import('./inboundEmailIngestion').InboundEmailPullResult }; messageOutcome?: 'created'|'ignored'|'skippedDuplicates';
+    headers?: import('./inboundEmailImport').ImportHeaders;
     exclusion?: import('./inboundEmailImport').EmailExclusion;
     recovery?: import('./inboundEmailImport').EmailRecovery }>(),
   providerMessageId: text("provider_message_id").notNull(),

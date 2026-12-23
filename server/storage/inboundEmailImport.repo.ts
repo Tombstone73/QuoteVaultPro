@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { and, asc, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db';
-import type { EmailRecovery } from '@shared/inboundEmailImport';
+import { countImports, type EmailRecovery, type ImportHeaders } from '@shared/inboundEmailImport';
 import { auditLogs, inboundEmailImportJobs as jobs, inboundEmailMailboxes as mailboxes, inboundOrderEvents, inboundOrderRecords as records, organizations, userOrganizations, users, type InboundEmailMailbox } from '@shared/schema';
 import { INBOUND_IMPORT_LEASE_MS, INBOUND_IMPORT_MAX_ATTEMPTS, type InboundEmailImportView, type InboundImportLinkedRequest } from '@shared/inboundEmailImport';
 import { resolveInboundEmailIntakeSettingsFromPreferences } from '@shared/inboundEmailIntakeSettings';
@@ -20,6 +20,15 @@ export const isInboundImportRecoveryEnabled = (organizationId?: string) => isWor
 export const discoveryMailboxes = () => [...new Set((process.env.INBOUND_EMAIL_DISCOVERY_MAILBOX_IDS ?? '').split(',').map(value => value.trim()).filter(value => value && value !== '*'))];
 export const isInboundDiscoveryEnabled = () => isWorkerEnabled('INBOUND_EMAIL_DISCOVERY', false)
   && isInboundImportRecoveryEnabled() && discoveryMailboxes().length > 0;
+// Keep only bounded display metadata from provider reads already required by ingestion.
+export function importHeaders(message: { senderName?: string | null; senderEmail?: string | null; subject?: string | null }): ImportHeaders {
+  const { senderName, senderEmail } = message;
+  return {
+    sender: (senderName && senderEmail ? `${senderName} <${senderEmail}>` : senderEmail || senderName)?.slice(0, 640) || null,
+    subject: message.subject?.slice(0, 500) || null,
+  };
+}
+
 export class InboundEmailImportRepository {
   constructor(private readonly database = db) {}
   /** Railway's timer only schedules durable work. Mailbox row locks and the
@@ -100,7 +109,7 @@ export class InboundEmailImportRepository {
         ...(complete ? {status:'complete' as const, claimToken:null,claimExpiresAt:null} : {}), updatedAt:new Date() }).where(eq(jobs.id,job.id));
     });
   }
-  async discover(mailbox: InboundEmailMailbox, actorUserId: string, identities: Array<{ messageId: string; threadId: string | null }>) {
+  async discover(mailbox: InboundEmailMailbox, actorUserId: string, identities: Array<{ messageId: string; threadId: string | null; headers?: ImportHeaders }>) {
     if (!identities.length) return;
     await this.database.transaction(async tx => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`inbound-evidence:${mailbox.organizationId}`}))`);
@@ -111,7 +120,9 @@ export class InboundEmailImportRepository {
         if (!identity.messageId) throw new Error('Missing provider message identity');
         await tx.insert(jobs).values({ organizationId: mailbox.organizationId, mailboxId: mailbox.id, provider: mailbox.provider,
           providerAccount: mailbox.emailAddress.trim().toLowerCase(),
-          providerMessageId: identity.messageId, providerThreadId: identity.threadId, actorUserId }).onConflictDoNothing({
+          providerMessageId: identity.messageId, providerThreadId: identity.threadId, actorUserId,
+          discoveryJson: identity.headers ? { query: '', processed: 0, limit: 0, headers: identity.headers } : null,
+        }).onConflictDoNothing({
           target: [jobs.organizationId, jobs.mailboxId, jobs.provider, jobs.providerMessageId],
         });
       }
@@ -207,18 +218,64 @@ export class InboundEmailImportRepository {
     await this.reconcileDismissed(organizationId);
     return this.listRecorded(organizationId, includeHistory);
   }
+  async countOpen(organizationId: string) {
+    const groups = await this.database.select({ status: jobs.status, n: sql<number>`count(*)::int` })
+      .from(jobs).where(and(eq(jobs.organizationId, organizationId), sql`${jobs.status} not in ('complete','skipped')`))
+      .groupBy(jobs.status);
+    const counts = countImports([]);
+    for (const { status, n } of groups) {
+      if (status !== 'complete' && status !== 'skipped') counts[status] = n;
+    }
+    return counts;
+  }
+
   async listRecorded(organizationId: string, includeHistory = false): Promise<InboundEmailImportView[]> {
     const rows = await this.database.select().from(jobs).where(and(eq(jobs.organizationId, organizationId),
       sql`${jobs.status} not in ('complete','skipped')`)).orderBy(asc(jobs.createdAt)).limit(100);
     if (includeHistory) rows.push(...await this.database.select().from(jobs).where(and(eq(jobs.organizationId, organizationId),
       inArray(jobs.status, ['complete', 'skipped']))).orderBy(desc(jobs.updatedAt), desc(jobs.id)).limit(100));
-    return this.describeJobs(organizationId, rows);
+    if (!rows.length) return [];
+    const [views, accounts, pulls] = await Promise.all([
+      this.describeJobs(organizationId, rows),
+      this.database.select({ id: mailboxes.id, emailAddress: mailboxes.emailAddress, provider: mailboxes.provider })
+        .from(mailboxes).where(and(eq(mailboxes.organizationId, organizationId), eq(mailboxes.enabled, true))),
+      this.database.select({ id: jobs.id, checkpoint: jobs.discoveryJson }).from(jobs).where(and(
+        eq(jobs.organizationId, organizationId), eq(jobs.workKind, 'discovery'),
+        sql`${jobs.discoveryJson}->'staffPull' is not null and ${jobs.discoveryJson}->'staffPull'->'result' is null`)),
+    ]);
+    const pending = new Set(pulls.flatMap(p => [p.id, ...p.checkpoint!.staffPull!.messageJobs]));
+    // A pull can save the entire thread before a sibling has its own completed job.
+    // Match exact message IDs, never infer linkage from a shared thread ID alone.
+    const matches = new Map<string, InboundImportLinkedRequest>();
+    const accountFor = (row: InboundImportJob) => accounts.find(account => account.id === row.mailboxId &&
+      account.provider === row.provider && account.emailAddress.trim().toLowerCase() === row.providerAccount);
+    for (const account of accounts) {
+      const batch = rows.filter(row => accountFor(row) === account && row.workKind === 'message' &&
+        !row.inboundRecordId && row.status !== 'skipped' && row.status !== 'complete');
+      if (!batch.length) continue;
+      const retained = await this.findRetainedMessages({ ...account, organizationId }, batch.map(row => row.providerMessageId));
+      for (const row of batch) {
+        const match = retained.get(row.providerMessageId);
+        if (match) matches.set(row.id, match);
+      }
+    }
+    return views.map((view, index) => {
+      const row = rows[index];
+      const match = view.linkedRequest ?? matches.get(row.id) ?? null;
+      return {
+        ...view, linkedRequest: match, staffPullPending: pending.has(row.id), mailboxUnavailable: !accountFor(row),
+        headers: view.headers ?? (match?.messageIdentified ? importHeaders({
+          subject: match.subject, senderName: match.senderName, senderEmail: match.sender,
+        }) : undefined),
+      };
+    });
   }
 
   async describeJobs(organizationId: string, rows: InboundImportJob[]): Promise<InboundEmailImportView[]> {
     const linked = await this.linkedRecords(organizationId, rows.flatMap(job => job.inboundRecordId ? [job.inboundRecordId] : []));
     const byId = new Map(linked.map(record => [record.id, record]));
     return rows.map(job => ({ linkedRequest: describeLinkedRequest(byId.get(job.inboundRecordId ?? ''), job.providerMessageId), id: job.id, workKind:job.workKind, mailboxId: job.mailboxId, inboundRecordId: job.inboundRecordId, status: job.status,
+      discoveredAt: job.createdAt.toISOString(), headers: job.discoveryJson?.headers,
       attempts: job.attempts, nextAttemptAt: job.nextAttemptAt.toISOString(), errorCode: job.errorCode, message: job.message,
       canRetry: ['failed','needs_attention'].includes(job.status) }));
   }
@@ -235,15 +292,15 @@ export class InboundEmailImportRepository {
       eq(jobs.providerAccount, mailbox.emailAddress.trim().toLowerCase()), inArray(jobs.providerMessageId, messageIds)));
   }
 
-  async findRetainedMessages(mailbox: InboundEmailMailbox, messageIds: string[]) {
+  async findRetainedMessages(mailbox: Pick<InboundEmailMailbox, 'id' | 'organizationId' | 'emailAddress'>, messageIds: string[]) {
     if (!messageIds.length) return new Map<string, InboundImportLinkedRequest>();
     const candidates = await this.database.select(linkedColumns()).from(records).where(and(
       eq(records.organizationId, mailbox.organizationId), eq(records.sourceType, 'email'), isNull(records.purchaseOrderEmailId),
       sql`${records.rawPayloadJson}#>>'{mailbox,id}' = ${mailbox.id}`,
-      or(inArray(records.sourceMessageId, messageIds), ...messageIds.map(id =>
-        sql`(${records.rawPayloadJson}->>'messageId' = ${id}
-          or ${records.rawPayloadJson}#>'{thread,messages}' @> ${JSON.stringify([{ messageId: id }])}::jsonb
-          or ${records.rawPayloadJson}#>'{thread,messages}' @> ${JSON.stringify([{ id }])}::jsonb)`)),
+      or(inArray(records.sourceMessageId, messageIds), inArray(sql`${records.rawPayloadJson}->>'messageId'`, messageIds),
+        sql`exists (select 1 from jsonb_array_elements(case when jsonb_typeof(${records.rawPayloadJson}#>'{thread,messages}') = 'array'
+          then ${records.rawPayloadJson}#>'{thread,messages}' else '[]'::jsonb end) as item
+          where ${inArray(sql`coalesce(item->>'messageId', item->>'id')`, messageIds)})`),
     )).orderBy(desc(records.updatedAt), asc(records.id));
     const results = new Map<string, InboundImportLinkedRequest>();
     for (const record of candidates) {
@@ -303,10 +360,13 @@ function describeLinkedRequest(
   };
   const messages = raw.thread?.messages;
   const message = Array.isArray(messages) ? messages.find(item => (item?.messageId ?? item?.id) === messageId) : undefined;
+  const name = message ? message.senderName : raw.sender?.name;
+  const email = message ? message.senderEmail : raw.sender?.email;
   return {
     id: record.id, disposition: record.disposition,
     subject: message ? message.subject ?? null : raw.subject ?? null,
-    sender: message ? message.senderEmail ?? message.senderName ?? null : raw.sender?.email ?? raw.sender?.name ?? null,
+    senderName: email ? name : undefined,
+    sender: email || name || null,
     messageIdentified: Boolean(message || (raw.messageId ?? record.sourceMessageId) === messageId),
   };
 }

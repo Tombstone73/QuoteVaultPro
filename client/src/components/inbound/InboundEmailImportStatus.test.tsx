@@ -45,6 +45,23 @@ test('staff can process a selected failed message with background recovery pause
     expect.objectContaining({method:'POST'}));
   expect(container.textContent).toContain('Email evidence imported');
 });
+test('a pending staff pull can retry even when general recovery is paused, and a disabled account cannot process', async () => {
+  await render('waiting');
+  await expand();
+  await act(async () => {
+    client.setQueryData(['/api/inbound-orders/email-imports'], { success: true, data: { enabled: false, jobs: [
+      { id: 'scheduled', status: 'retrying', workKind: 'message', staffPullPending: true, nextAttemptAt: new Date(Date.now() + 60000).toISOString() },
+      { id: 'disabled', status: 'waiting', workKind: 'message', mailboxUnavailable: true },
+    ] } });
+    await new Promise(resolve => setTimeout(resolve, 20));
+  });
+  expect(details().textContent).toContain('Automatic retry eligible after');
+  expect(details().textContent).toContain('Part of an unfinished staff pull');
+  expect(details().textContent).toContain('Mailbox disabled or account changed');
+  expect(details().textContent).not.toContain('Attempts now');
+  expect(details().querySelectorAll('[data-testid="email-import-row"] button')).toHaveLength(0);
+});
+
 test('opens the exact linked inbound record',async()=>{
   const open=await render('needs_attention');await expand();
   await act(async()=>{Array.from(container.querySelectorAll('button')).find(button=>button.textContent==='Open inbound request')!.click();});

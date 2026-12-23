@@ -629,7 +629,7 @@ test('exhausted downloads have a staff retry path and safe diagnostics',async()=
   message.attachments=[attachment('one')];let fail=true;
   const s=service(provider({downloadAttachment:async()=>{if(fail)throw new Error('secret provider body');return{buffer:Buffer.from('test'),mimeType:'application/pdf',sizeBytes:4};}}));
   await pull(s);for(let n=0;n<2;n++){await due();await s.recoverInterruptedImports(1);}
-  expect((await jobs())[0]).toMatchObject({status:'failed',attempts:3});expect(await s.recoverInterruptedImports()).toEqual({processed:0});
+  expect((await jobs())[0]).toMatchObject({status:'failed',attempts:3,discoveryJson:{headers:{subject:message.subject}}});expect(await s.recoverInterruptedImports()).toEqual({processed:0});
   expect(JSON.stringify(await jobs())).not.toContain('secret provider body');
   const job=(await jobs())[0];await imports.retry(org,job.id,user);await expect(imports.retry(org,job.id,user)).rejects.toThrow();
   fail=false;await s.recoverInterruptedImports(1);expect((await jobs())[0]).toMatchObject({status:'complete',attempts:1});
@@ -1325,6 +1325,65 @@ test('policy recovery isolates one original, preserves the exclusion and allows 
   expect(decisions.get('exact-block')?.rule?.id).toBe(block.id);
   await request(app).post(base+'/sender-exception').send({...row.policy.conflict,allowed:false}).expect(200);
   expect((await records.listEnabledEmailTrustRules(org)).find(rule=>rule.id===trust.id)?.allowedDomainIgnoreId).toBeNull();
+}, 150_000);
+
+test('mounted import queue distinguishes retained thread evidence, pending headers and manual recovery', async () => {
+  process.env.WORKER_INBOUND_EMAIL_IMPORTS_ENABLED = 'false';
+  await db.insert(schema.userOrganizations).values({ organizationId: org, userId: user, role: 'member' });
+  const original = { ...message, threadId: 'weekly', subject: 'Weekly original', receivedAt: new Date(Date.now() - 86400000) };
+  const reply = { ...message, threadId: 'weekly', messageId: 'latest', subject: 'Weekly reply' };
+  const pending = { ...message, messageId: 'pending', subject: 'Now identified' };
+  const getMessage = jest.fn(async (_box: schema.InboundEmailMailbox, id: string) => id === 'latest' ? reply : pending);
+  const ingestion = service(provider({
+    getMessage, getThreadMessages: async () => [original, reply],
+    searchMessages: async () => ({ messages: [{ messageId: 'pending', threadId: null, sender: pending.senderEmail,
+      subject: pending.subject, receivedAt: null }], nextPageToken: null }),
+  }));
+  const result = await ingestion.recoverMailboxMessage(org, user, mailbox.id, reply.messageId);
+  const parentId = result.request!.id;
+  const [sibling] = await imports.findMessageJobs(mailbox, [original.messageId]);
+  expect(sibling).toMatchObject({ status: 'waiting', inboundRecordId: null, discoveryJson: {
+    headers: { subject: original.subject, sender: 'Synthetic Buyer <buyer@customer.invalid>' },
+  } });
+  // Historical job has only IDs. Its metadata must come from this exact message in retained evidence.
+  await db.update(schema.inboundEmailImportJobs).set({ discoveryJson: null }).where(eq(schema.inboundEmailImportJobs.id, sibling.id));
+  const headers = { sender: 'Order Desk <orders@example.invalid>', subject: 'Unlinked signage' };
+  await imports.discover(mailbox, user, [
+    { messageId: 'pending', threadId: null }, { messageId: 'unlinked', threadId: null, headers },
+    { messageId: 'retry', threadId: null, headers: { ...headers, subject: 'Retry signage' } },
+    { messageId: 'attention', threadId: null, headers: { ...headers, subject: 'Check signage' } },
+  ]);
+  const [retry, attention] = await Promise.all(['retry', 'attention'].map(async id => (await imports.findMessageJobs(mailbox, [id]))[0]));
+  await db.update(schema.inboundEmailImportJobs).set({ status: 'retrying', message: 'Temporary provider failure.',
+    nextAttemptAt: new Date(Date.now() + 3600000) }).where(eq(schema.inboundEmailImportJobs.id, retry.id));
+  await db.update(schema.inboundEmailImportJobs).set({ status: 'needs_attention', message: 'Check the quarantined attachment.' })
+    .where(eq(schema.inboundEmailImportJobs.id, attention.id));
+  const app = express();
+  app.use(express.json());
+  const identity: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, { organizationId: org, orgRole: 'member', user: { id: user, accountType: 'INTERNAL_USER' } }); next();
+  };
+  registerInboundOrderRoutes(app, { isAuthenticated: identity, tenantContext: identity, assertInternalUser: () => true,
+    inboundOrdersRepository: records, inboundEmailIngestionService: ingestion, inboundEmailImportRepository: imports });
+  const endpoint = '/api/inbound-orders/email-imports';
+  const queue = (await request(app).get(endpoint).expect(200)).body.data;
+  expect(queue.enabled).toBe(false);
+  expect(queue.jobs).toHaveLength(5);
+  expect(queue.jobs).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: sibling.id, linkedRequest: expect.objectContaining({ id: parentId, messageIdentified: true }),
+      headers: { subject: original.subject, sender: 'Synthetic Buyer <buyer@customer.invalid>' }, discoveredAt: sibling.createdAt.toISOString() }),
+  ]));
+  expect(JSON.stringify(queue)).not.toContain(message.bodyText);
+  expect(getMessage).toHaveBeenCalledTimes(1);
+  if (process.env.INBOUND_RECOVERY_BROWSER === '1') {
+    await mountRecovery(app, parentId, parentId, 'queue');
+    expect(getMessage).toHaveBeenCalledTimes(2);
+    expect((await imports.findMessageJobs(mailbox, ['pending']))[0]).toMatchObject({ status: 'complete', attempts: 1 });
+  }
+  await imports.discover(mailbox, user, Array.from({ length: 110 }, (_, i) => ({ messageId: 'overflow-' + i, threadId: null })));
+  const full = (await request(app).get(endpoint).expect(200)).body.data;
+  expect(full.jobs).toHaveLength(100);
+  expect(full.counts).toMatchObject({ waiting: process.env.INBOUND_RECOVERY_BROWSER === '1' ? 112 : 113, retrying: 1, needs_attention: 1 });
 }, 150_000);
 
 test('selected Gmail recovery with workers paused preserves an existing two-PO thread and handles a second lookup page', async () => {
