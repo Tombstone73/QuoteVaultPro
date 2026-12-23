@@ -659,10 +659,12 @@ export default function InternalQuotes() {
 
   const renderCell = (quote: QuoteRow, columnKey: string) => {
     const workflowState = quote.workflowState ?? useQuoteWorkflowState(quote);
-    const isApprovedLocked = workflowState === 'approved' || workflowState === 'converted';
-    const lockedHint = workflowState === 'approved'
+    // A line order changes the list badge before the quote reaches its final edit lock.
+    const editState = quote.conversionManifest ? useQuoteWorkflowState(quote) : workflowState;
+    const isApprovedLocked = editState === 'approved' || editState === 'converted';
+    const lockedHint = editState === 'approved'
       ? "Approved quotes are locked. Revise to change."
-      : workflowState === 'converted'
+      : editState === 'converted'
       ? "This quote has been converted to an order."
       : "";
 
