@@ -1,7 +1,7 @@
 import React from "react";
 import { act, useState } from "react";
 import { describe, expect, jest, test } from "@jest/globals";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { TextDecoder, TextEncoder } from "util";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -174,6 +174,55 @@ describe("LineItemAttachmentsPanel artwork controls", () => {
       expect(client.getQueryData<any[]>([filesPath])?.[0]?.role).toBe('reference');
     } finally {
       await act(async () => root.unmount()); host.remove(); globalThis.fetch = previousFetch;
+    }
+  });
+
+  test("a dropped Order file releases upload controls while the preview refresh is pending", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const filesPath = "/api/orders/order-1/line-items/line-1/files";
+    client.setQueryData([filesPath], []);
+    client.setQueryData(["/api/system/status"], { thumbnailsEnabled: true });
+    const previewKey = ["/api/orders", "order-1", "line-item-previews"];
+    client.setQueryData(previewKey, {});
+    const proofFiles = ["/api/orders", "order-1", "line-items", "line-1", "files"];
+    client.setQueryData(proofFiles, []);
+    const otherLine = ["/api/orders", "order-1", "line-items", "line-2", "files"];
+    client.setQueryData(otherLine, []);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const preview = new QueryObserver(client, { queryKey: previewKey, queryFn: async () => { await pending; return {}; } });
+    const unsubscribe = preview.subscribe(() => {});
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ data: [], assets: [] }) })) as unknown as typeof fetch;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    let finishUpload!: () => void;
+    jest.mocked(uploadAttachmentViaChunked).mockImplementationOnce(() =>
+      new Promise(resolve => { finishUpload = () => resolve({ uploadId: "upload", finalizedFileId: "file", linkResponse: {} }); }));
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}>
+        <LineItemAttachmentsPanel quoteId={null} parentType="order" orderId="order-1" lineItemId="line-1" defaultExpanded />
+      </QueryClientProvider>));
+      const zone = host.querySelector('[data-testid="line-item-artwork-dropzone"]')!;
+      const button = zone.querySelector("button")!;
+      const drop = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(drop, "dataTransfer", { value: { files: [new File(["art"], "banner.jpg", {type: "image/jpeg"})] } });
+      await act(async () => { button.dispatchEvent(drop); });
+      expect(drop.defaultPrevented).toBe(true);
+      expect(button.disabled).toBe(true);
+      await act(async () => { finishUpload(); });
+      expect(preview.getCurrentResult().isFetching).toBe(true);
+      expect(client.getQueryState(proofFiles)?.isInvalidated).toBe(true);
+      expect(client.getQueryState(otherLine)?.isInvalidated).toBe(false);
+      expect(button.disabled).toBe(false);
+      expect(button.textContent).toContain("Upload Artwork");
+    } finally {
+      release();
+      unsubscribe();
+      await act(async () => root.unmount());
+      globalThis.fetch = previousFetch;
+      host.remove();
     }
   });
 
