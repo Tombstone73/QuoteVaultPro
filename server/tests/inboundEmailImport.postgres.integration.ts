@@ -1092,9 +1092,9 @@ test('ignore rule discovery reads the entire organization list and disables only
   const secondSender = 'fixture-second@gmail.com';
   await db.insert(schema.inboundEmailIgnoreRules).values([
     ...Array.from({length: 241}, (_, i) => ({ ...domainRule, ruleValue: `a${i}.invalid`, notes: i === 0 ? `Mention of ${sender}` : null })),
-    { ...domainRule, ruleValue: 'gmail.com', notes: 'Broad fixture block' },
+    { ...domainRule, ruleValue: 'gmail.com', notes: 'Broad fixture block', matchCount: 12 },
     { ...addressRule, ruleValue: sender },
-    { ...addressRule, ruleValue: secondSender },
+    { ...addressRule, ruleValue: secondSender, matchCount: 2 },
     { ...domainRule, ruleValue: 'disabled.invalid', enabled: false },
     { ...addressRule, ruleValue: 'zzz@gmail.com', enabled: false },
   ]);
@@ -1138,6 +1138,94 @@ test('ignore rule discovery reads the entire organization list and disables only
       expect(job?.discoveryJson?.exclusion?.rule).toMatchObject({ruleType:'sender_email_exact',ruleValue:senderEmail});
     }
   }
+}, 150_000);
+
+test('disabling a domain still allows individual historical Gmail recovery without a sender exception', async () => {
+  await db.insert(schema.userOrganizations).values({ organizationId: org, userId: user, role: 'owner' });
+  const sender = 'avridgnal@gmail.com';
+  const trust = await records.createEmailTrustRule({ organizationId: org, ruleType: 'sender_email_exact',
+    ruleValue: sender, createdByUserId: user, enabled: true });
+  const [domain, block] = await db.insert(schema.inboundEmailIgnoreRules).values([
+    { organizationId: org, ruleType: 'sender_domain', ruleValue: 'gmail.com', createdByUserId: user },
+    ...['blocked@gmail.com', 'other@gmail.com'].map(ruleValue => ({
+      organizationId: org, ruleType: 'sender_email_exact' as const, ruleValue, createdByUserId: user,
+    })),
+  ]).returning();
+  const baseline = { ...message, messageId: 'prior', threadId: 'existing-thread', receivedAt: new Date('2026-12-20T15:00Z') };
+  const originals = [
+    { ...message, messageId: 'banner', subject: 'Fixture banner', senderEmail: sender, threadId: 'new-thread',
+      attachments: [attachment('banner')], receivedAt: new Date('2026-12-22T20:00Z') },
+    { ...message, messageId: 'canvas', subject: 'Fixture canvas', senderEmail: sender, threadId: baseline.threadId,
+      attachments: [attachment('canvas')], receivedAt: new Date('2026-12-22T21:00Z') },
+  ];
+  const blocked = { ...message, messageId: 'blocked', senderEmail: block.ruleValue, subject: 'Blocked address' };
+  const available: InboundEmailProviderMessage[] = [baseline];
+  const ingestion = service(provider({
+    getMessage: async (_, id) => available.find(item => item.messageId === id) ?? blocked,
+    getThreadMessages: async (_, id) => available.filter(item => item.threadId === id),
+    searchMessages: async () => ({ messages: originals.map(item => ({ messageId: item.messageId, threadId: item.threadId,
+      sender: item.senderEmail, subject: item.subject, receivedAt: item.receivedAt.toISOString() })), nextPageToken: null }),
+    downloadAttachment: async (_, _message, file) => ({
+      buffer: Buffer.from(file.filename!), mimeType: 'application/pdf', sizeBytes: file.filename!.length,
+    }),
+  }));
+  const prior = (await ingestion.recoverMailboxMessage(org, user, mailbox.id, baseline.messageId)).request!;
+  available.push(...originals);
+  for (const entry of originals) {
+    await ingestion.recoverMailboxMessage(org, user, mailbox.id, entry.messageId);
+    const [job] = await imports.findMessageJobs(mailbox, [entry.messageId]);
+    expect(job).toMatchObject({ status: 'skipped', inboundRecordId: null, discoveryJson: { exclusion: { rule: { id: domain.id } } } });
+    // Old jobs retained the ignored outcome but no snapshot of the matched rule.
+    await db.update(schema.inboundEmailImportJobs).set({ discoveryJson: { query: '', limit: 0, processed: 0, messageOutcome: 'ignored' } })
+      .where(eq(schema.inboundEmailImportJobs.id, job.id));
+  }
+  const app = express();
+  app.use(express.json());
+  const auth: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, { organizationId: org, orgRole: 'owner', user: { id: user, accountType: 'INTERNAL_USER' } }); next();
+  };
+  registerInboundOrderRoutes(app, { isAuthenticated: auth, tenantContext: auth, assertInternalUser: () => true,
+    inboundOrdersRepository: records, inboundOrderService: new InboundOrderService(records),
+    inboundEmailIngestionService: ingestion, inboundEmailImportRepository: imports });
+  const lookup = '/api/inbound-orders/email/mailbox-lookup';
+  const find = async () => (await request(app).get(lookup).query({
+    mailboxId: mailbox.id, since: '2026-12-01', through: '2026-12-30',
+  }).expect(200)).body.data.messages;
+  const initial = await find();
+  expect(initial).toHaveLength(2);
+  for (const row of initial) expect(row.policy).toMatchObject({ original: null, current: { id: domain.id } });
+  if (process.env.INBOUND_RECOVERY_BROWSER === '1') {
+    await mountRecovery(app, 'historical', prior.id, 'domain-recovery');
+  } else {
+    await request(app).patch('/api/inbound-orders/email/ignore-rules/' + domain.id).send({ enabled: false }).expect(200);
+    for (const row of await find()) {
+      expect(row.policy).toMatchObject({ original: null, current: null, fingerprint: expect.any(String) });
+      const retry = () => request(app).post(lookup + '/override').send({ mailboxId: mailbox.id,
+        messageId: row.messageId, jobId: row.job.id, fingerprint: row.policy.fingerprint }).expect(200);
+      await Promise.all([retry(), retry()]);
+    }
+  }
+  const results = await find();
+  expect(results[0].request.id).not.toBe(prior.id);
+  expect(results[1].request.id).toBe(prior.id);
+  expect((await inbound()).filter(row => !row.purchaseOrderEmailId)).toHaveLength(2);
+  for (const [index, entry] of originals.entries()) {
+    const id = results[index].request.id;
+    const linked = (await jobs()).filter(job => job.providerMessageId === entry.messageId);
+    expect(linked).toMatchObject([{ status: 'complete', provider: 'gmail', mailboxId: mailbox.id, inboundRecordId: id }]);
+    const record = await records.getRecord(org, id);
+    expect(record).toMatchObject({ status: 'needs_review', rawPayloadJson: { provider: 'gmail', mailbox: { id: mailbox.id },
+      threadId: entry.threadId, thread: { messages: expect.arrayContaining([expect.objectContaining({ messageId: entry.messageId })]) } } });
+    expect(await records.listFiles(org, id)).toMatchObject([{ sourceFilename: 'PO-' + entry.messageId + '.pdf',
+      providerMessageId: entry.messageId, providerAttachmentId: entry.messageId, fileRecordId: expect.any(String),
+      metadataJson: { provider: 'gmail', mailboxId: mailbox.id } }]);
+  }
+  expect((await records.listEnabledEmailTrustRules(org)).find(rule => rule.id === trust.id)?.allowedDomainIgnoreId).toBeNull();
+  expect((await records.listEnabledEmailIgnoreRules(org)).map(rule => rule.ruleValue).sort()).toEqual(['blocked@gmail.com', 'other@gmail.com']);
+  await ingestion.recoverMailboxMessage(org, user, mailbox.id, blocked.messageId);
+  expect((await imports.findMessageJobs(mailbox, [blocked.messageId]))[0]).toMatchObject({
+    status: 'skipped', inboundRecordId: null, discoveryJson: { exclusion: { rule: { id: block.id } } },
+  });
 }, 150_000);
 
 test('policy recovery isolates one original, preserves the exclusion and allows only future eligible mail', async () => {
