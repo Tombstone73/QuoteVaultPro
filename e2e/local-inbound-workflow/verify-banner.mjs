@@ -16,7 +16,7 @@ const ui = await startFixture(Number(new URL(fixtureOrigin).port), undefined, as
   } catch { res.writeHead(502).end(); }
 }, '/api');
 const {browser, page} = await openLoopbackBrowser();
-try {
+async function verifyBanner() {
   await page.addInitScript(() => { window.__nativeInboundFixture = true; });
   page.on('dialog', dialog => dialog.accept());
   page.on('pageerror', error => console.log(error.message));
@@ -46,11 +46,26 @@ try {
   const resolved = await command(panel.getByRole('button',{name:'Accept source value'}).first());
   expect(resolved.reviewResolutionsJson).toHaveLength(1);
   expect(resolved.reviewResolutionsJson[0]).toMatchObject({reason:'Nine-page PDF attached.',action:'accept_source'});
-  expect(resolved.validationErrors).toContainEqual(expect.stringContaining('PDF review required'));
+  if (mode === 'commercial') {
+    await expect(bar).toContainText('specification.pdf');
+    await expect(bar).toContainText('Line 2');
+    await page.setViewportSize({width:1120,height:900});
+    await issue.click();
+    const confirm = workstation.getByRole('button',{name:'Confirm page review',exact:true});
+    await expect(confirm).toBeFocused();
+    await expect(confirm).toBeInViewport();
+    await command(confirm, '/review-draft/manual');
+    await expect(bar).toContainText('quantity is required');
+    await expect(page.getByRole('button',{name:'Create Order',exact:true})).toBeDisabled();
+    await issue.click();
+    await expect(quantity).toBeFocused();
+    await expect(quantity).toBeInViewport();
+    return;
+  }
+  expect(resolved.validationErrors).not.toContainEqual(expect.stringContaining('PDF review required'));
   await expect(panel.locator('summary').first()).toContainText('0 unresolved');
-  if (mode === 'specified') await expect(bar).toHaveAttribute('data-unresolved-count','1');
-  await expect(bar).toContainText('small.pdf');
-  await expect(bar).toContainText('Review the original pages');
+  await expect(workstation.getByText(/Prepress will review all pages of small.pdf/)).toBeVisible();
+  await expect(workstation.getByRole('button',{name:'Confirm page review'})).toHaveCount(0);
   await label.fill('Winter banners');
   const line = page.getByTestId('clean-line-item-card').nth(1);
   const expand = line.getByRole('button', {name:'Expand line item'});
@@ -87,12 +102,10 @@ try {
   const again = await command(save);
   expect(again.reviewResolutionsJson).toEqual(resolved.reviewResolutionsJson);
   await page.setViewportSize({width:1120,height:900});
-  await issue.click();
-  const confirm = workstation.getByRole('button',{name:'Confirm page review',exact:true});
-  await expect(confirm).toBeFocused();
-  await expect(confirm).toBeInViewport();
-  await command(confirm, '/review-draft/manual');
+  expect(again.missingDecisionsJson).toContainEqual(expect.objectContaining({field:'source.visualCoverage',status:'still_blocking'}));
+  const create = page.getByRole('button',{name:'Create Order',exact:true});
   if (!specified) {
+    await expect(create).toBeDisabled();
     await expect(bar).toContainText('Line 2');
     await expect(bar).toContainText('quantity is required');
     await issue.click();
@@ -104,13 +117,19 @@ try {
   }
   await expect(bar).toHaveAttribute('data-unresolved-count','0',{timeout:10000});
   await expect(quantity).toHaveValue('9');
-  const created = await command(page.getByRole('button',{name:'Create Order',exact:true}), '/create-order');
+  await expect(page.getByTestId('clean-inline-quantity-input').first()).toHaveValue('1');
+  const created = await command(create, '/create-order');
   const items = created.order.lineItems;
   expect(items.map(item => item.quantity)).toEqual([1,9]);
   await page.setViewportSize({width:1440,height:900});
   await page.goto(fixtureOrigin + '/production/prepress?lineItemId=' + items[1].id,{waitUntil:'domcontentloaded',timeout:60000});
   const instruction = specified ? 'Pages 1–9, one copy each' : 'Production allocation pending';
-  await expect(page.getByText(instruction,{exact:false}).first()).toBeVisible({timeout:12000});
+  const lineNotes = page.getByText('Line Item Notes', {exact:true}).locator('..');
+  await expect(lineNotes).toContainText(instruction,{timeout:12000});
+  await expect(lineNotes.getByText(/Artwork page review pending. Check all 9 pages of small.pdf/)).toBeVisible();
+}
+try {
+  await verifyBanner();
 } finally {
   await browser.close();
   await ui.close();

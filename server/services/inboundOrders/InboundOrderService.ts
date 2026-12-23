@@ -26,6 +26,7 @@ import {
   validateInboundReviewDraft,
   inboundReviewDraftProblems,
   inboundArtworkAllocation,
+  inboundArtworkPagesForPrepress,
   isInboundAllocationDecision,
   inboundDecisionResolvedByCurrentDraft,
   validateInboundProductConfiguration,
@@ -3515,7 +3516,7 @@ export class InboundOrderService {
       payload: baseDto,
     });
     const normalizedPricedBaseDto = this.normalizeReviewDraftPayload(record, pricedBaseDto);
-    const errors = await this.validateReviewDraftReadyForMarkReady(args.organizationId, normalizedPricedBaseDto);
+    const errors = await this.validateReviewDraftReadyForMarkReady(args.organizationId, { ...normalizedPricedBaseDto, reviewInterpretation: baseDto.reviewInterpretation });
     if (errors.length > 0) {
       throw new InboundOrderReviewDraftValidationError("Review draft is not ready to convert.", errors);
     }
@@ -4131,15 +4132,17 @@ export class InboundOrderService {
     const latestParseAttempt = await this.repository.getLatestParseAttempt(args.organizationId, args.inboundRecordId);
     const pricingSource = await this.reviewDraftSourceMetadata(latestSnapshot, latestParseAttempt);
     const rawPayload = latestSnapshot ? this.reviewDraftPayloadFromSnapshot(latestSnapshot) : null;
+    const reviewInterpretation = await this.reviewPricingSource(args.organizationId, args.inboundRecordId, pricingSource.id, latestParseAttempt);
     const enrichedPayload = rawPayload
       ? await this.enrichReviewDraftPricingReview({
         organizationId: args.organizationId,
-        parsedDraft: await this.reviewPricingSource(args.organizationId, args.inboundRecordId, pricingSource.id, latestParseAttempt),
+        parsedDraft: reviewInterpretation,
         payload: rawPayload,
       })
       : null;
     const payload = enrichedPayload ? this.normalizeReviewDraftPayload(detail.record, enrichedPayload) : null;
-    const validationErrors = await this.validateInboundOrderConversion(detail, payload);
+    const artworkPages = payload ? inboundArtworkPagesForPrepress({ ...payload, reviewInterpretation }) : [];
+    const validationErrors = await this.validateInboundOrderConversion(detail, payload, artworkPages);
 
     if (validationErrors.length > 0 || !payload || !latestSnapshot) {
       const errors = validationErrors.length > 0 ? validationErrors : ["Reviewed draft is missing."];
@@ -4165,6 +4168,7 @@ export class InboundOrderService {
 
         const orderInput = await this.buildOrderCreateInputFromInboundReview({
           detail,
+          artworkPages,
           snapshotId: latestSnapshot.id,
           snapshotVersion: latestSnapshot.snapshotVersion,
           payload,
@@ -5943,7 +5947,7 @@ export class InboundOrderService {
       updatedByUserId: stringFromUnknown(getPathValue(snapshot.payloadJson, "metadata.updatedByUserId")) ?? snapshot.createdByUserId ?? null,
       createdAt: formatInboundDate(snapshot.createdAt),
       updatedAt: formatInboundDate(snapshot.createdAt),
-      validationErrors: [...validateInboundReviewDraft(payload, undefined, await this.repository.getOrderIdentifierPolicy(record.organizationId)), ...(evidenceReviewRequired ? [INBOUND_EVIDENCE_REVIEW_REQUIRED] : [])],
+      validationErrors: [...validateInboundReviewDraft({ ...payload, reviewInterpretation }, undefined, await this.repository.getOrderIdentifierPolicy(record.organizationId)), ...(evidenceReviewRequired ? [INBOUND_EVIDENCE_REVIEW_REQUIRED] : [])],
       readinessScore,
       interpretationConfidence: {
         product: readinessScore.product,
@@ -6044,6 +6048,7 @@ export class InboundOrderService {
   private async validateInboundOrderConversion(
     detail: InboundOrderDetail,
     payload: InboundOrderReviewDraftPayload | null,
+    artworkPages: ReturnType<typeof inboundArtworkPagesForPrepress> = [],
   ): Promise<string[]> {
     const errors: string[] = [];
     const { record } = detail;
@@ -6126,6 +6131,7 @@ export class InboundOrderService {
     const configurations = await this.reviewDraftProductConfigurations(record.organizationId, normalizedPayload);
     for (const decision of normalizedPayload.missingDecisionsJson) {
       if (decision.status !== "still_blocking") continue;
+      if (decision.field === "source.visualCoverage" && artworkPages.length) continue;
       if (isInboundAllocationDecision(decision) || inboundDecisionResolvedByCurrentDraft(normalizedPayload, decision, configurations)) continue;
       if (!isInboundEvidenceDecision(decision) && isInboundOptionsDecision(decision)) continue;
       if (!isInboundEvidenceDecision(decision) && isDimensionsDecision(decision) && await this.dimensionsDecisionResolvedBySelectedProduct(record.organizationId, normalizedPayload, decision)) continue;
@@ -6300,6 +6306,7 @@ export class InboundOrderService {
 
   private async buildOrderCreateInputFromInboundReview(args: {
     detail: InboundOrderDetail;
+    artworkPages: ReturnType<typeof inboundArtworkPagesForPrepress>;
     snapshotId: string;
     snapshotVersion: number;
     payload: InboundOrderReviewDraftPayload;
@@ -6346,6 +6353,8 @@ export class InboundOrderService {
       }
       const physicalDimensions = await this.physicalDimensionsForInboundLine(detail.record.organizationId, lineItem);
       const assignedFileIds = new Set(lineItem.artworkLinks.filter(isActiveClassifiedArtworkLink).map(link => link.fileId));
+      const pageReviews = args.artworkPages.filter(item => item.sourceId && assignedFileIds.has(item.sourceId))
+        .map(item => `Artwork page review pending. Check all${item.pageCount ? " " + item.pageCount : ""} pages of ${item.fileName || item.label} against the print instructions before completing Prepress.`);
       const allocation = inboundArtworkAllocation(lineItem);
       const pending = allocation?.valid === false;
       const artworkSizeReviews = detail.files.filter(file => assignedFileIds.has(file.id) || (artworkBypassed && file.role === "artwork"))
@@ -6372,10 +6381,11 @@ export class InboundOrderService {
         status: "new",
         workflowState: "new",
         requiresDesign: false,
-        requiresPrepress: artworkBypassed || pending || Boolean(assignedFileIds.size && lineItem.productionNotes?.trim()),
+        requiresPrepress: artworkBypassed || pending || pageReviews.length > 0 || Boolean(assignedFileIds.size && lineItem.productionNotes?.trim()),
         requiresProofApproval: false,
         productionNotes: [
           lineItem.productionNotes, lineItem.notes,
+          ...pageReviews,
           pending ? `Production allocation pending at order entry. ${allocation.issue}` : null,
           artworkBypassed ? `Artwork Required before Production. Prepress instructions: ${artwork.notes?.trim() || "Staff requested artwork preparation in Prepress."}` : null,
           ...sizeReviewNotes,

@@ -1,6 +1,6 @@
 import { describe, expect, test } from '@jest/globals';
-import { inboundOrderArtworkLinkSchema, inboundOrderReviewDraftPayloadSchema } from '@shared/inboundOrdersApi';
-import { inboundArtworkAllocation, inboundDecisionResolvedByCurrentDraft, inboundReviewDraftProblems, validateInboundProductConfiguration, validateInboundReviewDraft, type InboundProductConfiguration } from '@shared/inboundOrderReadiness';
+import { inboundOrderParsedDraftSchema, inboundOrderArtworkLinkSchema, inboundOrderReviewDraftPayloadSchema } from '@shared/inboundOrdersApi';
+import { inboundArtworkPagesForPrepress, inboundArtworkAllocation, inboundDecisionResolvedByCurrentDraft, inboundReviewDraftProblems, validateInboundProductConfiguration, validateInboundReviewDraft, type InboundProductConfiguration } from '@shared/inboundOrderReadiness';
 import { inboundArtworkSizeReview, inboundPdfFileIdentity } from '@shared/inboundPdfSizeAnalysis';
 
 const configuration: InboundProductConfiguration = { productId: 'active-product', productName: 'Synthetic area print',
@@ -32,6 +32,35 @@ describe('canonical working-draft readiness', () => {
     }
     line.quantity = null;
     expect(inboundReviewDraftProblems(current).filter(problem => problem.target !== 'pricing')).toEqual([expect.objectContaining({target:'quantity',lineIndex:0})]);
+  });
+  test('only assigned artwork sampled by the saved interpretation can move page review to Prepress', () => {
+    const current = draft();
+    const line = current.reviewedLineItemsJson[0];
+    current.reviewedArtworkJson.status = 'supplied';
+    line.artworkLinks = [inboundOrderArtworkLinkSchema.parse({fileId:'art', filename:'banner.pdf', classification:'ARTWORK'})];
+    current.missingDecisionsJson = [{...current.missingDecisionsJson[0], field:'source.visualCoverage'}];
+    const sampled = {type:'PDF_ATTACHMENT', sourceId:'art', label:'banner.pdf', documentType:'artwork_reference',
+      finalClassification:'ARTWORK', warnings:[{code:'pdf_visual_coverage_limited',message:'Sampled'}]};
+    const withEvidence = (...items: unknown[]) => ({...current, reviewInterpretation:inboundOrderParsedDraftSchema.parse({
+      customer:{},order:{},evidence:{items},
+    })});
+    const artwork = withEvidence(sampled);
+    expect(inboundReviewDraftProblems(artwork)).toEqual([]);
+    expect(inboundReviewDraftProblems(artwork, undefined, 'quote')).toMatchObject([{target:'page-review'}]);
+    expect(inboundArtworkPagesForPrepress(artwork)).toMatchObject([{sourceId:'art'}]);
+    for (const input of [current, withEvidence(), withEvidence({...sampled,sourceId:'different'}),
+      withEvidence({...sampled,finalClassification:'REFERENCE'}), withEvidence({...sampled,documentType:'unknown'})]) {
+      expect(inboundReviewDraftProblems(input)).toMatchObject([{target:'page-review'}]);
+    }
+    const mixed = withEvidence(sampled, {...sampled,sourceId:'po',finalClassification:'PO',documentType:'purchase_order'});
+    line.quantity = null;
+    expect(inboundReviewDraftProblems(artwork)).toContainEqual(expect.objectContaining({target:'quantity',lineIndex:0}));
+    expect(inboundReviewDraftProblems(mixed)).toEqual(expect.arrayContaining([
+      expect.objectContaining({target:'quantity',lineIndex:0}), expect.objectContaining({target:'page-review'}),
+    ]));
+    line.quantity = 125;
+    current.missingDecisionsJson[0].status = 'resolved';
+    expect(inboundArtworkPagesForPrepress(artwork)).toEqual([]);
   });
   test('either order identifier can satisfy default readiness; quotes do not require either', () => {
     const current = draft();

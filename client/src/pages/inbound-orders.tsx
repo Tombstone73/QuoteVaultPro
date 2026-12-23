@@ -6,7 +6,7 @@ import { dateOnlyDeadline, deadlineCalendarDate, formatOrderDeadline } from "@sh
 import { OrderFulfillmentMethodField } from "@/components/orders/OrderFulfillmentPanel";
 import { InboundStatusDisclosure } from "@/components/inbound/InboundStatusDisclosure";
 import { boundedInboundParse } from '@/lib/inboundParseRequest';
-import { hasArtworkBypassForOrder, isInboundAllocationDecision, inboundArtworkAllocation, inboundReviewDraftProblems, inboundProductConfigurationProblems, validateInboundProductConfiguration, isInboundEvidenceDecision, isInboundArtworkSizeObservation } from "@shared/inboundOrderReadiness";
+import { hasArtworkBypassForOrder, isInboundAllocationDecision, inboundArtworkAllocation, inboundArtworkPagesForPrepress, inboundReviewDraftProblems, inboundProductConfigurationProblems, validateInboundProductConfiguration, isInboundEvidenceDecision, isInboundArtworkSizeObservation } from "@shared/inboundOrderReadiness";
 import { InboundAccountabilityNotice } from "@/components/inbound/InboundAccountabilityNotice";
 import { inboundAccountabilityLabel, inboundIsPending, inboundLinkedOrderId, type InboundPendingPurchaseOrder } from "@shared/inboundAccountability";
 import { type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -7413,8 +7413,9 @@ function CleanOrderWorkstation({
   const reviewInterpretation = 'reviewInterpretation' in reviewDraft ? reviewDraft.reviewInterpretation ?? null : draftPreview?.draft ?? null;
   const workingDraft = { ...form, reviewResolutionsJson: reviewDraft.reviewResolutionsJson, unsupportedRequestsJson: form.unsupportedRequestsJson ?? [], customerIntelligenceJson: form.customerIntelligenceJson ?? null, status: "draft" as const };
   const reviewIssues = projectInboundReviewIssues(workingDraft, reviewInterpretation);
-  const currentDraft = applyInboundReviewProjection(workingDraft, reviewInterpretation);
+  const currentDraft = { ...applyInboundReviewProjection(workingDraft, reviewInterpretation), reviewInterpretation };
   const quotePurpose = form.reviewedOrderJson.intent === 'quote';
+  const artworkPages = quotePurpose ? [] : inboundArtworkPagesForPrepress(currentDraft);
   const orderProblems = inboundReviewDraftProblems(currentDraft, resolvedProductMeasurements, "order", identifierPolicy);
   const quoteReadinessProblems = inboundReviewDraftProblems(currentDraft, resolvedProductMeasurements, "quote");
   const currentProblems = quotePurpose ? quoteReadinessProblems : orderProblems;
@@ -7698,6 +7699,9 @@ function CleanOrderWorkstation({
           <AlertDescription>Your local edits are retained. Saving an older version is blocked. Review the current saved draft before continuing.</AlertDescription>
           <Button type="button" size="sm" variant="outline" className="mt-3" disabled={actionPending} onClick={() => { void onReloadSavedDraft().catch(() => undefined); }}>Load current saved draft</Button>
         </Alert>}
+        {artworkPages.length > 0 && <p className="my-2 break-words text-xs text-muted-foreground">
+          Prepress will review all pages of {artworkPages.map(item => item.fileName || item.label).join(", ")}. The AI only sampled these artwork files.
+        </p>}
         {fieldIssues("page-review").length > 0 && <section className="my-2 space-y-2 rounded border p-3 text-xs" data-clean-resolution-target="page-review">
           <p>Open the original PDFs in Source Documents and check all pages against the order.</p>
           {limitedPdfs.map(item => <p key={item.sourceId ?? item.label} className="break-words">{item.fileName || item.label}{item.pageCount ? ` · ${item.pageCount} pages` : ""}</p>)}

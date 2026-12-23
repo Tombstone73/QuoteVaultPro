@@ -6,7 +6,7 @@ import { hasUsableInboundLinePrice } from "./inboundOrderPricing";
 import { getMissingInboundPbv2RequiredOptions } from "./inboundOrderPbv2Options";
 import { normalizeOrderJobLabel } from "./orderJobLabel";
 import { checkOrderIdentifiers, DEFAULT_ORDER_IDENTIFIER_POLICY, type OrderIdentifierPolicy } from "./orderIntakePolicy";
-type Draft = InboundOrderReviewDraftPayload | InboundOrderReviewDraftDto;
+type Draft = InboundOrderReviewDraftPayload & Pick<InboundOrderReviewDraftDto, "reviewInterpretation">;
 type Decision = Draft["missingDecisionsJson"][number];
 export type InboundProductConfiguration = InboundOrderProductOptionsResponse["data"];
 /** Normalize parser field paths, not customer content or arbitrary decision text. */
@@ -45,6 +45,22 @@ function inboundDecisionReadinessTarget(decision: Pick<Decision, "field" | "labe
 export function isActiveClassifiedArtworkLink(link: InboundOrderArtworkLink): boolean {
   return link.source !== "staff_removed"
     && (link.classification ?? inboundAttachmentRoleToClassification(link.role)) === "ARTWORK";
+}
+
+/** Coverage belongs to the saved interpretation. Never infer the affected files
+ * from a name, page count or the presence of unrelated artwork on the draft. */
+export function inboundArtworkPagesForPrepress(draft: Draft) {
+  if (!draft.missingDecisionsJson.some(item => item.field === "source.visualCoverage" && item.status === "still_blocking")) return [];
+  const limited = draft.reviewInterpretation?.evidence.items.filter(item =>
+    item.warnings.some(warning => warning.code === "pdf_visual_coverage_limited")) ?? [];
+  if (!limited.length) return [];
+  const assigned = new Set(draft.reviewedLineItemsJson.flatMap(line =>
+    line.artworkLinks.filter(isActiveClassifiedArtworkLink).map(link => link.fileId)));
+  // A single coverage decision may span several PDFs. Keep it at intake for
+  // mixed, unknown or unassigned evidence, including commercial documents.
+  return limited.every(item => item.type === "PDF_ATTACHMENT" && item.sourceId && assigned.has(item.sourceId)
+    && item.documentType === "artwork_reference" && !item.poSummary
+    && (!item.finalClassification || item.finalClassification === "ARTWORK")) ? limited : [];
 }
 
 /** Only defer explicit production fields. Evidence conflicts and finishing options still require review. */
@@ -268,6 +284,7 @@ export function inboundReviewDraftProblems(draft: Draft, configurations?: readon
     if (decision.status !== "still_blocking") return;
     if (isInboundAllocationDecision(decision)) return;
     if (decision.field === "source.visualCoverage") {
+      if (purpose === "order" && inboundArtworkPagesForPrepress(draft).length) return;
       add("PDF review required. The AI did not see every page. Review the original pages and confirm page review.", "page-review", null, decision.field);
       return;
     }

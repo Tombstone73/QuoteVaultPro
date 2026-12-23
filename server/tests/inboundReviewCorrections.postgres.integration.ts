@@ -263,7 +263,7 @@ test('PDF review requires the current snapshot and evidence and resolves only pa
 });
 
 const bannerTest = process.env.INBOUND_BANNER_BROWSER === '1' ? test : test.skip;
-bannerTest.each(['specified', 'pending'])('mounted banner review and Prepress (%s)', async mode => {
+bannerTest.each(['specified', 'pending', 'commercial'])('mounted banner review and Prepress (%s)', async mode => {
   const specified = mode === 'specified';
   const { customer, product, version } = await catalog('Banner');
   await db.insert(schema.stations).values({id:randomUUID(),organizationId:org,key:'prepress',name:'Prepress',active:true});
@@ -281,21 +281,25 @@ bannerTest.each(['specified', 'pending'])('mounted banner review and Prepress (%
   await db.insert(schema.organizationStorageProfiles).values({organizationId: org, mode: 'byos_local', status: 'active',
     primaryProviderConfigId: configs[0].id, intakeProviderConfigId: configs[1].id});
   const files = [];
-  for (const line of lines) {
+  const documents = mode === 'commercial'
+    ? [...lines, {filename:'specification.pdf', quantity:6, width:8, height:11}]
+    : lines;
+  for (const line of documents) {
+    const commercial = line.filename === 'specification.pdf';
     const pdf = await PDFDocument.create();
     for (let i = 0; i < line.quantity; i++) {
       const page = pdf.addPage([line.width * 72, line.height * 72]);
       page.drawRectangle({x: 2, y: 2, width: 40 + i, height: 100});
-      if (!i) page.drawText('Synthetic banner for the winter display');
+      if (!i) page.drawText(commercial ? 'Order specifications, see remaining pages for counts' : 'Synthetic banner for the winter display');
     }
     const bytes = Buffer.from(await pdf.save());
     const stored = await storageApplicationService.finalizeUpload({organizationId:org, createdByUserId:user,
       resource:{organizationId:org,resourceType:'inbound_order',resourceId:id},
       source:{kind:'buffer',buffer:bytes,originalFilename:line.filename,mimeType:'application/pdf'},persistLink:async(tx,result)=>{
         const [file] = await tx.insert(schema.inboundOrderFiles).values({organizationId:org,inboundRecordId:id,
-          fileRecordId:result.fileRecord.id,sourceFilename:line.filename,role:'artwork',mimeType:'application/pdf',
+          fileRecordId:result.fileRecord.id,sourceFilename:line.filename,role:commercial ? 'reference' : 'artwork',mimeType:'application/pdf',
           sizeBytes:bytes.length,status:'available',checksum:result.fileRecord.checksum,providerMessageId:'synthetic-message',
-          providerAttachmentId:line.filename,metadataJson:{attachmentClassification:{classification:'ARTWORK',source:'manual_override',confidence:100}}}).returning();
+          providerAttachmentId:line.filename,metadataJson:{attachmentClassification:{classification:commercial ? 'REFERENCE' : 'ARTWORK',source:'manual_override',confidence:100}}}).returning();
         return file;
       }});
     files.push(stored.linkedRecord);
@@ -324,10 +328,11 @@ bannerTest.each(['specified', 'pending'])('mounted banner review and Prepress (%
       ...(!specified && index === 1 ? {quantity:null,quantitySource:null} : {}),
       productUnresolved:false,pbv2TreeVersionId:version.id})),
   });
-  expect(input.reviewedLineItemsJson.map(line=>line.artworkLinks.map(link=>link.fileId))).toEqual(files.map(file=>[file.id]));
+  expect(input.reviewedLineItemsJson.map(line=>line.artworkLinks.map(link=>link.fileId))).toEqual(files.slice(0,2).map(file=>[file.id]));
   const saved = await service.saveReviewDraft({...identity(),draft:input});
   expect(projectInboundReviewIssues(saved,parsed).filter(issue => issue.status === 'open').map(issue=>issue.field)).toEqual(['lineItems.0.quantity']);
-  if (specified) expect(saved.validationErrors).toEqual([expect.stringContaining('PDF review required')]);
+  if (specified) expect(saved.validationErrors).toEqual([]);
+  else expect(saved.validationErrors).toContainEqual(expect.stringContaining('quantity is required'));
   const api = app();
   const { registerPrepressQueueRoutes } = await import('../routes/prepress.routes');
   const auth = (req:any,_res:any,next:()=>void) => { req.user={id:user,role:'admin'}; req.organizationId=org; req.actorOrgRole='admin'; next(); };
@@ -342,6 +347,10 @@ bannerTest.each(['specified', 'pending'])('mounted banner review and Prepress (%
     console.info(result.stdout);
   } finally { listener.close(); }
   const [order] = await db.select().from(schema.orders).where(eq(schema.orders.organizationId,org));
+  if (mode === 'commercial') {
+    expect(order).toBeUndefined();
+    return;
+  }
   const items = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId,order.id)).orderBy(schema.orderLineItems.sortOrder);
   expect(items.map(line => [line.quantity,Number(line.width),Number(line.height)])).toEqual([[1,84,36],[9,48,24]]);
   expect(items[0].productionNotes).toBeFalsy();
@@ -353,11 +362,16 @@ bannerTest.each(['specified', 'pending'])('mounted banner review and Prepress (%
     });
   }
   expect(items[1].productionNotes).toContain(specified ? 'Pages 1–9, one copy each' : 'Production allocation pending');
+  expect(items[1].productionNotes).toContain('Artwork page review pending. Check all 9 pages of small.pdf');
+  expect(items[1].requiresPrepress).toBe(true);
   expect(items[1].workflowState).toBe('ready_for_prepress');
   const owners = await db.select().from(schema.productionJobs).where(eq(schema.productionJobs.lineItemId,items[1].id));
   expect(owners.filter(job => job.stationKey === 'prepress' && job.status === 'queued')).toHaveLength(1);
-  if (!specified) {
-    const session = await request(api).post('/api/prepress/session/start').send({lineItemId:items[1].id}).expect(200);
+  const session = await request(api).post('/api/prepress/session/start').send({lineItemId:items[1].id}).expect(200);
+  if (specified) {
+    const blocked = await request(api).post('/api/prepress/line-item/' + items[1].id + '/send-to-print').send({}).expect(400);
+    expect(blocked.body.error).toContain('final file is required');
+  } else {
     const blocked = await request(api).post('/api/prepress/session/' + session.body.data.id + '/complete').send({}).expect(409);
     expect(blocked.body.error).toMatch(/allocation|production quantity/i);
   }
