@@ -3,6 +3,7 @@ import { customLineTitle } from "@shared/lineItemTitle";
 import { useWorkspaceDom } from "@/contexts/WorkspaceContext";
 import { productionItemLink, prepressItemLink } from "@shared/productionItemLocation";
 import { LineCreateSubmitGuard } from "@/lib/lineCreateIntent";
+import { startOrderTrace, navigationStep } from "@/lib/orderNavigationTrace";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { WorkspaceLink as Link } from "@/contexts/WorkspaceContext";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -71,6 +72,7 @@ import { useOrgPreferences } from "@/hooks/useOrgPreferences";
 import {
   OrderLineItemApiError,
   orderDetailQueryKey,
+  retryLineEditorRead,
   useCorrectiveRemoveOrderLineItem,
   useCreateOrderLineItem,
   useDeleteOrderLineItem,
@@ -631,6 +633,28 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
   const [localProofWarningIds, setLocalProofWarningIds] = useState<string[]>([]);
   const [proofReturnTarget, setProofReturnTarget] = useState<ReturnUpstreamTarget | null>(null);
   const [proofReturnDestination, setProofReturnDestination] = useState<"proofing" | "design">("proofing");
+  const [refreshFailure, setRefreshFailure] = useState<string | null>(null);
+  const [retryingRead, setRetryingRead] = useState(false);
+  const retryRefresh = async () => {
+    if (retryingRead || !refreshFailure) return;
+    if (expandedItem && isDirty) savingDraft.current = expandedItem.id;
+    setRetryingRead(true);
+    navigationStep("retry-read");
+    try {
+      await retryLineEditorRead(queryClient, orderId, refreshFailure);
+      setRefreshFailure(current => current === refreshFailure ? null : current);
+      navigationStep("refreshed");
+    } catch {
+      navigationStep("refresh-failed");
+    } finally {
+      setRetryingRead(false);
+    }
+  };
+  const acknowledgeRefresh = (line: { id: string; refreshFailed?: boolean }) => {
+    setRefreshFailure(line.refreshFailed ? line.id : null);
+    navigationStep(line.refreshFailed ? "refresh-failed" : "refreshed");
+    if (line.refreshFailed) toast({ title: "Changes saved. Refresh failed." });
+  };
   const [routingSaveError, setRoutingSaveError] = useState<{ lineItemId: string; message: string } | null>(null);
   const [productionReturnTargets, setProductionReturnTargets] = useState<Array<{ lineItemId: string; jobId: string }> | null>(null);
   const [productionReturnDestination, setProductionReturnDestination] = useState<"prepress" | "proofing" | "design">("prepress");
@@ -1197,8 +1221,10 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     pendingPriceOverrideRef.current = pendingPriceOverrideById;
   }, [pendingPriceOverrideById]);
 
+  const pricingRevision = useRef<Record<string, number>>({});
   const markPricingDirtyByUser = useCallback((lineItemId: string | null | undefined, reason: string) => {
     if (!lineItemId) return;
+    pricingRevision.current[lineItemId] = (pricingRevision.current[lineItemId] ?? 0) + 1;
     const isCommercialPriceOverride = reason.startsWith("price_override");
     if (isCommercialPriceOverride) {
       commercialPriceOverrideDirtyRef.current = {
@@ -1784,6 +1810,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     [expandedItemHydrationFingerprint, effectivePbv2Tree],
   );
 
+  const savingDraft = useRef<string | null>(null);
   // Initialize local editor state when expanded item changes
   useEffect(() => {
     if (!expandedItem) {
@@ -1793,6 +1820,9 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     const itemId = expandedItem.id;
     if (initializedExpandedLineItemRef.current === expandedItemHydrationFingerprint) return;
     initializedExpandedLineItemRef.current = expandedItemHydrationFingerprint;
+    // A save or retry may publish a new product fingerprint while the operator
+    // is typing. The save adopts its own submitted snapshot below.
+    if (savingDraft.current === itemId) return;
     if (typeof (expandedItem as any).updatedAt === "string") workflowEditVersionRef.current[itemId] = (expandedItem as any).updatedAt;
 
     setDraftProductId(String(expandedItem.productId || ""));
@@ -2202,6 +2232,12 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     pendingPriceOverrideById,
   ]);
 
+  // Limit hydration protection to a save/read cycle. Initial product and tree
+  // hydration must finish before comparing a new editor with its baseline.
+  useEffect(() => {
+    if (!expandedItem || savingDraft.current !== expandedItem.id || (!isDirty && !savingItemId)) savingDraft.current = null;
+  }, [isDirty, savingItemId, expandedItem?.id]);
+
   // Surface unsaved line item state to the parent order editor so it can guard
   // navigation and block Save Order until the open line item is saved.
   useEffect(() => {
@@ -2557,6 +2593,8 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       }
     }
 
+    savingDraft.current = itemId;
+    const submittedRevision = pricingRevision.current[itemId];
     setSavingItemId(itemId);
     setSavedItemId(null);
     setRoutingSaveError(null);
@@ -2614,7 +2652,9 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       const savedLineItem = Object.keys(changes).length
         ? await lineItemMutation.mutateAsync({ id: itemId, data: correctionPayload, editor: true })
         : expandedItem;
-      setPbv2SnapshotJson(getPbv2SnapshotFromLineItem(savedLineItem));
+      if (Object.keys(changes).length) acknowledgeRefresh(savedLineItem);
+      const pricingUnchanged = pricingRevision.current[itemId] === submittedRevision;
+      if (pricingUnchanged && !savedLineItem.refreshFailed) setPbv2SnapshotJson(getPbv2SnapshotFromLineItem(savedLineItem));
       if (typeof (savedLineItem as any)?.updatedAt === "string") workflowEditVersionRef.current[itemId] = (savedLineItem as any).updatedAt;
       if (savedForCommercialSave && requiresProofApprovalInput && shouldWarnAfterProofRequirementSave({
         previousRequiresProof: savedForCommercialSave.requiresProofApproval,
@@ -2629,16 +2669,18 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       // so the displayed preview matches the persisted price after save.
       const authoritativeTotal = Number((savedLineItem as any)?.totalPrice);
       const resolvedTotal = Number.isFinite(authoritativeTotal) ? authoritativeTotal : totalPrice;
-      setComputedTotal(resolvedTotal);
-      setComputedTotalQty(qtyNum);
-      setPendingPriceOverrideById((prev) => {
-        if (!prev[itemId]) return prev;
-        const next = { ...prev };
-        delete next[itemId];
-        return next;
-      });
-      onDraftLineItemPricingChange?.(itemId, null);
-      resetPricingDirtyByUser(itemId);
+      if (pricingUnchanged) {
+        setComputedTotal(resolvedTotal);
+        setComputedTotalQty(qtyNum);
+        setPendingPriceOverrideById((prev) => {
+          if (!prev[itemId] || prev[itemId] !== pendingPricing) return prev;
+          const next = { ...prev };
+          delete next[itemId];
+          return next;
+        });
+        onDraftLineItemPricingChange?.(itemId, null);
+        resetPricingDirtyByUser(itemId);
+      }
 
       if (designBriefChanged) {
         await saveDesignBrief.mutateAsync({
@@ -2676,7 +2718,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       // line item dirty flag (and the order navigation guard) clear immediately
       // — independent of when the post-save order refetch happens to land.
       setSavedSnapshotVersion((v) => v + 1);
-      onDirtyStateChange?.(false);
+      // The derived dirty state still includes later edits and other row titles.
       // A successful save supersedes any prior preview calculation error.
       setCalcError(null);
       setPreviewDiag(null);
@@ -2707,7 +2749,6 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       const isRoutingRejection = error instanceof OrderLineItemApiError &&
         Boolean(error.code?.startsWith("ROUTING_") || error.code?.startsWith("PRODUCTION_BYPASS_ROUTING_") || error.code?.startsWith("RETURN_TO_PREPRESS_"));
       if (isRoutingRejection) {
-        if (requiresPrepressInput && !savedForCommercialSave?.requiresPrepress) setRequiresPrepressInput(false);
         setRoutingSaveError({ lineItemId: itemId, message: error.message });
       } else {
         try {
@@ -2762,7 +2803,9 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
   // Button handler — fire-and-forget targeted save of the open line item.
   const handleSaveItem = () => {
     const lineItemId = expandedItem?.id;
+    const trace = startOrderTrace("line-save");
     void saveLineChanges(lineItemId).then((result) => {
+      trace(result.saved ? "settled" : "failed");
       if (lineItemId && !result.saved && result.error && result.error !== "Complete required product options before saving.") {
         setRoutingSaveError({ lineItemId, message: result.error });
       }
@@ -2771,6 +2814,8 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
 
   const saveCommercialPricing = async (item: OrderLineItem, pricing: PendingLineItemPriceOverride) => {
     const lineItemId = String(item.id);
+    savingDraft.current = lineItemId;
+    const submittedRevision = pricingRevision.current[lineItemId];
     setSavingItemId(lineItemId);
     try {
       const expectedUpdatedAt = workflowEditVersionRef.current[lineItemId] ?? item.updatedAt;
@@ -2787,7 +2832,9 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
           }),
         },
       });
+      acknowledgeRefresh(saved);
       if (saved?.updatedAt) workflowEditVersionRef.current[lineItemId] = saved.updatedAt;
+      if (pricingRevision.current[lineItemId] !== submittedRevision) return;
       if (expandedItem?.id === lineItemId) {
         setComputedTotal(Number(saved.totalPrice));
         setComputedTotalQty(saved.quantity);
@@ -2976,6 +3023,14 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       }}
     >
     <DetailLineItemsCard>
+      {refreshFailure && (
+        <div role="status" className="flex items-center gap-3 border-b bg-amber-50 px-4 py-2 text-sm text-amber-950">
+          <span>Changes saved. Refresh failed.</span>
+          <Button type="button" variant="outline" size="sm" disabled={retryingRead || !!savingItemId} onClick={retryRefresh}>
+            {retryingRead ? "Refreshing…" : "Retry refresh"}
+          </Button>
+        </div>
+      )}
       <DetailLineItemsHeader>
         <DetailLineItemsHeadingRow>
           <div className="min-w-0">

@@ -15,7 +15,7 @@ const orderPath = '/orders/'+orderId;
 const linePath = '/order-line-items/'+lineId;
 const ui = await startFixture(4199, '/e2e/local-workspace-tabs/app-fixture.tsx', async (req, res) => {
   const url = new URL(req.url, origin);
-  if (!((mode === 'upload-navigation' && url.pathname === '/orders') || url.pathname === orderPath || url.pathname.startsWith(orderPath + '/')
+  if (!((mode === 'upload-navigation' && ['/orders', '/orders/navigation-diagnostics'].includes(url.pathname)) || url.pathname === orderPath || url.pathname.startsWith(orderPath + '/')
     || url.pathname === linePath || /^\/(?:artwork|uploads|proofing)(?:\/|$)/.test(url.pathname))) {
     if (req.method !== 'GET' || !url.pathname.startsWith('/')) { res.writeHead(405).end(); return; }
     const envelope = data => ({success:true, data});
@@ -58,8 +58,8 @@ try {
   const showArtwork = async (page) => {
     const expand = page.getByRole('button', { name: 'Expand line item', exact: true });
     const collapse = page.getByRole('button', { name: 'Collapse line item', exact: true });
-    await expect(expand.or(collapse)).toBeVisible({ timeout: 30000 });
-    if (await expand.isVisible()) await expand.click();
+    await expect(expand.or(collapse).first()).toBeVisible({ timeout: 30000 });
+    if (!await collapse.isVisible()) await expand.first().click();
     const manager = page.getByRole('button', { name: 'Manage artwork', exact: true });
     if (await manager.isVisible()) await manager.click();
     await expect(page.getByTestId('line-item-artwork-dropzone')).toBeVisible();

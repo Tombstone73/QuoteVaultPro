@@ -40,6 +40,27 @@ test('a later authoritative mismatch is an error rather than a success', async (
   await act(async () => { await expect(mutate.mutateAsync(request)).rejects.toThrow('Proof approval'); });
   expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Success' }));
 });
+test('a versioned editor receipt survives a rejected read without a second write or a success toast', async () => {
+  const receipt = { ...line, orderId: 'order' };
+  (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => receipt })
+    .mockResolvedValueOnce({ ok: false, status: 503 });
+  await act(async () => {
+    await expect(mutate.mutateAsync({ ...request, editor: true })).resolves.toEqual({ ...receipt, refreshFailed: true });
+  });
+  expect((apiFetch as jest.Mock).mock.calls.map(([_, opts]) => opts.method ?? 'GET')).toEqual(['PATCH', 'GET']);
+  expect(toast).not.toHaveBeenCalled();
+});
+
+test.each([{ id: 'another' }, { orderId: 'elsewhere' }, { updatedAt: null }, { requiresProofApproval: false }])(
+  'an invalid editor receipt cannot mark a draft saved %j', async changed => {
+    (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => ({ ...line, orderId: 'order', ...changed }) });
+    if (!('requiresProofApproval' in changed)) (apiFetch as jest.Mock).mockRejectedValueOnce(new Error('offline'));
+    await act(async () => {
+      await expect(mutate.mutateAsync({ ...request, editor: true })).rejects.toThrow();
+    });
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Success' }));
+  });
+
 test('a failed readback preserves the unconfirmed result as an error', async () => {
   (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => line }).mockRejectedValueOnce(new Error('offline'));
   await act(async () => { await expect(mutate.mutateAsync(request)).rejects.toMatchObject({ code: 'ROUTING_SAVE_UNCONFIRMED' }); });

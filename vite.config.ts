@@ -5,6 +5,7 @@ import runtimeErrorOverlay from "@replit/vite-plugin-runtime-error-modal";
 
 export default defineConfig({
   define: {
+    __PH_FRONTEND_SHA__: JSON.stringify(process.env.VERCEL_GIT_COMMIT_SHA ?? ""),
     __APP_IDLE_TIMEOUT_MS__: JSON.stringify(process.env.VITE_APP_IDLE_TIMEOUT_MS ?? ""),
   },
   plugins: [

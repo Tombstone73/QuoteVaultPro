@@ -47,7 +47,7 @@ export async function verifyUploadNavigation({ page, origin, orderPath, panelTab
     await showArtwork(page);
   };
   await page.goto(origin + '/orders', {waitUntil:'domcontentloaded', timeout:100000});
-  await expect(orderLink).toBeVisible({timeout:30000});
+  await expect(orderLink).toBeVisible({timeout:90000});
   const orders = await currentTab();
   await page.getByRole('button', {name:'New navigation tab', exact:true}).click();
   await expect(orders).toHaveAttribute('aria-selected', 'false');
@@ -75,6 +75,63 @@ export async function verifyUploadNavigation({ page, origin, orderPath, panelTab
   const names = [];
   const linkResponse = () => page.waitForResponse(r => r.request().method() === 'POST' && r.url() === origin + '/api' + orderPath + '/files');
   const note = page.getByPlaceholder('Internal production notes...', {exact:true});
+  const save = page.getByRole('button', {name:'Save Item', exact:true});
+  const retry = page.getByRole('button', {name:'Retry refresh', exact:true});
+  const detail = origin + '/api' + orderPath + '?view=line-editor';
+  let writes = 0, reads = 0;
+  page.on('request', request => {
+    if (request.url() === detail && request.method() === 'GET') reads++;
+    if (request.method() === 'PATCH' && request.url().includes('/api/order-line-items/')) writes++;
+  });
+  const savedNotes = async () => {
+    const response = await page.request.get(origin + '/api' + orderPath);
+    expect(response.ok()).toBe(true);
+    return (await response.json()).lineItems.map(line => line.specsJson?.lineItemNotes?.descLong);
+  };
+  const offline = route => route.fulfill({status:503, json:{message:'Simulated read failure'}});
+  await page.route(detail, offline, {times:2});
+  await note.fill('First submitted version');
+  await save.click();
+  await expect.poll(savedNotes).toContain('First submitted version');
+  console.log('Independent API confirmed first submission after failed refresh');
+  await expectClean();
+  await expect(page.getByText('Changes saved. Refresh failed.', {exact:true}).first()).toBeVisible();
+  await retry.click();
+  await expect.poll(() => reads).toBe(2);
+  await expect(retry).toBeEnabled();
+  await expectClean();
+  await retry.click();
+  await expect(page.getByRole('button', {name:/^(Retry refresh|Refreshing…)$/})).toHaveCount(0);
+  expect(reads).toBe(3);
+  expect(writes).toBe(1);
+  await expectClean();
+  await back.click();
+  await pathIs('/orders');
+  await reopen();
+  await expect(note).toHaveValue('First submitted version');
+
+  // No other dirty fields can mask a dropped navigation guard here.
+  let finishWrite;
+  const gate = new Promise(resolve => { finishWrite = resolve; });
+  const patch = '**/api/order-line-items/*?view=line-editor';
+  await page.route(patch, async route => { await gate; await route.continue(); }, {times:1});
+  const started = page.waitForRequest(patch);
+  const confirmed = page.waitForResponse(detail);
+  await note.fill('Next submission');
+  await save.click();
+  await started;
+  await note.fill('Newer unsaved notes');
+  finishWrite();
+  expect((await confirmed).ok()).toBe(true);
+  await expect(save).toBeEnabled();
+  await expect(note).toHaveValue('Newer unsaved notes');
+  await expect(orders).toHaveAttribute('title', /unsaved changes/i);
+  await back.click();
+  expect(dialogs.pop()).toMatch(/unsaved changes/i);
+  expect(await savedNotes()).toContain('Next submission');
+  await note.fill('Next submission');
+  await expectClean();
+
   for (const [name, bytes] of [['Banner.jpg', jpg], ['Poster.pdf', await pdf.save()]]) {
     // A secondary read can outlive both the durable link and the visible file.
     let release;
@@ -132,7 +189,11 @@ export async function verifyUploadNavigation({ page, origin, orderPath, panelTab
   await expect(upload).toBeEnabled();
   expect((await persistedFiles()).map(row => row.fileName).sort()).toEqual(names);
   await expect(note).toHaveValue('Keep this independent order edit');
-  expect((await dropArtwork(page, 'Retry.jpg', jpg, linkResponse())).status()).toBe(200);
+  const choosing = page.waitForEvent('filechooser');
+  await upload.click();
+  const linked = linkResponse();
+  await (await choosing).setFiles({ name: 'Retry.jpg', mimeType: 'image/jpeg', buffer: jpg });
+  expect((await linked).status()).toBe(200);
   names.push('Retry.jpg');
   await expect(page.getByTestId('line-item-artwork-count')).toHaveText('3');
   await expect(upload).toBeEnabled();
@@ -147,4 +208,77 @@ export async function verifyUploadNavigation({ page, origin, orderPath, panelTab
   expect(dialogs).toEqual(['You have unsaved changes. Leave without saving?']);
   await expect(note).toHaveValue('Keep this independent order edit');
   expect((await persistedFiles()).map(row => row.fileName).sort()).toEqual(names);
+
+  // The order guard must track edits newer than the submitted snapshot.
+  const po = page.getByText('PO #', {exact:true}).locator('..').locator('input');
+  await po.fill('Independent PO edit');
+  await page.getByRole('button', {name:/Edit line name:/}).last().click();
+  const title = page.getByLabel('Line item name', {exact:true});
+  await title.fill('Second unsaved line');
+  await title.press('Enter');
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route(detail, async route => { await held; await offline(route); }, {times:1});
+  const reading = page.waitForRequest(detail);
+  await note.fill('Submitted during delay');
+  await save.click();
+  await reading;
+  await note.fill('Keep my newer draft');
+  release();
+  await expect(retry).toBeEnabled();
+  const countBeforeRetry = writes;
+  await retry.click();
+  await expect(page.getByRole('button', {name:/^(Retry refresh|Refreshing…)$/})).toHaveCount(0);
+  expect(writes).toBe(countBeforeRetry);
+  await expect(note).toHaveValue('Keep my newer draft');
+  await expect(po).toHaveValue('Independent PO edit');
+  await expect(page.getByRole('button', {name:/Edit line name: Second unsaved line/})).toBeVisible();
+  await expect(save).toBeEnabled();
+  await expect(orders).toHaveAttribute('title', /unsaved changes/i);
+  await back.click();
+  expect(dialogs).toHaveLength(2);
+  expect(await savedNotes()).toContain('Submitted during delay');
+
+  await page.route(patch, route => route.fulfill({status:409, json:{message:'Rejected synthetic write'}}), {times:1});
+  await save.click();
+  await expect(page.getByText(/Rejected synthetic write/).first()).toBeVisible();
+  await expect(note).toHaveValue('Keep my newer draft');
+  await expect(save).toBeEnabled();
+  expect(await savedNotes()).toContain('Submitted during delay');
+  await back.click();
+  expect(dialogs).toHaveLength(3);
+
+  // Capture an intercepted click, followed by a real switch. Neither the
+  // overlay's text nor a workspace title may appear in diagnostic records.
+  const box = await quotes.boundingBox();
+  await page.evaluate(({x,y,width,height}) => {
+    const cover = document.createElement('div');
+    cover.id = 'test-cover';
+    cover.textContent = 'Synthetic private text';
+    cover.style.cssText = 'position:fixed;z-index:2147483647;left:'+x+'px;top:'+y+'px;width:'+width+'px;height:'+height+'px';
+    document.body.appendChild(cover);
+  }, box);
+  await page.mouse.click(box.x+5,box.y+5);
+  await pathIs(orderPath);
+  await page.locator('#test-cover').evaluate(el=>el.remove());
+  const delivered = page.waitForResponse(r => r.url().endsWith('/api/orders/navigation-diagnostics') &&
+    r.request().postDataJSON().events.some(e => e.phase === 'route' && e.path === '/quotes'), {timeout:10000});
+  await quotes.press('Enter');
+  await pathIs('/quotes');
+  expect((await delivered).status()).toBe(204);
+  const context = page.context();
+  await page.close();
+  const traces = (await context.storageState()).origins.find(o => o.origin === origin).localStorage
+    .find(item => item.name.startsWith('ph.order-navigation.v1:'));
+  const batches = JSON.parse(traces.value);
+  expect(batches.length).toBeLessThanOrEqual(5);
+  expect(batches.map(batch => batch.operation)).toEqual(expect.arrayContaining(['artwork-drop', 'artwork-picker']));
+  const last = batches[0];
+  expect(last.operation).toBe('line-save');
+  expect(last.events.map(e=>e.phase)).toEqual(expect.arrayContaining(['failed','blocked','pointer','keyboard','tab-handler','navigate','route']));
+  expect(last.events.some(e=>e.phase==='pointer' && e.control==='other' && e.targetTab===1)).toBe(true);
+  expect(last.events.some(e=>e.phase==='route' && e.selectedTab===1 && e.path==='/quotes')).toBe(true);
+  expect(traces.value).not.toMatch(/private text|unsaved line|Independent PO|newer draft|\.jpg|\.pdf|https?:|Bearer/i);
+  expect(traces.value).not.toContain(orderPath);
+  console.log('Verified versioned save, GET-only retry, guards and post-close trace', last.correlationId);
 }

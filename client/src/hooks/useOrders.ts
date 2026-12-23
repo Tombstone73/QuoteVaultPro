@@ -1,3 +1,5 @@
+import { mergeArtworkSideIntentIntoSpecs } from "@shared/artworkSideAssignment";
+import { navigationStep } from "@/lib/orderNavigationTrace";
 import type { OrderDeadlineState } from "@shared/orderDeadline";
 import type { OrderCreditHold } from "@shared/orderCreditHold";
 import { useRef } from "react";
@@ -1020,7 +1022,39 @@ export function useConvertQuoteToOrder(quoteId?: string | null) {
   });
 }
 
-async function readEditedOrder(queryClient: QueryClient, orderId: string, compact: boolean) {
+// A successful line PATCH is a durable, versioned receipt. A transport failure
+// on the following GET does not undo it. Never use this path for a mismatched
+// receipt, a contradictory Order read or a rejected write.
+function savedBeforeRefresh(queryClient: QueryClient, orderId: string, id: string, submitted: any, receipt: any) {
+  if (receipt?.id !== id || receipt.orderId !== orderId || !Number.isFinite(Date.parse(receipt.updatedAt)) ||
+      (submitted.expectedUpdatedAt && Date.parse(receipt.updatedAt) < Date.parse(submitted.expectedUpdatedAt)) ||
+      (submitted.quantity !== undefined && Number(receipt.quantity) !== Number(submitted.quantity))) {
+    throw new OrderLineItemApiError("Could not confirm the saved line. Refresh and review it.", "LINE_SAVE_UNCONFIRMED");
+  }
+  const key = orderDetailQueryKey(orderId);
+  queryClient.setQueryData<OrderWithRelations>(key, previous => {
+    if (!previous) return previous;
+    return { ...previous, lineItems: previous.lineItems.map(line => {
+      if (line.id !== id || (line.updatedAt && Date.parse(String(line.updatedAt)) > Date.parse(receipt.updatedAt))) return line;
+      // Compact receipts omit editor notes and the large PBV2 snapshot.
+      const specs = { ...(submitted.specsJson ?? line.specsJson) };
+      if (submitted.description !== undefined) specs.notes = submitted.description;
+      if (submitted.productionNotes !== undefined) specs.lineItemNotes = { ...specs.lineItemNotes, descLong: submitted.productionNotes };
+      return { ...line, ...receipt,
+        ...(submitted.description !== undefined && { description: submitted.description }),
+        specsJson: submitted.useSameArtworkBothSides === undefined ? specs : mergeArtworkSideIntentIntoSpecs(specs, submitted.useSameArtworkBothSides),
+        ...(line.productId !== receipt.productId || line.pbv2TreeVersionId !== receipt.pbv2TreeVersionId ? { pbv2SnapshotJson: null } : {}),
+      };
+    }) };
+  });
+  return { ...receipt, refreshFailed: true };
+}
+
+export function retryLineEditorRead(queryClient: QueryClient, orderId: string, lineId: string) {
+  return readEditedOrder(queryClient, orderId, true, lineId);
+}
+
+async function readEditedOrder(queryClient: QueryClient, orderId: string, compact: boolean, retryLineId?: string) {
   const key = orderDetailQueryKey(orderId);
   if (compact) await queryClient.cancelQueries({ queryKey: key, exact: true });
   const response = await apiFetch('/api/orders/' + orderId + (compact ? '?view=line-editor' : ''), { credentials: 'include', cache: 'no-store' });
@@ -1029,6 +1063,13 @@ async function readEditedOrder(queryClient: QueryClient, orderId: string, compac
   if (compact) {
     const previous = queryClient.getQueryData<OrderWithRelations>(key);
     const previousById = new Map(previous?.lineItems.map(line => [line.id, line]));
+    if (retryLineId) {
+      const line = order.lineItems.find(candidate => candidate.id === retryLineId);
+      if (order.id !== orderId || !line || order.lineItems.some(candidate => {
+        const cached = previousById.get(candidate.id);
+        return cached && Date.parse(String(candidate.updatedAt)) < Date.parse(String(cached.updatedAt));
+      })) throw new Error("Order refresh did not return the current saved version");
+    }
     order.lineItems = order.lineItems.map(line => {
       const cached = previousById.get(line.id);
       if (!cached?.pbv2SnapshotJson || !line.pbv2SnapshotJson || cached.productId !== line.productId) return line;
@@ -1100,10 +1141,13 @@ export function useUpdateOrderLineItem(
       const responseMismatch = failed(updatedLineItem);
       if (responseMismatch.length) throw new OrderLineItemApiError('Saved line did not confirm: ' + responseMismatch.map(field => labels[field]).join(', ') + '. Refresh and review the line.', 'ROUTING_SAVE_UNCONFIRMED');
       if (productMismatch(updatedLineItem)) throw new OrderLineItemApiError('Saved line did not confirm the selected product, quantity, or exact total. Review the line before retrying.', 'LINE_SAVE_UNCONFIRMED');
+      if (editor) navigationStep("written");
       let order: any;
       try {
+        if (editor) navigationStep("reading");
         order = await readEditedOrder(queryClient, orderId, editor);
       } catch {
+        if (editor) return savedBeforeRefresh(queryClient, orderId, id, payload, updatedLineItem);
         throw new OrderLineItemApiError('The line was saved but its Order readback could not be confirmed. Refresh before retrying.', 'ROUTING_SAVE_UNCONFIRMED');
       }
       const persisted = Array.isArray(order?.lineItems) ? order.lineItems.find((line: any) => String(line.id) === id) : undefined;
@@ -1125,7 +1169,7 @@ export function useUpdateOrderLineItem(
     onSuccess: (_updatedLineItem, { editor }) => {
       invalidateOrderOperationalQueries(queryClient, orderId, { detailAlreadyRefreshed: editor });
       
-      if (shouldToast) {
+      if (shouldToast && !_updatedLineItem.refreshFailed) {
         toast({
           title: "Success",
           description: "Line item updated successfully",
@@ -1177,18 +1221,20 @@ export function useUpdateOrderLineItemCommercialPricing(orderId: string) {
       if (!response.ok) throw await parseOrderLineItemApiError(response, "Failed to correct line item pricing");
       const result = await response.json();
       if (!editor) return result;
+      navigationStep("written");
       try {
+        navigationStep("reading");
         const order = await readEditedOrder(queryClient, orderId, true);
         const line = order.lineItems.find(item => item.id === id);
         if (line) return line;
       } catch {
-        // The operation committed before the optional browser projection.
+        return savedBeforeRefresh(queryClient, orderId, id, data, result);
       }
       throw new OrderLineItemApiError("The price was saved but readback could not be confirmed. Refresh before retrying.", "LINE_SAVE_UNCONFIRMED");
     },
     onSuccess: (_result, { editor }) => {
       invalidateOrderOperationalQueries(queryClient, orderId, { detailAlreadyRefreshed: editor });
-      toast({ title: "Pricing corrected", description: "The Order and its live Invoice were recalculated." });
+      if (!_result.refreshFailed) toast({ title: "Pricing corrected", description: "The Order and its live Invoice were recalculated." });
     },
     onError: (error: Error) => {
       toast({ title: "Pricing correction failed", description: error.message, variant: "destructive" });
