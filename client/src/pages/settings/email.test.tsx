@@ -6,6 +6,9 @@ import { afterEach, beforeEach, describe, expect, jest, test } from "@jest/globa
 import EmailSettings from "./email";
 import { apiFetch, apiRequest } from "@/lib/queryClient";
 
+let mockStaffId = "staff-1";
+jest.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: mockStaffId } }) }));
+
 jest.mock("@/components/admin-settings", () => ({
   EmailSettingsTab: () => <section>Outbound Gmail Settings</section>,
 }));
@@ -977,6 +980,39 @@ describe("EmailSettings inbound mailbox settings", () => {
 });
 
 describe("EmailSettings inbound ignore rule management", () => {
+  test("sorts the matching set numerically and isolates saved preferences by staff and organization", async () => {
+    const show = async (user: string, organizationId: string) => {
+      await act(async () => root.render(null));
+      mockStaffId = user;
+      await renderEmailSettings([], [
+        ignoreRule({ id: "a", organizationId, ruleValue: "a@example.com", matchCount: 12 }),
+        ignoreRule({ id: "b", organizationId, ruleValue: "b@example.com", matchCount: 2 }),
+        ignoreRule({ id: "c", organizationId, ruleValue: "c@shop.test", matchCount: 1 }),
+      ]);
+      await waitForText("a@example.com");
+    };
+    const first = () => container.querySelector("table[aria-label='Inbound ignore rules'] tbody tr")?.textContent;
+    const click = async (label: string) => {
+      const button = Array.from(container.querySelectorAll("button")).find(b => b.textContent?.trim() === label)!;
+      await act(async () => button.click());
+    };
+    await show("staff-1", "org_1");
+    await click("Usage");
+    expect(first()).toContain("c@shop.test");
+    const search = container.querySelector("input[aria-label='Search inbound ignore rules']") as HTMLInputElement;
+    await setValue(search, "example.com");
+    expect(first()).toContain("b@example.com");
+    await setValue(search, "");
+    await show("staff-2", "org_1");
+    await waitForCondition(() => !!first()?.includes("a@example.com"), "another staff member's default");
+    await show("staff-1", "org_2");
+    await waitForCondition(() => !!first()?.includes("a@example.com"), "another organization's default");
+    await show("staff-1", "org_1");
+    await waitForCondition(() => !!first()?.includes("c@shop.test"), "restored preference");
+    await click("Reset sort");
+    expect(first()).toContain("a@example.com");
+  });
+
   test("checks active, disabled and text-only results against sender exceptions", async () => {
     const sender = "case@shop.example";
     await renderEmailSettings([], [

@@ -29,7 +29,7 @@ try {
   await page.addInitScript(() => { window.__nativeInboundFixture = true; });
   await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   await page.routeWebSocket(/.*/, socket => socket.close());
-  const settings = process.argv[5] === 'rules';
+  const settings = ['rules', 'domain-recovery'].includes(process.argv[5]);
   await page.goto(settings ? origin + '/settings/email' : `${origin}/inbound-orders?recordId=${parentId}`, { waitUntil: 'domcontentloaded', timeout: 60_000 });
   const queue = page.getByTestId('clean-inbound-queue');
   const sourceDocs = page.getByTestId('clean-source-documents');
@@ -43,7 +43,16 @@ try {
     if (await imports.getAttribute('aria-expanded') === 'false') await imports.click();
   }
 
-  if (settings) {
+  async function searchGmail() {
+    await openStatus();
+    await button('Find email in Gmail').click();
+    await page.getByLabel('From date (UTC)').fill('2026-12-01');
+    await page.getByLabel('Through date (UTC)').fill('2026-12-30');
+    await button('Search Gmail').click();
+  }
+  const messageRow = title => page.locator('p.font-medium').filter({ hasText: title }).locator('../..');
+
+  if (process.argv[5] === 'rules') {
     const viewRules = button('View and search all ignore rules');
     await expect(viewRules).toBeVisible({ timeout: 45000 });
     await expect(viewRules.locator('..')).toContainText('244');
@@ -57,7 +66,55 @@ try {
     await expect(rows).toHaveCount(246);
     await expect(rows.last()).toContainText('zzz@gmail.com');
     await expect(rows.last()).toContainText('Disabled');
-    for (const domain of ['gmail.com', '@GMAIL.COM']) {
+    const sortBy = async (column, direction) => {
+      const header = table.getByRole('columnheader', { name: column, exact: true });
+      await header.getByRole('button').click();
+      await expect(header).toHaveAttribute('aria-sort', direction);
+    };
+    const size = page.getByLabel('Ignore rules per page');
+    await size.selectOption('50');
+    await expect(rows).toHaveCount(50);
+    await sortBy('Usage', 'ascending');
+    await sortBy('Usage', 'descending');
+    await expect(rows.first()).toContainText('12 matches');
+    await expect(rows.nth(1)).toContainText('2 matches');
+    await button('Next').click();
+    await expect(page.getByText('Page 2 of 5')).toBeVisible();
+    await sortBy('Notes', 'ascending');
+    await sortBy('Notes', 'descending');
+    await expect(rows.first()).toContainText('Mention of');
+    await sortBy('Type', 'ascending');
+    await sortBy('Type', 'descending');
+    await expect(rows.first()).toContainText('Sender email');
+    await sortBy('Enabled', 'descending');
+    await sortBy('Enabled', 'ascending');
+    await expect(rows.first()).toContainText('Disabled');
+    await sortBy('Matches', 'ascending');
+    await sortBy('Matches', 'descending');
+    await expect(rows.first()).toContainText('zzz@gmail.com');
+    await sortBy('Matches', 'ascending');
+    await page.reload();
+    await viewRules.click();
+    await expect(table.getByRole('columnheader', {name:'Matches'})).toHaveAttribute('aria-sort','ascending');
+    await expect(rows).toHaveCount(246);
+    const values = () => rows.locator('td:nth-child(3) > div:first-child').allTextContents();
+    const initial = await values();
+    expect(initial).toEqual([...initial].sort((a,b) => a.localeCompare(b, 'en')));
+    const toggle = row('gmail.com').getByRole('switch');
+    for (const checked of ['false', 'true']) {
+      await toggle.click();
+      await expect(toggle).toHaveAttribute('aria-checked', checked);
+      expect(await values()).toEqual(initial);
+    }
+    await button('Reset sort').click();
+    await expect(button('Reset sort')).toBeDisabled();
+    await page.reload();
+    await viewRules.click();
+    await expect(button('Reset sort')).toBeDisabled();
+    await expect(rows.nth(241)).toContainText('Broad fixture block');
+    await expect(rows.last()).toContainText('zzz@gmail.com');
+    await expect(rows.nth(244)).toContainText('disabled.invalid');
+    for (const domain of ['gmail.com', '@gmail.com', '@GMAIL.COM']) {
       await search.fill(domain);
       await expect(rows.first()).toContainText('Active domain rule');
       await expect(row('gmail.com')).toBeInViewport();
@@ -87,18 +144,49 @@ try {
     await expect(search).toHaveValue('');
     await expect(rows).toHaveCount(246);
     expect(errors).toEqual([]);
-    console.log('Verified 246 ignore rules, Diagnostics focus, scope previews, exact and domain matches, disabled and text results.');
+    console.log('Verified 246 rules, all five header sorts, pagination, stable toggles, reload, reset, Diagnostics, three searches and scope previews.');
+  } else if (process.argv[5] === 'domain-recovery') {
+    const viewRules = button('View and search all ignore rules');
+    await viewRules.click({ timeout: 45000 });
+    const search = page.getByRole('searchbox', { name: 'Search inbound ignore rules' });
+    await search.fill('avridgnal@gmail.com');
+    const domain = page.getByRole('table', { name: 'Inbound ignore rules' }).getByRole('row').filter({ hasText: 'gmail.com' });
+    await expect(domain).toContainText('Applies to sender');
+    await domain.getByRole('switch').click();
+    await expect(domain).toContainText('Disabled · Would match this sender');
+    const confirmations = [];
+    page.on('dialog', async dialog => { confirmations.push(dialog.message()); await dialog.accept(); });
+    const titles = ['Fixture banner', 'Fixture canvas'];
+    for (const [index, title] of titles.entries()) {
+      await page.goto(origin + '/inbound-orders?recordId=' + parentId);
+      await searchGmail();
+      const row = messageRow(title);
+      await expect(row).toContainText('Original reason not recorded.');
+      await expect(row).toContainText('No ignore rule matches today.');
+      await expect(button('Always allow this sender')).toHaveCount(0);
+      if (index === 0) await expect(button('Import this message anyway')).toHaveCount(2);
+      else await expect(messageRow(titles[0]).getByRole('button', { name: 'Open inbound request' })).toBeVisible();
+      const imported = responseFor('POST', '/mailbox-lookup/override');
+      await row.getByRole('button', { name: 'Import this message anyway' }).click();
+      const response = await imported;
+      expect(response.ok()).toBe(true);
+      expect(confirmations[index]).toContain(title);
+      expect(confirmations[index]).toContain('no current ignore rule');
+      const record = (await response.json()).data.request.id;
+      await expect(page).toHaveURL(`${origin}/inbound-orders?recordId=${record}&queue=active`);
+    }
+    await page.reload();
+    await searchGmail();
+    await expect(button('Open inbound request')).toHaveCount(2);
+    await expect(button('Import this message anyway')).toHaveCount(0);
+    expect(confirmations).toHaveLength(2);
+    expect(errors).toEqual([]);
+    console.log('Verified disabling only the broad rule and recovering each historical original independently without an exception.');
   } else if (process.argv[5] === 'policy') {
     await expect(page.getByRole('button', { name: /Inbox status/ })).toBeVisible({ timeout: 45_000 });
-    async function search() {
-      await openStatus();
-      await button('Find email in Gmail').click();
-      await page.getByLabel('From date (UTC)').fill('2026-12-01');
-      await page.getByLabel('Through date (UTC)').fill('2026-12-30');
-      await button('Search Gmail').click();
-    }
+    const search = searchGmail;
+    const row = messageRow;
     await search();
-    const row = title => page.locator('p.font-medium').filter({ hasText: title }).locator('../..');
     const original = row('Synthetic original');
     await expect(original.getByText('Original reason not recorded.')).toBeVisible();
     await expect(original.getByText(/Matches today · Ignored domain “gmail.com”/)).toBeVisible();

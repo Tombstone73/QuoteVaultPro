@@ -13,13 +13,15 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@/hooks/useAuth";
+import { compareIgnoreRules, ignoreSortColumns, useIgnoreRuleSort } from "./ignoreRuleSort";
 import { InboundSenderException } from "@/components/inbound/InboundSenderException";
 import { ignoreSenderScope, matchInboundEmailIgnoreRule, normalizeInboundEmailIgnoreRuleValue, redactIgnoreRuleValue } from "@shared/inboundEmailIgnoreRules";
 import { senderConflict } from "@shared/inboundSenderException";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { Skeleton } from "@/components/ui/skeleton";
-import { AlertTriangle, ChevronDown, ChevronRight, Edit, Mail, FileText, Plus, Inbox, PauseCircle, RefreshCw, Search, Trash2, Star } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, AlertTriangle, ChevronDown, ChevronRight, Edit, Mail, FileText, Plus, Inbox, PauseCircle, RefreshCw, Search, Trash2, Star } from "lucide-react";
 import { useState, useEffect, useRef, type FormEvent, type ReactNode, type SyntheticEvent } from "react";
 import { emailTemplateVariables, renderEmailSubject, renderEmailTemplate, sampleEmailTemplateValues, unknownEmailTemplateVariables, type EmailTemplateType } from "@shared/emailTemplateVariables";
 import {
@@ -636,6 +638,10 @@ function InboundEmailIgnoreRulesCard({ searchRequest }: { searchRequest: number 
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [ruleSearch, setRuleSearch] = useState("");
   const rules = rulesQuery.data?.rules ?? [];
+  const { user } = useAuth();
+  const { sort, changeSort } = useIgnoreRuleSort(user?.id, rules[0]?.organizationId);
+  const [pageSize, setPageSize] = useState(0);
+  const [page, setPage] = useState(1);
   const search = ruleSearch.trim().toLowerCase();
   const senderEmail = /^[^@\s]+@[^@\s]+$/.test(search) ? search : null;
   const senderDomain = /^@?[^@\s]+$/.test(search) ? search.replace(/^@/, "") : null;
@@ -650,7 +656,10 @@ function InboundEmailIgnoreRulesCard({ searchRequest }: { searchRequest: number 
       : domainForAddress && !trusts.data ? "Domain matches · exception status unknown"
       : senderEmail ? "Applies to sender" : "Active domain rule";
     return [{ rule, status, direct }];
-  }).sort((a, b) => Number(b.direct) - Number(a.direct));
+  }).sort((a, b) => compareIgnoreRules(sort, a, b));
+  const pages = pageSize ? Math.max(1, Math.ceil(filteredRules.length / pageSize)) : 1;
+  const currentPage = Math.min(page, pages);
+  const visibleRules = pageSize ? filteredRules.slice((currentPage - 1) * pageSize, currentPage * pageSize) : filteredRules;
   const isMutating = createRule.isPending || updateRule.isPending || deleteRule.isPending;
   const editingRule = rules.find((rule) => rule.id === editingRuleId) ?? null;
   const normalizedValue = normalizeInboundEmailIgnoreRuleValue(ruleType, ruleValue);
@@ -665,7 +674,9 @@ function InboundEmailIgnoreRulesCard({ searchRequest }: { searchRequest: number 
   }, [searchRequest]);
   useEffect(() => {
     if (results.current) results.current.scrollTop = 0;
-  }, [ruleSearch, searchRequest]);
+  }, [ruleSearch, searchRequest, sort, currentPage, pageSize]);
+
+  useEffect(() => setPage(1), [ruleSearch, searchRequest, sort, pageSize]);
 
   const resetForm = () => {
     setRuleType("sender_email_exact");
@@ -834,10 +845,30 @@ function InboundEmailIgnoreRulesCard({ searchRequest }: { searchRequest: number 
               aria-label="Search inbound ignore rules"
             />
           </label>
-          {rulesQuery.data && <p role="status" className="text-sm text-muted-foreground">
-            {filteredRules.length} of {rules.length} rules · Includes disabled rules.
-            {senderEmail && " Sender and domain matches appear first. Subject rules require a subject."}
-          </p>}
+          {rulesQuery.data && <div className="flex flex-wrap items-center gap-3 text-sm">
+            <p role="status" className="mr-auto text-muted-foreground">
+              {filteredRules.length} of {rules.length} rules · Includes disabled rules.
+              {senderEmail && !sort && " Sender and domain matches appear first."}
+              {senderEmail && " Subject rules require a subject."}
+            </p>
+            <Button type="button" size="sm" variant="ghost" disabled={!sort} onClick={() => changeSort(null)}>
+              Reset sort
+            </Button>
+            <label>Rows
+              <select className="ml-2 rounded border bg-background p-1" aria-label="Ignore rules per page"
+                value={pageSize} onChange={event => setPageSize(Number(event.target.value))}>
+                <option value={0}>All</option>
+                <option value={50}>50</option>
+                <option value={100}>100</option>
+              </select>
+            </label>
+            {pages > 1 && <>
+              <Button type="button" variant="outline" size="sm" disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}>Previous</Button>
+              <span>Page {currentPage} of {pages}</span>
+              <Button type="button" variant="outline" size="sm" disabled={currentPage === pages} onClick={() => setPage(currentPage + 1)}>Next</Button>
+            </>}
+          </div>}
+          {!sort && <p className="text-xs text-muted-foreground">Default order · Enabled first, then Type and Matches A–Z</p>}
         </div>
 
         {rulesQuery.isLoading ? (
@@ -859,16 +890,23 @@ function InboundEmailIgnoreRulesCard({ searchRequest }: { searchRequest: number 
             <table aria-label="Inbound ignore rules" className="w-full min-w-[760px] text-sm">
               <thead className="sticky top-0 z-10 bg-muted text-left text-xs uppercase tracking-wide text-muted-foreground">
                 <tr>
-                  <th className="px-4 py-3 font-medium">Enabled</th>
-                  <th className="px-4 py-3 font-medium">Type</th>
-                  <th className="px-4 py-3 font-medium">Value</th>
-                  <th className="px-4 py-3 font-medium">Usage</th>
-                  <th className="px-4 py-3 font-medium">Notes</th>
+                  {ignoreSortColumns.map(column => {
+                    const direction = sort?.column === column ? sort.direction : undefined;
+                    const Icon = direction === "ascending" ? ArrowUp : direction === "descending" ? ArrowDown : ArrowUpDown;
+                    return (
+                      <th key={column} scope="col" aria-sort={direction} className="px-4 font-medium">
+                        <button type="button" className="flex items-center gap-1 py-3 uppercase hover:text-foreground"
+                          onClick={() => changeSort(column)}>
+                          {column}<Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </th>
+                    );
+                  })}
                   <th className="px-4 py-3 text-right font-medium">Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {filteredRules.map(({ rule, direct, status }) => (
+                {visibleRules.map(({ rule, direct, status }) => (
                   <tr key={rule.id} className="border-t border-border align-top">
                     <td className="px-4 py-3">
                       <Switch
