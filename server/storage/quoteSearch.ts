@@ -21,9 +21,10 @@ export function quoteListConditions(actor: QuoteListActor, source?: string) {
 
 /** SQL counterpart of getEffectiveWorkflowState, used before counting and paging. */
 export function quoteListWorkflow(organizationId: string) {
-    const converted = sql<boolean>`(${quotes.convertedToOrderId} is not null OR (${quotes.conversionManifest} is null AND exists (
+    // Line selections link an order immediately. The final pointer waits for all eligible lines.
+    const converted = sql<boolean>`(${quotes.convertedToOrderId} is not null OR exists (
         select 1 from ${orders} where ${orders.quoteId} = ${quotes.id} and ${orders.organizationId} = ${organizationId}
-    )))`;
+    ))`;
     const state = sql<string>`case when ${converted} then 'converted'
         when ${quotes.status} = 'pending' and ${quotes.validUntil} < now() then 'expired'
         when ${quotes.status} = 'pending' then 'sent'

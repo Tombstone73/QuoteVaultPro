@@ -20,7 +20,7 @@ const preview = (id: string) => request(app).get(base(id) + "/conversion-preview
 const convert = (id: string, selectedLineIds?: string[], userId = actor, expectedSourceFingerprint?: string) => request(app)
   .post(base(id) + "/convert-to-order").set("x-fixture-actor", userId).send({ selectedLineIds, expectedSourceFingerprint });
 
-async function createQuote(amounts: number[] = [20, 30, 50], options: { discount?: number; shipping?: number; tax?: number; bundle?: boolean } = {}) {
+async function createQuote(amounts: number[] = [20, 30, 50], options: { status?: "draft" | "active"; discount?: number; shipping?: number; tax?: number; bundle?: boolean } = {}) {
   const lineItems = amounts.map((linePrice, index) => ({
     productId: product, productName: "Fixture product", description: `Panel ${index + 1}`, productType: "wide_roll",
     width: 24, height: index === 1 ? 36 : 48, quantity: index + 1,
@@ -30,7 +30,7 @@ async function createQuote(amounts: number[] = [20, 30, 50], options: { discount
   }));
   const subtotal = amounts.reduce((sum, amount) => sum + amount, 0) - (options.bundle ? amounts[1] : 0);
   const created = await quoteRepo.createQuote(org, { userId: actor, customerId: buyer, customerName: "Fixture buyer",
-    source: "internal", status: "active",
+    source: "internal", status: options.status ?? "active",
     discountAmount: options.discount ?? 0, taxRate: options.tax ? .07 : 0, taxAmount: options.tax ?? 0,
     taxableSubtotal: subtotal - (options.discount ?? 0), shippingCents: options.shipping ?? 0, lineItems });
   const saved = (await quoteRepo.getQuoteById(org, created.id))!;
@@ -66,18 +66,40 @@ beforeAll(async () => {
 });
 afterAll(async () => pool.end());
 
+test("the Quotes list and Converted tab count the first order without completing the other options", async () => {
+  const quote = await createQuote([20, 30, 50], { status: "draft" });
+  const ids = quote.lineItems.map(line => line.id);
+  const list = async (status?: string) => (await request(app).get("/api/quotes")
+    .query({ source: "internal", page: 1, pageSize: 25, search: String(quote.quoteNumber), status }).expect(200)).body;
+  expect((await list()).items[0]).toMatchObject({ id: quote.id, workflowState: "draft" });
+  expect((await list("converted")).totalCount).toBe(0);
+
+  await convert(quote.id, [ids[1]]).expect(201);
+  for (const status of [undefined, "converted"]) {
+    expect(await list(status)).toMatchObject({ totalCount: 1, items: [{
+      id: quote.id, workflowState: "converted", status: "draft", convertedToOrderId: null, lineItemsCount: 3,
+    }] });
+  }
+  expect((await preview(quote.id).expect(200)).body.lines.map((line: any) => line.state))
+    .toEqual(["eligible", "converted", "eligible"]);
+  expect((await quoteRepo.getQuoteById(org, quote.id))!.lineItems.map(line => line.id)).toEqual(ids);
+});
+
 test("selected orders preserve source quantities, prices and notes, and finish the quote exactly once", async () => {
   const quote = await createQuote();
   const ids = quote.lineItems.map(line => line.id);
   const initial = (await preview(quote.id).expect(200)).body;
   expect(initial.lines.map((line: any) => [line.id, line.number, line.state])).toEqual(ids.map((id, i) => [id, i + 1, "eligible"]));
   if (process.env.PH_QUOTE_CONVERSION_BROWSER === "1") {
+    const options = await createQuote([20, 30, 50], { status: "draft" });
+    const untouched = await createQuote([20], { status: "draft" });
     const server = app.listen(0, "127.0.0.1");
     try {
       await new Promise<void>((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("Missing disposable route server");
-      const child = spawn(process.execPath, ["e2e/local-workspace-page-width/verify-quote-line-conversion.mjs", String(address.port), quote.id, actor, org],
+      const child = spawn(process.execPath, ["e2e/local-workspace-page-width/verify-quote-line-conversion.mjs", String(address.port),
+        quote.id, actor, org, options.id, String(options.quoteNumber), String(untouched.quoteNumber)],
         { cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
       let log = "";
       child.stdout.on("data", chunk => { log += chunk; });

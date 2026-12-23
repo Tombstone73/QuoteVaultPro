@@ -1,14 +1,14 @@
 import { chromium, expect } from "@playwright/test";
 import { startFixture } from "./server.mjs";
 
-const [port, quoteId, userId, organizationId] = process.argv.slice(2);
+const [port, quoteId, userId, organizationId, optionsId, optionsNumber, untouchedNumber] = process.argv.slice(2);
 if (!/^\d+$/.test(port ?? "") || Number(port) < 1024 || Number(port) > 65535
-  || ![quoteId, userId, organizationId].every(value => /^[a-f0-9-]{36}$/i.test(value ?? ""))) {
+  || ![quoteId, userId, organizationId, optionsId].every(value => /^[a-f0-9-]{36}$/i.test(value ?? ""))) {
   throw new Error("Expected a disposable loopback quote conversion fixture");
 }
 const origin = "http://127.0.0.1:4218";
 const quotePath = "/quotes/" + quoteId;
-const fixture = await startFixture(origin, "/e2e/local-workspace-page-width/quote-line-conversion-fixture.tsx", [quotePath]);
+const fixture = await startFixture(origin, "/e2e/local-workspace-page-width/quote-line-conversion-fixture.tsx", [quotePath, "/quotes"]);
 let browser, page;
 try {
   browser = await chromium.launch({ channel: "chrome", headless: true,
@@ -26,7 +26,7 @@ try {
     if (url.pathname === "/api/me/orgs") {
       return route.fulfill({ json: { success: true, data: { orgs: [{ id: organizationId, role: "owner", name: "Fixture" }], lastActiveOrgId: organizationId } } });
     }
-    if (url.pathname.startsWith("/api/quotes/" + quoteId)) {
+    if (url.pathname === "/api/quotes" || [quoteId, optionsId].some(id => url.pathname.startsWith("/api/quotes/" + id))) {
       if (route.request().method() === "POST" && url.pathname.endsWith("/convert-to-order")) posts++;
       const response = await route.fetch({ url: "http://127.0.0.1:" + port + url.pathname + url.search });
       return route.fulfill({ response });
@@ -45,6 +45,45 @@ try {
     return response;
   };
 
+  await page.goto(origin + "/quotes", { waitUntil: "commit" });
+  const row = number => page.getByRole("row").filter({ has: page.getByText(number, { exact: true }) });
+  const options = row(optionsNumber);
+  const untouched = row(untouchedNumber);
+  const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
+  await expect(options.getByText("Draft", { exact: true })).toBeVisible({ timeout: 80000 });
+  await options.getByTitle("Convert to order").click();
+  await line(1).uncheck();
+  await line(3).uncheck();
+  await cancel.click();
+  expect(posts).toBe(0);
+  await expect(options.getByText("Draft", { exact: true })).toBeVisible();
+  await options.getByTitle("Convert to order").click();
+  await line(1).uncheck();
+  await line(3).uncheck();
+  await expect(dialog).toContainText("Selected subtotal $30.00");
+  const conversion = posted();
+  await create.click();
+  const selected = (await (await conversion).json()).data.order;
+  await expect(page).toHaveURL(new RegExp("/orders/" + selected.id));
+  await page.getByRole("link", { name: "Quotes" }).click();
+  const converted = options.getByText("Converted", { exact: true });
+  await expect(converted).toBeVisible();
+  await page.reload();
+  await expect(converted).toBeVisible();
+  await expect(untouched.getByText("Draft", { exact: true })).toBeVisible();
+  await expect(options.getByTitle("Edit quote")).toBeEnabled();
+  await page.getByRole("tab", { name: "Converted", exact: true }).click();
+  await expect(untouched).toHaveCount(0);
+  await expect(converted).toBeVisible();
+  await options.getByTitle("Convert to order").click();
+  await expect(line(1)).toBeChecked();
+  await expect(line(2)).toBeDisabled();
+  await expect(line(3)).toBeChecked();
+  await cancel.click();
+  expect(posts).toBe(1);
+  console.log("Quotes verified Cancel, one selected option, return, reload, untouched draft, Converted tab and remaining options.");
+
+  posts = 0;
   await quote();
   await open();
   await expect(dialog).toContainText("Selected subtotal $100.00", { timeout: 12000 });
