@@ -42,6 +42,53 @@ try {
     if (await imports.getAttribute('aria-expanded') === 'false') await imports.click();
   }
 
+  if (process.argv[5] === 'policy') {
+    await expect(page.getByRole('button', { name: /Inbox status/ })).toBeVisible({ timeout: 45_000 });
+    async function search() {
+      await openStatus();
+      await button('Find email in Gmail').click();
+      await page.getByLabel('From date (UTC)').fill('2026-12-01');
+      await page.getByLabel('Through date (UTC)').fill('2026-12-30');
+      await button('Search Gmail').click();
+    }
+    await search();
+    const row = title => page.locator('p.font-medium').filter({ hasText: title }).locator('../..');
+    const original = row('Synthetic original');
+    await expect(original.getByText('Original reason not recorded.')).toBeVisible();
+    await expect(original.getByText(/Matches today · Ignored domain “gmail.com”/)).toBeVisible();
+    await expect(original.getByText(/Trust conflict/)).toBeVisible();
+    await expect(row('Separate sibling').getByText(/Original exclusion · Ignored domain/)).toBeVisible();
+    const dialogs = [];
+    page.on('dialog', async dialog => { dialogs.push(dialog.message()); await dialog.accept(); });
+    const imported = responseFor('POST', '/mailbox-lookup/override');
+    await original.getByRole('button', { name: 'Import this message anyway' }).click();
+    const response = await imported;
+    expect(response.ok()).toBe(true);
+    expect(dialogs[0]).toMatch(/synthetic-buyer@gmail.com.*Synthetic original.*gmail.com/s);
+    const record = (await response.json()).data.request.id;
+    await expect(page).toHaveURL(`${origin}/inbound-orders?recordId=${record}&queue=active`);
+    await page.goto(origin + '/settings/email');
+    await expect(page.getByText(/Trust conflict · synthetic-buyer@gmail.com/)).toBeVisible({ timeout: 15000 });
+    await expect(button('Always allow this sender')).toBeVisible();
+    await page.goto(origin + '/inbound-orders?recordId=' + record);
+    await search();
+    await expect(original.getByRole('button', { name: 'Open inbound request' })).toBeVisible();
+    await expect(original.getByRole('button', { name: 'Import this message anyway' })).toHaveCount(0);
+    const allowed = responseFor('POST', '/sender-exception');
+    await row('Separate sibling').getByRole('button', { name: 'Always allow this sender' }).click();
+    expect((await allowed).ok()).toBe(true);
+    await expect(row('Separate sibling').getByText('No ignore rule matches today.')).toBeVisible();
+    await expect(row('Different sender').getByText(/Matches today · Ignored domain/)).toBeVisible();
+    const pulled = responseFor('POST', '/pull-latest');
+    await button('Pull Latest Emails').click();
+    expect((await pulled).ok()).toBe(true);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await search();
+    await expect(row('Next eligible email').getByText(/Email evidence imported/)).toBeVisible({ timeout: 15000 });
+    await expect(row('Different sender').getByText('Excluded by intake policy')).toBeVisible();
+    expect(errors).toEqual([]);
+    console.log('Verified policy recovery, historical diagnostics, settings conflict, sender exception and staff pull.');
+  } else {
   await expect(queue.getByText('Two entered POs', { exact: true })).toBeVisible({ timeout: 45_000 });
   await openStatus();
   await expect(page.getByText('Background import recovery is paused.', { exact: false })).toBeVisible();
@@ -85,6 +132,7 @@ try {
   await expect(queue.getByText('Missing order email', { exact: true })).toBeVisible();
   expect(errors).toEqual([]);
   console.log('Inbound recovery browser: paused processing, Completed filter reveal, reload, an individual reply with both order links, and page-two import.');
+  }
 } finally {
   await browser?.close();
   await ui.close();

@@ -10241,6 +10241,7 @@ export const inboundEmailIgnoreRules = pgTable("inbound_email_ignore_rules", {
 ]);
 
 export const inboundEmailTrustRules = pgTable("inbound_email_trust_rules", {
+  allowedDomainIgnoreId: varchar("allowed_domain_ignore_id").references(() => inboundEmailIgnoreRules.id, { onDelete: "set null" }),
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   organizationId: varchar("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
   enabled: boolean("enabled").notNull().default(true),
@@ -10524,7 +10525,9 @@ export const inboundEmailImportJobs = pgTable("inbound_email_import_jobs", {
   providerAccount: varchar("provider_account", { length: 320 }).notNull(),
   workKind: varchar("work_kind", { length: 16 }).$type<'message' | 'discovery'>().notNull().default('message'),
   discoveryJson: jsonb("discovery_json").$type<{ query: string; labelIds?: string[]; pageToken?: string; processed: number; limit: number; drainWindow?: boolean; scheduledThrough?: number;
-    staffPull?: { messageJobs:string[]; result?:import('./inboundEmailIngestion').InboundEmailPullResult }; messageOutcome?: 'created'|'ignored'|'skippedDuplicates' }>(),
+    staffPull?: { messageJobs:string[]; result?:import('./inboundEmailIngestion').InboundEmailPullResult }; messageOutcome?: 'created'|'ignored'|'skippedDuplicates';
+    exclusion?: import('./inboundEmailImport').EmailExclusion;
+    recovery?: import('./inboundEmailImport').EmailRecovery }>(),
   providerMessageId: text("provider_message_id").notNull(),
   providerThreadId: text("provider_thread_id"),
   inboundRecordId: varchar("inbound_record_id").references(() => inboundOrderRecords.id, { onDelete: "set null" }),

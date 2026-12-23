@@ -1935,6 +1935,9 @@
     },
     {
       "idx":299,"version":"7","when":1799280000000,"tag":"0305_carton_studio_release","breakpoints":true
+    },
+    {
+      "idx":300,"version":"7","when":1799366400000,"tag":"0306_inbound_sender_exception","breakpoints":true
     }
   ]
 }

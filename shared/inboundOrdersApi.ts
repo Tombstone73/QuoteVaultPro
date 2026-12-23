@@ -974,6 +974,7 @@ export type InboundEmailTrustRuleListResponse = {
   success: true;
   data: {
     rules: InboundEmailTrustRuleDto[];
+    canManage?: boolean;
   };
 };
 

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { and, asc, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db';
-import { inboundEmailImportJobs as jobs, inboundEmailMailboxes as mailboxes, inboundOrderEvents, inboundOrderRecords as records, organizations, userOrganizations, users, type InboundEmailMailbox } from '@shared/schema';
+import type { EmailRecovery } from '@shared/inboundEmailImport';
+import { auditLogs, inboundEmailImportJobs as jobs, inboundEmailMailboxes as mailboxes, inboundOrderEvents, inboundOrderRecords as records, organizations, userOrganizations, users, type InboundEmailMailbox } from '@shared/schema';
 import { INBOUND_IMPORT_LEASE_MS, INBOUND_IMPORT_MAX_ATTEMPTS, type InboundEmailImportView, type InboundImportLinkedRequest } from '@shared/inboundEmailImport';
 import { resolveInboundEmailIntakeSettingsFromPreferences } from '@shared/inboundEmailIntakeSettings';
 import { inboundEmailRetryDelayMs } from '@shared/inboundEmailProcessing';
@@ -163,12 +164,41 @@ export class InboundEmailImportRepository {
   async heartbeat(job: InboundImportJob) {
     return (await this.database.update(jobs).set({ claimExpiresAt: sql`now() + ${INBOUND_IMPORT_LEASE_MS} * interval '1 millisecond'`, updatedAt: new Date() }).where(this.owned(job)).returning({ id: jobs.id })).length > 0;
   }
+  async authorizeRecovery(job: InboundImportJob, recovery: EmailRecovery) {
+    return this.database.transaction(async tx => {
+      const [updated] = await tx.update(jobs).set({
+        status: 'waiting', actorUserId: recovery.actorUserId, attempts: 0, nextAttemptAt: sql`now()`, updatedAt: new Date(),
+        discoveryJson: { ...job.discoveryJson!, recovery },
+      }).where(and(eq(jobs.id, job.id), eq(jobs.organizationId, job.organizationId), eq(jobs.mailboxId, job.mailboxId),
+        eq(jobs.providerAccount, job.providerAccount), eq(jobs.provider, 'gmail'), eq(jobs.workKind, 'message'),
+        eq(jobs.providerMessageId, recovery.messageId), eq(jobs.status, 'skipped'), isNull(jobs.inboundRecordId),
+        isNull(jobs.errorCode), sql`${jobs.discoveryJson} = ${JSON.stringify(job.discoveryJson)}::jsonb`)).returning();
+      if (updated) await this.auditRecovery(tx, updated, 'authorized');
+      return updated;
+    });
+  }
+
+  async auditRecovery(tx: Pick<typeof db, 'insert'>, job: InboundImportJob, result: string, recordId = job.inboundRecordId) {
+    const recovery = job.discoveryJson?.recovery;
+    if (!recovery) return;
+    await tx.insert(auditLogs).values({
+      organizationId: job.organizationId, userId: recovery.actorUserId, actionType: 'inbound_email_recovery',
+      entityType: 'inbound_email_import_job', entityId: job.id, description: 'Selected Gmail message recovery: ' + result,
+      oldValues: job.discoveryJson?.exclusion ?? { reason: 'Original reason not recorded' },
+      newValues: { mailboxId: job.mailboxId, messageId: job.providerMessageId, rule: recovery.rule, result, recordId, attempt: job.attempts },
+    });
+  }
+
   async fail(job: InboundImportJob, code: string, permanent = false, resetDiscovery = false) {
-    return this.database.update(jobs).set({ status: permanent || job.attempts >= INBOUND_IMPORT_MAX_ATTEMPTS ? 'failed' : 'retrying',
+    return this.database.transaction(async tx => {
+      const updated = await tx.update(jobs).set({ status: permanent || job.attempts >= INBOUND_IMPORT_MAX_ATTEMPTS ? 'failed' : 'retrying',
       ...(resetDiscovery && job.discoveryJson ? {discoveryJson:{...job.discoveryJson,pageToken:undefined,processed:0}} : {}),
       claimToken: null, claimExpiresAt: null, errorCode: code,
       message: permanent ? 'Provider access or message is unavailable. Resolve access/source availability, then retry.' : 'Import could not complete. Evidence and provider identity are retained; retry is bounded to three attempts.',
       nextAttemptAt: sql`now() + ${inboundEmailRetryDelayMs(job.attempts)} * interval '1 millisecond'`, updatedAt: new Date() }).where(this.owned(job)).returning();
+      if (updated[0]) await this.auditRecovery(tx, updated[0], updated[0].status);
+      return updated;
+    });
   }
   async reconcileDismissed(organizationId: string, jobId?: string) {
     return this.database.transaction(tx => reconcileDismissedImportJobs(tx, organizationId, undefined, jobId));

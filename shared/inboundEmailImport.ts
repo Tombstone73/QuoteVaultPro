@@ -40,7 +40,20 @@ export type InboundMailboxLookup = {
   through: string;
   pageToken?: string;
 };
+export type IgnoreSnapshot = Pick<import('./schema').InboundEmailIgnoreRule, 'id' | 'ruleType' | 'ruleValue'>;
+export type EmailExclusion = { processingOutcome: string; reason: string; rule?: IgnoreSnapshot };
+export type EmailRecovery = { actorUserId: string; messageId: string; fingerprint: string; rule: IgnoreSnapshot | null };
+export type SenderConflict = { sender: string; domain: string; trustId: string; ignoreId: string; allowed: boolean };
+export type MailboxPolicy = {
+  original: EmailExclusion | null;
+  current: IgnoreSnapshot | null;
+  conflict: SenderConflict | null;
+  canManage: boolean;
+  fingerprint: string | null;
+  restriction: string | null;
+};
+
 export type InboundMailboxLookupResult = {
-  messages: Array<InboundMailboxMessage & { job: InboundEmailImportView | null; request: InboundImportLinkedRequest | null }>;
+  messages: Array<InboundMailboxMessage & { policy?: MailboxPolicy; job: InboundEmailImportView | null; request: InboundImportLinkedRequest | null }>;
   nextPageToken: string | null;
 };

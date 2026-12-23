@@ -831,11 +831,14 @@ async function senderTrustFixture() {
 
 test('sender trust persists through the route while pending files remain a separate download obligation', async () => {
   const { sender, record, pending, appFor } = await senderTrustFixture();
+  // The fixture inserts files directly. Capture the same evidence revision as a completed import.
+  const evidence = await records.transaction((_tx, repo) => repo.lockForEvidenceHandling(org, record.id));
   const app = appFor();
   const before = await request(app).get(`/api/inbound-orders/${record.id}`);
   expect(before.status).toBe(200);
   expect(before.body.data.record).toMatchObject({ senderTrustStatus: 'untrusted', attachmentDownloadPolicy: 'pending_trust' });
   const fingerprint = before.body.data.record.normalizedPayloadJson.evidenceFingerprint;
+  expect(fingerprint).toBe(evidence.fingerprint);
   const trust = () => request(app).post(`/api/inbound-orders/${record.id}/trust-action`).send({ action: 'trust_sender' });
   // Atomic upsert remains idempotent even when two staff actions overlap.
   const responses = await Promise.all([trust(), trust()]);
@@ -1065,6 +1068,121 @@ test.each([
   expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId, org))).toHaveLength(0);
 }, 145000);
 
+async function mountRecovery(app: express.Express, removedId: string, parentId: string, mode = 'standard') {
+  const listener = app.listen(0, '127.0.0.1');
+  try {
+    await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
+    const address = listener.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback API.');
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(process.execPath, ['e2e/local-inbound-workflow/verify-email-recovery.mjs', String(address.port), removedId, parentId, mode], {
+        stdio: 'inherit', windowsHide: true, timeout: 115_000,
+      });
+      child.once('error', reject);
+      child.once('exit', code => code === 0 ? resolve() : reject(new Error(`Recovery browser test exited ${code}`)));
+    });
+  } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }
+}
+
+test('policy recovery isolates one original, preserves the exclusion and allows only future eligible mail', async () => {
+  await db.insert(schema.userOrganizations).values({organizationId:org,userId:user,role:'owner'});
+  const sender = 'synthetic-buyer@gmail.com';
+  const trust = await records.createEmailTrustRule({organizationId:org,ruleType:'sender_email_exact',ruleValue:sender,createdByUserId:user,enabled:true});
+  const ignore = await records.createEmailIgnoreRule({organizationId:org,ruleType:'sender_domain',ruleValue:'gmail.com',createdByUserId:user,enabled:true});
+  const baseline = { ...message, subject:'Fixture baseline' };
+  const original = { ...message, messageId:'original', threadId:'shared-thread', senderEmail:sender, subject:'Synthetic original', attachments:[attachment('original')] };
+  const sibling = { ...original, messageId:'other-skipped', subject:'Separate sibling', attachments:[attachment('private')] };
+  const other = { ...original, messageId:'different', threadId:'different', subject:'Different sender', senderEmail:'synthetic-other@gmail.com' };
+  const next = { ...original, messageId:'future', threadId:'next', subject:'Next eligible email', attachments:[] };
+  const excluded = [original, sibling, other];
+  const all = [baseline, ...excluded, next];
+  const ingestion = service(provider({
+    listRecentMessages: async (_mailbox, _limit, onPage) => {
+      await onPage?.([{messageId:next.messageId,threadId:next.threadId}]);
+      return [next];
+    },
+    getMessage: async (_mailbox, id) => all.find(item => item.messageId === id)!,
+    searchMessages: async () => ({ messages: [...excluded, next].map(item => ({messageId:item.messageId, threadId:item.threadId,
+      sender:item.senderEmail, subject:item.subject, receivedAt:item.receivedAt?.toISOString() ?? null})), nextPageToken:null }),
+    getThreadMessages: async (_mailbox, id) => all.filter(item => item.threadId === id),
+    downloadAttachment: async (_mailbox, _message, file) => ({buffer:Buffer.from(file.filename!),mimeType:'application/pdf',sizeBytes:file.filename!.length}),
+  }));
+  const seed = await ingestion.recoverMailboxMessage(org,user,mailbox.id,baseline.messageId);
+  for (const item of excluded) await ingestion.recoverMailboxMessage(org,user,mailbox.id,item.messageId);
+  const job = (await jobs()).find(row => row.providerMessageId === original.messageId)!;
+  expect(job).toMatchObject({status:'skipped',inboundRecordId:null,discoveryJson:{messageOutcome:'ignored',
+    exclusion:{processingOutcome:'ignored_rule',rule:{id:ignore.id,ruleType:'sender_domain',ruleValue:'gmail.com'}}}});
+  await db.update(schema.inboundEmailImportJobs).set({discoveryJson:{query:'',limit:0,processed:0,messageOutcome:'ignored'}})
+    .where(eq(schema.inboundEmailImportJobs.id,job.id));
+  const app = express();
+  app.use(express.json());
+  let role = 'member';
+  const authenticate:express.RequestHandler = (req,_res,next) => {
+    Object.assign(req,{organizationId:org,orgRole:role,user:{id:user,accountType:'INTERNAL_USER'}});next();
+  };
+  registerInboundOrderRoutes(app,{isAuthenticated:authenticate,tenantContext:authenticate,assertInternalUser:()=>true,
+    inboundOrdersRepository:records,inboundOrderService:new InboundOrderService(records),inboundEmailIngestionService:ingestion,inboundEmailImportRepository:imports});
+  const base = '/api/inbound-orders/email';
+  const lookup = base + '/mailbox-lookup';
+  const find = async () => (await request(app).get(lookup).query({mailboxId:mailbox.id,since:'2026-12-01',through:'2026-12-30'}).expect(200)).body.data.messages;
+  const [row] = await find();
+  expect(row.policy).toMatchObject({original:null,current:{id:ignore.id},canManage:false,conflict:{trustId:trust.id,allowed:false}});
+  const allow = () => request(app).post(base+'/sender-exception').send({...row.policy.conflict,allowed:true});
+  await allow().expect(403);
+  role = 'owner';
+  const input = {mailboxId:mailbox.id,messageId:original.messageId,jobId:job.id,fingerprint:row.policy.fingerprint};
+  const recover = () => request(app).post(lookup+'/override').send(input).expect(200);
+  await request(app).post(lookup+'/override').send({...input,fingerprint:'0'.repeat(64)}).expect(409);
+  if (process.env.INBOUND_RECOVERY_BROWSER === '1') {
+    await mountRecovery(app, 'policy', seed.request!.id, 'policy');
+  } else {
+    await Promise.all([recover(),recover()]);
+    expect((await find())[1].policy.current.id).toBe(ignore.id);
+    await allow().expect(200);
+    await request(app).post(base+'/pull-latest').send({limit:5}).expect(200);
+  }
+  const repeated = await recover();
+  const rows = await find();
+  expect(rows[0].request.id).toBe(repeated.body.data.request.id);
+  expect(rows[1]).toMatchObject({job:{status:'skipped'},request:null,policy:{original:{rule:{id:ignore.id}},current:null}});
+  expect(rows[2]).toMatchObject({job:{status:'skipped'},request:null,policy:{current:{id:ignore.id},conflict:null}});
+  expect((await jobs()).find(entry=>entry.providerMessageId===next.messageId)?.status).toBe('complete');
+  expect((await inbound()).filter(entry=>!entry.purchaseOrderEmailId)).toHaveLength(3);
+  const files = await records.listFiles(org,rows[0].request.id);
+  expect(files).toHaveLength(1);
+  expect(files[0]).toMatchObject({sourceFilename:'PO-original.pdf',fileRecordId:expect.any(String)});
+  const log = await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId,job.id));
+  expect(log).toHaveLength(2);
+  expect(log).toContainEqual(expect.objectContaining({userId:user,newValues:expect.objectContaining({result:'complete',messageId:'original',rule:expect.objectContaining({id:ignore.id})})}));
+  expect((await records.listEnabledEmailIgnoreRules(org)).map(rule=>rule.id)).toContain(ignore.id);
+  await ingestion.manuallyReprocessInboundEmailRecord({organizationId:org,actorUserId:user,inboundRecordId:rows[0].request.id,action:'backfill_attachments'});
+  expect(await records.listFiles(org,rows[0].request.id)).toHaveLength(1);
+  expect((await find())[1].request).toBeNull();
+  const selectedSibling = {mailboxId:mailbox.id,messageId:sibling.messageId,jobId:rows[1].job.id,fingerprint:rows[1].policy.fingerprint};
+  await Promise.all([1,2].map(() => request(app).post(lookup+'/override').send(selectedSibling).expect(200)));
+  expect((await find())[1].request.id).toBe(rows[0].request.id);
+  expect(await records.listFiles(org,rows[0].request.id)).toHaveLength(2);
+  expect((await inbound()).filter(entry=>!entry.purchaseOrderEmailId)).toHaveLength(3);
+  const subject = await records.createEmailIgnoreRule({organizationId:org,ruleType:'subject_contains',ruleValue:'unsubscribe',createdByUserId:user,enabled:true});
+  const protectedMessages = [
+    {...original,messageId:'subject',subject:'unsubscribe',threadId:null},
+    {...original,messageId:'internal',senderEmail:mailbox.emailAddress,threadId:null},
+    {...other,messageId:'still-blocked',threadId:null},
+  ];
+  all.push(...protectedMessages);
+  for (const item of protectedMessages) await ingestion.recoverMailboxMessage(org,user,mailbox.id,item.messageId);
+  const block = await records.createEmailIgnoreRule({organizationId:org,ruleType:'sender_email_exact',ruleValue:sender,createdByUserId:user,enabled:true});
+  all.push({...original,messageId:'exact-block',threadId:null});
+  await ingestion.recoverMailboxMessage(org,user,mailbox.id,'exact-block');
+  const decisions = new Map((await jobs()).map(entry=>[entry.providerMessageId,entry.discoveryJson?.exclusion]));
+  expect(decisions.get('subject')?.rule?.id).toBe(subject.id);
+  expect(decisions.get('internal')?.processingOutcome).toBe('internal_sender_skipped');
+  expect(decisions.get('still-blocked')?.rule?.id).toBe(ignore.id);
+  expect(decisions.get('exact-block')?.rule?.id).toBe(block.id);
+  await request(app).post(base+'/sender-exception').send({...row.policy.conflict,allowed:false}).expect(200);
+  expect((await records.listEnabledEmailTrustRules(org)).find(rule=>rule.id===trust.id)?.allowedDomainIgnoreId).toBeNull();
+}, 150_000);
+
 test('selected Gmail recovery with workers paused preserves an existing two-PO thread and handles a second lookup page', async () => {
   process.env.WORKER_INBOUND_EMAIL_IMPORTS_ENABLED = 'false';
   await db.insert(schema.userOrganizations).values({ organizationId: org, userId: user, role: 'member' });
@@ -1139,19 +1257,7 @@ test('selected Gmail recovery with workers paused preserves an existing two-PO t
   const recover = (entry: InboundEmailProviderMessage) => request(app).post(`${lookup}/import`).send({ mailboxId: mailbox.id, messageId: entry.messageId });
 
   if (process.env.INBOUND_RECOVERY_BROWSER === '1') {
-    const listener = app.listen(0, '127.0.0.1');
-    try {
-      await new Promise<void>((resolve, reject) => { listener.once('listening', resolve); listener.once('error', reject); });
-      const address = listener.address();
-      if (!address || typeof address === 'string') throw new Error('Expected a loopback API.');
-      await new Promise<void>((resolve, reject) => {
-        const child = spawn(process.execPath, ['e2e/local-inbound-workflow/verify-email-recovery.mjs', String(address.port), removed.id, parent.id], {
-          stdio: 'inherit', windowsHide: true, timeout: 115_000,
-        });
-        child.once('error', reject);
-        child.once('exit', code => code === 0 ? resolve() : reject(new Error(`Recovery browser test exited ${code}`)));
-      });
-    } finally { await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve())); }
+    await mountRecovery(app, removed.id, parent.id);
   } else {
     expect((await request(app).get(lookup).query({ mailboxId: mailbox.id, ...dates, pageToken: 'next-page' }).expect(200)).body.data.messages)
       .toMatchObject([{ messageId: missed.messageId, job: null, request: null }]);

@@ -13,6 +13,8 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { useToast } from "@/hooks/use-toast";
+import { InboundSenderException } from "@/components/inbound/InboundSenderException";
+import { senderConflict } from "@shared/inboundSenderException";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -880,6 +882,12 @@ const inboundTrustRuleTypeLabels: Record<InboundEmailTrustRuleTypeValue, string>
 function InboundEmailTrustRulesCard() {
   const { toast } = useToast();
   const rulesQuery = useInboundEmailTrustRules();
+  const ignores = useInboundEmailIgnoreRules();
+  const pairs = (rulesQuery.data?.rules ?? []).flatMap(rule => {
+    if (!rule.enabled || rule.ruleType !== "sender_email_exact") return [];
+    const pair = senderConflict(rule.ruleValue, ignores.data?.rules ?? [], [rule]);
+    return pair ? [pair] : [];
+  });
   const createRule = useCreateInboundEmailTrustRule();
   const updateRule = useUpdateInboundEmailTrustRule();
   const deleteRule = useDeleteInboundEmailTrustRule();
@@ -977,9 +985,10 @@ function InboundEmailTrustRulesCard() {
       description="Allow matching trusted senders to auto-download safe inbound attachment types. Blocked file types are still never downloaded."
       icon={<Star className="h-5 w-5" />}
       defaultExpanded={rules.length <= 10}
-      summary={`${rules.length} trusted rule${rules.length === 1 ? "" : "s"} configured`}
+      summary={`${rules.length} trusted rule${rules.length === 1 ? "" : "s"} configured · ${pairs.filter(pair => !pair.allowed).length} domain conflicts`}
     >
       <div className="space-y-4">
+        {pairs.map(pair => <InboundSenderException key={pair.trustId} pair={pair} canManage={rulesQuery.data?.canManage} />)}
         <form onSubmit={submitRule} className="grid gap-3 md:grid-cols-[220px_1fr_auto]">
           <select
             className="h-10 rounded-md border border-input bg-background px-3 text-sm"

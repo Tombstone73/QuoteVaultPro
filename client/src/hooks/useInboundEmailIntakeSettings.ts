@@ -99,7 +99,7 @@ async function readInboundEmailTrustRules(): Promise<InboundEmailTrustRuleListRe
     throw new Error(payload.message || "Failed to load inbound email trust rules");
   }
   const data = payload.data as InboundEmailTrustRuleListResponse["data"] | undefined;
-  return { rules: Array.isArray(data?.rules) ? data.rules : [] };
+  return { canManage: data?.canManage, rules: Array.isArray(data?.rules) ? data.rules : [] };
 }
 
 async function readInboundEmailPullDiagnostics(subject: string): Promise<InboundEmailPullDiagnosticsResponse["data"]> {

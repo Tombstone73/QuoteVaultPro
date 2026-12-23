@@ -196,10 +196,12 @@ describe("inbound email ignore rule management", () => {
     const records = new Map([
       ["inbound_1", inboundEmailRecord({
         id: "inbound_1",
+        normalizedPayloadJson: { evidenceFingerprint: "first" },
         rawPayloadJson: { sender: { email: "first@asiemailexpress.com" }, subject: "Promo 1" },
       })],
       ["inbound_2", inboundEmailRecord({
         id: "inbound_2",
+        normalizedPayloadJson: { evidenceFingerprint: "second" },
         rawPayloadJson: { sender: { email: "second@asiemailexpress.com" }, subject: "Promo 2" },
       })],
     ]);
@@ -251,6 +253,7 @@ describe("inbound email ignore rule management", () => {
       organizationId: "org_1",
       actorUserId: "user_1",
       recordIds: ["inbound_1", "inbound_2"],
+      expectedEvidenceFingerprints: { inbound_1: "first", inbound_2: "second" },
       action: "ignore_domain",
     });
 
@@ -271,10 +274,12 @@ describe("inbound email ignore rule management", () => {
     const records = new Map([
       ["inbound_1", inboundEmailRecord({
         id: "inbound_1",
+        normalizedPayloadJson: { evidenceFingerprint: "first" },
         rawPayloadJson: { sender: { email: "first@example.com" }, subject: "Promo 1" },
       })],
       ["inbound_3", inboundEmailRecord({
         id: "inbound_3",
+        normalizedPayloadJson: { evidenceFingerprint: "third" },
         rawPayloadJson: { sender: { email: "third@example.com" }, subject: "Promo 3" },
       })],
     ]);
@@ -318,6 +323,7 @@ describe("inbound email ignore rule management", () => {
       organizationId: "org_1",
       actorUserId: "user_1",
       recordIds: ["inbound_1", "missing_record", "inbound_3"],
+      expectedEvidenceFingerprints: { inbound_1: "first", inbound_3: "third" },
       action: "ignore_sender",
     });
 
