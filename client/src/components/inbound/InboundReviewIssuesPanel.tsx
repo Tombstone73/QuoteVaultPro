@@ -19,7 +19,7 @@ export function InboundReviewIssuesPanel({ issues, blockerCount, requireReason, 
   }
   return <details className="my-2 rounded-md border bg-card text-card-foreground" data-testid="inbound-review-issues" data-clean-resolution-target="review">
     <summary className="cursor-pointer px-3 py-2 text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring">
-      AI review · {unresolved.length} unresolved · {blockerCount} actual blockers · {resolved.length} resolved
+      AI review · {unresolved.length} unresolved · {blockerCount} actual {blockerCount === 1 ? 'blocker' : 'blockers'} · {resolved.length} resolved
     </summary>
     <div className="max-h-80 space-y-3 overflow-y-auto border-t p-3">
       <p className="text-xs text-muted-foreground">Staff decisions resolve interpretations. Product, pricing, source reconciliation, safety and permission checks still apply.</p>

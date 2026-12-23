@@ -1285,7 +1285,7 @@ export function registerPrepressQueueRoutes(
           thumbnailUrl: (row.thumbnailUrl as string | null) ?? (row.previewThumbnailUrl as string | null) ?? (row.thumbUrl as string | null) ?? null,
           productionArtStatus: "Needs production-art assignment",
           side: row.side ?? "na",
-          productionQuantity: row.productionQuantity ?? defaultNewProductionArtworkAllocation(row.role),
+          productionQuantity: row.productionQuantity ?? null,
           productionGroupId: row.productionGroupId ?? null,
           tag: null,
           mimeType: null,

@@ -1,4 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { InboundOrderParsingService } from '../services/inboundOrders/InboundOrderParsingService';
+import { InboundOrderEvidenceService } from '../services/inboundOrders/InboundOrderEvidenceService';
 import { afterAll, beforeEach, expect, test } from '@jest/globals';
 import { eq } from 'drizzle-orm';
 import express from 'express';
@@ -34,20 +38,24 @@ afterEach(async () => {
   const placements=await db.select({path:schema.storagePlacements.localPathRef}).from(schema.storagePlacements).innerJoin(schema.fileRecords,eq(schema.fileRecords.id,schema.storagePlacements.fileRecordId)).where(eq(schema.fileRecords.organizationId,org));
   for(const placement of placements)if(placement.path)await deleteFile(placement.path);
 });
-function app(role='staff', tenant=org) {
+function app(role='employee', tenant=org) {
   const app = express(); app.use(express.json());
   const auth = (req:any,_res:any,next:()=>void) => { req.user={ id:user,role };req.organizationId=tenant;req.actorOrgRole=role;req.orgRole=role;next(); };
   registerInboundOrderRoutes(app,{ isAuthenticated:auth,tenantContext:auth,assertInternalUser:()=>true,inboundOrderService:service });
   registerOrganizationRoutes(app,{ isAuthenticated:auth,tenantContext:auth,requireOrgOwnerAdmin:(_req:any,_res:any,next:()=>void)=>next() });
   return app;
 }
-async function fixture(sourceQuantity=5) {
+async function catalog(name = 'Vehicle trailer vinyl') {
   const [customer] = await db.insert(schema.customers).values({ organizationId:org,companyName:'Elite Printing Inc.' }).returning();
-  const [product] = await db.insert(schema.products).values({ organizationId:org,name:'Vehicle trailer vinyl',description:'Synthetic vehicle application vinyl',isActive:true,
+  const [product] = await db.insert(schema.products).values({ organizationId:org,name,description:'Synthetic vehicle application vinyl',isActive:true,
     measurementMode:'dimensions_required',pricingMode:'area',pricingProfileKey:'default' }).returning();
   const [version] = await db.insert(schema.pbv2TreeVersions).values({ organizationId:org,productId:product.id,status:'ACTIVE',schemaVersion:2,
     treeJson:{ schemaVersion:2,meta:{ pricingV2:{ tierBasis:'line_item_quantity',base:{ perSqftCents:400,minimumChargeCents:1200 },qtyTiers:[] } },rootNodeIds:[],nodes:{} } }).returning();
   await db.update(schema.products).set({pbv2ActiveTreeVersionId:version.id}).where(eq(schema.products.id,product.id));
+  return { customer, product, version };
+}
+async function fixture(sourceQuantity=5) {
+  const {customer, product, version} = await catalog();
   const parsed = inboundOrderParsedDraftSchema.parse({ customer:{companyName:customer.companyName},order:{intent:'quote',jobLabel:'Vehicle Trailer Vinyl'},
     lineItems:[{ productName:product.name,quantity:3,width:24,height:18,dimensionsUnit:'in', candidateProductIds:[product.id],productCandidates:[{id:product.id,label:product.name,confidence:99}] }],
     missingDecisions:[{field:'lineItems.0.quantity',label:'Confirm source quantity',reason:'Quantity differs from source evidence.',severity:'blocking'}],
@@ -72,6 +80,17 @@ test('actual route records actor/evidence/value history and fresh database readb
   expect(response.status).toBe(200);expect(response.body.data.reviewResolutionsJson[0]).toMatchObject({actorUserId:user,confirmedValue:3,originalInterpretation:3,evidenceFingerprint:f.fingerprint,reason:null});
   const readback=await new InboundOrderService(new InboundOrdersRepository(db)).getReviewDraft(identity());
   expect(readback.reviewResolutionsJson).toEqual(response.body.data.reviewResolutionsJson);
+  const write = inboundOrderReviewDraftSaveSchema.parse({...readback, expectedSnapshotId:readback.snapshotId});
+  expect(write).not.toHaveProperty('reviewResolutionsJson');
+  for (const history of [readback.reviewResolutionsJson, [{actorUserId:user}]]) {
+    const rejected = await request(app()).put(`/api/inbound-orders/${id}/review-draft`).send({...write,reviewResolutionsJson:history});
+    expect(rejected.status).toBe(400);
+    expect(rejected.body.message).toContain('reserved authority key');
+  }
+  const second = await request(app()).put(`/api/inbound-orders/${id}/review-draft`).send({...write,reviewNotes:'Edit after decision'});
+  expect(second.status).toBe(200);
+  expect(second.body.data.reviewResolutionsJson).toEqual(readback.reviewResolutionsJson);
+  expect(second.body.data.reviewNotes).toBe('Edit after decision');
   expect(readback.reviewedLineItemsJson[0]).toMatchObject({quantity:3,width:24,height:18});
   expect(projectInboundReviewIssues(readback,readback.reviewInterpretation??null)[0].status).toBe('resolved');
   expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId,org))).toEqual([]);
@@ -198,8 +217,9 @@ test('confirmed contact, pickup and requested EOD survive canonical Quote persis
   await service.saveReviewDraft({...identity(),draft:{...f.input,reviewedCustomerJson:{...f.input.reviewedCustomerJson,selectedContactId:contacts[1].id,selectedContactSource:'staff_selected'},reviewedOrderJson:{...f.input.reviewedOrderJson,dueDate:deadline.date,deadlineJson:{requested:deadline,accepted:null},fulfillmentType:'pickup'}}});
   const result=await service.createQuoteDraftFromInbound(identity());
   const [quote]=await db.select().from(schema.quotes).where(eq(schema.quotes.id,result.quote.id));
-  expect(quote).toMatchObject({customerId:f.customer.id,contactId:contacts[1].id,billToName:'Staff Selected',billToEmail:'selected@example.invalid',shippingMethod:'pickup',deadlineJson:{requested:deadline,accepted:null}});
-  expect(quote.requestedDueDate).toContain('2026-11-10');
+  expect(quote).toMatchObject({customerId:f.customer.id,contactId:contacts[1].id,billToName:'Staff Selected',billToEmail:'selected@example.invalid',shippingMethod:'pickup',deadlineJson:{requested:{...deadline,timezone:'UTC'},accepted:null}});
+  // PostgreSQL renders this UTC instant in the connection's local timezone.
+  expect(new Date(quote.requestedDueDate!).toISOString()).toBe('2026-11-10T00:00:00.000Z');
   expect((await repo.listEvents(org,id)).find(event=>event.eventType==='review.quote_created')?.metadataJson).toMatchObject({conversionMetadata:{reviewedOrder:{internalNotes:'Keep customer request; quote only.'}}});
 });
 test('a deliberately cleared contact does not return from the old inbound customer match during Quote conversion',async()=>{
@@ -221,3 +241,124 @@ test('intake Quote classification hydrates legacy unknown intent, while a delibe
   await expect(service.createOrderFromReviewDraft({...identity(),draft:{...f.input,expectedSnapshotId:saved.snapshotId}})).rejects.toThrow('Quote request');
   expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId,org))).toEqual([]);
 });
+
+test('PDF review requires the current snapshot and evidence and resolves only page coverage', async () => {
+  const {input, fingerprint} = await fixture();
+  const pages = {field:'source.visualCoverage', label:'Review uninspected document pages',
+    reason:'Review original pages.', status:'still_blocking' as const, severity:'blocking' as const, resolutionNote:null};
+  const draft = await service.saveReviewDraft({...identity(), draft:{...input, missingDecisionsJson:[...input.missingDecisionsJson, pages]}});
+  const forged = await service.saveReviewDraft({...identity(), draft:{...input, expectedSnapshotId:draft.snapshotId,
+    missingDecisionsJson:[{...pages, status:'resolved'}]}});
+  expect(forged.missingDecisionsJson).toContainEqual(pages);
+  const command = {action:'review_pages' as const,expectedSnapshotId:forged.snapshotId,expectedEvidenceFingerprint:fingerprint};
+  for (const invalid of [{...command,expectedSnapshotId:draft.snapshotId},{...command,expectedEvidenceFingerprint:'old'}]) {
+    await request(app()).post(`/api/inbound-orders/${id}/review-draft/manual`).send(invalid).expect(409);
+  }
+  const result = await request(app()).post(`/api/inbound-orders/${id}/review-draft/manual`).send(command).expect(200);
+  expect(result.body.data.missingDecisionsJson).toEqual(expect.arrayContaining([
+    expect.objectContaining({field:pages.field, status:'resolved'}),
+    expect.objectContaining({field:'lineItems.0.quantity',status:'still_blocking'}),
+  ]));
+  expect((await repo.listEvents(org,id)).some(event => event.eventType === 'review_draft.source_reviewed' && event.actorUserId === user)).toBe(true);
+});
+
+const bannerTest = process.env.INBOUND_BANNER_BROWSER === '1' ? test : test.skip;
+bannerTest.each(['specified', 'pending'])('mounted banner review and Prepress (%s)', async mode => {
+  const specified = mode === 'specified';
+  const { customer, product, version } = await catalog('Banner');
+  await db.insert(schema.stations).values({id:randomUUID(),organizationId:org,key:'prepress',name:'Prepress',active:true});
+  const lines = [
+    { quantity: 1, width: 84, height: 36, filename: 'large.pdf', sourceText: 'One 7 x 3 ft banner' },
+    { quantity: 9, width: 48, height: 24, filename: 'small.pdf',
+      sourceText: 'Nine 4 x 2 ft banners' + (specified ? ', 1 each of 9, one print per page' : '') },
+  ];
+  await db.update(schema.inboundOrderRecords).set({rawPayloadJson: {
+    subject: 'Winter display', bodyText: lines.map(line => line.sourceText + ' from ' + line.filename).join('\n'),
+  }}).where(eq(schema.inboundOrderRecords.id, id));
+  const configs = await db.insert(schema.storageProviderConfigs).values((['canonical','intake'] as const).map(role => ({
+    organizationId: org, providerType: 'local_filesystem' as const, role, status: 'validated' as const, displayName: 'Isolated review storage', configJson: {},
+  }))).returning();
+  await db.insert(schema.organizationStorageProfiles).values({organizationId: org, mode: 'byos_local', status: 'active',
+    primaryProviderConfigId: configs[0].id, intakeProviderConfigId: configs[1].id});
+  const files = [];
+  for (const line of lines) {
+    const pdf = await PDFDocument.create();
+    for (let i = 0; i < line.quantity; i++) {
+      const page = pdf.addPage([line.width * 72, line.height * 72]);
+      page.drawRectangle({x: 2, y: 2, width: 40 + i, height: 100});
+      if (!i) page.drawText('Synthetic banner for the winter display');
+    }
+    const bytes = Buffer.from(await pdf.save());
+    const stored = await storageApplicationService.finalizeUpload({organizationId:org, createdByUserId:user,
+      resource:{organizationId:org,resourceType:'inbound_order',resourceId:id},
+      source:{kind:'buffer',buffer:bytes,originalFilename:line.filename,mimeType:'application/pdf'},persistLink:async(tx,result)=>{
+        const [file] = await tx.insert(schema.inboundOrderFiles).values({organizationId:org,inboundRecordId:id,
+          fileRecordId:result.fileRecord.id,sourceFilename:line.filename,role:'artwork',mimeType:'application/pdf',
+          sizeBytes:bytes.length,status:'available',checksum:result.fileRecord.checksum,providerMessageId:'synthetic-message',
+          providerAttachmentId:line.filename,metadataJson:{attachmentClassification:{classification:'ARTWORK',source:'manual_override',confidence:100}}}).returning();
+        return file;
+      }});
+    files.push(stored.linkedRecord);
+  }
+  const {record, fingerprint} = await repo.getEvidenceState(org,id);
+  const bundle = await new InboundOrderEvidenceService().buildEvidenceBundle({organizationId:org,record,files,vision:true});
+  const parsed = new InboundOrderParsingService(repo).refineParsedDraft(record, inboundOrderParsedDraftSchema.parse({
+    customer: { companyName: customer.companyName }, order: { intent: 'order', jobLabel: 'Winter display' },
+    lineItems: lines.map((line, index) => ({...line, productName: String(bundle.reconciliation?.product.value ?? product.name), dimensionsUnit:'in', artworkRefs:[line.filename],
+      productionNotes: specified && index === 1 ? 'Pages 1–9, one copy each' : null,
+      proposedProductId:product.id, productCandidates:[{id:product.id,label:product.name,confidence:99}]})),
+    artwork: lines.map((line, index) => ({filename:line.filename,likelyLineItemIndex:index,purpose:'artwork'})),
+    globalWarnings:[{code:'evidence_quantity_conflict',fieldPath:'lineItems.0.quantity',severity:'warning',
+      message:'Quantity evidence differs between 1 and 9.'}],
+  }), bundle);
+  expect(parsed.missingDecisions.map(d => d.field)).toContain('source.visualCoverage');
+  await repo.createParseAttempt({ organizationId:org,inboundOrderRecordId:id,status:'success',parsedDraft:parsed,rawResponse:{inboundEvidenceFingerprint:fingerprint} });
+  const initial = await service.getReviewDraft(identity());
+  const input = inboundOrderReviewDraftSaveSchema.parse({...initial, expectedSnapshotId:initial.snapshotId,
+    reviewedCustomerJson:{...initial.reviewedCustomerJson,selectedCustomerId:customer.id,selectedCustomerSource:'staff_selected',unresolvedCustomer:false},
+    reviewedOrderJson:{...initial.reviewedOrderJson,intent:'order',fulfillmentType:'pickup'},
+    missingDecisionsJson: specified ? initial.missingDecisionsJson : [...initial.missingDecisionsJson, {
+      field:'lineItems.1.productionQuantity', label:'Production quantity', reason:'Allocation pending', severity:'blocking',
+    }],
+    reviewedLineItemsJson:initial.reviewedLineItemsJson.map((line,index) => ({...line,selectedProductId:product.id,selectedProductSource:'staff_selected',
+      ...(!specified && index === 1 ? {quantity:null,quantitySource:null} : {}),
+      productUnresolved:false,pbv2TreeVersionId:version.id})),
+  });
+  expect(input.reviewedLineItemsJson.map(line=>line.artworkLinks.map(link=>link.fileId))).toEqual(files.map(file=>[file.id]));
+  const saved = await service.saveReviewDraft({...identity(),draft:input});
+  expect(projectInboundReviewIssues(saved,parsed).filter(issue => issue.status === 'open').map(issue=>issue.field)).toEqual(['lineItems.0.quantity']);
+  if (specified) expect(saved.validationErrors).toEqual([expect.stringContaining('PDF review required')]);
+  const api = app();
+  const { registerPrepressQueueRoutes } = await import('../routes/prepress.routes');
+  const auth = (req:any,_res:any,next:()=>void) => { req.user={id:user,role:'admin'}; req.organizationId=org; req.actorOrgRole='admin'; next(); };
+  registerPrepressQueueRoutes(api,{isAuthenticated:auth,tenantContext:auth,isAdminOrOwner:auth,assertInternalUser:()=>true});
+  const listener = api.listen(0, '127.0.0.1');
+  try {
+    await new Promise<void>((resolve,reject)=>{ listener.once('listening',resolve); listener.once('error',reject); });
+    const address = listener.address();
+    if (!address || typeof address === 'string') throw Error('Missing local port');
+    const result = await promisify(execFile)(process.execPath, ['e2e/local-inbound-workflow/verify-banner.mjs', String(address.port), id, mode],
+      { windowsHide: true, timeout: 130000 }).catch(error => { throw Error(error.stdout + error.stderr); });
+    console.info(result.stdout);
+  } finally { listener.close(); }
+  const [order] = await db.select().from(schema.orders).where(eq(schema.orders.organizationId,org));
+  const items = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId,order.id)).orderBy(schema.orderLineItems.sortOrder);
+  expect(items.map(line => [line.quantity,Number(line.width),Number(line.height)])).toEqual([[1,84,36],[9,48,24]]);
+  expect(items[0].productionNotes).toBeFalsy();
+  const attachments = await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.orderId, order.id));
+  expect(attachments).toHaveLength(2);
+  for (const [i,line] of items.entries()) {
+    expect(attachments.find(file => file.orderLineItemId === line.id)).toMatchObject({
+      fileRecordId:files[i].fileRecordId, productionQuantity: i === 0 ? 1 : specified ? 9 : null,
+    });
+  }
+  expect(items[1].productionNotes).toContain(specified ? 'Pages 1–9, one copy each' : 'Production allocation pending');
+  expect(items[1].workflowState).toBe('ready_for_prepress');
+  const owners = await db.select().from(schema.productionJobs).where(eq(schema.productionJobs.lineItemId,items[1].id));
+  expect(owners.filter(job => job.stationKey === 'prepress' && job.status === 'queued')).toHaveLength(1);
+  if (!specified) {
+    const session = await request(api).post('/api/prepress/session/start').send({lineItemId:items[1].id}).expect(200);
+    const blocked = await request(api).post('/api/prepress/session/' + session.body.data.id + '/complete').send({}).expect(409);
+    expect(blocked.body.error).toMatch(/allocation|production quantity/i);
+  }
+}, 165000);

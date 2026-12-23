@@ -25,6 +25,8 @@ import {
   artworkIsRequiredForOrder,
   validateInboundReviewDraft,
   inboundReviewDraftProblems,
+  inboundArtworkAllocation,
+  isInboundAllocationDecision,
   inboundDecisionResolvedByCurrentDraft,
   validateInboundProductConfiguration,
   type InboundProductConfiguration,
@@ -3323,7 +3325,7 @@ export class InboundOrderService {
     const existing = await this.getLatestEditableReviewDraftSnapshot(args.organizationId, args.inboundRecordId);
     const latestAttempt = await this.repository.getLatestParseAttempt(args.organizationId, args.inboundRecordId);
     if (args.input.action === "initialize" && existing) return this.reviewDraftDtoFromSnapshot(record, existing, latestAttempt, false);
-    if (args.input.action === "review_evidence" && !existing) throw new InboundOrderTransitionError("Start a manual draft before reviewing changed evidence.", 409);
+    if (args.input.action !== "initialize" && !existing) throw new InboundOrderTransitionError("Start a manual draft before reviewing changed evidence.", 409);
     if ((existing?.id ?? null) !== args.input.expectedSnapshotId) throw new InboundEvidenceConflictError("Saved draft changed. Your local edits are retained; load the current saved draft before retrying.");
     const payload = existing ? this.reviewDraftPayloadFromSnapshot(existing) : await this.buildEditableReviewDraftFromParse({
       organizationId: args.organizationId, record,
@@ -3332,6 +3334,19 @@ export class InboundOrderService {
     });
     if (!payload) throw new InboundOrderTransitionError("Saved draft could not be loaded. Your edits have not been replaced.", 409);
     if (payload.status !== "draft") throw new InboundOrderTransitionError("Reopen the review draft before changing its source review.", 409);
+    const pageReview = args.input.action === "review_pages";
+    if (pageReview) {
+      if (!existing || !payload.missingDecisionsJson.some(item => item.field === "source.visualCoverage" && item.status === "still_blocking")) {
+        throw new InboundOrderTransitionError("This draft has no pending PDF page review.", 409);
+      }
+      if (record.sourceType === "email" && evidenceFingerprintFromSnapshot(existing) !== args.input.expectedEvidenceFingerprint) {
+        throw new InboundEvidenceConflictError();
+      }
+      payload.missingDecisionsJson = payload.missingDecisionsJson.map(item =>
+        item.field === "source.visualCoverage" && item.status === "still_blocking"
+          ? { ...item, status: "resolved", resolutionNote: "Staff reviewed the original PDF pages." }
+          : item);
+    }
     const snapshot = await this.persistEditableReviewDraftSnapshot({
       organizationId: args.organizationId, inboundRecordId: args.inboundRecordId, actorUserId: args.actorUserId,
       record, latestAttempt: existing ? await this.reviewDraftSourceMetadata(existing, null) : null,
@@ -3340,7 +3355,7 @@ export class InboundOrderService {
       expectedEvidenceFingerprint: args.input.expectedEvidenceFingerprint ?? undefined,
       manuallyReviewedEvidenceFingerprint: record.sourceType === "email" ? args.input.expectedEvidenceFingerprint! : undefined,
       eventType: existing ? "review_draft.source_reviewed" : "review_draft.manual_initialized",
-      message: existing ? "Staff reviewed current source evidence; saved fields retained without AI replacement." : "Staff started manual order entry from reviewed source evidence; no AI success required.",
+      message: pageReview ? "Staff confirmed review of the original PDF pages." : existing ? "Staff reviewed current source evidence; saved fields retained without AI replacement." : "Staff started manual order entry from reviewed source evidence; no AI success required.",
     });
     return this.reviewDraftDtoFromSnapshot(record, snapshot, latestAttempt, false);
   }
@@ -4194,14 +4209,16 @@ export class InboundOrderService {
           actorUserId: args.actorUserId, files: detail.files, order,
           conversionRepository, orderRepository,
         });
-        if (hasArtworkBypassForOrder(payload)) {
-          for (const lineItem of order.lineItems ?? []) {
+        for (const [index, lineItem] of (order.lineItems ?? []).entries()) {
+          if (orderInput.lineItems[index]?.requiresPrepress) {
             await transitionLineItemWorkflowState(tx, {
               organizationId: args.organizationId,
               lineItemId: String(lineItem.id),
               toState: "ready_for_prepress",
               actorUserId: args.actorUserId,
-              note: payload.reviewedArtworkJson.notes?.trim() || "Inbound staff requested Prepress without finished artwork; production artwork remains required.",
+              note: hasArtworkBypassForOrder(payload)
+                ? payload.reviewedArtworkJson.notes?.trim() || "Inbound staff requested Prepress without finished artwork; production artwork remains required."
+                : "Review artwork instructions and confirm production quantities before release.",
               metadata: { source: "inbound_order_conversion", inboundRecordId: args.inboundRecordId },
             });
           }
@@ -4736,6 +4753,7 @@ export class InboundOrderService {
         pricingReviewJson: null,
         artworkLinks: [],
         artworkQuantityMode: "same_quantity_each",
+        productionNotes: lineItem.productionNotes,
         notes: null,
       });
     }
@@ -5080,7 +5098,7 @@ export class InboundOrderService {
         ...(existingLineItem.optionTextsSource === "staff_selected" ? { optionTexts: existingLineItem.optionTexts, optionTextsSource: existingLineItem.optionTextsSource } : {}),
         ...(existingLineItem.finishingTextsSource === "staff_selected" ? { finishingTexts: existingLineItem.finishingTexts, finishingTextsSource: existingLineItem.finishingTextsSource } : {}),
         notes: existingLineItem.notes,
-        productionNotes: existingLineItem.productionNotes,
+        productionNotes: existingLineItem.productionNotes === undefined ? lineItem.productionNotes : existingLineItem.productionNotes,
         quantity: refreshedQuantity,
         quantitySource: quantityWasStaffSelected ? existingLineItem.quantitySource : lineItem.quantitySource,
         pricingReviewJson,
@@ -5293,6 +5311,7 @@ export class InboundOrderService {
           resolutionNote: decisionReferencesRemovedLine(payload, decision) ? "Obsolete: reviewed line item was removed." : "Resolved by the current reviewed draft fields.",
         };
       }
+      if (isInboundAllocationDecision(decision)) return decision;
       if (!isInboundEvidenceDecision(decision) && isArtworkDecision(decision) && artworkDecisionIsResolvedByAssignment(payload, decision)) {
         return {
           ...decision,
@@ -6107,7 +6126,7 @@ export class InboundOrderService {
     const configurations = await this.reviewDraftProductConfigurations(record.organizationId, normalizedPayload);
     for (const decision of normalizedPayload.missingDecisionsJson) {
       if (decision.status !== "still_blocking") continue;
-      if (inboundDecisionResolvedByCurrentDraft(normalizedPayload, decision, configurations)) continue;
+      if (isInboundAllocationDecision(decision) || inboundDecisionResolvedByCurrentDraft(normalizedPayload, decision, configurations)) continue;
       if (!isInboundEvidenceDecision(decision) && isInboundOptionsDecision(decision)) continue;
       if (!isInboundEvidenceDecision(decision) && isDimensionsDecision(decision) && await this.dimensionsDecisionResolvedBySelectedProduct(record.organizationId, normalizedPayload, decision)) continue;
       if (artworkBypassed && isArtworkDecision(decision) && !isInboundEvidenceDecision(decision)) continue;
@@ -6327,6 +6346,8 @@ export class InboundOrderService {
       }
       const physicalDimensions = await this.physicalDimensionsForInboundLine(detail.record.organizationId, lineItem);
       const assignedFileIds = new Set(lineItem.artworkLinks.filter(isActiveClassifiedArtworkLink).map(link => link.fileId));
+      const allocation = inboundArtworkAllocation(lineItem);
+      const pending = allocation?.valid === false;
       const artworkSizeReviews = detail.files.filter(file => assignedFileIds.has(file.id) || (artworkBypassed && file.role === "artwork"))
         .flatMap(file => { const review = inboundArtworkSizeReview(file, physicalDimensions); return review ? [{ ...review, assignedToLine: assignedFileIds.has(file.id) }] : []; });
       const sizeReviewNotes = artworkSizeReviews.filter(review => review.discrepancy).map(review =>
@@ -6351,9 +6372,14 @@ export class InboundOrderService {
         status: "new",
         workflowState: "new",
         requiresDesign: false,
-        requiresPrepress: artworkBypassed,
+        requiresPrepress: artworkBypassed || pending || Boolean(assignedFileIds.size && lineItem.productionNotes?.trim()),
         requiresProofApproval: false,
-        productionNotes: [lineItem.productionNotes, lineItem.notes, ...(artworkBypassed ? [`Artwork Required before Production. Prepress instructions: ${artwork.notes?.trim() || "Staff requested artwork preparation in Prepress."}`] : []), ...sizeReviewNotes].filter(Boolean).join("\n") || null,
+        productionNotes: [
+          lineItem.productionNotes, lineItem.notes,
+          pending ? `Production allocation pending at order entry. ${allocation.issue}` : null,
+          artworkBypassed ? `Artwork Required before Production. Prepress instructions: ${artwork.notes?.trim() || "Staff requested artwork preparation in Prepress."}` : null,
+          ...sizeReviewNotes,
+        ].filter(Boolean).join("\n") || null,
         specsJson: {
           inbound: {
             recordId: detail.record.id,

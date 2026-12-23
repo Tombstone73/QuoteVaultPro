@@ -849,6 +849,7 @@ export class InboundOrderParsingService {
         "Propose order.requestedDeadline with date YYYY-MM-DD, kind date_only/eod/time, localTime HH:mm only for an explicit time, and sourceText with the original customer wording. EOD is semantic: never invent a clock time. A date alone remains date_only. Time is organization-local unless evidence explicitly raises a timezone conflict; flag conflicting zones for staff review. Customer requests are proposals, never accepted production commitments.",
         "Interpret dates using receivedAt/email context. If a month/day has no year, use the context year unless it has already passed, then choose the next reasonable future date and add a warning.",
         PRINTING_SPECIFICATION_GUIDANCE,
+        "Use one commercial line per distinct finished specification. For each line, quantity is the total finished pieces ordered. Keep explicit page ranges, copies per page and design distribution in that line's productionNotes with the associated artworkRefs. Never infer quantities or copies from a PDF page count. Leave unspecified allocation for Prepress. A confirmed sales quantity does not need a missing quantity decision just because artwork allocation is pending.",
         "Propose order.jobLabel from an explicit job name or the meaningful email subject. Keep it separate from the catalog product name. Read description-table rows and Stock/Material specifications, even when heuristic summary fields are null. Retain the literal material thickness/unit; never convert mil to mm by assumption. Preserve different front/back artwork instructions and finishing. For an approved price equation, retain its stated final total and rush component as source evidence, never a selling-price override.",
         "For order.jobLabel, prefer the literal project, campaign, or job name in the message or its documents. Leave it null when the only evidence is a bare PO number, generic subject, or product category; do not invent a job name.",
         "Think like a print CSR: flag missing size, quantity, artwork, material, and other decisions that block accurate order entry.",
@@ -906,6 +907,7 @@ export class InboundOrderParsingService {
             optionTexts: [],
             finishingTexts: [],
             artworkRefs: [],
+            productionNotes: null,
             confidence: 0,
             warnings: [],
           }],
@@ -2074,6 +2076,7 @@ export class InboundOrderParsingService {
           optionTexts: normalizeStringArray(row.optionTexts),
           finishingTexts: normalizeStringArray(row.finishingTexts),
           artworkRefs: normalizeStringArray(row.artworkRefs),
+          productionNotes: stringValue(row.productionNotes),
           confidence: clampConfidence(row.confidence),
           warnings: normalizeWarnings(row.warnings),
         };

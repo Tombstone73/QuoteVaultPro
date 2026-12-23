@@ -3445,7 +3445,7 @@ describe("InboundOrderService editable review draft", () => {
     expect((await service.getReviewDraft(identity)).reviewedOrderJson.jobLabel).toBe('');
   });
 
-  test("materializes one explicitly both-sided artwork file as Front and Back", async () => {
+  test("materializes one both-sided artwork link without doubling its allocation", async () => {
     const { repo } = makeRepository();
     const orderRepo = makeOrderRepository();
     const artwork = inboundFile({
@@ -3484,16 +3484,11 @@ describe("InboundOrderService editable review draft", () => {
       actorUserId: "user_1",
     });
 
-    expect(orderRepo.createOrderAttachment).toHaveBeenCalledTimes(2);
-    expect(orderRepo.createOrderAttachment).toHaveBeenNthCalledWith(1, expect.objectContaining({
+    expect(orderRepo.createOrderAttachment).toHaveBeenCalledTimes(1);
+    expect(orderRepo.createOrderAttachment).toHaveBeenCalledWith(expect.objectContaining({
       fileRecordId: "file_record_artwork_both",
       role: "artwork",
-      side: "front",
-    }));
-    expect(orderRepo.createOrderAttachment).toHaveBeenNthCalledWith(2, expect.objectContaining({
-      fileRecordId: "file_record_artwork_both",
-      role: "artwork",
-      side: "back",
+      side: "both",
     }));
   });
 

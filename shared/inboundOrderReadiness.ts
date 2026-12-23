@@ -1,3 +1,4 @@
+import { buildArtworkAllocationStatus } from "./artworkAllocation";
 import type { InboundOrderArtworkLink, InboundOrderReviewDraftPayload, InboundOrderReviewDraftDto, InboundOrderProductOptionsResponse } from "./inboundOrdersApi";
 import { inboundAttachmentRoleToClassification } from "./inboundAttachmentClassification";
 import { resolveProductionSides } from "./productionHydration";
@@ -33,7 +34,7 @@ export function isInboundOptionsDecision(decision: Pick<Decision, "field" | "lab
   return inboundDecisionTarget(decision) === "product-options"
     && /required|missing|not selected|unselected|incomplete/i.test(`${decision.field} ${decision.label} ${decision.reason}`);
 }
-export type InboundReadinessTarget = "jobLabel" | "po" | "customer" | "product" | "quantity" | "dimensions" | "artwork" | "dueDate" | "fulfillment" | "pricing" | "product-options" | "review";
+export type InboundReadinessTarget = "page-review" | "jobLabel" | "po" | "customer" | "product" | "quantity" | "dimensions" | "artwork" | "dueDate" | "fulfillment" | "pricing" | "product-options" | "review";
 export type InboundReadinessProblem = { label: string; target: InboundReadinessTarget; lineIndex: number | null; fieldPath?: string };
 function inboundDecisionReadinessTarget(decision: Pick<Decision, "field" | "label" | "reason">): InboundReadinessTarget {
   if (isInboundEvidenceDecision(decision)) return "review";
@@ -44,6 +45,25 @@ function inboundDecisionReadinessTarget(decision: Pick<Decision, "field" | "labe
 export function isActiveClassifiedArtworkLink(link: InboundOrderArtworkLink): boolean {
   return link.source !== "staff_removed"
     && (link.classification ?? inboundAttachmentRoleToClassification(link.role)) === "ARTWORK";
+}
+
+/** Only defer explicit production fields. Evidence conflicts and finishing options still require review. */
+export function isInboundAllocationDecision(decision: Pick<Decision, "field" | "label" | "reason">): boolean {
+  return /^(?:lineitems\.\d+\.)?(?:artworklinks\.\d+\.)?(?:productionquantity|artworkallocation)$/.test(decisionField(decision.field))
+    && !isInboundEvidenceDecision(decision);
+}
+
+/** Allocation is a Prepress task. Never use it to supply or gate the sales quantity. */
+export function inboundArtworkAllocation(line: Draft["reviewedLineItemsJson"][number]) {
+  const links = line.artworkLinks.filter(isActiveClassifiedArtworkLink);
+  if (!links.length || !hasValidLineItemQuantity(line)) return null;
+  return buildArtworkAllocationStatus({
+    lineQuantity: line.quantity,
+    members: links.map(link => ({
+      id: link.fileId, fileName: link.filename, side: link.assignmentSide,
+      productionQuantity: link.productionQuantity, productionGroupId: link.productionGroupId,
+    })),
+  });
 }
 
 export function hasAssignedClassifiedArtwork(payload: Pick<InboundOrderReviewDraftPayload, "reviewedLineItemsJson">): boolean {
@@ -213,10 +233,9 @@ export function inboundReviewDraftProblems(draft: Draft, configurations?: readon
 
   draft.reviewedLineItemsJson.forEach((lineItem, index) => {
     const label = lineItem.productName || lineItem.sourceText || `Line item ${index + 1}`;
-    if (!lineItem.quantity) {
-      add(`${label}: quantity is required.`, "quantity", index);
-    }
-    if (lineItem.quantitySource === "entry_default") {
+    if (!hasValidLineItemQuantity(lineItem)) {
+      add(`${label}: quantity is required. Enter the number of finished pieces ordered.`, "quantity", index);
+    } else if (lineItem.quantitySource === "entry_default") {
       add(label + ": confirm the proposed quantity.", "quantity", index);
     }
     if (!lineItem.selectedProductId && !lineItem.productUnresolved) {
@@ -247,6 +266,11 @@ export function inboundReviewDraftProblems(draft: Draft, configurations?: readon
 
   draft.missingDecisionsJson.forEach((decision) => {
     if (decision.status !== "still_blocking") return;
+    if (isInboundAllocationDecision(decision)) return;
+    if (decision.field === "source.visualCoverage") {
+      add("PDF review required. The AI did not see every page. Review the original pages and confirm page review.", "page-review", null, decision.field);
+      return;
+    }
     if (purpose === 'quote' && isArtworkDecision(decision) && !isInboundEvidenceDecision(decision)) return;
     if (purpose === 'quote' && !isInboundEvidenceDecision(decision) && (
       ['fulfillment','dueDate'].includes(inboundDecisionTarget(decision) ?? '')
@@ -284,11 +308,12 @@ export function inboundDecisionResolvedByCurrentDraft(draft: Draft, decision: Pi
   if (isInboundEvidenceDecision(decision)) return false;
   if (decisionField(decision.field) === 'order.joblabel') return Boolean(normalizeOrderJobLabel(draft.reviewedOrderJson.jobLabel));
   if (decisionReferencesRemovedLine(draft, decision)) return true;
+  const index = reviewedLineIndex(decision.field);
+  const lines = index == null ? draft.reviewedLineItemsJson : draft.reviewedLineItemsJson.slice(index, index + 1);
+  if (isInboundAllocationDecision(decision)) return lines.length > 0 && lines.every(line => inboundArtworkAllocation(line)?.valid);
   if (isArtworkDecision(decision) && hasArtworkBypassForOrder(draft)) return true;
   if (isArtworkDecision(decision) && artworkDecisionIsResolvedByAssignment(draft, decision)) return true;
   const target = inboundDecisionTarget(decision) ?? (isDimensionsDecision(decision) ? "dimensions" : null);
-  const index = reviewedLineIndex(decision.field);
-  const lines = index == null ? draft.reviewedLineItemsJson : draft.reviewedLineItemsJson.slice(index, index + 1);
   if (target === "quantity" || (quantityLineIndex(decision.field) != null && isQuantityDecision(decision))) return quantityDecisionIsResolvedByLineItem(draft, decision);
   if (target === "dimensions" || target === "product-options") {
     if (target === "product-options" && !isInboundOptionsDecision(decision)) return false;
