@@ -20,7 +20,7 @@ import { materialFamilyAssignmentService, MaterialFamilyAssignmentError } from "
 import { materialFamilyLifecycleService, MaterialFamilyLifecycleError } from "../services/materialFamilyLifecycle.service";
 import { materialMutationService, MaterialMutationError } from "../services/materialMutation.service";
 import { materialFamilyCreationService } from "../services/materialFamilyCreation.service";
-import { materialLookup } from '../services/inventory/materialLookup';
+import { registerMaterialCatalogRoutes } from './materialCatalog.routes';
 import { materialCreateDocument, familyFields, dimensionFields, familyForm, familyBatchOperation } from '../services/inventory/materialFamilyBatch';
 import { normalizeMaterialPurchaseUnits } from '../services/inventory/materialPurchaseUnits';
 import { prepareLineCreateRequest, readLineCreateResult, runLineCreateRequest } from "../services/lineCreateRequests";
@@ -57,7 +57,6 @@ import {
     vendors,
     materialFamilyVariantDimensions,
     materialVariantValues,
-    materialProductLinks,
     orderMaterialUsage,
     inventoryReservations,
     productionJobs,
@@ -5961,108 +5960,8 @@ export async function registerOrderRoutes(
     const familyAdmin = (actor: { organizationRole: string | null }) => actor.organizationRole === 'owner' || actor.organizationRole === 'admin';
     const materialRevision = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v)).digest('hex');
     registerInventoryOperations(inventoryOps);
-    inventoryOps.register(materialLookup);
-    inventoryOps.register(defineStaffRead({ id: 'materials.list', description: 'Search this organization’s material catalog by product name, internal SKU or vendor SKU. Returns stored catalog fields, including width (inches) and rollLengthFt (feet) when populated. Include inactive records when checking for an existing material.', transports: [{ method: 'GET', path: '/api/materials' }],
-        input: z.object({ search: z.string().trim().optional(), includeInactive: z.boolean().optional(), limit: z.number().int().min(1).max(200).optional() }).strict(),
-        available: () => true, authorize: () => {}, read: async ({ organizationId }, { search, includeInactive, limit }) => {
-
-            let list = await storage.getAllMaterials(organizationId);
-            const familyIds = Array.from(new Set(list.map((material: any) => String(material.materialFamilyId || '')).filter(Boolean)));
-            const familyNames = familyIds.length
-                ? new Map((await db.select({ id: materialFamilies.id, name: materialFamilies.name }).from(materialFamilies).where(and(eq(materialFamilies.organizationId, organizationId), inArray(materialFamilies.id, familyIds)))).map((family) => [family.id, family.name]))
-                : new Map<string, string>();
-            const variantMaterialIds = list.filter((material) => material.materialFamilyId).map((material) => material.id);
-            const variantValuesByMaterial = new Map<string, Array<{ dimensionId: string; value: string }>>();
-            if (variantMaterialIds.length) {
-                const variantRows = await db.select({ materialId: materialVariantValues.materialId, dimensionId: materialVariantValues.dimensionId, value: materialVariantValues.value })
-                    .from(materialVariantValues)
-                    .innerJoin(materialFamilyVariantDimensions, and(eq(materialFamilyVariantDimensions.id, materialVariantValues.dimensionId), eq(materialFamilyVariantDimensions.organizationId, organizationId)))
-                    .where(and(eq(materialVariantValues.organizationId, organizationId), inArray(materialVariantValues.materialId, variantMaterialIds)))
-                    .orderBy(materialFamilyVariantDimensions.sortOrder, materialFamilyVariantDimensions.id);
-                for (const { materialId, ...variantValue } of variantRows) {
-                    const previous = variantValuesByMaterial.get(materialId) ?? [];
-                    previous.push(variantValue);
-                    variantValuesByMaterial.set(materialId, previous);
-                }
-            }
-            const materialIds = list.map((material: any) => String(material.id)).filter(Boolean);
-            const linkRows = materialIds.length > 0
-                ? await db
-                    .select({
-                        materialId: materialProductLinks.materialId,
-                        productId: materialProductLinks.productId,
-                    })
-                    .from(materialProductLinks)
-                    .where(and(
-                        eq(materialProductLinks.organizationId, organizationId),
-                        inArray(materialProductLinks.materialId, materialIds),
-                        isNull(materialProductLinks.removedAt)
-                    ))
-                : [];
-            const linkedProductIdsByMaterialId = new Map<string, string[]>();
-            for (const row of linkRows) {
-                const materialId = String(row.materialId);
-                const current = linkedProductIdsByMaterialId.get(materialId) || [];
-                current.push(String(row.productId));
-                linkedProductIdsByMaterialId.set(materialId, current);
-            }
-            list = list.map((material: any) => ({
-                ...toPublicMaterial(material),
-                familyName: material.materialFamilyId ? familyNames.get(material.materialFamilyId) ?? null : null,
-                displayLabel: material.materialFamilyId && familyNames.get(material.materialFamilyId) ? `${familyNames.get(material.materialFamilyId)} / ${material.name}` : material.name,
-                variantValues: variantValuesByMaterial.get(material.id) ?? [],
-                linkedProductIds: linkedProductIdsByMaterialId.get(String(material.id)) || [],
-            }));
-
-            if (!includeInactive) {
-                list = list.filter((m: any) => m?.isActive !== false);
-            }
-
-            if (search) {
-                const s = search.toLowerCase();
-                list = list.filter((m: any) => {
-                    const name = String(m?.name || '').toLowerCase();
-                    const sku = String(m?.sku || '').toLowerCase();
-                    return name.includes(s) || sku.includes(s) || String(m.vendorSku ?? '').toLowerCase().includes(s);
-                });
-            }
-
-            // Search mode: compact payload for dropdowns/search selectors
-            if (search || limit !== undefined) {
-                const materialsList = list
-                    .slice(0, limit ?? 20)
-                    .map((m: any) => ({
-                        id: m.id,
-                        name: m.name,
-                        displayLabel: m.displayLabel || m.name,
-                        sku: m.sku, vendorSku: m.vendorSku,
-                        materialForm: m.materialForm,
-                        inventoryUnit: m.inventoryUnit,
-                        consumptionUnit: m.consumptionUnit,
-                        vendorCostUnit: m.vendorCostUnit,
-                        isActive: m.isActive,
-                        linkedProductIds: m.linkedProductIds || [],
-                    }));
-                return { materials: materialsList };
-            }
-
-            return list;
-        } }));
-    app.get('/api/materials', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            if (req.query.materialName !== undefined || req.query.familyName !== undefined) {
-                return res.json({success:true,data:await inventoryOps.read(materialLookup.id,inventoryActor(req),req.query)});
-            }
-            const limit = Number(req.query.limit);
-            const data = await inventoryOps.read('materials.list', inventoryActor(req), { search: typeof req.query.search === 'string' ? req.query.search : undefined,
-                includeInactive: String(req.query.includeInactive).toLowerCase() === 'true', limit: req.query.limit === undefined ? undefined : Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.floor(limit))) : 20 });
-            res.json({ success: true, data });
-        } catch (err) {
-            if (err instanceof InventoryOperationError) return res.status(err.status).json({ error: err.message });
-            console.error('Error listing materials', err);
-            res.status(500).json({ error: 'Failed to list materials' });
-        }
-    });
+    // Keep the catalog route and its operations in their existing registration slot.
+    registerMaterialCatalogRoutes(app, { isAuthenticated, tenantContext });
 
     inventoryOps.register(defineStaffRead({ id: 'materials.csvTemplate', description: 'Download the native material import template', transports: [{ method: 'GET', path: '/api/materials/csv-template' }], input: z.object({}).strict(), available: familyAdmin, authorize: () => {}, async read() {
             const templateData = [
