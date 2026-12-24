@@ -21,6 +21,10 @@ export function isManualColumnWidth(column: SizingColumn) {
   return column.widthMode === "manual" || (!column.widthMode && column.width !== column.defaultWidth);
 }
 
+export function canAutoFitColumn(column: SizingColumn) {
+  return !column.fixedWidth && !isManualColumnWidth(column);
+}
+
 export function resolveTableColumnWidths(
   columns: SizingColumn[],
   measuredWidths: Record<string, number>,
@@ -28,8 +32,8 @@ export function resolveTableColumnWidths(
   autoFit: boolean,
 ): Record<string, number> {
   const targets = columns.map(column => {
-    const { id, width, defaultWidth, widthMode, fixedWidth, autoSizing } = column;
-    if (fixedWidth || isManualColumnWidth(column)) return { id, width, grow: 0 };
+    const { id, width, defaultWidth, widthMode, autoSizing } = column;
+    if (!canAutoFitColumn(column)) return { id, width, grow: 0 };
     const measured = measuredWidths[id];
     if (!autoFit) return { id, width: widthMode === "auto" ? measured ?? defaultWidth : width, grow: 0 };
 

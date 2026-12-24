@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useColumnAutoWidths } from "@/components/titan/ConfiguredTableColumns";
-import { isManualColumnWidth, resolveTableColumnWidths, type SizingColumn } from "@/lib/tableColumnSizing";
+import { canAutoFitColumn, isManualColumnWidth, resolveTableColumnWidths, type SizingColumn } from "@/lib/tableColumnSizing";
 
 export function useFittedTableColumns(
   table: RefObject<HTMLTableElement>,
@@ -27,7 +27,7 @@ export function useFittedTableColumns(
   }, [viewport]);
 
   const measured = useColumnAutoWidths(table, columns.filter(column =>
-    !column.fixedWidth && !isManualColumnWidth(column)
+    canAutoFitColumn(column)
     && (column.widthMode === "auto" || (autoFit && column.autoSizing?.measure !== false)),
   ).map(column => column.id));
   const key = JSON.stringify([scope, viewportWidth, autoFit, leadingWidth, columns.map(column => [column.id, column.autoSizing])]);
@@ -56,5 +56,18 @@ export function useFittedTableColumns(
     setFrozen(null);
   };
 
-  return { widths, viewportWidth, holdWidths, recalculate };
+  // Keep the displayed widths of participating columns when turning Auto Fit off.
+  // The settings adapter persists these updates in its existing format.
+  const prepareAutoFitChange = (enabled: boolean, displayedWidths = widths) => {
+    recalculate();
+    const updates = new Map<string, { width: number; widthMode: "fitted" }>();
+    if (enabled) return updates;
+    for (const column of columns) {
+      if (!canAutoFitColumn(column)) continue;
+      updates.set(column.id, { width: displayedWidths[column.id], widthMode: "fitted" });
+    }
+    return updates;
+  };
+
+  return { widths, viewportWidth, holdWidths, recalculate, prepareAutoFitChange };
 }
