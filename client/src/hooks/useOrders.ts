@@ -1,17 +1,19 @@
-import { mergeArtworkSideIntentIntoSpecs } from "@shared/artworkSideAssignment";
-import { navigationStep } from "@/lib/orderNavigationTrace";
 import type { OrderDeadlineState } from "@shared/orderDeadline";
-import type { OrderCreditHold } from "@shared/orderCreditHold";
 import { useRef } from "react";
 import { LineCreateIntentStore } from "@/lib/lineCreateIntent";
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useWorkspaceNavigate as useNavigate } from "@/contexts/WorkspaceContext";
 import { useToast } from "@/hooks/use-toast";
-import type { LineItemProofSummary, OrderProofCounts, OrderProofStatus } from "@shared/orderProofStatus";
 import type { CancelOrderRequest } from "@shared/orderCancellation";
-import type { OrderInvoiceStateSummary } from "@shared/orderInvoiceState";
 import type { MediaFitSnapshot } from "@shared/mediaFit";
 import { apiFetch } from "@/lib/queryClient";
+import { OrderLineItemApiError, parseOrderLineItemApiError } from "@/features/orders/orderLineItemApiError";
+import { correctOrderLinePricing, saveOrderLine, type CorrectOrderLinePricingInput, type SaveOrderLineInput } from "@/features/orders/orderLineSave";
+import { orderDetailQueryKey, type Order, type OrderLineItem, type OrderRow, type OrderWithRelations } from "@/features/orders/orderReadModel";
+
+export { OrderLineItemApiError };
+export { retryLineEditorRead } from "@/features/orders/orderLineSave";
+export { orderDetailQueryKey, type Order, type OrderLineItem, type OrderRow, type OrderWithRelations } from "@/features/orders/orderReadModel";
 
 // ============================================================
 // QUERY KEY FACTORIES (Single Source of Truth)
@@ -46,13 +48,6 @@ export const ordersListQueryKey = (filters?: OrdersQueryParams) => {
   } : undefined;
   return ["orders", "list", stableFilters] as const;
 };
-
-/**
- * Query key for single order detail
- * Pattern: ["orders", "detail", orderId]
- */
-export const orderDetailQueryKey = (orderId: string) => 
-  ["orders", "detail", orderId] as const;
 
 /**
  * Query key for order audit/timeline
@@ -112,121 +107,9 @@ export function invalidateOrderOperationalQueries(queryClient: QueryClient, orde
   });
 }
 
-export class OrderLineItemApiError extends Error {
-  constructor(message: string, public readonly code?: string | null, public readonly details?: unknown) {
-    super(message);
-    this.name = "OrderLineItemApiError";
-  }
-}
-
-async function parseOrderLineItemApiError(response: Response, fallback: string) {
-  const body = await response.json().catch(() => null);
-  return new OrderLineItemApiError(body?.message || fallback, body?.code ?? null, body?.details ?? null);
-}
-
 // ============================================================
 // TYPE DEFINITIONS
 // ============================================================
-
-export type Order = {
-  shipmentTracking?: import("@shared/shipmentTracking").OrderShipmentTrackingSummary | null;
-  redoRootOrderId?: string | null;
-  redoSourceOrderId?: string | null;
-  redoReason?: string | null;
-  redoExplanation?: string | null;
-  redoDisposition?: string | null;
-  redoOriginal?: import("@shared/orderRedo").RedoOrderReference | null;
-  redoSource?: import("@shared/orderRedo").RedoOrderReference | null;
-  relatedRedos?: import("@shared/orderRedo").RedoOrderReference[];
-  id: string;
-  orderNumber: string;
-  quoteId: string | null;
-  sourceQuoteNumber: number | null;
-  customerId: string;
-  contactId: string | null;
-  status: string;
-  state?: string | null;
-  statusPillId?: string | null;
-  statusPillValue?: string | null;
-  workflowStatusId?: string | null;
-  canonicalState?: "new" | "active" | "ready" | "completed" | "canceled" | "on_hold" | string | null;
-  // Billing readiness (persisted)
-  billingStatus?: "not_ready" | "ready" | "billed" | string;
-  billingReadyAt?: string | null;
-  billingReadyPolicy?: "all_line_items_done" | "manual" | "none" | null;
-  billingReadyOverride?: boolean;
-  billingReadyOverrideNote?: string | null;
-  billingReadyOverrideAt?: string | null;
-  priority: string;
-  deadlineJson?: OrderDeadlineState | null;
-  dueDate: string | null;
-  promisedDate: string | null;
-  subtotal: string;
-  tax: string;
-  taxRate?: string | null;
-  taxAmount?: string | null;
-  taxableSubtotal?: string | null;
-  taxOverrideMode?: "auto" | "exempt" | "rate" | string | null;
-  taxRateOverride?: string | number | null;
-  taxOverrideReason?: string | null;
-  total: string;
-  discount: string;
-  shippingCents: number;
-  notesInternal: string | null;
-  fulfillmentStatus: "pending" | "packed" | "shipped" | "delivered" | null;
-  shippingAddress: any;
-  packingSlipHtml: string | null;
-  createdByUserId: string;
-  createdAt: string;
-  updatedAt: string;
-  canceledAt?: string | null;
-  canceledByUserId?: string | null;
-  cancellationReason?: string | null;
-  cancellationNotes?: string | null;
-  label?: string | null; // Job label
-  poNumber?: string | null; // PO number
-};
-
-export type OrderLineItem = {
-  printerAssignment?: import("@shared/orderLinePrinter").OrderLinePrinterView | null;
-  id: string;
-  orderId: string;
-  quoteLineItemId: string | null;
-  productId: string;
-  productVariantId: string | null;
-  description: string;
-  width: string | null;
-  height: string | null;
-  quantity: number;
-  sqft: string | null;
-  unitPrice: string;
-  totalPrice: string;
-  taxAmount?: string | null;
-  isTaxableSnapshot?: boolean | null;
-  taxabilityOverride?: boolean | null;
-  baseCalculatedUnitPriceCents?: number;
-  baseCalculatedTotalCents?: number;
-  effectiveUnitPriceCents?: number;
-  effectiveTotalCents?: number;
-  priceOverrideMode?: string | null;
-  priceOverrideValueCents?: number | null;
-  priceOverrideValuePercent?: number | null;
-  hasPriceOverride?: boolean;
-  overridePriceCents?: number | null;
-  status: string;
-  workflowState?: string;
-  designStatus?: "needs_design" | "in_design" | "design_complete" | "bypassed" | null;
-  requiresDesign?: boolean;
-  requiresPrepress?: boolean;
-  requiresProofApproval?: boolean;
-  approvedProofVersionId?: string | null;
-  nestingConfigSnapshot: any;
-  specsJson?: any;
-  createdAt: string;
-  updatedAt: string;
-  sortOrder: number;
-  proofSummary?: LineItemProofSummary;
-};
 
 export type LineItemWorkflowState =
   | "new"
@@ -403,95 +286,6 @@ export type PrepressQueueItem = {
   };
   useSameArtworkBothSides?: boolean;
   sameArtworkFileId?: string | null;
-};
-
-export type OrderWithRelations = Order & {
-  displayNumber?: string | null;
-  numberCore?: number | null;
-  creditHold?: OrderCreditHold;
-  productionSummary?: OrderRow["productionSummary"];
-  paymentSummary?: import('@shared/orderPaymentSummary').OrderPaymentSummary;
-  customer: any;
-  contact?: any;
-  quote?: any;
-  createdByUser: any;
-  proofStatus?: OrderProofStatus;
-  proofStatusLabel?: string;
-  proofActionRequired?: boolean;
-  proofCounts?: OrderProofCounts;
-  proofLineItemId?: string | null;
-  lineItems: (OrderLineItem & {
-    pbv2SnapshotJson?: Record<string, unknown> | null;
-    pbv2TreeVersionId?: string | null;
-    pricedAt?: string | null;
-    product: any;
-    productVariant?: any;
-    lineNumber?: number;
-    activeOwnerJobId?: string | null;
-    activeOwnerStationKey?: string | null;
-    activeOwnerStepKey?: string | null;
-    activeOwnerStatus?: string | null;
-  })[];
-};
-
-// Order row for list views (matches Quotes pattern)
-export type OrderRow = Order & {
-  creditHold?: OrderCreditHold;
-  customer: any;
-  contact?: any;
-  lineItemsCount?: number;
-  proofStatus?: OrderProofStatus;
-  proofStatusLabel?: string;
-  proofActionRequired?: boolean;
-  proofCounts?: OrderProofCounts;
-  proofLineItemId?: string | null;
-  productionSummary?: {
-    requiredCount: number;
-    handedOffCount: number;
-    pendingHandoffCount: number;
-    inProductionCount: number;
-    completeCount: number;
-    status: "none" | "clear" | "needs_handoff" | "partial" | "in_production" | "complete";
-    printerNames?: string[];
-    stationKeys?: string[];
-    stationLabel?: string;
-  };
-  listLabel?: string | null; // List-only note (always editable)
-  previewThumbnails?: string[]; // GCS thumbnail keys
-  thumbsCount?: number; // Total attachment count
-  previewThumbnailUrl?: string | null; // Signed URL for list preview image thumbnail
-  previewThumbnailUrls?: string[]; // Up to 3 preview thumbnails for list row
-  previewThumbnailCount?: number; // Total available items count for +N indicator
-  previewImageUrl?: string | null; // Back-compat: older field name
-  attachmentsSummary?: {
-    totalCount: number;
-    previews: Array<{
-      id: string;
-      fileRecordId?: string | null;
-      orderLineItemId?: string | null;
-      filename: string;
-      mimeType?: string | null;
-      thumbnailUrl?: string | null;
-    }>;
-  };
-  // TitanOS State Architecture fields
-  state?: string;
-  statusPillId?: string | null;
-  statusPillValue?: string | null;
-  statusPillKey?: string | null;
-  statusPillColor?: string | null;
-  statusPillAssignedAt?: string | Date | null;
-  statusPillAssignedByUserId?: string | null;
-  /** Legacy persisted field; display paymentSummary instead. */
-  paymentStatus?: string;
-  paymentSummary?: import('@shared/orderPaymentSummary').OrderPaymentSummary;
-  invoiceState?: OrderInvoiceStateSummary;
-  invoiceSummary?: {
-    invoiceCount: number;
-    invoices: Array<{ id: string; invoiceNumber?: number | string | null; displayNumber?: string | null }>;
-  };
-  invoiceCreationEligibility?: { canCreate: boolean; reason?: string | null };
-  routingTarget?: string | null;
 };
 
 // Paginated response (matches Quotes pattern)
@@ -1022,71 +816,6 @@ export function useConvertQuoteToOrder(quoteId?: string | null) {
   });
 }
 
-// A successful line PATCH is a durable, versioned receipt. A transport failure
-// on the following GET does not undo it. Never use this path for a mismatched
-// receipt, a contradictory Order read or a rejected write.
-function savedBeforeRefresh(queryClient: QueryClient, orderId: string, id: string, submitted: any, receipt: any) {
-  if (receipt?.id !== id || receipt.orderId !== orderId || !Number.isFinite(Date.parse(receipt.updatedAt)) ||
-      (submitted.expectedUpdatedAt && Date.parse(receipt.updatedAt) < Date.parse(submitted.expectedUpdatedAt)) ||
-      (submitted.quantity !== undefined && Number(receipt.quantity) !== Number(submitted.quantity))) {
-    throw new OrderLineItemApiError("Could not confirm the saved line. Refresh and review it.", "LINE_SAVE_UNCONFIRMED");
-  }
-  const key = orderDetailQueryKey(orderId);
-  queryClient.setQueryData<OrderWithRelations>(key, previous => {
-    if (!previous) return previous;
-    return { ...previous, lineItems: previous.lineItems.map(line => {
-      if (line.id !== id || (line.updatedAt && Date.parse(String(line.updatedAt)) > Date.parse(receipt.updatedAt))) return line;
-      // Compact receipts omit editor notes and the large PBV2 snapshot.
-      const specs = { ...(submitted.specsJson ?? line.specsJson) };
-      if (submitted.description !== undefined) specs.notes = submitted.description;
-      if (submitted.productionNotes !== undefined) specs.lineItemNotes = { ...specs.lineItemNotes, descLong: submitted.productionNotes };
-      return { ...line, ...receipt,
-        ...(submitted.description !== undefined && { description: submitted.description }),
-        specsJson: submitted.useSameArtworkBothSides === undefined ? specs : mergeArtworkSideIntentIntoSpecs(specs, submitted.useSameArtworkBothSides),
-        ...(line.productId !== receipt.productId || line.pbv2TreeVersionId !== receipt.pbv2TreeVersionId ? { pbv2SnapshotJson: null } : {}),
-      };
-    }) };
-  });
-  return { ...receipt, refreshFailed: true };
-}
-
-export function retryLineEditorRead(queryClient: QueryClient, orderId: string, lineId: string) {
-  return readEditedOrder(queryClient, orderId, true, lineId);
-}
-
-async function readEditedOrder(queryClient: QueryClient, orderId: string, compact: boolean, retryLineId?: string) {
-  const key = orderDetailQueryKey(orderId);
-  if (compact) await queryClient.cancelQueries({ queryKey: key, exact: true });
-  const response = await apiFetch('/api/orders/' + orderId + (compact ? '?view=line-editor' : ''), { credentials: 'include', cache: 'no-store' });
-  if (!response.ok) throw new Error('Order readback failed');
-  const order: OrderWithRelations = await response.json();
-  if (compact) {
-    const previous = queryClient.getQueryData<OrderWithRelations>(key);
-    const previousById = new Map(previous?.lineItems.map(line => [line.id, line]));
-    if (retryLineId) {
-      const line = order.lineItems.find(candidate => candidate.id === retryLineId);
-      if (order.id !== orderId || !line || order.lineItems.some(candidate => {
-        const cached = previousById.get(candidate.id);
-        return cached && Date.parse(String(candidate.updatedAt)) < Date.parse(String(cached.updatedAt));
-      })) throw new Error("Order refresh did not return the current saved version");
-    }
-    order.lineItems = order.lineItems.map(line => {
-      const cached = previousById.get(line.id);
-      if (!cached?.pbv2SnapshotJson || !line.pbv2SnapshotJson || cached.productId !== line.productId) return line;
-      // A compact readback includes the latest pricing and selections but omits
-      // the versioned tree. Reuse a cached tree only for its exact saved version.
-      const snapshot = line.pbv2SnapshotJson as Record<string, unknown>;
-      const cachedSnapshot = cached.pbv2SnapshotJson as Record<string, unknown>;
-      const version = line.pbv2TreeVersionId ?? snapshot.treeVersionId;
-      const cachedVersion = cached.pbv2TreeVersionId ?? cachedSnapshot.treeVersionId;
-      if (version ? version !== cachedVersion : String(line.pricedAt) !== String(cached.pricedAt)) return line;
-      return { ...line, pbv2SnapshotJson: { ...snapshot, treeJson: cachedSnapshot.treeJson } };
-    });
-    queryClient.setQueryData(key, order);
-  }
-  return order;
-}
-
 export function useUpdateOrderLineItem(
   orderId: string,
   options?: {
@@ -1098,74 +827,7 @@ export function useUpdateOrderLineItem(
   const shouldToast = options?.toast !== false;
 
   return useMutation({
-    mutationFn: async ({ id, data, editor = false }: { id: string; data: any; editor?: boolean }) => {
-      const coerceOptionalNumber = (value: unknown) => {
-        if (value === null) return null;
-        if (value === undefined || value === "") return undefined;
-        return Number(value);
-      };
-      // Ensure numeric values are sent as numbers, not strings
-      const payload = {
-        ...data,
-        unitPrice: coerceOptionalNumber(data.unitPrice),
-        totalPrice: coerceOptionalNumber(data.totalPrice),
-        quantity: coerceOptionalNumber(data.quantity),
-        width: coerceOptionalNumber(data.width),
-        height: coerceOptionalNumber(data.height),
-        sqft: coerceOptionalNumber(data.sqft),
-      };
-
-      const response = await apiFetch(`/api/order-line-items/${id}${editor ? "?view=line-editor" : ""}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        credentials: "include",
-      });
-      if (!response.ok) {
-        throw await parseOrderLineItemApiError(response, "Failed to update line item");
-      }
-      const updatedLineItem = await response.json();
-      const fields = ['requiresDesign', 'requiresPrepress', 'requiresProofApproval'] as const;
-      const requested = fields.filter(field => typeof data[field] === 'boolean');
-      const productSave = data.productId !== undefined;
-      if (!editor && !requested.length && !productSave) return updatedLineItem;
-      const labels = { requiresDesign: 'Design', requiresPrepress: 'Prepress', requiresProofApproval: 'Proof approval' };
-      const failed = (line: any) => requested.filter(field => line?.[field] !== data[field]);
-      const productMismatch = (line: any) => productSave && (
-        String(line?.productId ?? '') !== String(data.productId) ||
-        (data.quantity !== undefined && Number(line?.quantity) !== Number(data.quantity)) ||
-        (data.priceOverrideMode === 'override_total_after_margin' &&
-          (Math.round(Number(line?.totalPrice) * 100) !== data.priceOverrideValueCents ||
-            Number(line?.overridePriceCents) !== data.priceOverrideValueCents))
-      );
-      const responseMismatch = failed(updatedLineItem);
-      if (responseMismatch.length) throw new OrderLineItemApiError('Saved line did not confirm: ' + responseMismatch.map(field => labels[field]).join(', ') + '. Refresh and review the line.', 'ROUTING_SAVE_UNCONFIRMED');
-      if (productMismatch(updatedLineItem)) throw new OrderLineItemApiError('Saved line did not confirm the selected product, quantity, or exact total. Review the line before retrying.', 'LINE_SAVE_UNCONFIRMED');
-      if (editor) navigationStep("written");
-      let order: any;
-      try {
-        if (editor) navigationStep("reading");
-        order = await readEditedOrder(queryClient, orderId, editor);
-      } catch {
-        if (editor) return savedBeforeRefresh(queryClient, orderId, id, payload, updatedLineItem);
-        throw new OrderLineItemApiError('The line was saved but its Order readback could not be confirmed. Refresh before retrying.', 'ROUTING_SAVE_UNCONFIRMED');
-      }
-      const persisted = Array.isArray(order?.lineItems) ? order.lineItems.find((line: any) => String(line.id) === id) : undefined;
-      const mismatched = failed(persisted);
-      if (!persisted || mismatched.length) throw new OrderLineItemApiError('Saved line did not confirm: ' + (mismatched.length ? mismatched : requested).map(field => labels[field]).join(', ') + '. Refresh and review the line.', 'ROUTING_SAVE_UNCONFIRMED');
-      if (productMismatch(persisted) || (productSave && (
-        String(persisted.pbv2TreeVersionId ?? '') !== String(updatedLineItem.pbv2TreeVersionId ?? '') ||
-        JSON.stringify(persisted.optionSelectionsJson?.selected ?? {}) !== JSON.stringify(updatedLineItem.optionSelectionsJson?.selected ?? {})
-      ))) throw new OrderLineItemApiError('The selected product, quantity, options, or exact total could not be confirmed in the saved Order. Refresh and review the line.', 'LINE_SAVE_UNCONFIRMED');
-      const workflow = updatedLineItem.prepressReturnWorkflow ?? updatedLineItem.withdrawalWorkflow;
-      if (workflow && (persisted.workflowState !== workflow.toState
-        || persisted.activeOwnerJobId !== workflow.activeOwnerJobId
-        || persisted.activeOwnerStationKey !== workflow.activeOwnerStationKey
-        || persisted.activeOwnerStepKey !== workflow.activeOwnerStepKey)) {
-        throw new OrderLineItemApiError('The requirement was saved but its workflow ownership could not be confirmed. Refresh and review the line.', 'ROUTING_SAVE_UNCONFIRMED');
-      }
-      return persisted;
-    },
+    mutationFn: (input: SaveOrderLineInput) => saveOrderLine(queryClient, orderId, input),
     onSuccess: (_updatedLineItem, { editor }) => {
       invalidateOrderOperationalQueries(queryClient, orderId, { detailAlreadyRefreshed: editor });
       
@@ -1198,40 +860,7 @@ export function useUpdateOrderLineItemCommercialPricing(orderId: string) {
   const { toast } = useToast();
 
   return useMutation({
-    mutationFn: async ({
-      id,
-      data,
-      editor = false,
-    }: {
-      id: string;
-      editor?: boolean;
-      data: {
-        expectedUpdatedAt?: string;
-        priceOverrideMode: string | null;
-        priceOverrideValueCents?: number | null;
-        priceOverrideValuePercent?: number | null;
-      };
-    }) => {
-      const response = await apiFetch(`/api/order-line-items/${id}/commercial-pricing${editor ? "?view=line-editor" : ""}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
-        credentials: "include",
-      });
-      if (!response.ok) throw await parseOrderLineItemApiError(response, "Failed to correct line item pricing");
-      const result = await response.json();
-      if (!editor) return result;
-      navigationStep("written");
-      try {
-        navigationStep("reading");
-        const order = await readEditedOrder(queryClient, orderId, true);
-        const line = order.lineItems.find(item => item.id === id);
-        if (line) return line;
-      } catch {
-        return savedBeforeRefresh(queryClient, orderId, id, data, result);
-      }
-      throw new OrderLineItemApiError("The price was saved but readback could not be confirmed. Refresh before retrying.", "LINE_SAVE_UNCONFIRMED");
-    },
+    mutationFn: (input: CorrectOrderLinePricingInput) => correctOrderLinePricing(queryClient, orderId, input),
     onSuccess: (_result, { editor }) => {
       invalidateOrderOperationalQueries(queryClient, orderId, { detailAlreadyRefreshed: editor });
       if (!_result.refreshFailed) toast({ title: "Pricing corrected", description: "The Order and its live Invoice were recalculated." });
