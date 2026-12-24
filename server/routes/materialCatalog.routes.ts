@@ -1,12 +1,14 @@
 import type { Express, RequestHandler } from 'express';
 import { StaffOperationError, staffActorFromRequest, staffOperationsFor } from '../operations';
-import { materialList } from '../operations/materialCatalog';
+import { materialDetail, materialFamilyDetail, materialFamilyList, materialList } from '../operations/materialCatalog';
 import { materialLookup } from '../services/inventory/materialLookup';
 
-export function registerMaterialCatalogRoutes(app: Express, { isAuthenticated, tenantContext }: {
+type CatalogMiddleware = {
   isAuthenticated: RequestHandler;
   tenantContext: RequestHandler;
-}) {
+};
+
+export function registerMaterialCatalogRoutes(app: Express, { isAuthenticated, tenantContext }: CatalogMiddleware) {
   const operations = staffOperationsFor(app);
   operations.register(materialLookup);
   operations.register(materialList);
@@ -29,6 +31,48 @@ export function registerMaterialCatalogRoutes(app: Express, { isAuthenticated, t
       if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
       console.error('Error listing materials', error);
       return res.status(500).json({ error: 'Failed to list materials' });
+    }
+  });
+}
+
+export function registerMaterialDetailRoute(app: Express, { isAuthenticated, tenantContext }: CatalogMiddleware) {
+  const operations = staffOperationsFor(app);
+  operations.register(materialDetail);
+  app.get('/api/materials/:id', isAuthenticated, tenantContext, async (req, res) => {
+    try {
+      const data = await operations.read(materialDetail.id, staffActorFromRequest(req), { materialId: req.params.id });
+      return res.json({ success: true, data });
+    } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
+      console.error('Error fetching material', error);
+      return res.status(500).json({ error: 'Failed to fetch material' });
+    }
+  });
+}
+
+export function registerMaterialFamilyReadRoutes(app: Express, { isAuthenticated, tenantContext }: CatalogMiddleware) {
+  const operations = staffOperationsFor(app);
+  operations.register(materialFamilyList);
+  app.get('/api/material-families', isAuthenticated, tenantContext, async (req, res) => {
+    try {
+      const data = await operations.read(materialFamilyList.id, staffActorFromRequest(req), {});
+      return res.json({ success: true, data });
+    } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
+      console.error('Error listing material families', error);
+      return res.status(500).json({ error: 'Failed to list material families' });
+    }
+  });
+
+  operations.register(materialFamilyDetail);
+  app.get('/api/material-families/:id', isAuthenticated, tenantContext, async (req, res) => {
+    try {
+      const data = await operations.read(materialFamilyDetail.id, staffActorFromRequest(req), { familyId: req.params.id });
+      return res.json({ success: true, data });
+    } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message });
+      console.error('Error loading material family', error);
+      return res.status(500).json({ error: 'Failed to load material family' });
     }
   });
 }

@@ -25,6 +25,8 @@ const read = (path = '/api/materials') => request(app).get(path).set('x-fixture-
 let firstMaterialId: string;
 let foreignMaterialId: string;
 let familyId: string;
+let emptyFamilyId: string;
+let foreignFamilyId: string;
 let productId: string;
 let variantValues: Array<{ dimensionId: string; value: string }>;
 let catalogMounts: unknown[][];
@@ -51,8 +53,14 @@ beforeAll(async () => {
     { userId: adminId, organizationId: local, role: 'admin' },
     { userId: adminId, organizationId: foreign, role: 'admin' },
   ]);
-  const [family] = await db.insert(materialFamilies).values({ organizationId: local, name: 'Foam Board' }).returning();
+  const [family, emptyFamily, foreignFamily] = await db.insert(materialFamilies).values([
+    { organizationId: local, name: 'Foam Board' },
+    { organizationId: local, name: 'Archived Family', isActive: false },
+    { organizationId: foreign, name: 'Foreign Family' },
+  ]).returning();
   familyId = family.id;
+  emptyFamilyId = emptyFamily.id;
+  foreignFamilyId = foreignFamily.id;
   const [finish, thickness] = await db.insert(materialFamilyVariantDimensions).values([
     { organizationId: local, materialFamilyId: familyId, key: 'finish', displayName: 'Finish', sortOrder: 2 },
     { organizationId: local, materialFamilyId: familyId, key: 'thickness', displayName: 'Thickness', sortOrder: 1 },
@@ -86,7 +94,7 @@ beforeAll(async () => {
   const mount = jest.spyOn(app, 'get');
   try {
     await registerOrderRoutes(app, { isAuthenticated: authenticate, tenantContext, isAdmin: adminOnly, isAdminOrOwner: adminOnly });
-    catalogMounts = mount.mock.calls.filter(([path]) => typeof path === 'string' && /^\/api\/materials(?:$|\/)/.test(path));
+    catalogMounts = mount.mock.calls.filter(([path]) => typeof path === 'string' && /^\/api\/(materials|material-families)(?:$|\/)/.test(path));
   } finally { mount.mockRestore(); }
 });
 
@@ -96,8 +104,9 @@ test('mounts the catalog once after auth and tenant guards and preserves static 
   expect(catalogMounts.map(([path]) => path)).toEqual([
     '/api/materials', '/api/materials/csv-template', '/api/materials/export', '/api/materials/low-stock',
     '/api/materials/:id', '/api/materials/:id/adjustments', '/api/materials/:id/usage',
+    '/api/material-families', '/api/material-families/:id',
   ]);
-  expect(catalogMounts[0].slice(1, 3)).toEqual([authenticate, tenantContext]);
+  for (const mount of catalogMounts) expect(mount.slice(1, 3)).toEqual([authenticate, tenantContext]);
   await read('/api/materials/csv-template').expect(403);
   await request(app).get('/api/materials/csv-template').set('x-fixture-actor', 'admin').set('x-organization-id', local)
     .expect('Content-Type', /text\/csv/).expect(200);
@@ -148,12 +157,60 @@ test('lookup takes its existing branch and honors staff identity and organizatio
   await read().set('x-fixture-actor', 'portal').expect(403);
 });
 
-test('keeps list and exact lookup discoverable through the same native registry and gateway', async () => {
-  const ids = ['materials.list', 'materials.lookup'];
+test('returns Material detail, Family list and Family detail with their existing catalog projections', async () => {
+  const detail = await read(`/api/materials/${firstMaterialId}`).expect(200);
+  expect(detail.body).toMatchObject({ success: true, data: {
+    id: firstMaterialId, materialFamilyId: familyId, width: '24.00', linkedProductIds: [productId],
+  } });
+  expect(detail.body.data).not.toHaveProperty('wholesaleBaseRate');
+
+  const families = await read('/api/material-families').expect(200);
+  const [emptyFamily, family] = families.body.data;
+  expect(families.body.data.map((entry: { id: string }) => entry.id)).toEqual([emptyFamilyId, familyId]);
+  expect(emptyFamily).toMatchObject({ id: emptyFamilyId, isActive: false, dimensions: [], variants: [] });
+  expect(family).toMatchObject({ id: familyId, dimensions: [{ key: 'thickness' }, { key: 'finish' }],
+    variants: [{ id: firstMaterialId, variantValues: expect.arrayContaining(variantValues.map(value => expect.objectContaining(value))) }],
+  });
+  expect(family.variants[0]).not.toHaveProperty('wholesaleBaseRate');
+  expect((await read(`/api/material-families/${familyId}`).expect(200)).body).toEqual({ success: true, data: family });
+  expect((await read(`/api/material-families/${emptyFamilyId}`).expect(200)).body).toEqual({ success: true, data: emptyFamily });
+});
+
+test('detail and Family reads preserve authentication, tenant guards and missing-ID responses', async () => {
+  for (const path of [`/api/materials/${firstMaterialId}`, '/api/material-families', `/api/material-families/${familyId}`]) {
+    await request(app).get(path).expect(401);
+    await read(path).set('x-fixture-actor', 'portal').expect(403);
+    await read(path).set('x-organization-id', foreign).expect(403);
+  }
+
+  // IDs are opaque strings. A nonempty unrecognized ID reaches the existing 404.
+  for (const id of [foreignMaterialId, randomUUID(), 'unknown-material-id']) {
+    await read(`/api/materials/${id}`).expect(404, { error: 'Material not found' });
+  }
+  for (const id of [foreignFamilyId, randomUUID(), 'unknown-family-id']) {
+    await read(`/api/material-families/${id}`).expect(404, { error: 'Material family not found' });
+  }
+  await read('/api/materials/').expect(200);
+  await read('/api/material-families/').expect(200);
+  for (const [id, key] of [['materials.get', 'materialId'], ['materialFamilies.get', 'familyId']]) {
+    await expect(registry.read(id, member, {})).rejects.toMatchObject({ status: 400 });
+    await expect(registry.read(id, member, { [key]: '' })).rejects.toMatchObject({ status: 400 });
+  }
+});
+
+test('registers one operation per catalog contract and returns the same results through HTTP and the gateway', async () => {
+  const reads = [
+    { id: 'materials.lookup', path: '/api/materials', url: '/api/materials', args: { materialName: 'Alpha Board' } },
+    { id: 'materials.list', path: '/api/materials', url: '/api/materials', args: { search: 'SUPPLY-X5', limit: 1 } },
+    { id: 'materials.get', path: '/api/materials/:id', url: `/api/materials/${firstMaterialId}`, args: { materialId: firstMaterialId } },
+    { id: 'materialFamilies.list', path: '/api/material-families', url: '/api/material-families', args: {} },
+    { id: 'materialFamilies.get', path: '/api/material-families/:id', url: `/api/material-families/${familyId}`, args: { familyId } },
+  ];
+  const ids = reads.map(item => item.id);
   const coverage = registry.coverage().filter(entry => ids.includes(entry.id));
-  expect(coverage).toEqual(['materials.lookup', 'materials.list'].map(id => ({ id, transports: [{ method: 'GET', path: '/api/materials' }] })));
+  expect(coverage).toEqual(reads.map(({ id, path }) => ({ id, transports: [{ method: 'GET', path }] })));
   const discovered = await registry.discover(member, ids);
-  expect(discovered.map(op => [op.id, op.kind])).toEqual(ids.map(id => [id, 'read']));
+  expect(discovered.map(op => [op.id, op.kind])).toEqual(ids.sort((left, right) => left.localeCompare(right)).map(id => [id, 'read']));
   expect(await registry.discover({ ...member, organizationId: foreign }, ids)).toEqual([]);
   const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: registry });
   const context: Parameters<typeof gateway.execute>[0]['context'] = {
@@ -164,9 +221,10 @@ test('keeps list and exact lookup discoverable through the same native registry 
       capturedAt: new Date().toISOString(), unsavedChanges: false }),
     conversationId: randomUUID(), correlationId: randomUUID(), goal: 'Read the synthetic Material catalog',
   };
-  for (const [operation, args] of [['materials.list', { search: 'SUPPLY-X5', limit: 1 }], ['materials.lookup', { materialName: 'Alpha Board' }]] as const) {
-    const http = await read().query(args).expect(200);
-    const dispatched = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation, arguments: args }, context });
-    expect(dispatched.result?.data).toEqual(http.body.data);
+  for (const { id, url, args } of reads) {
+    const http = await read(url).query(url === '/api/materials' ? args : {}).expect(200);
+    const dispatched = await gateway.execute({ toolName: 'application.dispatch', arguments: { operation: id, arguments: args }, context });
+    expect(dispatched.status).toBe('succeeded');
+    expect(JSON.parse(JSON.stringify(dispatched.result?.data))).toEqual(http.body.data);
   }
 });

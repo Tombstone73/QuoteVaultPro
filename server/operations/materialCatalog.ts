@@ -1,9 +1,10 @@
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { z } from 'zod';
-import { materialFamilies, materialFamilyVariantDimensions, materialProductLinks, materialVariantValues } from '@shared/schema';
+import { materialFamilies, materialFamilyVariantDimensions, materialProductLinks, materialVariantValues, materials } from '@shared/schema';
 import { db } from '../db';
+import { materialFamilyCreationService } from '../services/materialFamilyCreation.service';
 import { InventoryRepository } from '../storage/inventory.repo';
-import { defineStaffRead } from './index';
+import { defineStaffRead, StaffOperationError } from './index';
 import { toPublicMaterial } from './inventory';
 
 const inventory = new InventoryRepository();
@@ -106,5 +107,77 @@ export const materialList = defineStaffRead({
     }
 
     return list;
+  },
+});
+
+export const materialDetail = defineStaffRead({
+  id: 'materials.get',
+  description: 'Read a material and linked product IDs. Stored width is in inches and rollLengthFt is in feet when populated.',
+  transports: [{ method: 'GET', path: '/api/materials/:id' }],
+  input: z.object({ materialId: z.string().min(1) }).strict(),
+  available: () => true,
+  authorize: () => {},
+  async read({ organizationId }, { materialId }) {
+    const material = await inventory.getMaterialById(organizationId, materialId);
+    if (!material) throw new StaffOperationError(404, 'Material not found');
+    const linkedProducts = await inventory.listProductsForMaterial(organizationId, materialId, { activeOnly: true });
+    return { ...toPublicMaterial(material), linkedProductIds: linkedProducts.map(product => product.id) };
+  },
+});
+
+// Families organize concrete variants. Inventory selectors still use Material IDs.
+export const materialFamilyList = defineStaffRead({
+  id: 'materialFamilies.list',
+  description: 'List material families, dimensions and concrete variants',
+  transports: [{ method: 'GET', path: '/api/material-families' }],
+  input: z.object({}).strict(),
+  available: () => true,
+  authorize: () => {},
+  async read({ organizationId }) {
+    const families = await db.select().from(materialFamilies).where(eq(materialFamilies.organizationId, organizationId)).orderBy(materialFamilies.name);
+    const familyIds = families.map((family) => family.id);
+    if (!familyIds.length) return [];
+    const [variants, dimensions, values] = await Promise.all([
+      db.select().from(materials).where(and(eq(materials.organizationId, organizationId), inArray(materials.materialFamilyId, familyIds))).orderBy(materials.name),
+      db.select().from(materialFamilyVariantDimensions).where(and(eq(materialFamilyVariantDimensions.organizationId, organizationId), inArray(materialFamilyVariantDimensions.materialFamilyId, familyIds))).orderBy(materialFamilyVariantDimensions.sortOrder),
+      db.select().from(materialVariantValues).where(eq(materialVariantValues.organizationId, organizationId)),
+    ]);
+    const valuesByMaterial = new Map<string, typeof values>();
+    for (const value of values) valuesByMaterial.set(value.materialId, [...(valuesByMaterial.get(value.materialId) ?? []), value]);
+    return families.map((family) => ({
+      ...family,
+      dimensions: dimensions.filter((dimension) => dimension.materialFamilyId === family.id),
+      variants: variants.filter((material) => material.materialFamilyId === family.id)
+        .map((material) => ({ ...toPublicMaterial(material), variantValues: valuesByMaterial.get(material.id) ?? [] })),
+    }));
+  },
+});
+
+export const materialFamilyDetail = defineStaffRead({
+  id: 'materialFamilies.get',
+  description: 'Read a material family, dimensions and concrete variants',
+  transports: [{ method: 'GET', path: '/api/material-families/:id' }],
+  input: z.object({ familyId: z.string().min(1) }).strict(),
+  available: () => true,
+  authorize: () => {},
+  async read({ organizationId }, { familyId }) {
+    const context = await materialFamilyCreationService.getFamilyContext(organizationId, familyId);
+    if (!context) throw new StaffOperationError(404, 'Material family not found');
+    const variantIds = context.variants.map(({ id }) => id);
+    const values = variantIds.length ? await db.select().from(materialVariantValues).where(and(
+      eq(materialVariantValues.organizationId, organizationId),
+      inArray(materialVariantValues.materialId, variantIds),
+    )) : [];
+    const valuesByMaterial = new Map<string, typeof values>();
+    for (const value of values) {
+      const materialValues = valuesByMaterial.get(value.materialId) ?? [];
+      materialValues.push(value);
+      valuesByMaterial.set(value.materialId, materialValues);
+    }
+    return {
+      ...context.family,
+      dimensions: context.dimensions,
+      variants: context.variants.map((material) => ({ ...toPublicMaterial(material), variantValues: valuesByMaterial.get(material.id) ?? [] })),
+    };
   },
 });

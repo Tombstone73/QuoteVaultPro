@@ -20,7 +20,7 @@ import { materialFamilyAssignmentService, MaterialFamilyAssignmentError } from "
 import { materialFamilyLifecycleService, MaterialFamilyLifecycleError } from "../services/materialFamilyLifecycle.service";
 import { materialMutationService, MaterialMutationError } from "../services/materialMutation.service";
 import { materialFamilyCreationService } from "../services/materialFamilyCreation.service";
-import { registerMaterialCatalogRoutes } from './materialCatalog.routes';
+import { registerMaterialCatalogRoutes, registerMaterialDetailRoute, registerMaterialFamilyReadRoutes } from './materialCatalog.routes';
 import { materialCreateDocument, familyFields, dimensionFields, familyForm, familyBatchOperation } from '../services/inventory/materialFamilyBatch';
 import { normalizeMaterialPurchaseUnits } from '../services/inventory/materialPurchaseUnits';
 import { prepareLineCreateRequest, readLineCreateResult, runLineCreateRequest } from "../services/lineCreateRequests";
@@ -6204,22 +6204,8 @@ export async function registerOrderRoutes(
         }
     });
 
-    inventoryOps.register(defineStaffRead({ id: 'materials.get', description: 'Read a material and linked product IDs. Stored width is in inches and rollLengthFt is in feet when populated.', transports: [{ method: 'GET', path: '/api/materials/:id' }],
-        input: z.object({ materialId: z.string().min(1) }).strict(), available: () => true, authorize: () => {}, async read({ organizationId }, { materialId }) {
-            const material = await storage.getMaterialById(organizationId, materialId);
-            if (!material) throw new InventoryOperationError(404, 'Material not found');
-            const linkedProducts = await storage.listProductsForMaterial(organizationId, materialId, { activeOnly: true });
-            return { ...toPublicMaterial(material), linkedProductIds: linkedProducts.map(product => product.id) };
-        } }));
-    app.get('/api/materials/:id', isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            res.json({ success: true, data: await inventoryOps.read('materials.get', inventoryActor(req), { materialId: req.params.id }) });
-        } catch (err) {
-            if (err instanceof InventoryOperationError) return res.status(err.status).json({ error: err.message });
-            console.error('Error fetching material', err);
-            res.status(500).json({ error: 'Failed to fetch material' });
-        }
-    });
+    // Mount the Material ID route after the existing static /api/materials paths.
+    registerMaterialDetailRoute(app, { isAuthenticated, tenantContext });
 
     inventoryOps.register(inventoryWrite({ id: 'materials.duplicate', description: 'Duplicate material configuration and active product links with zero starting stock', transports: [{ method: 'POST', path: '/api/materials/:id/duplicate' }],
         input: z.object({ materialId: z.string().min(1) }).strict(), available: familyAdmin, authorize: () => {}, version: '1', effects: ['Create active independent material with unique name and SKU and zero stock', 'Copy eligible active product links'],
@@ -6926,57 +6912,7 @@ export async function registerOrderRoutes(
 
     app.post('/api/orders/:orderId/internal-notes', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.internalNoteCreate, 201, 'Order internal note added'));
 
-    // Families are organizational only; selectors continue to use /api/materials
-    // and therefore receive concrete inventory-bearing Material IDs.
-    inventoryOps.register(defineStaffRead({ id: 'materialFamilies.list', description: 'List material families, dimensions and concrete variants', transports: [{ method: 'GET', path: '/api/material-families' }],
-        input: z.object({}).strict(), available: () => true, authorize: () => {}, async read({ organizationId }) {
-            const families = await db.select().from(materialFamilies).where(eq(materialFamilies.organizationId, organizationId)).orderBy(materialFamilies.name);
-            const familyIds = families.map((family) => family.id);
-            if (!familyIds.length) return [];
-            const [variants, dimensions, values] = await Promise.all([
-                db.select().from(materials).where(and(eq(materials.organizationId, organizationId), inArray(materials.materialFamilyId, familyIds))).orderBy(materials.name),
-                db.select().from(materialFamilyVariantDimensions).where(and(eq(materialFamilyVariantDimensions.organizationId, organizationId), inArray(materialFamilyVariantDimensions.materialFamilyId, familyIds))).orderBy(materialFamilyVariantDimensions.sortOrder),
-                db.select().from(materialVariantValues).where(eq(materialVariantValues.organizationId, organizationId)),
-            ]);
-            const valuesByMaterial = new Map<string, typeof values>();
-            for (const value of values) valuesByMaterial.set(value.materialId, [...(valuesByMaterial.get(value.materialId) ?? []), value]);
-            return families.map((family) => ({ ...family,
-                dimensions: dimensions.filter((dimension) => dimension.materialFamilyId === family.id),
-                variants: variants.filter((material) => material.materialFamilyId === family.id).map((material) => ({ ...toPublicMaterial(material), variantValues: valuesByMaterial.get(material.id) ?? [] })),
-            }));
-        } }));
-    app.get('/api/material-families', isAuthenticated, tenantContext, async (req: any, res) => {
-        try { return res.json({ success: true, data: await inventoryOps.read('materialFamilies.list', inventoryActor(req), {}) }); }
-        catch (error) { if (error instanceof InventoryOperationError) return res.status(error.status).json({ error: error.message }); console.error('Error listing material families', error); return res.status(500).json({ error: 'Failed to list material families' }); }
-    });
-
-    inventoryOps.register(defineStaffRead({ id: 'materialFamilies.get', description: 'Read a material family, dimensions and concrete variants', transports: [{ method: 'GET', path: '/api/material-families/:id' }],
-        input: z.object({ familyId: z.string().min(1) }).strict(), available: () => true, authorize: () => {}, async read({ organizationId }, { familyId }) {
-            const context = await materialFamilyCreationService.getFamilyContext(organizationId, familyId);
-            if (!context) throw new InventoryOperationError(404, 'Material family not found');
-            const variantIds = context.variants.map(({ id }) => id);
-            const values = variantIds.length ? await db.select().from(materialVariantValues).where(and(
-                eq(materialVariantValues.organizationId, organizationId),
-                inArray(materialVariantValues.materialId, variantIds),
-            )) : [];
-            const valuesByMaterial = new Map<string, typeof values>();
-            for (const value of values) {
-                const materialValues = valuesByMaterial.get(value.materialId) ?? [];
-                materialValues.push(value);
-                valuesByMaterial.set(value.materialId, materialValues);
-            }
-            return { ...context.family, dimensions: context.dimensions,
-                variants: context.variants.map((material) => ({ ...toPublicMaterial(material), variantValues: valuesByMaterial.get(material.id) ?? [] })),
-            };
-        } }));
-    app.get('/api/material-families/:id', isAuthenticated, tenantContext, async (req: any, res) => {
-        try { return res.json({ success: true, data: await inventoryOps.read('materialFamilies.get', inventoryActor(req), { familyId: req.params.id }) });
-        } catch (error) {
-            if (error instanceof InventoryOperationError) return res.status(error.status).json({ error: error.message });
-            console.error('Error loading material family', error);
-            return res.status(500).json({ error: 'Failed to load material family' });
-        }
-    });
+    registerMaterialFamilyReadRoutes(app, { isAuthenticated, tenantContext });
 
     inventoryOps.register(inventoryWrite({ id: 'materialFamilies.create', description: 'Create an organizational family with initial variant dimensions', transports: [{ method: 'POST', path: '/api/material-families' }],
         input: familyForm.refine(i => new Set(i.dimensions.map(d => d.key)).size === i.dimensions.length, 'Dimension keys must be unique'),
