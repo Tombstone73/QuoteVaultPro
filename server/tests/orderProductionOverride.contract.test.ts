@@ -8,6 +8,7 @@ describe("Order Complete Production override contract", () => {
   const route = source("server/routes/orders.routes.ts");
   const completion = source("server/routes/productionJobs.routes.ts");
   const policy = source("server/services/orderProductionCompletionPolicy.ts");
+  const boundary = source("server/services/orderProductionOverrideBoundary.ts");
 
   test("uses a side-effect-free preflight before confirmed bypass execution", () => {
     expect(route).toContain("listOrderProductionPrerequisitesToBypass");
@@ -27,11 +28,11 @@ describe("Order Complete Production override contract", () => {
   });
 
   test("records bypass provenance and avoids fabricated materials for manual work", () => {
-    expect(route).toContain('"order_complete_production_override" as const');
-    expect(route).toContain('"close_job_override_production_bootstrap" as const');
-    expect(route).toContain("production_prerequisites_bypassed");
-    expect(route).toContain("ORDER_PRODUCTION_PREREQUISITES_BYPASSED");
-    expect(route).toContain('designStatus: args.bypassedStages.includes("Design") ? "bypassed"');
+    expect(boundary).toContain('"order_complete_production_override" as const');
+    expect(boundary).toContain('"close_job_override_production_bootstrap" as const');
+    expect(boundary).toContain("production_prerequisites_bypassed");
+    expect(boundary).toContain("ORDER_PRODUCTION_PREREQUISITES_BYPASSED");
+    expect(boundary).toContain('designStatus: args.bypassedStages.includes("Design") ? "bypassed"');
     expect(completion).toContain("if (!manualOverride)");
     expect(completion).toContain("materialsConsumed: !manualOverride");
   });

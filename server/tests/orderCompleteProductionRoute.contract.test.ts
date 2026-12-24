@@ -20,15 +20,16 @@ describe("Order Complete Production canonical workflow contract", () => {
   test("uses a confirmed prerequisite bypass without fabricating normal completion", async () => {
     const route = await source("server/routes/orders.routes.ts");
     const productionJobsRoute = await source("server/routes/productionJobs.routes.ts");
+    const boundary = await source("server/services/orderProductionOverrideBoundary.ts");
 
     expect(route).toContain('!== "fulfillment"');
     expect(route).toContain("PRODUCTION_RUN_OUTCOME_REQUIRED");
     expect(route).toContain("PRODUCTION_BYPASS_CONFIRMATION_REQUIRED");
     expect(route).toContain("confirmBypass");
     expect(route).toContain("bypassOrderProductionPrerequisites");
-    expect(route).toContain('status: "void"');
-    expect(route).toContain("production_prerequisites_bypassed");
-    expect(route).toContain("ORDER_PRODUCTION_PREREQUISITES_BYPASSED");
+    expect(boundary).toContain('status: "void"');
+    expect(boundary).toContain("production_prerequisites_bypassed");
+    expect(boundary).toContain("ORDER_PRODUCTION_PREREQUISITES_BYPASSED");
     expect(productionJobsRoute).toContain("manualOverride");
     expect(productionJobsRoute).toContain("materialsConsumed: !manualOverride");
   });

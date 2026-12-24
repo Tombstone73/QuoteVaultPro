@@ -13,7 +13,7 @@ import {
 } from "@shared/schema";
 import { ACTIVE_PRODUCTION_RUN_STATUSES } from "@shared/productionRunLifecycle";
 
-import { bypassOrderProductionPrerequisites } from "../routes/orders.routes";
+import { bypassOrderProductionPrerequisites } from "./orderProductionOverrideBoundary";
 import { completeProductionJobWorkflow } from "../routes/productionJobs.routes";
 import { listOrderProductionPrerequisitesToBypass } from "./orderProductionCompletionPolicy";
 import { FulfillmentDashboardRepo } from "./fulfillment/repository";
