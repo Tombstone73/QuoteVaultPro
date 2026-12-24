@@ -18,6 +18,7 @@ type QuoteLineFixture = {
   height: string;
   status: "active";
   description: string | null;
+  updatedAt?: string;
 };
 type QuoteFixture = {
   listLabel?: string | null;
@@ -25,6 +26,7 @@ type QuoteFixture = {
   shipToCity?: string | null;
   id: string;
   revision: number;
+  label?: string | null;
   customerId: string;
   shippingInstructions?: string | null;
   shippingMethod?: string | null;
@@ -40,6 +42,7 @@ const mockNavigate = jest.fn<(destination: string) => void>();
 const mockLocation = { pathname: "/quotes/q/edit", search: "", state: null };
 const mockProducts: import("@shared/schema").Product[] = [];
 const mockApiRequest = jest.fn<(method: string, url: string, data?: Record<string, unknown>) => Promise<QuoteApiResponse>>();
+const mockToast = jest.fn();
 
 jest.unstable_mockModule("@tanstack/react-query", () => ({
   useQuery: ({ queryKey }: { queryKey: readonly unknown[] }) => ({ data: queryKey[0] === "/api/quotes" ? mockQuote : queryKey[0] === "/api/products" ? mockProducts : undefined }),
@@ -47,7 +50,7 @@ jest.unstable_mockModule("@tanstack/react-query", () => ({
   useMutation: <Variables, Result>({ mutationFn }: { mutationFn: (variables: Variables) => Promise<Result> }) => ({ mutateAsync: mutationFn, isPending: false }),
 }));
 jest.unstable_mockModule("react-router-dom", () => ({ ...jest.requireActual<typeof import("react-router-dom")>("react-router-dom"), useParams: () => ({ id: "q" }), useLocation: () => mockLocation, useNavigate: () => mockNavigate }));
-jest.unstable_mockModule("@/hooks/use-toast", () => ({ useToast: () => ({ toast: jest.fn() }) }));
+jest.unstable_mockModule("@/hooks/use-toast", () => ({ useToast: () => ({ toast: mockToast }) }));
 jest.unstable_mockModule("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: "staff", role: "employee" } }) }));
 jest.unstable_mockModule("@/hooks/useOrgPreferences", () => ({ useOrgPreferences: () => ({ preferences: undefined }) }));
 jest.unstable_mockModule("@/hooks/useOrders", () => ({ useConvertQuoteToOrder: () => ({ mutateAsync: jest.fn() }) }));
@@ -204,6 +207,167 @@ test("artwork persistence uses the configured payload and advances the revision 
     await act(async () => { await editor.result.current.handlers.saveQuote(); });
     expect(mockApiRequest).toHaveBeenLastCalledWith("PATCH", "/api/quotes/q/editor-save", expect.objectContaining({ lines: expect.objectContaining({ delete: [] }) }));
   } finally { editor.unmount(); mockProducts.length = 0; }
+});
+
+function incrementalQuote(): QuoteFixture {
+  const line: QuoteLineFixture = {
+    id: "line", productId: "product", productName: "Vinyl", quantity: 1, width: "24", height: "36",
+    linePrice: "10", status: "active", description: null, updatedAt: "2026-11-25T12:00:00Z",
+  };
+  return { id: "q", revision: 7, customerId: "customer", label: "Original", lineItems: [line, { ...line, id: "other" }] };
+}
+
+test.each(["stale preflight", "concurrent header", "concurrent other line", "missing saved line"])(
+  "incremental save reports %s and keeps its reviewed revision and draft",
+  async (scenario) => {
+    mockQuote = incrementalQuote();
+    mockApiRequest.mockClear();
+    mockClient.setQueryData.mockClear();
+    mockToast.mockClear();
+    let written = false;
+    mockApiRequest.mockImplementation(async (method, url) => {
+      if (url.endsWith("/editor-save")) throw new Error("409: Quote changed. Reload before saving.");
+      if (method === "PATCH") {
+        written = true;
+        return { ok: true, json: async () => ({ id: "line" }) };
+      }
+      const after = { ...mockQuote, revision: 8 };
+      const [own, other] = mockQuote.lineItems;
+      if (scenario === "stale preflight") return { ok: true, json: async () => after };
+      if (!written) return { ok: true, json: async () => mockQuote };
+      if (scenario === "concurrent header") after.label = "Another session";
+      if (scenario === "concurrent other line") after.lineItems = [own, { ...other, updatedAt: "2026-11-25T12:01:00Z" }];
+      if (scenario === "missing saved line") after.lineItems = [other];
+      return { ok: true, json: async () => after };
+    });
+    const editor = renderHook(() => useQuoteEditorState());
+    try {
+      act(() => editor.result.current.handlers.updateLineItemLocal("line", { description: "Keep me" }));
+      await act(async () => { expect(await editor.result.current.handlers.saveLineItem("line")).toBe(false); });
+      expect(written).toBe(scenario !== "stale preflight");
+      expect(mockClient.setQueryData).not.toHaveBeenCalled();
+      expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({
+        description: expect.stringContaining(scenario === "missing saved line" ? "could not be confirmed" : "changed in another session"),
+      }));
+      expect(editor.result.current.lineItems[0].description).toBe("Keep me");
+      expect(editor.result.current.hasUnsavedChanges).toBe(true);
+      await act(async () => {
+        await expect(editor.result.current.handlers.saveQuote()).rejects.toThrow("409");
+      });
+      expect(mockApiRequest).toHaveBeenLastCalledWith("PATCH", "/api/quotes/q/editor-save", expect.objectContaining({ expectedRevision: 7 }));
+    } finally { editor.unmount(); }
+  },
+);
+
+test("overlapping line saves wait for readback and preserve a newer local edit", async () => {
+  mockQuote = incrementalQuote();
+  mockApiRequest.mockClear();
+  mockClient.setQueryData.mockClear();
+  let completeFirstRead!: (response: QuoteApiResponse) => void;
+  let markReadPending!: () => void;
+  const readPending = new Promise<void>(resolve => { markReadPending = resolve; });
+  const methods: string[] = [];
+  let awaitingFirstRead = false;
+  mockApiRequest.mockImplementation(async (method, url) => {
+    methods.push(`${method} ${url}`);
+    if (method === "PATCH") {
+      mockQuote = { ...mockQuote, revision: mockQuote.revision + 1 };
+      awaitingFirstRead = url.endsWith("/line");
+    } else if (awaitingFirstRead) {
+      awaitingFirstRead = false;
+      return new Promise<QuoteApiResponse>(resolve => {
+        completeFirstRead = resolve;
+        markReadPending();
+      });
+    }
+    return { ok: true, json: async () => mockQuote };
+  });
+  const editor = renderHook(() => useQuoteEditorState());
+  try {
+    let first!: Promise<boolean>;
+    let second!: Promise<boolean>;
+    await act(async () => {
+      first = editor.result.current.handlers.saveLineItem("line");
+      await readPending;
+      second = editor.result.current.handlers.saveLineItem("other");
+    });
+    expect(methods).toEqual(["GET /api/quotes/q", "PATCH /api/quotes/q/line-items/line", "GET /api/quotes/q"]);
+    act(() => editor.result.current.handlers.updateLineItemLocal("line", { description: "Typed during readback" }));
+    const firstReadback = mockQuote;
+    await act(async () => {
+      completeFirstRead({ ok: true, json: async () => firstReadback });
+      await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
+    });
+    expect(methods.slice(3)).toEqual(["GET /api/quotes/q", "PATCH /api/quotes/q/line-items/other", "GET /api/quotes/q"]);
+    expect(mockClient.setQueryData.mock.calls.map(([, quote]) => (quote as QuoteFixture).revision)).toEqual([8, 9]);
+    expect(editor.result.current.lineItems[0].description).toBe("Typed during readback");
+    expect(editor.result.current.hasUnsavedChanges).toBe(true);
+  } finally { editor.unmount(); }
+});
+
+test("line save and artwork staging of the same draft share one create request", async () => {
+  mockQuote = incrementalQuote();
+  mockProducts.push({ id: "product", name: "Vinyl", optionsJson: [] } as unknown as import("@shared/schema").Product);
+  mockApiRequest.mockClear();
+  mockClient.setQueryData.mockClear();
+  let completeCreate!: (response: QuoteApiResponse) => void;
+  let markCreatePending!: () => void;
+  const createPending = new Promise<void>(resolve => { markCreatePending = resolve; });
+  mockApiRequest.mockImplementation(async (method) => {
+    if (method === "POST") return new Promise<QuoteApiResponse>(resolve => {
+      completeCreate = resolve;
+      markCreatePending();
+    });
+    return { ok: true, json: async () => mockQuote };
+  });
+  const editor = renderHook(() => useQuoteEditorState());
+  try {
+    await act(async () => { await editor.result.current.handlers.createDraftLineItem("product"); });
+    const key = editor.result.current.lineItems[2].tempId!;
+    await act(async () => { editor.result.current.handlers.updateLineItemLocal(key, { quantity: 3, description: "Submitted" }); });
+    let saving!: Promise<boolean>;
+    let staging!: Promise<{ quoteId: string; lineItemId: string }>;
+    await act(async () => {
+      saving = editor.result.current.handlers.saveLineItem(key);
+      staging = editor.result.current.handlers.ensureLineItemId(key);
+      await createPending;
+    });
+    act(() => editor.result.current.handlers.updateLineItemLocal(key, { description: "Newer artwork draft note" }));
+    const saved = { ...mockQuote.lineItems[0], id: "created", quantity: 3 };
+    mockQuote = { ...mockQuote, revision: 8, lineItems: [...mockQuote.lineItems, saved] };
+    await act(async () => {
+      completeCreate({ ok: true, json: async () => saved });
+      await expect(saving).resolves.toBe(true);
+      await expect(staging).resolves.toEqual({ quoteId: "q", lineItemId: "created" });
+    });
+    expect(mockApiRequest.mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
+    expect(editor.result.current.lineItems[2]).toMatchObject({ id: "created", tempId: key, description: "Newer artwork draft note" });
+    expect(mockClient.setQueryData).toHaveBeenLastCalledWith(["/api/quotes", "q"], mockQuote);
+    await expect(editor.result.current.handlers.ensureLineItemId(key)).resolves.toEqual({ quoteId: "q", lineItemId: "created" });
+    expect(mockApiRequest.mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
+  } finally { editor.unmount(); mockProducts.length = 0; }
+});
+
+test.each(["same-line concurrent edit", "older readback"])("incremental confirmation accepts a %s when the other fields match", async (scenario) => {
+  mockQuote = incrementalQuote();
+  mockClient.setQueryData.mockClear();
+  let written = false;
+  const acknowledged = {
+    ...mockQuote, revision: scenario === "older readback" ? 6 : 9,
+    lineItems: [{ ...mockQuote.lineItems[0], description: "Different from submitted" }, mockQuote.lineItems[1]],
+  };
+  mockApiRequest.mockImplementation(async (method) => {
+    if (method === "PATCH") written = true;
+    return { ok: true, json: async () => written ? acknowledged : mockQuote };
+  });
+  const editor = renderHook(() => useQuoteEditorState());
+  try {
+    act(() => editor.result.current.handlers.updateLineItemLocal("line", { description: "Local submitted text" }));
+    await act(async () => { expect(await editor.result.current.handlers.saveLineItem("line")).toBe(true); });
+    expect(mockClient.setQueryData).toHaveBeenCalledWith(["/api/quotes", "q"], acknowledged);
+    expect(editor.result.current.lineItems[0].description).toBe("Local submitted text");
+    expect(editor.result.current.hasUnsavedChanges).toBe(true);
+  } finally { editor.unmount(); }
 });
 
 beforeAll(async () => {

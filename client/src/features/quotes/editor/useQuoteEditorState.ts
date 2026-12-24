@@ -34,6 +34,7 @@ import {
     reconcileUpdatedQuoteLines,
     type QuoteEditorSaveReceipt,
 } from "./quoteDraftSaveReconciliation";
+import { assertReviewedQuoteRevision, confirmIncrementalQuoteLineWrite } from "./quoteIncrementalWriteConfirmation";
 import { productRequiresEnteredDimensions } from "@shared/productMeasurementMode";
 import { getProductWorkflowDefaults } from "@shared/productWorkflowIntent";
 import { hydrateLineItemEditPricingState } from "@shared/lineItemPriceOverrides";
@@ -255,31 +256,17 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
 
     const assertCurrentQuoteRevision = async (id: string): Promise<QuoteWithRelations> => {
         const current = await readCurrentQuote(id);
-        if (confirmedQuoteRevisionRef.current !== current.revision) {
-            throw new Error("This Quote changed in another session. Reload before saving your changes.");
-        }
+        assertReviewedQuoteRevision(confirmedQuoteRevisionRef.current, current.revision);
         return current;
     };
 
     const confirmOwnLineWrite = async (id: string, before: QuoteWithRelations, ownLineId: string | null) => {
         const current = await readCurrentQuote(id);
-        if (ownLineId && !current.lineItems?.some((line) => line.id === ownLineId)) {
-            throw new Error("The saved line could not be confirmed. Your draft is retained; retry before continuing.");
-        }
-        // An independent header or another line edit must not be accepted as our
-        // own revision advance. Keep the old token so the next header save fails stale.
-        const headerFields = ["customerId", "contactId", "label", "requestedDueDate", "deadlineJson", "shippingMethod", "shippingCents", "shippingInstructions", "customerNotes", "visibleInCustomerPortal", "shipToCompany", "shipToName", "shipToEmail", "shipToPhone", "shipToAddress1", "shipToAddress2", "shipToCity", "shipToState", "shipToPostalCode", "shipToCountry"] as const;
-        const headerChanged = headerFields.some((field) => JSON.stringify(before[field]) !== JSON.stringify(current[field]));
-        const otherLines = (value: QuoteWithRelations) => (value.lineItems ?? [])
-            .filter((line) => line.id !== ownLineId)
-            .map((line) => ({ id: line.id, updatedAt: (line as { updatedAt?: Date | string | null }).updatedAt ?? null }));
-        if (headerChanged || JSON.stringify(otherLines(before)) !== JSON.stringify(otherLines(current))) {
-            throw new Error("This Quote also changed in another session. Reload before saving the remaining changes.");
-        }
-        confirmedQuoteRevisionRef.current = current.revision;
-        if (ownLineId && !before.lineItems?.some((line) => line.id === ownLineId)) {
+        const { revision, createdLineId } = confirmIncrementalQuoteLineWrite(before, current, ownLineId);
+        confirmedQuoteRevisionRef.current = revision;
+        if (createdLineId) {
             const ids = ownCreatedQuoteLinesRef.current.get(id) ?? new Set<string>();
-            ids.add(ownLineId);
+            ids.add(createdLineId);
             ownCreatedQuoteLinesRef.current.set(id, ids);
         }
         queryClientInstance.setQueryData(["/api/quotes", id], current);

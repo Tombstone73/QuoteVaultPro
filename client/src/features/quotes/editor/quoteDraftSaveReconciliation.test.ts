@@ -23,6 +23,19 @@ test("initial create reconciles line identity independently of the latest editab
     ]);
 });
 
+test("initial create adopts identities by readback position when returned lines are reordered", () => {
+    const second = { ...submitted, tempId: "second", productId: "second-product", description: "Second" };
+    const reversed = {
+        ...confirmed,
+        lineItems: [{ ...savedLine, id: "second-id", productId: second.productId, description: "Second" }, savedLine],
+    };
+    const result = reconcileCreatedQuoteLines(reversed, [submitted, second]);
+    expect(result.reconcileCurrentLines([submitted, second])).toMatchObject([
+        { tempId: "temp-line", productId: "product", id: "second-id" },
+        { tempId: "second", productId: "second-product", id: "confirmed" },
+    ]);
+});
+
 test("a transactional acknowledgement must confirm each requested created line in the saved quote", () => {
     expect(() => reconcileUpdatedQuoteLines({
         quote: confirmed, changed: true, created: [{ clientKey: "temp-line", id: "absent" }],
