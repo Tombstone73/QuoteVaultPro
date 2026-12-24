@@ -49,6 +49,97 @@ async function columnWidth(header) {
   return header.evaluate(cell => parseFloat(cell.closest('table').querySelectorAll('col')[cell.cellIndex].style.width));
 }
 
+async function verifyScrollGeometry(page, table, path) {
+  await page.setViewportSize({ width: 740, height: 800 });
+  const materials = path === '/materials';
+  const geometry = await table.evaluate(async (node, materials) => {
+    const panel = node.closest('[role="tabpanel"]');
+    const scroll = materials ? panel : node.parentElement;
+    const header = node.tHead;
+    const actions = header.querySelector('th[title="Actions"]');
+    const x = element => element.getBoundingClientRect().left;
+    const firstCell = header.rows[0].cells[0];
+    const start = x(firstCell);
+    const actionsRight = actions.getBoundingClientRect().right;
+    scroll.scrollTo(150, materials ? 600 : 0);
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const maxMisalignment = Math.max(...Array.from(header.rows[0].cells, (cell, i) =>
+      Math.abs(x(cell) - x(node.tBodies[0].rows[0].cells[i]))));
+    return {
+      scrollLeft: scroll.scrollLeft, scrollTop: scroll.scrollTop,
+      firstCellShift: start - x(firstCell), actionsShift: actionsRight - actions.getBoundingClientRect().right,
+      maxMisalignment, documentOverflow: document.documentElement.scrollWidth - innerWidth,
+      headerOffset: header.getBoundingClientRect().top - panel.getBoundingClientRect().top,
+    };
+  }, materials);
+  expect(geometry.scrollLeft).toBeGreaterThan(0);
+  expect(Math.abs(geometry.firstCellShift - geometry.scrollLeft)).toBeLessThanOrEqual(1);
+  expect(geometry.maxMisalignment).toBeLessThanOrEqual(1);
+  expect(geometry.documentOverflow).toBeLessThanOrEqual(1);
+  if (materials) {
+    expect(geometry.scrollTop).toBe(600);
+    expect(Math.abs(geometry.headerOffset)).toBeLessThanOrEqual(1);
+  } else {
+    expect(Math.abs(geometry.actionsShift)).toBeLessThanOrEqual(1);
+  }
+  if (path === '/orders') {
+    const bar = page.locator('[aria-label="Orders horizontal scroll"]');
+    await expect.poll(() => bar.evaluate(node => node.scrollLeft)).toBe(geometry.scrollLeft);
+    await bar.evaluate(node => { node.scrollLeft = 35; });
+    await expect.poll(() => table.evaluate(node => node.parentElement.scrollLeft)).toBe(35);
+  }
+}
+
+async function verifyInvoiceScopes(browser) {
+  const page = await browser.newPage({ viewport: { width: 1600, height: 980 }, serviceWorkers: 'block' });
+  const profiles = [
+    { org: 'qa-org', user: 'qa-staff', width: 94, autoFit: false },
+    { org: 'qa-org', user: 'qa-other-staff', width: 106, autoFit: true },
+    { org: 'qa-other-org', user: 'qa-staff', width: 118, autoFit: true },
+  ];
+  const keyFor = ({ org, user }) => `tableConfig:global_invoices:org_${org}:user_${user}`;
+  let profile = profiles[0];
+  try {
+    await page.route('**/api/auth/session', route => route.fulfill({ json: { authenticated: true, user: {
+      id: profile.user, email: 'fixture@example.invalid', accountType: 'STAFF', role: 'admin',
+      firstName: 'Synthetic', lastName: 'Tester', isAdmin: true, lastActiveOrgId: profile.org,
+    } } }));
+    await page.route('**/api/me/orgs', route => route.fulfill({ json: { success: true, data: {
+      orgs: [{ id: profile.org, name: 'Test organization', role: 'admin' }], lastActiveOrgId: profile.org,
+    } } }));
+    await page.addInitScript(layouts => {
+      if (sessionStorage.getItem('scope-layouts-seeded')) return;
+      for (const { key, width, autoFit } of layouts) {
+        localStorage.setItem(key, JSON.stringify([{ id: 'customer', width, visible: true }]));
+        localStorage.setItem(`${key}:auto-fit`, String(autoFit));
+      }
+      sessionStorage.setItem('scope-layouts-seeded', 'true');
+    }, profiles.map(item => ({ ...item, key: keyFor(item) })));
+
+    for (profile of [...profiles, profiles[0]]) {
+      await page.goto(`${origin}/invoices`, { waitUntil: 'domcontentloaded', timeout: 90_000 });
+      const head = page.getByRole('table').filter({ hasText: customerName }).locator('thead th[title="Customer"]');
+      await expect(head).toBeVisible();
+      await expect.poll(() => columnWidth(head)).toBe(profile.width);
+      await page.getByTestId('invoice-columns-open').click();
+      const toggle = page.getByRole('switch', { name: 'Auto Fit', exact: true });
+      await expect(toggle).toBeChecked({ checked: profile.autoFit });
+      if (profile === profiles[1]) {
+        await toggle.click();
+        await expect(toggle).not.toBeChecked();
+        await expect.poll(async () => (await readLayout(page, keyFor(profile))).customer.width).toBe(profile.width);
+      }
+    }
+    for (const item of profiles) {
+      const fit = await page.evaluate(key => localStorage.getItem(`${key}:auto-fit`), keyFor(item));
+      expect(fit).toBe(String(item === profiles[2]));
+    }
+    console.log('PASS /invoices: account and organization layouts and Auto Fit persist independently in one browser');
+  } finally {
+    await page.close();
+  }
+}
+
 async function verify(browser, { path, key, toolbar, row, manual, resize, fit, hidden, actionsWidth }) {
   const page = await browser.newPage({ viewport: { width: 1600, height: 980 } });
   try {
@@ -105,7 +196,9 @@ async function verify(browser, { path, key, toolbar, row, manual, resize, fit, h
     expect(await columnWidth(head(resize[1]))).toBe(resizedWidth);
     expect(await columnWidth(head(manual[1]))).toBe(manual[2]);
     await expect(head(hidden[1])).toHaveCount(0);
-    console.log(`PASS ${path}: Auto Fit stores displayed widths and preserves manual, hidden, and control columns`);
+    if (!toolbar) await page.keyboard.press('Escape');
+    await verifyScrollGeometry(page, table, path);
+    console.log(`PASS ${path}: persisted Auto Fit widths, control columns, and mounted scroll geometry`);
   } catch (error) {
     const routeError = await page.getByText('Route Render Error', { exact: true }).count();
     if (routeError) console.error((await page.getByRole('tabpanel').textContent())?.trim());
@@ -124,6 +217,7 @@ let browser;
 try {
   browser = await chromium.launch({ headless: true, channel: 'chrome', executablePath: process.env.WORKSPACE_FIXTURE_CHROME });
   for (const test of cases) await verify(browser, test);
+  await verifyInvoiceScopes(browser);
 } catch (error) {
   console.error(error.stack ?? error);
   process.exitCode = 1;
