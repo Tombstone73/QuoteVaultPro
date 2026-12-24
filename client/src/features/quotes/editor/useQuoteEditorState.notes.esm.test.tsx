@@ -325,15 +325,32 @@ test("a failed transactional save keeps local line edits and the reviewed revisi
   const log = jest.spyOn(console, "log").mockImplementation(() => {});
   const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
   mockQuote = { id: "q", revision: 1, customerId: "customer", lineItems: [{ id: "line", productId: "product", productName: "Banner", quantity: 1, linePrice: "10", width: "24", height: "36", status: "active", description: null }] };
+  let conflict = true;
+  mockApiRequest.mockClear();
+  mockClient.setQueryData.mockClear();
   mockApiRequest.mockImplementation(async (method, url) => {
-    if (method === "PATCH" && url === "/api/quotes/q/editor-save") throw new Error("409: Quote changed; reload before saving.");
+    if (method === "PATCH" && url === "/api/quotes/q/editor-save") {
+      if (conflict) throw new Error("409: Quote changed; reload before saving.");
+      return { ok: true, json: async () => ({
+        quote: { ...mockQuote, revision: 2, lineItems: [{ ...mockQuote.lineItems[0], description: "Keep this edit" }] }, created: [], changed: true,
+      }) };
+    }
     return { ok: true, json: async () => mockQuote };
   });
   const editor = renderHook(() => useQuoteEditorState());
   act(() => editor.result.current.handlers.updateLineItemLocal("line", { description: "Keep this edit" }));
-  await expect(act(async () => { await editor.result.current.handlers.saveQuote(); })).rejects.toThrow("Quote changed");
+  await act(async () => {
+    await expect(editor.result.current.handlers.saveQuote()).rejects.toThrow("Quote changed");
+  });
   expect(editor.result.current.lineItems[0].description).toBe("Keep this edit");
-  expect(mockQuote.revision).toBe(1);
+  expect(editor.result.current.hasUnsavedChanges).toBe(true);
+  expect(mockClient.setQueryData).not.toHaveBeenCalled();
+  conflict = false;
+  await act(async () => { await editor.result.current.handlers.saveQuote(); });
+  const writes = mockApiRequest.mock.calls.filter(([method]) => method === "PATCH");
+  expect(writes.map(([, , payload]) => payload?.expectedRevision)).toEqual([1, 1]);
+  expect(writes[1][2]).toEqual(writes[0][2]);
+  expect(editor.result.current.hasUnsavedChanges).toBe(false);
   editor.unmount();
   errorLog.mockRestore();
   log.mockRestore();
@@ -361,6 +378,62 @@ test("an edit made during a pending save stays local and dirty after authoritati
   expect(editor.result.current.hasUnsavedChanges).toBe(true);
   editor.unmount();
   log.mockRestore();
+});
+
+test("reconciles older line values by keeping a newer override and adopting the new server identity", async () => {
+  const existing: QuoteLineFixture = { id: "line", productId: "product", productName: "Banner", quantity: 1, linePrice: "10", width: "24", height: "36", status: "active", description: null };
+  mockQuote = { id: "q", revision: 1, customerId: "customer", lineItems: [existing] };
+  mockProducts.push({ id: "product", name: "Banner", optionsJson: [] } as unknown as import("@shared/schema").Product);
+  mockApiRequest.mockClear();
+  mockClient.setQueryData.mockClear();
+  let release!: (value: QuoteApiResponse) => void;
+  mockApiRequest.mockImplementation(async (method) => method === "PATCH"
+    ? new Promise<QuoteApiResponse>(resolve => { release = resolve; })
+    : { ok: true, json: async () => mockQuote });
+  const editor = renderHook(() => useQuoteEditorState());
+  try {
+    await act(async () => { await editor.result.current.handlers.createDraftLineItem("product"); });
+    const tempId = editor.result.current.lineItems.find(line => !line.id)!.tempId!;
+    act(() => editor.result.current.handlers.updateLineItemLocal(tempId, { quantity: 3, width: 24, height: 36, linePrice: 30, description: "Submitted" }));
+    let saving!: ReturnType<typeof editor.result.current.handlers.saveQuote>;
+    act(() => { saving = editor.result.current.handlers.saveQuote(); });
+    await expect(editor.result.current.handlers.saveQuote()).rejects.toThrow("already in progress");
+    const override = { mode: "override_total_after_margin" as const, valueCents: 4600 };
+    act(() => editor.result.current.handlers.updateLineItemLocal(tempId, {
+      description: "Later edit", linePrice: 46, priceOverride: override, overridePriceCents: 4600,
+    }));
+    const confirmed = { ...mockQuote, revision: 2, lineItems: [
+      { ...existing, linePrice: "12.50" },
+      { ...existing, id: "saved-line", quantity: 3, linePrice: "32.50", description: "Submitted" },
+    ] };
+    await act(async () => {
+      release({ ok: true, json: async () => ({ quote: confirmed, created: [{ clientKey: tempId, id: "saved-line" }], changed: true }) });
+      await saving;
+    });
+    expect(editor.result.current.lineItems.find(line => line.id === "line")?.linePrice).toBe(12.5);
+    expect(editor.result.current.lineItems.find(line => line.id === "saved-line")).toMatchObject({
+      tempId, description: "Later edit", linePrice: 46, priceOverride: override, overridePriceCents: 4600,
+    });
+    expect(editor.result.current.hasUnsavedChanges).toBe(true);
+    expect(mockClient.setQueryData).toHaveBeenCalledWith(["/api/quotes", "q"], confirmed);
+
+    act(() => { saving = editor.result.current.handlers.saveQuote(); });
+    const patches = mockApiRequest.mock.calls.filter(([method]) => method === "PATCH");
+    expect(patches).toHaveLength(2);
+    expect(patches[1][2]).toMatchObject({
+      expectedRevision: 2, lines: { create: [], update: [{ id: "saved-line", data: { description: "Later edit", priceOverride: override } }] },
+    });
+    await act(async () => {
+      release({ ok: true, json: async () => ({
+        quote: { ...confirmed, revision: 3, lineItems: [confirmed.lineItems[0], {
+          ...confirmed.lineItems[1], description: "Later edit", linePrice: "46.00", priceOverride: override, overridePriceCents: 4600,
+        }] },
+        created: [], changed: true,
+      }) });
+      await saving;
+    });
+    expect(editor.result.current.hasUnsavedChanges).toBe(false);
+  } finally { editor.unmount(); mockProducts.length = 0; }
 });
 
 test('first explicit Quote save reads canonical state without overwriting edits made while creation is pending',async()=>{

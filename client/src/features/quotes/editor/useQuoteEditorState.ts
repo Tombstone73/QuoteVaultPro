@@ -24,10 +24,16 @@ import { buildDirectOrderPayloadFromEditorState, type DirectOrderPayload } from 
 import {
     mergeLineItemPatchSafely,
     reconcileLineItemListSafely,
-    resolveLineItemDisplayPriceCents,
 } from "@/components/orders/orderLineItemEditState";
-import { buildQuoteLineItemSavePayload, buildQuoteLineUpdate, hasExplicitLineItemPriceOverride } from "./quoteLineItemSavePayload";
+import { buildQuoteLineItemSavePayload, buildQuoteLineUpdate } from "./quoteLineItemSavePayload";
 import { cloneQuoteLineItemDraft, createQuoteLineItemTempId } from "./quoteLineItemClone";
+import {
+    getStableLineItemKey,
+    mapQuoteApiLineItemToDraft,
+    reconcileCreatedQuoteLines,
+    reconcileUpdatedQuoteLines,
+    type QuoteEditorSaveReceipt,
+} from "./quoteDraftSaveReconciliation";
 import { productRequiresEnteredDimensions } from "@shared/productMeasurementMode";
 import { getProductWorkflowDefaults } from "@shared/productWorkflowIntent";
 import { hydrateLineItemEditPricingState } from "@shared/lineItemPriceOverrides";
@@ -49,72 +55,6 @@ export type SaveQuoteResult =
     | { kind: "updated"; quoteId: string; quoteNumber?: string };
 
 export type QuoteDuplicateMode = "quote_only" | "quote_with_artwork";
-
-/**
- * Helper: Get stable key for line item (TEMP-FIRST for consistency across TEMP → PERMANENT transitions)
- */
-function getStableLineItemKey(li: QuoteLineItemDraft): string {
-    return li.tempId || li.id || "";
-}
-
-function getHydratedPriceOverride(item: any): any | null {
-    return item?.priceOverride ?? item?.specsJson?.priceOverride ?? null;
-}
-
-function mapQuoteApiLineItemToDraft(item: any, idx: number): QuoteLineItemDraft {
-    const parsedLinePrice = Number.parseFloat(item.linePrice);
-    const linePrice = Number.isFinite(parsedLinePrice)
-        ? parsedLinePrice
-        : resolveLineItemDisplayPriceCents(item) / 100;
-    const priceOverride = getHydratedPriceOverride(item);
-    const baseOverrideCents = Number(priceOverride?.baseCalculatedTotalCents);
-    const hasExplicitOverride = hasExplicitLineItemPriceOverride(item);
-    return {
-        id: item.id,
-        parentLineItemId: item.parentLineItemId ?? null,
-        plannedPrinter: item.plannedPrinter ?? null,
-        lineItemRole: item.lineItemRole ?? "standalone",
-        productId: item.productId,
-        productName: item.productName,
-        variantId: item.variantId,
-        variantName: item.variantName,
-        productType: item.productType || 'wide_roll',
-        isTaxableSnapshot: (item as any).isTaxableSnapshot ?? (item as any).product?.isTaxable ?? true,
-        status: (item as any).status || 'active',
-        width: Number.parseFloat(item.width),
-        height: Number.parseFloat(item.height),
-        quantity: item.quantity,
-        specsJson: item.specsJson || {},
-        optionSelectionsJson: (item as any).optionSelectionsJson ?? null,
-        pbv2TreeVersionId: (item as any).pbv2TreeVersionId ?? null,
-        pbv2SnapshotJson: (item as any).pbv2SnapshotJson ?? null,
-        pricedAt: (item as any).pricedAt ?? null,
-        materialUsages: (item as any).materialUsages ?? [],
-        selectedOptions: item.selectedOptions || [],
-        linePrice,
-        priceOverride: hasExplicitOverride ? priceOverride : null,
-        overridePriceCents: hasExplicitOverride && Number.isFinite(Number(item.overridePriceCents))
-            ? Math.round(Number(item.overridePriceCents))
-            : null,
-        overrideAt: item.overrideAt || null,
-        overrideByUserId: item.overrideByUserId || null,
-        overrideReason: item.overrideReason || null,
-        // Preserve the backend base price when an override is active.
-        priceOverridden: false,
-        overriddenPrice: null,
-        formulaLinePrice: Number.isFinite(baseOverrideCents)
-            ? baseOverrideCents / 100
-            : linePrice,
-        priceBreakdown: item.priceBreakdown,
-        displayOrder: item.displayOrder ?? idx,
-        description: item.description ?? null,
-        notes: (item.specsJson as any)?.notes || undefined,
-        productOptions: (item as any).productOptions || (item as any).product?.optionsJson || [],
-        requiresDesign: typeof item.requiresDesign === "boolean" ? item.requiresDesign : undefined,
-        requiresPrepress: typeof item.requiresPrepress === "boolean" ? item.requiresPrepress : null,
-        requiresProofApproval: typeof item.requiresProofApproval === "boolean" ? item.requiresProofApproval : null,
-    };
-}
 
 function hasQuoteLineItemPricingPatch(updates: Partial<QuoteLineItemDraft>): boolean {
     return [
@@ -1949,7 +1889,7 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
         }
 
         // Advance only from the confirmed server result; current edits stay untouched.
-        const advanceSavedBaseline = (savedQuote: QuoteWithRelations, submittedLines: QuoteLineItemDraft[]) => {
+        const advanceSavedBaseline = (savedQuote: QuoteWithRelations, savedLines: QuoteLineItemDraft[]) => {
                 savedSnapshotRef.current = {
                     selectedCustomerId: savedQuote.customerId ?? null,
                     selectedContactId: savedQuote.contactId ?? null,
@@ -1972,7 +1912,7 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
                     quoteTaxExempt,
                     quoteTaxRateOverride,
                     visibleInCustomerPortal,
-                    lineItems: submittedLines.map((line,index)=>{const saved=(savedQuote.lineItems ?? []).find(item=>item.id===line.id);return saved?{...mapQuoteApiLineItemToDraft(saved,index),tempId:line.tempId}:line;}),
+                    lineItems: savedLines,
                 };
                 setSavedBaselineVersion(version=>version+1);
 
@@ -2008,11 +1948,10 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
                 const persisted = await readCurrentQuote(newId);
                 if (persisted.id !== newId || !Number.isSafeInteger(persisted.revision)) throw new Error('Quote was created, but its saved state could not be confirmed. Your edits remain; do not create another Quote.');
                 confirmedQuoteRevisionRef.current = persisted.revision;
-                const adoptedLines = lineItems.map((line,index)=>({...line,id:persisted.lineItems?.[index]?.id ?? line.id}));
-                const ids = new Map(adoptedLines.map(line=>[getStableLineItemKey(line),line.id]));
-                setLineItems(current=>current.map(line=>({...line,id:line.id ?? ids.get(getStableLineItemKey(line))})));
+                const reconciliation = reconcileCreatedQuoteLines(persisted, lineItems);
+                setLineItems(reconciliation.reconcileCurrentLines);
                 queryClientInstance.setQueryData(['/api/quotes',newId],persisted);
-                advanceSavedBaseline(persisted,adoptedLines);
+                advanceSavedBaseline(persisted, reconciliation.getSavedLines());
 
                 toast({ title: "Quote saved", description: "Your new quote has been created and read back." });
                 // Return result instead of navigating
@@ -2072,31 +2011,9 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
                         create: newLines.map((li) => ({ clientKey: getStableLineItemKey(li), data: buildQuoteLineItemSavePayload(li) })),
                     },
                 };
-                const result = await saveQuoteMutation.mutateAsync(payload) as {
-                    quote: QuoteWithRelations;
-                    created: Array<{ clientKey: string; id: string }>;
-                    changed: boolean;
-                };
-                if (!result.quote || !Number.isSafeInteger(result.quote.revision)) throw new Error("The server did not confirm the persisted Quote revision.");
-                const createdIds = new Map((result.created ?? []).map((item) => [item.clientKey, item.id]));
-                if (newLines.some((line) => !createdIds.get(getStableLineItemKey(line)) ||
-                    !result.quote.lineItems?.some((saved) => saved.id === createdIds.get(getStableLineItemKey(line))))) {
-                    throw new Error("The server did not confirm every added line. Your work is retained; reload the saved Quote before retrying.");
-                }
-                const submittedLines = lineItems.map((li) => ({
-                    ...li, id: li.id ?? createdIds.get(getStableLineItemKey(li)),
-                    status: li.status === "canceled" ? "canceled" as const : "active" as const,
-                }));
-                setLineItems((current) => current.map((li) => {
-                    const id = li.id ?? createdIds.get(getStableLineItemKey(li));
-                    const submitted = lineItems.find((line) => getStableLineItemKey(line) === getStableLineItemKey(li));
-                    const saved = result.quote.lineItems?.find((line) => line.id === id);
-                    // Adopt canonical pricing/options only if the user has not edited
-                    // this row while the request was pending. Keep its stable UI key.
-                    return saved && submitted && editorSemanticEqual(li, submitted)
-                        ? { ...mapQuoteApiLineItemToDraft(saved, li.displayOrder ?? 0), tempId: li.tempId }
-                        : { ...li, id };
-                }));
+                const result = await saveQuoteMutation.mutateAsync(payload) as QuoteEditorSaveReceipt;
+                const reconciliation = reconcileUpdatedQuoteLines(result, lineItems, payload.lines.create.map(line => line.clientKey));
+                setLineItems(reconciliation.reconcileCurrentLines);
                 confirmedQuoteRevisionRef.current = result.quote.revision;
                 for (const id of deletedIds) ownCreatedQuoteLinesRef.current.get(quoteId!)?.delete(id);
                 queryClientInstance.setQueryData(["/api/quotes", quoteId], result.quote);
@@ -2108,7 +2025,7 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
                 queryClientInstance.invalidateQueries({ queryKey: ["/api/quotes"] });
                 void queryClientInstance.invalidateQueries({ queryKey: ["/api/quotes", quoteId] });
 
-                advanceSavedBaseline(result.quote, submittedLines);
+                advanceSavedBaseline(result.quote, reconciliation.getSavedLines());
 
                 // Return result for existing quote
                 return { kind: "updated", quoteId: quoteId!, quoteNumber: (quote as any)?.quoteNumber };
