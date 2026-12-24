@@ -108,6 +108,31 @@ test('source 3 and AI 3 do not leave a stale conflict or require artwork to crea
   expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId,org))).toEqual([]);
   expect((await repo.listEvents(org,id)).find(event=>event.eventType==='review.quote_created')?.metadataJson).toMatchObject({snapshotId:saved.snapshotId});
 });
+test('concurrent refreshes of the same saved draft allow one write and repeated refresh preserves its decisions', async () => {
+  const f = await fixture(3);
+  const saved = await service.saveReviewDraft({ ...identity(), draft: { ...f.input, reviewNotes: 'Retain staff review' } });
+  const endpoint = `/api/inbound-orders/${id}/review-draft/refresh-from-latest-parse`;
+  const refresh = (expectedSnapshotId: string | null) => request(app()).post(endpoint).send({ expectedSnapshotId });
+  const before = await repo.listReviewSnapshots(org, id);
+  const responses = await Promise.all([refresh(saved.snapshotId), refresh(saved.snapshotId)]);
+  expect(responses.map(response => response.status).sort()).toEqual([200, 409]);
+  const successful = responses.find(response => response.status === 200)!.body.data;
+  expect(responses.find(response => response.status === 409)!.body.message).toContain('Saved draft changed');
+  expect(await repo.listReviewSnapshots(org, id)).toHaveLength(before.length + 1);
+
+  const repeated = (await refresh(successful.snapshotId).expect(200)).body.data;
+  expect(repeated.snapshotId).not.toBe(successful.snapshotId);
+  expect(repeated.snapshotVersion).toBe(successful.snapshotVersion + 1);
+  expect(repeated.sourceParseAttemptId).toBe(saved.sourceParseAttemptId);
+  expect(repeated.reviewedCustomerJson).toEqual(successful.reviewedCustomerJson);
+  expect(repeated.reviewedOrderJson).toEqual(successful.reviewedOrderJson);
+  expect(repeated.reviewNotes).toBe('Retain staff review');
+  expect(repeated.reviewedLineItemsJson[0]).toMatchObject({
+    selectedProductId: f.product.id, selectedProductSource: 'staff_selected', quantity: 3, width: 24, height: 18,
+  });
+  expect((await service.getQuoteDraftPreview(identity())).blockingReasons).toEqual([]);
+  expect(await db.select().from(schema.orders).where(eq(schema.orders.organizationId, org))).toEqual([]);
+});
 test('required reason is backend-enforced; accepting source is allowed; prior resolutions remain valid', async()=>{
   const f=await fixture();await new InboundEmailIntakeSettingsService().updateSettings(org,{requireAiReviewCorrectionReason:true},{userId:user});
   await expect(confirm(f)).rejects.toThrow('reason required');

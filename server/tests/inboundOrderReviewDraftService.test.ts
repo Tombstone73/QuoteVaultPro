@@ -2772,6 +2772,92 @@ describe("InboundOrderService editable review draft", () => {
     expect(refreshed.reviewedLineItemsJson[0]).toMatchObject({ selectedProductId: saved.reviewedLineItemsJson[0].selectedProductId, width: 2, height: 2, optionSelectionsJson: selected });
   });
 
+  test("refresh uses the latest source line count and evidence while retaining staff decisions by position", async () => {
+    const baseLine = parsedDraft().lineItems[0];
+    const first = { ...baseLine, sourceText: "First sign" };
+    const second = { ...baseLine, sourceText: "Second sign", quantity: 2 };
+    const { repo } = makeRepository(inboundRecord(), parseAttempt({
+      parsedDraft: parsedDraft({ lineItems: [first, second] }),
+    }));
+    const service = new InboundOrderService(repo as any, undefined as any, mockPriceLineItem);
+    const args = { organizationId: "org_1", inboundRecordId: "inbound_1", actorUserId: "user_1" };
+    const initial = await service.getReviewDraft(args);
+    const saved = await service.saveReviewDraft({ ...args, draft: {
+      ...initial,
+      status: "draft",
+      reviewedLineItemsJson: initial.reviewedLineItemsJson.map((line, index) => ({
+        ...line, quantity: index + 8, quantitySource: "staff_selected", notes: index === 0 ? "First sign note" : "Second sign note",
+        ...(index === 0 ? {
+          materialText: "Staff material", materialSource: "staff_selected",
+          printSpecs: ["Staff print specs"], printSpecsSource: "staff_selected",
+          optionTexts: ["Staff option"], optionTextsSource: "staff_selected",
+          finishingTexts: ["Staff finishing"], finishingTextsSource: "staff_selected",
+        } : {}),
+      })),
+    } });
+    repo.setLatestParseAttempt(parseAttempt({
+      id: "attempt_2",
+      parsedDraft: parsedDraft({ lineItems: [second] }),
+    }));
+    const removed = await service.refreshReviewDraftFromLatestParse({ ...args, expectedSnapshotId: saved.snapshotId });
+    expect(removed.reviewedLineItemsJson).toHaveLength(1);
+    expect(removed.reviewedLineItemsJson[0]).toMatchObject({
+      sourceText: "Second sign", sourceLineItemIndex: 0, quantity: 8, notes: "First sign note",
+      materialText: "Staff material", printSpecs: ["Staff print specs"], optionTexts: ["Staff option"], finishingTexts: ["Staff finishing"],
+    });
+
+    repo.setLatestParseAttempt(parseAttempt({
+      id: "attempt_3",
+      parsedDraft: parsedDraft({
+        lineItems: [second, { sourceText: "Unresolved addition", productName: "Unknown sign" }],
+      }),
+    }));
+    const added = await service.refreshReviewDraftFromLatestParse({ ...args, expectedSnapshotId: removed.snapshotId });
+    expect(added.reviewedLineItemsJson).toHaveLength(2);
+    expect(added.reviewedLineItemsJson[1]).toMatchObject({
+      sourceText: "Unresolved addition", sourceLineItemIndex: 1, quantity: null, notes: null, productUnresolved: true,
+    });
+    expect(added.validationErrors.length).toBeGreaterThan(0);
+  });
+
+  test.each([[5000, true], [6000, false]])("refresh of a PO total of %i retains the staff price override and sets acknowledgment to %s", async (newTotal, acknowledged) => {
+    const { repo } = makeRepository(inboundRecord(), parseAttempt({
+      parsedDraft: parsedDraftWithPoPricing({ totalPriceCents: 5000 }),
+    }));
+    const service = new InboundOrderService(repo as any, undefined as any, mockPriceLineItem);
+    const args = { organizationId: "org_1", inboundRecordId: "inbound_1", actorUserId: "user_1" };
+    const initial = await service.getReviewDraft(args);
+    const line = initial.reviewedLineItemsJson[0];
+    const saved = await service.saveReviewDraft({ ...args, draft: {
+      ...initial,
+      status: "draft",
+      reviewedLineItemsJson: [{ ...line, pricingReviewJson: {
+        ...line.pricingReviewJson!,
+        status: "resolved",
+        acknowledged: true,
+        resolution: "accept_system_price",
+        resolutionNote: "Reviewed by staff",
+        priceOverrideMode: "override_total_after_margin",
+        priceOverrideValueCents: 4321,
+        priceOverrideSource: "staff",
+      } }],
+    } });
+    expect(saved.reviewedLineItemsJson[0].pricingReviewJson).toMatchObject({
+      poPriceCents: 5000, acknowledged: true, resolutionNote: "Reviewed by staff", effectiveTotalCents: 4321,
+    });
+    repo.setLatestParseAttempt(parseAttempt({
+      id: "attempt_2",
+      parsedDraft: parsedDraftWithPoPricing({ totalPriceCents: newTotal }),
+    }));
+    const refreshed = await service.refreshReviewDraftFromLatestParse({ ...args, expectedSnapshotId: saved.snapshotId });
+    expect(refreshed.reviewedLineItemsJson[0].pricingReviewJson).toMatchObject({
+      poPriceCents: newTotal, acknowledged, resolution: acknowledged ? "accept_system_price" : null,
+      resolutionNote: acknowledged ? "Reviewed by staff" : null,
+      priceOverrideMode: "override_total_after_margin", priceOverrideValueCents: 4321,
+      priceOverrideSource: "staff", effectiveTotalCents: 4321,
+    });
+  });
+
   test("prices every inbound print line before persisting a multi-line quote draft", async () => {
     const baseLine = parsedDraft().lineItems[0];
     const twoLineDraft = parsedDraft({
