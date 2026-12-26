@@ -3,7 +3,7 @@ import express from 'express';
 import request from 'supertest';
 import { eq } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
-import { organizations, materials, inventoryAdjustments, users, userOrganizations, organizationAiSettings, customers, orders, products, orderLineItems } from '@shared/schema';
+import { organizations, materials, inventoryAdjustments, inventoryReservations, users, userOrganizations, organizationAiSettings, customers, orders, products, orderLineItems } from '@shared/schema';
 import { materialCsvSources, materialFamilies, materialFamilyVariantDimensions, materialVariantValues, materialReorderRequests, purchaseOrders, purchaseOrderPayments, purchaseOrderLineItems, vendors } from '@shared/schema';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { registerOrganizationRoutes } from '../routes/organization.routes';
@@ -78,6 +78,154 @@ const boxMaterial = {
   materialForm: 'each' as const, type: 'each', inventoryUnit: 'each', consumptionUnit: 'each',
   costPerUnit: '2.5', stockQuantity: '3',
 };
+
+async function manualReservationFixture() {
+  const fixture = await inventoryAdministrationFixture();
+  const { app, registry, actor, organizationId, foreignOrg } = fixture;
+  registerOrganizationRoutes(app, { ...fixture.middleware, requireOrgOwnerAdmin: fixture.middleware.isAdmin });
+  const [customer, foreignCustomer] = await db.insert(customers).values([
+    { organizationId, companyName: 'Reservation buyer' },
+    { organizationId: foreignOrg, companyName: 'Foreign reservation buyer' },
+  ]).returning();
+  const [order, foreignOrder, otherOrder] = await db.insert(orders).values([customer, foreignCustomer, customer].map(buyer => ({
+    organizationId: buyer.organizationId, customerId: buyer.id, createdByUserId: actor.userId, orderNumber: randomUUID(),
+  }))).returning();
+  const [roll, foreignRoll] = await db.insert(materials).values([organizationId, foreignOrg].map(org => ({
+    organizationId: org, name: 'Reservation film', sku: 'RES-FILM', type: 'roll', materialForm: 'roll' as const,
+    inventoryUnit: 'square_foot', consumptionUnit: 'linear_foot', width: '54', rollLengthFt: '150',
+    edgeWasteInPerSide: '2', costPerUnit: '1', stockQuantity: '3',
+  }))).returning();
+  return {
+    ...fixture, order, foreignOrder, otherOrder, roll, foreignRoll,
+    path: `/api/orders/${order.id}/manual-reservations`,
+    gateway: createCleanCapabilityGateway({ vision: false, staffOperations: registry }),
+    policy: (mode: 'off' | 'enforced') => request(app).patch('/api/organization/preferences/inventory-policy').send({ mode }),
+    reservations: () => db.select().from(inventoryReservations).where(eq(inventoryReservations.orderId, order.id)),
+    assertInventoryUnchanged: async () => {
+      expect(await db.select().from(materials).where(eq(materials.id, roll.id))).toEqual([roll]);
+      expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId, roll.id))).toEqual([]);
+    },
+  };
+}
+
+test('manual reservation HTTP and gateway share precise conversions, gate, and tenant scope without deducting stock', async () => {
+  const f = await manualReservationFixture();
+  const { app, registry, actor, order, roll, foreignOrder, foreignRoll, path } = f;
+  const quantity = { materialId: roll.id, quantity: '10' };
+  expect(f.operationMounts.filter(id => ['inventory.manualReservations', 'inventory.reserveManual', 'inventory.deleteManual'].includes(id)))
+    .toEqual(['inventory.manualReservations', 'inventory.reserveManual', 'inventory.deleteManual']);
+  await request(app).post(path).set('x-fixture-actor', 'anonymous').send(quantity).expect(401);
+  await request(app).post(path).send(quantity).expect(409, {
+    success: false, message: 'Inventory reservations are disabled for this organization.',
+  });
+  await f.policy('enforced').expect(200);
+  await request(app).get(path).set('x-fixture-actor', 'member').expect(200, { success: true, data: [] });
+  await request(app).post(path).set('x-fixture-actor', 'member').send(quantity).expect(403);
+  await expect(registry.preview('inventory.reserveManual', { ...actor, userId: f.memberId, organizationRole: 'member' }, { ...quantity, orderId: order.id }))
+    .rejects.toMatchObject({ status: 404, message: 'Staff operation unavailable' });
+  await request(app).get(`/api/orders/${foreignOrder.id}/manual-reservations`).expect(404, { message: 'Order not found' });
+  await request(app).post(path).send({ ...quantity, materialId: foreignRoll.id }).expect(404, { message: 'Material not found' });
+  await expect(registry.preview('inventory.reserveManual', actor, { ...quantity, orderId: foreignOrder.id }))
+    .rejects.toMatchObject({ status: 404, message: 'Order not found' });
+  await request(app).post(path).send({ ...quantity, inputUom: 'each' }).expect(400, {
+    message: 'This material does not have a configured conversion for those units.',
+  });
+
+  const review = await registry.preview('inventory.reserveManual', actor, { ...quantity, orderId: order.id });
+  expect(review.preview.details).toMatchObject({
+    before: '0.000000', after: '41.666667', reservationId: null,
+    conversion: { baseUom: 'square_foot', inputUom: 'linear_foot', convertedQty: 41.666667 },
+  });
+  // The enforced gate currently allows a manual reservation even above on-hand stock.
+  const { body } = await request(app).post(path).send(quantity).expect(200);
+  expect(body.data).toMatchObject({ qty: '41.666667', uom: 'square_foot', sourceType: 'MANUAL', status: 'RESERVED', materialName: roll.name });
+  expect(await registry.read('inventory.manualReservations', actor, { orderId: order.id }))
+    .toEqual([{ ...body.data, createdAt: new Date(body.data.createdAt), updatedAt: new Date(body.data.updatedAt) }]);
+  await request(app).get(path).expect(200, { success: true, data: [body.data] });
+  await request(app).delete(`${path}/${body.data.id}`).set('x-fixture-actor', 'member').expect(403);
+  await request(app).delete(`/api/orders/${f.otherOrder.id}/manual-reservations/${body.data.id}`).expect(404, { message: 'Manual reservation not found' });
+  await db.update(orders).set({ canceledAt: new Date().toISOString() }).where(eq(orders.id, f.otherOrder.id));
+  await request(app).post(`/api/orders/${f.otherOrder.id}/manual-reservations`).send(quantity)
+    .expect(409, { message: 'Cannot reserve inventory for a canceled order.' });
+  await f.assertInventoryUnchanged();
+});
+
+test('manual reservations serialize native writes and reject stale reviewed increments and repeated effects', async () => {
+  const f = await manualReservationFixture();
+  const { app, gateway, actor, order, roll, path } = f;
+  await f.policy('enforced').expect(200);
+  const input = { materialId: roll.id, quantity: 1, inputUom: 'sqft' };
+  const stale = await dispatchNativeGoFixture(app, gateway, actor, 'inventory.reserveManual', { ...input, orderId: order.id });
+  const [first, second] = await Promise.all([
+    request(app).post(path).send(input).expect(200),
+    request(app).post(path).send({ ...input, quantity: 2 }).expect(200),
+  ]);
+  expect(first.body.data.id).toBe(second.body.data.id);
+  const id = first.body.data.id;
+  expect(await f.reservations()).toMatchObject([{ id, qty: '3.000000', createdByUserId: actor.userId }]);
+  await stale.go().expect(409);
+
+  const confirmed = await dispatchNativeGoFixture(app, gateway, actor, 'inventory.reserveManual', { ...input, orderId: order.id });
+  const responses = await Promise.all([confirmed.go(), confirmed.go()]);
+  expect(responses.some(response => response.status === 200)).toBe(true);
+  expect(responses.every(response => [200, 409].includes(response.status))).toBe(true);
+  expect(await f.reservations()).toMatchObject([{ id, qty: '4.000000', createdByUserId: actor.userId }]);
+  const remove = await dispatchNativeGoFixture(app, gateway, actor, 'inventory.deleteManual', { orderId: order.id, reservationId: id });
+  await remove.go().expect(200);
+  expect([200, 409]).toContain((await remove.go()).status);
+  await request(app).delete(`${path}/${id}`).expect(404, { message: 'Manual reservation not found' });
+  expect(await f.reservations()).toEqual([]);
+  await f.assertInventoryUnchanged();
+});
+
+test('manual reservation rollback and selective deletion preserve released and PBV2 history', async () => {
+  const f = await manualReservationFixture();
+  const { app, registry, actor, order, roll, path } = f;
+  await f.policy('enforced').expect(200);
+  const input = { orderId: order.id, materialId: roll.id, quantity: 1, inputUom: 'sqft' };
+  await expect(db.transaction(async tx => {
+    await registry.execute('inventory.reserveManual', actor, input, tx);
+    throw new Error('abort manual reservation');
+  })).rejects.toThrow('abort manual reservation');
+  expect(await f.reservations()).toEqual([]);
+
+  const core = { organizationId: actor.organizationId, orderId: order.id, sourceKey: roll.sku, uom: 'square_foot', qty: '1.000000' };
+  const [released, derived] = await db.insert(inventoryReservations).values([
+    { ...core, sourceType: 'MANUAL', status: 'RELEASED' },
+    { ...core, sourceType: 'PBV2_MATERIAL', status: 'RESERVED' },
+  ]).returning();
+  const native = await request(app).post(path).send(input).expect(200);
+  const reservationId = native.body.data.id;
+  expect(reservationId).not.toBe(released.id);
+  await request(app).delete(`${path}/${derived.id}`).expect(404);
+  await expect(db.transaction(async tx => {
+    await registry.execute('inventory.deleteManual', actor, { orderId: order.id, reservationId }, tx);
+    throw new Error('abort manual deletion');
+  })).rejects.toThrow('abort manual deletion');
+  await request(app).get(path).expect(200).expect(({ body }) => {
+    expect(body.data).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: released.id, status: 'RELEASED' }),
+      expect.objectContaining({ id: reservationId, status: 'RESERVED' }),
+    ]));
+  });
+
+  const [duplicate] = await db.insert(inventoryReservations).values({ ...core, sourceType: 'MANUAL', status: 'RESERVED' }).returning();
+  await request(app).post(path).send(input).expect(409, { message: 'Ambiguous active manual reservation; reconcile existing rows first' });
+  await request(app).delete(`${path}/${duplicate.id}`).expect(200, { success: true, deletedCount: 1 });
+  await request(app).delete(`${path}/${reservationId}`).expect(200, { success: true, deletedCount: 1 });
+  expect(await f.reservations()).toEqual(expect.arrayContaining([released, derived]));
+  expect(await f.reservations()).toHaveLength(2);
+  const next = await request(app).post(path).send(input).expect(200);
+  await request(app).post(`/api/orders/${order.id}/inventory/release`).expect(200);
+  const rows = await f.reservations();
+  expect(rows).toHaveLength(3);
+  expect(rows).toEqual(expect.arrayContaining([
+    released,
+    expect.objectContaining({ id: derived.id, status: 'RELEASED', qty: '1.000000' }),
+    expect.objectContaining({ id: next.body.data.id, status: 'RELEASED', qty: '1.000000' }),
+  ]));
+  await f.assertInventoryUnchanged();
+});
 
 test('Material editor CSV mounts once and preserves download bytes, admin permissions, and tenant scope', async () => {
   const { app, registry, actor, organizationId, foreignOrg, memberId, getMounts, importMounts, operationMounts, middleware } = await inventoryAdministrationFixture();

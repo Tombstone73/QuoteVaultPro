@@ -145,10 +145,6 @@ import {
     diffReservationsForInsert,
 } from "../lib/pbv2InventoryReservations";
 import {
-    getInventoryReservationsGate,
-    resolveInventoryPolicyFromOrgPreferences,
-} from "@shared/inventoryPolicy";
-import {
     buildProofApprovalManualOverrideAuditEvent,
     resolveLineItemProofApprovalRequirement,
     resolveProofApprovalLockEnabledFromOrgPreferences,
@@ -170,7 +166,6 @@ import {
     getPersistedBaseCalculatedTotalCents,
     haveLineItemPricingDriversChanged,
 } from "../lib/lineItemPricingPersistence";
-import { convertReservationInputToBaseQty } from "@shared/uomConversions";
 import {
     createRequestLogOnce,
     enrichAttachmentWithUrls,
@@ -180,12 +175,6 @@ import {
     tryExtractSupabaseObjectKeyFromUrl
 } from "../lib/supabaseObjectHelpers";
 import type { FileRole, FileSide } from "../lib/supabaseObjectHelpers";
-import {
-    createManualReservation,
-    deleteManualReservation,
-    getManualReservationById,
-    listManualReservationsForOrder,
-} from "../lib/manualInventoryReservationsRepo";
 import { createLineItemFileRecord } from "../services/lineItemFileRecordService";
 import { canonicalArtworkWriteService } from "../services/artwork/CanonicalArtworkWriteService";
 import { lineItemArtworkReadResolver } from "../services/artwork/LineItemArtworkReadResolver";
@@ -220,7 +209,8 @@ import { fileDerivativeRepository } from "../storage/fileDerivative.repo";
 import { buildMaterialLinkWarning, canAdministerInventory as familyAdmin, inventoryReviewRevision as materialRevision, materialReorderReceiveSchema, registerInventoryOperations, toPublicMaterial } from '../operations/inventory';
 import { boundedStaffDocument } from '../operations/boundedStaffDocument';
 import { InventoryRepository } from '../storage/inventory.repo';
-import { addQty6dp, normalizeQty6dp } from '../lib/manualInventoryReservationsRepo';
+import { loadInventoryPolicyForOrg, requireReservationOrder, reservationEnabled, reservationOrderInput } from '../operations/orderInventoryReservations';
+import { registerManualInventoryReservationRoutes, requireInventoryReservationsNotOff } from './orderInventoryReservations.routes';
 import { defineStaffProtected as inventoryWrite, defineStaffRead, staffOperationsFor as inventoryOperationsFor, staffActorFromRequest as inventoryActor, StaffOperationError as InventoryOperationError } from '../operations';
 import {
     collectLineItemProductionMaterialIds,
@@ -657,34 +647,6 @@ async function loadProductionLineItemStatusRulesForOrganization(organizationId: 
         .filter((r) => !!r.id);
 
     return { source: 'org' as const, rules };
-}
-
-async function loadInventoryPolicyForOrg(organizationId: string, executor: typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0] = db) {
-    const [org] = await executor
-        .select({ settings: organizations.settings })
-        .from(organizations)
-        .where(eq(organizations.id, organizationId))
-        .limit(1);
-
-    const prefs = (org?.settings as any)?.preferences;
-    return resolveInventoryPolicyFromOrgPreferences(prefs);
-}
-
-async function requireInventoryReservationsNotOff(req: any, res: any) {
-    const organizationId = getRequestOrganizationId(req);
-    if (!organizationId) {
-        res.status(500).json({ message: "Missing organization context" });
-        return null;
-    }
-
-    const policy = await loadInventoryPolicyForOrg(organizationId);
-    const gate = getInventoryReservationsGate(policy);
-    if (!gate.allowed) {
-        res.status(gate.status).json(gate.body);
-        return null;
-    }
-
-    return policy;
 }
 
 type Pbv2OrderLineItemSnapshot = {
@@ -9622,17 +9584,6 @@ export async function registerOrderRoutes(
     });
 
     // Inventory reservations (derived from PBV2 rollups)
-    const reservationOrderInput = z.object({ orderId: z.string().min(1) }).strict();
-    const reservationEnabled = async (a: { organizationId: string }, tx?: Parameters<Parameters<typeof db.transaction>[0]>[0]) => getInventoryReservationsGate(await loadInventoryPolicyForOrg(a.organizationId, tx)).allowed;
-    async function requireReservationOrder({ organizationId }: { organizationId: string }, { orderId }: { orderId: string }, tx?: Parameters<Parameters<typeof db.transaction>[0]>[0]) {
-            const query = (tx ?? db)
-                .select({ id: orders.id })
-                .from(orders)
-                .where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId)))
-                .limit(1);
-            const [order] = await (tx ? query.for('update') : query);
-            if (!order) throw new InventoryOperationError(404, 'Order not found');
-    }
     inventoryOps.register(defineStaffRead({ id: 'inventory.orderReservations', description: 'Read reserved and released inventory rollups for an order', transports: [{ method: 'GET', path: '/api/orders/:orderId/inventory' }, { method: 'GET', path: '/api/orders/:orderId/inventory/reservations' }],
         input: reservationOrderInput, available: reservationEnabled, authorize: requireReservationOrder, async read({ organizationId }, { orderId }) {
             const rows = await db
@@ -9845,160 +9796,7 @@ export async function registerOrderRoutes(
         }
     });
 
-    // Manual inventory reservations (no PBV2 dependency)
-    inventoryOps.register(defineStaffRead({ id: 'inventory.manualReservations', description: 'List manual reservations for an order', transports: [{ method: 'GET', path: '/api/orders/:orderId/manual-reservations' }], input: reservationOrderInput, available: reservationEnabled, authorize: requireReservationOrder,
-        read: (a, i) => listManualReservationsForOrder(db as any, { organizationId: a.organizationId, ...i }) }));
-    app.get("/api/orders/:orderId/manual-reservations", isAuthenticated, tenantContext, async (req: any, res) => {
-        try {
-            const policy = await requireInventoryReservationsNotOff(req, res);
-            if (!policy) return;
-
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-            const orderId = String(req.params.orderId);
-
-            const [order] = await db
-                .select({ id: orders.id })
-                .from(orders)
-                .where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId)))
-                .limit(1);
-
-            if (!order) return res.status(404).json({ message: "Order not found" });
-
-            const rows = await inventoryOps.read('inventory.manualReservations', inventoryActor(req), { orderId });
-            res.json({ success: true, data: rows });
-        } catch (error) {
-            const err: any = error;
-            res.status(500).json({ message: err?.message ?? "Failed to load manual reservations" });
-        }
-    });
-
-    const manualInput = reservationOrderInput.extend({ materialId: z.string().min(1), quantity: z.coerce.number().finite().positive(), inputUom: z.string().trim().min(1).optional() });
-    async function prepareManual(organizationId: string, input: z.infer<typeof manualInput>, tx?: Parameters<Parameters<typeof db.transaction>[0]>[0]) {
-            const executor = tx ?? db, { orderId } = input;
-            const [order] = await executor
-                .select({ id: orders.id, state: orders.state, status: orders.status, canceledAt: orders.canceledAt })
-                .from(orders)
-                .where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId)))
-                .limit(1);
-
-            if (!order) throw new InventoryOperationError(404, 'Order not found');
-
-            const isCanceled = String((order as any).state || "") === "canceled" || String((order as any).status || "") === "canceled" || Boolean((order as any).canceledAt);
-            if (isCanceled) {
-                throw new InventoryOperationError(409, 'Cannot reserve inventory for a canceled order.');
-            }
-
-            const [material] = await executor
-                .select({
-                    id: materials.id,
-                    sku: materials.sku,
-                    materialForm: materials.materialForm,
-                    inventoryUnit: materials.inventoryUnit,
-                    consumptionUnit: materials.consumptionUnit,
-                    width: materials.width,
-                    rollLengthFt: materials.rollLengthFt,
-                    edgeWasteInPerSide: materials.edgeWasteInPerSide,
-                    leadWasteFt: materials.leadWasteFt,
-                    tailWasteFt: materials.tailWasteFt,
-                })
-                .from(materials)
-                .where(and(eq(materials.organizationId, organizationId), eq(materials.id, input.materialId)))
-                .limit(1);
-
-            if (!material) throw new InventoryOperationError(404, 'Material not found');
-
-            const conversion = convertReservationInputToBaseQty({
-                material: {
-                    materialForm: (material as any).materialForm,
-                    inventoryUnit: (material as any).inventoryUnit,
-                    consumptionUnit: (material as any).consumptionUnit,
-                    width: (material as any).width,
-                    rollLengthFt: (material as any).rollLengthFt,
-                    edgeWasteInPerSide: (material as any).edgeWasteInPerSide,
-                    leadWasteFt: (material as any).leadWasteFt,
-                    tailWasteFt: (material as any).tailWasteFt,
-                },
-                inputUom: input.inputUom ?? String(material.consumptionUnit),
-                inputQuantity: input.quantity,
-            });
-
-            if (!conversion.ok) {
-                throw new InventoryOperationError(400, conversion.message);
-            }
-
-            const rows = await listManualReservationsForOrder(executor as any, { organizationId, orderId });
-            const matching = rows.filter(r => r.status === 'RESERVED' && r.sourceKey === material.sku && r.uom === conversion.baseUom);
-            if (matching.length > 1) throw new InventoryOperationError(409, 'Ambiguous active manual reservation; reconcile existing rows first');
-            return { material, conversion, before: matching[0]?.qty ?? '0.000000', reservationId: matching[0]?.id ?? null, after: addQty6dp(matching[0]?.qty ?? 0, normalizeQty6dp(conversion.convertedQty)), policy: await loadInventoryPolicyForOrg(organizationId, executor) };
-    }
-    inventoryOps.register(inventoryWrite({ id: 'inventory.reserveManual', description: 'Add or extend a manual material reservation in base units', transports: [{ method: 'POST', path: '/api/orders/:orderId/manual-reservations' }], input: manualInput,
-        available: (a, tx) => familyAdmin(a) && reservationEnabled(a, tx), authorize: requireReservationOrder, version: '1', effects: ['Insert or increment the reviewed manual reservation; no on-hand stock change'],
-        async preview(a, i, tx) { const details = await prepareManual(a.organizationId, i, tx); return { revision: materialRevision(details), summary: `Reserve ${details.after} ${details.conversion.baseUom} total for ${details.material.sku}`, details }; },
-        async execute({ organizationId, userId: createdByUserId }, i, tx) { const { material, conversion } = await prepareManual(organizationId, i, tx), { orderId } = i;
-            const created = await createManualReservation(tx as any, {
-                organizationId,
-                orderId,
-                sourceKey: String((material as any).sku),
-                uom: String(conversion.baseUom),
-                qty: conversion.convertedQty,
-                createdByUserId,
-            });
-
-            const hydrated = await getManualReservationById(tx as any, {
-                organizationId,
-                orderId,
-                reservationId: String((created as any).id),
-            });
-
-            return hydrated ?? created;
-        } }));
-    app.post("/api/orders/:orderId/manual-reservations", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-        try {
-            if (!await requireInventoryReservationsNotOff(req, res)) return;
-            res.json({ success: true, data: await db.transaction(tx => inventoryOps.execute('inventory.reserveManual', inventoryActor(req), { ...req.body, orderId: req.params.orderId }, tx)) });
-        } catch (error) {
-            if (error instanceof InventoryOperationError) return res.status(error.status).json({ message: error.message });
-            const err: any = error;
-            res.status(500).json({ message: err?.message ?? "Failed to create manual reservation" });
-        }
-    });
-
-    inventoryOps.register(inventoryWrite({ id: 'inventory.deleteManual', description: 'Delete one manual reservation', transports: [{ method: 'DELETE', path: '/api/orders/:orderId/manual-reservations/:reservationId' }], input: reservationOrderInput.extend({ reservationId: z.string().min(1) }),
-        available: (a, tx) => familyAdmin(a) && reservationEnabled(a, tx), authorize: requireReservationOrder, version: '1', effects: ['Delete only this manual reservation; no stock adjustment'],
-        async preview({ organizationId }, i, tx) { const row = await getManualReservationById((tx ?? db) as any, { organizationId, ...i }); if (!row) throw new InventoryOperationError(404, 'Manual reservation not found');
-            const details = { id: row.id, orderId: row.orderId, sourceKey: row.sourceKey, status: row.status, uom: row.uom, qty: row.qty }; return { revision: materialRevision([row.updatedAt, details]), summary: `Delete manual reservation of ${row.qty} ${row.uom} for ${row.sourceKey}`, details }; },
-        async execute({ organizationId }, i, tx) { const count = await deleteManualReservation(tx as any, { organizationId, ...i }); if (!count) throw new InventoryOperationError(404, 'Manual reservation not found'); return count; } }));
-    app.delete("/api/orders/:orderId/manual-reservations/:reservationId", isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-        try {
-            const policy = await requireInventoryReservationsNotOff(req, res);
-            if (!policy) return;
-
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
-
-            const orderId = String(req.params.orderId);
-            const reservationId = String(req.params.reservationId);
-
-            const [order] = await db
-                .select({ id: orders.id })
-                .from(orders)
-                .where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId)))
-                .limit(1);
-
-            if (!order) return res.status(404).json({ message: "Order not found" });
-
-            const deletedCount = await db.transaction(tx => inventoryOps.execute('inventory.deleteManual', inventoryActor(req), { orderId, reservationId }, tx));
-            if (deletedCount === 0) return res.status(404).json({ message: "Manual reservation not found" });
-
-            res.json({ success: true, deletedCount });
-        } catch (error) {
-            if (error instanceof InventoryOperationError) return res.status(error.status).json({ message: error.message });
-            const err: any = error;
-            res.status(500).json({ message: err?.message ?? "Failed to delete manual reservation" });
-        }
-    });
+    registerManualInventoryReservationRoutes(app, { isAuthenticated, tenantContext, isAdminOrOwner });
 
     // Job file routes
     app.get('/api/jobs/:id/files', isAuthenticated, tenantContext, async (req: any, res) => {

@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
+import type { db as inventoryDb } from "../db";
 import {
   inventoryReservations,
   materials,
@@ -42,7 +42,7 @@ export function addQty6dp(a: unknown, b: unknown): string {
 }
 
 export async function listManualReservationsForOrder(
-  db: PostgresJsDatabase<Record<string, never>>,
+  db: Pick<typeof inventoryDb, "select">,
   args: { organizationId: string; orderId: string },
 ): Promise<ManualReservationRow[]> {
   const rows = await db
@@ -99,7 +99,7 @@ export async function listManualReservationsForOrder(
 }
 
 export async function createManualReservation(
-  db: PostgresJsDatabase<Record<string, never>>,
+  db: Pick<typeof inventoryDb, "select" | "update" | "insert">,
   args: {
     organizationId: string;
     orderId: string;
@@ -167,7 +167,7 @@ export async function createManualReservation(
 }
 
 export async function getManualReservationById(
-  db: PostgresJsDatabase<Record<string, never>>,
+  db: Pick<typeof inventoryDb, "select">,
   args: { organizationId: string; orderId: string; reservationId: string },
 ): Promise<ManualReservationRow | null> {
   const rows = await db
@@ -227,7 +227,7 @@ export async function getManualReservationById(
 }
 
 export async function deleteManualReservation(
-  db: PostgresJsDatabase<Record<string, never>>,
+  db: Pick<typeof inventoryDb, "delete">,
   args: { organizationId: string; orderId: string; reservationId: string },
 ): Promise<number> {
   const deleted = await db
