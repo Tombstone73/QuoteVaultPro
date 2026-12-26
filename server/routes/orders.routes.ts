@@ -114,7 +114,8 @@ import { getInitialWorkflowState, transitionLineItemWorkflowState } from "../ser
 import { hasSavedLineProductChange, hasSavedLineRoutingChange, savedLineRequirementConflict } from "@shared/savedLineRouting";
 import { lockWorkflowLines } from "../services/workflowMutationLock";
 import { FulfillmentDashboardRepo } from "../services/fulfillment/repository";
-import { completeProductionJobWorkflow, markOrderReadyForFulfillmentIfProductionComplete, updateProductionJobStatusWorkflow } from "./productionJobs.routes";
+import { completeProductionJobWorkflow, markOrderReadyForFulfillmentIfProductionComplete } from "../services/productionJobCompletion";
+import { updateProductionJobStatusWorkflow } from "./productionJobs.routes";
 import {
     isOrderShortcutCompletableProductionStation,
     listOrderProductionPrerequisitesToBypass,

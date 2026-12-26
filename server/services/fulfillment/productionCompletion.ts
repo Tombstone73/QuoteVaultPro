@@ -11,7 +11,7 @@ import {
   productionRunMembers, productionRuns, productionStationSteps,
 } from '@shared/schema';
 import { db } from '../../db';
-import { completeProductionJobWorkflow, markOrderReadyForFulfillmentIfProductionComplete } from '../../routes/productionJobs.routes';
+import { completeProductionJobWorkflow, markOrderReadyForFulfillmentIfProductionComplete } from '../productionJobCompletion';
 import { getProductionConfigForOrganization } from '../../routes/production.shared';
 import { canonicalProductionOperations } from '../canonicalProductionOperations';
 import { getOrderCreditHold } from '../orderCreditHoldService';

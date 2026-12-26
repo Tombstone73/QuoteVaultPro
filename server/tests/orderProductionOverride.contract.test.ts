@@ -6,7 +6,7 @@ const source = (file: string) => readFileSync(path.join(process.cwd(), file), "u
 
 describe("Order Complete Production override contract", () => {
   const route = source("server/routes/orders.routes.ts");
-  const completion = source("server/routes/productionJobs.routes.ts");
+  const completion = source("server/services/productionJobCompletion.ts");
   const policy = source("server/services/orderProductionCompletionPolicy.ts");
   const boundary = source("server/services/orderProductionOverrideBoundary.ts");
 

@@ -10,8 +10,11 @@ describe("Order Complete Production canonical workflow contract", () => {
   test("delegates production completion to the canonical job workflow", async () => {
     const route = await source("server/routes/orders.routes.ts");
     const jobsRoute = await source("server/routes/productionJobs.routes.ts");
+    const completion = await source("server/services/productionJobCompletion.ts");
 
-    expect(jobsRoute).toContain("export async function completeProductionJobWorkflow");
+    expect(completion).toContain("export async function completeProductionJobWorkflow");
+    expect(jobsRoute).toContain('from "../services/productionJobCompletion"');
+    expect(jobsRoute).not.toContain("export async function completeProductionJobWorkflow");
     expect(route).toContain("await completeProductionJobWorkflow(tx");
     expect(route).toContain('skipProduction: "auto"');
     expect(route).not.toContain("order_complete_production_auto_mark");
@@ -19,7 +22,7 @@ describe("Order Complete Production canonical workflow contract", () => {
 
   test("uses a confirmed prerequisite bypass without fabricating normal completion", async () => {
     const route = await source("server/routes/orders.routes.ts");
-    const productionJobsRoute = await source("server/routes/productionJobs.routes.ts");
+    const completion = await source("server/services/productionJobCompletion.ts");
     const boundary = await source("server/services/orderProductionOverrideBoundary.ts");
 
     expect(route).toContain('!== "fulfillment"');
@@ -30,8 +33,8 @@ describe("Order Complete Production canonical workflow contract", () => {
     expect(boundary).toContain('status: "void"');
     expect(boundary).toContain("production_prerequisites_bypassed");
     expect(boundary).toContain("ORDER_PRODUCTION_PREREQUISITES_BYPASSED");
-    expect(productionJobsRoute).toContain("manualOverride");
-    expect(productionJobsRoute).toContain("materialsConsumed: !manualOverride");
+    expect(completion).toContain("manualOverride");
+    expect(completion).toContain("materialsConsumed: !manualOverride");
   });
 
   test("keeps fulfillment and structural ownership safety intact", async () => {

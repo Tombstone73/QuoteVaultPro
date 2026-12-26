@@ -205,7 +205,7 @@ async function completeInTransaction(tx: import('../operations').StaffOperationT
       const current = await buildPreview(tx, scope, true, before, authority);
       if (hash(current) !== hash(preview)) reject("PRODUCTION_COMPLETION_REVIEW_STALE", "Production state changed after review. Review the current job before completing it.");
     }
-    const { completeProductionJobWorkflow } = await import("../routes/productionJobs.routes");
+    const { completeProductionJobWorkflow } = await import("./productionJobCompletion");
     const completedJob = await completeProductionJobWorkflow(tx, input);
     // The canonical writer returns the unmodified row on an already-done retry;
     // only a fresh transition returns the resolved handoff (including null).

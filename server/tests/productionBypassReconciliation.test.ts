@@ -36,7 +36,8 @@ const tx: any = {
   } }),
 };
 jest.unstable_mockModule("../db", () => ({ db: { transaction: async (fn: any) => fn(tx) } }));
-jest.unstable_mockModule("../routes/productionJobs.routes", () => ({ completeProductionJobWorkflow: completeJob, updateProductionJobStatusWorkflow: cancelJob }));
+jest.unstable_mockModule("../services/productionJobCompletion", () => ({ completeProductionJobWorkflow: completeJob }));
+jest.unstable_mockModule("../routes/productionJobs.routes", () => ({ updateProductionJobStatusWorkflow: cancelJob }));
 jest.unstable_mockModule("../services/productionBypassConflictService", () => ({
   listProductionExecutionConflicts: async () => [{ lineItemId: "line-1", jobId: "job-1", stationKey: "roll", jobStatus: rows.production_jobs[0].status, runningTimer: !timerStopped, runId: null }],
 }));

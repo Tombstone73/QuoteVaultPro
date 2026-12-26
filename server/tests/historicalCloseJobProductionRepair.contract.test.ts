@@ -31,7 +31,7 @@ test("historical Close Job repair is UUID-only, preview-first, and evidence-gate
 
 test("the repair reuses canonical Close Job bootstrap but preserves the terminal parent", () => {
   const service = read("server/services/historicalCloseJobProductionRepairService.ts");
-  const completion = read("server/routes/productionJobs.routes.ts");
+  const completion = read("server/services/productionJobCompletion.ts");
   const ordersRoute = read("server/routes/orders.routes.ts");
   const boundary = read("server/services/orderProductionOverrideBoundary.ts");
 
@@ -39,6 +39,8 @@ test("the repair reuses canonical Close Job bootstrap but preserves the terminal
   expect(service).toContain("closeJobOverride: true");
   expect(service).toContain("historicalRepairEvidence");
   expect(service).toContain('historicalTerminalRepair: { orderId: input.orderId }');
+  expect(service).toContain('from "./productionJobCompletion"');
+  expect(service).not.toContain("../routes/productionJobs.routes");
   expect(completion).toContain("if (!args.historicalTerminalRepair)");
   expect(completion).toContain("job.orderId !== args.historicalTerminalRepair.orderId");
   expect(ordersRoute).toMatch(/import \{ bypassOrderProductionPrerequisites, .* \} from "..\/services\/orderProductionOverrideBoundary"/);
