@@ -1,12 +1,16 @@
 # PrintersHero Christmas-break refactoring
 
-Work continues on `refactor/christmas-break-2026`, which tracks `origin/refactor/christmas-break-2026`. The original DEV baseline is `e89d7f62772f35a7e272344db4fd6e1fb95d6dde`. Fetch the refactor branch and verify the worktree and branch before resuming. Commit and push completed slices to the dedicated branch.
+The initiative is closed. All 15 refactoring slices are complete and approved for retention on `origin/refactor/christmas-break-2026`. The original DEV baseline is `e89d7f62772f35a7e272344db4fd6e1fb95d6dde`. The last application commit reviewed was `70c114adee35e6e447b97de89530211eff7e493e`. This closeout updates the handoff only.
 
-## Cumulative review and promotion hold
+## Final independent review verdict
 
-The independent cumulative review approved keeping slices 1 through 8 and found no newly introduced behavioral regressions in the reviewed paths. It identified the historical production repair import from Orders as the return edge in a lazy dependency cycle. Continue bounded structural work outside Quote write coordination and inbound reconciliation while their known defects await remediation.
+The first cumulative review approved slices 1–8 through `d0e20e1531fd1becb1c5a95d7c6ff560e3751afa` and identified the Orders dependency cycle. The second reviewed slices 9–15 and their interactions with the first eight. It approved retaining all 15 slices and found no new application regression in the paths examined. The reviews covered source and import paths, focused automated tests, and disposable PostgreSQL. Live behavior remains unverified.
 
-Promotion remains on hold. All four inbound and Quote defects below remain post-break remediation priorities. The owner has yet to accept any residual operational risk. Resolve the release integration and migration lineage separately. At review, remote DEV matched the original baseline. Its history diverged from MAIN at `8bf6be6bdbfc8edd01730e766becd97be00f2564` by 98 DEV-side and 78 MAIN-side commits, or 26 and six unique non-merge patches after patch-equivalence filtering. Review MAIN-only Orders recovery changes when constructing a release candidate. MAIN's journal lacks `0302_carton_studio` even though later migrations are present. Establish the deployed ledger lineage before choosing an integration path.
+- Frontend boundaries now own table fit calculations, UPS payer selection, Order Line save confirmation, Quote save reconciliation, and Shipment draft acknowledgment. Inbound draft reconciliation has a dedicated owner. Shipment rate expiry and provider calls stay with their existing callers.
+- The Order override boundary owns prerequisite bypass. Production completion and status transitions have separate canonical owners that share timer closure. The import scan confirmed removal of the Orders cycle through historical repair and the Production Jobs cycle through reviewed completion. The Fulfillment repository and Production Bullet reconciliation still form a lazy cycle, as do Quote draft dispatch and the Quote router. [Production Bullet reconciliation](../../server/services/productionBulletReconciliationService.ts#L34) · [Quote draft operations](../../server/operations/quoteDrafts.ts#L74)
+- Material catalog, Family mutations, editor CSV, and manual reservations now have domain owners. Orders keeps their original assembly slots. Mounted checks covered route precedence, tenant and role checks, HTTP and gateway parity, and transaction boundaries. Orders still owns individual Material writes and PBV2 reservation planning and aggregate release.
+
+**Promotion remains on hold.** Approval to retain the refactors leaves deployment authorization, operational risk acceptance, and remediation decisions with the owner.
 
 ## Completed slices
 
@@ -76,7 +80,7 @@ Promotion remains on hold. All four inbound and Quote defects below remain post-
     - Before application edits, only the [mounted characterization test](../../server/tests/inventoryStaffOperations.postgres.integration.ts) differed from slice 14 (`60ea3ea8570e35592737cd6124f49c019998805e`). Before and after, 22 focused tests and 10 mounted PostgreSQL cases passed, including three new manual reservation cases. The disposable fixture verified all 295 protected migrations. The tests cover roll conversion and six-decimal persistence, policy gating, tenant and role checks, native list and gateway parity, concurrent native increments under one Order lock, stale reviews and repeat confirmation, add and delete rollback, selective deletion, aggregate release, and unchanged stock and movement ledger. Scoped TypeScript with the 8 GB heap matched all 40 existing diagnostic identities after accounting for line movement.
     - Existing behavior permits a manual reservation above on-hand stock in enforced mode. Native adds are additive; confirmed plan replay does not incur a second write. Aggregate release still marks active manual rows released along with PBV2 rows. These behaviors were observed on the baseline and retained. Production startup, real operator sessions, and production contention remain unverified.
 
-## Separately recorded defects
+## Outstanding defects
 
 - **High priority. Inbound refresh can transfer staff edits to a different source line.** With two parsed lines and distinct reviewed quantities and notes, refresh after a new parse omits the first line. The surviving line retains its latest source text but inherits the removed line's quantity and note. [Reproduction](../../server/tests/inboundOrderReviewDraftService.test.ts)
 - **Quote incremental readback can accept an older revision.** After a successful line PATCH from revision 7, a GET returning revision 6 is published to the cache when the watched header and sibling list match. The draft field stays local. [Reproduction](../../client/src/features/quotes/editor/useQuoteEditorState.notes.esm.test.tsx)
@@ -87,14 +91,39 @@ Promotion remains on hold. All four inbound and Quote defects below remain post-
 
 The editor's dry run counts a row with an existing SKU as a planned create when the CSV leaves Material ID blank. Apply rejects the duplicate at the database constraint, rolls back that row, and commits other valid rows. The reported preview count can therefore exceed the number actually created. The slice preserves this behavior. [Reproduction](../../server/tests/inventoryStaffOperations.postgres.integration.ts)
 
-## Next structural candidates
+## Final validation and gaps
 
-| Rank | Boundary | Benefit and ownership | Regression risk | Validation | Effort |
-| --- | --- | --- | --- | --- | --- |
-| 1 | Concrete Material administration | Medium. Bring individual create, update and duplicate entry points under Material ownership, including product-link outcomes currently assembled in [Orders](../../server/routes/orders.routes.ts). Use the existing Material Mutation service. | Medium. SKU collisions, product-link side effects and optimistic checks need explicit coverage. | Mounted Inventory and confirmed Assistant Material tests. | Medium |
-| 2 | Production material consumption | High. Own reservation consumption and its review preview together. [Production shared](../../server/routes/production.shared.ts) is a non-HTTP module under routes, imported by Production Completion and reviewed operations. An inventory service would make the selected-reservation contract explicit. | High. Preserve actual stock, reservation history, overrides and historical safeguards. | Mounted Production Integrity tests and paired preview/write fixtures. | Medium to high |
-| 3 | PBV2-derived Order reservations | Medium to high. Separate PBV2 and accepted-component planning, drift detection and aggregate release from [Orders](../../server/routes/orders.routes.ts), using the shared Inventory gate and Order guard established by slice 15. | High. Aggregate release affects manual rows as well. Preserve snapshot validation, rounding and the guarded transaction. | Mounted Inventory tests and targeted snapshot, drift, mixed-source release and replay cases. | Medium |
-| 4 | Order Line commercial edits | High. The edit plan, transaction write and after-commit work shared by HTTP and protected operations are owned by [Orders](../../server/routes/orders.routes.ts). Isolate one existing edit path around canonical pricing and financial services. | High. Sparse and full edits, PBV2 and invoice synchronization have distinct constraints. | Native Actions and Sparse Edit PostgreSQL suites plus financial readback characterization. | High |
-| Deferred | Quote server editor save authority | High. The [Quote router](../../server/routes/quotes.routes.ts) registers [draft operations](../../server/operations/quoteDrafts.ts), which lazily import the router to write. The [Assistant editor service](../../server/services/assistant/quoteEditorOperationService.ts) also imports route-owned schemas and the save operation. A canonical owner would remove both edges. | High. Pricing, identity and revision handling share the save boundary. Deferred under the cumulative review disposition. | Mounted Normal Quote Save tests and explicit conflict, transaction and ID readback cases. | High |
+- The second review's cumulative PostgreSQL run had 174 passing cases, including the 10 Inventory cases. All 10 also passed on the prior application snapshot with the committed characterization fixture overlaid. Focused client tests passed 73 Shipment cases and 27 Quote cases, including characterization of the known Quote defects. Scoped TypeScript with an 8 GB heap matched all 39 diagnostic identities between the two review snapshots after accounting for line moves. The disposable database verified the 295 protected migration entries.
+- Both snapshots reproduced two Redo failures. The deletion case hit the custom-trigger review guard, and the Fulfillment case lacked an active Complete status pill. A prior-only status-history assertion encountered the same audit rows in a different order from an unordered query. These results leave end-to-end Redo coverage incomplete. [Redo tests](../../server/tests/redoOrders.postgres.integration.ts#L68) · [Audit assertion](../../server/tests/productionCancellationIntegrity.postgres.integration.ts#L324)
+- Both snapshots reproduced 39 Close Job mock-link failures, one stale Close Job source assertion, four Inbound fixture failures, and three CSV weight fixture failures. Shipment Repacking was blocked before its tests ran because the billing mock omitted an export. The mounted successes do not cover these blocked paths. [Close Job fixtures](../../server/tests/closeJobOperationalCompletion.test.ts#L51) · [Shipment Repacking fixture](../../server/tests/shipmentRepacking.postgres.integration.ts#L21)
+- Live operator sessions, UPS provider integration, production contention, and the deployed migration ledger remain unverified.
 
-Continue with a bounded concrete Material administration slice, starting with the individual create and update bindings. Promotion remains on hold. Production completion recovery stays deferred until the existing Redo validation failures are understood. Quote write coordination and inbound reconciliation stay deferred pending the recorded defects. Stock movement and purchasing remain separate workflows. Pinned Actions sizing remains deferred.
+## Unresolved inventory decisions
+
+- **Shortage enforcement.** Manual reservations can exceed on-hand stock even in enforced mode. Settings documents shortage blocking as future behavior. The owner should decide when to enforce it and which reservation flows it should cover. [Inventory settings](../../client/src/pages/settings/SettingsLayout.tsx#L2585)
+- **Aggregate release scope.** The UI says to release inventory reservations and the operation previews and releases manual and PBV2 rows. The gateway description names only PBV2. Decide whether to retain mixed-source release and correct the description or approve a policy change. [Aggregate release](../../server/routes/orders.routes.ts#L9753)
+
+## Integration and migration lineage
+
+- **DEV.** At closeout, remote DEV still matches the original baseline. A fast-forward to the refactoring branch is mechanically available. A DEV push deploys automatically and requires separate authorization and a target validation plan.
+- **MAIN.** Remote MAIN is `8bf6be6bdbfc8edd01730e766becd97be00f2564`. At review, DEV and MAIN diverged by 98 DEV-side and 78 MAIN-side commits, or 26 and six unique non-merge patches after patch-equivalence filtering. The read-only merge preview found conflicts in Orders, Order save hooks, Quote, Inbound, and migration metadata. Preserve MAIN's Order save and recovery behavior when building a candidate.
+- The 15 refactoring slices left schema and migration history unchanged. MAIN's journal omits DEV's `0302_carton_studio` and includes `0305_carton_studio_release`, which explicitly handles the divergent histories. Establish the deployed ledger and validate the exact integrated candidate before any MAIN promotion. [V2 migration journal](../../server/db/migrations_v2/meta/_journal.json#L1928) · [Carton release migration](../../server/db/migrations_v2/0305_carton_studio_release.sql#L1)
+
+## Recommended post-break priorities
+
+1. Remediate the four Inbound and Quote defects. Prioritize transferred staff decisions, same-line concurrent Quote edits, and wrong persisted Quote IDs as release blockers. Keep Quote write coordination and Inbound reconciliation refactoring deferred while their defects are open.
+2. Restore reliable tests for Redo, Close Job, and Shipment Repacking. Resolve fixture and mock gaps and rerun sensitive production, inventory, and fulfillment paths. Keep production completion recovery deferred until the Redo failures are understood.
+3. Resolve shortage enforcement and aggregate release scope with the owner. Track the Material CSV preview discrepancy separately.
+4. Verify migration lineage and reconcile the intended release scope, including MAIN Order recovery behavior. Validate the exact candidate before requesting promotion authorization.
+
+### Future refactoring backlog
+
+The second review ranked these opportunities for future work. The Christmas-break initiative has no additional slices planned.
+
+| Rank | Opportunity | Payoff and risk |
+| --- | --- | --- |
+| 1 | Individual Material create and update | Medium payoff and medium risk. Reuse Material Mutation and characterize SKU collisions, product links, and optimistic checks. |
+| 2 | Production material consumption and review | High payoff and high risk. Keep preview and execution together and verify reservation history and historical safeguards. |
+| 3 | Fulfillment and Production Bullet reconciliation | High payoff and high risk. Break the remaining lazy cycle around a tested eligibility interface. |
+| 4 | PBV2-derived reservations and aggregate release | Medium-high payoff and high risk. Settle manual release scope before moving the operation. |
+| 5 | Quote server save authority | High payoff and high risk. Revisit the router cycle after the Quote write defects are resolved. |
