@@ -16,13 +16,10 @@ import { recordOperationalDependency, withOperationalEventScope } from "../servi
 import { orderLifecycleDependencies } from "../services/orderOperationalDependencies";
 import { lineWorkflowOperationalDependencies } from "../services/lineWorkflowOperationalDependencies";
 import { getOrderCreditHold, projectOrderCreditHolds, overrideOrderProductionCredit } from "../services/orderCreditHoldService";
-import { materialFamilyAssignmentService, MaterialFamilyAssignmentError } from "../services/materialFamilyAssignment.service";
-import { materialFamilyLifecycleService, MaterialFamilyLifecycleError } from "../services/materialFamilyLifecycle.service";
 import { materialMutationService, MaterialMutationError } from "../services/materialMutation.service";
-import { materialFamilyCreationService } from "../services/materialFamilyCreation.service";
-import { registerMaterialCatalogRoutes, registerMaterialDetailRoute, registerMaterialFamilyReadRoutes } from './materialCatalog.routes';
+import { registerMaterialCatalogRoutes, registerMaterialDetailRoute, registerMaterialFamilyMutationRoutes, registerMaterialFamilyReadRoutes } from './materialCatalog.routes';
 import { registerMaterialEditorCsvRoutes } from './materialsImportExport.routes';
-import { materialCreateDocument, familyFields, dimensionFields, familyForm, familyBatchOperation } from '../services/inventory/materialFamilyBatch';
+import { materialCreateDocument } from '../services/inventory/materialFamilyBatch';
 import { normalizeMaterialPurchaseUnits } from '../services/inventory/materialPurchaseUnits';
 import { prepareLineCreateRequest, readLineCreateResult, runLineCreateRequest } from "../services/lineCreateRequests";
 import { registerBillingOwnershipRoutes } from './billingOwnership.routes';
@@ -54,10 +51,6 @@ import {
     invoices,
     users,
     materials,
-    materialFamilies,
-    vendors,
-    materialFamilyVariantDimensions,
-    materialVariantValues,
     orderMaterialUsage,
     inventoryReservations,
     productionJobs,
@@ -224,7 +217,7 @@ import { storageApplicationService } from "../services/storage/StorageApplicatio
 import { canonicalFileReadResolver } from "../services/storage/CanonicalFileReadResolver";
 import { deleteStoredObjectKeysIfUnreferenced } from "../services/storage/storageReferenceGuard";
 import { fileDerivativeRepository } from "../storage/fileDerivative.repo";
-import { canAdministerInventory as familyAdmin, inventoryReviewRevision as materialRevision, materialReorderReceiveSchema, registerInventoryOperations, toPublicMaterial } from '../operations/inventory';
+import { buildMaterialLinkWarning, canAdministerInventory as familyAdmin, inventoryReviewRevision as materialRevision, materialReorderReceiveSchema, registerInventoryOperations, toPublicMaterial } from '../operations/inventory';
 import { boundedStaffDocument } from '../operations/boundedStaffDocument';
 import { InventoryRepository } from '../storage/inventory.repo';
 import { addQty6dp, normalizeQty6dp } from '../lib/manualInventoryReservationsRepo';
@@ -280,15 +273,6 @@ function getUserId(user: any): string | undefined {
 function normalizeLinkedProductIds(value: unknown): string[] {
     if (!Array.isArray(value)) return [];
     return Array.from(new Set(value.map((id) => String(id || "").trim()).filter(Boolean)));
-}
-
-function buildMaterialLinkWarning(ignoredProductIds: string[]) {
-    if (ignoredProductIds.length === 0) return null;
-    return {
-        code: "MATERIAL_PRODUCT_LINKS_IGNORED",
-        message: "Some linked products were inactive, invalid, or unavailable in this organization.",
-        productIds: ignoredProductIds,
-    };
 }
 
 // Helper to get organizationId from request (matches server/routes.ts behavior)
@@ -5817,25 +5801,10 @@ export async function registerOrderRoutes(
         }
     });
 
-    const materialDocument = materialCreateDocument;
-    const createMaterialInput = z.object({ material: materialDocument }).strict();
-    async function materialCreationPreview(organizationId: string, document: z.infer<typeof materialDocument>, tx?: Parameters<Parameters<typeof db.transaction>[0]>[0], variant = false) {
-            const material = insertMaterialSchema.parse(document);
-            const executor = tx ?? db;
-            const existing = !variant && await materialMutationService.findByExactName(organizationId, material.name, executor);
-            if (existing) return { action: 'return_existing', materialId: existing.id, name: existing.name, version: existing.updatedAt, costPerUnit: existing.costPerUnit, stockQuantity: existing.stockQuantity };
-            if (material.materialFamilyId && !variant) throw new MaterialMutationError('MATERIAL_FAMILY_ASSIGNMENT_REQUIRED', 'Use the Material Family controls to change family membership and dimension values.', 400);
-            await materialMutationService.assertAvailableSku(executor, organizationId, material.sku);
-            if (material.preferredVendorId) {
-                const [vendor] = await executor.select({ id: vendors.id }).from(vendors).where(and(eq(vendors.organizationId, organizationId), eq(vendors.id, material.preferredVendorId)));
-                if (!vendor) throw new MaterialMutationError('MATERIAL_VENDOR_NOT_FOUND', 'Select a preferred vendor from this organization.', 400);
-            }
-            const inventory = new InventoryRepository(executor);
-            return { action: 'create', fields: inventory.prepareCreate(material), links: await inventory.planProductLinks(organizationId, null, material.linkedProductIds ?? []) };
-    }
+    const createMaterialInput = z.object({ material: materialCreateDocument }).strict();
     inventoryOps.register(inventoryWrite({ id: 'materials.create', description: 'Create a material with opening inventory, costs and optional product links', transports: [{ method: 'POST', path: '/api/materials' }],
         input: createMaterialInput, available: familyAdmin, authorize: () => {}, version: '1', effects: ['Create material with reviewed opening quantity and configuration unless the same name exists', 'Link eligible products to a newly created material'],
-        async preview({ organizationId }, i, tx) { const details = await materialCreationPreview(organizationId, i.material, tx); return { revision: materialRevision(details), summary: `${details.action === 'create' ? 'Create' : 'Return existing'} material ${i.material.name}`, details }; },
+        async preview({ organizationId }, i, tx) { const details = await materialMutationService.previewCreate(organizationId, i.material, tx); return { revision: materialRevision(details), summary: `${details.action === 'create' ? 'Create' : 'Return existing'} material ${i.material.name}`, details }; },
         async execute({ organizationId }, i, tx) {
             const parsed = insertMaterialSchema.parse(i.material);
             const { organizationId: _orgId, linkedProductIds: rawLinkedProductIds = [], ...materialData } =
@@ -6488,143 +6457,7 @@ export async function registerOrderRoutes(
 
     registerMaterialFamilyReadRoutes(app, { isAuthenticated, tenantContext });
 
-    inventoryOps.register(inventoryWrite({ id: 'materialFamilies.create', description: 'Create an organizational family with initial variant dimensions', transports: [{ method: 'POST', path: '/api/material-families' }],
-        input: familyForm.refine(i => new Set(i.dimensions.map(d => d.key)).size === i.dimensions.length, 'Dimension keys must be unique'),
-        available: familyAdmin, version: '1', effects: ['Create organizational material family', 'Create the listed dimensions in order; no stock changes'],
-        async authorize({ organizationId }, i, tx) {
-            const [existing] = await (tx ?? db).select({ id: materialFamilies.id }).from(materialFamilies).where(and(eq(materialFamilies.organizationId, organizationId), eq(materialFamilies.name, i.name))).limit(1);
-            if (existing) throw new InventoryOperationError(409, 'Material family name already exists in this organization');
-        }, preview: (a, i) => ({ revision: JSON.stringify([a.organizationId, i.name, 'absent']), summary: `Create material family ${i.name}`, details: i }),
-        execute: (a, i, tx) => materialFamilyCreationService.createFamily({ organizationId: a.organizationId, ...i }, tx) }));
-    const familyBatch=familyBatchOperation(inventoryOps,materialCreationPreview);
-    inventoryOps.register(familyBatch);
-    app.post('/api/material-families', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req);
-            if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-            if (req.body?.variants !== undefined) {
-                const result=await db.transaction(tx=>inventoryOps.execute(familyBatch.id, inventoryActor(req),req.body,tx)) as {status:string};
-                return res.status(result.status==='partially_failed'?207:201).json({success:result.status==='succeeded',data:result});
-            }
-            const created = await db.transaction(tx => inventoryOps.execute('materialFamilies.create', inventoryActor(req), req.body, tx));
-            return res.status(201).json({ success: true, data: created });
-        } catch (error) { if (error instanceof InventoryOperationError) return res.status(error.status).json({ error: error.message }); if ((error as any)?.code === '23505' || (error as any)?.cause?.code === '23505') return res.status(409).json({ error: 'Material family name already exists in this organization' }); console.error('Error creating material family', error); return res.status(500).json({ error: 'Failed to create material family' }); }
-    });
-
-    inventoryOps.register(inventoryWrite({ id: 'materialFamilies.update', description: 'Update material family metadata and active status', transports: [{ method: 'PATCH', path: '/api/material-families/:id' }],
-        input: z.object({ familyId: z.string().min(1), changes: z.object({ ...familyFields, name: familyFields.name.optional(), isActive: z.boolean().optional() }).strict().refine(i => Object.keys(i).length > 0) }).strict(),
-        available: familyAdmin, version: '1', effects: ['Update family metadata or lifecycle without altering child stock'], authorize: () => {},
-        async preview({ organizationId }, { familyId, changes }, tx) {
-            const query = (tx ?? db).select().from(materialFamilies).where(and(eq(materialFamilies.organizationId, organizationId), eq(materialFamilies.id, familyId)));
-            const [family] = await (tx ? query.for('update') : query);
-            if (!family) throw new InventoryOperationError(404, 'Material family not found');
-            return { revision: materialRevision(family), summary: `Update material family ${family.name}`, details: { familyId, before: { name: family.name, description: family.description, isActive: family.isActive }, changes } };
-        }, async execute({ organizationId }, { familyId, changes }, tx) {
-            if (changes.isActive !== undefined && Object.keys(changes).length === 1) return materialFamilyLifecycleService.updateLifecycle({ organizationId, familyId, isActive: changes.isActive }, tx);
-            const [updated] = await tx.update(materialFamilies).set({ ...changes, updatedAt: new Date() }).where(and(eq(materialFamilies.id, familyId), eq(materialFamilies.organizationId, organizationId))).returning();
-            if (!updated) throw new InventoryOperationError(404, 'Material family not found');
-            return updated;
-        } }));
-    app.patch('/api/material-families/:id', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req); if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-            const updated = await db.transaction(tx => inventoryOps.execute('materialFamilies.update', inventoryActor(req), { familyId: req.params.id, changes: req.body }, tx));
-            if (!updated) return res.status(404).json({ error: 'Material family not found' });
-            return res.json({ success: true, data: updated });
-        } catch (error) { if (error instanceof InventoryOperationError) return res.status(error.status).json({ error: error.message }); if (error instanceof MaterialFamilyLifecycleError) return res.status(error.statusCode).json({ error: error.message, code: error.code }); if ((error as any)?.code === '23505' || (error as any)?.cause?.code === '23505') return res.status(409).json({ error: 'Material family name already exists in this organization' }); return res.status(500).json({ error: 'Failed to update material family' }); }
-    });
-
-    const dimensionTarget = z.object({ familyId: z.string().min(1), dimensionId: z.string().min(1) }).strict();
-    const sortOrder = z.number().int().min(0).max(1000).optional();
-    async function familyDimensions(organizationId: string, familyId: string, tx?: Parameters<Parameters<typeof db.transaction>[0]>[0]) {
-        const executor = tx ?? db;
-        const q = executor.select().from(materialFamilies).where(and(eq(materialFamilies.organizationId, organizationId), eq(materialFamilies.id, familyId)));
-        const [family] = await (tx ? q.for('update') : q);
-        if (!family) throw new MaterialFamilyLifecycleError('FAMILY_NOT_FOUND', 'Material family not found', 404);
-        const dims = await executor.select().from(materialFamilyVariantDimensions).where(and(eq(materialFamilyVariantDimensions.organizationId, organizationId), eq(materialFamilyVariantDimensions.materialFamilyId, familyId))).orderBy(materialFamilyVariantDimensions.id);
-        return { family, dims };
-    }
-    inventoryOps.register(inventoryWrite({ id: 'materialFamilies.addDimension', description: 'Add a variant dimension to a material family', transports: [{ method: 'POST', path: '/api/material-families/:id/dimensions' }],
-        input: z.object({ familyId: z.string().min(1), ...dimensionFields, sortOrder }).strict(), available: familyAdmin, version: '1', effects: ['Create one variant dimension on the selected family'],
-        async authorize({ organizationId }, i, tx) { const { dims } = await familyDimensions(organizationId, i.familyId, tx); if (dims.some(d => d.key === i.key)) throw new InventoryOperationError(409, 'That variant dimension already exists for this family'); },
-        async preview({ organizationId }, i, tx) { const { family, dims } = await familyDimensions(organizationId, i.familyId, tx); return { revision: materialRevision([family.updatedAt, dims]), summary: `Add ${i.displayName} to ${family.name}`, details: { ...i, familyName: family.name } }; },
-        execute: ({ organizationId }, i, tx) => materialFamilyLifecycleService.createDimension({ organizationId, ...i, executor: tx }) }));
-    app.post('/api/material-families/:id/dimensions', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req); if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-            const dimension = await db.transaction(tx => inventoryOps.execute('materialFamilies.addDimension', inventoryActor(req), { ...req.body, familyId: req.params.id }, tx));
-            return res.status(201).json({ success: true, data: dimension });
-        } catch (error) { if (error instanceof InventoryOperationError) return res.status(error.status).json({ error: error.message }); if (error instanceof MaterialFamilyLifecycleError) return res.status(error.statusCode).json({ error: error.message, code: error.code }); if ((error as any)?.code === '23505') return res.status(409).json({ error: 'That variant dimension already exists for this family' }); return res.status(500).json({ error: 'Failed to create variant dimension' }); }
-    });
-
-    const dimensionState = async (organizationId: string, i: z.infer<typeof dimensionTarget>, tx?: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
-        const { family, dims } = await familyDimensions(organizationId, i.familyId, tx);
-        const dimension = dims.find(d => d.id === i.dimensionId);
-        if (!dimension) throw new MaterialFamilyLifecycleError('DIMENSION_NOT_FOUND', 'Variant dimension not found', 404);
-        return { familyName: family.name, dimension };
-    };
-    inventoryOps.register(inventoryWrite({ id: 'materialFamilies.updateDimension', description: 'Rename or reorder a variant dimension', transports: [{ method: 'PATCH', path: '/api/material-families/:familyId/dimensions/:dimensionId' }],
-        input: dimensionTarget.extend({ displayName: dimensionFields.displayName.optional(), sortOrder }).refine(i => i.displayName !== undefined || i.sortOrder !== undefined), available: familyAdmin, version: '1', effects: ['Update selected dimension display name or sort order'],
-        async authorize({ organizationId }, i, tx) { await dimensionState(organizationId, i, tx); }, async preview({ organizationId }, i, tx) { const before = await dimensionState(organizationId, i, tx); return { revision: JSON.stringify(before), summary: `Update ${before.dimension.displayName} on ${before.familyName}`, details: { before, changes: i } }; },
-        execute: ({ organizationId }, i, tx) => materialFamilyLifecycleService.updateDimension({ organizationId, ...i }, tx) }));
-    app.patch('/api/material-families/:familyId/dimensions/:dimensionId', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req); if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-            const dimension = await db.transaction(tx => inventoryOps.execute('materialFamilies.updateDimension', inventoryActor(req), { ...req.body, familyId: req.params.familyId, dimensionId: req.params.dimensionId }, tx));
-            return res.json({ success: true, data: dimension });
-        } catch (error) { if (error instanceof InventoryOperationError) return res.status(error.status).json({ error: error.message }); if (error instanceof MaterialFamilyLifecycleError) return res.status(error.statusCode).json({ error: error.message, code: error.code }); return res.status(500).json({ error: 'Failed to update variant dimension' }); }
-    });
-
-    inventoryOps.register(inventoryWrite({ id: 'materialFamilies.removeDimension', description: 'Remove an unused variant dimension', transports: [{ method: 'DELETE', path: '/api/material-families/:familyId/dimensions/:dimensionId' }],
-        input: dimensionTarget, available: familyAdmin, version: '1', effects: ['Delete selected unused dimension; existing variant values cannot be removed'],
-        async authorize({ organizationId }, i, tx) { await dimensionState(organizationId, i, tx); const [used] = await (tx ?? db).select({ id: materialVariantValues.id }).from(materialVariantValues).where(and(eq(materialVariantValues.organizationId, organizationId), eq(materialVariantValues.dimensionId, i.dimensionId))).limit(1); if (used) throw new MaterialFamilyLifecycleError('DIMENSION_IN_USE', 'A dimension with persisted variant values cannot be removed', 409); },
-        async preview({ organizationId }, i, tx) { const before = await dimensionState(organizationId, i, tx); return { revision: JSON.stringify(before), summary: `Remove ${before.dimension.displayName} from ${before.familyName}`, details: before }; },
-        async execute({ organizationId }, i, tx) { await materialFamilyLifecycleService.removeDimension({ organizationId, ...i }, tx); return { dimensionId: i.dimensionId }; } }));
-    app.delete('/api/material-families/:familyId/dimensions/:dimensionId', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req); if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-            await db.transaction(tx => inventoryOps.execute('materialFamilies.removeDimension', inventoryActor(req), { familyId: req.params.familyId, dimensionId: req.params.dimensionId }, tx));
-            return res.json({ success: true });
-        } catch (error) { if (error instanceof InventoryOperationError) return res.status(error.status).json({ error: error.message }); if (error instanceof MaterialFamilyLifecycleError) return res.status(error.statusCode).json({ error: error.message, code: error.code }); return res.status(500).json({ error: 'Failed to remove variant dimension' }); }
-    });
-
-    inventoryOps.register(inventoryWrite({ id: 'materialFamilies.assign', description: 'Assign or detach a concrete material and replace its dimension values', transports: [{ method: 'PUT', path: '/api/materials/:id/family' }],
-        input: z.object({ materialId: z.string().min(1), familyId: z.string().min(1).nullable(), values: z.array(z.object({ dimensionId: z.string().min(1), value: z.string().trim().min(1).max(255) }).strict()).max(8).default([]) }).strict(),
-        available: familyAdmin, authorize: () => {}, version: '1', effects: ['Change material family membership', 'Replace material dimension values; stock is unchanged'],
-        async preview({ organizationId }, i, tx) { const { material, before, family, dimensions, values } = await materialFamilyAssignmentService.prepare({ organizationId, ...i, executor: tx });
-            return { revision: materialRevision([material.id, material.updatedAt, material.materialFamilyId, before, family, dimensions]), summary: family ? `Assign ${material.name} to ${family.name}` : `Detach ${material.name} from its family`,
-                details: { materialId: material.id, previousFamilyId: material.materialFamilyId, previousValues: before, family, dimensions, values } }; },
-        execute: ({ organizationId }, i, tx) => materialFamilyAssignmentService.assign({ organizationId, ...i, executor: tx }) }));
-    app.put('/api/materials/:id/family', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req); if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-            const result = await db.transaction(tx => inventoryOps.execute('materialFamilies.assign', inventoryActor(req), { ...req.body, materialId: req.params.id }, tx)) as Awaited<ReturnType<typeof materialFamilyAssignmentService.assign>>;
-            return res.json({ success: true, data: { material: toPublicMaterial(result.material), variantValues: result.variantValues } });
-        } catch (error) { if (error instanceof InventoryOperationError) return res.status(error.status).json({ error: error.message }); if (error instanceof MaterialFamilyAssignmentError) return res.status(error.statusCode).json({ error: error.message, code: error.code }); return res.status(500).json({ error: 'Failed to update material family assignment' }); }
-    });
-
-    const variantValuesInput = z.array(z.object({ dimensionId: z.string().min(1), value: z.string().trim().min(1).max(255) }).strict()).max(8).default([]);
-    inventoryOps.register(inventoryWrite({ id: 'materialFamilies.createVariant', description: 'Create a concrete inventory-bearing family variant', transports: [{ method: 'POST', path: '/api/material-families/:id/variants' }],
-        input: createMaterialInput.extend({ familyId: z.string().min(1), values: variantValuesInput }), available: familyAdmin, authorize: () => {}, version: '1', effects: ['Create material with reviewed costs and opening stock', 'Assign family, dimension values and eligible product links'],
-        async preview({ organizationId }, i, tx) { const creation = await materialCreationPreview(organizationId, { ...i.material, materialFamilyId: null }, tx, true);
-            const assignment = await materialFamilyAssignmentService.prepareValues({ organizationId, familyId: i.familyId, values: i.values, executor: tx }); const details = { creation, assignment };
-            return { revision: materialRevision(details), summary: `Create ${i.material.name} in ${assignment.family.name}`, details }; },
-        execute: ({ organizationId }, i, tx) => materialFamilyCreationService.createVariant({ organizationId, ...i }, tx) }));
-    app.post('/api/material-families/:id/variants', isAuthenticated, tenantContext, isAdminOrOwner, async (req: any, res) => {
-        try {
-            const organizationId = getRequestOrganizationId(req); if (!organizationId) return res.status(500).json({ error: 'Missing organization context' });
-            const material = insertMaterialSchema.parse({ ...normalizeMaterialPurchaseUnits(req.body?.material), materialFamilyId: null });
-            const result = await db.transaction(tx => inventoryOps.execute('materialFamilies.createVariant', inventoryActor(req), { familyId: req.params.id, material: JSON.parse(JSON.stringify(material)), values: req.body?.values }, tx)) as Awaited<ReturnType<typeof materialFamilyCreationService.createVariant>>;
-            const warning = buildMaterialLinkWarning(result.ignoredProductIds);
-            return res.status(201).json({ success: true, data: { material: { ...toPublicMaterial(result.material), linkedProductIds: result.linkedProductIds }, variantValues: result.variantValues }, warnings: warning ? [warning] : [] });
-        } catch (error) {
-            if (error instanceof z.ZodError) return res.status(400).json({ error: fromZodError(error).message });
-            if (error instanceof InventoryOperationError) return res.status(error.status).json({ error: error.message });
-            if (error instanceof MaterialMutationError || error instanceof MaterialFamilyAssignmentError) return res.status(error.statusCode).json({ error: error.message, code: error.code });
-            if (error instanceof Error && "code" in error && String(error.code).startsWith("MATERIAL_WEIGHT_")) return res.status(400).json({ error: error.message, code: error.code });
-            return res.status(500).json({ error: 'Failed to create material variant' });
-        }
-    });
+    registerMaterialFamilyMutationRoutes(app, { isAuthenticated, tenantContext, isAdminOrOwner });
 
     app.delete('/api/orders/:orderId/internal-notes/:noteId', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.internalNoteDelete, 200, 'Order internal note deleted'));
 

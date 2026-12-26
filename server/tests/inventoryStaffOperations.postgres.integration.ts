@@ -4,7 +4,7 @@ import request from 'supertest';
 import { eq } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import { organizations, materials, inventoryAdjustments, users, userOrganizations, organizationAiSettings, customers, orders, products, orderLineItems } from '@shared/schema';
-import { materialCsvSources, materialFamilies, materialReorderRequests, purchaseOrders, purchaseOrderPayments, purchaseOrderLineItems, vendors } from '@shared/schema';
+import { materialCsvSources, materialFamilies, materialFamilyVariantDimensions, materialVariantValues, materialReorderRequests, purchaseOrders, purchaseOrderPayments, purchaseOrderLineItems, vendors } from '@shared/schema';
 import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { registerOrganizationRoutes } from '../routes/organization.routes';
 import { registerMaterialsImportExportRoutes } from '../routes/materialsImportExport.routes';
@@ -28,9 +28,9 @@ const editorCsvHeader = [
   'Edge Waste In Per Side', 'Lead Waste Ft', 'Tail Waste Ft',
 ].join(',');
 
-async function materialEditorCsvFixture() {
+async function inventoryAdministrationFixture() {
   const organizationId = randomUUID(), foreignOrg = randomUUID(), userId = randomUUID(), memberId = randomUUID(), otherAdmin = randomUUID();
-  await db.insert(organizations).values([organizationId, foreignOrg].map(id => ({ id, slug: id, name: 'Material editor CSV fixture' })));
+  await db.insert(organizations).values([organizationId, foreignOrg].map(id => ({ id, slug: id, name: 'Inventory administration fixture' })));
   await db.insert(users).values([
     { id: userId, role: 'admin', lastActiveOrgId: organizationId },
     { id: memberId, role: 'employee' },
@@ -80,7 +80,7 @@ const boxMaterial = {
 };
 
 test('Material editor CSV mounts once and preserves download bytes, admin permissions, and tenant scope', async () => {
-  const { app, registry, actor, organizationId, foreignOrg, memberId, getMounts, importMounts, operationMounts, middleware } = await materialEditorCsvFixture();
+  const { app, registry, actor, organizationId, foreignOrg, memberId, getMounts, importMounts, operationMounts, middleware } = await inventoryAdministrationFixture();
   const [box, foreign] = await db.insert(materials).values([
     { ...boxMaterial, organizationId, name: 'Box, "QA"', sku: 'QA-BOX', isActive: false },
     { ...boxMaterial, organizationId: foreignOrg, name: 'Foreign box', sku: 'QA-BOX' },
@@ -120,7 +120,7 @@ test('Material editor CSV mounts once and preserves download bytes, admin permis
 });
 
 test('Material editor CSV dry run and reviewed execution preserve row reports, savepoints, and family membership', async () => {
-  const { app, registry, actor, organizationId, foreignOrg } = await materialEditorCsvFixture();
+  const { app, registry, actor, organizationId, foreignOrg } = await inventoryAdministrationFixture();
   const [family] = await db.insert(materialFamilies).values({ organizationId, name: 'Packaging fixture' }).returning();
   const [box, foreign] = await db.insert(materials).values([
     { ...boxMaterial, organizationId, materialFamilyId: family.id, name: 'Existing box', sku: 'QA-EXISTING' },
@@ -173,7 +173,7 @@ test('Material editor CSV dry run and reviewed execution preserve row reports, s
 });
 
 test('malformed Material editor CSV rolls back replacement of the staged original', async () => {
-  const { app, actor, organizationId } = await materialEditorCsvFixture();
+  const { app, actor, organizationId } = await inventoryAdministrationFixture();
   const valid = 'Name,SKU,Material Form,Inventory Unit,Consumption Unit,Cost Per Unit\nBox,QA-VALID,each,each,each,2';
   const source = await request(app).post('/api/admin/data/materials/import/source').send({ csvData: valid }).expect(201);
   const invalid = await request(app).post('/api/materials/import').send({ csvData: valid + '\n"Unterminated' }).expect(400);
@@ -182,6 +182,61 @@ test('malformed Material editor CSV rolls back replacement of the staged origina
     .from(materialCsvSources).where(eq(materialCsvSources.organizationId, organizationId)))
     .toEqual([{ id: source.body.data.sourceId, userId: actor.userId, csvText: valid }]);
   expect(await db.select().from(materials).where(eq(materials.organizationId, organizationId))).toEqual([]);
+});
+
+test('Material Family lifecycle and variant writes preserve tenant boundaries and concrete stock', async () => {
+  const { app, registry, actor, organizationId, foreignOrg, operationMounts } = await inventoryAdministrationFixture();
+  expect(operationMounts.filter(id => id.startsWith('materialFamilies.'))).toEqual([
+    'materialFamilies.list', 'materialFamilies.get', 'materialFamilies.create', 'materialFamilies.createWithVariants',
+    'materialFamilies.update', 'materialFamilies.addDimension', 'materialFamilies.updateDimension',
+    'materialFamilies.removeDimension', 'materialFamilies.assign', 'materialFamilies.createVariant',
+  ]);
+  const familyPaths = app._router.stack.flatMap(({ route }: { route?: { path: string | string[]; methods: Record<string, boolean> } }) =>
+    route && typeof route.path === 'string' && (route.path.startsWith('/api/material-families') || route.path === '/api/materials/:id/family')
+      ? [Object.keys(route.methods).join(',') + ' ' + route.path] : []);
+  expect(familyPaths).toEqual([
+    'get /api/material-families', 'get /api/material-families/:id', 'post /api/material-families',
+    'patch /api/material-families/:id', 'post /api/material-families/:id/dimensions',
+    'patch /api/material-families/:familyId/dimensions/:dimensionId', 'delete /api/material-families/:familyId/dimensions/:dimensionId',
+    'put /api/materials/:id/family', 'post /api/material-families/:id/variants',
+  ]);
+  const createFamily = () => request(app).post('/api/material-families').send({ name: 'Synthetic family' });
+  await createFamily().set('x-fixture-actor', 'member').set('x-organization-id', organizationId).expect(403);
+  const familyId = (await createFamily().expect(201)).body.data.id;
+  await createFamily().expect(409);
+  await request(app).patch(`/api/material-families/${familyId}`).set('x-organization-id', foreignOrg).send({ name: 'Foreign overwrite' }).expect(404);
+
+  const dimensionPath = `/api/material-families/${familyId}/dimensions`;
+  const addDimension = () => request(app).post(dimensionPath).send({ key: 'finish', displayName: 'Finish' });
+  const dimensionId = (await addDimension().expect(201)).body.data.id;
+  await addDimension().expect(409);
+  const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: registry });
+  const rename = await dispatchNativeGoFixture(app, gateway, actor, 'materialFamilies.updateDimension', { familyId, dimensionId, displayName: 'Surface', sortOrder: 3 });
+  await rename.go().expect(200);
+  const [dimension] = await db.select().from(materialFamilyVariantDimensions).where(eq(materialFamilyVariantDimensions.id, dimensionId));
+  expect(dimension).toMatchObject({ displayName: 'Surface', sortOrder: 3 });
+
+  const material = { name: 'Synthetic sheet', sku: 'QA-FAMILY-01', materialForm: 'each', inventoryUnit: 'each', consumptionUnit: 'each', costPerUnit: 2.5, stockQuantity: 7 };
+  const createVariant = (sku: string, value: string) => request(app).post(`/api/material-families/${familyId}/variants`)
+    .send({ material: { ...material, sku }, values: [{ dimensionId, value }] });
+  const variant = (await createVariant(material.sku, 'Matte').expect(201)).body.data.material;
+  expect(variant).toMatchObject({ materialFamilyId: familyId, stockQuantity: '7.000000', costPerUnit: '2.5000' });
+  const duplicate = await createVariant('QA-FAILED-01', ' matte ').expect(409);
+  expect(duplicate.body.code).toBe('DUPLICATE_VARIANT');
+  const inUse = await request(app).delete(`${dimensionPath}/${dimensionId}`).expect(409);
+  expect(inUse.body.code).toBe('DIMENSION_IN_USE');
+  const patchFamily = () => request(app).patch(`/api/material-families/${familyId}`);
+  await patchFamily().send({ isActive: false }).expect(200);
+  expect((await createVariant('QA-FAILED-02', 'Gloss').expect(409)).body.code).toBe('FAMILY_INACTIVE');
+  const assignment = () => request(app).put(`/api/materials/${variant.id}/family`);
+  await assignment().set('x-organization-id', foreignOrg).send({ familyId: null }).expect(404);
+  expect((await request(app).get(`/api/material-families/${familyId}`).expect(200)).body.data).toMatchObject({ id: familyId, isActive: false });
+  await assignment().send({ familyId: null }).expect(200);
+  await request(app).delete(`${dimensionPath}/${dimensionId}`).expect(200);
+  const saved = await db.select().from(materials).where(eq(materials.organizationId, organizationId));
+  expect(saved).toMatchObject([{ id: variant.id, materialFamilyId: null, stockQuantity: '7.000000', costPerUnit: '2.5000' }]);
+  expect(await db.select().from(materialVariantValues).where(eq(materialVariantValues.organizationId, organizationId))).toEqual([]);
+  expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.organizationId, organizationId))).toEqual([]);
 });
 
 test('native adjustment, review revision and rollback use one stock ledger; foreign targets and staff writes denied', async () => {

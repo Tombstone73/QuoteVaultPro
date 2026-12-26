@@ -14,6 +14,15 @@ export function toPublicMaterial(material: any) {
   const { unitOfMeasure, sellPriceUnit, wholesalePriceUnit, wholesaleBaseRate, wholesaleMinCharge, retailBaseRate, retailMinCharge, ...publicMaterial } = material;
   return publicMaterial;
 }
+export function buildMaterialLinkWarning(ignoredProductIds: string[]) {
+    if (ignoredProductIds.length === 0) return null;
+    return {
+        code: "MATERIAL_PRODUCT_LINKS_IGNORED",
+        message: "Some linked products were inactive, invalid, or unavailable in this organization.",
+        productIds: ignoredProductIds,
+    };
+}
+
 export const materialReorderReceiveSchema = z.object({ receivedQuantity: z.coerce.number().positive(), notes: z.string().trim().optional() });
 const materialTarget = z.object({ materialId: id }).strict();
 export const canAdministerInventory = (actor: Pick<StaffOperationActor, 'organizationRole'>) =>

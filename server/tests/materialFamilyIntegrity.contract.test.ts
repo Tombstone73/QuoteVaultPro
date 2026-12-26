@@ -8,6 +8,8 @@ const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8");
 describe("material family integrity contracts", () => {
   const schema = read("shared/schema.ts");
   const routes = read("server/routes/orders.routes.ts");
+  const catalog = read("server/routes/materialCatalog.routes.ts");
+  const mutations = read("server/operations/materialFamilyMutations.ts");
   const assignmentService = read("server/services/materialFamilyAssignment.service.ts");
   const lifecycleService = read("server/services/materialFamilyLifecycle.service.ts");
   const materialService = read("server/services/materialMutation.service.ts");
@@ -24,7 +26,7 @@ describe("material family integrity contracts", () => {
     expect(assignmentService).toContain('materialFamilyId: null');
     expect(assignmentService).toContain('tx.delete(materialVariantValues)');
     expect(assignmentService).not.toContain('tx.delete(materials)');
-    expect(routes).toContain('materialFamilyAssignmentService.assign');
+    expect(mutations).toContain('materialFamilyAssignmentService.assign');
   });
 
   test("enforces organization scope, dimension ownership, and inactive-family rejection", () => {
@@ -45,10 +47,10 @@ describe("material family integrity contracts", () => {
   });
 
   test("delegates lifecycle and safe dimension mutations to the canonical service", () => {
-    expect(routes).toContain('materialFamilyLifecycleService.updateLifecycle');
-    expect(routes).toContain('materialFamilyLifecycleService.createDimension');
-    expect(routes).toContain('materialFamilyLifecycleService.updateDimension');
-    expect(routes).toContain('materialFamilyLifecycleService.removeDimension');
+    expect(mutations).toContain('materialFamilyLifecycleService.updateLifecycle');
+    expect(mutations).toContain('materialFamilyLifecycleService.createDimension');
+    expect(mutations).toContain('materialFamilyLifecycleService.updateDimension');
+    expect(mutations).toContain('materialFamilyLifecycleService.removeDimension');
     expect(lifecycleService).toContain('materialVariantValues.dimensionId');
     expect(lifecycleService).toContain('DIMENSION_IN_USE');
     expect(lifecycleService).not.toContain('update(materials)');
@@ -63,8 +65,11 @@ describe("material family integrity contracts", () => {
   });
 
   test("creates organizational Families and atomic concrete variants through canonical services", () => {
-    expect(routes).toContain('materialFamilyCreationService.createFamily');
-    expect(routes).toContain('materialFamilyCreationService.createVariant');
+    expect(catalog).toContain('operations.register(createMaterialFamily)');
+    expect(catalog).toContain('operations.register(createMaterialFamilyVariant)');
+    expect(routes).toContain('registerMaterialFamilyMutationRoutes(app');
+    expect(mutations).toContain('materialFamilyCreationService.createFamily');
+    expect(mutations).toContain('materialFamilyCreationService.createVariant');
     expect(familyCreationService).toContain('tx.insert(materialFamilies)');
     expect(familyCreationService).toContain('materialFamilyLifecycleService.createDimension');
     expect(familyCreationService).toContain('materialMutationService.create');
