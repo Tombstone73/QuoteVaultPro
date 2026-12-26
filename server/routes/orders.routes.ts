@@ -115,7 +115,7 @@ import { hasSavedLineProductChange, hasSavedLineRoutingChange, savedLineRequirem
 import { lockWorkflowLines } from "../services/workflowMutationLock";
 import { FulfillmentDashboardRepo } from "../services/fulfillment/repository";
 import { completeProductionJobWorkflow, markOrderReadyForFulfillmentIfProductionComplete } from "../services/productionJobCompletion";
-import { updateProductionJobStatusWorkflow } from "./productionJobs.routes";
+import { updateProductionJobStatusWorkflow } from "../services/productionJobStatusWorkflow";
 import {
     isOrderShortcutCompletableProductionStation,
     listOrderProductionPrerequisitesToBypass,

@@ -3,7 +3,7 @@ import { isTerminalProductionStatus } from "@shared/operationalState";
 import { auditLogs, orderLineItems, orders, productionJobs, products } from "@shared/schema";
 import { db } from "../db";
 import { completeProductionJobWorkflow } from "./productionJobCompletion";
-import { updateProductionJobStatusWorkflow } from "../routes/productionJobs.routes";
+import { updateProductionJobStatusWorkflow } from "./productionJobStatusWorkflow";
 import { listProductionExecutionConflicts } from "./productionBypassConflictService";
 import { requiresCanonicalProductionCompletion } from "./orderProductionCompletionPolicy";
 import { recordOperationalRecovery, withOperationalEventScope } from "./operationalDependencyEvents";

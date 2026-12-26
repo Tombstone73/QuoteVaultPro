@@ -7,6 +7,7 @@ const source = (file: string) => readFileSync(path.join(process.cwd(), file), "u
 describe("Order Complete Production override contract", () => {
   const route = source("server/routes/orders.routes.ts");
   const completion = source("server/services/productionJobCompletion.ts");
+  const timer = source("server/routes/production.shared.ts");
   const policy = source("server/services/orderProductionCompletionPolicy.ts");
   const boundary = source("server/services/orderProductionOverrideBoundary.ts");
 
@@ -40,7 +41,7 @@ describe("Order Complete Production override contract", () => {
   test("keeps an already-started production owner on normal completion semantics", () => {
     expect(policy).toContain("A real production-station owner means prior gates were already resolved");
     expect(policy).toContain('!["design", "prepress", "fulfillment"].includes(activeStation)');
-    expect(completion).toContain('if (lastTimer[0]?.type !== "timer_started") return false');
+    expect(timer).toContain('if (lastTimer[0]?.type !== "timer_started") return false');
   });
 
   test("requires an owner or administrator for the confirmed override", () => {

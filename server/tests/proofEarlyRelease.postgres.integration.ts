@@ -319,7 +319,7 @@ test('combined-run start and legacy status resume recheck the canonical proof ga
   await db.transaction(tx => proofing.recordProofResponse(tx, { organizationId: org, proofVersionId: f.version.id, decision: 'rejected', responderSource: 'customer' }));
   const { transitionProductionRun } = await import('../services/productionRunService');
   await expect(transitionProductionRun({ organizationId: org, runId: run.id, actorUserId: actor, action: 'start' })).rejects.toMatchObject({ code: 'PROOF_APPROVAL_REQUIRED' });
-  const { updateProductionJobStatusWorkflow } = await import('../routes/productionJobs.routes');
+  const { updateProductionJobStatusWorkflow } = await import('../services/productionJobStatusWorkflow');
   await expect(db.transaction(tx => updateProductionJobStatusWorkflow(tx, { organizationId: org, userId: actor, jobId: owner.id, status: 'in_progress' }))).rejects.toMatchObject({ code: 'PROOF_APPROVAL_REQUIRED' });
   const [savedRun] = await db.select().from(productionRuns).where(eq(productionRuns.id, run.id)); expect(savedRun.startedAt).toBeNull();
   expect((await owners(f.line.id))[0].status).toBe('queued');

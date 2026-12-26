@@ -1,7 +1,7 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { auditLogs, orderLineItems, orders, productionEvents, productionJobs, productionStationSteps, products } from "@shared/schema";
+import { and, eq, sql } from "drizzle-orm";
+import { auditLogs, orderLineItems, orders, productionJobs, productionStationSteps, products } from "@shared/schema";
 import { isCanceledOrder, isTerminalProductionStatus } from "@shared/operationalState";
-import { appendEvent, consumeReservedMaterialsForLineItem, getProductionConfigForOrganization, toSeconds } from "../routes/production.shared";
+import { appendEvent, consumeReservedMaterialsForLineItem, getProductionConfigForOrganization, stopRunningProductionTimerInTransaction } from "../routes/production.shared";
 import { hasOperationalEventScope, recordOperationalDependency } from "./operationalDependencyEvents";
 import { assertProductionCredit } from "./orderCreditHoldService";
 import { hasOutstandingCanonicalProductionObligations, projectCanonicalProductionObligations } from "./orderProductionCompletionPolicy";
@@ -172,29 +172,6 @@ export async function restoreOrderProductionStateAfterUndo(
   });
 
   return { changed: true, reason: "order_restored_to_production" as const };
-}
-
-// Shared by canonical completion and cancellation so a terminal job never
-// retains an open timer or loses elapsed time.
-export async function stopRunningProductionTimerInTransaction(tx: any, args: {
-  organizationId: string; job: typeof productionJobs.$inferSelect; actorUserId: string | null; now: Date;
-}) {
-  const lastTimer = await tx
-    .select({ createdAt: productionEvents.createdAt, type: productionEvents.type })
-    .from(productionEvents)
-    .where(and(
-      eq(productionEvents.organizationId, args.organizationId),
-      eq(productionEvents.productionJobId, args.job.id),
-      inArray(productionEvents.type, ["timer_started", "timer_stopped"]),
-    ))
-    .orderBy(desc(productionEvents.createdAt))
-    .limit(1);
-  if (lastTimer[0]?.type !== "timer_started") return false;
-  const deltaSeconds = toSeconds(args.now.getTime() - new Date(lastTimer[0].createdAt as any).getTime());
-  await appendEvent({ tx, organizationId: args.organizationId, productionJobId: args.job.id, type: "timer_stopped", actorUserId: args.actorUserId, payload: { seconds: deltaSeconds } });
-  await tx.update(productionJobs).set({ totalSeconds: (Number(args.job.totalSeconds) || 0) + deltaSeconds })
-    .where(and(eq(productionJobs.organizationId, args.organizationId), eq(productionJobs.id, args.job.id)));
-  return true;
 }
 
 // Callers own transaction scope and authorization. Completion owns the job,

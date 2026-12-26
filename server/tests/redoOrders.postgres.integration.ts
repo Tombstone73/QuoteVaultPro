@@ -139,7 +139,7 @@ test('closed, produced, fulfilled and paid source creates a visible partial zero
  const overdue=await repo.getAllOrdersPaginated(org,{page:1,pageSize:100,includeThumbnails:false,dueFilter:'overdue',dueDatePart:'2026-11-05'});expect(overdue.items.some(row=>row.id===redo.id)).toBe(true);
  const audits=await db.select().from(orderAuditLog).where(eq(orderAuditLog.orderId,redo.id));
  expect(audits.find(row=>row.actionType==='redo_order_created')).toMatchObject({userId:actor,metadata:expect.objectContaining({sourceOrderId:source.id,redoOrderId:redo.id,promisedDate:body.promisedDate,disposition:'no_customer_charge',reason:'Print quality',lines:expect.arrayContaining([expect.objectContaining({quantity:2})])})});
- const {updateProductionJobStatusWorkflow}=await import('../routes/productionJobs.routes');
+ const {updateProductionJobStatusWorkflow}=await import('../services/productionJobStatusWorkflow');
  const {completeProductionJobWorkflow}=await import('../services/productionJobCompletion');
  await db.transaction(tx=>updateProductionJobStatusWorkflow(tx,{organizationId:org,userId:actor,jobId:newJob.id,status:'in_progress'}));
  await db.transaction(tx=>completeProductionJobWorkflow(tx,{organizationId:org,userId:actor,jobId:newJob.id,skipProduction:false}));
