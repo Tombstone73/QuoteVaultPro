@@ -4,19 +4,185 @@ import request from 'supertest';
 import { eq } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import { organizations, materials, inventoryAdjustments, users, userOrganizations, organizationAiSettings, customers, orders, products, orderLineItems } from '@shared/schema';
-import { materialReorderRequests, purchaseOrders, purchaseOrderPayments, purchaseOrderLineItems, vendors } from '@shared/schema';
+import { materialCsvSources, materialFamilies, materialReorderRequests, purchaseOrders, purchaseOrderPayments, purchaseOrderLineItems, vendors } from '@shared/schema';
+import { hasAdminOrOwnerOperationalRole } from '@shared/roleAccess';
 import { registerOrganizationRoutes } from '../routes/organization.routes';
 import { registerMaterialsImportExportRoutes } from '../routes/materialsImportExport.routes';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
+import { hasCurrentStaffMembership } from '../operations/currentStaffMembership';
 import { registerOrderRoutes } from '../routes/orders.routes';
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
 import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
 import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
+import { tenantContext } from '../tenantContext';
 
 const url = safeTestDatabaseUrl({ TEST_DATABASE_URL: process.env.TEST_DATABASE_URL });
 if (!url || url !== process.env.DATABASE_URL || !['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname)) throw new Error('Disposable loopback PostgreSQL required');
+
+const editorCsvHeader = [
+  'Material ID', 'Name', 'SKU', 'Material Form', 'Category', 'Inventory Unit', 'Vendor Cost Unit', 'Consumption Unit',
+  'Width', 'Height', 'Thickness', 'Thickness Unit', 'Color', 'Cost Per Unit', 'Stock Quantity', 'Min Stock Alert',
+  'Is Active', 'Preferred Vendor ID', 'Vendor SKU', 'Vendor Cost Per Unit', 'Roll Length Ft', 'Cost Per Roll',
+  'Edge Waste In Per Side', 'Lead Waste Ft', 'Tail Waste Ft',
+].join(',');
+
+async function materialEditorCsvFixture() {
+  const organizationId = randomUUID(), foreignOrg = randomUUID(), userId = randomUUID(), memberId = randomUUID(), otherAdmin = randomUUID();
+  await db.insert(organizations).values([organizationId, foreignOrg].map(id => ({ id, slug: id, name: 'Material editor CSV fixture' })));
+  await db.insert(users).values([
+    { id: userId, role: 'admin', lastActiveOrgId: organizationId },
+    { id: memberId, role: 'employee' },
+    { id: otherAdmin, role: 'admin' },
+  ]);
+  await db.insert(userOrganizations).values([
+    { userId, organizationId, role: 'admin' }, { userId, organizationId: foreignOrg, role: 'owner' },
+    { userId: memberId, organizationId, role: 'member' }, { userId: otherAdmin, organizationId, role: 'admin' },
+  ]);
+  await db.insert(organizationAiSettings).values({ orgId: organizationId, mode: 'printershero_managed', isEnabled: true, assistantEnabled: true });
+
+  const authenticate: express.RequestHandler = (req, res, next) => {
+    const profile = req.get('x-fixture-actor');
+    if (profile === 'anonymous') return res.sendStatus(401);
+    Object.assign(req, { user: { id: profile === 'member' ? memberId : profile === 'other-admin' ? otherAdmin : userId, role: profile === 'member' ? 'employee' : 'admin' } });
+    next();
+  };
+  const adminOnly: express.RequestHandler = (req, res, next) => {
+    if (!hasAdminOrOwnerOperationalRole(req.orgRole ?? '')) return res.sendStatus(403);
+    next();
+  };
+  const app = express();
+  app.use(express.json());
+  const registry = staffOperationsFor(app);
+  registry.useMembershipCheck(hasCurrentStaffMembership);
+  const get = jest.spyOn(app, 'get'), post = jest.spyOn(app, 'post'), register = jest.spyOn(registry, 'register');
+  const middleware = { isAuthenticated: authenticate, tenantContext, isAdmin: adminOnly };
+  try {
+    await registerOrderRoutes(app, { ...middleware, isAdminOrOwner: adminOnly });
+    registerMaterialsImportExportRoutes(app, middleware);
+    registerAssistantExecutionRoutes(app, middleware);
+    const getMounts = get.mock.calls.filter(([path]) => typeof path === 'string' && path.startsWith('/api/materials/'));
+    const importMounts = post.mock.calls.filter(([path]) => path === '/api/materials/import');
+    const operationMounts = register.mock.calls.map(([operation]) => operation.id);
+    return { app, registry, organizationId, foreignOrg, memberId, getMounts, importMounts, operationMounts, middleware,
+      actor: { organizationId, userId, organizationRole: 'admin', permissions: ['assistant.internal_staff'] } };
+  } finally {
+    get.mockRestore();
+    post.mockRestore();
+    register.mockRestore();
+  }
+}
+
+const boxMaterial = {
+  materialForm: 'each' as const, type: 'each', inventoryUnit: 'each', consumptionUnit: 'each',
+  costPerUnit: '2.5', stockQuantity: '3',
+};
+
+test('Material editor CSV mounts once and preserves download bytes, admin permissions, and tenant scope', async () => {
+  const { app, registry, actor, organizationId, foreignOrg, memberId, getMounts, importMounts, operationMounts, middleware } = await materialEditorCsvFixture();
+  const [box, foreign] = await db.insert(materials).values([
+    { ...boxMaterial, organizationId, name: 'Box, "QA"', sku: 'QA-BOX', isActive: false },
+    { ...boxMaterial, organizationId: foreignOrg, name: 'Foreign box', sku: 'QA-BOX' },
+  ]).returning();
+  const csvPaths = ['/api/materials/csv-template', '/api/materials/export'];
+  expect(getMounts.filter(([path]) => csvPaths.includes(String(path)))).toEqual(csvPaths.map(path =>
+    [path, middleware.isAuthenticated, middleware.tenantContext, middleware.isAdmin, expect.any(Function)]));
+  expect(getMounts.map(([path]) => path).slice(0, 4)).toEqual([...csvPaths, '/api/materials/low-stock', '/api/materials/:id']);
+  expect(importMounts).toEqual([['/api/materials/import', middleware.isAuthenticated, middleware.tenantContext, middleware.isAdmin, expect.any(Function)]]);
+  for (const operationId of ['materials.csvTemplate', 'materials.exportLegacy', 'materials.importCsv']) {
+    expect(operationMounts.filter(id => id === operationId)).toEqual([operationId]);
+  }
+  for (const path of csvPaths) {
+    await request(app).get(path).set('x-fixture-actor', 'anonymous').expect(401);
+    await request(app).get(path).set('x-fixture-actor', 'member').set('x-organization-id', organizationId).expect(403);
+  }
+  await request(app).post('/api/materials/import').set('x-fixture-actor', 'member').set('x-organization-id', organizationId).send({}).expect(403);
+  await request(app).get(csvPaths[1]).set('x-fixture-actor', 'member').set('x-organization-id', foreignOrg).expect(403);
+  await expect(registry.read('materials.exportLegacy', { ...actor, userId: memberId, organizationRole: 'member' }, {})).rejects.toThrow();
+  const template = await request(app).get(csvPaths[0]).expect(200).expect('Content-Type', /text\/csv/)
+    .expect('Content-Disposition', 'attachment; filename="material-import-template.csv"');
+  expect(template.text).toBe(editorCsvHeader + '\r\n' + [
+    '', '13oz Vinyl', 'VINYL-13OZ', 'roll', 'Vinyl', 'square_foot', 'square_foot', 'square_foot', '54', '', '', 'mil',
+    'White', '0.2500', '0', '0', 'true', '', '', '', '150', '225.00', '0', '0', '0',
+  ].join(','));
+  expect(await registry.read('materials.csvTemplate', actor, {})).toBe(template.text);
+  const exported = await request(app).get(csvPaths[1]).expect(200).expect('Content-Type', /text\/csv/)
+    .expect('Content-Disposition', 'attachment; filename="materials.csv"');
+  expect(exported.text).toBe(editorCsvHeader + '\r\n' + [
+    box.id, '"Box, ""QA"""', 'QA-BOX', 'each', '', 'each', '', 'each', '', '', '', '', '',
+    '2.5000', '3.000000', '0.00', 'false', '', '', '', '', '', '', '0.00', '0.00',
+  ].join(','));
+  expect(await registry.read('materials.exportLegacy', actor, {})).toBe(exported.text);
+  const foreignExport = await request(app).get(csvPaths[1]).set('x-organization-id', foreignOrg).expect(200);
+  expect(foreignExport.text).toContain(foreign.id);
+  expect(foreignExport.text).not.toContain(box.id);
+});
+
+test('Material editor CSV dry run and reviewed execution preserve row reports, savepoints, and family membership', async () => {
+  const { app, registry, actor, organizationId, foreignOrg } = await materialEditorCsvFixture();
+  const [family] = await db.insert(materialFamilies).values({ organizationId, name: 'Packaging fixture' }).returning();
+  const [box, foreign] = await db.insert(materials).values([
+    { ...boxMaterial, organizationId, materialFamilyId: family.id, name: 'Existing box', sku: 'QA-EXISTING' },
+    { ...boxMaterial, organizationId: foreignOrg, name: 'Foreign box', sku: 'QA-FOREIGN' },
+  ]).returning();
+  const csvData = [
+    'Material ID,Name,SKU,Material Form,Inventory Unit,Consumption Unit,Cost Per Unit,Stock Quantity',
+    `${box.id},Updated box,QA-EXISTING,each,each,each,4.25,8`,
+    ',Duplicate SKU,QA-EXISTING,each,each,each,3,11',
+    ',,QA-INVALID,each,each,each,3,11',
+    `${foreign.id},Foreign overwrite,QA-FOREIGN,each,each,each,3,11`,
+    ',Following valid row,QA-FOLLOW,each,each,each,1.75,6',
+  ].join('\n');
+  const response = await request(app).post('/api/admin/data/materials/import/source').send({ csvData, sourceFilename: 'material-editor.csv' }).expect(201);
+  const sourceId = response.body.data.sourceId;
+  const op = 'materials.importCsv';
+  const localRows = () => db.select().from(materials).where(eq(materials.organizationId, organizationId)).orderBy(materials.sku);
+  const messages = [
+    { row: 4, message: 'Name, SKU, Material Form, Inventory Unit, and Consumption Unit are required.' },
+    { row: 5, message: 'Material not found' },
+  ];
+  await request(app).post('/api/materials/import').set('x-organization-id', foreignOrg).send({ sourceId }).expect(404);
+  await request(app).post('/api/materials/import').set('x-fixture-actor', 'other-admin').set('x-organization-id', organizationId).send({ sourceId }).expect(404);
+  const dry = await request(app).post('/api/materials/import').send({ sourceId, dryRun: true }).expect(200);
+  expect(dry.body).toEqual({ message: 'Material import validated', imported: { created: 2, updated: 1, skipped: 1 }, errors: messages });
+  expect(await localRows()).toEqual([box]);
+
+  const reviewed = await registry.preview(op, actor, { sourceId });
+  expect(reviewed.preview.details).toMatchObject({ source: { sourceId, filename: 'material-editor.csv' },
+    changes: [{ row: 2, materialId: box.id }, { row: 3, materialId: null }, { row: 6, materialId: null }], errors: messages, dryRun: false });
+  await expect(db.transaction(async tx => {
+    const result = await registry.execute(op, actor, { sourceId }, tx);
+    expect(result).toMatchObject({ imported: { created: 1, updated: 1, skipped: 1 }, errors: [...messages, { row: 3, message: expect.any(String) }] });
+    throw new Error('fixture rollback');
+  })).rejects.toThrow('fixture rollback');
+  expect(await localRows()).toEqual([box]);
+  expect((await registry.preview(op, actor, { sourceId })).revision).toBe(reviewed.revision);
+  const gateway = createCleanCapabilityGateway({ vision: false, staffOperations: registry });
+  const approved = await dispatchNativeGoFixture(app, gateway, actor, op, { sourceId });
+  await approved.go().expect(200);
+  const saved = await localRows();
+  expect(saved).toMatchObject([
+    { id: box.id, name: 'Updated box', sku: 'QA-EXISTING', materialFamilyId: family.id, costPerUnit: '4.2500', stockQuantity: '8.000000' },
+    { name: 'Following valid row', sku: 'QA-FOLLOW', materialFamilyId: null, costPerUnit: '1.7500', stockQuantity: '6.000000' },
+  ]);
+  expect(await db.select().from(materials).where(eq(materials.id, foreign.id))).toEqual([foreign]);
+  expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.organizationId, organizationId))).toEqual([]);
+  await approved.go().expect(200);
+  expect(await localRows()).toEqual(saved);
+});
+
+test('malformed Material editor CSV rolls back replacement of the staged original', async () => {
+  const { app, actor, organizationId } = await materialEditorCsvFixture();
+  const valid = 'Name,SKU,Material Form,Inventory Unit,Consumption Unit,Cost Per Unit\nBox,QA-VALID,each,each,each,2';
+  const source = await request(app).post('/api/admin/data/materials/import/source').send({ csvData: valid }).expect(201);
+  const invalid = await request(app).post('/api/materials/import').send({ csvData: valid + '\n"Unterminated' }).expect(400);
+  expect(invalid.body).toMatchObject({ error: 'CSV parsing failed', errors: expect.arrayContaining([expect.any(String)]) });
+  expect(await db.select({ id: materialCsvSources.id, userId: materialCsvSources.userId, csvText: materialCsvSources.csvText })
+    .from(materialCsvSources).where(eq(materialCsvSources.organizationId, organizationId)))
+    .toEqual([{ id: source.body.data.sourceId, userId: actor.userId, csvText: valid }]);
+  expect(await db.select().from(materials).where(eq(materials.organizationId, organizationId))).toEqual([]);
+});
 
 test('native adjustment, review revision and rollback use one stock ledger; foreign targets and staff writes denied', async () => {
   const organizationId = randomUUID(), other = randomUUID(), userId = randomUUID();

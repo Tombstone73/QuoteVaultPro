@@ -1,9 +1,9 @@
 /**
  * materialsImportExport.routes.ts
  *
- * CSV-based bulk import/export workflow for materials.
+ * Material CSV administration for the Material editor and Data Manager.
  *
- * Workflow:
+ * Data Manager batch workflow:
  *   1. Admin downloads template  → GET  /api/admin/data/materials/template.csv
  *   2. Admin exports current     → GET  /api/admin/data/materials/export.csv
  *   3. Admin uploads CSV         → POST /api/admin/data/materials/import
@@ -14,20 +14,22 @@
  *   6. Admin cancels (optional)  → POST /api/admin/data/materials/imports/:batchId/cancel
  *   7. Admin lists history       → GET  /api/admin/data/materials/imports
  *
- * SAFETY RULES:
+ * Data Manager batch rules:
  *   - No CSV row ever goes directly to `materials`. The commit step is required.
  *   - Commit runs in a DB transaction; on failure the batch is marked 'failed'.
  *   - Empty insert arrays are guarded before any DB call.
  *   - IN() with empty lists never runs.
  */
 
-import type { Express } from "express";
+import type { Express, RequestHandler } from "express";
 import { z } from "zod";
 import Papa from "papaparse";
 import { db } from "../db";
 import { createHash } from 'node:crypto';
 import { stageMaterialCsv, readMaterialCsv, materialSourceInput } from '../services/materialCsvSource';
 import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationTransaction, type StaffOperationActor } from '../operations';
+import { canAdministerInventory } from '../operations/inventory';
+import { materialEditorCsvExport, materialEditorCsvImport, materialEditorCsvTemplate } from '../operations/materialEditorCsv';
 import {
   materials,
   vendors,
@@ -44,6 +46,58 @@ import {
   validateNormalizedRow,
   buildMaterialPayload,
 } from "../utils/materialsCsvNormalization";
+
+type MaterialCsvMiddleware = { isAuthenticated: RequestHandler; tenantContext: RequestHandler; isAdmin: RequestHandler };
+
+// Orders assembles these routes in the existing static /api/materials slot.
+export function registerMaterialEditorCsvRoutes(app: Express, { isAuthenticated, tenantContext, isAdmin }: MaterialCsvMiddleware): void {
+  const operations = staffOperationsFor(app);
+
+  operations.register(materialEditorCsvTemplate);
+  app.get('/api/materials/csv-template', isAuthenticated, tenantContext, isAdmin, async (req, res) => {
+    try {
+      const csv = await operations.read(materialEditorCsvTemplate.id, staffActorFromRequest(req), {});
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename="material-import-template.csv"');
+      res.send(csv);
+    } catch (error) {
+      console.error('Error generating material CSV template:', error);
+      res.status(500).json({ error: 'Failed to generate CSV template' });
+    }
+  });
+
+  operations.register(materialEditorCsvExport);
+  app.get('/api/materials/export', isAuthenticated, tenantContext, isAdmin, async (req, res) => {
+    try {
+      const csv = await operations.read(materialEditorCsvExport.id, staffActorFromRequest(req), {});
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename="materials.csv"');
+      res.send(csv);
+    } catch (error) {
+      console.error('Error exporting materials:', error);
+      res.status(500).json({ error: 'Failed to export materials' });
+    }
+  });
+
+  operations.register(materialEditorCsvImport);
+  app.post('/api/materials/import', isAuthenticated, tenantContext, isAdmin, async (req, res) => {
+    try {
+      const actor = staffActorFromRequest(req);
+      const result = await db.transaction(async tx => {
+        const args = req.body?.sourceId ? materialEditorCsvImport.input.parse(req.body) : {
+          sourceId: (await stageMaterialCsv(actor, req.body?.csvData, undefined, tx)).sourceId,
+          dryRun: Boolean(req.body?.dryRun),
+        };
+        return operations.execute(materialEditorCsvImport.id, actor, args, tx);
+      });
+      res.json(result);
+    } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ error: error.message, ...('errors' in error ? { errors: error.errors } : {}) });
+      console.error('Error importing materials:', error);
+      res.status(500).json({ error: 'Failed to import materials' });
+    }
+  });
+}
 
 // ─── Template column map ───────────────────────────────────────────────────
 // CSV column name → schema field path (used for template + export)
@@ -122,15 +176,11 @@ const TEMPLATE_EXAMPLE_ROW: Record<string, string> = {
 
 export function registerMaterialsImportExportRoutes(
   app: Express,
-  middleware: {
-    isAuthenticated: any;
-    tenantContext: any;
-    isAdmin: any;
-  }
+  middleware: MaterialCsvMiddleware
 ): void {
   const { isAuthenticated, tenantContext, isAdmin } = middleware;
   const operations = staffOperationsFor(app);
-  const admin = (a: StaffOperationActor) => a.organizationRole === 'admin' || a.organizationRole === 'owner';
+  const admin = canAdministerInventory;
   const target = z.object({ batchId: z.string().min(1) }).strict();
   const revision = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
   async function batchState(organizationId: string, batchId: string, tx?: StaffOperationTransaction) {

@@ -21,6 +21,7 @@ import { materialFamilyLifecycleService, MaterialFamilyLifecycleError } from "..
 import { materialMutationService, MaterialMutationError } from "../services/materialMutation.service";
 import { materialFamilyCreationService } from "../services/materialFamilyCreation.service";
 import { registerMaterialCatalogRoutes, registerMaterialDetailRoute, registerMaterialFamilyReadRoutes } from './materialCatalog.routes';
+import { registerMaterialEditorCsvRoutes } from './materialsImportExport.routes';
 import { materialCreateDocument, familyFields, dimensionFields, familyForm, familyBatchOperation } from '../services/inventory/materialFamilyBatch';
 import { normalizeMaterialPurchaseUnits } from '../services/inventory/materialPurchaseUnits';
 import { prepareLineCreateRequest, readLineCreateResult, runLineCreateRequest } from "../services/lineCreateRequests";
@@ -87,7 +88,6 @@ import { OrderDeletionProtectedError, OrderIdentityError, OrdersRepository } fro
 import { resolveOrderCustomerContactIds } from "../services/orderCustomerResolutionService";
 import { z } from "zod";
 import { fromZodError } from "zod-validation-error";
-import Papa from "papaparse";
 import { calculateQuoteOrderTotals, getOrganizationTaxSettings, type LineItemInput } from "../quoteOrderPricing";
 import { SupabaseStorageService, isSupabaseConfigured } from "../supabaseStorage";
 import { ensureCustomerForUser } from "../db/syncUsersToCustomers";
@@ -223,10 +223,9 @@ import { storageApplicationService } from "../services/storage/StorageApplicatio
 import { canonicalFileReadResolver } from "../services/storage/CanonicalFileReadResolver";
 import { deleteStoredObjectKeysIfUnreferenced } from "../services/storage/storageReferenceGuard";
 import { fileDerivativeRepository } from "../storage/fileDerivative.repo";
-import { materialReorderReceiveSchema, registerInventoryOperations, toPublicMaterial } from '../operations/inventory';
+import { canAdministerInventory as familyAdmin, inventoryReviewRevision as materialRevision, materialReorderReceiveSchema, registerInventoryOperations, toPublicMaterial } from '../operations/inventory';
 import { boundedStaffDocument } from '../operations/boundedStaffDocument';
 import { InventoryRepository } from '../storage/inventory.repo';
-import { materialSourceInput, readMaterialCsv, stageMaterialCsv } from '../services/materialCsvSource';
 import { addQty6dp, normalizeQty6dp } from '../lib/manualInventoryReservationsRepo';
 import { defineStaffProtected as inventoryWrite, defineStaffRead, staffOperationsFor as inventoryOperationsFor, staffActorFromRequest as inventoryActor, StaffOperationError as InventoryOperationError } from '../operations';
 import {
@@ -289,12 +288,6 @@ function buildMaterialLinkWarning(ignoredProductIds: string[]) {
         message: "Some linked products were inactive, invalid, or unavailable in this organization.",
         productIds: ignoredProductIds,
     };
-}
-
-// Retired material sell-price fields remain stored only as compatibility debt.
-// Material APIs deliberately do not expose or update them; PBV2 owns sell pricing.
-function toOperationalMaterialConfig(material: any) {
-    return toPublicMaterial(material);
 }
 
 // Helper to get organizationId from request (matches server/routes.ts behavior)
@@ -5752,226 +5745,11 @@ export async function registerOrderRoutes(
 
     // Inventory Management Routes
     const inventoryOps = inventoryOperationsFor(app);
-    const familyAdmin = (actor: { organizationRole: string | null }) => actor.organizationRole === 'owner' || actor.organizationRole === 'admin';
-    const materialRevision = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v)).digest('hex');
     registerInventoryOperations(inventoryOps);
     // Keep the catalog route and its operations in their existing registration slot.
     registerMaterialCatalogRoutes(app, { isAuthenticated, tenantContext });
 
-    inventoryOps.register(defineStaffRead({ id: 'materials.csvTemplate', description: 'Download the native material import template', transports: [{ method: 'GET', path: '/api/materials/csv-template' }], input: z.object({}).strict(), available: familyAdmin, authorize: () => {}, async read() {
-            const templateData = [
-                {
-                    'Material ID': '',
-                    Name: '13oz Vinyl',
-                    SKU: 'VINYL-13OZ',
-                    'Material Form': 'roll',
-                    Category: 'Vinyl',
-                    'Inventory Unit': 'square_foot',
-                    'Vendor Cost Unit': 'square_foot',
-                    'Consumption Unit': 'square_foot',
-                    Width: '54',
-                    Height: '',
-                    Thickness: '',
-                    'Thickness Unit': 'mil',
-                    Color: 'White',
-                    'Cost Per Unit': '0.2500',
-                    'Stock Quantity': '0',
-                    'Min Stock Alert': '0',
-                    'Is Active': 'true',
-                    'Preferred Vendor ID': '',
-                    'Vendor SKU': '',
-                    'Vendor Cost Per Unit': '',
-                    'Roll Length Ft': '150',
-                    'Cost Per Roll': '225.00',
-                    'Edge Waste In Per Side': '0',
-                    'Lead Waste Ft': '0',
-                    'Tail Waste Ft': '0',
-                },
-            ];
-            return Papa.unparse(templateData);
-        } }));
-    app.get('/api/materials/csv-template', isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-        try { const csv = await inventoryOps.read('materials.csvTemplate', inventoryActor(req), {});
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="material-import-template.csv"');
-            res.send(csv);
-        } catch (error) {
-            console.error('Error generating material CSV template:', error);
-            res.status(500).json({ error: 'Failed to generate CSV template' });
-        }
-    });
-
-    inventoryOps.register(defineStaffRead({ id: 'materials.exportLegacy', description: 'Export materials in the staff material editor CSV format', transports: [{ method: 'GET', path: '/api/materials/export' }], input: z.object({}).strict(), available: familyAdmin, authorize: () => {}, async read({ organizationId }) {
-            const list = await storage.getAllMaterials(organizationId);
-
-            const exportData = (list || []).map((m: any) => ({
-                'Material ID': m.id,
-                Name: m.name || '',
-                SKU: m.sku || '',
-                'Material Form': m.materialForm || '',
-                Category: m.category || '',
-                'Inventory Unit': m.inventoryUnit || '',
-                'Vendor Cost Unit': m.vendorCostUnit || '',
-                'Consumption Unit': m.consumptionUnit || '',
-                Width: m.width ?? '',
-                Height: m.height ?? '',
-                Thickness: m.thickness ?? '',
-                'Thickness Unit': m.thicknessUnit ?? '',
-                Color: m.color ?? '',
-                'Cost Per Unit': m.costPerUnit ?? '',
-                'Stock Quantity': m.stockQuantity ?? '',
-                'Min Stock Alert': m.minStockAlert ?? '',
-                'Is Active': m.isActive === false ? 'false' : 'true',
-                'Preferred Vendor ID': m.preferredVendorId ?? '',
-                'Vendor SKU': m.vendorSku ?? '',
-                'Vendor Cost Per Unit': m.vendorCostPerUnit ?? '',
-                'Roll Length Ft': m.rollLengthFt ?? '',
-                'Cost Per Roll': m.costPerRoll ?? '',
-                'Edge Waste In Per Side': m.edgeWasteInPerSide ?? '',
-                'Lead Waste Ft': m.leadWasteFt ?? '',
-                'Tail Waste Ft': m.tailWasteFt ?? '',
-            }));
-
-            return Papa.unparse(exportData);
-        } }));
-    app.get('/api/materials/export', isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-        try { const csv = await inventoryOps.read('materials.exportLegacy', inventoryActor(req), {});
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="materials.csv"');
-            res.send(csv);
-        } catch (error) {
-            console.error('Error exporting materials:', error);
-            res.status(500).json({ error: 'Failed to export materials' });
-        }
-    });
-
-    async function directImportPlan(actor: ReturnType<typeof inventoryActor>, sourceId: string, tx?: Parameters<Parameters<typeof db.transaction>[0]>[0]) {
-            const { organizationId } = actor;
-            const source = await readMaterialCsv(actor, sourceId, tx);
-            const inventory = new InventoryRepository(tx ?? db);
-            const parseResult = Papa.parse(source.csvText, {
-                header: true,
-                skipEmptyLines: true,
-                transformHeader: (header: string) => header.trim(),
-            });
-
-            if (parseResult.errors.length > 0) {
-                throw Object.assign(new InventoryOperationError(400, 'CSV parsing failed'), { errors: parseResult.errors.map(e => e.message) });
-            }
-
-            const rows = parseResult.data as Record<string, string>[];
-            if (rows.length === 0) {
-                throw new InventoryOperationError(400, 'CSV must contain at least one data row');
-            }
-
-            const parseBool = (v: unknown) => {
-                if (v == null) return undefined;
-                const s = String(v).trim().toLowerCase();
-                if (s === '') return undefined;
-                if (['true', '1', 'yes', 'y'].includes(s)) return true;
-                if (['false', '0', 'no', 'n'].includes(s)) return false;
-                return undefined;
-            };
-
-            const parseNum = (v: unknown) => {
-                if (v == null) return undefined;
-                const s = String(v).trim();
-                if (s === '') return undefined;
-                const n = Number(s);
-                return Number.isFinite(n) ? n : undefined;
-            };
-
-            let created = 0;
-            let updated = 0;
-            let skipped = 0;
-            const rowErrors: Array<{ row: number; message: string }> = [];
-            const changes: Array<{ row: number; materialId: string | null; before: unknown; after: Record<string, unknown>; input: z.infer<typeof updateMaterialSchema> }> = [];
-            const previous = new Map<string, typeof materials.$inferSelect>();
-
-            for (let i = 0; i < rows.length; i++) {
-                const row = rows[i];
-                const materialId = (row['Material ID'] || row['ID'] || '').trim();
-                const name = (row['Name'] || '').trim();
-                const sku = (row['SKU'] || '').trim();
-                const materialForm = (row['Material Form'] || '').trim();
-                const inventoryUnit = (row['Inventory Unit'] || '').trim();
-                const consumptionUnit = (row['Consumption Unit'] || '').trim();
-
-                if (!name || !sku || !materialForm || !inventoryUnit || !consumptionUnit) {
-                    skipped++;
-                    rowErrors.push({ row: i + 2, message: 'Name, SKU, Material Form, Inventory Unit, and Consumption Unit are required.' });
-                    continue;
-                }
-
-                const payload: any = {
-                    name,
-                    sku,
-                    materialForm,
-                    category: (row['Category'] || '').trim() || undefined,
-                    inventoryUnit,
-                    vendorCostUnit: (row['Vendor Cost Unit'] || '').trim() || undefined,
-                    consumptionUnit,
-                    width: parseNum(row['Width']),
-                    height: parseNum(row['Height']),
-                    thickness: parseNum(row['Thickness']),
-                    thicknessUnit: (row['Thickness Unit'] || '').trim() || undefined,
-                    color: (row['Color'] || '').trim() || undefined,
-                    costPerUnit: parseNum(row['Cost Per Unit']),
-                    stockQuantity: parseNum(row['Stock Quantity']),
-                    minStockAlert: parseNum(row['Min Stock Alert']),
-                    isActive: parseBool(row['Is Active']),
-                    preferredVendorId: (row['Preferred Vendor ID'] || '').trim() || undefined,
-                    vendorSku: (row['Vendor SKU'] || '').trim() || undefined,
-                    vendorCostPerUnit: parseNum(row['Vendor Cost Per Unit']),
-                    rollLengthFt: parseNum(row['Roll Length Ft']),
-                    costPerRoll: parseNum(row['Cost Per Roll']),
-                    edgeWasteInPerSide: parseNum(row['Edge Waste In Per Side']),
-                    leadWasteFt: parseNum(row['Lead Waste Ft']),
-                    tailWasteFt: parseNum(row['Tail Waste Ft']),
-                };
-
-                try {
-                    if (payload.preferredVendorId) { const [vendor] = await (tx ?? db).select({ id: vendors.id }).from(vendors).where(and(eq(vendors.organizationId, organizationId), eq(vendors.id, payload.preferredVendorId))); if (!vendor) throw new Error('Preferred vendor not found'); }
-                    if (materialId) {
-                        const existing = previous.get(materialId) ?? await inventory.getMaterialById(organizationId, materialId);
-                        if (!existing) throw new Error('Material not found');
-                        const parsedUpdate = updateMaterialSchema.parse(payload);
-                        insertMaterialSchema.parse({ ...toOperationalMaterialConfig(existing), ...parsedUpdate, type: parsedUpdate.materialForm ?? existing.type });
-                        const after = inventory.prepareUpdate(existing, parsedUpdate);
-                        changes.push({ row: i + 2, materialId, before: { stockQuantity: existing.stockQuantity, costPerUnit: existing.costPerUnit, version: existing.updatedAt }, after, input: parsedUpdate });
-                        previous.set(materialId, { ...existing, ...after });
-                        updated++;
-                    } else {
-                        const parsedCreate = insertMaterialSchema.parse(payload);
-                        const { organizationId: _orgId, ...materialData } =
-                            parsedCreate as typeof parsedCreate & { organizationId?: string };
-                        changes.push({ row: i + 2, materialId: null, before: null, after: inventory.prepareCreate(materialData), input: materialData });
-                        created++;
-                    }
-                } catch (err: any) {
-                    const message = err instanceof z.ZodError ? fromZodError(err).message : (err?.message || 'Unknown error');
-                    rowErrors.push({ row: i + 2, message });
-                }
-            }
-
-            return { source: { sourceId, filename: source.filename, sha256: source.sha256 }, changes, imported: { created, updated, skipped }, errors: rowErrors };
-    }
-    const directInput = materialSourceInput.extend({ dryRun: z.boolean().default(false) });
-    inventoryOps.register(inventoryWrite({ id: 'materials.importCsv', description: 'Validate or apply staff material-editor CSV rows from a staged original', transports: [{ method: 'POST', path: '/api/materials/import' }], input: directInput, available: familyAdmin, authorize: () => {}, version: '1', effects: ['Apply valid reviewed rows, including stock and costs; dry run does not write to materials'],
-        async preview(a, i, tx) { const plan = await directImportPlan(a, i.sourceId, tx); const details = { ...plan, changes: plan.changes.map(({ input, ...change }) => change), dryRun: i.dryRun }; return { revision: materialRevision(details), summary: `${i.dryRun ? 'Validate' : 'Apply'} ${plan.changes.length} material CSV rows`, details }; },
-        async execute(a, i, tx) { const { imported, errors, changes } = await directImportPlan(a, i.sourceId, tx);
-            if (!i.dryRun) for (const change of changes) { try { await tx.transaction(async sp => { const repo = new InventoryRepository(sp); if (change.materialId) await repo.updateMaterial(a.organizationId, change.materialId, change.input); else await repo.createMaterial(a.organizationId, insertMaterialSchema.parse(change.input)); }); } catch (e) { imported[change.materialId ? 'updated' : 'created']--; errors.push({ row: change.row, message: e instanceof Error ? e.message : 'Unknown error' }); } }
-            return { message: i.dryRun ? 'Material import validated' : 'Materials imported successfully', imported, errors };
-        } }));
-    app.post('/api/materials/import', isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
-        try { const actor = inventoryActor(req);
-            const result = await db.transaction(async tx => { const args = req.body?.sourceId ? directInput.parse(req.body) : { sourceId: (await stageMaterialCsv(actor, req.body?.csvData, undefined, tx)).sourceId, dryRun: Boolean(req.body?.dryRun) }; return inventoryOps.execute('materials.importCsv', actor, args, tx); }); res.json(result);
-        } catch (error) {
-            if (error instanceof InventoryOperationError) return res.status(error.status).json({ error: error.message, ...('errors' in error ? { errors: error.errors } : {}) });
-            console.error('Error importing materials:', error);
-            res.status(500).json({ error: 'Failed to import materials' });
-        }
-    });
+    registerMaterialEditorCsvRoutes(app, { isAuthenticated, tenantContext, isAdmin });
 
     app.get('/api/materials/low-stock', isAuthenticated, tenantContext, async (req: any, res) => {
         try {

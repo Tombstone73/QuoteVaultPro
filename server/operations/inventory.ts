@@ -16,7 +16,14 @@ export function toPublicMaterial(material: any) {
 }
 export const materialReorderReceiveSchema = z.object({ receivedQuantity: z.coerce.number().positive(), notes: z.string().trim().optional() });
 const materialTarget = z.object({ materialId: id }).strict();
-const admin = (actor: StaffOperationActor) => actor.organizationRole === 'admin' || actor.organizationRole === 'owner';
+export const canAdministerInventory = (actor: Pick<StaffOperationActor, 'organizationRole'>) =>
+  actor.organizationRole === 'admin' || actor.organizationRole === 'owner';
+
+export function inventoryReviewRevision(value: unknown) {
+  const ordered = JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
+  return createHash('sha256').update(ordered).digest('hex');
+}
 const materialReceipt = async (a: StaffOperationActor, i: { materialId: string }, tx?: StaffOperationTransaction) => {
   if (!await new InventoryRepository(tx ?? db).getMaterialById(a.organizationId, i.materialId)) throw new StaffOperationError(404, 'Material not found');
 };
@@ -40,7 +47,7 @@ async function adjustmentState(actor: StaffOperationActor, input: z.infer<typeof
 export function registerInventoryOperations(registry: StaffOperationRegistry) {
   const inventory = new InventoryRepository();
   registry.register(defineStaffProtected({ id: 'materials.delete', description: 'Permanently delete a material and its dependent inventory history', transports: [{ method: 'DELETE', path: '/api/materials/:id' }], input: materialTarget,
-    available: admin, authorize: () => {}, version: '1', effects: ['Remove the material and its remaining stock, variant values, product links, reorder requests, ledger and usage history', 'Clear material references on affected order lines, jobs, production runs, purchase lines and staged import rows'],
+    available: canAdministerInventory, authorize: () => {}, version: '1', effects: ['Remove the material and its remaining stock, variant values, product links, reorder requests, ledger and usage history', 'Clear material references on affected order lines, jobs, production runs, purchase lines and staged import rows'],
     async preview({ organizationId }, { materialId }, tx) {
       const executor = tx ?? db, q = executor.select().from(materials).where(and(eq(materials.id, materialId), eq(materials.organizationId, organizationId)));
       const [material] = await (tx ? q.for('update') : q);
@@ -79,7 +86,7 @@ export function registerInventoryOperations(registry: StaffOperationRegistry) {
   registry.register(defineStaffRead({ id: 'inventory.adjustments', description: 'Read the movement history for a material', transports: [{ method: 'GET', path: '/api/materials/:id/adjustments' }],
     input: materialTarget, available: () => true, authorize: () => {}, read: (actor, i) => inventory.getInventoryAdjustments(actor.organizationId, i.materialId) }));
   registry.register(defineStaffProtected({ id: 'inventory.adjust', description: 'Adjust the on-hand quantity of a material', transports: [{ method: 'POST', path: '/api/materials/:id/adjust' }],
-    version: '1', effects: ['Update material stock quantity', 'Record inventory movement with actor and reason'], input: adjustment, available: admin,
+    version: '1', effects: ['Update material stock quantity', 'Record inventory movement with actor and reason'], input: adjustment, available: canAdministerInventory,
     authorize: materialReceipt, async preview(actor, i, tx) {
       const { material, movement } = await adjustmentState(actor, i, tx);
       const after = Number(quantityDeltaToString(movement.quantityAfter));
@@ -104,7 +111,7 @@ export function registerInventoryOperations(registry: StaffOperationRegistry) {
     return { material, vendor };
   };
   registry.register(defineStaffProtected({ id: 'inventory.requestReorder', description: 'Create a material reorder request', transports: [{ method: 'POST', path: '/api/materials/:id/reorder-requests' }],
-    version: '1', effects: ['Create requested reorder with quantity, vendor, stock snapshot and requesting staff'], input: reorder, available: admin,
+    version: '1', effects: ['Create requested reorder with quantity, vendor, stock snapshot and requesting staff'], input: reorder, available: canAdministerInventory,
     authorizeReceipt: materialReceipt, authorize: async (a, i, tx) => { await reorderState(a, i, tx); }, async preview(a, i, tx) {
       const { material, vendor } = await reorderState(a, i, tx);
       const requestedQuantity = quantityDeltaToString(i.requestedQuantity);
@@ -120,7 +127,7 @@ export function registerInventoryOperations(registry: StaffOperationRegistry) {
     return request;
   };
   registry.register(defineStaffProtected({ id: 'inventory.receiveReorder', description: 'Receive stock against a material reorder request, not a purchase order',
-    transports: [{ method: 'POST', path: '/api/material-reorder-requests/:id/receive' }], input: receive, available: admin, version: '1',
+    transports: [{ method: 'POST', path: '/api/material-reorder-requests/:id/receive' }], input: receive, available: canAdministerInventory, version: '1',
     effects: ['Mark the reorder request received with quantity, notes, staff and time', 'Update material stock and record one linked reorder receipt movement; no purchase order or payment changes'],
     authorize: async (a, i, tx) => { await receiptRequest(a, i, tx); }, authorizeReceipt: async (a, i, tx) => { await receiptRequest(a, i, tx); },
     async preview(a, i, tx) {
@@ -149,7 +156,7 @@ export function registerInventoryOperations(registry: StaffOperationRegistry) {
     };
     registry.register(defineStaffProtected({ id: ordered ? 'inventory.markOrdered' : 'inventory.cancelReorder', description: ordered ? 'Mark a material reorder request ordered' : 'Cancel a material reorder request',
       transports: [{ method: 'POST', path: `/api/material-reorder-requests/:id/${ordered ? 'mark-ordered' : 'cancel'}` }], input: z.object({ requestId: id }).strict(),
-      version: '1', effects: [ordered ? 'Mark request ordered and record ordering staff and time' : 'Cancel request and record cancelling staff and time'], available: admin,
+      version: '1', effects: [ordered ? 'Mark request ordered and record ordering staff and time' : 'Cancel request and record cancelling staff and time'], available: canAdministerInventory,
       async authorizeReceipt(a, i, tx) { if (!await new InventoryRepository(tx ?? db).getMaterialReorderRequestById(a.organizationId, i.requestId)) throw new StaffOperationError(404, 'Reorder request not found'); },
       authorize: async (a, i, tx) => { await state(a, i.requestId, tx); }, async preview(a, i, tx) {
         const { request, nextStatus } = await state(a, i.requestId, tx);
