@@ -16,24 +16,28 @@ const savedLine = {
 const confirmed = { id: "quote", revision: 2, lineItems: [savedLine] } as QuoteWithRelations;
 
 test("initial create reconciles line identity independently of the latest editable fields", () => {
-    const result = reconcileCreatedQuoteLines(confirmed, [submitted]);
+    const result = reconcileCreatedQuoteLines(confirmed, [submitted], [{ clientKey: "temp-line", id: "confirmed" }]);
     expect(result.getSavedLines()).toMatchObject([{ id: "confirmed", tempId: "temp-line", linePrice: 12, description: "Submitted" }]);
     expect(result.reconcileCurrentLines([{ ...submitted, description: "Later" }])).toEqual([
         { ...submitted, id: "confirmed", description: "Later" },
     ]);
 });
 
-test("initial create adopts identities by readback position when returned lines are reordered", () => {
-    const second = { ...submitted, tempId: "second", productId: "second-product", description: "Second" };
+test("initial create matches identical products to their acknowledged identities after reordered readback", () => {
+    const second = { ...submitted, tempId: "second", description: "Second" };
     const reversed = {
         ...confirmed,
         lineItems: [{ ...savedLine, id: "second-id", productId: second.productId, description: "Second" }, savedLine],
     };
-    const result = reconcileCreatedQuoteLines(reversed, [submitted, second]);
+    const result = reconcileCreatedQuoteLines(reversed, [submitted, second], [{ clientKey: "temp-line", id: "confirmed" }, { clientKey: "second", id: "second-id" }]);
     expect(result.reconcileCurrentLines([submitted, second])).toMatchObject([
-        { tempId: "temp-line", productId: "product", id: "second-id" },
-        { tempId: "second", productId: "second-product", id: "confirmed" },
+        { tempId: "temp-line", id: "confirmed" },
+        { tempId: "second", id: "second-id" },
     ]);
+});
+
+test("initial creation rejects an unconfirmed identity rather than using readback position", () => {
+    expect(() => reconcileCreatedQuoteLines(confirmed, [submitted], [])).toThrow("did not confirm every new line identity");
 });
 
 test("a transactional acknowledgement must confirm each requested created line in the saved quote", () => {

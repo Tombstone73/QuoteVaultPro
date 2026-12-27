@@ -88,16 +88,23 @@ function savedLineBaseline(quote: QuoteWithRelations, submitted: readonly QuoteL
     });
 }
 
-/** Initial creation readback attaches line IDs by position and retains the current draft fields. */
+/** Use the identities acknowledged by the create transaction, independent of readback order. */
 export function reconcileCreatedQuoteLines(
     quote: QuoteWithRelations,
     submitted: readonly QuoteLineItemDraft[],
+    created: readonly { clientKey: string; id: string }[],
 ): QuoteLineSaveReconciliation {
-    const adopted = submitted.map((line, index) => ({ ...line, id: quote.lineItems?.[index]?.id ?? line.id }));
-    const ids = new Map(adopted.map(line => [getStableLineItemKey(line), line.id]));
+    const createdIds = new Map(created.map(item => [item.clientKey, item.id]));
+    const adopted = submitted.map(line => ({ ...line, id: createdIds.get(getStableLineItemKey(line)) ?? line.id }));
+    const persistedIds = new Set(quote.lineItems?.map(line => line.id));
+    if (createdIds.size !== created.length || new Set(adopted.map(line => line.id)).size !== adopted.length ||
+        adopted.some(line => !line.id || !persistedIds.has(line.id))) {
+        throw new Error("The server did not confirm every new line identity. Reload the saved Quote before saving again.");
+    }
+    const ids = new Map(submitted.map((line, index) => [getStableLineItemKey(line), adopted[index].id]));
     return {
         getSavedLines: () => savedLineBaseline(quote, adopted),
-        reconcileCurrentLines: current => current.map(line => ({ ...line, id: line.id ?? ids.get(getStableLineItemKey(line)) })),
+        reconcileCurrentLines: current => current.map(line => ({ ...line, id: ids.get(getStableLineItemKey(line)) ?? line.id })),
     };
 }
 

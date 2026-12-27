@@ -184,10 +184,11 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
     const [isCreatingDraft, setIsCreatingDraft] = useState(false);
     const lineCreateIntents = useRef(new LineCreateIntentStore());
     const lineCreateGuard = useRef(new LineCreateSubmitGuard());
-    const requestLineCreate = async (slot: string, url: string, payload: unknown, retainResult = false) => {
-        const reconcileEdits = retainResult && !lineCreateIntents.current.payloadMatches(`${url}:${slot}`, payload);
+    const requestLineCreate = async (slot: string, url: string, payload: unknown, retainResult = false, expectedRevision?: number) => {
+        const reconcileEdits = expectedRevision === undefined && retainResult && !lineCreateIntents.current.payloadMatches(`${url}:${slot}`, payload);
         const result = await lineCreateIntents.current.run(`${url}:${slot}`, payload, async (frozen, key) => {
-            const response = await apiRequest("POST", url, frozen, { headers: { "Idempotency-Key": key } });
+            const target = expectedRevision === undefined ? url : `${url}?expectedRevision=${expectedRevision}`;
+            const response = await apiRequest("POST", target, frozen, { headers: { "Idempotency-Key": key } });
             const created = await response.json();
             if (!(created?.data?.id ?? created?.id)) throw new Error("Server did not confirm the added item. Retry to reconcile the same request.");
             return created;
@@ -248,9 +249,13 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
     const ownCreatedQuoteLinesRef = useRef(new Map<string, Set<string>>());
     const lineSaveInFlightRef = useRef<Promise<boolean> | null>(null);
     const normalSaveInFlightRef = useRef(false);
+    const unconfirmedCreatedQuoteRef = useRef<string | null>(null);
 
-    const readCurrentQuote = async (id: string): Promise<QuoteWithRelations> => {
-        const response = await apiRequest("GET", `/api/quotes/${id}`);
+    const readCurrentQuote = async (id: string, expectedRevision?: number): Promise<QuoteWithRelations> => {
+        const path = `/api/quotes/${id}`;
+        const response = expectedRevision === undefined
+            ? await apiRequest("GET", path)
+            : await apiRequest("GET", `${path}?expectedRevision=${expectedRevision}`, undefined, { cache: "no-store" });
         return response.json() as Promise<QuoteWithRelations>;
     };
 
@@ -260,9 +265,10 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
         return current;
     };
 
-    const confirmOwnLineWrite = async (id: string, before: QuoteWithRelations, ownLineId: string | null) => {
-        const current = await readCurrentQuote(id);
-        const { revision, createdLineId } = confirmIncrementalQuoteLineWrite(before, current, ownLineId);
+    const confirmOwnLineWrite = async (id: string, before: QuoteWithRelations, ownLineId: string | null, writtenRevision: number) => {
+        if (!Number.isSafeInteger(writtenRevision)) throw new Error("The save did not confirm its revision. Reload the Quote before saving again.");
+        const current = await readCurrentQuote(id, writtenRevision);
+        const { revision, createdLineId } = confirmIncrementalQuoteLineWrite(before, current, ownLineId, writtenRevision);
         confirmedQuoteRevisionRef.current = revision;
         if (createdLineId) {
             const ids = ownCreatedQuoteLinesRef.current.get(id) ?? new Set<string>();
@@ -1907,8 +1913,14 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
         };
         normalSaveInFlightRef.current = true;
         try {
+            if (unconfirmedCreatedQuoteRef.current && (isNewQuote || quoteId === unconfirmedCreatedQuoteRef.current)) {
+                throw new Error("A Quote was created, but its saved state could not be confirmed. Reopen the saved Quote before saving again.");
+            }
             if (isNewQuote) {
-                const response = await apiRequest("POST", "/api/quotes", workingQuote);
+                const response = await apiRequest("POST", "/api/quotes", {
+                    ...workingQuote,
+                    lineItems: lineItems.map(line => ({ ...line, clientKey: getStableLineItemKey(line) })),
+                });
                 if (!response.ok) {
                     const errorBody = await response.json().catch(() => ({}));
                     throw new Error(errorBody?.message || "Failed to create quote");
@@ -1930,12 +1942,16 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
                 queryClientInstance.invalidateQueries({ queryKey: ["/api/quotes"] });
                 
                 // Adopt this quote as canonical immediately to prevent duplicate creation
+                unconfirmedCreatedQuoteRef.current = newId;
                 hydratedQuoteIdRef.current = newId;
                 setImperativeQuoteId(newId);
-                const persisted = await readCurrentQuote(newId);
-                if (persisted.id !== newId || !Number.isSafeInteger(persisted.revision)) throw new Error('Quote was created, but its saved state could not be confirmed. Your edits remain; do not create another Quote.');
+                const receipt = created?.data?.quote ?? created?.data ?? created?.quote ?? created;
+                if (!Number.isSafeInteger(receipt.revision)) throw new Error('Quote was created, but its saved state could not be confirmed. Reopen the saved Quote before saving again.');
+                const persisted = await readCurrentQuote(newId, receipt.revision);
+                if (persisted.id !== newId || persisted.revision !== receipt.revision) throw new Error('Quote was created, but its saved state could not be confirmed. Reopen the saved Quote before saving again.');
+                const reconciliation = reconcileCreatedQuoteLines(persisted, lineItems, receipt.created ?? []);
                 confirmedQuoteRevisionRef.current = persisted.revision;
-                const reconciliation = reconcileCreatedQuoteLines(persisted, lineItems);
+                unconfirmedCreatedQuoteRef.current = null;
                 setLineItems(reconciliation.reconcileCurrentLines);
                 queryClientInstance.setQueryData(['/api/quotes',newId],persisted);
                 advanceSavedBaseline(persisted, reconciliation.getSavedLines());
@@ -2331,14 +2347,18 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
                 // Update existing line item
                 const previous = savedSnapshotRef.current?.lineItems.find(line => line.id === item.id);
                 const data = buildQuoteLineUpdate(item, previous, overrides);
+                let writtenRevision: number;
                 if ("customTitle" in data) {
-                    await apiRequest("PATCH", `/api/quotes/${quoteId}/editor-save`, {
+                    const response = await apiRequest("PATCH", `/api/quotes/${quoteId}/editor-save`, {
                         expectedRevision: before.revision, header: {}, lines: { create: [], delete: [], update: [{ id: item.id, data }] },
                     });
+                    const receipt: QuoteEditorSaveReceipt = await response.json();
+                    writtenRevision = receipt.quote?.revision;
                 } else {
-                    await apiRequest("PATCH", `/api/quotes/${quoteId}/line-items/${item.id}`, data);
+                    const response = await apiRequest("PATCH", `/api/quotes/${quoteId}/line-items/${item.id}?expectedRevision=${before.revision}`, data);
+                    writtenRevision = (await response.json()).quoteRevision;
                 }
-                await confirmOwnLineWrite(quoteId, before, item.id);
+                await confirmOwnLineWrite(quoteId, before, item.id, writtenRevision);
                 // Update local state to mark as saved
                 setLineItems((prev) =>
                     prev.map((li) => {
@@ -2350,19 +2370,25 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
                 );
             } else {
                 // Create new line item
-                const response = await requestLineCreate(`line:${itemKey}`, `/api/quotes/${quoteId}/line-items`, payload, true);
+                const lineUrl = `/api/quotes/${quoteId}/line-items`;
+                const slot = `line:${itemKey}`;
+                const response = await requestLineCreate(slot, lineUrl, payload, true, before.revision);
                 const json = await response.json();
                 const created = json?.data || json;
                 const createdId = created?.id;
                 if (!createdId) throw new Error("Server did not confirm a line item identity. Your draft is retained.");
-                const confirmed = await confirmOwnLineWrite(quoteId, before, createdId);
+                const confirmed = await confirmOwnLineWrite(quoteId, before, createdId, created.quoteRevision);
                 const canonicalLine = confirmed.lineItems!.find((line) => line.id === createdId)!;
+                const submittedCurrentPayload = lineCreateIntents.current.payloadMatches(`${lineUrl}:${slot}`, payload);
                 setLineItems((prev) => prev.map((li) => {
                     if (getStableLineItemKey(li) !== itemKey) return li;
-                    return editorSemanticEqual(li, item)
+                    return submittedCurrentPayload && editorSemanticEqual(li, item)
                         ? { ...mapQuoteApiLineItemToDraft(canonicalLine, li.displayOrder ?? 0), tempId: li.tempId }
                         : { ...li, id: createdId, status: "active" as const };
                 }));
+                if (!submittedCurrentPayload) {
+                    throw new Error("The line was created with its earlier values. Review and save the newer draft edits.");
+                }
             }
 
             toast({
@@ -2410,7 +2436,7 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
                 const before = await assertCurrentQuoteRevision(quoteId);
                 const payload = buildQuoteLineItemSavePayload(item);
 
-                const response = await requestLineCreate(`line:${itemKey}`, `/api/quotes/${quoteId}/line-items`, payload, true);
+                const response = await requestLineCreate(`line:${itemKey}`, `/api/quotes/${quoteId}/line-items`, payload, true, before.revision);
                 const json = await response.json();
                 const created = json?.data || json;
                 const createdId = created?.id;
@@ -2418,7 +2444,7 @@ export function useQuoteEditorState({ contactOnlyOrder = false }: { contactOnlyO
                 if (!createdId) {
                     throw new Error("Failed to create line item");
                 }
-                await confirmOwnLineWrite(quoteId, before, createdId);
+                await confirmOwnLineWrite(quoteId, before, createdId, created.quoteRevision);
 
                 // Update local state with the new id (preserve all draft fields)
                 setLineItems((prev) =>

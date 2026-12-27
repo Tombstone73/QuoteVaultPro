@@ -49,18 +49,22 @@ try {
       const changes = route.request().postDataJSON();
       writes.push({ kind: 'line', changes });
       quote = {
-        ...quote, revision: quote.revision + 1, label: quote.revision === 9 ? 'Another session' : quote.label,
+        ...quote, revision: quote.revision + 1,
         lineItems: [{ ...quote.lineItems[0], ...changes, updatedAt: '2026-11-25T12:01:00.000Z' }, ...quote.lineItems.slice(1)],
       };
+      const receipt = { ...quote.lineItems[0], quoteRevision: quote.revision };
       holdReadback = quote.revision === 8;
-      return route.fulfill({ json: quote.lineItems[0] });
+      if (quote.revision === 10) {
+        quote = { ...quote, revision: 11, lineItems: [{ ...quote.lineItems[0], description: 'Another session' }, ...quote.lineItems.slice(1)] };
+      }
+      return route.fulfill({ json: receipt });
     }
     if (url.pathname === linesPath && method === 'POST') {
       const changes = route.request().postDataJSON();
       writes.push({ kind: 'stage', changes, key: route.request().headers()['idempotency-key'] });
       const line = { ...changes, id: 'qa-staged-line', productName: product.name, status: 'active', linePrice: '10.00', updatedAt: date };
       quote = { ...quote, revision: quote.revision + 1, lineItems: [...quote.lineItems, line] };
-      return route.fulfill({ json: line });
+      return route.fulfill({ json: { ...line, quoteRevision: quote.revision } });
     }
     if (url.pathname === '/api/uploads/init') {
       uploadStarts++;
@@ -101,7 +105,7 @@ try {
   if (!(await description.isVisible())) await line.getByRole('button', { name: 'Expand line item' }).click();
   await description.fill('Keep after conflict');
   await line.getByRole('button', { name: 'Save Item', exact: true }).click();
-  await expect(page.getByRole('alert').filter({ hasText: 'This Quote also changed in another session. Reload before saving the remaining changes.' })).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: 'The saved Quote revision could not be confirmed. Reload before saving the remaining changes.' })).toBeVisible();
   await expect(description).toHaveValue('Keep after conflict');
   await active.getByLabel('Quote controls').getByRole('button', { name: 'Save Changes', exact: true }).click();
   await expect.poll(() => writes.length).toBe(4);

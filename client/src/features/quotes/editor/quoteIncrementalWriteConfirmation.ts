@@ -22,7 +22,11 @@ export function confirmIncrementalQuoteLineWrite(
     before: LineWriteQuoteSnapshot,
     readback: LineWriteQuoteSnapshot,
     writtenLineId: string | null,
+    writtenRevision: number,
 ): { revision: number; createdLineId: string | null } {
+    if (!Number.isSafeInteger(writtenRevision) || writtenRevision < before.revision || readback.revision !== writtenRevision) {
+        throw new Error("The saved Quote revision could not be confirmed. Reload before saving the remaining changes.");
+    }
     if (writtenLineId && !readback.lineItems?.some(line => line.id === writtenLineId)) {
         throw new Error("The saved line could not be confirmed. Your draft is retained; retry before continuing.");
     }

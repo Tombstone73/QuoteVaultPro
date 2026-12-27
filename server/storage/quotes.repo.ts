@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { buildQuoteSearchCondition, quoteListConditions, quoteListStatusFilter, quoteListWorkflow } from "./quoteSearch";
 import { normalizeDeadlineFields } from "../services/orderDeadlineService";
 import type { OrderDeadlineState } from "@shared/orderDeadline";
@@ -610,8 +611,8 @@ export class QuotesRepository {
         deadlineJson?: OrderDeadlineState | null;
         requestedDueDate?: string | Date | null;
         validUntil?: string | Date | null;
-        lineItems: Omit<InsertQuoteLineItem, 'quoteId'>[];
-    }, onProofOverride?: (line: QuoteLineItem) => void, orderCopy?: OrderQuoteCopyContext): Promise<QuoteWithRelations> {
+        lineItems: (Omit<InsertQuoteLineItem, 'quoteId'> & { clientKey?: string })[];
+    }, onProofOverride?: (line: QuoteLineItem) => void, orderCopy?: OrderQuoteCopyContext): Promise<QuoteWithRelations & { created?: { clientKey: string; id: string }[] }> {
         // Calculate totals from line items
         const lineItemsInput = (data.lineItems ?? []).map((item, index) => {
             const preparedItem = {
@@ -742,7 +743,10 @@ export class QuotesRepository {
         const proofApprovalMap = new Map(proofApprovalRows.map((p) => [p.id, Boolean(p.requiresProofApproval)]));
 
         const proofOverrideIndexes: number[] = [];
+        const created: { clientKey: string; id: string }[] = [];
         const lineItemsData = newLineItems.map((item, index) => {
+            const id = item.clientKey ? randomUUID() : undefined;
+            if (item.clientKey && id) created.push({ clientKey: item.clientKey, id });
             const proofApproval = resolveLineItemProofApprovalRequirement({
                 productRequiresProofApproval: proofApprovalMap.get(item.productId) ?? false,
                 requestedRequiresProofApproval: item.requiresProofApproval,
@@ -758,6 +762,7 @@ export class QuotesRepository {
                 requestedEffectiveRequiresDesign: typeof (item as any).requiresDesign === 'boolean' ? (item as any).requiresDesign : null,
             }),
             ...orderCopy?.lines[index],
+            ...(id ? { id } : {}),
             quoteId: newQuote.id,
             productId: item.productId,
             productName: item.productName,
@@ -926,6 +931,7 @@ export class QuotesRepository {
             ...newQuote,
             user,
             lineItems: lineItemsWithRelations,
+            ...(created.length ? { created } : {}),
         };
     }
 

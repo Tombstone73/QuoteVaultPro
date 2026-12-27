@@ -102,6 +102,46 @@ async function stored(quoteId: string) {
   return { quote, lines, audits };
 }
 
+test("native Quote create and line writes acknowledge their own identities and revisions", async () => {
+  const f = await fixture();
+  const [customer] = await db.insert(customers).values({ organizationId: f.organization.id, companyName: "Quote save fixture" }).returning();
+  const response = await request(f.app).post("/api/quotes").send({
+    customerId: customer.id, customerName: customer.companyName, hasLineItems: true,
+    lineItems: ["First", "Second"].map(description => ({
+      ...lineData(f.product.id, { description, displayOrder: 0 }), clientKey: description, linePrice: 10,
+    })),
+  });
+  expect({ status: response.status, message: response.body.message }).toEqual({ status: 200, message: undefined });
+  const { id, created, revision } = response.body.data;
+  const root = `/api/quotes/${id}`;
+  const draft = await stored(id);
+  expect(draft.quote.revision).toBe(revision);
+  expect(created).toEqual(["First", "Second"].map(clientKey => ({ clientKey, id: draft.lines.find(line => line.description === clientKey)?.id })));
+  await request(f.app).get(`${root}?expectedRevision=${revision}`).expect(200);
+
+  const target = `${root}/line-items/${created[0].id}`;
+  const first = await request(f.app).patch(`${target}?expectedRevision=${revision}`).send({ description: "Own edit" }).expect(200);
+  expect(first.body.quoteRevision).toBe((await stored(id)).quote.revision);
+  await request(f.app).patch(`${target}?expectedRevision=${revision}`).send({ description: "Stale edit" }).expect(409);
+  await request(f.app).get(`${root}?expectedRevision=${first.body.quoteRevision}`).expect(200);
+  const other = await request(f.app).patch(`${target}?expectedRevision=${first.body.quoteRevision}`).send({ description: "Another edit" }).expect(200);
+  await request(f.app).get(`${root}?expectedRevision=${first.body.quoteRevision}`).expect(409);
+  const exact = await request(f.app).get(`${root}?expectedRevision=${other.body.quoteRevision}`).expect(200);
+  expect(exact.body.lineItems.find((line: { id: string }) => line.id === created[0].id)).toMatchObject({ description: "Another edit" });
+
+  const addKey = `${Date.now()}:${randomUUID()}`;
+  const add = () => request(f.app).post(`${root}/line-items?expectedRevision=${other.body.quoteRevision}`)
+    .set("Idempotency-Key", addKey).send(lineData(f.product.id));
+  const added = await add().expect(200);
+  const afterAdd = await stored(id);
+  expect(added.body.quoteRevision).toBe(afterAdd.quote.revision);
+  expect(afterAdd.lines).toHaveLength(3);
+  const replayed = await add().expect(200);
+  expect(replayed.body.id).toBe(added.body.id);
+  expect(replayed.body).not.toHaveProperty("quoteRevision");
+  expect((await stored(id)).quote.revision).toBe(afterAdd.quote.revision);
+});
+
 afterEach(async () => {
   for (const row of created.splice(0)) {
     await db.delete(quotes).where(eq(quotes.organizationId, row.organizationId));

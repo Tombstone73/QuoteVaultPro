@@ -4,8 +4,8 @@ import { assertReviewedQuoteRevision, confirmIncrementalQuoteLineWrite } from ".
 test("incremental revision confirmation identifies a created ID separately from an existing one", () => {
     const before = { revision: 5, label: "Saved header", lineItems: [{ id: "untouched" }] };
     const readback = { ...before, revision: 8, lineItems: [{ id: "new" }, { id: "untouched", updatedAt: null }] };
-    expect(confirmIncrementalQuoteLineWrite(before, readback, "new")).toEqual({ revision: 8, createdLineId: "new" });
-    expect(confirmIncrementalQuoteLineWrite(readback, { ...readback, revision: 9 }, "new")).toEqual({
+    expect(confirmIncrementalQuoteLineWrite(before, readback, "new", 8)).toEqual({ revision: 8, createdLineId: "new" });
+    expect(confirmIncrementalQuoteLineWrite(readback, { ...readback, revision: 9 }, "new", 9)).toEqual({
         revision: 9, createdLineId: null,
     });
 });
@@ -17,5 +17,5 @@ test("the reviewed revision and ordered sibling readback are both required", () 
     expect(() => assertReviewedQuoteRevision(7, 8)).toThrow("Reload before saving your changes");
     expect(() => confirmIncrementalQuoteLineWrite(before, {
         revision: 8, lineItems: [lineItems[0], lineItems[2], lineItems[1]],
-    }, "written")).toThrow("Reload before saving the remaining changes");
+    }, "written", 8)).toThrow("Reload before saving the remaining changes");
 });

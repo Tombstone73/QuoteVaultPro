@@ -822,6 +822,10 @@ export function registerQuoteRoutes(
 
       // Load products for each line item to get isTaxable flag
       const rawLineItems = Array.isArray(lineItems) ? lineItems : [];
+      const clientKeys = rawLineItems.map(item => item.clientKey).filter(Boolean);
+      if (new Set(clientKeys).size !== clientKeys.length) {
+        throw new StaffOperationError(400, 'Duplicate new line identities are not allowed.');
+      }
       const productIds = Array.from(new Set(rawLineItems.map((item: any) => item.productId)));
       const productMap = new Map<string, typeof products.$inferSelect>();
       for (const productId of productIds) {
@@ -876,6 +880,7 @@ export function registerQuoteRoutes(
         }
         return {
           ...normalized.lineItem,
+          clientKey: item.clientKey,
           requiresProofApproval: typeof item.requiresProofApproval === "boolean" ? item.requiresProofApproval : undefined,
         };
       });
@@ -983,7 +988,8 @@ export function registerQuoteRoutes(
             });
       }
 
-      return { success:true, data:quote };
+      const [saved] = await tx.select({ revision: quotes.revision }).from(quotes).where(eq(quotes.id, quote.id));
+      return { success:true, data:{ ...quote, revision: saved.revision } };
       } };
   }
 
@@ -992,7 +998,7 @@ export function registerQuoteRoutes(
   const doc = z.union([objectDoc,z.array(z.union([objectDoc,atom])),atom]);
   const text = z.string().nullable().optional();
   const numeric = z.union([z.string(),z.number()]).nullable().optional();
-  const line = quoteEditorLineSchema.extend({ productName:z.string(), linePrice:numeric, selectedOptions:doc.optional(), priceBreakdown:doc.optional(), materialUsages:doc.optional(), pbv2SnapshotJson:doc.optional(), pbv2TreeVersionId:text, pricedAt:text, taxCategoryId:text,
+  const line = quoteEditorLineSchema.extend({ clientKey:z.string().min(1).max(255).optional(), productName:z.string(), linePrice:numeric, selectedOptions:doc.optional(), priceBreakdown:doc.optional(), materialUsages:doc.optional(), pbv2SnapshotJson:doc.optional(), pbv2TreeVersionId:text, pricedAt:text, taxCategoryId:text,
     specsJson:doc.optional(), optionSelectionsJson:doc.optional(), priceOverride:doc.optional() }).strict();
   const deadlineDoc=boundedStaffDocument(orderDeadlineStateSchema).nullable().optional();
   const formSchema = quoteEditorHeaderSchema.extend({deadlineJson:deadlineDoc, hasLineItems:z.boolean(), source:z.literal('internal').optional(), customerName:text, validUntil:text, shippingMode:text, carrier:text, carrierAccountNumber:text,
@@ -1409,9 +1415,17 @@ export function registerQuoteRoutes(
   app.get("/api/quotes/:id", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       const actor=quoteRequestActor(req),input={quoteId:req.params.id,...(actor.organizationRole && req.query.view==='summary' && {view:'summary' as const})};
-      return res.json(actor.organizationRole?await operations.read(quoteDetail.id,actor,input):await quoteDetail.read(actor,input));
+      const expectedRevision = quoteWriteRevision.parse(req.query.expectedRevision);
+      const quote = actor.organizationRole ? await operations.read(quoteDetail.id,actor,input) : await quoteDetail.read(actor,input);
+      // The detail projection reads several tables. Confirm the revision again after those reads.
+      if (expectedRevision !== undefined && ((quote as { revision?: number }).revision !== expectedRevision ||
+          await readLineWriteRevision(actor,input.quoteId,db) !== expectedRevision)) {
+        throw new StaffOperationError(409, 'The saved Quote revision could not be confirmed. Reload before saving the remaining changes.');
+      }
+      return res.json(quote);
     } catch (error) {
       if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message});
+      if(error instanceof z.ZodError)return res.status(400).json({message:fromZodError(error).message});
       console.error("Error fetching quote:", error);
       res.status(500).json({ message: "Failed to fetch quote" });
     }
@@ -2031,10 +2045,15 @@ export function registerQuoteRoutes(
   });operations.register(addLine);
   app.post("/api/quotes/:id/line-items", isAuthenticated, tenantContext, async (req:any,res)=>{
     try{const a=quoteRequestActor(req),id=req.params.id,input={quoteId:id,line:addFields.strip().parse(req.body)};
+      const expectedRevision = quoteWriteRevision.parse(req.query.expectedRevision);
       if(!await storage.getQuoteById(a.organizationId,id,internalQuoteRole(a.organizationRole)?undefined:a.userId))throw new StaffOperationError(404,'Quote not found');
       const scope=prepareLineCreateRequest({organizationId:a.organizationId,actorUserId:a.userId,documentType:'quote',documentId:id},req.header('Idempotency-Key'),req.body);
-      const result=await runLineCreateRequest(scope,async tx=>a.organizationRole?await operations.execute(addLine.id,a,input,tx) as {id:string}:await addLine.execute(a,input,tx) as {id:string});
-      res.json(projectQuoteRow(enrichLineItemWithEffectivePricing(result.line as any)));
+      const result=await runLineCreateRequest(scope,async tx=>{
+        await assertLineWriteRevision(a,id,tx,expectedRevision);
+        const line = (a.organizationRole ? await operations.execute(addLine.id,a,input,tx) : await addLine.execute(a,input,tx)) as {id:string};
+        return expectedRevision === undefined ? line : { ...line, quoteRevision: await readLineWriteRevision(a,id,tx) };
+      });
+      res.json({ ...projectQuoteRow(enrichLineItemWithEffectivePricing(result.line as any)), ...(!result.replayed && 'quoteRevision' in result.line ? { quoteRevision: result.line.quoteRevision } : {}) });
     } catch (error) {
       if(error instanceof StaffOperationError || error instanceof z.ZodError)return res.status(error instanceof StaffOperationError?error.status:400).json({message:error.message});
       if ((error as any)?.statusCode) return res.status((error as any).statusCode).json({ message: (error as any).message, code: (error as any).code });
@@ -2316,6 +2335,16 @@ export function registerQuoteRoutes(
     if(isQuoteLockedFn(q))throw new StaffOperationError(409,'Quote is locked');
     return q;
   }
+  const quoteWriteRevision = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.number().int().safe()).optional();
+  async function assertLineWriteRevision(a: ReturnType<typeof quoteRequestActor>, id: string, tx: StaffOperationTransaction, expectedRevision?: number) {
+    if (expectedRevision !== undefined && (await lineScope(a,id,tx)).revision !== expectedRevision) {
+      throw new StaffOperationError(409, 'This Quote changed in another session. Reload before saving.');
+    }
+  }
+  async function readLineWriteRevision(a: ReturnType<typeof quoteRequestActor>, id: string, tx: Pick<typeof db, 'select'>) {
+    const [saved] = await tx.select({ revision: quotes.revision }).from(quotes).where(and(eq(quotes.id,id),eq(quotes.organizationId,a.organizationId)));
+    return saved?.revision;
+  }
   async function lineSnapshot(a:ReturnType<typeof quoteRequestActor>,i:{quoteId:string;lineItemId?:string},tx?:StaffOperationTransaction,tenantWide=false){
     const quote=await lineScope(a,i.quoteId,tx,tenantWide);
     const query=(tx??db).select().from(quoteLineItems).where(eq(quoteLineItems.quoteId,i.quoteId)).orderBy(quoteLineItems.displayOrder,quoteLineItems.id);
@@ -2589,9 +2618,19 @@ export function registerQuoteRoutes(
   app.patch("/api/quotes/:id/line-items/:lineItemId", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if(req.body.quoteId!==undefined&&req.body.quoteId!==req.params.id)throw new StaffOperationError(400,'Use a quote-scoped line edit');
-      return res.json(await lineTransport(patchLine,req,{quoteId:req.params.id,lineItemId:req.params.lineItemId,changes:patchFields.strip().parse(req.body)}));
+      const expectedRevision = quoteWriteRevision.parse(req.query.expectedRevision);
+      const input = {quoteId:req.params.id,lineItemId:req.params.lineItemId,changes:patchFields.strip().parse(req.body)};
+      if (expectedRevision === undefined) return res.json(await lineTransport(patchLine,req,input));
+      const a = quoteRequestActor(req);
+      return res.json(await db.transaction(async tx => {
+        await assertLineWriteRevision(a,input.quoteId,tx,expectedRevision);
+        if (!a.organizationRole) await patchLine.authorize(a,input,tx);
+        const line = a.organizationRole ? await operations.execute(patchLine.id,a,input,tx) : await patchLine.execute(a,input,tx);
+        return { ...(line as object), quoteRevision: await readLineWriteRevision(a,input.quoteId,tx) };
+      }));
     } catch (error) {
       if(error instanceof StaffOperationError)return res.status(error.status).json({message:error.message,code:(error as any).code});
+      if(error instanceof z.ZodError)return res.status(400).json({message:fromZodError(error).message});
       console.error("[QUOTE_LINE_ITEM_PATCH_ERROR]", {
         quoteId:req.params.id,lineItemId:req.params.lineItemId,
         errorName: (error as any)?.name,
