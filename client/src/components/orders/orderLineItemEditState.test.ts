@@ -2,6 +2,7 @@ import { describe, expect, it } from "@jest/globals";
 import { buildLineItemOptionSummaryChips } from "@shared/lineItemOptionSelections";
 import {
   buildOrderLineItemDuplicatePayload,
+  buildOrderLinePricingChanges,
   buildProductReplacementDraft,
   buildSavedSnapshotAfterLineItemSave,
   changedWorkflowRequirements,
@@ -625,6 +626,30 @@ describe("order line item edit state", () => {
     expect(visibleTotals).toEqual([12000, 1500]);
     expect(visibleTotals.reduce((sum, cents) => sum + cents, 0)).toBe(13500);
   });
+});
+
+describe("order line pricing patch dimensions", () => {
+  const draft = { ...savedSnapshot, width: 1, height: 1 };
+  const options = { dimensionsRequired: false, pbv2: false, optionsEdited: false, legacySelectedOptions: [] };
+
+  it("preserves the saved dimensions when the same flat-priced line has no dimension inputs", () => {
+    expect(buildOrderLinePricingChanges(savedSnapshot, draft, options)).toEqual({});
+  });
+
+  it("includes edits to dimensions for a product with dimension inputs", () => {
+    expect(buildOrderLinePricingChanges(savedSnapshot, { ...savedSnapshot, width: 15 }, {
+      ...options, dimensionsRequired: true,
+    })).toEqual({ width: 15 });
+  });
+
+  it.each([{ productId: "prod-new" }, { productVariantId: "new-variant" }])(
+    "sends the explicit dimension reset for a replacement with no dimension inputs (%j)",
+    (change) => {
+      expect(buildOrderLinePricingChanges(savedSnapshot, { ...draft, ...change }, options)).toMatchObject({
+        ...change, width: null, height: null,
+      });
+    },
+  );
 });
 
 describe("workflow requirement payload", () => {

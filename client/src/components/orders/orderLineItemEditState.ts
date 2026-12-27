@@ -612,6 +612,10 @@ export function buildOrderLinePricingChanges(
   const productChanged = draft.productId !== saved.productId;
   const variantChanged = normalizeVariantId(draft.productVariantId) !== normalizeVariantId(saved.productVariantId);
   const replacement = productChanged || variantChanged;
+  // Hidden dimension inputs use pricing defaults. Only a replacement can
+  // clear saved dimensions when the editor has no dimension inputs.
+  const widthChanged = options.dimensionsRequired && Math.abs(draft.width - saved.width) > 0.01;
+  const heightChanged = options.dimensionsRequired && Math.abs(draft.height - saved.height) > 0.01;
   const selectionsChanged = options.optionsEdited && (
     options.pbv2
       ? stableStringify(draft.optionSelectionsV2) !== stableStringify(saved.optionSelectionsV2)
@@ -620,8 +624,8 @@ export function buildOrderLinePricingChanges(
   return {
     ...(productChanged && { productId: draft.productId }),
     ...(replacement && { productVariantId: normalizeVariantId(draft.productVariantId) }),
-    ...((replacement || Math.abs(draft.width - saved.width) > 0.01) && { width: options.dimensionsRequired ? draft.width : null }),
-    ...((replacement || Math.abs(draft.height - saved.height) > 0.01) && { height: options.dimensionsRequired ? draft.height : null }),
+    ...((replacement || widthChanged) && { width: options.dimensionsRequired ? draft.width : null }),
+    ...((replacement || heightChanged) && { height: options.dimensionsRequired ? draft.height : null }),
     ...(draft.quantity !== saved.quantity && { quantity: draft.quantity }),
     ...((replacement || selectionsChanged) && (options.pbv2
       ? { optionSelectionsJson: { schemaVersion: 2, selected: draft.optionSelectionsV2 } }
