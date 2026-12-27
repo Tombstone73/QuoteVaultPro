@@ -107,4 +107,9 @@ test('staff and gateway use durable pending rows; rollback/replay never wake the
     expect(processReview.mock.calls).toEqual([[{orgId:organizationId,reviewId:queued.id}]]);
     expect(processBrief).toHaveBeenCalledTimes(4);expect(processBrief).not.toHaveBeenCalledWith({orgId:organizationId,briefId:one.id});
   } finally {processReview.mockRestore();processBrief.mockRestore();}
+  // A claim older than the native window is reconciled on read, never sent to the provider again.
+  await db.update(feedbackAiTriageBriefs).set({startedAt: new Date(Date.now() - 24 * 60 * 60_000)})
+    .where(eq(feedbackAiTriageBriefs.id, one.id));
+  const stale = await request(app).get(`/api/bug-reports/ai-triage-briefs/${one.id}`).expect(200);
+  expect(stale.body.data.status).toBe('failed');
 });

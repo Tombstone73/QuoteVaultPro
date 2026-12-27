@@ -1,3 +1,8 @@
+import {
+  packedProduct,
+  packingNames,
+  fitsPacking,
+} from "@shared/cartonStudio/packing";
 import { useState, type ReactNode } from "react";
 import {
   shipment,
@@ -125,6 +130,9 @@ export function DesignerShipping({
   const [mode, setMode] = useState<Mode>(prefs.mode);
   const [values, set] = useState<Record<string, string>>({});
   const d = s.design;
+  const p = d.packing;
+  const packed = p && packedProduct(p);
+  const span = (n: number) => Number(display(n, unit).toFixed(5));
   // Keep product inputs as the design changes, but only use a scale check
   // for the exact construction and quantity measured.
   const layout = JSON.stringify([
@@ -167,7 +175,8 @@ export function DesignerShipping({
         ? +data(k)[k]
         : undefined;
   const load = {
-    pieceWeight: val("piece", info?.load.pieceWeight) || undefined,
+    pieceWeight:
+      val("piece", info?.load.pieceWeight ?? p?.pieceWeight) || undefined,
     extraWeight: val("extras", info?.load.extraWeight),
     sheetWeight: val("board", info?.load.sheetWeight) || undefined,
   };
@@ -183,6 +192,30 @@ export function DesignerShipping({
   const result = shipment(s, load, { ...prefs, mode }, measured);
   return (
     <div className="cs-ship-manual">
+      {p && packed && (
+        <div className="cs-pack-note">
+          <b>{packingNames[packed.mode]}</b> · Finished {span(p.length)} ×{" "}
+          {span(p.width)} {unit} → packed {span(packed.length)} ×{" "}
+          {span(packed.width)} {unit} · {span(packed.thickness!)} {unit}/pc
+          {p.measured &&
+            " · measured " +
+              span(p.measured) +
+              " " +
+              unit +
+              " / " +
+              p.sample +
+              " pcs"}
+          {packed.extraHeight > 0 &&
+            " · +" + span(packed.extraHeight) + " " + unit + "/stack"}
+          {p.configuration && " · permission confirmed for original job only"}
+          {!fitsPacking(d) && (
+            <strong role="alert">
+              {" "}
+              · Product no longer fits. Review the arrangement before release.
+            </strong>
+          )}
+        </div>
+      )}
       <ShippingLine s={result} unit={unit}>
         <p>
           {d.tested ? "Physically tested" : "Physical test pending"} ·{" "}
@@ -212,6 +245,8 @@ export function DesignerShipping({
           )}
         </div>
         <p>
+          {p?.pieceWeight != null &&
+            "Finder weight " + p.pieceWeight.toFixed(5) + " lb/pc. "}
           Current inputs · product {lbs(load.pieceWeight ?? null)} · supplies{" "}
           {lbs(load.extraWeight ?? null)} · tare {lbs(result.tare)}. Enter zero
           for no supplies.

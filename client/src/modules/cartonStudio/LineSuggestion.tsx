@@ -66,6 +66,13 @@ export function LineSuggestion({
                 unit
               : " · No finished size"}
           </strong>
+          {design.packing && (
+            <p>
+              Applying this line’s size or quantity clears the current product
+              measurements and packing permission. Use Find a Box to configure
+              another fold.
+            </p>
+          )}
           {line.materialId && (
             <>
               <span>Order material · {line.materialName}</span>
@@ -146,7 +153,7 @@ export function LineSuggestion({
                 disabled={!result}
                 onClick={() => {
                   if (result) {
-                    onChange({ ...design, ...result });
+                    onChange({ ...design, ...result, packing: undefined });
                     setId("");
                   }
                 }}
@@ -161,7 +168,11 @@ export function LineSuggestion({
               variant="outline"
               disabled={!Number.isInteger(line.quantity) || line.quantity < 1}
               onClick={() => {
-                onChange({ ...design, quantity: line.quantity });
+                onChange({
+                  ...design,
+                  quantity: line.quantity,
+                  packing: undefined,
+                });
                 setId("");
               }}
             >

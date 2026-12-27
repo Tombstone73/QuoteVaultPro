@@ -17,7 +17,13 @@ import {
   requestSchema,
   type Request,
 } from "@shared/cartonStudio/finder/inputs";
-import type { Result } from "@shared/cartonStudio/finder/search";
+import type { Plans } from "@shared/cartonStudio/finder/compare";
+import {
+  packedProduct,
+  packingNames,
+  type PackingMode,
+} from "@shared/cartonStudio/packing";
+import { PlanComparison } from "./PlanComparison";
 import { type PackInfo } from "@shared/cartonStudio/shipping";
 import { closures, modes, titan } from "@shared/cartonStudio/policy";
 import { ProductFields, useProduct, type Source } from "./ProductFields";
@@ -40,7 +46,10 @@ export type FinderMemory = {
   allowed: Style[];
   orientation: Request["orientation"];
   stacks: number;
-  result?: Result;
+  packing: PackingMode;
+  confirmed: boolean;
+  compare: boolean;
+  result?: Plans;
   elapsed: number;
   fingerprint: string;
 };
@@ -67,6 +76,10 @@ const distances = [
   "maxLength",
   "maxWidth",
   "maxCartonHeight",
+  "customLength",
+  "customWidth",
+  "packedThickness",
+  "extraHeight",
 ];
 const shown = (n: number, unit: Unit) => String(display(n, unit));
 function stock(board: Material, unit: Unit) {
@@ -83,6 +96,16 @@ function stock(board: Material, unit: Unit) {
     sheetWeight: board.weight == null ? "" : String(board.weight),
   };
 }
+const flat = { packing: "flat" as const, confirmed: false, compare: false };
+const emptyStack = {
+  prepCost: "",
+  measured: "",
+  sample: "",
+  customLength: "",
+  customWidth: "",
+  packedThickness: "",
+  extraHeight: "",
+};
 function initial(
   board: Material,
   unit: Unit,
@@ -91,6 +114,7 @@ function initial(
 ): FinderMemory {
   const extra = shown(0.25, unit);
   return {
+    ...flat,
     source: {},
     mode: (settings.shipping ?? titan).mode,
     corners: false,
@@ -163,7 +187,46 @@ function Search({
     [status, setStatus] = useState("");
   const [importing, setImporting] = useState(false);
   const product = useProduct(user, form);
-  const { line } = form;
+  const { line, packing, confirmed } = form;
+  const [showFlat, setShowFlat] = useState(false);
+  const custom = packing === "custom";
+  const configured = packing !== "flat";
+  const configuration = (v: Record<string, number | undefined>) =>
+    packing === "flat"
+      ? undefined
+      : {
+          mode: packing,
+          confirmed,
+          ...(custom
+            ? { customLength: v.customLength, customWidth: v.customWidth }
+            : {}),
+          packedThickness: v.packedThickness,
+          extraHeight: v.extraHeight,
+        };
+  const numeric = (key: string) =>
+    values[key] ? Number(values[key]) : undefined;
+  const preview = packedProduct({
+    length: +values.length,
+    width: +values.width,
+    thickness:
+      numeric("thickness") ??
+      (product.thickness ? display(product.thickness, unit) : undefined),
+    measured: numeric("measured"),
+    sample: numeric("sample"),
+    configuration: configuration({
+      customLength: numeric("customLength"),
+      customWidth: numeric("customWidth"),
+      packedThickness: numeric("packedThickness"),
+      extraHeight: numeric("extraHeight"),
+    }),
+  });
+  const formatSpan = (value?: number) =>
+    value && value > 0 ? Number(value.toFixed(5)) : "—";
+  const each = numeric("pieceWeight") ?? product.derived;
+  const payload =
+    each && values.pack && values.quantity
+      ? each * Math.min(+values.pack, +values.quantity)
+      : 0;
   const task = useRef<Worker | null>(null),
     timer = useRef<number>(),
     panel = useRef<HTMLDivElement>(null);
@@ -180,6 +243,7 @@ function Search({
     stop();
     setStatus("");
     setError("");
+    setShowFlat(false);
     const next = { ...values, ...fields };
     if (next.pieceWeight === "") delete next.pieceWeight;
     if (next.thickness === "") delete next.thickness;
@@ -218,14 +282,17 @@ function Search({
     setImporting(false);
 
     change(
-      { line: l, source: l.materialId ? { key: { id: l.materialId } } : {} },
       {
+        ...flat,
+        line: l,
+        source: l.materialId ? { key: { id: l.materialId } } : {},
+      },
+      {
+        ...emptyStack,
         length: l.width ? shown(l.width, unit) : "",
         width: l.height ? shown(l.height, unit) : "",
         quantity: String(l.quantity),
         pack: "",
-        measured: "",
-        sample: "",
         thickness: "",
         pieceWeight: "",
       },
@@ -252,8 +319,17 @@ function Search({
       raw.thickness = product.thickness;
     if (raw.pieceWeight == null) raw.pieceWeight = product.derived;
     if (!values.sheetPrice) raw.sheetPrice = 0;
+    const config = configuration(raw);
+    for (const k of [
+      "customLength",
+      "customWidth",
+      "packedThickness",
+      "extraHeight",
+    ])
+      delete raw[k];
     const parsed = requestSchema.safeParse({
       ...raw,
+      configuration: config,
       mode: form.mode,
       corners: form.corners,
       enclosed: form.enclosed,
@@ -280,6 +356,7 @@ function Search({
       setError(message);
     }
     setError("");
+    setShowFlat(false);
     setStatus("Screening pack sizes and sheet fit…");
     setForm({ ...form, result: undefined });
     try {
@@ -315,7 +392,7 @@ function Search({
         panel.current?.scrollTo(0, 0);
         panel.current?.scrollIntoView({ block: "nearest" });
       };
-      worker.postMessage(parsed.data);
+      worker.postMessage({ input: parsed.data, compare: form.compare });
     } catch {
       fail("Could not start the local search worker.");
     }
@@ -348,7 +425,18 @@ function Search({
             !board.inventoryId
           )
             fields.sheetPrice = "";
-          change({}, fields);
+          const affectsJob = [
+            "length",
+            "width",
+            "quantity",
+            "thickness",
+            "customLength",
+            "customWidth",
+          ].includes(key);
+          change(
+            affectsJob ? { confirmed: false, compare: false } : {},
+            fields,
+          );
         }}
       />
     </label>
@@ -408,14 +496,86 @@ function Search({
             state={product}
             select={(source, reset) =>
               change(
-                { source, ...(reset ? { line: undefined } : {}) },
-                reset
-                  ? { sample: "", measured: "", pieceWeight: "", thickness: "" }
-                  : {},
+                { source, ...(reset ? { ...flat, line: undefined } : {}) },
+                reset ? { ...emptyStack, pieceWeight: "", thickness: "" } : {},
               )
             }
           />
-          <h3>Measured stack</h3>
+          <label>
+            Packing configuration
+            <select
+              aria-label="Packing configuration"
+              value={packing}
+              onChange={(e) =>
+                change(
+                  { ...flat, packing: e.target.value as PackingMode },
+                  emptyStack,
+                )
+              }
+            >
+              {Object.entries(packingNames).map(([value, name]) => (
+                <option key={value} value={value}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </label>
+          {configured && (
+            <>
+              {custom && (
+                <div className="bf-pair">
+                  {field(
+                    "customLength",
+                    "Packed length (" + unit + ")",
+                    "Required",
+                  )}
+                  {field(
+                    "customWidth",
+                    "Packed width (" + unit + ")",
+                    "Required",
+                  )}
+                </div>
+              )}
+              <div className="bf-pair">
+                {field(
+                  "packedThickness",
+                  "Packed thickness (" + unit + ")",
+                  custom ? "Or measure below" : "Automatic",
+                )}
+                {field("extraHeight", "Bulge / stack (" + unit + ")", "0")}
+              </div>
+              <small>
+                Bulge adds height once per stack. Leave it blank if already
+                measured. Add horizontal bulge using custom dimensions or
+                clearance.
+              </small>
+              <div className="fit-checks">
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={confirmed}
+                    onChange={(e) =>
+                      change({ confirmed: e.target.checked, compare: false })
+                    }
+                  />
+                  {custom
+                    ? "Customer permits this packing configuration, including any folds, for this job."
+                    : "Customer permits this fold for this job."}
+                </label>
+                {confirmed && (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={form.compare}
+                      onChange={(e) => change({ compare: e.target.checked })}
+                    />
+                    Compare with ship flat
+                  </label>
+                )}
+              </div>
+            </>
+          )}
+          <h3>{configured ? "Measured packed stack" : "Measured stack"}</h3>
           <div className="bf-pair">
             {field("measured", "Stack height (" + unit + ")", "Optional")}
             {field("sample", "Sample pieces", "Optional")}
@@ -424,6 +584,45 @@ function Search({
             Measured height per piece overrides product thickness. Enter a pack
             size to lock it.
           </small>
+          {configured && (
+            <div className="fit-material">
+              <strong>
+                Packed · {formatSpan(preview.length)} ×{" "}
+                {formatSpan(preview.width)} {unit}
+              </strong>
+              {preview.theoretical != null && (
+                <span>
+                  Theoretical · {formatSpan(preview.theoretical)} {unit}/pc
+                </span>
+              )}
+              <span>
+                Effective · {formatSpan(preview.thickness)} {unit}/pc{" "}
+                {values.measured && values.sample
+                  ? "· measured"
+                  : values.packedThickness
+                    ? "· override"
+                    : ""}
+              </span>
+              <span>
+                Finished weight ·{" "}
+                {each ? each.toFixed(5) + " lb/pc" : "unknown"}
+              </span>
+            </div>
+          )}
+          {payload > 0 && (
+            <small
+              className={
+                payload > +(values.maxWeight || values.preferredWeight)
+                  ? "bf-alert"
+                  : ""
+              }
+            >
+              Fixed pack · {payload.toFixed(2)} lb before packaging
+              {values.maxWeight && payload > +values.maxWeight
+                ? " · exceeds packed limit"
+                : ""}
+            </small>
+          )}
           <h3>Corrugated stock</h3>
           <label>
             Board profile
@@ -574,6 +773,8 @@ function Search({
               {field("labor", "Assembly ($/hr)")}
               {field("machine", "Machine ($/hr)")}
               {field("supplies", "Supplies ($)")}
+              {configured &&
+                field("prepCost", "Score / prep ($/pc)", "0 if none")}
               {field("extraWeight", "Supplies (lb)")}
             </div>
             <small>
@@ -665,22 +866,44 @@ function Search({
       </form>
       <div className="bf-panel" ref={panel} aria-live="polite">
         {result ? (
-          <Recommendations
-            result={result}
-            elapsed={elapsed}
-            unit={unit}
-            open={(o) =>
-              open(o.design, unit, {
-                load: o.load,
-                preferences: {
-                  ...(settings.shipping ?? titan),
-                  mode: form.mode,
-                  preferred: o.shipping.preferred,
-                },
-              })
-            }
-            readOnly={readOnly}
-          />
+          <>
+            {result.flatWarning && (
+              <p className="bf-alert">{result.flatWarning}</p>
+            )}
+            {result.flat && (
+              <PlanComparison
+                selected={result.selected}
+                flat={result.flat}
+                unit={unit}
+                packing={packing}
+                showFlat={showFlat}
+                choose={setShowFlat}
+                readOnly={readOnly}
+              />
+            )}
+            <Recommendations
+              key={showFlat ? "flat" : "selected"}
+              result={showFlat && result.flat ? result.flat : result.selected}
+              comparing={
+                !!(
+                  result.selected.primary.length && result.flat?.primary.length
+                )
+              }
+              elapsed={elapsed}
+              unit={unit}
+              open={(o) =>
+                open(o.design, unit, {
+                  load: o.load,
+                  preferences: {
+                    ...(settings.shipping ?? titan),
+                    mode: form.mode,
+                    preferred: o.shipping.preferred,
+                  },
+                })
+              }
+              readOnly={readOnly}
+            />
+          </>
         ) : (
           <div className="bf-empty">
             <div>

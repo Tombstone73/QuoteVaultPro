@@ -18,4 +18,5 @@ export async function recoverPendingSupportJobs() {
   // The service conditionally claims the row before calling its configured provider.
   for(const job of reviews)await aiReviewService.processReview(job);
   for(const job of briefs)await aiTriageBriefService.processBrief(job);
+  return { processed: reviews.length + briefs.length, nextDueAt: reviews.length === 10 || briefs.length === 10 ? new Date(Date.now() + 60_000) : null };
 }

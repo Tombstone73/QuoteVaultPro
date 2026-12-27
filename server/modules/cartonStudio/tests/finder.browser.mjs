@@ -214,4 +214,132 @@ export async function checkFinder({
       .locator(".bf-root")
       .evaluate((n) => n.scrollWidth <= n.clientWidth + 1),
   );
+  await checkPacking({ page, dir, shot, click, input, button, origin });
+}
+
+export async function checkPacking({
+  page,
+  dir,
+  shot,
+  click,
+  input,
+  button,
+  origin,
+}) {
+  await page.setViewportSize({ width: 1600, height: 1080 });
+  await page.goto(origin + "/carton-studio");
+  await click("Find a Box");
+  const fill = async (key, v) => input(key).fill(String(v));
+  const mode = page.getByRole("combobox", { name: /Packing configuration/ });
+  const allow = page.getByRole("checkbox", { name: /Customer permits/ });
+  const compare = input("Compare with ship flat");
+  const comparison = page.locator(".bf-compare");
+  const perform = async () => {
+    await click("Find boxes");
+    await page.getByText("Box recommendations", { exact: true }).waitFor();
+  };
+  assert.equal(await mode.inputValue(), "flat");
+  assert.equal(await allow.count(), 0);
+  await fill("Length (in)", 60);
+  await fill("Width (in)", 42);
+  await fill("Total pieces", 60);
+  await fill("Product SKU", "4mmCoro");
+  await click("Use inventory");
+  await page.getByText(/Inventory · 4 mm/).waitFor();
+  const weight = input("Weight / piece (lb)");
+  assert.equal(Number(await weight.inputValue()), 2.81640625);
+  await mode.selectOption("length");
+  assert.equal(await compare.count(), 0);
+  await click("Find boxes");
+  await page.getByText(/Confirm customer permission/).waitFor();
+  assert.equal(await page.locator(".bf-card").count(), 0);
+  await allow.check();
+  await compare.check();
+  await click("mm");
+  await page.getByText(/Theoretical · 8 mm/).waitFor();
+  await page.getByText(/Packed · 762 × 1066.8 mm/).waitFor();
+  assert.ok(Math.abs(Number(await weight.inputValue()) - 2.81640625) < 1e-9);
+  await click("in");
+  await page.getByText("Clearance & packing limits", { exact: true }).click();
+  await fill("Packed limit (lb)", 48);
+  await page.getByText("Costs & packed weight", { exact: true }).click();
+  await fill("Profile sheet (lb)", 4);
+  await fill("Supplies (lb)", 0.25);
+  await perform();
+  const table = await comparison.innerText();
+  for (const text of [
+    "60 × 42 in",
+    "30 × 42 in",
+    "Second side > 30",
+    "4 handling",
+    "5 large",
+    "240 lb",
+    "450 lb",
+  ])
+    assert.ok(table.includes(text), text + " absent in " + table);
+  await click("Flat plans");
+  await page
+    .locator(".bf-card")
+    .first()
+    .locator("summary")
+    .getByText("Large Package", { exact: true })
+    .waitFor();
+  await click("Folded plans");
+  await page
+    .locator(".bf-card")
+    .first()
+    .locator("summary")
+    .getByText("Additional Handling", { exact: true })
+    .waitFor();
+  await mode.scrollIntoViewIfNeeded();
+  await shot("packing-comparison");
+  await fill("Pieces per carton", 28);
+  await click("Find boxes");
+  await page.getByText("No feasible pack found", { exact: true }).waitFor();
+  await page.getByText(/78.86 lb of product alone/).waitFor();
+  await shot("packing-rejected");
+  await fill("Pieces per carton", 10);
+  await fill("Stack height (in)", 3.4);
+  await fill("Sample pieces", 10);
+  await fill("Bulge / stack (in)", 0.125);
+  await perform();
+  assert.equal(Number(await weight.inputValue()), 2.81640625);
+  await button("Open in designer").first().click();
+  const note = page.locator(".cs-pack-note");
+  assert.match(
+    await note.innerText(),
+    /Fold length in half.*60 × 42 in.*30 × 42 in.*3.4 in/,
+  );
+  await input("Design name").fill("Illustrative folded Coroplast");
+  await button("Compare").waitFor();
+  await click("Save");
+  await page.locator(".cad-state").getByText(/Rev 1/).waitFor();
+  await input("Export format").selectOption("json");
+  const [file] = await Promise.all([
+    page.waitForEvent("download"),
+    click("Export design"),
+  ]);
+  await file.saveAs(dir + "/packing.json");
+  const { design } = JSON.parse(await readFile(dir + "/packing.json", "utf8"));
+  assert.equal(design.height, 3.775);
+  assert.equal(design.packing.pieceWeight, 2.81640625);
+  assert.equal(design.packing.configuration.confirmed, true);
+  assert.equal(design.packing.configuration.mode, "length");
+  await shot("packing-designer");
+  await click("Find a Box");
+  await mode.selectOption("width");
+  assert.equal(await allow.isChecked(), false);
+  assert.equal(await input("Stack height (in)").inputValue(), "");
+  await page.getByText(/Packed · 60 × 21 in/).waitFor();
+  await mode.selectOption("custom");
+  await fill("Packed length (in)", 31);
+  await fill("Packed width (in)", 42);
+  await fill("Packed thickness (in)", 0.38);
+  await allow.check();
+  await perform();
+  await fill("Length (in)", 59);
+  assert.equal(await allow.isChecked(), false);
+  assert.equal(await page.locator(".bf-card").count(), 0);
+  await mode.selectOption("flat");
+  assert.equal(await input("Packed length (in)").count(), 0);
 }

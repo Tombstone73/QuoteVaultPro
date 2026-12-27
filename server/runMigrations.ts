@@ -220,6 +220,14 @@ type ReleaseCheck =
   | { type: "row_exists"; table: string; where: string; label: string };
 
 const RELEASE_CHECKS: ReleaseCheck[] = [
+  // 0305 creates Carton Studio on MAIN and verifies existing 0302 installs.
+  { type: "table_exists", table: "carton_settings", label: "Carton Studio settings" },
+  { type: "table_exists", table: "carton_material_profiles", label: "Carton Studio material profiles" },
+  { type: "table_exists", table: "carton_designs", label: "Carton Studio designs" },
+  { type: "table_exists", table: "carton_design_revisions", label: "Carton Studio design revisions" },
+  { type: "table_exists", table: "carton_favorites", label: "Carton Studio favorites" },
+  { type: "table_exists", table: "carton_design_links", label: "Carton Studio revision links" },
+  { type: "trigger_exists", table: "carton_design_revisions", trigger: "carton_history_guard", functionName: "carton_guard_history", label: "Carton Studio revision immutability guard" },
   { type: "column_exists", table: "orders", column: "deadline_json", label: "orders.deadline_json" },
   { type: "column_exists", table: "quotes", column: "deadline_json", label: "quotes.deadline_json" },
   // Migration 0205 — customer and invoice payment reads select this relation.

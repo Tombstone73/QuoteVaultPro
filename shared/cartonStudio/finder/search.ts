@@ -1,6 +1,6 @@
+import { packedProduct, type PackingSnapshot } from "../packing";
 import { daily, titan } from "../policy";
-import { features, boardArea, shipment, exterior } from "../shipping";
-import { enclosed } from "../shipping";
+import { features, boardArea, shipment, exterior, enclosed } from "../shipping";
 import { newDesign, type Style, type Snapshot, type Design } from "../shared";
 import { manufacture } from "../baseline";
 import { optimize } from "../optimizer/plan";
@@ -30,17 +30,19 @@ export type Result = {
   warnings: string[];
 };
 const up = (inches: number) => Math.ceil(inches * 1e9 - 0.00005) / 1e9;
+// The worker normalizes the finished piece exactly once before sampling.
 const layer = (v: Request, count: number) =>
-  v.measured != null ? (v.measured * count) / v.sample! : v.thickness! * count;
+  v.thickness! * count + (v.configuration?.extraHeight ?? 0);
 
 function sizes(v: Request, stacks: number) {
   if (v.pack != null) return [v.pack];
   const layers = Math.floor(
-    Math.min(
+    (Math.min(
       v.maxHeight ?? 200,
       (v.maxCartonHeight ?? 200) - v.clearZ - 2 * v.board.caliper,
-    ) /
-      layer(v, 1) +
+    ) -
+      (v.configuration?.extraHeight ?? 0)) /
+      v.thickness! +
       1e-10,
   );
   const capacity = Math.min(
@@ -60,7 +62,10 @@ function sizes(v: Request, stacks: number) {
   for (const ratio of [0.95, 0.85, 0.75, 0.5, 0.25, 0.125])
     options.add(Math.floor(capacity * ratio));
   for (const h of [0.5, 1, 2, 4, 6, 8, 12])
-    options.add(Math.floor(h / layer(v, 1)) * stacks);
+    options.add(
+      Math.floor((h - (v.configuration?.extraHeight ?? 0)) / v.thickness!) *
+        stacks,
+    );
   const sorted = Array.from(options)
     .filter((n) => n >= stacks && n <= capacity)
     .sort((a, b) => b - a);
@@ -163,10 +168,19 @@ function quote(v: Request, p: Packing, s: Snapshot) {
   const machine = v.machine == null ? null : (v.machine * e.seconds) / 3600;
   const labor = v.labor == null ? null : (v.labor * assemblySeconds) / 3600;
   const supplies = v.supplies == null ? null : v.supplies * n;
-  const total =
-    board == null || machine == null || labor == null || supplies == null
+  const prep = v.configuration
+    ? v.prepCost == null
       ? null
-      : board + machine + labor + supplies;
+      : v.prepCost * v.quantity
+    : 0;
+  const total =
+    board == null ||
+    machine == null ||
+    labor == null ||
+    supplies == null ||
+    prep == null
+      ? null
+      : board + machine + labor + supplies + prep;
   return {
     design: d,
     pack: p,
@@ -195,6 +209,7 @@ function quote(v: Request, p: Packing, s: Snapshot) {
       machine,
       labor,
       supplies,
+      prep,
       total,
       perPiece: total == null ? null : total / v.quantity,
     },
@@ -280,7 +295,9 @@ export function findBoxes(
   input: Request,
   progress?: (status: string) => void,
 ): Result {
-  const v = requestSchema.parse(input);
+  const original = requestSchema.parse(input);
+  const { length, width, thickness } = packedProduct(original);
+  const v: Request = { ...original, length, width, thickness };
   const packs = arrangements(v);
   const prefs = preferences(v),
     warnings: string[] = [];
@@ -294,6 +311,26 @@ export function findBoxes(
         prefs.preferred +
         " lb preference cannot be verified. Supply product, sheet and supplies weights.",
     );
+  if (v.pack && v.pieceWeight) {
+    const payload = Math.min(v.pack, v.quantity) * v.pieceWeight;
+    const limit = v.maxWeight ?? prefs.preferred;
+    if (payload > limit)
+      warnings.push(
+        "Fixed pack · " +
+          payload.toFixed(2) +
+          " lb of product alone exceeds the " +
+          limit +
+          " lb " +
+          (v.maxWeight ? "limit" : "preference") +
+          " before board and supplies.",
+      );
+    if (prefs.mode === "UPS" && payload > daily.handling.weight)
+      warnings.push(
+        "Product weight alone exceeds the UPS " +
+          daily.handling.weight +
+          " lb handling threshold.",
+      );
+  }
   if (prefs.mode === "UPS") {
     const [a, b] = [v.length, v.width].sort((x, y) => y - x);
     if (
@@ -302,7 +339,7 @@ export function findBoxes(
       a + 2 * b >= daily.handling.girth
     )
       warnings.push(
-        "UPS size exposure is unavoidable for this flat product. Splitting cannot remove the dimensional trigger.",
+        "UPS size exposure is unavoidable for this packed footprint. Splitting cannot remove the dimensional trigger.",
       );
   }
   if (v.pack && v.preferredPack && v.pack !== v.preferredPack)
@@ -321,6 +358,9 @@ export function findBoxes(
     ...(v.machine == null ? ["machine rate"] : []),
     ...(v.labor == null ? ["labor rate"] : []),
     ...(v.supplies == null ? ["supplies cost"] : []),
+    ...(v.configuration && v.prepCost == null
+      ? ["score / prep cost per piece"]
+      : []),
   ];
   for (const style of codes) {
     if (!v.allowed.includes(style)) {
@@ -483,6 +523,31 @@ export function findBoxes(
       return improve(o, true);
     })
     .sort(recommended);
+  // Attach input provenance only to retained layouts, never to search trials.
+  for (const o of results) {
+    const { columns, rows, turned } = o.pack;
+    const {
+      length,
+      width,
+      thickness,
+      measured,
+      sample,
+      pieceWeight,
+      configuration,
+    } = original;
+    const packing: PackingSnapshot = {
+      length,
+      width,
+      columns,
+      rows,
+      turned,
+      ...(thickness != null && { thickness }),
+      ...(measured != null && { measured, sample }),
+      ...(pieceWeight != null && { pieceWeight }),
+      ...(configuration && { configuration }),
+    };
+    o.design = { ...o.design, packing };
+  }
   const primary = leaders(results);
   return {
     primary: Array.from(primary, ([option, labels]) => ({ option, labels })),

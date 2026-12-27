@@ -581,6 +581,24 @@ test("a lost commit acknowledgment is recovered from the receipt before any foll
     expect((await keyed(input, key).expect(200)).body.id).toBe(id);
     await expectOneCommercialResult(input.label, id);
     expect(await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, id))).toEqual(audits);
+
+    const { orderCreateEffects, ORDER_EFFECT_RETRY_MS } = await import('../services/orders/orderCreateEffects');
+    const effects = () => db.select().from(orderCreateEffects).where(eq(orderCreateEffects.orderId, id));
+    const missed = await effects();
+    expect(missed.length).toBeGreaterThan(0);
+    const due = Math.min(...missed.map(effect => effect.updatedAt.getTime())) + ORDER_EFFECT_RETRY_MS;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(due - 1);
+    try {
+      expect((await app.locals.recoverPendingOrderCreateEffects()).nextDueAt).toEqual(new Date(due));
+      expect(await effects()).toEqual(missed);
+      clock.mockReturnValue(due);
+      await Promise.all([app.locals.recoverPendingOrderCreateEffects(), app.locals.recoverPendingOrderCreateEffects()]);
+      expect((await effects()).every(effect => effect.state === 'done')).toBe(true);
+      expect((await expectOneCommercialResult(input.label, id)).receipt.followUpVerified).toBe(true);
+      const finished = await effects();
+      await app.locals.recoverPendingOrderCreateEffects();
+      expect(await effects()).toEqual(finished);
+    } finally { clock.mockRestore(); }
   } finally {
     transaction.mockRestore();
   }

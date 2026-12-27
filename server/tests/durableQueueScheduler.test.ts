@@ -46,6 +46,29 @@ describe('durable queue wakeups', () => {
     scheduler.stop();
   });
 
+  test('a committed wake during a scan is retained and a known deadline needs no idle scan', async () => {
+    let finish!: (result: { processed: number; nextDueAt: Date | null }) => void;
+    const run = jest.fn<() => Promise<{ processed: number; nextDueAt: Date | null }>>()
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({ processed: 1, nextDueAt: new Date(start.getTime() + 30_000) })
+      .mockResolvedValue({ processed: 0, nextDueAt: null });
+    const scheduler = createDurableQueueScheduler({ run, recoveryIntervalMs: RECOVERY, activeIntervalMs: 1_000,
+      onError: error => { throw error; } });
+    scheduler.start();
+    await jest.advanceTimersByTimeAsync(0);
+    scheduler.wakeAt(Date.now());
+    await jest.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(1);
+    finish({ processed: 0, nextDueAt: null });
+    await jest.advanceTimersByTimeAsync(1);
+    expect(run).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(29_998);
+    expect(run).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(run).toHaveBeenCalledTimes(3);
+    scheduler.stop();
+  });
+
   test('a live backlog keeps the existing one-minute send spacing', async () => {
     let remaining = 2;
     const run = jest.fn(async () => remaining-- > 0 ? 1 : 0);

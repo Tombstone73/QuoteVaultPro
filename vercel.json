@@ -1,4 +1,9 @@
 {
+  "git": {
+    "deploymentEnabled": {
+      "reconcile/dev-main-baseline-2026-12": false
+    }
+  },
   "rewrites": [
     {
       "source": "/:path*",

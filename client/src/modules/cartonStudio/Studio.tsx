@@ -536,6 +536,7 @@ export default function Studio({
             <Catalog
               key={catalogId}
               quick={quick}
+              readOnly={viewer}
               onSelect={start}
               onResume={work ? () => navigate("designer") : undefined}
             />
@@ -560,15 +561,17 @@ export default function Studio({
                     old.caliper !== b.caliper ||
                     old.weight !== b.weight;
                   const packInfo =
-                    changed && work.packInfo
-                      ? {
-                          ...work.packInfo,
-                          load: {
-                            ...work.packInfo.load,
-                            sheetWeight: undefined,
-                          },
-                        }
-                      : work.packInfo;
+                    work.design.packing && !design.packing
+                      ? undefined
+                      : changed && work.packInfo
+                        ? {
+                            ...work.packInfo,
+                            load: {
+                              ...work.packInfo.load,
+                              sheetWeight: undefined,
+                            },
+                          }
+                        : work.packInfo;
                   setWork({ ...work, design, packInfo, dirty: true });
                 }}
                 onUnit={(unit) => setWork({ ...work, unit })}

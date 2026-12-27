@@ -465,6 +465,53 @@ test("native Carton Studio migration, HTTP and staff registry", async (t) => {
   assert.deepEqual(importedOptimized.snapshot.sheet, layout.snapshot.sheet);
   previous.snapshot.sheet.lines[0][2] += 0.1;
   await call("import", "post", previous.snapshot, 422);
+  const packing = {
+    length: 20,
+    width: 6,
+    thickness: 0.04,
+    measured: 0.9,
+    sample: 10,
+    pieceWeight: 0.125,
+    configuration: { mode: "length", confirmed: true, extraHeight: 0.125 },
+    rows: 1,
+    columns: 1,
+    turned: false,
+  };
+  const folded = {
+    ...newDesign("0201", boards[0], defaults),
+    name: "Folded test",
+    pieces: 10,
+    quantity: 21,
+    packing,
+  };
+  await call(
+    "designs",
+    "post",
+    {
+      design: {
+        ...folded,
+        packing: {
+          ...packing,
+          configuration: { mode: "length", confirmed: false },
+        },
+      },
+    },
+    400,
+  );
+  const createdFold = await call("designs", "post", { design: folded });
+  const foldPath = "designs/" + createdFold.id;
+  const changedPack = { ...packing, measured: 1.1 };
+  await call(foldPath, "put", {
+    revision: 1,
+    design: { ...folded, packing: changedPack },
+  });
+  assert.deepEqual((await call(foldPath)).snapshot.design.packing, changedPack);
+  const oldFold = (await call(foldPath + "/history/1")).snapshot;
+  assert.deepEqual(oldFold.design.packing, packing);
+  assert.deepEqual(
+    (await call("import", "post", oldFold)).snapshot.design.packing,
+    packing,
+  );
   for (const style of folderCodes) {
     const d = newDesign(style, boards[0], defaults);
     const calc = await registry.read("cartonStudio.calculate", actor, {

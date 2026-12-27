@@ -1,12 +1,15 @@
 import { startAlignedInterval } from './alignedInterval';
 
+export type QueueRecoveryResult = { processed: number; nextDueAt: Date | null };
+
 /** A local wakeup for a durable queue. The database remains the authority;
  * the timer only avoids querying it while no work is expected. */
 export function createDurableQueueScheduler(options: {
-  run: () => Promise<number>;
-  nextDueAt: () => Promise<Date | null>;
+  run: () => Promise<number | QueueRecoveryResult>;
+  nextDueAt?: () => Promise<Date | null>;
   recoveryIntervalMs: number;
   activeIntervalMs: number;
+  retryIntervalMs?: number;
   onError: (error: unknown) => void;
 }) {
   let started = false;
@@ -44,16 +47,17 @@ export function createDurableQueueScheduler(options: {
     }
     running = true;
     try {
-      const processed = await options.run();
+      const result = await options.run();
+      const processed = typeof result === 'number' ? result : result.processed;
       if (processed > 0) lastProcessedAt = Date.now();
-      const next = await options.nextDueAt();
+      const next = typeof result === 'number' ? await options.nextDueAt?.() : result.nextDueAt;
       if (next) schedule(Math.max(next.getTime(), lastProcessedAt + options.activeIntervalMs,
         processed === 0 ? Date.now() + 1_000 : 0));
     } catch (error) {
       options.onError(error);
       // Explicit work retries promptly. A failed idle recovery waits for the
       // next aligned safety sweep instead of polling an unavailable database.
-      if (reason === 'work') schedule(Date.now() + options.activeIntervalMs);
+      if (reason === 'work') schedule(Date.now() + (options.retryIntervalMs ?? options.activeIntervalMs));
     } finally {
       running = false;
       if (pendingWake) {
@@ -80,6 +84,9 @@ export function createDurableQueueScheduler(options: {
     },
     wake() {
       thisWake();
+    },
+    wakeAt(at: number) {
+      schedule(Math.max(at, lastProcessedAt + options.activeIntervalMs));
     },
     stop() {
       started = false;

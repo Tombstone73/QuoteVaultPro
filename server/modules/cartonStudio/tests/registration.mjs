@@ -20,7 +20,8 @@ test("the staff inventory can resolve each authenticated Carton Studio transport
   process.env.DATABASE_URL = "postgresql://localhost:1/unreachable_test";
   const { cartonOperations } = await import("../operations.ts");
   const operations = cartonOperations();
-  assert.equal(operations.length, 28);
+  assert.ok(sites.length > 0);
+  assert.equal(new Set(operations.map((op) => op.id)).size, operations.length);
   const key = ({ method, path }) => method + " " + path;
   assert.deepEqual(
     sites.map(key).sort(),

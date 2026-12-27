@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { ArrowLeft, ArrowRight, ChevronRight, Pin, Undo2 } from "lucide-react";
 import {
   slottedStyles, folderCodes, folderStyles,
@@ -11,7 +11,8 @@ import { PackageArt, type Illustration } from "./PackageArt";
 import type { useQuickStyles } from "./useQuickStyles";
 import "./catalog.css";
 
-type Item = { title: string; art: Illustration; style?: Style };
+const EaselDesigner = lazy(() => import("./EaselDesigner"));
+type Item = { easel?: "single" | "double"; title: string; art: Illustration; style?: Style };
 type Family = { name: string; items: Item[] };
 function folderFamily(name:(typeof folderStyles)[keyof typeof folderStyles]["family"]):Family{
  return {name,items:folderCodes.filter(code=>folderStyles[code].family===name).map(style=>({title:folderStyles[style].name,art:style,style}))};
@@ -44,8 +45,8 @@ const families: Family[] = [
   {
     name: "Easel Backs",
     items: [
-      { title: "Single wing", art: "single" },
-      { title: "Double wing", art: "double" },
+      { title: "Single wing", art: "single", easel: "single" },
+      { title: "Double wing", art: "double", easel: "double" },
     ],
   },
   {
@@ -58,6 +59,7 @@ const families: Family[] = [
 ];
 
 type CatalogProps = {
+  readOnly?: boolean;
   onSelect: (style: Style) => void;
   onResume?: () => void;
   quick: ReturnType<typeof useQuickStyles>;
@@ -106,9 +108,15 @@ function QuickStyles({ quick, onSelect }: Pick<CatalogProps, "quick" | "onSelect
   );
 }
 
-export default function Catalog({ onSelect, onResume, quick }: CatalogProps) {
+export default function Catalog({ onSelect, onResume, quick, readOnly }: CatalogProps) {
   const [family, setFamily] = useState<Family>();
-  const previewOnly = family && !family.items.some((i) => i.style);
+  const [easel, setEasel] = useState<Item["easel"]>();
+  if (easel) return (
+    <Suspense fallback={<p role="status">Loading easel designer…</p>}>
+      <EaselDesigner readOnly={readOnly} kind={easel} close={() => setEasel(undefined)} />
+    </Suspense>
+  );
+  const previewOnly = family && !family.items.some((i) => i.style || i.easel);
   return (
     <div className="cs-catalog" key={family?.name}>
       <div className="cs-picker">
@@ -135,12 +143,12 @@ export default function Catalog({ onSelect, onResume, quick }: CatalogProps) {
         ) : (
           <p>{previewOnly
             ? "Illustration previews only. These styles are not available for cutting yet."
-            : "Select a carton style to set dimensions and board material."}</p>
+            : "Select a style to set dimensions and board material."}</p>
         )}
         <div className="cs-options">
           {!family
             ? families.map((f) => {
-                const count = f.items.filter((item) => item.style).length;
+                const count = f.items.filter((item) => item.style || item.easel).length;
                 return (
                   <button key={f.name} onClick={() => setFamily(f)}>
                     <PackageArt kind={f.items[0].art} />
@@ -158,11 +166,11 @@ export default function Catalog({ onSelect, onResume, quick }: CatalogProps) {
                   </button>
                 );
               })
-            : family.items.map(({ title, art, style }) => (
+            : family.items.map(({ title, art, style, easel: variant }) => (
                 <button
                   key={title}
-                  disabled={!style}
-                  onClick={() => style && onSelect(style)}
+                  disabled={!style && !variant}
+                  onClick={() => variant ? setEasel(variant) : style && onSelect(style)}
                 >
                   {style && (
                     <span className="cs-code">
@@ -178,7 +186,7 @@ export default function Catalog({ onSelect, onResume, quick }: CatalogProps) {
                         <ArrowRight size={18} />
                       </>
                     ) : (
-                      "Illustration only"
+                      variant ? "Adjust lean, glue and wing dimensions" : "Illustration only"
                     )}
                   </span>
                 </button>
@@ -186,7 +194,7 @@ export default function Catalog({ onSelect, onResume, quick }: CatalogProps) {
         </div>
         {family && !previewOnly && (
           <p>
-            {family.items.some(item=>item.style && item.style in folderStyles) ? "Provisional fold allowances. Trial fold on your chosen board before production." : family.name === "Center Joint"
+            {family.name === "Easel Backs" ? "Trial designs · Fold wings to 90° and check stability before use." : family.items.some(item=>item.style && item.style in folderStyles) ? "Provisional fold allowances. Trial fold on your chosen board before production." : family.name === "Center Joint"
               ? "Enter usable inside dimensions. Trial the folds on your stock before production."
               : "Based on Titan’s prototype rules. Verify the fit on your board before production."}
           </p>

@@ -9,6 +9,7 @@ import { StaffOperationError, type StaffOperationActor, type StaffOperationTrans
 import { hasCurrentStaffMembership } from '../../operations/currentStaffMembership';
 import { upsSubmissionReceipt } from '../../operations/staffBatchReceipt';
 import { afterOperationalCommit } from '../operationalDependencyEvents';
+import { wakeStaffRecovery } from '../staffRecoveryWorkers';
 import { FulfillmentHttpError } from '../fulfillment/types';
 import { buyUpsLabel, upsPurchaseConfirmsShipment, voidUpsLabel } from './upsLabels';
 import { upsEnvironmentMode } from './upsConnection';
@@ -50,7 +51,13 @@ export async function enqueueUpsSubmission(a:StaffOperationActor, operation:Oper
       values (${a.organizationId},${a.userId},${a.organizationRole},'browser',${input.shipmentId},${operation},${version},${binding.revision},${JSON.stringify(input)}::jsonb)
       on conflict do nothing returning id`);
     if(!row)throw new FulfillmentHttpError(409,'A UPS submission is already in progress.',operation==='ups.voidLabel'?'UPS_VOID_UNAVAILABLE':'UPS_PURCHASE_EXISTS');
-    afterOperationalCommit(async()=>{browser.result=await deliverUpsSubmission(String(row.id),true);});
+    afterOperationalCommit(async()=>{
+      try { browser.result = await deliverUpsSubmission(String(row.id), true); }
+      catch (error) {
+        wakeStaffRecovery('UPS_SUBMISSIONS', Date.now() + 120_000);
+        throw error;
+      }
+    });
     return {submissionId:String(row.id),state:'queued'};
   }
   if(!review || review.operation!==operation || review.version!==version) throw new StaffOperationError(403,'A current confirmed carrier review is required.');
@@ -59,7 +66,10 @@ export async function enqueueUpsSubmission(a:StaffOperationActor, operation:Oper
     values (${a.organizationId},${a.userId},${a.organizationRole},${review.planId},${input.shipmentId},${operation},${version},${review.revision},${JSON.stringify(input)}::jsonb)
     returning id`);
   const id=String(row.id);
-  afterOperationalCommit(async()=>{try{await deliverUpsSubmission(id);}catch{console.warn('[UPS] Committed submission requires status review:',id);}});
+  afterOperationalCommit(async()=>{try{await deliverUpsSubmission(id);}catch{
+    wakeStaffRecovery('UPS_SUBMISSIONS', Date.now() + 60_000);
+    console.warn('[UPS] Committed submission requires status review:',id);
+  }});
   return upsSubmissionReceipt({submissionId:id,state:'queued' as const});
 }
 
@@ -114,6 +124,16 @@ export async function deliverUpsSubmission(id:string, returnNative=false) {
 }
 
 export async function recoverQueuedUpsSubmissions() {
-  const {rows}=await db.execute(sql`select id from ups_staff_submissions where state='queued' and (origin='reviewed' or created_at < now()-interval '2 minutes') order by created_at,id limit 20`);
-  for(const row of rows)await deliverUpsSubmission(String(row.id));
+  const { rows } = await db.execute(sql`select id,
+    case when origin = 'reviewed' then created_at else created_at + interval '2 minutes' end as due_at
+    from ups_staff_submissions where state = 'queued' order by due_at, id limit 20`);
+  const now = Date.now();
+  let processed = 0;
+  for (const row of rows) {
+    const dueAt = row.due_at instanceof Date ? row.due_at : new Date(String(row.due_at));
+    if (dueAt.getTime() > now) return { processed, nextDueAt: dueAt };
+    await deliverUpsSubmission(String(row.id));
+    processed++;
+  }
+  return { processed, nextDueAt: processed === 20 ? new Date(now + 60_000) : null };
 }

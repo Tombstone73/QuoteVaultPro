@@ -1,3 +1,4 @@
+import { packingNames } from "@shared/cartonStudio/packing";
 import { useState } from "react";
 import type { Option } from "@shared/cartonStudio/finder/search";
 import { api } from "../api";
@@ -86,7 +87,13 @@ export function CompareRates({ options }: { options: Option[] }) {
                 {reply.quotes.map((rates, j) => (
                   <div key={j}>
                     <b>
-                      {choices[j].design.style} · {choices[j].cartons} cartons
+                      {
+                        packingNames[
+                          choices[j].design.packing?.configuration?.mode ??
+                            "flat"
+                        ]
+                      }{" "}
+                      · {choices[j].design.style} · {choices[j].cartons} cartons
                     </b>
                     {!rates.length && (
                       <p>

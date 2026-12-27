@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { packingSchema, fitsPacking } from "./packing";
 import { shippingSettings } from "./policy";
 import {
   titanSample,
@@ -308,6 +309,7 @@ export const designSchema = z
     pieces: count,
     commonLine: z.boolean(),
     clearance: distance.max(10).optional(),
+    packing: packingSchema.optional(),
     optimization: optimizeSchema.optional(),
     preserveRemnant: z.boolean().optional(),
   })
@@ -350,7 +352,11 @@ export const designSchema = z
             d.centerJoint.calibration === "Provisional") &&
           slotted.every((v) => v === undefined)
       : d.centerJoint === undefined && slotted.every((v) => v !== undefined);
-  }, "Use only the settings for the selected carton family.");
+  }, "Use only the settings for the selected carton family.")
+  .refine(
+    (d) => !d.approved || fitsPacking(d),
+    "The saved product arrangement no longer fits this carton.",
+  );
 export type Design = z.infer<typeof designSchema>;
 function stockValues(material: Material, style: Style) {
   const {

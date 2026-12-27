@@ -52,7 +52,7 @@ export async function fixture() {
     await pool.query(
       await readFile(
         new URL(
-          "../../../db/migrations_v2/0302_carton_studio.sql",
+          "../../../db/migrations_v2/0305_carton_studio_release.sql",
           import.meta.url,
         ),
         "utf8",
