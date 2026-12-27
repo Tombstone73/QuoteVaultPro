@@ -8,7 +8,7 @@ import express from "express";
 import request from "supertest";
 import sharp from "sharp";
 import { afterAll, beforeAll, expect, jest, test } from "@jest/globals";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import * as schema from "@shared/schema";
 import { db, pool } from "../db";
 import { storage } from "../storage";
@@ -325,8 +325,25 @@ test("line headings survive direct creation, rename and reload without changing 
   const before = await reload();
   expect(before.map(line => [line.specsJson?.customTitle, line.productId, line.totalPrice]))
     .toEqual([[titles[0], product, "20.00"], [titles[1], product, "10.00"]]);
-  await request(app).patch(`/api/order-line-items/${before[0].id}`).send({ customTitle: "Raccoon decals" }).expect(200);
-  await request(app).patch(`/api/order-line-items/${before[1].id}`).send({ customTitle: "" }).expect(200);
+  const rename = { customTitle: "Raccoon decals", expectedUpdatedAt: before[0].updatedAt.toISOString() };
+  const renamed = await request(app).patch(`/api/order-line-items/${before[0].id}`).send(rename).expect(200);
+  expect(renamed.body).toMatchObject({ id: before[0].id, orderId, specsJson: { customTitle: rename.customTitle } });
+  const renamedRow = (await reload())[0];
+  expect(renamed.body.updatedAt).toBe(renamedRow.updatedAt.toISOString());
+  expect(renamedRow.updatedAt.getTime()).toBeGreaterThan(before[0].updatedAt.getTime());
+  await request(app).patch(`/api/order-line-items/${before[0].id}`).send(rename).expect(409);
+  expect((await reload())[0]).toEqual(renamedRow);
+
+  const cleared = await request(app).patch(`/api/order-line-items/${before[1].id}`).send({ customTitle: "" }).expect(200);
+  expect(cleared.body.specsJson).not.toHaveProperty("customTitle");
+  const set = await request(app).patch(`/api/order-line-items/${before[1].id}?view=line-editor`)
+    .send({ customTitle: "New heading", expectedUpdatedAt: cleared.body.updatedAt }).expect(200);
+  expect(set.body).toMatchObject({ id: before[1].id, orderId });
+  expect(set.body).not.toHaveProperty("specsJson");
+  const fresh = await request(app).get(`/api/orders/${orderId}`).expect(200);
+  expect(fresh.body.lineItems.find((line: { id: string }) => line.id === before[1].id))
+    .toMatchObject({ updatedAt: set.body.updatedAt, specsJson: { customTitle: "New heading", notes: "Original note" } });
+  await request(app).patch(`/api/order-line-items/${before[1].id}`).send({ customTitle: "", expectedUpdatedAt: set.body.updatedAt }).expect(200);
   const after = await reload();
   expect(after.map(line => line.specsJson?.customTitle)).toEqual(["Raccoon decals", undefined]);
   after.forEach((line, i) => {
@@ -342,6 +359,28 @@ test("line headings survive direct creation, rename and reload without changing 
   const { hydrateInvoiceLineItemsWithProductIdentity } = await import("../services/invoiceLinePresentation.service");
   const presented = await hydrateInvoiceLineItemsWithProductIdentity({ organizationId: org, lineItems: snapshots });
   expect(presented[0].productName).toBe("Raccoon stickers");
+});
+
+test("a database failure after a heading write rolls back the order line and returns an error", async () => {
+  const response = await post(fixture("Heading rollback fixture")).expect(200);
+  const orderId = response.body.id;
+  const readLines = () => db.select().from(schema.orderLineItems)
+    .where(eq(schema.orderLineItems.orderId, orderId)).orderBy(schema.orderLineItems.sortOrder);
+  const readAudit = () => db.select().from(schema.orderAuditLog)
+    .where(eq(schema.orderAuditLog.orderId, orderId)).orderBy(schema.orderAuditLog.id);
+  const [before, audit] = await Promise.all([readLines(), readAudit()]);
+  // The line UPDATE succeeds first. The later order totals UPDATE fails inside the same transaction.
+  await db.execute(sql`alter table orders add constraint heading_rollback_fixture
+    check (label is distinct from 'Heading rollback fixture') not valid`);
+  try {
+    await request(app).patch(`/api/order-line-items/${before[0].id}`)
+      .send({ customTitle: "Must roll back", expectedUpdatedAt: before[0].updatedAt.toISOString() })
+      .expect(500, { message: "Failed to update order line item" });
+    expect(await readLines()).toEqual(before);
+    expect(await readAudit()).toEqual(audit);
+  } finally {
+    await db.execute(sql`alter table orders drop constraint heading_rollback_fixture`);
+  }
 });
 
 test("line headings stay with the duplicate below its source and flow into a new invoice draft", async () => {

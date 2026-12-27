@@ -8264,16 +8264,24 @@ export async function registerOrderRoutes(
                 })
                 : null;
 
+            // The write plan can carry SQL expressions. Compare the saved values.
             const proofInputsChanged = (["description", "width", "height", "quantity", "specsJson", "optionSelectionsJson", "selectedOptions"] as const)
-                .some(field => updateData[field] !== undefined && workflowRevision([updateData[field]]) !== workflowRevision([(oldLineItem as any)[field]]));
+                .some(field => updateData[field] !== undefined && workflowRevision([lineItem[field]]) !== workflowRevision([oldLineItem[field]]));
+            let proofSyncedLine: typeof oldLineItem | undefined;
             if (userId && !hasRoutingChange && proofInputsChanged) {
                 try {
-                    await withOperationalEventScope(() => db.transaction((tx) => autoSyncCanonicalProofForLineItem(tx, {
-                        organizationId,
-                        lineItemId,
-                        actorUserId: userId,
-                        reason: 'line_item_saved',
-                    })));
+                    proofSyncedLine = await withOperationalEventScope(() => db.transaction(async (tx) => {
+                        const proof = await autoSyncCanonicalProofForLineItem(tx, {
+                            organizationId,
+                            lineItemId,
+                            actorUserId: userId,
+                            reason: 'line_item_saved',
+                        });
+                        if (proof.status !== "invalidated") return;
+                        // Invalidation can advance the revision after the commercial save.
+                        const [current] = await tx.select().from(orderLineItems).where(eq(orderLineItems.id, lineItemId)).limit(1);
+                        return current;
+                    }));
                 } catch (proofSyncError) {
                     console.error('[AutoProofSync:LINE_ITEM_UPDATE] Failed (non-fatal):', proofSyncError);
                 }
@@ -8511,7 +8519,7 @@ export async function registerOrderRoutes(
             }
 
             return {
-                ...enrichLineItemWithEffectivePricing((finalLineItem ?? lineItem) as any),
+                ...enrichLineItemWithEffectivePricing({ ...lineItem, ...proofSyncedLine }),
                 finalArtworkSynchronization,
             };
     }

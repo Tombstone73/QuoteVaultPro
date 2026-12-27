@@ -765,6 +765,54 @@ test("unknown email outcome prevents duplicate notification and tenant-scoped fi
   expect((await request(app).get(`/api/proofing/versions/${version.id}/file`).set("x-unauthenticated", "1")).status).toBe(401);
 }, 120000);
 
+test("Order line heading changes invalidate proof once and acknowledge the resulting revision", async () => {
+  const f = await fixture();
+  const orderApp = express();
+  orderApp.use(express.json());
+  const pass: express.RequestHandler = (req, _res, next) => {
+    Object.assign(req, { user: { id: actor, role: "admin", accountType: "INTERNAL_USER" }, organizationId: org, orgRole: "admin" });
+    next();
+  };
+  const { registerOrderRoutes } = await import("../routes/orders.routes");
+  await registerOrderRoutes(orderApp, { isAuthenticated: pass, tenantContext: pass, isAdmin: pass, isAdminOrOwner: pass });
+  const path = `/api/order-line-items/${f.line.id}`;
+  const readLine = async () => (await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id, f.line.id)))[0];
+  const readProof = async (id: string) => (await db.select().from(schema.lineItemProofVersions).where(eq(schema.lineItemProofVersions.id, id)))[0];
+  const superseded = () => db.select().from(schema.orderAuditLog).where(and(
+    eq(schema.orderAuditLog.orderLineItemId, f.line.id), eq(schema.orderAuditLog.actionType, "proof_superseded"),
+  ));
+
+  await request(orderApp).patch(path).send({ customTitle: "Original heading" }).expect(200);
+  const draft = (await generate(f.line.id).expect(200)).body.data.proofVersion;
+  await request(orderApp).patch(path).send({ customTitle: "Original heading" }).expect(200);
+  expect((await readProof(draft.id)).status).toBe("draft");
+  expect(await superseded()).toHaveLength(0);
+
+  const rename = { customTitle: "Revised heading", expectedUpdatedAt: (await readLine()).updatedAt.toISOString() };
+  const saved = await request(orderApp).patch(path).send(rename).expect(200);
+  const row = await readLine();
+  expect(saved.body).toMatchObject({ specsJson: { customTitle: rename.customTitle }, updatedAt: row.updatedAt.toISOString() });
+  expect((await readProof(draft.id)).status).toBe("superseded");
+  expect(await superseded()).toMatchObject([{ metadata: { proofVersionId: draft.id, reason: "line_item_saved" } }]);
+  await request(orderApp).patch(path).send(rename).expect(409);
+  expect(await readLine()).toEqual(row);
+  expect(await superseded()).toHaveLength(1);
+
+  const approved = (await generate(f.line.id).expect(200)).body.data.proofVersion;
+  await db.transaction(tx => proofing.markProofVersionSent(tx, { organizationId: org, proofVersionId: approved.id, actorUserId: actor }));
+  await db.transaction(tx => proofing.recordProofResponse(tx, { organizationId: org, proofVersionId: approved.id, actorUserId: actor, decision: "approved" }));
+  const beforeClear = await readLine();
+  expect(beforeClear.approvedProofVersionId).toBe(approved.id);
+  const cleared = await request(orderApp).patch(path).send({ customTitle: "", expectedUpdatedAt: beforeClear.updatedAt.toISOString() }).expect(200);
+  const current = await readLine();
+  expect(current.specsJson).not.toHaveProperty("customTitle");
+  expect(current.approvedProofVersionId).toBeNull();
+  expect(cleared.body).toMatchObject({ updatedAt: current.updatedAt.toISOString(), workflowState: current.workflowState, approvedProofVersionId: null });
+  expect((await readProof(approved.id)).status).toBe("approved");
+  expect(await db.select().from(schema.lineItemProofApprovals).where(eq(schema.lineItemProofApprovals.proofVersionId, approved.id))).toHaveLength(1);
+  expect(await superseded()).toHaveLength(1);
+}, 120000);
+
 test("canonical source replacement preserves originals and proofs, excludes old source and rejects stale or cross-tenant revisions", async () => {
   const f = await fixture(), proof = await generate(f.line.id); expect(proof.status).toBe(200);
   await db.transaction(tx => proofing.markProofVersionSent(tx, { organizationId: org, proofVersionId: proof.body.data.proofVersion.id, actorUserId: actor }));
