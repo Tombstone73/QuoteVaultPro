@@ -1,13 +1,13 @@
 import { assertPhysicalProductionProofGate } from "./proofGateService";
+import { assertStandaloneProductionJob, CanonicalProductionOperationError } from "./productionJobGuards";
 import { completeActiveJob, findActiveJobForLineItem } from "./productionOwnership";
 import { assertProductionCredit } from "./orderCreditHoldService";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
-import { orderLineItems, productionJobs, productionRunMembers, productionRuns } from "@shared/schema";
+import { orderLineItems, productionJobs } from "@shared/schema";
 import { db } from "../db";
 import { appendEvent, getTimerStateForJob, toSeconds } from "../routes/production.shared";
 import { isTerminalProductionStatus } from "@shared/operationalState";
-import { ACTIVE_PRODUCTION_RUN_STATUSES } from "@shared/productionRunLifecycle";
 import { assertParentOrderInProductionForJob } from "./orderProductionGate";
 import { canonicalPrepressOperations } from "./canonicalPrepressOperations";
 import { executeReviewedProductionIntake, previewReviewedProductionIntake, scheduleOrderLineItemsForProduction, type ReviewedProductionIntakeInput, type ExecuteReviewedProductionIntakeInput } from "./productionScheduling";
@@ -16,11 +16,7 @@ import { hasOperationalEventScope, recordOperationalDependency, withOperationalE
 
 type ProductionTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-export class CanonicalProductionOperationError extends Error {
-  constructor(message: string, readonly statusCode = 409, readonly code = "PRODUCTION_OPERATION_BLOCKED") {
-    super(message);
-  }
-}
+export { CanonicalProductionOperationError } from "./productionJobGuards";
 
 /** Shared production operation family for UI and confirmed Assistant adapters. */
 export class CanonicalProductionOperations {
@@ -41,13 +37,7 @@ export class CanonicalProductionOperations {
     return withOperationalEventScope(() => db.transaction((tx) => this.startJobInTransaction(tx, input)), { origin: 'staff' });
   }
 
-  async assertStandaloneJob(tx: Pick<ProductionTransaction, 'select'>, organizationId: string, jobId: string) {
-    const [member] = await tx.select({ id: productionRunMembers.id }).from(productionRunMembers)
-      .innerJoin(productionRuns, eq(productionRuns.id, productionRunMembers.productionRunId))
-      .where(and(eq(productionRunMembers.organizationId, organizationId), eq(productionRunMembers.productionJobId, jobId),
-        inArray(productionRuns.status, [...ACTIVE_PRODUCTION_RUN_STATUSES]))).limit(1);
-    if (member) throw new CanonicalProductionOperationError("Use the Combined Run controls for this job.", 409, "PRODUCTION_ACTIVE_RUN");
-  }
+  assertStandaloneJob = assertStandaloneProductionJob;
 
   async stopJobTimer(input: { organizationId: string; actorUserId?: string | null; jobId: string }) {
     return db.transaction(tx => this.stopJobTimerInTransaction(tx, input));

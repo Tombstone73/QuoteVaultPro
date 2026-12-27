@@ -1,7 +1,6 @@
 import { useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { isColumnVisible, type ColumnDefinition, type ColumnSettings, type ColumnState } from "@/components/titan/ColumnConfig";
 import { useFittedTableColumns } from "./useFittedTableColumns";
-import { isManualColumnWidth } from "@/lib/tableColumnSizing";
 
 export function useColumnSettingsFit(
   table: RefObject<HTMLTableElement>,
@@ -46,16 +45,12 @@ export function useColumnSettingsFit(
     }));
   };
   const setAutoFit = (enabled: boolean) => {
-    fit.recalculate();
+    const updates = fit.prepareAutoFitChange(enabled, widths);
     setSettings(current => {
       const next: ColumnSettings = { ...current, _autoFit: enabled };
-      if (!enabled) {
-        for (const column of columns) {
-          if (!isManualColumnWidth(column) && !column.fixedWidth) {
-            next[column.id] = { ...current[column.id] as ColumnState, width: widths[column.id], widthMode: "fitted" };
-          }
-        }
-      }
+      updates.forEach((update, id) => {
+        next[id] = { ...current[id] as ColumnState, ...update };
+      });
       return next;
     });
   };

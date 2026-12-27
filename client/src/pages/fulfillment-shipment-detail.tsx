@@ -2,6 +2,10 @@ import { shipmentRateBlockerText, type ShipmentRateBlocker } from "@shared/shipm
 import type { UpsPurchaseRejection } from '@shared/upsPurchaseRejection';
 import { ShippingCarrierField } from '@/components/orders/ShippingCarrierField';
 import { allowsUpsShipping, normalizeShippingCarrier } from '@shared/shippingCarrier';
+import {
+  addressKey, allocationKey, getShipmentRateInputKey, invalidPackageNumber, parseNumber, toDateInput,
+  useShipmentDraftPersistence, type PackageFields, type ShipmentFormState,
+} from '@/hooks/useShipmentDraftPersistence';
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { UpsPayerFields, upsPayerDraft, upsPayerLabel } from "@/components/orders/UpsPayerFields";
 import { upsTransportationPayerInputSchema, type UpsPayerEvidence, type UpsPayerView, type UpsTransportationPayerInput } from "@shared/upsTransportationPayer";
@@ -37,7 +41,7 @@ import { ShippingDocumentPrintDialog } from "@/components/production/ShippingDoc
 import { toAttachmentViewerAttachments } from "@/lib/attachmentViewer";
 import { useNavigationGuard } from "@/contexts/NavigationGuardContext";
 import { fulfillmentReturnRoute } from "@/lib/fulfillmentWorkspaceMode";
-import { shippingPartyAddressLines, shippingPartyValidationErrors, shipmentShippingContextMismatches, shipmentShippingContextSchema, type ShipmentShippingContext, type ShippingParty } from "@shared/shippingDocuments";
+import { shippingPartyAddressLines, shippingPartyValidationErrors, shipmentShippingContextSchema, type ShipmentShippingContext, type ShippingParty } from "@shared/shippingDocuments";
 import { normalizeUpsAddress, upsAddressFormatIssues, upsCountryCode, US_STATE_OPTIONS } from "@shared/upsAddress";
 import { parseCustomerShippingChargeCents, upsCustomerChargeCents } from "@shared/upsCustomerCharge";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -119,27 +123,12 @@ export function matchRefreshedUpsOption(previous: UpsRateView, rates: UpsRateVie
   const exact = sameDelivery.filter(rate => rate.total === previous.total);
   return exact.length === 1 ? exact[0] : null;
 }
-const addressKey = (party: ShippingParty | null | undefined) => party ? JSON.stringify(normalizeUpsAddress(party)) : '';
 // PostgreSQL JSONB does not preserve object key order. Compare the canonical,
 // trimmed editable values rather than the transport representation.
 const shippingContextKey = (value: ShipmentShippingContext | null) => {
   const parsed = shipmentShippingContextSchema.safeParse(value);
   return JSON.stringify(parsed.success ? parsed.data : value);
 };
-
-interface ShipmentFormState {
-  carrier: string;
-  serviceLevel: string;
-  trackingNumber: string;
-  shipDate: string;
-  boxCount: string;
-  weight: string;
-  length: string;
-  width: string;
-  height: string;
-  packageNotes: string;
-  internalNotes: string;
-}
 
 const defaultForm: ShipmentFormState = {
   carrier: "",
@@ -162,13 +151,6 @@ function statusPill(status: string): string {
   return "bg-primary/20 text-primary border border-primary/30";
 }
 
-function toDateInput(value: string | null | undefined): string {
-  if (!value) return "";
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return "";
-  return parsed.toISOString().slice(0, 10);
-}
-
 function formatUpsDeliveryTime(value: string): string {
   if (!/^\d{4}(?:\d{2})?$/.test(value)) return value;
   const hours = Number(value.slice(0, 2)); const minutes = Number(value.slice(2, 4));
@@ -176,19 +158,6 @@ function formatUpsDeliveryTime(value: string): string {
   return `${hours % 12 || 12}:${String(minutes).padStart(2, '0')} ${hours >= 12 ? 'PM' : 'AM'}`;
 }
 
-function parseNumber(value: string | number): number | null {
-  if (!String(value).trim()) return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
-}
-
-function invalidPackageNumber(value: string | number): boolean {
-  const text = String(value).trim();
-  return text !== '' && (!/^(?:\d+|\d*\.\d{1,2})$/.test(text) || !Number.isFinite(Number(text)));
-}
-
-type PackageFields = { weight: string | number; length: string | number; width: string | number; height: string | number; notes: string };
-type DraftPatch = Parameters<ReturnType<typeof useUpdateShipmentMutation>['mutateAsync']>[0];
 type UpsPurchaseBlocker = { key: string; text: string; action?: { label: string; run: () => void } };
 
 const upsMeasurements = ['weight', 'length', 'width', 'height'] as const;
@@ -205,26 +174,6 @@ function readUpsPackages(
     const invalid = upsMeasurements.filter(key => invalidPackageNumber(fields[key]) || Number(fields[key]) <= 0);
     return [{ ordinal: pkg.ordinal, invalid, body: { id: pkg.id, packagingType: types[pkg.id] ?? '02',
       weightLbs: Number(fields.weight), lengthIn: Number(fields.length), widthIn: Number(fields.width), heightIn: Number(fields.height) } }];
-  });
-}
-
-const allocationKey = (items: ShipmentDetail['items'] | NonNullable<DraftPatch['shipmentItems']>) =>
-  JSON.stringify(items.filter(item => item.quantity > 0)
-    .map(item => [item.orderId, item.orderLineItemId, item.packageId || null, item.quantity]).sort());
-
-function draftReadbackMatches(saved: ShipmentDetail, patch: DraftPatch): boolean {
-  if (saved.status !== 'DRAFT' || saved.carrier !== patch.carrier || saved.serviceLevel !== patch.serviceLevel ||
-    saved.trackingNumber !== patch.trackingNumber || toDateInput(saved.shipDate) !== (patch.shipDate ?? '') ||
-    saved.internalNotes !== patch.internalNotes) return false;
-  if (patch.shippingContext && shipmentShippingContextMismatches(patch.shippingContext, saved.shippingContext ?? null).length) return false;
-  return (patch.packages ?? []).every(expected => {
-    const actual = saved.packages.find(pkg => pkg.id === expected.id);
-    return actual && parseNumber(actual.weightLbs ?? '') === expected.weightLbs &&
-      (actual.upsPackagingType ?? '02') === (expected.upsPackagingType ?? '02') &&
-      parseNumber(actual.dimLengthIn ?? '') === expected.dims?.length &&
-      parseNumber(actual.dimWidthIn ?? '') === expected.dims?.width &&
-      parseNumber(actual.dimHeightIn ?? '') === expected.dims?.height &&
-      (actual.notes ?? null) === (expected.notes ?? null);
   });
 }
 
@@ -288,7 +237,7 @@ function ShipmentEditor({
   const [readyRetryByLineId, setReadyRetryByLineId] = useState<Record<string, boolean>>({});
   const [readyReviewRequired, setReadyReviewRequired] = useState<Record<string, boolean>>({});
   const [packageByLineItemId, setPackageByLineItemId] = useState<Record<string, string>>({});
-  const [packageFieldsById, setPackageFieldsById] = useState<Record<string, { weight: string | number; length: string | number; width: string | number; height: string | number; notes: string }>>({});
+  const [packageFieldsById, setPackageFieldsById] = useState<Record<string, PackageFields>>({});
   const [ordersById, setOrdersById] = useState<Record<string, OrderDetailLite>>({});
   const [fulfillmentByOrderId, setFulfillmentByOrderId] = useState<Record<string, FulfillmentDetail>>({});
   const [loadingOrders, setLoadingOrders] = useState(false);
@@ -380,15 +329,6 @@ function ShipmentEditor({
   const [artworkViewer, setArtworkViewer] = useState<{ attachments: AttachmentData[]; initialIndex: number } | null>(null);
   const hydratedShipmentId = useRef<string | null>(null);
   const defaultedShipDateId = useRef<string | null>(null);
-  const [draftSaveState, setDraftSaveState] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
-  const [initializingAllocations, setInitializingAllocations] = useState(false);
-  const [draftSaveError, setDraftSaveError] = useState<string | null>(null);
-  const saveInFlight = useRef<Promise<void> | null>(null);
-  const savedDraftKey = useRef<string | null>(null);
-  const savedEditableDraftKey = useRef<string | null>(null);
-  const failedDraftKey = useRef<string | null>(null);
-  const savedShipmentRevision = useRef<string | null>(null);
-  const draftMutation = useRef<{ key: string; id: string } | null>(null);
   const mounted = useRef(true);
   const dispatchInFlight = useRef(false);
   const [dispatchPending, setDispatchPending] = useState(false);
@@ -485,7 +425,7 @@ function ShipmentEditor({
   const repackAvailability = useShipmentRepackAvailability(shipmentId, canReviewRepack);
   const acceptCarrierReadback = (saved: ShipmentDetail | undefined) => {
     if (!mounted.current || !saved || saved.id !== shipmentId) return;
-    savedShipmentRevision.current = new Date(saved.updatedAt).toISOString();
+    rememberSavedRevision(new Date(saved.updatedAt).toISOString());
     setForm(previous => ({ ...previous, carrier: saved.carrier ?? '',
       serviceLevel: saved.serviceLevel ?? '', trackingNumber: saved.trackingNumber ?? '' }));
   };
@@ -545,23 +485,17 @@ function ShipmentEditor({
         previous.canInitializeAllocations === true && previous.items.length === 0 && previous.packages.length === 1 &&
         shipment.canInitializeAllocations !== true && shipment.packages.length === 1 && shipment.packages[0].id === existingBoxId &&
         shipment.items.length > 0 && shipment.items.every(item => item.quantity > 0 && item.packageId === existingBoxId);
-      if (initializedRemotely && !saveInFlight.current && !addingPackage && !updateShipment.isPending &&
+      if (initializedRemotely && !hasPendingDraftSave() && !addingPackage && !updateShipment.isPending &&
         Object.keys(allocationInputByLineItemId).length === 0 && Object.keys(packageByLineItemId).length === 0 &&
         newSplitRows.length === 0 && Object.keys(splitQuantityInputs).length === 0 && Object.keys(splitPackagesById).length === 0) {
         applySavedAllocations(shipment.items);
         // Keep the original revision if other editable fields still differ from this read.
-        if (!latestDraft.current.hasNonAllocationChanges) savedShipmentRevision.current = new Date(shipment.updatedAt).toISOString();
+        if (!getDraft().hasNonAllocationChanges) rememberSavedRevision(new Date(shipment.updatedAt).toISOString());
       }
       return;
     }
     hydratedShipmentId.current = shipment.id;
-    savedDraftKey.current = null;
-    savedEditableDraftKey.current = null;
-    failedDraftKey.current = null;
-    savedShipmentRevision.current = new Date(shipment.updatedAt).toISOString();
-    draftMutation.current = null;
-    setDraftSaveState('idle');
-    setDraftSaveError(null);
+    resetDraftPersistence(new Date(shipment.updatedAt).toISOString());
     setShippingContext(shipment.shippingContext ?? null);
     customSenderDraft.current = shipment.shippingContext?.blindSenderSource === "ordering_customer" ? null : shipment.shippingContext?.blindSender ?? null;
     setEditingDestination(false);
@@ -860,23 +794,19 @@ function ShipmentEditor({
   const draftState = { draftKey, form, shippingContext, packageFieldsById, upsPackageTypes, draftShipmentItems,
     shipment, hasUnsavedChanges, hasNonAllocationChanges, hasAllocationChanges, initializeAllocations,
     loadingOrders, validationErrors, fulfillmentByOrderId };
-  const latestDraft = useRef(draftState);
-  latestDraft.current = draftState;
-  useEffect(() => {
-    if (failedDraftKey.current !== draftKey) {
-      setDraftSaveError(null);
-      setDraftSaveState(state => state === 'failed' ? 'idle' : state);
-    }
-  }, [draftKey]);
+  const { flushDraft, retryDraftSave, draftSaveState, draftSaveError, reportDraftSaveError, initializingAllocations,
+    editableFieldsSaved, getDraft, getSavedRevision, rememberSavedRevision, hasPendingDraftSave, resetDraftPersistence } = useShipmentDraftPersistence(draftState, {
+    shipmentId, mounted, upsDraftLocked, addingPackage,
+    save: updateShipment.mutateAsync, refetch: shipmentQuery.refetch,
+    applySavedAllocations, setShippingContext, setLastError,
+    onAcknowledged: response => {
+      setLastResponse(response);
+      return onMutationComplete?.();
+    },
+  });
   const documentActionsDisabled = trackingDirty || trackingBusy || !!hasUnsavedChanges || validationErrors.size > 0 || draftSaveState === 'saving' || draftSaveState === 'failed' || loadingOrders || updateShipment.isPending;
   const upsPayerKey = JSON.stringify(upsPayer);
-  const upsRateKey = JSON.stringify({ shipmentId: shipment?.id, carrier: selectedCarrier, carrierSelectionRequired,
-    destination: addressKey(shippingContext?.destination),
-    sender: shippingContext?.blindShipping ? addressKey(shippingContext.blindSender) : null,
-    packages: shipment?.packages.map((pkg, index) => [pkg.id, pkg.manualTrackingNumber ?? null, upsPackageTypes[pkg.id] ?? pkg.upsPackagingType,
-      ...(index === 0 ? [form.weight, form.length, form.width, form.height]
-        : [packageFieldsById[pkg.id]?.weight, packageFieldsById[pkg.id]?.length,
-          packageFieldsById[pkg.id]?.width, packageFieldsById[pkg.id]?.height])]), shipDate: form.shipDate });
+  const upsRateKey = getShipmentRateInputKey(draftState, selectedCarrier, carrierSelectionRequired);
   const quoteExpired = Boolean(upsQuoteExpiresAt && Date.parse(upsQuoteExpiresAt) <= quoteClock);
   useEffect(() => {
     if (upsRateKeyRef.current === upsRateKey && upsPayerKeyRef.current === upsPayerKey) return;
@@ -938,7 +868,7 @@ function ShipmentEditor({
         setUpsRateError('Could not save the current draft. Correct the issue or retry saving before requesting rates.');
         return null;
       }
-      const current = latestDraft.current;
+      const current = getDraft();
       if (!mounted.current || current.shipment?.id !== ratedShipmentId || !allowsUpsShipping(current.form.carrier)) return null;
       requestedEpoch = upsRateEpoch.current;
       const packages = readUpsPackages(current.shipment.packages, current.form, current.packageFieldsById, current.upsPackageTypes);
@@ -948,7 +878,7 @@ function ShipmentEditor({
       }
       const result = await apiCall<UpsQuoteResponse>(`/api/fulfillment/shipments/${ratedShipmentId}/ups-rates`,
         { method: 'POST', body: JSON.stringify({ packages: packages.map(pkg => pkg.body) }) });
-      if (mounted.current && latestDraft.current.shipment?.id === ratedShipmentId && requestedEpoch === upsRateEpoch.current) {
+      if (mounted.current && getDraft().shipment?.id === ratedShipmentId && requestedEpoch === upsRateEpoch.current) {
         upsRatePresented.current = true; setUpsRatesStale(false); setUpsRates(result.rates); setUpsQuoteId(result.quoteId);
         setUpsPurchaseError(null);
         setUpsQuoteExpiresAt(result.expiresAt); setQuoteClock(Date.now()); setUpsEnvironment(result.environment);
@@ -967,7 +897,7 @@ function ShipmentEditor({
         return result;
       }
     } catch (error) {
-      if (mounted.current && latestDraft.current.shipment?.id === ratedShipmentId && requestedEpoch === upsRateEpoch.current) {
+      if (mounted.current && getDraft().shipment?.id === ratedShipmentId && requestedEpoch === upsRateEpoch.current) {
         const failure = toFulfillmentError(error);
         const reference = failure.payload && typeof failure.payload === 'object' && 'requestReference' in failure.payload
           ? String(failure.payload.requestReference) : null;
@@ -1105,10 +1035,10 @@ function ShipmentEditor({
     setPayerError(null);
     try {
       if (!await flushDraft()) throw new Error('Save the current shipment draft before changing the UPS payer.');
-      if (!mounted.current || latestDraft.current.shipment?.id !== shipmentId) return;
+      if (!mounted.current || getDraft().shipment?.id !== shipmentId) return;
       const next = await apiCall<UpsPayerView>(upsPayerPath, { method: 'PATCH', body: JSON.stringify(parsed.data) });
       await queryClient.cancelQueries({ queryKey: upsPayerQueryKey, exact: true });
-      const isCurrentDraft = () => mounted.current && latestDraft.current.shipment?.id === shipmentId;
+      const isCurrentDraft = () => mounted.current && getDraft().shipment?.id === shipmentId;
       if (isCurrentDraft()) upsPayerKeyRef.current = JSON.stringify(next);
       queryClient.setQueryData(upsPayerQueryKey, next);
       if (!isCurrentDraft()) return;
@@ -1126,7 +1056,7 @@ function ShipmentEditor({
       const refreshed = await shipmentQuery.refetch();
       if (!isCurrentDraft()) return;
       if (refreshed.data && !refreshed.isError) {
-        savedShipmentRevision.current = new Date(refreshed.data.updatedAt).toISOString();
+        rememberSavedRevision(new Date(refreshed.data.updatedAt).toISOString());
         if (refreshRates) await requestUpsRates(next);
       } else if (refreshRates) {
         setUpsRateError('UPS payer saved. Reload the shipment before getting rates.');
@@ -1159,12 +1089,12 @@ function ShipmentEditor({
     try {
       const saved = await flushDraft(true);
       if (!saved) {
-        setUpsPurchaseError(latestDraft.current.validationErrors.size
+        setUpsPurchaseError(getDraft().validationErrors.size
           ? 'Shipment quantities exceed the ready, unreserved amount. Correct the allocations before buying a UPS label; no purchase request was sent.'
           : draftSaveError ?? 'The latest draft details could not be verified as saved. Review the save status and retry; no purchase request was sent.');
         return;
       }
-      if (!mounted.current || latestDraft.current.shipment?.id !== shipmentId || !allowsUpsShipping(latestDraft.current.form.carrier)) return;
+      if (!mounted.current || getDraft().shipment?.id !== shipmentId || !allowsUpsShipping(getDraft().form.carrier)) return;
       let purchaseQuoteId = upsQuoteId;
       let purchaseOptionId = selectedUpsOptionId;
       if (!upsQuoteExpiresAt || Date.parse(upsQuoteExpiresAt) <= Date.now() + 5_000) {
@@ -1199,7 +1129,7 @@ function ShipmentEditor({
         purchaseQuoteId = refreshed.quoteId;
         purchaseOptionId = next.optionId;
       }
-      if (!mounted.current || latestDraft.current.shipment?.id !== shipmentId) return;
+      if (!mounted.current || getDraft().shipment?.id !== shipmentId) return;
       setUpsActionPending(true); setUpsActionError(null); setUpsActionMessage(null);
       try {
         const purchased = await apiCall<{ environment: 'test' | 'live'; carrierCostCents: number; transportationPayer?: UpsPayerEvidence;
@@ -1360,120 +1290,6 @@ function ShipmentEditor({
     missingDestination.length > 0 || missingBlindSender.length > 0 ||
     markShipped.isPending || dispatchPending || addingPackage;
 
-  const flushDraft = async (requireAllocations = false): Promise<boolean> => {
-    if (!mounted.current || initializingAllocations) return false;
-    if (upsDraftLocked) return !latestDraft.current.hasUnsavedChanges && (!requireAllocations || latestDraft.current.validationErrors.size === 0);
-    if (saveInFlight.current) {
-      try { await saveInFlight.current; } catch { return false; }
-      if (latestDraft.current.draftKey === savedDraftKey.current) return !requireAllocations || latestDraft.current.validationErrors.size === 0;
-      return flushDraft(requireAllocations);
-    }
-    const snapshot = latestDraft.current;
-    const currentShipment = snapshot.shipment;
-    if (!shipmentId || !currentShipment || currentShipment.status !== 'DRAFT') return false;
-    if (normalizeShippingCarrier(snapshot.form.carrier) === "Other" && snapshot.form.carrier !== currentShipment.carrier) return false;
-    const allocationsReady = !snapshot.loadingOrders &&
-      currentShipment.orders.every(order => Boolean(snapshot.fulfillmentByOrderId[order.orderId])) &&
-      snapshot.validationErrors.size === 0;
-    if (!snapshot.initializeAllocations) {
-      if (snapshot.draftKey === savedDraftKey.current) return !requireAllocations || allocationsReady;
-      if (snapshot.draftKey === savedEditableDraftKey.current) return !requireAllocations;
-    }
-    if (failedDraftKey.current === snapshot.draftKey) return false;
-    if (!snapshot.hasUnsavedChanges) {
-      if (allocationsReady) savedDraftKey.current = snapshot.draftKey;
-      else savedEditableDraftKey.current = snapshot.draftKey;
-      return !requireAllocations || allocationsReady;
-    }
-    const packageValues: PackageFields[] = currentShipment.packages.map((pkg, index) => index === 0
-      ? { weight: snapshot.form.weight, length: snapshot.form.length, width: snapshot.form.width, height: snapshot.form.height, notes: snapshot.form.packageNotes }
-      : snapshot.packageFieldsById[pkg.id] ?? { weight: pkg.weightLbs ?? '', length: pkg.dimLengthIn ?? '', width: pkg.dimWidthIn ?? '', height: pkg.dimHeightIn ?? '', notes: pkg.notes ?? '' });
-    if (packageValues.some(fields => [fields.weight, fields.length, fields.width, fields.height].some(invalidPackageNumber))) {
-      setDraftSaveState('idle'); setDraftSaveError('Correct the package measurements before saving.');
-      failedDraftKey.current = snapshot.draftKey;
-      return false;
-    }
-    if (!allocationsReady && !snapshot.hasNonAllocationChanges) {
-      savedEditableDraftKey.current = snapshot.draftKey;
-      setDraftSaveState('saved');
-      return !requireAllocations;
-    }
-    const initialize = allocationsReady && snapshot.initializeAllocations;
-    const shipmentItems = allocationsReady && snapshot.hasAllocationChanges
-      ? snapshot.draftShipmentItems.filter(item => item.quantity > 0) : undefined;
-    const mutationId = draftMutation.current?.key === snapshot.draftKey
-      ? draftMutation.current.id : crypto.randomUUID();
-    draftMutation.current = { key: snapshot.draftKey, id: mutationId };
-    const payload: DraftPatch = {
-      expectedUpdatedAt: savedShipmentRevision.current ?? new Date(currentShipment.updatedAt).toISOString(),
-      clientRequestId: mutationId,
-      carrier: normalizeShippingCarrier(snapshot.form.carrier), serviceLevel: snapshot.form.serviceLevel || null,
-      trackingNumber: snapshot.form.trackingNumber || null, shipDate: snapshot.form.shipDate || null,
-      internalNotes: snapshot.form.internalNotes || null,
-      ...(snapshot.shippingContext ? { shippingContext: snapshot.shippingContext } : {}),
-      ...(initialize ? { initializeAllocations: true as const } : {}),
-      packages: currentShipment.packages.map((pkg, index) => ({ id: pkg.id, upsPackagingType: snapshot.upsPackageTypes[pkg.id] ?? '02',
-        weightLbs: parseNumber(packageValues[index].weight),
-        dims: { length: parseNumber(packageValues[index].length), width: parseNumber(packageValues[index].width), height: parseNumber(packageValues[index].height) },
-        notes: packageValues[index].notes || null })),
-      ...(shipmentItems ? { shipmentItems } : {}),
-    };
-    const task = (async () => {
-      if (initialize) setInitializingAllocations(true);
-      setDraftSaveState('saving'); setDraftSaveError(null); setLastError(null);
-      const response = await updateShipment.mutateAsync(payload);
-      if (!mounted.current) return;
-      const refreshed = await shipmentQuery.refetch();
-      if (!mounted.current) return;
-      const expectedItems = initialize ? response.items : shipmentItems ?? currentShipment.items;
-      if (!refreshed.data || refreshed.isError || !draftReadbackMatches(refreshed.data, payload) ||
-        (initialize && !expectedItems.length) || allocationKey(expectedItems) !== allocationKey(refreshed.data.items))
-        throw new Error('Could not verify the saved shipment draft. Your edits remain available for retry.');
-      savedShipmentRevision.current = new Date(refreshed.data.updatedAt).toISOString();
-      if (initialize || (shipmentItems && latestDraft.current.draftKey === snapshot.draftKey)) {
-        applySavedAllocations(refreshed.data.items);
-      }
-      if (allocationsReady) savedDraftKey.current = snapshot.draftKey;
-      else savedEditableDraftKey.current = snapshot.draftKey;
-      failedDraftKey.current = null;
-      if (latestDraft.current.shippingContext === snapshot.shippingContext && snapshot.shippingContext === null)
-        setShippingContext(refreshed.data.shippingContext ?? null);
-      setDraftSaveState(latestDraft.current.draftKey === snapshot.draftKey ? 'saved' : 'idle');
-      setLastResponse(response);
-      await onMutationComplete?.();
-    })();
-    saveInFlight.current = task;
-    try { await task; }
-    catch (error) {
-      if (!mounted.current) return false;
-      const parsed = toFulfillmentError(error);
-      failedDraftKey.current = snapshot.draftKey;
-      setDraftSaveError(parsed.message); setDraftSaveState('failed');
-      setLastError({ code: parsed.code, message: parsed.message });
-      return false;
-    } finally {
-      if (saveInFlight.current === task) saveInFlight.current = null;
-      if (initialize && mounted.current) setInitializingAllocations(false);
-    }
-    if (!mounted.current) return false;
-    // Render the committed allocations before evaluating another autosave.
-    if (initialize) return latestDraft.current.draftKey === snapshot.draftKey;
-    return latestDraft.current.draftKey === snapshot.draftKey ? (!requireAllocations || allocationsReady) : flushDraft(requireAllocations);
-  };
-
-  useEffect(() => {
-    if (!shipment || shipment.status !== 'DRAFT' || upsDraftLocked || addingPackage || initializingAllocations) return;
-    if (!hasUnsavedChanges) {
-      if (!saveInFlight.current && failedDraftKey.current !== draftKey && validationErrors.size === 0) savedDraftKey.current = draftKey;
-      return;
-    }
-    if (failedDraftKey.current === draftKey || (!initializeAllocations && savedEditableDraftKey.current === draftKey) || saveInFlight.current) return;
-    const timer = window.setTimeout(() => { void flushDraft(); }, 500);
-    return () => window.clearTimeout(timer);
-  }, [draftKey, hasUnsavedChanges, initializeAllocations, loadingOrders, shipment?.id, shipment?.status, fulfillmentByOrderId, upsDraftLocked, addingPackage, initializingAllocations]);
-
-  const retryDraftSave = () => { failedDraftKey.current = null; void flushDraft(); };
-
   const savePackageTracking = async (edits: TrackingEdit[]) => {
     if (!shipmentId) return;
     setTrackingBusy(true);
@@ -1500,7 +1316,7 @@ function ShipmentEditor({
         const box = current.packages.find(pkg => pkg.id === entry.packageId);
         return !box || (box.manualTrackingCarrier ?? null) !== entry.carrier || (box.manualTrackingNumber ?? null) !== entry.trackingNumber;
       })) throw new Error('Saved tracking could not be verified. Retry the same save.');
-      savedShipmentRevision.current = new Date(current.updatedAt).toISOString();
+      rememberSavedRevision(new Date(current.updatedAt).toISOString());
       trackingSaveRequest.current = null;
     } catch (error) {
       const parsed = toFulfillmentError(error);
@@ -1515,12 +1331,12 @@ function ShipmentEditor({
     setAddingPackage(true);
     try {
       if (!await flushDraft(true)) {
-        setDraftSaveError('Save the current draft quantities before adding a box. Your inputs are preserved.');
+        reportDraftSaveError('Save the current draft quantities before adding a box. Your inputs are preserved.');
         return;
       }
-      const source = duplicateFromId ? latestDraft.current.shipment?.packages.find(pkg => pkg.id === duplicateFromId) : null;
+      const source = duplicateFromId ? getDraft().shipment?.packages.find(pkg => pkg.id === duplicateFromId) : null;
       if (duplicateFromId && !source) throw new Error('Source box changed. Reload and try again.');
-      const expectedUpdatedAt = savedShipmentRevision.current ?? new Date(shipment.updatedAt).toISOString();
+      const expectedUpdatedAt = getSavedRevision() ?? new Date(shipment.updatedAt).toISOString();
       const created = await createPackage.mutateAsync({
         expectedUpdatedAt, allocateReady: !duplicateFromId,
         ...(source ? {
@@ -1540,7 +1356,7 @@ function ShipmentEditor({
         height: created.dimHeightIn ?? '', notes: created.notes ?? '',
       } }));
       setUpsPackageTypes(previous => ({ ...previous, [created.id]: created.upsPackagingType ?? '02' }));
-      savedShipmentRevision.current = created.shipmentUpdatedAt;
+      rememberSavedRevision(created.shipmentUpdatedAt);
       applySavedAllocations(refreshed.data.items);
       await onMutationComplete?.();
       toast({ title: duplicateFromId ? 'Box duplicated' : 'Box added', description: created.packageReference });
@@ -1555,8 +1371,8 @@ function ShipmentEditor({
 
   const handleRemovePackage = async (packageId: string) => {
     if (!shipmentId || !shipment || !isDraft || upsDraftLocked) return;
-    if (latestDraft.current.draftShipmentItems.some(item => item.packageId === packageId && item.quantity > 0)) {
-      setDraftSaveError('Move or remove this box’s quantities before removing the box.'); return;
+    if (getDraft().draftShipmentItems.some(item => item.packageId === packageId && item.quantity > 0)) {
+      reportDraftSaveError('Move or remove this box’s quantities before removing the box.'); return;
     }
     if (!await flushDraft()) return;
     try {
@@ -1564,7 +1380,7 @@ function ShipmentEditor({
       const refreshed = await shipmentQuery.refetch();
       if (!refreshed.data || refreshed.data.packages.some(pkg => pkg.id === packageId))
         throw new Error('Could not verify that the box was removed. Reload before continuing.');
-      savedShipmentRevision.current = new Date(refreshed.data.updatedAt).toISOString();
+      rememberSavedRevision(new Date(refreshed.data.updatedAt).toISOString());
       setPackageFieldsById(previous => { const next = { ...previous }; delete next[packageId]; return next; });
       setUpsPackageTypes(previous => { const next = { ...previous }; delete next[packageId]; return next; });
       if (shipment.packages[0]?.id === packageId) {
@@ -1574,7 +1390,7 @@ function ShipmentEditor({
       }
       await onMutationComplete?.();
       toast({ title: 'Box removed' });
-    } catch (error) { setDraftSaveError(toFulfillmentError(error).message); }
+    } catch (error) { reportDraftSaveError(toFulfillmentError(error).message); }
   };
 
   const handleAddSplit = async (orderLineItemId: string) => {
@@ -1583,7 +1399,7 @@ function ShipmentEditor({
     const refreshed = await shipmentQuery.refetch();
     const allocations = refreshed.data?.items.filter(item => item.orderLineItemId === orderLineItemId) ?? [];
     if (!allocations.length) {
-      setDraftSaveError('Enter a quantity for this line and let it save before splitting it between boxes.'); return;
+      reportDraftSaveError('Enter a quantity for this line and let it save before splitting it between boxes.'); return;
     }
     const used = new Set([...allocations.map(item => item.packageId),
       ...newSplitRows.filter(row => row.orderLineItemId === orderLineItemId).map(row => row.packageId)]);
@@ -1775,9 +1591,9 @@ function ShipmentEditor({
     try {
       if (!await flushDraft()) throw new Error('Save the destination draft before verifying it. Your entries are preserved.');
       const result = await apiCall<UpsAddressVerification>(`/api/fulfillment/shipments/${shipmentId}/ups-verify-address`, { method: 'POST' });
-      if (addressKey(latestDraft.current.shippingContext?.destination) === key) setDestinationVerification({ key, result });
+      if (addressKey(getDraft().shippingContext?.destination) === key) setDestinationVerification({ key, result });
     } catch (error) {
-      if (addressKey(latestDraft.current.shippingContext?.destination) === key)
+      if (addressKey(getDraft().shippingContext?.destination) === key)
         setDestinationVerification({ key, result: { status: 'unavailable', message: toFulfillmentError(error).message,
           normalized: normalizeUpsAddress(shippingContext.destination), candidates: [] } });
     } finally { setVerifyingDestination(false); }
@@ -1950,12 +1766,12 @@ function ShipmentEditor({
                     setShippingContext(context => context && ({ ...context, source: 'staff', destination: { ...context.destination, [key]: value } }))} />
                   <SaveCustomerShippingAddress key={shipment.id} shipmentId={shipment.id} blindShipping={shippingContext.blindShipping} destination={shippingContext.destination}
                     prepareShipment={async()=>{
-                      const destination = latestDraft.current.shippingContext?.destination;
+                      const destination = getDraft().shippingContext?.destination;
                       const reviewed = JSON.stringify(destination);
-                      if (!destination || !await flushDraft() || reviewed !== JSON.stringify(latestDraft.current.shippingContext?.destination)) {
+                      if (!destination || !await flushDraft() || reviewed !== JSON.stringify(getDraft().shippingContext?.destination)) {
                         throw new Error('The shipment address was not confirmed saved, or changed during saving. Review your retained entries and retry.');
                       }
-                      const updatedAt = savedShipmentRevision.current ?? latestDraft.current.shipment?.updatedAt;
+                      const updatedAt = getSavedRevision() ?? getDraft().shipment?.updatedAt;
                       if (!updatedAt) throw new Error('Saved shipment revision is unavailable. Reload before updating the customer profile.');
                       return {updatedAt:new Date(updatedAt).toISOString(),destination};
                     }} />
@@ -2575,7 +2391,7 @@ function ShipmentEditor({
             </div>
 
             {isDraft && <div className="flex flex-col gap-3">
-              <div role="status" className="text-xs text-muted-foreground">{draftSaveState === 'saving' ? 'Saving draft…' : draftSaveState === 'failed' ? 'Save failed' : validationErrors.size > 0 && savedEditableDraftKey.current === draftKey ? 'Package and address details saved; correct the highlighted allocation before shipping.' : hasUnsavedChanges ? 'Unsaved changes' : draftSaveState === 'saved' ? 'Saved' : 'Draft saved'}{draftSaveError && <span className="block text-destructive">{draftSaveError}</span>}{draftSaveState === 'failed' && !['DRAFT_STALE', 'DRAFT_REQUEST_ID_REUSED'].includes(lastError?.code ?? '') && <button type="button" className="mt-1 font-semibold underline" onClick={retryDraftSave}>Retry save</button>}</div>
+              <div role="status" className="text-xs text-muted-foreground">{draftSaveState === 'saving' ? 'Saving draft…' : draftSaveState === 'failed' ? 'Save failed' : validationErrors.size > 0 && editableFieldsSaved ? 'Package and address details saved; correct the highlighted allocation before shipping.' : hasUnsavedChanges ? 'Unsaved changes' : draftSaveState === 'saved' ? 'Saved' : 'Draft saved'}{draftSaveError && <span className="block text-destructive">{draftSaveError}</span>}{draftSaveState === 'failed' && !['DRAFT_STALE', 'DRAFT_REQUEST_ID_REUSED'].includes(lastError?.code ?? '') && <button type="button" className="mt-1 font-semibold underline" onClick={retryDraftSave}>Retry save</button>}</div>
               {(markShippedDisabled && (!autoConfirmLabel || needsShipmentConfirmation || !upsCarrierPermitted)) &&
                 <p className="text-sm text-muted-foreground" role="status">{trackingDirty ? "Save or discard manual tracking edits before finishing."
                   : validationErrors.size > 0 ? "Correct the highlighted quantities before finishing."

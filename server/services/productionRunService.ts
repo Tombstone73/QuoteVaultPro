@@ -1,5 +1,5 @@
 import { withOperationalEventScope } from './operationalDependencyEvents';
-import { markOrderReadyForFulfillmentIfProductionComplete } from "../routes/productionJobs.routes";
+import { markOrderReadyForFulfillmentIfProductionComplete } from "./productionJobCompletion";
 import { assertPhysicalProductionProofGate } from "./proofGateService";
 import { lockWorkflowLines } from "./workflowMutationLock";
 import { assertProductionCredit } from "./orderCreditHoldService";

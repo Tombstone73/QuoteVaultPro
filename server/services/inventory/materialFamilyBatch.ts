@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { insertMaterialSchema } from '@shared/schema';
 import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
-import { defineStaffProtected, StaffOperationError, type StaffOperationRegistry, type StaffOperationTransaction } from '../../operations';
+import { defineStaffProtected, StaffOperationError, type StaffOperationRegistry } from '../../operations';
 import { fingerprint } from '../../operations/readEvidence';
 import { familyVariantReceipt } from '../../operations/staffBatchReceipt';
 import { MaterialFamilyAssignmentError } from '../materialFamilyAssignment.service';
-import { MaterialMutationError } from '../materialMutation.service';
+import { MaterialMutationError, materialMutationService } from '../materialMutation.service';
 import { normalizeMaterialPurchaseUnits } from './materialPurchaseUnits';
 
 export const materialCreateDocument = boundedStaffDocument(insertMaterialSchema.innerType().extend({
@@ -18,7 +18,7 @@ export const dimensionFields = {key, displayName:z.string().trim().min(1).max(10
 export const familyForm = z.object({...familyFields,dimensions:z.array(z.object(dimensionFields).strict()).max(8).default([])}).strict();
 const batch = familyForm.extend({variants:z.array(z.object({material:materialCreateDocument,values:z.array(z.object({dimensionKey:key,value:z.string().trim().min(1).max(255)}).strict()).max(8).default([])}).strict()).min(1).max(25)}).strict();
 
-export function familyBatchOperation(registry:StaffOperationRegistry, previewMaterial:(org:string,material:z.output<typeof materialCreateDocument>,tx:StaffOperationTransaction|undefined,variant:true)=>Promise<unknown>) {
+export function familyBatchOperation(registry: StaffOperationRegistry) {
   return defineStaffProtected({id:'materialFamilies.createWithVariants',version:'1',input:batch,
     description:'Create a material family and its initial inventory variants in order. Stop at the first rejected variant and report the completed prefix.',
     transports:[{method:'POST',path:'/api/material-families'}],choices:()=>({choiceReads:['materials.lookup']}),available:a=>a.organizationRole==='owner'||a.organizationRole==='admin',authorize:()=>{},
@@ -26,7 +26,7 @@ export function familyBatchOperation(registry:StaffOperationRegistry, previewMat
     async preview(a,{variants,...family},tx) {
       const familyReview=await registry.preview('materialFamilies.create',a,family,tx);
       const rows=[];
-      for(const v of variants) rows.push({material:await previewMaterial(a.organizationId,v.material,tx,true),values:v.values});
+      for(const v of variants) rows.push({material:await materialMutationService.previewCreate(a.organizationId,v.material,tx,true),values:v.values});
       const details={family:familyReview.preview.details,variants:rows};
       return {revision:fingerprint(details),summary:`Create ${family.name} and attempt ${variants.length} inventory variants in the reviewed order.`,details};
     },

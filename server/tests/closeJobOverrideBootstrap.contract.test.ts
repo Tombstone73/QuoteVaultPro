@@ -7,12 +7,13 @@ const read = (file: string) => fs.readFileSync(path.join(process.cwd(), file), "
 test("confirmed Close Job Override bootstraps a never-started owner inside canonical production completion", () => {
   const route = read("server/routes/orders.routes.ts");
   const completion = read("server/routes/productionJobs.routes.ts");
+  const boundary = read("server/services/orderProductionOverrideBoundary.ts");
 
   expect(route).toContain("confirmProductionBootstrap");
   expect(route).toContain("PRODUCTION_BOOTSTRAP_CONFIRMATION_REQUIRED");
   expect(route).toContain("close_job_override_production_bootstrap");
   expect(route).toContain("productionBootstrap: true");
-  expect(route).toContain("status: \"in_production\"");
+  expect(boundary).toContain("status: \"in_production\"");
   expect(route).toContain("() => bypassOrderProductionPrerequisites(tx");
   expect(route).toContain("() => completeProductionJobWorkflow(tx");
   expect(route).toContain("sourceInvoiceId: request.data.sourceInvoiceId ?? null");

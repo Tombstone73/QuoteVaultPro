@@ -6,8 +6,10 @@ const source = (file: string) => readFileSync(path.join(process.cwd(), file), "u
 
 describe("Order Complete Production override contract", () => {
   const route = source("server/routes/orders.routes.ts");
-  const completion = source("server/routes/productionJobs.routes.ts");
+  const completion = source("server/services/productionJobCompletion.ts");
+  const timer = source("server/routes/production.shared.ts");
   const policy = source("server/services/orderProductionCompletionPolicy.ts");
+  const boundary = source("server/services/orderProductionOverrideBoundary.ts");
 
   test("uses a side-effect-free preflight before confirmed bypass execution", () => {
     expect(route).toContain("listOrderProductionPrerequisitesToBypass");
@@ -27,11 +29,11 @@ describe("Order Complete Production override contract", () => {
   });
 
   test("records bypass provenance and avoids fabricated materials for manual work", () => {
-    expect(route).toContain('"order_complete_production_override" as const');
-    expect(route).toContain('"close_job_override_production_bootstrap" as const');
-    expect(route).toContain("production_prerequisites_bypassed");
-    expect(route).toContain("ORDER_PRODUCTION_PREREQUISITES_BYPASSED");
-    expect(route).toContain('designStatus: args.bypassedStages.includes("Design") ? "bypassed"');
+    expect(boundary).toContain('"order_complete_production_override" as const');
+    expect(boundary).toContain('"close_job_override_production_bootstrap" as const');
+    expect(boundary).toContain("production_prerequisites_bypassed");
+    expect(boundary).toContain("ORDER_PRODUCTION_PREREQUISITES_BYPASSED");
+    expect(boundary).toContain('designStatus: args.bypassedStages.includes("Design") ? "bypassed"');
     expect(completion).toContain("if (!manualOverride)");
     expect(completion).toContain("materialsConsumed: !manualOverride");
   });
@@ -39,7 +41,7 @@ describe("Order Complete Production override contract", () => {
   test("keeps an already-started production owner on normal completion semantics", () => {
     expect(policy).toContain("A real production-station owner means prior gates were already resolved");
     expect(policy).toContain('!["design", "prepress", "fulfillment"].includes(activeStation)');
-    expect(completion).toContain('if (lastTimer[0]?.type !== "timer_started") return false');
+    expect(timer).toContain('if (lastTimer[0]?.type !== "timer_started") return false');
   });
 
   test("requires an owner or administrator for the confirmed override", () => {

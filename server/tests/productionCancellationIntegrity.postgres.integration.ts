@@ -5,8 +5,10 @@ import express from 'express';
 import request from 'supertest';
 import { db, pool } from '../db';
 import { organizations, users, userOrganizations, customers, products, orders, orderStatusPills, orderLineItems, productionJobs, stations, productionStationSteps, productionRuns, productionRunMembers, productionEvents, orderAuditLog, invoices, invoiceLineItems, lineItemFiles, payments } from '@shared/schema';
+import { auditLogs, inventoryAdjustments, inventoryReservations, materials, orderMaterialUsage } from '@shared/schema';
 import { registerOrderRoutes } from '../routes/orders.routes';
-import { registerProductionJobsRoutes, updateProductionJobStatusWorkflow } from '../routes/productionJobs.routes';
+import { registerProductionJobsRoutes } from '../routes/productionJobs.routes';
+import { updateProductionJobStatusWorkflow } from '../services/productionJobStatusWorkflow';
 import { transitionToStation } from '../services/productionOwnership';
 import { transitionLineItemWorkflowState } from '../services/lineItemWorkflowService';
 import { transitionProductionRun } from '../services/productionRunService';
@@ -172,6 +174,53 @@ test('authorized canonical production bypass can retire work without creating re
  expect((await cancel(f)).status).toBe(200);
  expect(await owners(f)).toHaveLength(1);expect((await owners(f))[0].status).toBe('canceled');
  expect((await preview(f)).body.data).toMatchObject({remainingProductionQuantity:6,productionBootstrapLineCount:0});
+});
+
+test('mounted bypass reconciliation closes a running job once without replacing it or changing inventory', async () => {
+  const f = await fixture();
+  const job = f.jobs[0], line = f.lines[0];
+  const startedAt = new Date(Date.now() - 12_000);
+  await db.update(orderLineItems).set({ productionBypassed: true }).where(eq(orderLineItems.id, line.id));
+  await db.update(productionJobs).set({ status: 'in_progress', startedAt }).where(eq(productionJobs.id, job.id));
+  await db.insert(productionEvents).values({
+    organizationId: org, productionJobId: job.id, orderId: f.order.id, orderLineItemId: line.id, type: 'timer_started', createdAt: startedAt,
+  });
+  const [material] = await db.insert(materials).values({
+    organizationId: org, name: 'Disposable reserved material', sku: randomUUID(), type: 'each', materialForm: 'each',
+    inventoryUnit: 'each', consumptionUnit: 'each', costPerUnit: '1', stockQuantity: '10',
+  }).returning();
+  const [reservation] = await db.insert(inventoryReservations).values({
+    organizationId: org, orderId: f.order.id, orderLineItemId: line.id, sourceType: 'PBV2_MATERIAL',
+    sourceKey: material.sku, uom: 'each', qty: '2',
+  }).returning();
+  const reconcile = () => request(app).post(`/api/orders/${f.order.id}/production-bypass-conflict/reconcile`).send({
+    lineItemId: line.id, jobId: job.id, resolution: 'production_not_required', reason: 'Synthetic confirmed bypass',
+  });
+  await reconcile().set('x-role', 'employee').expect(403);
+  await reconcile().set('x-tenant', foreign).expect(404);
+  const stillActive = await owners(f);
+  expect(stillActive).toMatchObject([{ id: job.id, status: 'in_progress', totalSeconds: 0 }]);
+
+  const result = await reconcile().expect(200);
+  expect(result.body).toMatchObject({ success: true, data: { orderId: f.order.id, lineItemId: line.id, jobId: job.id, jobStatus: 'canceled' } });
+  const retired = await owners(f);
+  expect(retired).toMatchObject([{ id: job.id, status: 'canceled', previousStatus: 'in_progress', completedByUserId: actor }]);
+  expect(retired[0].totalSeconds).toBeGreaterThan(0);
+  const events = () => db.select().from(productionEvents).where(eq(productionEvents.productionJobId, job.id));
+  expect((await events()).map(event => event.type).sort()).toEqual(['status_changed', 'timer_started', 'timer_stopped']);
+  const reconciliationAudit = () => db.select().from(auditLogs)
+    .where(and(eq(auditLogs.organizationId, org), eq(auditLogs.entityId, line.id), eq(auditLogs.actionType, 'PRODUCTION_BYPASS_CONFLICT_RECONCILED')));
+  expect(await reconciliationAudit()).toMatchObject([{ newValues: { jobStatus: 'canceled', productionBypassed: true } }]);
+  const [savedLine] = await db.select().from(orderLineItems).where(eq(orderLineItems.id, line.id));
+  expect(savedLine).toMatchObject({ productionBypassed: true, workflowState: line.workflowState, status: line.status });
+  await reconcile().expect(409);
+  expect(await owners(f)).toEqual(retired);
+  expect(await events()).toHaveLength(3);
+  expect(await reconciliationAudit()).toHaveLength(1);
+  expect(await db.select().from(materials).where(eq(materials.id, material.id))).toEqual([material]);
+  expect(await db.select().from(inventoryReservations).where(eq(inventoryReservations.id, reservation.id))).toEqual([reservation]);
+  expect(await db.select().from(inventoryAdjustments).where(eq(inventoryAdjustments.materialId, material.id))).toEqual([]);
+  expect(await db.select().from(orderMaterialUsage).where(eq(orderMaterialUsage.orderId, f.order.id))).toEqual([]);
 });
 
 test('replacement routing never bypasses the existing proof requirement',async()=>{

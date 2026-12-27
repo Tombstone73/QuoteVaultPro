@@ -25,6 +25,19 @@ export class MaterialMutationService {
   async findByExactName(organizationId: string, name: string, executor: MaterialExecutor = db) {
     return this.findByName(executor, organizationId, name);
   }
+  async previewCreate(organizationId: string, document: unknown, executor: MaterialExecutor = db, variant = false) {
+    const material = insertMaterialSchema.parse(document);
+    const existing = !variant && await this.findByExactName(organizationId, material.name, executor);
+    if (existing) return { action: 'return_existing', materialId: existing.id, name: existing.name, version: existing.updatedAt, costPerUnit: existing.costPerUnit, stockQuantity: existing.stockQuantity };
+    if (material.materialFamilyId && !variant) throw familyAssignmentRequired();
+    await this.assertAvailableSku(executor, organizationId, material.sku);
+    if (material.preferredVendorId) {
+      const [vendor] = await executor.select({ id: vendors.id }).from(vendors).where(and(eq(vendors.organizationId, organizationId), eq(vendors.id, material.preferredVendorId)));
+      if (!vendor) throw new MaterialMutationError('MATERIAL_VENDOR_NOT_FOUND', 'Select a preferred vendor from this organization.', 400);
+    }
+    const inventory = new InventoryRepository(executor);
+    return { action: 'create', fields: inventory.prepareCreate(material), links: await inventory.planProductLinks(organizationId, null, material.linkedProductIds ?? []) };
+  }
   async create(input: { organizationId: string; material: unknown; executor?: MaterialExecutor; allowDuplicateName?: boolean }) {
     const material = insertMaterialSchema.parse(input.material) as InsertMaterial;
     const executor = input.executor ?? db;

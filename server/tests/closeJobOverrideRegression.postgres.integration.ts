@@ -5,10 +5,12 @@ import express from 'express';
 import request from 'supertest';
 import { db, pool } from '../db';
 import { organizations, users, userOrganizations, customers, products, orders, orderLineItems, productionJobs, productionRuns, productionRunMembers, stations, productionStationSteps, invoices, payments, auditLogs, productionEvents, fulfillmentAdministrativeReconciliations, orderStatusPills, orderStatusEvents } from '@shared/schema';
+import { fulfillmentEvents, inventoryReservations, materials, orderMaterialUsage } from '@shared/schema';
 import { registerOrderRoutes } from '../routes/orders.routes';
 import { seedDefaultPillsForOrg } from '../services/orderStatusPillService';
 import { registerProductionBulletReconciliationRoutes } from '../routes/productionBulletReconciliation.routes';
 import { getDailyProductionReport } from '../services/dailyProductionReport';
+import { applyHistoricalCloseJobProductionRepair, previewHistoricalCloseJobProductionRepair } from '../services/historicalCloseJobProductionRepairService';
 
 const org=randomUUID(), otherOrg=randomUUID(), actor=randomUUID(), stationId=randomUUID();
 const poolSettings=(pool as typeof pool & {options:{max:number}}).options;
@@ -47,6 +49,90 @@ async function fixture(history=false, ownerCount=1) {
   return {order,lines,job,invoice};
 }
 const complete=(id:string)=>request(app).post(`/api/orders/${id}/complete-production`).send({confirmBypass:true,confirmProductionBootstrap:true,closeJobOverride:true,reconciliationReason:'historical_backlog_cleanup'});
+
+async function terminalProductionRepairFixture() {
+  const [order] = await db.insert(orders).values({
+    organizationId: org, customerId: customer, createdByUserId: actor, orderNumber: `QA-REPAIR-${randomUUID()}`,
+    state: 'production_complete', status: 'completed', fulfillmentStatus: 'delivered', shippingMethod: 'ship',
+  }).returning();
+  const [line] = await db.insert(orderLineItems).values({
+    orderId: order.id, productId: product, description: 'Synthetic unowned line', quantity: 2, unitPrice: '1', totalPrice: '2',
+    workflowState: 'needs_design', status: 'in_production', designStatus: 'needs_design',
+    requiresDesign: true, requiresProofApproval: true, requiresPrepress: false, productType: 'flatbed',
+  }).returning();
+  return { order, line, input: { organizationId: org, orderId: order.id } };
+}
+
+async function recordLegacyRepairEvidence(orderId: string) {
+  const [event] = await db.insert(fulfillmentEvents).values({
+    organizationId: org, actorUserId: actor, entityType: 'ORDER', entityId: orderId,
+    eventType: 'FULFILLMENT_HISTORICAL_RECONCILED',
+    payloadJson: { source: 'administrative_historical_reconciliation', shipmentOrPickupEvidenceCreated: false, billingAutomationSuppressed: true },
+  }).returning();
+  const [audit] = await db.insert(auditLogs).values({
+    organizationId: org, userId: actor, actionType: 'ORDER_HISTORICAL_FULFILLMENT_RECONCILED', entityType: 'order', entityId: orderId,
+    description: 'Synthetic historical fulfillment reconciliation',
+  }).returning();
+  return { eventId: event.id, auditId: audit.id, actorUserId: actor };
+}
+
+test('terminal production repair previews and completes missing prerequisites without consuming a reserved material', async () => {
+  const { order, line, input } = await terminalProductionRepairFixture();
+  const evidence = await recordLegacyRepairEvidence(order.id);
+  const [material] = await db.insert(materials).values({
+    organizationId: org, name: 'Synthetic material', sku: randomUUID(), type: 'each', materialForm: 'each',
+    inventoryUnit: 'each', consumptionUnit: 'each', costPerUnit: '1', stockQuantity: '10',
+  }).returning();
+  const [reservation] = await db.insert(inventoryReservations).values({
+    organizationId: org, orderId: order.id, orderLineItemId: line.id, sourceType: 'PBV2_MATERIAL',
+    sourceKey: material.sku, uom: 'each', qty: '2',
+  }).returning();
+  const orderJobs = () => db.select().from(productionJobs).where(eq(productionJobs.orderId, order.id));
+  const preview = await previewHistoricalCloseJobProductionRepair(db, input);
+  expect(preview).toMatchObject({
+    safe: true, blockers: [], originalEvidence: evidence, proposedAdministrativeProductionQuantity: 2,
+    targetLines: [{ lineItemId: line.id, quantity: 2, productionCompleteQuantity: 0 }],
+  });
+  expect(await orderJobs()).toEqual([]);
+  const result = await applyHistoricalCloseJobProductionRepair(db, input);
+  expect(result).toMatchObject({ status: 'applied', completedJobIds: [expect.any(String)] });
+  const jobs = await orderJobs();
+  expect(jobs).toContainEqual(expect.objectContaining({ id: result.completedJobIds?.[0], stationKey: 'flatbed', status: 'done' }));
+  const [after] = await db.select().from(orders).where(eq(orders.id, order.id));
+  expect(after).toEqual(order);
+  const [updatedLine] = await db.select().from(orderLineItems).where(eq(orderLineItems.id, line.id));
+  expect(updatedLine).toMatchObject({ requiresDesign: false, requiresProofApproval: false, designStatus: 'bypassed' });
+  const events = await db.select().from(productionEvents).where(eq(productionEvents.productionJobId, result.completedJobIds![0]));
+  expect(events.map(event => event.payload)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ eventType: 'production_prerequisites_bypassed', bypassedStages: ['Design', 'Proof'], historicalRepairEvidence: { eventId: evidence.eventId, auditId: evidence.auditId } }),
+    expect.objectContaining({ eventType: 'production_job_completed', materialsConsumed: false }),
+  ]));
+  expect(await db.select().from(inventoryReservations).where(eq(inventoryReservations.id, reservation.id))).toEqual([reservation]);
+  expect(await db.select().from(materials).where(eq(materials.id, material.id))).toEqual([material]);
+  expect(await db.select().from(orderMaterialUsage).where(eq(orderMaterialUsage.orderId, order.id))).toEqual([]);
+  await expect(applyHistoricalCloseJobProductionRepair(db, input)).resolves.toMatchObject({ status: 'already_repaired' });
+  expect(await orderJobs()).toEqual(jobs);
+});
+
+test('terminal production repair rejects a foreign tenant, missing evidence, and active ownership without writes', async () => {
+  const { order, line, input } = await terminalProductionRepairFixture();
+  await expect(previewHistoricalCloseJobProductionRepair(db, { ...input, organizationId: otherOrg }))
+    .resolves.toMatchObject({ found: false, safe: false, blockers: ['ORDER_NOT_FOUND'] });
+  await expect(applyHistoricalCloseJobProductionRepair(db, input)).rejects.toMatchObject({
+    code: 'HISTORICAL_PRODUCTION_REPAIR_BLOCKED',
+    preview: { blockers: expect.arrayContaining(['UNPROVEN_LEGACY_CLOSE_JOB_OVERRIDE']) },
+  });
+  await recordLegacyRepairEvidence(order.id);
+  const [job] = await db.insert(productionJobs).values({
+    organizationId: org, orderId: order.id, lineItemId: line.id, stationKey: 'flatbed', stepKey: 'queued', status: 'queued',
+  }).returning();
+  await expect(applyHistoricalCloseJobProductionRepair(db, input)).rejects.toMatchObject({
+    code: 'HISTORICAL_PRODUCTION_REPAIR_BLOCKED',
+    preview: { blockers: expect.arrayContaining(['ACTIVE_PRODUCTION_OWNER_CONFLICT']) },
+  });
+  expect(await db.select().from(productionJobs).where(eq(productionJobs.orderId, order.id))).toEqual([job]);
+  expect(await db.select().from(orderLineItems).where(eq(orderLineItems.id, line.id))).toEqual([line]);
+});
 
 test('stale production_complete parent cannot short-circuit two missing line owners', async () => {
   const f = await fixture();

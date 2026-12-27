@@ -977,6 +977,35 @@ test('failed draft save keeps inputs, blocks rates, and retries without using st
   } finally { act(() => root.unmount()); }
 });
 
+test('a successful draft response with stale readback blocks rates and retries the same request', async () => {
+  save.mockImplementationOnce(async payload => ({
+    ...shipment,
+    packages: [{ ...shipment.packages[0], weightLbs: String(payload.packages[0].weightLbs) }],
+  }));
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<FulfillmentShipmentEditor />));
+    for (const [label, value] of [['Weight (lbs)', '2'], ['Length (in)', '10'], ['Width (in)', '8'], ['Height (in)', '4']]) {
+      act(() => Simulate.change(packageInput(container, label), { target: { value } } as any));
+    }
+    await act(async () => Simulate.click(button(container, 'Get UPS Rates')));
+    expect(upsRateCall).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('Could not verify the saved shipment draft.');
+    expect(packageInput(container, 'Weight (lbs)').value).toBe('2');
+
+    const firstRequest = save.mock.calls[0][0];
+    await act(async () => Simulate.click(button(container, 'Retry save')));
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][0]).toEqual(firstRequest);
+    await act(async () => Simulate.click(button(container, 'Get UPS Rates')));
+    expect(upsRateCall).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(2);
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
 test('partially typed numeric values stay local and never clear a saved package measurement', async () => {
   shipment.packages[0].weightLbs = '2';
   const container = document.createElement('div'); const root = createRoot(container);

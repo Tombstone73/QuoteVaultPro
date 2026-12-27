@@ -73,7 +73,7 @@ jest.unstable_mockModule("../services/orderProductionOverrideBoundary", () => ({
   lockOrderProductionOverrideLines: async () => { trace.push("lock:workflow_lines"); },
 }));
 jest.unstable_mockModule("../services/workflowStatusPillService", () => ({ applyWorkflowStatusPill: hook }));
-jest.unstable_mockModule("../routes/productionJobs.routes", () => ({ completeProductionJobWorkflow: workflow }));
+jest.unstable_mockModule("../services/productionJobCompletion", () => ({ completeProductionJobWorkflow: workflow }));
 
 let native: typeof import("../services/reviewedProductionCompletion");
 const scope = { organizationId: "org", actorUserId: "actor", orderId: "order", lineItemId: "line" };

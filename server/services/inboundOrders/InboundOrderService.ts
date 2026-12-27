@@ -9,6 +9,7 @@ import { applyInboundReviewProjection, resolveInboundReviewIssue, isReviewableIn
 import { InboundEmailIntakeSettingsService } from '../inboundEmailIntakeSettingsService';
 import { dateOnlyDeadline } from "@shared/orderDeadline";
 import { readInboundParsedDraft } from './inboundParsedDraft';
+import { artworkLinkKey, reconcileInboundReviewDraft } from "./inboundReviewDraftReconciliation";
 import { z } from "zod";
 import {
   isActiveClassifiedArtworkLink,
@@ -682,10 +683,6 @@ function artworkMatchTokens(value: string): string[] {
 function normalizeDimensionToken(value: number): string | null {
   if (!Number.isFinite(value) || value <= 0) return null;
   return Number.isInteger(value) ? String(value) : String(value).replace(/\.0+$/, "");
-}
-
-function artworkLinkKey(link: Pick<InboundOrderArtworkLink, "fileId" | "fileRecordId">): string {
-  return link.fileRecordId ? `record:${link.fileRecordId}` : `file:${link.fileId}`;
 }
 
 function centsFromUnknown(value: unknown): number | null {
@@ -3599,23 +3596,16 @@ export class InboundOrderService {
 
     const existingSnapshot = await this.getLatestEditableReviewDraftSnapshot(args.organizationId, args.inboundRecordId);
     const existingPayload = existingSnapshot ? this.reviewDraftPayloadFromSnapshot(existingSnapshot) : null;
-    // Order fields do not carry value-source tags. Recover staff ownership from
-    // the existing immutable draft snapshots, including deliberate clears.
     const history = (await this.repository.listReviewSnapshots(args.organizationId, args.inboundRecordId))
-      .slice().sort((left, right) => left.snapshotVersion - right.snapshotVersion);
-    const staffOrderFields = new Set<keyof InboundOrderReviewDraftPayload["reviewedOrderJson"]>();
-    let previous: InboundOrderReviewDraftPayload | null = null;
-    for (const snapshot of history) {
-      const current = this.reviewDraftPayloadFromSnapshot(snapshot);
-      if (!current) continue;
-      if (getPathValue(snapshot.payloadJson, "metadata.initializedFromParse") !== true) {
-        for (const key of Object.keys(current.reviewedOrderJson) as (keyof typeof current.reviewedOrderJson)[]) {
-          if (!previous || JSON.stringify(current.reviewedOrderJson[key]) !== JSON.stringify(previous.reviewedOrderJson[key])) staffOrderFields.add(key);
-        }
-      }
-      previous = current;
-    }
-    const mergedPayload = this.mergeStaffSelectionsIntoRefreshedDraft(
+      .flatMap((snapshot) => {
+        const payload = this.reviewDraftPayloadFromSnapshot(snapshot);
+        return payload ? [{
+          snapshotVersion: snapshot.snapshotVersion,
+          initializedFromParse: getPathValue(snapshot.payloadJson, "metadata.initializedFromParse") === true,
+          reviewedOrder: payload.reviewedOrderJson,
+        }] : [];
+      });
+    const mergedPayload = reconcileInboundReviewDraft(
       existingPayload,
       await this.buildEditableReviewDraftFromParse({
         organizationId: args.organizationId,
@@ -3623,7 +3613,7 @@ export class InboundOrderService {
         draft: parsedDraft,
         files: await this.repository.listFiles(args.organizationId, args.inboundRecordId),
       }),
-      staffOrderFields,
+      history,
     );
 
     const payload = this.normalizeReviewDraftPayload(record, await this.enrichReviewDraftPricingReview({
@@ -5008,146 +4998,6 @@ export class InboundOrderService {
     return {
       score,
       reason: reasons.length > 0 ? reasons.join("; ") : "No strong filename, evidence, product, size, or quantity clue matched this line item.",
-    };
-  }
-
-  private mergeStaffSelectionsIntoRefreshedDraft(
-    existingPayload: InboundOrderReviewDraftPayload | null,
-    refreshedPayload: InboundOrderReviewDraftPayload,
-    staffOrderFields: ReadonlySet<keyof InboundOrderReviewDraftPayload["reviewedOrderJson"]>,
-  ): InboundOrderReviewDraftPayload {
-    if (!existingPayload) return refreshedPayload;
-    const reviewedLineItemsJson = refreshedPayload.reviewedLineItemsJson.map((lineItem, index) => {
-      const existingLineItem = existingPayload.reviewedLineItemsJson[index];
-      if (!existingLineItem) return lineItem;
-      const quantityWasStaffSelected = existingLineItem.quantitySource === "staff_selected";
-      const staffLinks = existingLineItem.artworkLinks.filter((link) => (
-        link.source === "staff_selected" || link.source === "staff_removed"
-      ));
-      const refreshedQuantity = quantityWasStaffSelected ? existingLineItem.quantity : lineItem.quantity;
-      const pricingReviewJson = existingLineItem.pricingReviewJson?.acknowledged || existingLineItem.pricingReviewJson?.priceOverrideMode
-        ? preserveInboundPricingResolution(existingLineItem.pricingReviewJson, lineItem.pricingReviewJson ?? {
-          status: "not_available",
-          message: null,
-          acknowledged: false,
-          resolution: null,
-          resolutionNote: null,
-          poPriceCents: null,
-          poUnitPriceCents: null,
-          poExtendedPriceCents: null,
-          poRushFeesCents: null,
-          poTotalPriceCents: null,
-          systemPriceCents: null,
-          systemUnitPriceCents: null,
-          differenceCents: null,
-          comparisonType: null,
-          sourceEvidence: [],
-          alternatePricingNotes: [],
-          evaluatedAt: null,
-          priceOverrideMode: null,
-          priceOverrideValueCents: null,
-          priceOverrideSource: null,
-          effectiveUnitPriceCents: null,
-          effectiveTotalCents: null,
-        }, refreshedQuantity ?? 1)
-        : lineItem.pricingReviewJson;
-      const productWasStaffSelected = existingLineItem.selectedProductSource === "staff_selected";
-      const dimensionsWereStaffSelected = existingLineItem.dimensionsSource === "staff_selected";
-      const sameProduct = productWasStaffSelected || existingLineItem.selectedProductId === lineItem.selectedProductId;
-      const staffOptions = Object.fromEntries(Object.entries(existingLineItem.optionSelectionsJson?.selected ?? {})
-        .filter(([, selection]) => selection.origin === "USER_SELECTED"));
-      const refreshedLineItem = {
-        ...lineItem,
-        ...(productWasStaffSelected ? {
-          selectedProductId: existingLineItem.selectedProductId, selectedProductSource: existingLineItem.selectedProductSource,
-          productName: existingLineItem.productName, productUnresolved: existingLineItem.productUnresolved,
-          pbv2TreeVersionId: existingLineItem.pbv2TreeVersionId, optionSelectionsJson: existingLineItem.optionSelectionsJson,
-        } : sameProduct && Object.keys(staffOptions).length ? {
-          pbv2TreeVersionId: existingLineItem.pbv2TreeVersionId,
-          optionSelectionsJson: existingLineItem.optionSelectionsJson,
-        } : {}),
-        ...(dimensionsWereStaffSelected ? {
-          width: existingLineItem.width, height: existingLineItem.height, dimensionsUnit: existingLineItem.dimensionsUnit,
-          dimensionsSource: existingLineItem.dimensionsSource, dimensionsArtworkFileId: existingLineItem.dimensionsArtworkFileId,
-        } : {}),
-        ...(existingLineItem.materialSource === "staff_selected" ? { materialText: existingLineItem.materialText, materialSource: existingLineItem.materialSource } : {}),
-        ...(existingLineItem.printSpecsSource === "staff_selected" ? { printSpecs: existingLineItem.printSpecs, printSpecsSource: existingLineItem.printSpecsSource } : {}),
-        ...(existingLineItem.optionTextsSource === "staff_selected" ? { optionTexts: existingLineItem.optionTexts, optionTextsSource: existingLineItem.optionTextsSource } : {}),
-        ...(existingLineItem.finishingTextsSource === "staff_selected" ? { finishingTexts: existingLineItem.finishingTexts, finishingTextsSource: existingLineItem.finishingTextsSource } : {}),
-        notes: existingLineItem.notes,
-        productionNotes: existingLineItem.productionNotes === undefined ? lineItem.productionNotes : existingLineItem.productionNotes,
-        quantity: refreshedQuantity,
-        quantitySource: quantityWasStaffSelected ? existingLineItem.quantitySource : lineItem.quantitySource,
-        pricingReviewJson,
-      };
-      if (staffLinks.length === 0) return refreshedLineItem;
-      const staffKeys = new Set(staffLinks.map((link) => artworkLinkKey(link)));
-      const retainedLinks = lineItem.artworkLinks.filter((link) => !staffKeys.has(artworkLinkKey(link)));
-      return {
-        ...refreshedLineItem,
-        artworkLinks: [...retainedLinks, ...staffLinks],
-      };
-    });
-    const staffSelectedKeys = new Set(
-      reviewedLineItemsJson
-        .flatMap((lineItem) => lineItem.artworkLinks)
-        .filter((link) => link.source === "staff_selected")
-        .map((link) => artworkLinkKey(link)),
-    );
-    const manualUnassignedByKey = new Map(existingPayload.reviewedArtworkJson.unassignedAttachments
-      .filter((link) => link.manualOverride || link.classificationSource === "manual_override")
-      .map((link) => [artworkLinkKey(link), link]));
-    const refreshedUnassigned = refreshedPayload.reviewedArtworkJson.unassignedAttachments
-      .filter((link) => !staffSelectedKeys.has(artworkLinkKey(link)))
-      .map((link) => manualUnassignedByKey.get(artworkLinkKey(link)) ?? link);
-    const refreshedUnassignedKeys = new Set(refreshedUnassigned.map((link) => artworkLinkKey(link)));
-    return inboundOrderReviewDraftPayloadSchema.parse({
-      ...refreshedPayload,
-      reviewResolutionsJson: existingPayload.reviewResolutionsJson,
-      reviewedCustomerJson: this.mergeStaffIdentity(existingPayload.reviewedCustomerJson, refreshedPayload.reviewedCustomerJson),
-      reviewedLineItemsJson,
-      reviewedOrderJson: {
-        ...refreshedPayload.reviewedOrderJson,
-        ...(existingPayload.reviewedOrderJson.dueDate ? { dueDate: existingPayload.reviewedOrderJson.dueDate } : {}),
-        ...(existingPayload.reviewedOrderJson.shipMethod ? { shipMethod: existingPayload.reviewedOrderJson.shipMethod } : {}),
-        ...(existingPayload.reviewedOrderJson.fulfillmentType !== "unknown" ? { fulfillmentType: existingPayload.reviewedOrderJson.fulfillmentType } : {}),
-        ...Object.fromEntries([...staffOrderFields].map(key => [key, existingPayload.reviewedOrderJson[key]])),
-      },
-      reviewNotes: existingPayload.reviewNotes,
-      reviewedArtworkJson: {
-        ...refreshedPayload.reviewedArtworkJson,
-        ...(["to_follow", "not_required"].includes(existingPayload.reviewedArtworkJson.status) ? { status: existingPayload.reviewedArtworkJson.status } : {}),
-        unassignedAttachments: [
-          ...refreshedUnassigned,
-          ...Array.from(manualUnassignedByKey.values()).filter((link) => !refreshedUnassignedKeys.has(artworkLinkKey(link))),
-        ],
-      },
-    });
-  }
-
-  private mergeStaffIdentity(
-    existing: InboundOrderReviewDraftPayload["reviewedCustomerJson"],
-    refreshed: InboundOrderReviewDraftPayload["reviewedCustomerJson"],
-  ) {
-    const retainContact = existing.selectedContactSource === "staff_selected";
-    // Preserve the customer relationship of a contact explicitly selected by
-    // staff. Clearing Contact alone leaves Customer matching independent.
-    const retainCustomer = existing.selectedCustomerSource === "staff_selected" || (retainContact && Boolean(existing.selectedContactId));
-    return {
-      ...refreshed,
-      ...(retainCustomer && {
-        companyName: existing.companyName, selectedCustomerId: existing.selectedCustomerId,
-        selectedCustomerSource: existing.selectedCustomerSource, selectedCustomerReason: existing.selectedCustomerReason,
-        selectedCustomerConfidence: existing.selectedCustomerConfidence, unresolvedCustomer: existing.unresolvedCustomer,
-      }),
-      ...(retainContact ? {
-        selectedContactId: existing.selectedContactId, selectedContactSource: existing.selectedContactSource,
-        selectedContactReason: existing.selectedContactReason, selectedContactConfidence: existing.selectedContactConfidence,
-        unresolvedContact: existing.unresolvedContact,
-      } : retainCustomer && existing.selectedCustomerId !== refreshed.selectedCustomerId ? {
-        selectedContactId: null, selectedContactSource: null, selectedContactReason: null,
-        selectedContactConfidence: null, unresolvedContact: true,
-      } : {}),
     };
   }
 

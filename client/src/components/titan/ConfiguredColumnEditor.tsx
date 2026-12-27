@@ -2,7 +2,6 @@ import type { RefObject } from "react";
 import { ColumnConfig as Editor, type ColumnDefinition, type ColumnSettings, type ColumnState } from "./ColumnConfig";
 import { useFittedTableColumns } from "@/hooks/useFittedTableColumns";
 import type { ColumnConfig, useTableColumnConfig } from "@/hooks/useTableColumnConfig";
-import { isManualColumnWidth } from "@/lib/tableColumnSizing";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
@@ -37,12 +36,12 @@ export function useConfiguredColumnLayout(
     config.setColumns(next);
   };
   const onAutoFit = (enabled: boolean) => {
-    fit.recalculate();
+    const updates = fit.prepareAutoFitChange(enabled);
     if (!enabled) {
-      const widthsToKeep = new Set(columns.filter(col => !col.fixedWidth && !isManualColumnWidth(col)).map(col => col.id));
-      config.setColumns(config.columns.map(col => widthsToKeep.has(col.id)
-        ? { ...col, width: fit.widths[col.id], widthMode: "fitted" }
-        : col));
+      config.setColumns(config.columns.map(col => {
+        const update = updates.get(col.id);
+        return update ? { ...col, ...update } : col;
+      }));
     }
     config.setAutoFit(enabled);
   };

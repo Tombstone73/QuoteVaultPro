@@ -561,8 +561,31 @@ export const appendEvent = async (args: {
   });
 };
 
+// Shared by canonical completion and cancellation so a terminal job never
+// retains an open timer or loses elapsed time.
+export async function stopRunningProductionTimerInTransaction(tx: any, args: {
+  organizationId: string; job: typeof productionJobs.$inferSelect; actorUserId: string | null; now: Date;
+}) {
+  const lastTimer = await tx
+    .select({ createdAt: productionEvents.createdAt, type: productionEvents.type })
+    .from(productionEvents)
+    .where(and(
+      eq(productionEvents.organizationId, args.organizationId),
+      eq(productionEvents.productionJobId, args.job.id),
+      inArray(productionEvents.type, ["timer_started", "timer_stopped"]),
+    ))
+    .orderBy(desc(productionEvents.createdAt))
+    .limit(1);
+  if (lastTimer[0]?.type !== "timer_started") return false;
+  const deltaSeconds = toSeconds(args.now.getTime() - new Date(lastTimer[0].createdAt as any).getTime());
+  await appendEvent({ tx, organizationId: args.organizationId, productionJobId: args.job.id, type: "timer_stopped", actorUserId: args.actorUserId, payload: { seconds: deltaSeconds } });
+  await tx.update(productionJobs).set({ totalSeconds: (Number(args.job.totalSeconds) || 0) + deltaSeconds })
+    .where(and(eq(productionJobs.organizationId, args.organizationId), eq(productionJobs.id, args.job.id)));
+  return true;
+}
+
 // ---------------------------------------------------------------------------
-// Inventory consumption helpers (used by production job complete/status routes)
+// Production material consumption preview and commit
 // ---------------------------------------------------------------------------
 
 const normalizeMaterialQty6dp = (value: unknown): string => {
