@@ -6,7 +6,7 @@ const read = (file: string) => fs.readFileSync(path.join(process.cwd(), file), "
 
 test("confirmed Close Job Override bootstraps a never-started owner inside canonical production completion", () => {
   const route = read("server/routes/orders.routes.ts");
-  const completion = read("server/routes/productionJobs.routes.ts");
+  const completion = read("server/services/productionJobCompletion.ts");
   const boundary = read("server/services/orderProductionOverrideBoundary.ts");
 
   expect(route).toContain("confirmProductionBootstrap");
@@ -15,7 +15,7 @@ test("confirmed Close Job Override bootstraps a never-started owner inside canon
   expect(route).toContain("productionBootstrap: true");
   expect(boundary).toContain("status: \"in_production\"");
   expect(route).toContain("() => bypassOrderProductionPrerequisites(tx");
-  expect(route).toContain("() => completeProductionJobWorkflow(tx");
+  expect(route).toContain("await completeProductionJobWorkflow(tx,");
   expect(route).toContain("sourceInvoiceId: request.data.sourceInvoiceId ?? null");
   expect(completion).toContain("materialsConsumed: !manualOverride");
 });
