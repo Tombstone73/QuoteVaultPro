@@ -336,7 +336,7 @@ export function CustomerUploadReviewPanel({
                 <Button size="sm" variant="outline" onClick={() => openReview(attachment, "rejected")}>Reject</Button>
               </div>
             ) : null}
-            {attachment.customerUploadReviewStatus === "accepted" && !attachment.customerUploadPromotionType ? (
+            {attachment.customerUploadReviewStatus === "accepted" && !attachment.customerUploadPromotionType && !attachment.orderLineItemId ? (
               <div className="mt-2">
                 <Button size="sm" variant="outline" onClick={() => { setPromotionTarget(attachment); setPromotion("reference"); }}>Promote for use</Button>
               </div>
