@@ -4,7 +4,7 @@ import type { Request } from 'express';
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-  customers, companySettings, invoices, orderAttachments, orderLineItems, orders, organizations, products, productTypes, portalStorefrontCartFiles,
+  customers, companySettings, customerPortalCompanySettings, invoices, orderAttachments, orderLineItems, orders, organizations, products, productTypes, portalStorefrontCartFiles,
   portalStorefrontCarts, type PortalStorefrontCartLine,
 } from '@shared/schema';
 import { getPbv2FixedDimensions } from '@shared/pbv2/fixedDimensions';
@@ -32,6 +32,10 @@ import { dateOnlyDeadline } from '@shared/orderDeadline';
 import { withLineTitle } from '@shared/lineItemTitle';
 import { emptyPortalStorefrontOrderDetails, portalStorefrontDetailsUpdateSchema } from '@shared/portalStorefrontOrderDetails';
 import { loadOrderIdentifierPolicy, OrderIdentifierRequiredError } from './orders/orderIntakePolicy';
+import { defaultShipmentCarrierFromSettings } from '@shared/shippingCarrier';
+import { portalStorefrontFulfillmentSchema } from '@shared/portalStorefrontFulfillment';
+import { manualCustomerShippingCharge } from './ups/upsCharges';
+import { resolveStorefrontShipTo, storefrontAccountShipTo } from './portalStorefrontShipping';
 
 const lineInput = z.object({
   productId: z.string().uuid(),
@@ -45,6 +49,14 @@ const lineInput = z.object({
 type CartRow = typeof portalStorefrontCarts.$inferSelect;
 type AccessScope = ReturnType<typeof getPortalScope> & { accessId: string };
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+const pickupSelection = { method: 'pickup' } as const;
+
+async function configuredPortalShippingPrice(executor: typeof db | Transaction, scope: AccessScope) {
+  const [settings] = await executor.select({ cents: customerPortalCompanySettings.portalShippingChargeCents })
+    .from(customerPortalCompanySettings).where(and(eq(customerPortalCompanySettings.organizationId, scope.organizationId),
+      eq(customerPortalCompanySettings.customerId, scope.customerId))).limit(1);
+  return settings?.cents ?? null;
+}
 
 function scopedAccess(req: Request): AccessScope {
   const scope = getPortalScope(req);
@@ -93,10 +105,15 @@ async function cartDto(executor: typeof db | Transaction, cart: CartRow | null, 
     eq(portalStorefrontCartFiles.organizationId, scope.organizationId),
     eq(portalStorefrontCartFiles.cartId, cart.id), isNull(portalStorefrontCartFiles.removedAt),
   )) : [];
+  const shippingCents = orderingBlockedReason === null ? await configuredPortalShippingPrice(executor, scope) : null;
   return {
     id: cart?.id ?? null, version: cart?.version ?? 0, canOrder: orderingBlockedReason === null,
     orderingBlockedReason,
     orderDetails: cart?.orderDetails ?? emptyPortalStorefrontOrderDetails,
+    fulfillment: cart?.fulfillment ?? pickupSelection,
+    shipping: shippingCents === null ? null : {
+      shippingCents, accountAddress: storefrontAccountShipTo(scope.customer), blindShippingRequired: scope.customer.blindShipping,
+    },
     identifierPolicy: await loadOrderIdentifierPolicy(scope.organizationId, executor),
     lines: (cart?.lines ?? []).map(line => ({ ...line, productName: nameById.get(line.productId) ?? 'Unavailable Product' })),
     files: files.filter(file => cart?.lines.some(line => line.id === file.lineId)),
@@ -184,6 +201,36 @@ export async function updatePortalStorefrontOrderDetails(req: Request) {
       orderDetails,
       lines: cart.lines.map(line => Object.hasOwn(lineTitles, line.id) ? { ...line, customTitle: lineTitles[line.id] } : line),
       version: cart.version + 1, review: null, updatedAt: new Date(),
+    }).where(eq(portalStorefrontCarts.id, cart.id)).returning();
+    return cartDto(tx, saved!, scope);
+  });
+}
+
+const fulfillmentUpdate = z.object({
+  cartId: z.string().uuid(), version: z.number().int().nonnegative(), fulfillment: portalStorefrontFulfillmentSchema,
+}).strict();
+
+export async function updatePortalStorefrontFulfillment(req: Request) {
+  const scope = scopedAccess(req);
+  return db.transaction(async tx => {
+    await requireOrdering(req, scope, tx);
+    const input = fulfillmentUpdate.safeParse(req.body);
+    if (!input.success) throw new PortalAccessError(400, 'Select a valid fulfillment method and address.');
+    const { cartId, version, fulfillment } = input.data;
+    const cart = await findOpenCart(tx, scope, true);
+    if (!cart || cart.id !== cartId) throw new PortalAccessError(404, 'Cart not found.');
+    if (cart.version !== version) throw new PortalAccessError(409, 'The cart changed. Reload it before saving fulfillment.');
+    if (fulfillment.method === 'ship') {
+      if (await configuredPortalShippingPrice(tx, scope) === null) throw new PortalAccessError(409, 'Online shipping is not configured for your company. Choose pickup or contact the shop.');
+      const [current] = await tx.select().from(customers).where(and(eq(customers.organizationId, scope.organizationId),
+        eq(customers.id, scope.customerId))).limit(1);
+      if (!current) throw new PortalAccessError(403, 'Customer account is unavailable.');
+      scope.customer = current;
+      resolveStorefrontShipTo(fulfillment, current);
+    }
+    if (isDeepStrictEqual(cart.fulfillment ?? pickupSelection, fulfillment)) return cartDto(tx, cart, scope);
+    const [saved] = await tx.update(portalStorefrontCarts).set({
+      fulfillment, version: cart.version + 1, review: null, updatedAt: new Date(),
     }).where(eq(portalStorefrontCarts.id, cart.id)).returning();
     return cartDto(tx, saved!, scope);
   });
@@ -283,10 +330,11 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
   const pricingRequest: Request = Object.assign(Object.create(req), { portalCustomer: customer });
   if (cart.lines.length === 0) throw new PortalAccessError(409, 'Add at least one Product to the cart.');
   const [organization] = await executor.select().from(organizations).where(eq(organizations.id, scope.organizationId)).limit(1);
-  const [settings] = await db.select().from(companySettings).where(eq(companySettings.organizationId, scope.organizationId)).limit(1);
+  const settingsQuery = executor.select().from(companySettings).where(eq(companySettings.organizationId, scope.organizationId)).limit(1);
+  const [settings] = await (tx ? settingsQuery.for('share') : settingsQuery);
   const pickup = settings?.physicalAddress;
   if (!organization || !settings || !pickup?.line1 || !pickup.city || !pickup.state || !pickup.postalCode) {
-    throw new PortalAccessError(409, 'Pickup location is incomplete in Company Settings. Contact the shop before placing this Order.');
+    throw new PortalAccessError(409, 'The shop location is incomplete. Contact the shop before placing this Order.');
   }
   const identifierPolicy = orderIdentifierPolicyFromSettings(organization.settings);
   const details = cart.orderDetails ?? emptyPortalStorefrontOrderDetails;
@@ -295,6 +343,13 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
   const orderDetails = { ...identifiers, requestedDate: details.requestedDate };
   const currency = String(organization.settings?.currency || 'USD').toUpperCase();
   if (currency !== 'USD') throw new PortalAccessError(409, 'Online ordering is not yet configured for this currency. Contact the shop for a Quote.');
+  const fulfillment = cart.fulfillment ?? pickupSelection;
+  const shippingCents = fulfillment.method === 'ship' ? await configuredPortalShippingPrice(executor, scope) : 0;
+  if (shippingCents === null) throw new PortalAccessError(409, 'Online shipping is not configured for your company. Choose pickup or contact the shop.');
+  const shipping = fulfillment.method === 'ship' ? {
+    ...resolveStorefrontShipTo(fulfillment, customer),
+    carrier: defaultShipmentCarrierFromSettings(organization.settings), payer: 'company' as const,
+  } : null;
   const preferences = organization.settings?.preferences;
   const proofingPolicy = resolveProofingPolicyFromOrgPreferences(preferences);
   const proofApprovalLockEnabled = resolveProofApprovalLockEnabledFromOrgPreferences(preferences);
@@ -312,6 +367,9 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
       throw new PortalAccessError(409, `${product.name} changed. Reopen and update this cart item before checkout.`);
     }
     const tree = product.treeJson as OptionTreeV2;
+    if (shipping && tree.meta?.shippingConfig?.shippingPolicy !== 'shippable_estimate') {
+      throw new PortalAccessError(409, `${product.name} is not approved for online shipping. Choose pickup or contact the shop for a Quote.`);
+    }
     const selected = decodeSelections(tree, line.selections);
     const blankCoroplast = isUnprintedCoroplast(tree, selected);
     const requiresProofApproval = !blankCoroplast && resolveLineItemProofApprovalRequirement({
@@ -338,22 +396,24 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
     pricedLines.push({ line, product, price, widthIn, heightIn, selections: selected,
       blankCoroplast, requiresProofApproval, requiresPrepress, productTypeName: productType?.name ?? 'wide_roll' });
   }
+  const origin = { country: pickup.country || 'US', state: pickup.state, city: pickup.city, postalCode: pickup.postalCode };
   const totals = await calculateQuoteOrderTotals(pricedLines.map(({ product, price }) => ({
     productId: product.id, linePrice: price.lineTotalCents / 100, isTaxable: product.isTaxable,
-  })), getOrganizationTaxSettings(organization), scope.customer,
-  { country: pickup.country || 'US', state: pickup.state, city: pickup.city, postalCode: pickup.postalCode },
-  { country: pickup.country || 'US', state: pickup.state, city: pickup.city, postalCode: pickup.postalCode });
+  })), getOrganizationTaxSettings(organization), scope.customer, origin, shipping ? {
+    country: shipping.destination.country ?? undefined, state: shipping.destination.state ?? undefined,
+    city: shipping.destination.city ?? undefined, postalCode: shipping.destination.postalCode ?? undefined,
+  } : origin);
   const subtotalCents = pricedLines.reduce((sum, row) => sum + row.price.lineTotalCents, 0);
   const taxCents = Math.round(totals.taxAmount * 100);
   const summary = {
-    cartVersion: cart.version, currency, fulfillmentMethod: 'pickup' as const,
-    identifierPolicy, orderDetails,
-    pickupLocation: { name: settings.companyName, line1: pickup.line1, line2: pickup.line2 ?? null,
+    cartVersion: cart.version, currency, fulfillmentMethod: fulfillment.method,
+    identifierPolicy, orderDetails, shipping,
+    pickupLocation: shipping ? null : { name: settings.companyName, line1: pickup.line1, line2: pickup.line2 ?? null,
       city: pickup.city, state: pickup.state, postalCode: pickup.postalCode, country: pickup.country || 'US' },
     lines: pricedLines.map(({ line, product, price }) => ({ id: line.id, productId: product.id,
       treeVersionId: line.treeVersionId, productName: product.name, customTitle: line.customTitle ?? null,
       quantity: line.quantity, totalCents: price.lineTotalCents })),
-    subtotalCents, taxCents, shippingCents: 0, totalCents: subtotalCents + taxCents,
+    subtotalCents, taxCents, shippingCents, totalCents: subtotalCents + taxCents + shippingCents,
   };
   return { summary, pricedLines, totals, files };
 }
@@ -392,7 +452,7 @@ export async function submitPortalStorefrontCart(req: Request) {
     )).limit(1);
     if (prior) {
       if (prior.accessId !== scope.accessId || !prior.orderId) throw new PortalAccessError(409, 'This checkout request is already in use.');
-      const [savedOrder] = await tx.select({ orderNumber: orders.orderNumber, displayNumber: orders.displayNumber })
+      const [savedOrder] = await tx.select({ orderNumber: orders.orderNumber, displayNumber: orders.displayNumber, shippingMethod: orders.shippingMethod })
         .from(orders).where(and(eq(orders.id, prior.orderId), eq(orders.organizationId, scope.organizationId))).limit(1);
       if (!savedOrder) throw new Error('Submitted Order could not be read back.');
       const priorFiles = await tx.select({ orderAttachmentId: portalStorefrontCartFiles.orderAttachmentId })
@@ -400,6 +460,7 @@ export async function submitPortalStorefrontCart(req: Request) {
           eq(portalStorefrontCartFiles.organizationId, scope.organizationId)));
       return { status: 'placed' as const, orderId: prior.orderId,
         orderNumber: savedOrder?.displayNumber || savedOrder?.orderNumber,
+        fulfillmentMethod: savedOrder.shippingMethod === 'ship' ? 'ship' as const : 'pickup' as const,
         totalCents: Number((prior.review as { summary?: { totalCents?: number } } | null)?.summary?.totalCents ?? 0),
         currency: 'USD', artworkStatus: priorFiles.some(file => file.orderAttachmentId)
           ? 'Artwork pending staff review' : 'Artwork may be sent later; staff review pending' };
@@ -418,17 +479,27 @@ export async function submitPortalStorefrontCart(req: Request) {
         .where(eq(portalStorefrontCarts.id, cart.id));
       return { status: 'changed' as const, review: { ...priced.summary, reviewToken: nextToken } };
     }
+    const shipping = priced.summary.shipping;
+    const destination = shipping?.destination;
     const order = await canonicalOrderOperations.createInTransaction(tx, {
       organizationId: scope.organizationId, actorUserId: scope.userId!,
       source: 'storefront',
-      auditDescription: `Customer placed portal pickup Order from cart ${cart.id}.`,
+      auditDescription: `Customer placed portal ${shipping ? 'shipping' : 'pickup'} Order from cart ${cart.id}.`,
       payload: {
         customerId: scope.customerId, contactId: scope.contactId, createdByUserId: scope.userId!, status: 'new',
         label: priced.summary.orderDetails.label, poNumber: priced.summary.orderDetails.poNumber,
         ...(priced.summary.orderDetails.requestedDate ? {
           deadlineJson: { requested: dateOnlyDeadline(priced.summary.orderDetails.requestedDate), accepted: null },
         } : {}),
-        shippingMethod: 'pickup', shippingCents: 0, shippingChargeDecision: 'unset',
+        ...(shipping && destination ? {
+          shippingMethod: 'ship', ...manualCustomerShippingCharge(priced.summary.shippingCents), carrier: shipping.carrier,
+          shipToName: destination.name, shipToCompany: destination.company, shipToAddress1: destination.address1,
+          shipToAddress2: destination.address2, shipToCity: destination.city, shipToState: destination.state,
+          shipToPostalCode: destination.postalCode, shipToCountry: destination.country, shipToPhone: destination.phone,
+          blindShipping: shipping.blindShipping,
+          blindShippingAddressSource: shipping.blindShipping ? 'custom' as const : null,
+          blindShippingAddress: shipping.blindSender,
+        } : { shippingMethod: 'pickup', shippingCents: 0, shippingChargeDecision: 'unset' as const }),
         productionIntakePolicy: 'deferred', taxRate: priced.totals.taxRate,
         taxAmount: priced.totals.taxAmount, taxableSubtotal: priced.totals.taxableSubtotal,
         lineItems: priced.pricedLines.map(({ line, product, price, widthIn, heightIn, selections, blankCoroplast, requiresProofApproval, requiresPrepress, productTypeName }, index) => ({
@@ -451,13 +522,14 @@ export async function submitPortalStorefrontCart(req: Request) {
       }
       throw error;
     });
-    const linkedInvoices = await tx.select({ totalCents: invoices.totalCents,
+    const linkedInvoices = await tx.select({ totalCents: invoices.totalCents, shippingCents: invoices.shippingCents,
       customerReleasedAt: invoices.customerReleasedAt, lastSentAt: invoices.lastSentAt,
       accountingApprovedAt: invoices.accountingApprovedAt })
       .from(invoices).where(and(eq(invoices.organizationId, scope.organizationId), eq(invoices.orderId, order.id)));
     const linkedInvoice = linkedInvoices[0];
     const persistedOrderTotalCents = Math.round(Number(order.total) * 100);
     if (linkedInvoices.length !== 1 || !linkedInvoice || linkedInvoice.totalCents !== priced.summary.totalCents ||
+        linkedInvoice.shippingCents !== priced.summary.shippingCents || order.shippingCents !== priced.summary.shippingCents ||
         persistedOrderTotalCents !== priced.summary.totalCents || linkedInvoice.customerReleasedAt ||
         linkedInvoice.lastSentAt || linkedInvoice.accountingApprovedAt) {
       throw new Error('Order and linked Invoice totals or release state did not match the accepted checkout review.');
@@ -498,6 +570,7 @@ export async function submitPortalStorefrontCart(req: Request) {
       .where(eq(portalStorefrontCarts.id, cart.id));
     return { status: 'placed' as const, orderId: order.id,
       orderNumber: order.displayNumber || order.orderNumber, totalCents: priced.summary.totalCents,
+      fulfillmentMethod: priced.summary.fulfillmentMethod,
       currency: priced.summary.currency, artworkStatus: priced.files.length
         ? 'Artwork pending staff review' : 'Artwork may be sent later; staff review pending' };
   }), { origin: 'portal' });

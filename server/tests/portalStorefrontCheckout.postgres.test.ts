@@ -864,6 +864,129 @@ databaseTest('Order details inherit the canonical identifier policy and persist 
   }
 });
 
+databaseTest('storefront shipping uses the approved charge and hands a blind destination to native Fulfillment', async () => {
+  const { canonicalFulfillmentOperations } = await import('../services/fulfillment/canonicalFulfillmentOperations');
+  const { resolveShipmentShippingContext } = await import('../services/fulfillment/shippingContext');
+  const { calculateEditableOrderFinancialSnapshot } = await import('../services/orders/orderTaxCalculationService');
+  const { generatePackingSlipHtmlForOrder } = await import('../services/packingSlipService');
+  const buyer = await additionalAccess();
+  const other = await additionalAccess();
+  const viewer = await additionalAccess('VIEWER');
+  const product = { productId, treeVersionId: treeId, quantity: 1, widthIn: 24, heightIn: 18, selections: validSelections() };
+  const [originalTree] = await db.select().from(schema.pbv2TreeVersions).where(eq(schema.pbv2TreeVersions.id, treeId));
+  const [originalCustomer] = await db.select().from(schema.customers).where(eq(schema.customers.id, customerId));
+  const [org] = await db.select().from(schema.organizations).where(eq(schema.organizations.id, organizationId));
+  const changePrice = (shippingCents: number | null, expectedShippingCents: number | null, target = customerId) =>
+    db.transaction(tx => orderingOperations.execute('portal.set_customer_shipping_charge', operator, {
+      customerId: target, shippingCents, expectedShippingCents,
+    }, tx));
+  const accountShipping = { method: 'ship', destination: { source: 'account' }, blindShipping: false };
+  const address = { name: 'End recipient', company: null, address1: '300 Recipient Road', address2: null, city: 'Columbus',
+    state: 'Ohio', postalCode: '43215', country: 'US', phone: null };
+  const shipToRecipient = { method: 'ship', destination: { source: 'entered', address }, blindShipping: true };
+  try {
+    await db.update(schema.customers).set({
+      shippingStreet1: '200 Account Road', shippingCity: 'Indianapolis', shippingState: 'IN', shippingCountry: 'US', shippingPostalCode: '46201',
+      billingStreet1: '100 Alternate Street', billingCity: 'Indianapolis', billingState: 'IN', billingCountry: 'US', billingPostalCode: '46202',
+    }).where(eq(schema.customers.id, customerId));
+    const preferences = { ...org.settings?.preferences, defaultShipmentCarrier: 'UPS' };
+    await db.update(schema.organizations).set({ settings: { ...org.settings, preferences } }).where(eq(schema.organizations.id, organizationId));
+    await checkout.addPortalStorefrontCartLine(buyer(product));
+    await saveTestOrderDetails(buyer);
+    let cart = await checkout.getPortalStorefrontCart(buyer());
+    const saveFulfillment = (fulfillment: unknown) => checkout.updatePortalStorefrontFulfillment(buyer({
+      cartId: cart.id, version: cart.version, fulfillment,
+    }));
+    expect(cart.shipping).toBeNull();
+    await expect(saveFulfillment(accountShipping)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(changePrice(1200, null, randomUUID())).rejects.toMatchObject({ status: 404 });
+    await changePrice(1200, null);
+    await expect(changePrice(1300, null)).rejects.toMatchObject({ status: 409 });
+    const write = { cartId: cart.id, version: cart.version, fulfillment: accountShipping };
+    await expect(checkout.updatePortalStorefrontFulfillment(other(write))).rejects.toMatchObject({ statusCode: 404 });
+    await expect(checkout.updatePortalStorefrontFulfillment(viewer(write))).rejects.toMatchObject({ statusCode: 403 });
+    await expect(checkout.updatePortalStorefrontFulfillment(Object.assign(buyer(write), { organizationId: randomUUID() })))
+      .rejects.toMatchObject({ statusCode: 403 });
+    await expect(saveFulfillment({ ...accountShipping, payer: 'third_party' })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(saveFulfillment({ ...shipToRecipient, destination: { source: 'entered', address: { ...address, postalCode: 'bad' } } }))
+      .rejects.toMatchObject({ statusCode: 400 });
+    cart = await saveFulfillment(accountShipping);
+    expect(cart.shipping?.accountAddress?.address1).toBe('200 Account Road');
+    await expect(checkout.reviewPortalStorefrontCart(buyer())).rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining('not approved for online shipping') });
+    const savedTree = originalTree.treeJson as import('@shared/optionTreeV2').OptionTreeV2;
+    await db.update(schema.pbv2TreeVersions).set({
+      treeJson: { ...savedTree, meta: { ...savedTree.meta, shippingConfig: { shippingPolicy: 'shippable_estimate', baseWeight: 1, weightUnit: 'lb' } } },
+    }).where(eq(schema.pbv2TreeVersions.id, treeId));
+    const accountReview = await checkout.reviewPortalStorefrontCart(buyer());
+    expect(accountReview).toMatchObject({ fulfillmentMethod: 'ship', pickupLocation: null, shippingCents: 1200,
+      shipping: { destination: { address1: '200 Account Road' }, blindShipping: false, carrier: 'UPS', payer: 'company' } });
+    cart = await saveFulfillment(shipToRecipient);
+    await expect(checkout.submitPortalStorefrontCart(buyer({ reviewToken: accountReview.reviewToken, submissionKey: randomUUID() })))
+      .rejects.toMatchObject({ statusCode: 409 });
+    const initial = await checkout.reviewPortalStorefrontCart(buyer());
+    expect(initial).toMatchObject({ shipping: { destination: { name: 'End recipient', state: 'OH', email: null },
+      blindShipping: true, blindSender: { address1: '100 Alternate Street', email: null } } });
+    await changePrice(1600, 1200);
+    const change = await checkout.submitPortalStorefrontCart(buyer({ reviewToken: initial.reviewToken, submissionKey: randomUUID() }));
+    if (change.status !== 'changed') throw new Error('The customer must accept the changed fixed charge');
+    expect(change.review.shippingCents).toBe(1600);
+    const counts = await orderCounts();
+    const payload = { reviewToken: change.review.reviewToken, submissionKey: randomUUID() };
+    const placed = await checkout.submitPortalStorefrontCart(buyer(payload));
+    if (placed.status !== 'placed') throw new Error('Expected a native shipping Order');
+    expect(await checkout.submitPortalStorefrontCart(buyer(payload))).toMatchObject({ orderId: placed.orderId, fulfillmentMethod: 'ship' });
+    expect(await orderCounts()).toEqual({ orders: counts.orders + 1, invoices: counts.invoices + 1, intake: counts.intake + 1 });
+    const [order] = await db.select().from(schema.orders).where(eq(schema.orders.id, placed.orderId));
+    expect(order).toMatchObject({ shippingMethod: 'ship', shippingChargeDecision: 'manual', shippingCents: 1600, carrier: 'UPS',
+      shipToName: 'End recipient', shipToAddress1: '300 Recipient Road', shipToEmail: null, blindShipping: true,
+      blindShippingAddressSource: 'custom', blindShippingAddress: { address1: '100 Alternate Street' } });
+    const [invoice] = await db.select().from(schema.invoices).where(eq(schema.invoices.orderId, order.id));
+    expect(invoice).toMatchObject({ shippingCents: 1600, totalCents: change.review.totalCents, taxCents: change.review.taxCents });
+    const financials = await calculateEditableOrderFinancialSnapshot(db, { organizationId, orderId: order.id });
+    expect(Math.round((financials?.total ?? 0) * 100)).toBe(change.review.totalCents);
+    expect(await resolveShipmentShippingContext(organizationId, [order.id])).toMatchObject({ source: 'order', blindShipping: true,
+      destination: { address1: '300 Recipient Road' }, blindSender: { address1: '100 Alternate Street' } });
+    expect(await canonicalFulfillmentOperations.previewShipmentDraft(organizationId, { scope: 'SINGLE_ORDER', orderIds: [order.id] }))
+      .toMatchObject({ carrier: 'UPS', shippingContext: { destination: { address1: '300 Recipient Road' }, blindShipping: true } });
+    await expect(generatePackingSlipHtmlForOrder(organizationId, order.id)).rejects.toMatchObject({ status: 409 });
+    const [untouched] = await db.select().from(schema.customers).where(eq(schema.customers.id, customerId));
+    expect(untouched.shippingStreet1).toBe('200 Account Road');
+    expect(await pool.query('select 1 from shipment_orders where order_id = $1', [order.id])).toMatchObject({ rowCount: 0 });
+
+    await changePrice(0, 1600);
+    await checkout.addPortalStorefrontCartLine(buyer(product));
+    await saveTestOrderDetails(buyer);
+    cart = await checkout.getPortalStorefrontCart(buyer());
+    await saveFulfillment(accountShipping);
+    const absorbed = await checkout.reviewPortalStorefrontCart(buyer());
+    expect(absorbed).toMatchObject({ shippingCents: 0, fulfillmentMethod: 'ship' });
+    await changePrice(null, 0);
+    await expect(checkout.submitPortalStorefrontCart(buyer({ reviewToken: absorbed.reviewToken, submissionKey: randomUUID() })))
+      .rejects.toMatchObject({ statusCode: 409 });
+    await changePrice(0, null);
+    const restored = await checkout.reviewPortalStorefrontCart(buyer());
+    const freeOrder = await checkout.submitPortalStorefrontCart(buyer({ reviewToken: restored.reviewToken, submissionKey: randomUUID() }));
+    if (freeOrder.status !== 'placed') throw new Error('Expected an absorbed shipping Order');
+    const [free] = await db.select().from(schema.orders).where(eq(schema.orders.id, freeOrder.orderId));
+    expect(free).toMatchObject({ shippingMethod: 'ship', shippingChargeDecision: 'free', shippingCents: 0, blindShipping: false });
+    const [freeInvoice] = await db.select().from(schema.invoices).where(eq(schema.invoices.orderId, free.id));
+    expect(freeInvoice).toMatchObject({ shippingCents: 0, totalCents: restored.totalCents });
+    const [sameOrder] = await db.select().from(schema.orders).where(eq(schema.orders.id, order.id));
+    expect(sameOrder.shippingCents).toBe(1600);
+  } finally {
+    await db.update(schema.customerPortalCompanySettings).set({ portalShippingChargeCents: null })
+      .where(eq(schema.customerPortalCompanySettings.customerId, customerId));
+    await db.update(schema.pbv2TreeVersions).set({ treeJson: originalTree.treeJson }).where(eq(schema.pbv2TreeVersions.id, treeId));
+    await db.update(schema.organizations).set({ settings: org.settings }).where(eq(schema.organizations.id, organizationId));
+    await db.update(schema.customers).set({
+      shippingStreet1: originalCustomer.shippingStreet1, shippingCity: originalCustomer.shippingCity, shippingState: originalCustomer.shippingState,
+      shippingCountry: originalCustomer.shippingCountry, shippingPostalCode: originalCustomer.shippingPostalCode,
+      billingStreet1: originalCustomer.billingStreet1, billingCity: originalCustomer.billingCity, billingState: originalCustomer.billingState,
+      billingCountry: originalCustomer.billingCountry, billingPostalCode: originalCustomer.billingPostalCode,
+    }).where(eq(schema.customers.id, customerId));
+  }
+});
+
 databaseTest('simultaneous same-key submissions commit one Order and Invoice', async () => {
   const buyer = await additionalAccess();
   const review = await prepareOneLineCart(buyer);

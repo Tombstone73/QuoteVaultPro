@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
 
 import { db } from "../db";
+import { StaffOperationError } from "../operations";
 import { customerContacts, customers, materials, orderLineItems, orders, products } from "@shared/schema";
 import {
   collectLineItemProductionMaterialIds,
@@ -226,6 +227,8 @@ export async function generatePackingSlipHtmlForOrder(organizationId: string, or
       shipToCountry: orders.shipToCountry,
       shipToPhone: orders.shipToPhone,
       shippingAddress: orders.shippingAddress,
+      blindShipping: orders.blindShipping,
+      customerBlindShipping: customers.blindShipping,
       customerName: customers.companyName,
     })
     .from(orders)
@@ -234,6 +237,9 @@ export async function generatePackingSlipHtmlForOrder(organizationId: string, or
     .limit(1);
 
   if (!order) return null;
+  if (order.blindShipping ?? order.customerBlindShipping === true) {
+    throw new StaffOperationError(409, "Use the Packing Slip in Shipments for blind shipping. It uses the confirmed alternate sender.");
+  }
 
   const contact = order.contactId
     ? (await db

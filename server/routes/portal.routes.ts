@@ -49,7 +49,7 @@ import { staffOperationsFor, StaffOperationError } from '../operations';
 import {
   addPortalStorefrontCartLine, getPortalStorefrontCart, removePortalStorefrontCartFile,
   removePortalStorefrontCartLine, reviewPortalStorefrontCart, submitPortalStorefrontCart,
-  updatePortalStorefrontCartLine, updatePortalStorefrontOrderDetails, uploadPortalStorefrontCartFile,
+  updatePortalStorefrontCartLine, updatePortalStorefrontFulfillment, updatePortalStorefrontOrderDetails, uploadPortalStorefrontCartFile,
 } from "../services/portalStorefrontCheckout.service";
 
 type PortalHandler<T> = (req: Request) => Promise<T>;
@@ -409,6 +409,7 @@ export function registerPortalRoutes(
     ? ops.read('portal.diagnostics.cart', await diagnosticCartActor(req), {}) : getPortalStorefrontCart(req)));
   app.post("/api/portal/cart/items", ...portalMiddlewares, portalPost(addPortalStorefrontCartLine));
   app.patch("/api/portal/cart/details", ...portalMiddlewares, portalPost(updatePortalStorefrontOrderDetails));
+  app.patch("/api/portal/cart/fulfillment", ...portalMiddlewares, portalPost(updatePortalStorefrontFulfillment));
   app.put("/api/portal/cart/items/:lineId", ...portalMiddlewares,
     portalPostById("lineId", updatePortalStorefrontCartLine));
   app.delete("/api/portal/cart/items/:lineId", ...portalMiddlewares,

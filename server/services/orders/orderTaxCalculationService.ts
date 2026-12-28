@@ -1,12 +1,13 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 
-import { customers, orderLineItems, orders, organizations, products } from "@shared/schema";
+import { companySettings, customers, orderLineItems, orders, organizations, portalStorefrontCarts, products } from "@shared/schema";
 import { calculateQuoteOrderTotals, getOrganizationTaxSettings, type LineItemInput, type OrderTaxPolicy } from "../../quoteOrderPricing";
 import { db } from "../../db";
 import { synchronizeOrderBackedInvoiceFromOrderInTransaction } from "../../invoicesService";
 import { scopedOrderLine, scopedOrderLineId } from "../../lib/financialRepairTenantScope";
 import { getBillableBundleRoots } from "../lineItemBundles";
 import { validateDirectOrderDiscount } from "./directOrderDiscount";
+import type { TaxAddress } from "../../pricingService";
 
 type TaxableOrderLine = {
   id?: string;
@@ -45,6 +46,7 @@ async function calculateTaxForLines(executor: any, input: {
   taxOverrideMode?: "auto" | "exempt" | "rate" | string | null;
   taxRateOverride?: string | number | null;
   discount?: number;
+  shippingTaxAddresses?: { shipFrom: TaxAddress | null; shipTo: TaxAddress };
 }) {
   const [organization] = await executor.select().from(organizations)
     .where(eq(organizations.id, input.organizationId)).limit(1);
@@ -82,7 +84,8 @@ async function calculateTaxForLines(executor: any, input: {
     postalCode: customer.postalCode,
   } : null;
   const taxPolicy = resolveOrderTaxPolicy(input.taxOverrideMode, input.taxRateOverride);
-  const totals = await calculateQuoteOrderTotals(taxLines, getOrganizationTaxSettings(organization), customer, null, shipTo, taxPolicy, input.discount);
+  const totals = await calculateQuoteOrderTotals(taxLines, getOrganizationTaxSettings(organization), customer,
+    input.shippingTaxAddresses?.shipFrom ?? null, input.shippingTaxAddresses?.shipTo ?? shipTo, taxPolicy, input.discount);
   return { billableLines, totals };
 }
 
@@ -107,12 +110,31 @@ export async function calculateEditableOrderFinancialSnapshot(executor: any, inp
   projectedLines?: (typeof orderLineItems.$inferSelect)[];
   proposedHeader?: Partial<Pick<typeof orders.$inferSelect,'customerId'|'discount'|'shippingCents'|'taxOverrideMode'|'taxRateOverride'>>;
 }) {
-  const [stored] = await executor.select().from(orders).where(and(
+  const [stored] = await executor.select({
+    ...getTableColumns(orders),
+    storefrontShipping: sql<boolean>`exists (select 1 from ${portalStorefrontCarts}
+      where ${portalStorefrontCarts.organizationId} = ${orders.organizationId} and ${portalStorefrontCarts.orderId} = ${orders.id}
+      and ${portalStorefrontCarts.status} = 'submitted' and ${portalStorefrontCarts.fulfillment}->>'method' = 'ship')`,
+  }).from(orders).where(and(
     eq(orders.id, input.orderId),
     eq(orders.organizationId, input.organizationId),
   )).limit(1);
   if (!stored) return null;
-  const order={...stored,...input.proposedHeader};
+  const { storefrontShipping, ...storedOrder } = stored;
+  const order={...storedOrder,...input.proposedHeader};
+  // Keep storefront shipping edits on the same destination-based tax path as
+  // checkout. Staff and converted pickup Orders retain their existing source.
+  let shippingTaxAddresses: { shipFrom: TaxAddress | null; shipTo: TaxAddress } | undefined;
+  if (order.shippingMethod === 'ship' && storefrontShipping) {
+    const [settings] = await executor.select({ address: companySettings.physicalAddress }).from(companySettings)
+      .where(eq(companySettings.organizationId, input.organizationId)).limit(1);
+    const origin = settings?.address;
+    shippingTaxAddresses = { shipFrom: origin ? {
+      country: origin.country || 'US', state: origin.state, city: origin.city, postalCode: origin.postalCode,
+    } : null, shipTo: {
+      country: order.shipToCountry, state: order.shipToState, city: order.shipToCity, postalCode: order.shipToPostalCode,
+    } };
+  }
   const storedLines = input.projectedLines ?? await executor.select().from(orderLineItems).where(scopedOrderLine(input.orderId, input.organizationId)).orderBy(orderLineItems.sortOrder, orderLineItems.id);
   const lines = input.proposedLineTotal ? storedLines.map((line:typeof orderLineItems.$inferSelect) => line.id===input.proposedLineTotal!.lineItemId ? {...line,totalPrice:input.proposedLineTotal!.totalPrice,productId:input.proposedLineTotal!.productId??line.productId}:line) : storedLines;
   const { billableLines, totals } = await calculateTaxForLines(executor, {
@@ -122,6 +144,7 @@ export async function calculateEditableOrderFinancialSnapshot(executor: any, inp
     taxOverrideMode: (order as any).taxOverrideMode,
     taxRateOverride: (order as any).taxRateOverride,
     discount: Number(order.discount) || 0,
+    shippingTaxAddresses,
   });
   // A later price edit may shrink the selling amount below a saved fixed
   // discount. Abort its transaction rather than persist mismatched tax/total.

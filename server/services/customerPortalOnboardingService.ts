@@ -79,6 +79,7 @@ type CompanySettingLike = {
   customerId: string;
   state: PortalCompanyState | string;
   portalOrderingEnabled?: boolean;
+  portalShippingChargeCents?: number | null;
 };
 
 export type PortalOnboardingContact = {
@@ -104,6 +105,7 @@ export type PortalOnboardingCompanyRow = {
   companyName: string;
   companyPortalState: PortalCompanyState;
   portalOrderingEnabled: boolean;
+  portalShippingChargeCents: number | null;
   primaryContactName: string | null;
   primaryContactEmail: string | null;
   eligibleContactsCount: number;
@@ -333,6 +335,7 @@ export function buildPortalOnboardingRows(input: {
         companyName: company.companyName,
         companyPortalState: (settingsByCustomer.get(company.id)?.state as PortalCompanyState | undefined) ?? "enabled",
         portalOrderingEnabled: settingsByCustomer.get(company.id)?.portalOrderingEnabled === true,
+        portalShippingChargeCents: settingsByCustomer.get(company.id)?.portalShippingChargeCents ?? null,
         primaryContactName: primary?.name ?? null,
         primaryContactEmail: primary?.email ?? null,
         eligibleContactsCount: mappedContacts.filter((contact) => contact.eligible).length,

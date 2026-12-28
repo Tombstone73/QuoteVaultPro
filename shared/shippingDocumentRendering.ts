@@ -34,8 +34,14 @@ export function renderShippingDocumentHtml(
   let body: string;
   if (type === "packing_slip") {
     // No customer/organization identity, IDs, logistics, notes, prices or history projection.
-    const packingItems = source.lines.map((line) => `<section class="line-item"><strong>${display(line.description)}</strong><p>Order ${display(orderLabel(line.orderId))}</p><div class="line-meta"><div><strong>Qty</strong><p>${display(line.quantity)}</p></div><div><strong>Size</strong><p>${display(line.size)}</p></div></div><p><strong>Material</strong><br>${display(line.material)}</p></section>`).join("");
-    body = `${header("Packing Slip")}<p class="notice">Not an invoice</p><div class="parties">${party("From", source.sender)}${party("Ship To", source.destination)}</div>${orders}<h2>Line items</h2>${packingItems || "<p>No saved allocated items.</p>"}<footer>Generated for packing only. Amounts are intentionally omitted.</footer>`;
+    const isStorefrontBlindPacking = source.blindShipping && source.storefrontBlindPacking === true;
+    const packingItems = source.lines.map((line, index) => {
+      const item = isStorefrontBlindPacking ? `Item ${index + 1}` : display(line.description);
+      const orderReference = isStorefrontBlindPacking ? "" : `<p>Order ${display(orderLabel(line.orderId))}</p>`;
+      const material = isStorefrontBlindPacking ? "" : `<p><strong>Material</strong><br>${display(line.material)}</p>`;
+      return `<section class="line-item"><strong>${item}</strong>${orderReference}<div class="line-meta"><div><strong>Qty</strong><p>${display(line.quantity)}</p></div><div><strong>Size</strong><p>${display(line.size)}</p></div></div>${material}</section>`;
+    }).join("");
+    body = `${header("Packing Slip")}<p class="notice">Not an invoice</p><div class="parties">${party("From", source.sender)}${party("Ship To", source.destination)}</div>${isStorefrontBlindPacking ? "" : orders}<h2>Line items</h2>${packingItems || "<p>No saved allocated items.</p>"}<footer>Generated for packing only. Amounts are intentionally omitted.</footer>`;
   } else if (type === "package_ticket") {
     const packages = selectedPackage ? [selectedPackage] : source.packages;
     if (!packages.length) throw new Error("No saved packages are available for Package Tickets.");

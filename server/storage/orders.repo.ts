@@ -1702,6 +1702,9 @@ export class OrdersRepository {
         shipToCountry?: string | null;
         shipToPhone?: string | null;
         shipToEmail?: string | null;
+        blindShipping?: boolean | null;
+        blindShippingAddressSource?: "customer" | "custom" | null;
+        blindShippingAddress?: typeof orders.$inferInsert.blindShippingAddress;
         carrier?: string | null;
         carrierAccountNumber?: string | null;
         shippingInstructions?: string | null;
@@ -1833,6 +1836,9 @@ export class OrdersRepository {
                 shipToCountry: data.shipToCountry ?? null,
                 shipToPhone: data.shipToPhone ?? null,
                 shipToEmail: data.shipToEmail ?? null,
+                blindShipping: data.blindShipping ?? null,
+                blindShippingAddressSource: data.blindShippingAddressSource ?? null,
+                blindShippingAddress: data.blindShippingAddress ?? null,
                 carrier: data.carrier ?? null,
                 carrierAccountNumber: data.carrierAccountNumber ?? null,
                 shippingInstructions: data.shippingInstructions ?? null,

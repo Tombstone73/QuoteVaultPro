@@ -55,6 +55,7 @@ export type ShippingDocumentSource = {
   trackingNumber: string | null;
   destination: ShippingParty;
   blindShipping: boolean;
+  storefrontBlindPacking?: boolean;
   sender: ShippingParty;
   orders: Array<{ id: string; orderNumber: string; customerId: string | null; customerName: string | null; poNumber: string | null }>;
   lines: ShippingDocumentLine[];
@@ -97,6 +98,7 @@ export const shippingDocumentSourceSchema: z.ZodType<ShippingDocumentSource> = z
   trackingNumber: z.string().nullable(),
   destination: shippingPartySchema,
   blindShipping: z.boolean(),
+  storefrontBlindPacking: z.boolean().optional(),
   sender: shippingPartySchema,
   orders: z.array(z.object({
     id: z.string().min(1), orderNumber: z.string(), customerId: z.string().nullable(),

@@ -1944,6 +1944,9 @@
     },
     {
       "idx":302,"version":"7","when":1799539200000,"tag":"0308_portal_storefront_order_details","breakpoints":true
+    },
+    {
+      "idx":303,"version":"7","when":1799625600000,"tag":"0309_portal_storefront_shipping","breakpoints":true
     }
   ]
 }

@@ -3360,6 +3360,7 @@ export const portalStorefrontCarts = pgTable("portal_storefront_carts", {
   version: integer("version").notNull().default(0),
   lines: jsonb("lines").$type<PortalStorefrontCartLine[]>().notNull().default(sql`'[]'::jsonb`),
   orderDetails: jsonb("order_details").$type<import('./portalStorefrontOrderDetails').PortalStorefrontOrderDetails | null>(),
+  fulfillment: jsonb("fulfillment").$type<import('./portalStorefrontFulfillment').PortalStorefrontFulfillment | null>(),
   review: jsonb("review").$type<Record<string, unknown> | null>(),
   submissionKey: varchar("submission_key", { length: 64 }),
   orderId: varchar("order_id").references(() => orders.id, { onDelete: "restrict" }),
@@ -3370,6 +3371,7 @@ export const portalStorefrontCarts = pgTable("portal_storefront_carts", {
   uniqueIndex("portal_storefront_carts_one_open_uidx").on(table.organizationId, table.accessId).where(sql`${table.status} = 'open'`),
   uniqueIndex("portal_storefront_carts_submission_uidx").on(table.organizationId, table.submissionKey).where(sql`${table.submissionKey} IS NOT NULL`),
   index("portal_storefront_carts_customer_idx").on(table.organizationId, table.customerId),
+  index("portal_storefront_carts_order_idx").on(table.organizationId, table.orderId).where(sql`${table.orderId} IS NOT NULL`),
 ]);
 
 export const portalStorefrontCartFiles = pgTable("portal_storefront_cart_files", {
@@ -3420,6 +3422,7 @@ export const customerPortalCompanySettings = pgTable("customer_portal_company_se
   customerId: varchar("customer_id").notNull().references(() => customers.id, { onDelete: "cascade" }),
   state: varchar("state", { length: 30 }).notNull().default("enabled").$type<"disabled" | "enabled" | "suspended">(),
   portalOrderingEnabled: boolean("portal_ordering_enabled").notNull().default(false),
+  portalShippingChargeCents: integer("portal_shipping_charge_cents"),
   enabledAt: timestamp("enabled_at", { withTimezone: true }),
   suspendedAt: timestamp("suspended_at", { withTimezone: true }),
   updatedByUserId: varchar("updated_by_user_id").references(() => users.id, { onDelete: "set null" }),
@@ -3429,6 +3432,7 @@ export const customerPortalCompanySettings = pgTable("customer_portal_company_se
   uniqueIndex("customer_portal_company_settings_org_customer_uidx").on(table.organizationId, table.customerId),
   index("customer_portal_company_settings_org_idx").on(table.organizationId),
   index("customer_portal_company_settings_state_idx").on(table.state),
+  check("portal_shipping_charge_nonnegative", sql`${table.portalShippingChargeCents} >= 0`),
 ]);
 
 export const customerPortalOnboardingBatches = pgTable("customer_portal_onboarding_batches", {

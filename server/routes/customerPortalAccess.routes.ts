@@ -4,6 +4,7 @@ import { registerCustomerPortalOperations } from '../operations/customerPortal';
 import { registerPortalMailOperations } from '../services/portalMailSubmissions';
 import { staffOperationsFor, staffActorFromRequest } from '../operations';
 import { z } from "zod";
+import { portalShippingChargeChangeSchema } from '@shared/portalStorefrontFulfillment';
 import { and, eq } from "drizzle-orm";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { db } from "../db";
@@ -215,6 +216,15 @@ export function registerCustomerPortalAccessAdminRoutes(app: Express, deps: Admi
     if (!parsed.success) return res.status(400).json({ success: false, message: 'Select a valid ordering setting.' });
     try {
       const data = await execute(req, 'portal.set_customer_ordering', { ...parsed.data, customerId: req.params.customerId });
+      res.json({ success: true, data });
+    } catch (err) { return sendRouteError(res, err); }
+  });
+
+  app.patch('/api/customers/:customerId/portal-shipping', ...adminGuards, async (req, res) => {
+    const parsed = portalShippingChargeChangeSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ success: false, message: 'Enter a valid USD shipping charge or turn shipping off.' });
+    try {
+      const data = await execute(req, 'portal.set_customer_shipping_charge', { ...parsed.data, customerId: req.params.customerId });
       res.json({ success: true, data });
     } catch (err) { return sendRouteError(res, err); }
   });
