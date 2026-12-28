@@ -25,11 +25,11 @@ import { useApproveInvoicesForAccounting, useBatchSendInvoices, useBulkMarkInvoi
 import { useToast } from "@/hooks/use-toast";
 import { endOfMonth, format, startOfMonth, subDays, subMonths } from "date-fns";
 import { ROUTES } from "@/config/routes";
-import { canTakePaymentFromInvoiceList, getInvoiceListTakePaymentPath } from "@/lib/invoiceListPayment";
+import { canTakePaymentFromInvoiceList, getInvoiceListSelectionKind, getInvoiceListTakePaymentPath } from "@/lib/invoiceListPayment";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { getNextInvoiceSortState, type InvoiceSortKey } from "@/lib/invoiceListSort";
 import { getInvoiceEmailActionState } from "@/lib/invoiceEmailActionState";
-import { applyVisibleRowSelection } from "@/lib/visibleRowRangeSelection";
+import { getVisibleRowRangeIds } from "@/lib/visibleRowRangeSelection";
 import { getInvoiceTotalsVisible, setInvoiceTotalsVisible } from "@/lib/invoiceDashboardPreferences";
 import { hasExplicitInvoiceListFilters, INVOICE_LIST_COLUMN_FILTER_PARAM_KEYS, normalizeInvoiceListCustomerIds, normalizeInvoiceListSearchQuery, parseInvoiceListUrlState, updateInvoiceListUrlState, type InvoiceListUrlState } from "@/lib/invoiceListUrlState";
 import { buildListDetailPath } from "@/lib/listDetailNavigationContext";
@@ -374,7 +374,8 @@ export default function InvoicesListPage() {
   const setStatusFilter = (nextStatus: string) => updateListState({ status: nextStatus === "all" ? undefined : nextStatus }, true);
   const setIncludePaidHistorical = (nextValue: boolean) => updateListState({ includePaidHistorical: nextValue ? "1" : undefined }, true);
   const setIncludeCanceled = (nextValue: boolean) => updateListState({ includeCanceled: nextValue ? "1" : undefined }, true);
-  const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<Set<string>>(() => new Set());
+  const [selectedInvoices, setSelectedInvoices] = useState<Map<string, "document" | "payment">>(() => new Map());
+  const selectedInvoiceIds = Array.from(selectedInvoices.keys());
   const assistantPageState = JSON.stringify({
     filters: { ...(statusFilter !== 'all' ? { status: statusFilter } : {}),
       ...(includePaidHistorical ? { includePaidHistorical: '1' } : {}),
@@ -382,7 +383,7 @@ export default function InvoicesListPage() {
       ...(customerIds ? { customerIds } : {}),
       ...(normalizeInvoiceListSearchQuery(search) ? { search: normalizeInvoiceListSearchQuery(search) } : {}),
       ...columnFilters, page: String(page), pageSize: String(pageSize), sortBy: sortKey, sortDir },
-      selected: Array.from(selectedInvoiceIds),
+      selected: selectedInvoiceIds,
   });
   useEffect(() => {
     const state = JSON.parse(assistantPageState) as { filters: Record<string, string>; selected: string[] };
@@ -458,13 +459,12 @@ export default function InvoicesListPage() {
   const totalCount = pagination?.totalCount ?? 0;
   const totalPages = pagination?.totalPages ?? 1;
   const currentPage = pagination?.page ?? page;
-  const isInvoiceSelectable = (invoice: InvoiceListItem) => {
-    const status = String(invoice.status || "").toLowerCase();
-    return !["void", "canceled", "cancelled"].includes(status)
-      && String(invoice.importSource || "").toLowerCase() !== "quickbooks"
-      && !invoice.isHistorical;
-  };
-  const accountingApprovableInvoices = filteredInvoices.filter(isInvoiceSelectable);
+  const visibleSelectionKinds = new Map(filteredInvoices.map((invoice) => [
+    invoice.id, getInvoiceListSelectionKind(invoice, bulkPermissions?.payment === true),
+  ]));
+  const selectableInvoiceIds = Array.from(visibleSelectionKinds, ([id, kind]) => kind ? id : null)
+    .filter((id): id is string => id !== null);
+  const isInvoiceSelectable = (invoice: InvoiceListItem) => Boolean(visibleSelectionKinds.get(invoice.id));
   const invoiceSelectionScope = useMemo(() => JSON.stringify({
     page,
     pageSize,
@@ -485,8 +485,12 @@ export default function InvoicesListPage() {
     invoiceSelectionAnchorRef.current = null;
     invoiceCheckboxClickRef.current = null;
   }, [invoiceSelectionScope]);
-  const selectedCount = selectedInvoiceIds.size;
-  const allVisibleApprovableSelected = accountingApprovableInvoices.length > 0 && accountingApprovableInvoices.every((invoice) => selectedInvoiceIds.has(invoice.id));
+  const selectedCount = selectedInvoices.size;
+  const paymentOnlySelection = Array.from(selectedInvoices.values()).includes("payment");
+  const selectionPermissions = paymentOnlySelection && bulkPermissions
+    ? { send: false, markSent: false, approve: false, payment: bulkPermissions.payment }
+    : bulkPermissions;
+  const allVisibleSelected = selectableInvoiceIds.length > 0 && selectableInvoiceIds.every((id) => selectedInvoices.has(id));
   // Accept legacy single-value parameters together with the canonical CSV
   // form while restoring a deterministic set for the selectors and chips.
   const includedCustomerIds = discreteValues([customerIds, customerId].filter(Boolean).join(","));
@@ -740,39 +744,41 @@ export default function InvoicesListPage() {
     return text || EMPTY_VALUE;
   };
 
+  const updateSelection = (ids: string[], checked: boolean) => {
+    setSelectedInvoices((current) => {
+      const next = new Map(current);
+      for (const id of ids) {
+        const kind = visibleSelectionKinds.get(id);
+        if (checked && kind) next.set(id, kind);
+        if (!checked) next.delete(id);
+      }
+      return next;
+    });
+  };
+
   const toggleSelected = (invoiceId: string, checked: boolean, useShiftRange = false) => {
-    setSelectedInvoiceIds((current) => {
-      const nextSelection = applyVisibleRowSelection({
-        currentSelection: current,
+    const rangeIds = useShiftRange
+      ? getVisibleRowRangeIds({
         rows: filteredInvoices,
         getId: (invoice) => invoice.id,
         anchorId: invoiceSelectionAnchorRef.current,
         targetId: invoiceId,
-        checked,
-        shiftKey: useShiftRange,
-        isSelectable: isInvoiceSelectable,
-      });
-      return nextSelection.selectedIds;
-    });
+        isSelectable: (invoice) => isInvoiceSelectable(invoice) || (!checked && selectedInvoices.has(invoice.id)),
+      })
+      : null;
+    updateSelection(rangeIds ?? [invoiceId], checked);
     invoiceSelectionAnchorRef.current = invoiceId;
   };
 
   const toggleAllVisible = (checked: boolean) => {
     invoiceSelectionAnchorRef.current = null;
     invoiceCheckboxClickRef.current = null;
-    setSelectedInvoiceIds((current) => {
-      const next = new Set(current);
-      accountingApprovableInvoices.forEach((invoice) => {
-        if (checked) next.add(invoice.id);
-        else next.delete(invoice.id);
-      });
-      return next;
-    });
+    updateSelection(checked ? selectableInvoiceIds : Array.from(visibleSelectionKinds.keys()), checked);
   };
 
   const handleBatchSend = async () => {
-    const invoiceIds = Array.from(selectedInvoiceIds);
-    if (invoiceIds.length === 0) return;
+    const invoiceIds = selectedInvoiceIds;
+    if (paymentOnlySelection || invoiceIds.length === 0) return;
 
     try {
       const idempotencyKey = crypto.randomUUID();
@@ -792,22 +798,22 @@ export default function InvoicesListPage() {
         title: "Invoice delivery queued",
         description: `${summary.queued || 0} queued${summary.alreadyQueued ? summary.blocked?.some((job) => job.status === 'needs_review') ? `, ${summary.alreadyQueued} needs review` : `, ${summary.alreadyQueued} already active` : ''}${summary.skipped.length ? `, ${summary.skipped.length} skipped` : ''}.`,
       });
-      setSelectedInvoiceIds(new Set());
+      setSelectedInvoices(new Map());
     } catch (error: any) {
       toast({ title: "Batch queue failed", description: error.message, variant: "destructive" });
     }
   };
 
   const confirmBulkMarkSent = async () => {
-    const invoiceIds = Array.from(selectedInvoiceIds);
-    if (!invoiceIds.length) return;
+    const invoiceIds = selectedInvoiceIds;
+    if (paymentOnlySelection || !invoiceIds.length) return;
     try {
       const result = await bulkMarkInvoicesSent.mutateAsync(invoiceIds);
       toast({
         title: 'Invoices marked as sent',
         description: `${result.marked} marked as sent${result.skipped.length ? `; ${result.skipped.length} skipped.` : '.'}`,
       });
-      setSelectedInvoiceIds(new Set());
+      setSelectedInvoices(new Map());
       setMarkSelectedSentOpen(false);
     } catch (error: any) {
       toast({ title: 'Mark as sent failed', description: error.message, variant: 'destructive' });
@@ -877,13 +883,13 @@ export default function InvoicesListPage() {
   };
 
   const handleApproveSelected = async () => {
-    const ids = Array.from(selectedInvoiceIds);
-    if (!ids.length) return;
+    const ids = selectedInvoiceIds;
+    if (paymentOnlySelection || !ids.length) return;
     try {
       const response = await approveInvoices.mutateAsync(ids);
       const result = response.data || response;
       toast({ title: 'Accounting approval updated', description: `${result.approved || 0} approved${result.skipped ? `, ${result.skipped} skipped` : ''}.` });
-      setSelectedInvoiceIds(new Set());
+      setSelectedInvoices(new Map());
     } catch (error: any) {
       toast({ title: 'Accounting approval failed', description: error.message, variant: 'destructive' });
     }
@@ -906,7 +912,7 @@ export default function InvoicesListPage() {
   const renderInvoiceHead = (column: ColumnConfig) => {
     switch (column.id) {
       case "select":
-        return <TitanTableHead key={column.id} className="relative z-0 px-2"><Checkbox checked={allVisibleApprovableSelected} onCheckedChange={(checked) => toggleAllVisible(checked === true)} aria-label="Select all visible accounting-approvable invoices" />{renderResizeHandle(column)}</TitanTableHead>;
+        return <TitanTableHead key={column.id} className="relative z-0 px-2"><Checkbox checked={allVisibleSelected} onCheckedChange={(checked) => toggleAllVisible(checked === true)} aria-label="Select all eligible visible invoices" />{renderResizeHandle(column)}</TitanTableHead>;
       case "actions": return <ConfiguredColumnHead key={column.id} label={column.label} align="right" className="sticky right-0 z-10 bg-background" divider={renderResizeHandle(column)} />;
       default: return renderSortableHead(column);
     }
@@ -914,7 +920,7 @@ export default function InvoicesListPage() {
 
   const renderInvoiceCell = (invoice: InvoiceListItem, column: ColumnConfig) => {
     switch (column.id) {
-      case "select": return <TitanTableCell key={column.id} className="px-2" onClick={(event) => event.stopPropagation()}><Checkbox checked={selectedInvoiceIds.has(invoice.id)} disabled={!isInvoiceSelectable(invoice)} onClickCapture={(event) => { invoiceCheckboxClickRef.current = { invoiceId: invoice.id, shiftKey: event.shiftKey }; }} onCheckedChange={(checked) => { const click = invoiceCheckboxClickRef.current; invoiceCheckboxClickRef.current = null; toggleSelected(invoice.id, checked === true, click?.invoiceId === invoice.id && click.shiftKey); }} aria-label={`Select invoice ${invoice.invoiceNumber}`} /></TitanTableCell>;
+      case "select": return <TitanTableCell key={column.id} className="px-2" onClick={(event) => event.stopPropagation()}><Checkbox checked={selectedInvoices.has(invoice.id)} disabled={!selectedInvoices.has(invoice.id) && !isInvoiceSelectable(invoice)} onClickCapture={(event) => { invoiceCheckboxClickRef.current = { invoiceId: invoice.id, shiftKey: event.shiftKey }; }} onCheckedChange={(checked) => { const click = invoiceCheckboxClickRef.current; invoiceCheckboxClickRef.current = null; toggleSelected(invoice.id, checked === true, click?.invoiceId === invoice.id && click.shiftKey); }} aria-label={`Select invoice ${invoice.invoiceNumber}`} /></TitanTableCell>;
       case "customer": return <ResizableTableCell key={column.id} columnId={column.id}><div className="truncate font-medium" title={textOrEmpty(invoice.customerName || invoice.companyName)}>{textOrEmpty(invoice.customerName || invoice.companyName)}</div></ResizableTableCell>;
       case "contact": return <ResizableTableCell key={column.id} columnId={column.id}><div className="truncate" title={textOrEmpty(invoice.contactName)}>{textOrEmpty(invoice.contactName)}</div>{invoice.contactEmail && <div className="truncate text-xs text-muted-foreground" title={invoice.contactEmail}>{invoice.contactEmail}</div>}</ResizableTableCell>;
       case "jobName": return <ResizableTableCell key={column.id} columnId={column.id}><div className="truncate" title={textOrEmpty(invoice.jobName || invoice.orderName)}>{textOrEmpty(invoice.jobName || invoice.orderName)}</div></ResizableTableCell>;
@@ -1021,7 +1027,7 @@ export default function InvoicesListPage() {
             </Button>}
           </div>
         </div>
-        <MultiInvoicePaymentDialog open={customerPaymentOpen && bulkPermissions?.payment === true} onOpenChange={setCustomerPaymentOpen} invoiceIds={Array.from(selectedInvoiceIds)} onSuccess={() => setSelectedInvoiceIds(new Set())} />
+        <MultiInvoicePaymentDialog open={customerPaymentOpen && bulkPermissions?.payment === true} onOpenChange={setCustomerPaymentOpen} invoiceIds={selectedInvoiceIds} onSuccess={() => setSelectedInvoices(new Map())} />
         {showTotals && (
           <dl className="grid grid-cols-2 divide-x divide-titan-border-subtle rounded-titan-lg border border-titan-border-subtle bg-titan-bg-card lg:grid-cols-4" data-testid="invoice-summary-strip">
             <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 px-3 py-1.5">
@@ -1048,7 +1054,7 @@ export default function InvoicesListPage() {
           </DataCard>
         )}
 
-        <InvoiceBulkActions selectedCount={selectedCount} permissions={bulkPermissions}
+        <InvoiceBulkActions selectedCount={selectedCount} permissions={selectionPermissions}
           sending={batchSendInvoices.isPending} markingSent={bulkMarkInvoicesSent.isPending} approving={approveInvoices.isPending}
           onSend={() => void handleBatchSend()} onMarkSent={() => setMarkSelectedSentOpen(true)}
           onApprove={() => void handleApproveSelected()} onAddPayment={() => setCustomerPaymentOpen(true)} />

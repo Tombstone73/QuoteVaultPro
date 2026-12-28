@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { canTakePaymentFromInvoiceList, getInvoiceListTakePaymentPath } from "@/lib/invoiceListPayment";
+import { canTakePaymentFromInvoiceList, getInvoiceListSelectionKind, getInvoiceListTakePaymentPath } from "@/lib/invoiceListPayment";
 import type { InvoiceListItem } from "@/hooks/useInvoices";
 
 const invoicesPageSource = readFileSync("client/src/pages/invoices.tsx", "utf8");
@@ -226,13 +226,13 @@ describe("Invoices List payment entry point", () => {
 
   it("keeps bulk selection explicit across page navigation", () => {
     expect(invoicesPageSource).toContain("selectedInvoiceIds");
-    expect(invoicesPageSource).toContain("Select all visible accounting-approvable invoices");
+    expect(invoicesPageSource).toContain("Select all eligible visible invoices");
     expect(invoicesPageSource).toContain("setPage((current) => Math.min(totalPages, current + 1))");
-    expect(invoicesPageSource).not.toContain("setSelectedInvoiceIds(new Set())\n              setPage");
+    expect(invoicesPageSource).not.toContain("setSelectedInvoices(new Map())\n              setPage");
   });
 
   it("uses a current-visible-row range helper without changing bulk selection authority", () => {
-    expect(invoicesPageSource).toContain("applyVisibleRowSelection");
+    expect(invoicesPageSource).toContain("getVisibleRowRangeIds");
     expect(invoicesPageSource).toContain("invoiceSelectionAnchorRef");
     expect(invoicesPageSource).toContain("invoiceSelectionScope");
     expect(invoicesPageSource).toContain("onClickCapture");
@@ -242,6 +242,31 @@ describe("Invoices List payment entry point", () => {
   it("shows the Take Payment action for an eligible invoice", () => {
     expect(canTakePaymentFromInvoiceList(invoice())).toBe(true);
     expect(invoicesPageSource).toContain("Take Payment");
+  });
+
+  it.each(["quickbooks", "csv"])("limits approved %s imports to authorized payment selection", (importSource) => {
+    const imported = invoice({
+      importSource, customerId: "customer-1", externalAccountingId: "source-1", totalCents: 12500,
+      historicalArState: "historical_open_ar_reconciled", historicalArSourceBalanceCents: 10000,
+      historicalArApprovedAt: new Date("2026-12-17T12:00:00Z"), historicalArApprovedByUserId: "approver-1",
+      historicalArApprovalEvidence: { sourceInvoiceId: "source-1", customerId: "customer-1", sourceStatus: "open",
+        sourceDate: "2026-09-09", paymentEvidence: "verified_balance", originalCents: 12500, remainingCents: 10000 },
+    });
+    expect(canTakePaymentFromInvoiceList(imported)).toBe(true);
+    expect(getInvoiceListSelectionKind(imported, true)).toBe("payment");
+    expect(getInvoiceListSelectionKind(imported, false)).toBeNull();
+    expect(getInvoiceListSelectionKind(invoice(), false)).toBe("document");
+    for (const ineligible of [
+      { ...imported, isHistorical: true },
+      { ...imported, historicalArApprovedAt: null },
+      { ...imported, status: "draft" },
+      { ...imported, displayRemaining: 0 },
+    ] as InvoiceListItem[]) {
+      expect(canTakePaymentFromInvoiceList(ineligible)).toBe(false);
+      expect(getInvoiceListSelectionKind(ineligible, true)).toBeNull();
+    }
+    expect(invoicesPageSource).toContain("paymentOnlySelection && bulkPermissions");
+    expect(invoicesPageSource).toContain("permissions={selectionPermissions}");
   });
 
   it("routes Take Payment to the canonical invoice detail workflow", () => {
