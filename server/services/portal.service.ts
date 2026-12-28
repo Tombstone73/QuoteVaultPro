@@ -16,7 +16,7 @@ import { resolveHistoricalArState } from '@shared/historicalArAuthority';
 import { hasEstablishedInvoiceDate, hasFirstApprovalInvoiceDateAnchor } from '@shared/invoicePaymentTerms';
 import { invoiceDocumentDatePart } from '../lib/invoiceDocumentDate';
 
-import { canPortalPlaceOrder } from './portalStorefrontCheckout.policy';
+import { storefrontOrderingBlockedReason } from './portalStorefrontOrdering';
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import type { Request } from "express";
 import { z } from "zod";
@@ -119,6 +119,7 @@ export type PortalSessionDto = {
     canViewOrders: boolean;
     canViewQuotes: boolean;
     canPlaceOrders: boolean;
+    orderingBlockedReason: string | null;
     canRespondToQuotes: boolean;
     canRespondToProofs: boolean;
     canUploadFiles: boolean;
@@ -1353,6 +1354,7 @@ export async function getPortalSession(req: Request): Promise<PortalSessionDto> 
   const userName = `${(req as any).user?.firstName || ""} ${(req as any).user?.lastName || ""}`.trim();
   const contactName = await findPortalContactName(scope, portalEmail);
   const canExecutePreviewPayments = staffPreview ? await canExecuteStaffPortalPreviewPayment(req) : false;
+  const orderingBlockedReason = await storefrontOrderingBlockedReason(req, scope);
 
   return {
     userId,
@@ -1391,7 +1393,8 @@ export async function getPortalSession(req: Request): Promise<PortalSessionDto> 
       canEditProfile: !staffPreview && portalRoleAllows(portalAccessRole(req), "profile"),
       canViewOrders: true,
       canViewQuotes: true,
-      canPlaceOrders: canPortalPlaceOrder((req as any).portalAccess?.accessRole, Boolean(staffPreview)),
+      canPlaceOrders: orderingBlockedReason === null,
+      orderingBlockedReason,
     },
   };
 }

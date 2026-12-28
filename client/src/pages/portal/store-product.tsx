@@ -142,7 +142,9 @@ function ProductOption({
   );
 }
 
-function Configuration({ product, cartLine, canOrder }: { product: PortalStoreProductDto; cartLine?: PortalCartLineDto; canOrder: boolean }) {
+function Configuration({ product, cartLine, canOrder, orderingBlockedReason }: {
+  product: PortalStoreProductDto; cartLine?: PortalCartLineDto; canOrder: boolean; orderingBlockedReason?: string | null;
+}) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [cartError, setCartError] = useState<string | null>(null);
@@ -206,6 +208,10 @@ function Configuration({ product, cartLine, canOrder }: { product: PortalStorePr
       await queryClient.invalidateQueries({ queryKey: ['/api/portal/cart'] });
       navigate('/portal/cart');
     } catch (error) {
+      if (error instanceof PortalApiError && error.status === 403) {
+        void queryClient.invalidateQueries({ queryKey: ['/api/portal/me'] });
+        void queryClient.invalidateQueries({ queryKey: ['/api/portal/cart'] });
+      }
       setCartError(error instanceof Error ? error.message : 'Could not save this cart item. Please retry.');
     } finally { setAdding(false); }
   }
@@ -265,7 +271,9 @@ function Configuration({ product, cartLine, canOrder }: { product: PortalStorePr
             </Button>
             {cartError ? <p role="alert" className="text-sm text-destructive">{cartError}</p> : null}
             <p className="text-xs text-muted-foreground">Pickup only. Artwork and tax are reviewed in the cart.</p>
-          </div> : <p className="text-xs text-muted-foreground">{product.orderable ? 'Ordering requires a Buyer or Company Admin account.' : 'This Product is available for pricing preview. Contact the shop to order.'}</p>}
+          </div> : <p className="text-xs text-muted-foreground">{product.orderable
+            ? orderingBlockedReason ?? 'Ordering requires a Buyer or Company Admin account.'
+            : 'This Product is available for pricing preview. Contact the shop to order.'}</p>}
           <div className="border-t border-border/70 pt-4 text-xs leading-relaxed text-muted-foreground">
             <p>Tax is calculated at checkout. Shipping is not available for portal Orders yet.</p>
           </div>
@@ -325,7 +333,8 @@ export default function PortalStoreProductPage() {
           </div>
         </div>
       </header>
-      {product.pricingAvailable ? <Configuration key={`${product.id}:${editingLine?.id ?? 'new'}`} product={product} cartLine={editingLine} canOrder={sessionQuery.data?.permissions.canPlaceOrders === true} /> : (
+      {product.pricingAvailable ? <Configuration key={`${product.id}:${editingLine?.id ?? 'new'}`} product={product} cartLine={editingLine}
+        canOrder={sessionQuery.data?.permissions.canPlaceOrders === true} orderingBlockedReason={sessionQuery.data?.permissions.orderingBlockedReason} /> : (
         <Card><CardContent className="py-8"><p className="font-medium">Product pricing is not configured</p><p className="mt-1 text-sm text-muted-foreground">This product is available to browse. Contact us for a quote.</p></CardContent></Card>
       )}
     </div>

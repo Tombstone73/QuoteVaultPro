@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useToast } from "@/hooks/use-toast";
@@ -44,6 +45,7 @@ type PortalCompanyRow = {
   customerId: string;
   companyName: string;
   companyPortalState: "disabled" | "enabled" | "suspended";
+  portalOrderingEnabled: boolean;
   primaryContactName: string | null;
   primaryContactEmail: string | null;
   eligibleContactsCount: number;
@@ -77,6 +79,7 @@ const filters = [
   ["missing_email", "Missing email / contact"],
   ["no_portal_access", "No portal access"],
   ["portal_enabled", "Portal enabled"],
+  ["ordering_enabled", "Online ordering allowed"],
   ["no_eligible_email", "No eligible email"],
   ["multiple_contacts", "Multiple contacts"],
   ["already_active", "Already active"],
@@ -131,6 +134,29 @@ export default function CustomerPortalAccessPage() {
   const [selectedContacts, setSelectedContacts] = useState<Set<string>>(new Set());
   const [accessRoles, setAccessRoles] = useState<Record<string, PortalAccessRole>>({});
   const [reviewAction, setReviewAction] = useState<BulkAction | null>(null);
+
+  const orderingPath = '/api/customer-portal-onboarding/online-ordering';
+  const orderingQuery = useQuery<{ data: { enabled: boolean } }>({
+    queryKey: [orderingPath],
+    queryFn: async () => (await apiRequest('GET', orderingPath)).json(),
+  });
+  const organizationOrderingEnabled = orderingQuery.data?.data.enabled;
+  const orderingUpdate = useMutation({
+    mutationFn: async ({ customerId, enabled }: { customerId?: string; enabled: boolean }) => {
+      const path = customerId ? `/api/customers/${encodeURIComponent(customerId)}/portal-ordering` : orderingPath;
+      return apiRequest('PATCH', path, { enabled, expectedEnabled: !enabled });
+    },
+    onSuccess: (_result, { customerId, enabled }) => {
+      if (!customerId) queryClient.setQueryData([orderingPath], { data: { enabled } });
+      toast({ title: customerId
+        ? (enabled ? 'Company ordering enabled' : 'Company ordering revoked')
+        : (enabled ? 'Online ordering enabled' : 'Online ordering paused') });
+    },
+    onError: (error) => toast({ title: 'Could not save online ordering', description: parseApiError(error), variant: 'destructive' }),
+    onSettled: async (_result, _error, { customerId }) => {
+      await queryClient.invalidateQueries({ queryKey: [customerId ? '/api/customer-portal-onboarding/companies' : orderingPath] });
+    },
+  });
 
   const query = useQuery<{ success: true; data: PortalOnboardingResponse }>({
     queryKey: ["/api/customer-portal-onboarding/companies", filter, search],
@@ -264,6 +290,19 @@ export default function CustomerPortalAccessPage() {
         subtitle="Portal access is available by default to eligible customer contacts. Invitations are optional setup convenience; suspend access only when needed."
       />
       <ContentLayout>
+        <DataCard className="flex flex-wrap items-center justify-between gap-3 p-4">
+          <div>
+            <h2 className="font-semibold">Online ordering</h2>
+            <p className="text-sm text-muted-foreground">Only opted-in companies can order approved products. Pausing checkout keeps saved carts.</p>
+          </div>
+          {orderingQuery.isError ? <Button variant="outline" onClick={() => void orderingQuery.refetch()}>Retry ordering settings</Button> :
+            <label className="flex items-center gap-2 text-sm font-medium">
+              {organizationOrderingEnabled === undefined ? 'Loading' : organizationOrderingEnabled ? 'Enabled' : 'Paused'}
+              <Switch aria-label="Organization online ordering" checked={organizationOrderingEnabled === true}
+                disabled={organizationOrderingEnabled === undefined || orderingUpdate.isPending}
+                onCheckedChange={(enabled) => orderingUpdate.mutate({ enabled })} />
+            </label>}
+        </DataCard>
         <div className="grid gap-3 md:grid-cols-6">
           {[
             ["Companies", summary?.companies ?? 0],
@@ -343,20 +382,21 @@ export default function CustomerPortalAccessPage() {
                 <TableHead>Active</TableHead>
                 <TableHead>Access rollout</TableHead>
                 <TableHead>Company State</TableHead>
+                <TableHead>Online ordering</TableHead>
                 <TableHead>Warnings</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {query.isLoading && (
                 <TableRow>
-                  <TableCell colSpan={10} className="h-24 text-center text-muted-foreground">
+                  <TableCell colSpan={11} className="h-24 text-center text-muted-foreground">
                     <Loader2 className="mx-auto h-5 w-5 animate-spin" />
                   </TableCell>
                 </TableRow>
               )}
               {!query.isLoading && rows.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={10} className="h-24 text-center text-muted-foreground">No companies match this review.</TableCell>
+                  <TableCell colSpan={11} className="h-24 text-center text-muted-foreground">No companies match this review.</TableCell>
                 </TableRow>
               )}
               {rows.map((row) => (
@@ -392,6 +432,14 @@ export default function CustomerPortalAccessPage() {
                   <TableCell><Badge variant={stateBadgeVariant(row.rolloutStatus)}>{rolloutStatusLabel(row.rolloutStatus)}</Badge></TableCell>
                   <TableCell>
                     <Badge variant={stateBadgeVariant(row.companyPortalState)}>{row.companyPortalState}</Badge>
+                  </TableCell>
+                  <TableCell>
+                    <label className="flex items-center gap-2 whitespace-nowrap text-sm">
+                      <Switch aria-label={`Allow online ordering for ${row.companyName}`} checked={row.portalOrderingEnabled === true}
+                        disabled={orderingUpdate.isPending || typeof row.portalOrderingEnabled !== 'boolean'}
+                        onCheckedChange={(enabled) => orderingUpdate.mutate({ customerId: row.customerId, enabled })} />
+                      {row.portalOrderingEnabled ? (organizationOrderingEnabled === false ? 'Allowed · paused' : 'Allowed') : 'Off'}
+                    </label>
                   </TableCell>
                   <TableCell>
                     <div className="flex max-w-[260px] flex-wrap gap-1">

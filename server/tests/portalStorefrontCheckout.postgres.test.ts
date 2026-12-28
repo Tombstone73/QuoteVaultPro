@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { Request } from 'express';
 import { Pool } from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import * as schema from '@shared/schema';
 import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
 import { createPbv2BannerProductTreeJson } from '@shared/pbv2/starterTree';
@@ -29,6 +29,7 @@ jest.unstable_mockModule('../db', () => ({
 
 let checkout: typeof import('../services/portalStorefrontCheckout.service');
 let storefront: typeof import('../services/portalStorefront.service');
+let orderingOperations: import('../operations').StaffOperationRegistry;
 const organizationId = randomUUID();
 const customerId = randomUUID();
 const userId = randomUUID();
@@ -40,6 +41,7 @@ let submittedOrderId: string;
 let submittedKey: string;
 let submittedToken: string;
 const createdUserIds = [userId];
+const operator = { organizationId, userId, organizationRole: 'admin', permissions: [] };
 
 function validSelections() {
   const selections: Record<string, string | number | boolean> = {};
@@ -100,9 +102,37 @@ async function orderCounts() {
   return result.rows[0] as { orders: number; invoices: number; intake: number };
 }
 
+function setOrdering(target: 'organization' | 'customer', enabled: boolean, tx?: import('../operations').StaffOperationTransaction) {
+  const input = { enabled, expectedEnabled: !enabled, ...(target === 'customer' ? { customerId } : {}) };
+  const apply = (runner: import('../operations').StaffOperationTransaction) =>
+    orderingOperations.execute(`portal.set_${target}_ordering`, operator, input, runner);
+  return tx ? apply(tx) : db.transaction(apply);
+}
+
+async function expectWaitFor(blockerPid: number) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const { rows } = await pool.query("select exists(select 1 from pg_stat_activity where datname = current_database() and $1::int = any(pg_blocking_pids(pid))) as blocked", [blockerPid]);
+    if (rows[0].blocked) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error('Expected a transaction to wait on the ordering permission lock.');
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((fulfill, fail) => { resolve = fulfill; reject = fail; });
+  return { promise, resolve, reject };
+}
+
 beforeAll(async () => {
   checkout = await import('../services/portalStorefrontCheckout.service');
   storefront = await import('../services/portalStorefront.service');
+  const { StaffOperationRegistry } = await import('../operations');
+  const { registerCustomerPortalOperations } = await import('../operations/customerPortal');
+  orderingOperations = new StaffOperationRegistry();
+  registerCustomerPortalOperations(orderingOperations);
   const identity = await pool.query(`select current_database() as name, host(inet_server_addr()) as host,
     to_regclass('public.portal_storefront_carts')::text as carts,
     to_regclass('public.portal_storefront_cart_files')::text as files`);
@@ -141,6 +171,8 @@ beforeAll(async () => {
     values ($1, $2, $3, 'ACTIVE', 2, $4::jsonb)`,
   [treeId, organizationId, productId, JSON.stringify(tree)]);
   await pool.query(`update products set pbv2_active_tree_version_id = $1 where id = $2`, [treeId, productId]);
+  await setOrdering('organization', true);
+  await setOrdering('customer', true);
 });
 
 afterAll(async () => {
@@ -157,6 +189,133 @@ databaseTest('storefront service rejects portal mutations without active scoped 
     id: randomUUID(), organizationId: otherOrganizationId,
   }, user: { id: randomUUID() }, body: {} };
   await expect(checkout.submitPortalStorefrontCart(req as never)).rejects.toMatchObject({ statusCode: 403 });
+});
+
+databaseTest('organization and customer permission independently gate checkout', async () => {
+  const portal = await import('../services/portal.service');
+  const input = { productId, treeVersionId: treeId, quantity: 1, widthIn: 24, heightIn: 18, selections: validSelections() };
+  await setOrdering('organization', false);
+  try {
+    expect(await portal.getPortalSession(request())).toMatchObject({ permissions: { canPlaceOrders: false, canRespondToQuotes: true, canPayInvoices: true, canRespondToProofs: true, canUploadFiles: true, canViewOrders: true } });
+    await expect(checkout.addPortalStorefrontCartLine(request(input))).rejects.toMatchObject({ statusCode: 403, message: expect.stringContaining('paused') });
+  } finally { await setOrdering('organization', true); }
+  await setOrdering('customer', false);
+  try {
+    await expect(checkout.addPortalStorefrontCartLine(request(input))).rejects.toMatchObject({ statusCode: 403, message: expect.stringContaining('not enabled for your company') });
+  } finally { await setOrdering('customer', true); }
+  expect(await portal.getPortalSession(request())).toMatchObject({ permissions: { canPlaceOrders: true } });
+  expect(await checkout.getPortalStorefrontCart(request())).toMatchObject({ id: null, canOrder: true });
+  const [other] = await db.insert(schema.customers).values({ organizationId, companyName: 'Non-participating company' }).returning();
+  const otherUser = randomUUID();
+  createdUserIds.push(otherUser);
+  await db.insert(schema.users).values({ id: otherUser });
+  const [otherAccess] = await db.insert(schema.customerPortalAccess).values({ organizationId, customerId: other.id,
+    userId: otherUser, email: `${otherUser}@example.invalid`, status: 'ACTIVE', accessRole: 'BUYER' }).returning();
+  const otherRequest = Object.assign(request(input), {
+    portalCustomerId: other.id, portalCustomer: other, portalAccess: otherAccess, user: { id: otherUser },
+  });
+  await expect(checkout.addPortalStorefrontCartLine(otherRequest)).rejects.toMatchObject({ statusCode: 403, message: expect.stringContaining('not enabled for your company') });
+  for (const role of ['BILLING', 'VIEWER'] as const) {
+    const contact = await additionalAccess(role);
+    await expect(checkout.addPortalStorefrontCartLine(contact(input))).rejects.toMatchObject({ statusCode: 403 });
+  }
+  const companyAdmin = await additionalAccess('COMPANY_ADMIN');
+  expect(await checkout.getPortalStorefrontCart(companyAdmin())).toMatchObject({ canOrder: true });
+  const original = request(input);
+  await pool.query("update customer_portal_access set status = 'SUSPENDED' where id = $1", [accessId]);
+  try {
+    await expect(checkout.addPortalStorefrontCartLine(original)).rejects.toMatchObject({ statusCode: 403 });
+  } finally { await pool.query("update customer_portal_access set status = 'ACTIVE' where id = $1", [accessId]); }
+});
+
+databaseTest.each(['organization', 'customer'] as const)('%s permission changes after review preserve the cart and block all writes', async (target) => {
+  const buyer = await additionalAccess();
+  const review = await prepareOneLineCart(buyer);
+  const cart = await checkout.getPortalStorefrontCart(buyer());
+  const line = cart.lines[0];
+  const before = await orderCounts();
+  await setOrdering(target, false);
+  try {
+    await expect(checkout.addPortalStorefrontCartLine(buyer())).rejects.toMatchObject({ statusCode: 403 });
+    await expect(checkout.updatePortalStorefrontCartLine(buyer(), line.id)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(checkout.removePortalStorefrontCartLine(buyer(), line.id)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(checkout.uploadPortalStorefrontCartFile(buyer(), line.id)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(checkout.removePortalStorefrontCartFile(buyer(), randomUUID())).rejects.toMatchObject({ statusCode: 403 });
+    await expect(checkout.reviewPortalStorefrontCart(buyer())).rejects.toMatchObject({ statusCode: 403 });
+    await expect(checkout.submitPortalStorefrontCart(buyer({ reviewToken: review.reviewToken, submissionKey: randomUUID() })))
+      .rejects.toMatchObject({ statusCode: 403 });
+    expect(await orderCounts()).toEqual(before);
+    expect(await checkout.getPortalStorefrontCart(buyer())).toMatchObject({ id: cart.id, version: cart.version, lines: cart.lines, canOrder: false });
+    const portal = await import('../services/portal.service');
+    expect((await storefront.listPortalStorefrontProducts(buyer())).items).toEqual(expect.arrayContaining([expect.objectContaining({ id: productId })]));
+    expect(await storefront.pricePortalStorefrontConfiguration(buyer(), productId, line)).toMatchObject({ priceAvailable: true });
+    expect(await portal.listPortalOrders(buyer())).toBeInstanceOf(Array);
+    expect(await portal.listPortalInvoices(buyer())).toBeInstanceOf(Array);
+    expect(await portal.listPortalProofs(buyer())).toBeInstanceOf(Array);
+  } finally { await setOrdering(target, true); }
+  expect(await checkout.getPortalStorefrontCart(buyer())).toMatchObject({ id: cart.id, version: cart.version, canOrder: true });
+});
+
+databaseTest.each(['organization', 'customer'] as const)('submission waits for an in-flight %s permission change', async (target) => {
+  const buyer = await additionalAccess();
+  const review = await prepareOneLineCart(buyer);
+  const before = await orderCounts();
+  const entered = deferred<number>();
+  const finish = deferred<void>();
+  const change = db.transaction(async tx => {
+    await setOrdering(target, false, tx);
+    const { rows } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+    entered.resolve(rows[0].pid);
+    await finish.promise;
+  });
+  void change.catch(entered.reject);
+  try {
+    const pid = await entered.promise;
+    const submission = checkout.submitPortalStorefrontCart(buyer({ reviewToken: review.reviewToken, submissionKey: randomUUID() }));
+    const denied = expect(submission).rejects.toMatchObject({ statusCode: 403 });
+    void denied.catch(() => {});
+    try { await expectWaitFor(pid); } finally { finish.resolve(); }
+    await denied;
+    expect(await orderCounts()).toEqual(before);
+  } finally {
+    finish.resolve();
+    try { await change; } finally { await setOrdering(target, true); }
+  }
+});
+
+databaseTest('submission serializes with a later administrative revocation and retries cannot reopen the cart', async () => {
+  const buyer = await additionalAccess();
+  const review = await prepareOneLineCart(buyer);
+  const before = await orderCounts();
+  const entered = deferred<number>();
+  const finish = deferred<void>();
+  const { canonicalOrderOperations } = await import('../services/orders/canonicalOrderOperations');
+  const original = canonicalOrderOperations.createInTransaction.bind(canonicalOrderOperations);
+  const spy = jest.spyOn(canonicalOrderOperations, 'createInTransaction').mockImplementationOnce(async (tx, input) => {
+    const { rows } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+    entered.resolve(rows[0].pid);
+    await finish.promise;
+    return original(tx, input);
+  });
+  const payload = { reviewToken: review.reviewToken, submissionKey: randomUUID() };
+  const submission = checkout.submitPortalStorefrontCart(buyer(payload));
+  void submission.catch(entered.reject);
+  let revocation: Promise<unknown> | undefined;
+  try {
+    const pid = await entered.promise;
+    revocation = setOrdering('customer', false);
+    void revocation.catch(() => {});
+    try { await expectWaitFor(pid); } finally { finish.resolve(); }
+    expect(await submission).toMatchObject({ status: 'placed' });
+    await revocation;
+    await expect(checkout.submitPortalStorefrontCart(buyer(payload))).rejects.toMatchObject({ statusCode: 403 });
+    expect(await orderCounts()).toEqual({ orders: before.orders + 1, invoices: before.invoices + 1, intake: before.intake + 1 });
+  } finally {
+    finish.resolve();
+    await Promise.allSettled([submission, revocation]);
+    spy.mockRestore();
+    await setOrdering('customer', true);
+  }
 });
 
 databaseTest('canonical two-line checkout persists exactly one Order, linked Invoice, and staff intake', async () => {
@@ -558,9 +717,16 @@ databaseTest('Viewer and Billing cannot convert a visible Quote; Buyer approval 
   const foreign = buyer();
   foreign.portalCustomerId = randomUUID();
   await expect(portal.approvePortalQuote(foreign, quote.id)).rejects.toMatchObject({ statusCode: 403 });
-  const approved = await portal.approvePortalQuote(buyer(), quote.id);
+  await setOrdering('organization', false);
+  await setOrdering('customer', false);
+  const [approved, repeated] = await (async () => {
+    try { return [await portal.approvePortalQuote(buyer(), quote.id), await portal.approvePortalQuote(buyer(), quote.id)]; }
+    finally {
+      await setOrdering('customer', true);
+      await setOrdering('organization', true);
+    }
+  })();
   expect(approved?.order?.id).toBeTruthy();
-  const repeated = await portal.approvePortalQuote(buyer(), quote.id);
   expect(repeated?.order?.id).toBe(approved?.order?.id);
   const after = await orderCounts();
   expect(after.orders).toBe(before.orders + 1);

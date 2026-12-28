@@ -220,6 +220,7 @@ export const organizations = pgTable("organizations", {
   slug: varchar("slug", { length: 100 }).notNull().unique(), // URL-friendly identifier
   type: organizationTypeEnum("type").notNull().default('internal'), // internal = single-tenant mode, external_saas = multi-tenant SaaS
   status: organizationStatusEnum("status").notNull().default('active'),
+  portalOrderingEnabled: boolean("portal_ordering_enabled").notNull().default(false),
   settings: jsonb("settings").$type<{
     timezone?: string;
     dateFormat?: string;
@@ -317,6 +318,7 @@ export const organizations = pgTable("organizations", {
 
 export const insertOrganizationSchema = createInsertSchema(organizations).omit({
   id: true,
+  portalOrderingEnabled: true,
   createdAt: true,
   updatedAt: true,
 }).extend({
@@ -3415,6 +3417,7 @@ export const customerPortalCompanySettings = pgTable("customer_portal_company_se
   organizationId: varchar("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
   customerId: varchar("customer_id").notNull().references(() => customers.id, { onDelete: "cascade" }),
   state: varchar("state", { length: 30 }).notNull().default("enabled").$type<"disabled" | "enabled" | "suspended">(),
+  portalOrderingEnabled: boolean("portal_ordering_enabled").notNull().default(false),
   enabledAt: timestamp("enabled_at", { withTimezone: true }),
   suspendedAt: timestamp("suspended_at", { withTimezone: true }),
   updatedByUserId: varchar("updated_by_user_id").references(() => users.id, { onDelete: "set null" }),

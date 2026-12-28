@@ -48,6 +48,18 @@ test('a read-only portal role cannot review or submit', () => {
   expect(request).not.toHaveBeenCalled();
 });
 
+test('a paused cart retains its saved lines and explains why checkout is unavailable', () => {
+  const currentCart = cartHook.mock.results.at(-1)?.value;
+  cartHook.mockReturnValue({ ...currentCart, data: { ...currentCart.data,
+    canOrder: false, orderingBlockedReason: 'Online ordering is paused by the shop.' } });
+  act(() => { root.render(<MemoryRouter><PortalCartPage /></MemoryRouter>); });
+  expect(host.textContent).toContain('Online ordering is paused by the shop.');
+  expect(host.textContent).toContain('design.pdf');
+  const reviewButton = Array.from(host.querySelectorAll('button')).find(button => button.textContent === 'Review totals');
+  expect(reviewButton?.disabled).toBe(true);
+  expect(request).not.toHaveBeenCalled();
+});
+
 test('reviews authoritative pickup totals and places the Order without a payment action', async () => {
   request.mockImplementation((path: string) => path === '/review' ? Promise.resolve({
     cartVersion: 2, reviewToken: 'review-1', currency: 'USD', fulfillmentMethod: 'pickup',
