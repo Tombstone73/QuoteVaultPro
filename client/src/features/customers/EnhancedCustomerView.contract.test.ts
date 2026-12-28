@@ -15,7 +15,7 @@ test('Customer Detail displays the shared human-readable payment terms', () => {
 test('the actual Customer Detail invoice table renders the operational invoice fields and shared direct actions', () => {
   for (const label of [
     'Invoice #', 'Job / Order', 'PO #', 'Order #', 'Invoice Date', 'Last Sent', 'Due Date',
-    'Approval', 'Job Status', 'Total', 'Balance', 'Invoice Status', 'Actions',
+    'Approval', 'Job Status', 'Total', 'Remaining Balance', 'Days Overdue', 'Invoice Status', 'Actions',
   ]) expect(source).toContain(label);
   expect(invoiceTable).toContain('InvoiceSendQuickAction');
   expect(invoiceTable).toContain('CloseJobOverrideDialog');
@@ -33,7 +33,7 @@ test('the actual Customer Detail invoice table uses compact approval labels', ()
 });
 
 test('the rendered Customer Detail invoice table owns its persistent layout and server-backed sort state', () => {
-  expect(invoiceTable).toContain('useInvoicesPage');
+  expect(invoiceTable).toContain('useCustomerInvoicesPage');
   expect(invoiceTable).toContain('customer_detail_invoices');
   expect(invoiceTable).toContain('customerInvoiceSortApiField');
   expect(invoiceTable).toContain('persistCustomerInvoiceTableSortPreference');
@@ -70,9 +70,8 @@ test('the Customer Detail invoice badge is stable across bounded pages and is ze
 
 test('the Customer Detail invoice table keeps its bounded page and filter-specific rows independent of the tab total', () => {
   expect(invoiceTable).toContain('const [pageSize, setPageSize] = useState(50);');
-  expect(invoiceTable).toContain('status: statusFilter === "all" ? undefined : statusFilter,');
+  expect(invoiceTable).toContain('customerInvoiceFilter,');
   expect(invoiceTable).toContain('search: searchQuery || undefined,');
-  expect(invoiceTable).toContain('includePaidHistorical: true,');
   expect(invoiceTable).toContain('page,');
   expect(invoiceTable).toContain('pageSize,');
   expect(invoiceTable).toContain('invoices.map((inv: InvoiceListItem) => (');
@@ -144,7 +143,7 @@ test('Customer Detail rows open canonical workspaces with customer-scoped list c
   expect(invoiceTable).toContain('invoiceNavigationSource');
   expect(invoiceTable).toContain('params.set("includePaidHistorical", "1");');
   expect(invoiceTable).toContain('invoiceReturnPath');
-  expect(invoiceTable).toContain('customerId, page: String(page), pageSize: String(pageSize)');
+  expect(invoiceTable).toContain('customerId, customerInvoiceFilter, page: String(page), pageSize: String(pageSize)');
   expect(ordersTable).toContain('buildListDetailPath(');
   expect(ordersTable).toContain('orderNavigationSource');
   expect(ordersTable).toContain('orderReturnPath');

@@ -12,6 +12,8 @@ import { db } from '../db';
 import { storage } from '../storage';
 import { CustomersRepository } from '../storage/customers.repo';
 import { getCustomerCreditExposure, getListCustomerCreditExposures } from '../services/customerCreditExposureService';
+import { getOrganizationTimezone } from '../services/orderDueDateService';
+import { organizationBusinessToday } from '../lib/orderDueDate';
 import { canManageCustomerCommercialConfiguration } from '../services/customerCommercialConfigurationAccess';
 import { updateCustomersCommercialConfigurationInTransaction } from '../services/customerBulkCommercialConfiguration.service';
 import { canonicalCustomerContactOperations } from '../services/customers/canonicalCustomerContactOperations';
@@ -122,7 +124,9 @@ export const customerDetail = defineStaffRead({ id: 'customers.detail', descript
       return {id:row.id,companyName:row.companyName,status:row.status,customerType:row.customerType,email:row.email,phone:row.phone,website:row.website,contactCount:contacts.total,
         contacts:contacts.items.map(({id,firstName,lastName,email,phone})=>({id,firstName,lastName,email,phone})),sourceLink:{entityType:'customer',entityId:row.id,label:row.companyName,href:`/customers/${encodeURIComponent(row.id)}`}};
     }
-    return { ...row, ...await getCustomerCreditExposure(actor.organizationId, row) };
+    const timezone = await getOrganizationTimezone(actor.organizationId);
+    const businessDate = organizationBusinessToday(new Date(), timezone);
+    return { ...row, ...await getCustomerCreditExposure(actor.organizationId, row, db, { businessDate, timezone }) };
   },sourceLinks:(data,i)=>i.view?[(data as {sourceLink:{entityId:string;label:string;href:string}}).sourceLink]:[] });
 
 function customerDetailEvidence():ReadEvidencePolicy {

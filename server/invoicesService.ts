@@ -3,6 +3,11 @@ import { lockInvoicePaymentContext, retireInvoicePaymentSessions } from './servi
 import { db } from './db';
 import { auditLogs, customerAccountCreditApplications, customerAccountCredits, customerContacts, customers, invoices, invoiceEmailLogs, invoiceLineItems, organizations, payments, orders, orderLineItems, stripeRefundRequests } from '../shared/schema';
 import { asc, count, desc, eq, and, ilike, inArray, isNull, notInArray, or, sql, ne } from 'drizzle-orm';
+import type { CustomerInvoiceFilter, CustomerInvoiceFilteredTotals, CustomerInvoicePaymentSelection, CustomerInvoiceReceivable } from '@shared/customerInvoiceReceivables';
+import type { InvoiceAccountingPaymentInput } from '@shared/invoiceAccountingDisplay';
+import { customerReceivableDaysOverdue, customerReceivableDueDate, matchesCustomerInvoiceFilter, projectCustomerExposureInvoice } from './lib/customerInvoiceReceivables';
+import { inspectCustomerPaymentInvoice } from './lib/customerPaymentInvoiceEligibility';
+import { addBusinessCalendarDays } from './lib/orderDueDate';
 import { InsertInvoice, InsertInvoiceEmailLog, InsertInvoiceLineItem, InsertPayment, type Invoice } from '../shared/schema';
 import { computeInvoicePaymentRollup, getInvoiceFinancialLifecycleStatus } from '../shared/rollups/invoicePaymentRollup';
 import { normalizeInvoiceAccountingDisplay } from '../shared/invoiceAccountingDisplay';
@@ -19,7 +24,7 @@ import { hydrateInvoiceLineItemsWithProductIdentity } from './services/invoiceLi
 import { ORDER_SHIPPING_INVOICE_MILESTONE, type BillingInvoiceMilestone, type InvoiceCreationSource } from '../shared/billingInvoicePolicy';
 import { isCanceledOrder } from '../shared/operationalState';
 import { scopedInvoiceLine, scopedOrderLine } from './lib/financialRepairTenantScope';
-import { getInvoiceFinancialPaymentEligibility } from '../shared/paymentOrchestration';
+import { getInvoiceFinancialPaymentEligibility, isBlockedInvoiceStatus } from '../shared/paymentOrchestration';
 import { normalizeInvoiceDashboardSummaryAggregates, type InvoiceDashboardSummary } from './lib/invoiceDashboardSummary';
 import {
   resolveBillingCustomerForOrder,
@@ -305,6 +310,7 @@ export interface ListInvoicesForOrganizationOptions {
    * with the trusted organization predicate below. */
   statuses?: readonly string[];
   customerId?: string;
+  customerInvoiceView?: { filter: CustomerInvoiceFilter; timezone: string; businessDate: string; selectionOnly?: boolean };
   customerIds?: string[];
   invoiceIds?: string[];
   orderId?: string;
@@ -348,6 +354,11 @@ export type InvoiceListPage = {
   totalsByCurrency: Array<{ currency: string; count: number; totalCents: number }>;
   totalPages: number;
   summary?: InvoiceDashboardSummary;
+  customerReceivables?: {
+    totals: CustomerInvoiceFilteredTotals[];
+    rows: Record<string, CustomerInvoiceReceivable>;
+    selection?: CustomerInvoicePaymentSelection[];
+  };
 };
 
 export type { InvoiceDashboardSummary } from './lib/invoiceDashboardSummary';
@@ -517,6 +528,10 @@ export async function listInvoicesPageForOrganization(
   const offset = Math.max(Number(opts.offset || 0), 0);
   const sortBy = normalizeInvoiceListSortBy(opts.sortBy);
   const sortDir = normalizeInvoiceListSortDir(opts.sortDir);
+  const customerView = opts.customerInvoiceView;
+  if (customerView && (!opts.customerId || opts.customerIds?.length || opts.columnFilters?.excludeCustomerId || opts.columnFilters?.excludeCustomerIds?.length)) {
+    throw new Error('Customer invoice receivables require a single customer.');
+  }
 
   const whereClauses: any[] = [eq(invoices.organizationId, opts.organizationId)];
   // This is the persisted state written by the QuickBooks historical importer
@@ -525,7 +540,9 @@ export async function listInvoicesPageForOrganization(
   const paidHistoricalState = sql`lower(coalesce(${invoices.status}, '')) = 'paid'
     and lower(coalesce(${invoices.importSource}, '')) = 'quickbooks'
     and coalesce(${invoices.isHistorical}, false)`;
-  const requestedStatuses = opts.statuses?.length ? Array.from(new Set(opts.statuses)) : opts.status ? [opts.status] : [];
+  const requestedStatuses = customerView
+    ? ['unpaid', 'sent'].filter(status => status === customerView.filter)
+    : opts.statuses?.length ? Array.from(new Set(opts.statuses)) : opts.status ? [opts.status] : [];
   const explicitlyFilteringPaidHistorical = requestedStatuses.includes('paid_historical');
   const statusPredicates = requestedStatuses.map((status) => {
     if (status === 'paid_historical') return paidHistoricalState;
@@ -683,8 +700,10 @@ export async function listInvoicesPageForOrganization(
   const sortExpression = invoiceListSortExpression(sortBy, opts.organizationId);
   const sortDirection = sortDir === 'asc' ? asc : desc;
 
-  const rowsQuery = db
-    .select({
+  const orderJoin = and(eq(orders.id, invoices.orderId), eq(orders.organizationId, opts.organizationId));
+  const customerJoin = and(eq(customers.id, canonicalInvoiceCustomerId), eq(customers.organizationId, opts.organizationId));
+  const contactJoin = and(eq(customerContacts.id, sql<string>`coalesce(${invoices.contactId}, ${orders.contactId})`), eq(customerContacts.organizationId, opts.organizationId));
+  const listFields = {
       invoice: invoices,
       effectiveCustomerId: canonicalInvoiceCustomerId,
       customerName: sql<string | null>`coalesce(${customers.companyName}, nullif(trim(concat_ws(' ', ${customerContacts.firstName}, ${customerContacts.lastName})), ''), ${customerContacts.email})`,
@@ -699,24 +718,98 @@ export async function listInvoicesPageForOrganization(
       orderStatus: orders.status,
       orderStatusPillValue: orders.statusPillValue,
       orderFulfillmentStatus: orders.fulfillmentStatus,
-    })
-    .from(invoices)
-    .leftJoin(orders, and(
-      eq(orders.id, invoices.orderId),
-      eq(orders.organizationId, opts.organizationId),
-    ))
-    .leftJoin(customers, and(
-      eq(customers.id, canonicalInvoiceCustomerId),
-      eq(customers.organizationId, opts.organizationId),
-    ))
-    .leftJoin(customerContacts, and(
-      eq(customerContacts.id, sql<string>`coalesce(${invoices.contactId}, ${orders.contactId})`),
-      eq(customerContacts.organizationId, opts.organizationId),
-    ))
-    .where(and(...whereClauses))
+  };
+  const invoiceListRows = () => db.select(listFields).from(invoices)
+    .leftJoin(orders, orderJoin).leftJoin(customers, customerJoin).leftJoin(customerContacts, contactJoin);
+  const rowsQuery = invoiceListRows().where(and(...whereClauses))
     .orderBy(sortDirection(sortExpression), desc(invoices.issueDate), desc(invoices.createdAt), desc(invoices.id))
     .limit(limit)
     .offset(offset);
+
+  function listItem(row: Awaited<typeof rowsQuery>[number]): EnrichedInvoiceListItem {
+    const { invoice, ...relations } = row;
+    return { ...invoice, ...relations };
+  }
+
+  if (customerView) {
+    // Read only the customer-scoped accounting inputs before filtering and paging.
+    // Preserve the canonical display rollup, including refunds and credit applications.
+    const candidates = await db.select({
+      id: invoices.id, customerId: invoices.customerId, contactId: invoices.contactId,
+      orderId: invoices.orderId, status: invoices.status, currency: invoices.currency,
+      totalCents: invoices.totalCents, amountPaid: invoices.amountPaid,
+      importSource: invoices.importSource, importedAt: invoices.importedAt, isHistorical: invoices.isHistorical,
+      qbInvoiceId: invoices.qbInvoiceId, externalAccountingId: invoices.externalAccountingId,
+      historicalArState: invoices.historicalArState, historicalArSourceBalanceCents: invoices.historicalArSourceBalanceCents,
+      historicalArApprovedAt: invoices.historicalArApprovedAt, historicalArApprovedByUserId: invoices.historicalArApprovedByUserId,
+      historicalArApprovalEvidence: invoices.historicalArApprovalEvidence,
+      accountingApprovedAt: invoices.accountingApprovedAt, accountingApprovalRevokedAt: invoices.accountingApprovalRevokedAt,
+      accountingApprovedVersion: invoices.accountingApprovedVersion, invoiceVersion: invoices.invoiceVersion,
+      qbSyncStatus: invoices.qbSyncStatus, lastQbSyncedVersion: invoices.lastQbSyncedVersion,
+      dueDate: invoices.dueDate, issueDate: invoices.issueDate, issuedAt: invoices.issuedAt, termsStartedAt: invoices.termsStartedAt,
+      order: { id: orders.id, customerId: orders.customerId, contactId: orders.contactId, state: orders.state, status: orders.status, canceledAt: orders.canceledAt },
+      payments: sql<InvoiceAccountingPaymentInput[]>`coalesce((select jsonb_agg(jsonb_build_object(
+        'id', ${payments.id}, 'status', ${payments.status}, 'amountCents', ${payments.amountCents}))
+        from ${payments} where ${payments.invoiceId} = ${invoices.id} and ${payments.organizationId} = ${opts.organizationId}), '[]'::jsonb)`,
+    }).from(invoices).leftJoin(orders, orderJoin).leftJoin(customers, customerJoin).leftJoin(customerContacts, contactJoin)
+      .where(and(...whereClauses))
+      .orderBy(...(sortBy === 'balance' || sortBy === 'dueDate' || opts.sortBy === 'daysOverdue' || customerView.selectionOnly
+        ? [] : [sortDirection(sortExpression)]), desc(invoices.issueDate), desc(invoices.createdAt), desc(invoices.id));
+
+    const totals = new Map<string, CustomerInvoiceFilteredTotals & { count: number; totalCents: number }>();
+    const today = customerView.businessDate;
+    const weekEnd = addBusinessCalendarDays(today, 7);
+    const matched = candidates.flatMap(invoice => {
+      const { display, bucket } = projectCustomerExposureInvoice(invoice, invoice.payments);
+      const dueDate = customerReceivableDueDate(invoice, customerView.timezone);
+      if (!matchesCustomerInvoiceFilter(customerView.filter, { ...invoice, displayStatus: display.displayStatus, bucket, dueDate }, today, weekEnd)) return [];
+      const remainingCents = isBlockedInvoiceStatus(invoice.status) ? 0 : display.remainingCents;
+      const payment = inspectCustomerPaymentInvoice(invoice, invoice.order, remainingCents, true);
+      const paymentBlockReason = payment.failure ? `Blocked because ${payment.failure.reason}` : payment.excludedReason;
+      const currency = invoice.currency || 'USD';
+      const total = totals.get(currency) ?? { currency, count: 0, totalCents: 0, remainingCents: 0, payableCount: 0, blockedCount: 0, blockedCents: 0 };
+      total.count += 1;
+      total.totalCents += display.totalCents;
+      total.remainingCents += remainingCents;
+      if (!paymentBlockReason) total.payableCount += 1;
+      else if (remainingCents > 0) {
+        total.blockedCount += 1;
+        total.blockedCents += remainingCents;
+      }
+      totals.set(currency, total);
+      return [{ invoiceId: invoice.id, currency, remainingCents, paymentBlockReason, dueDate, daysOverdue: customerReceivableDaysOverdue(dueDate, today, bucket) }];
+    });
+    if (sortBy === 'dueDate' || sortBy === 'balance' || opts.sortBy === 'daysOverdue') {
+      const direction = sortDir === 'asc' ? 1 : -1;
+      const sortValue = (row: typeof matched[number]) => sortBy === 'dueDate' ? row.dueDate : sortBy === 'balance' ? row.remainingCents : row.daysOverdue;
+      matched.sort((left, right) => {
+        const a = sortValue(left), b = sortValue(right);
+        if (a === b) return 0; // Keep the stable database tie-breakers.
+        if (a === null) return 1;
+        if (b === null) return -1;
+        return (a < b ? -1 : 1) * direction;
+      });
+    }
+    const totalCount = matched.length;
+    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+    const page = Math.min(totalPages, Math.floor(offset / limit) + 1);
+    const pageRows = customerView.selectionOnly ? [] : matched.slice((page - 1) * limit, page * limit);
+    const items = pageRows.length ? await invoiceListRows().where(and(
+      ...whereClauses, inArray(invoices.id, pageRows.map(row => row.invoiceId)),
+    )) : [];
+    const itemsById = new Map(items.map(row => [row.invoice.id, listItem(row)]));
+    return {
+      items: pageRows.flatMap(row => itemsById.get(row.invoiceId) ?? []), page, pageSize: limit, totalCount, totalPages,
+      totalValueCents: Array.from(totals.values()).reduce((sum, row) => sum + row.totalCents, 0),
+      totalsByCurrency: Array.from(totals.values(), ({ currency, count, totalCents }) => ({ currency, count, totalCents })),
+      customerReceivables: {
+        totals: Array.from(totals.values(), ({ count, totalCents, ...remaining }) => remaining),
+        rows: Object.fromEntries(pageRows.map(row => [row.invoiceId, row])),
+        ...(customerView.selectionOnly ? { selection: matched.flatMap(({ invoiceId, remainingCents, currency, paymentBlockReason }) =>
+          paymentBlockReason ? [] : [{ invoiceId, remainingCents, currency }]) } : {}),
+      },
+    };
+  }
 
   // The joins above are all single-record enrichment joins.  Count the same
   // scoped query rather than inferring a total from the bounded result set.
@@ -726,18 +819,7 @@ export async function listInvoicesPageForOrganization(
   const matchingInvoiceValues = db
     .selectDistinctOn([invoices.id], { id: invoices.id, currency: invoices.currency, totalCents: invoices.totalCents })
     .from(invoices)
-    .leftJoin(orders, and(
-      eq(orders.id, invoices.orderId),
-      eq(orders.organizationId, opts.organizationId),
-    ))
-    .leftJoin(customers, and(
-      eq(customers.id, canonicalInvoiceCustomerId),
-      eq(customers.organizationId, opts.organizationId),
-    ))
-    .leftJoin(customerContacts, and(
-      eq(customerContacts.id, sql<string>`coalesce(${invoices.contactId}, ${orders.contactId})`),
-      eq(customerContacts.organizationId, opts.organizationId),
-    ))
+    .leftJoin(orders, orderJoin).leftJoin(customers, customerJoin).leftJoin(customerContacts, contactJoin)
     .where(and(...whereClauses)).as('matching_invoice_values');
   const countQuery = db.select({ currency: matchingInvoiceValues.currency, totalCount: count(),
     totalValueCents: sql<string>`coalesce(sum(${matchingInvoiceValues.totalCents}), 0)::bigint` })
@@ -792,22 +874,7 @@ export async function listInvoicesPageForOrganization(
   if (!Number.isSafeInteger(totalCount) || !Number.isSafeInteger(totalValueCents)) throw new Error('Invoice list aggregate exceeds safe integer range');
 
   return {
-    items: rows.map((row) => ({
-    ...row.invoice,
-    effectiveCustomerId: row.effectiveCustomerId ?? null,
-    customerName: row.customerName ?? null,
-    companyName: row.companyName ?? null,
-    contactName: row.contactName ?? null,
-    contactEmail: row.contactEmail ?? null,
-    orderNumber: row.orderNumber ?? null,
-    orderName: row.orderName ?? null,
-    jobName: row.jobName ?? null,
-    purchaseOrderNumber: row.purchaseOrderNumber ?? null,
-    orderState: row.orderState ?? null,
-    orderStatus: row.orderStatus ?? null,
-    orderStatusPillValue: row.orderStatusPillValue ?? null,
-    orderFulfillmentStatus: row.orderFulfillmentStatus ?? null,
-    })),
+    items: rows.map(listItem),
     page: Math.floor(offset / limit) + 1,
     pageSize: limit,
     totalCount,

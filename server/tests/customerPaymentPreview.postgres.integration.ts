@@ -6,6 +6,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { db } from '../db';
 import { auditLogs, customerContacts, customerPaymentBatches, customers, invoices, orders, organizations, payments, userOrganizations, users } from '@shared/schema';
 import { previewCustomerPayment, recordCustomerPayment } from '../services/billing/customerPaymentOperations';
+import { addBusinessCalendarDays, organizationBusinessToday } from '../lib/orderDueDate';
 jest.unstable_mockModule('sharp',()=>({default:()=>{throw new Error('No image processing in synthetic payment tests');}}));
 jest.unstable_mockModule('../lib/stripe',()=>({getStripeClient:()=>{throw new Error('Unexpected gateway request');},getStripeWebhookSecret:()=>'',getStripeModeFromSecretKey:()=> 'unknown',assertStripeServerConfig:()=>({ok:false,mode:'unknown',webhookSecretStatus:'missing',reason:'missing_secret_key'}),createInvoicePaymentIntent:()=>{throw new Error('Unexpected gateway request');}}));
 let org:string,actor:string,customer:string,app:express.Express;
@@ -35,6 +36,99 @@ test('two native invoices with legitimate same-tenant Orders and null Redo prove
 const previewInput=(ids:string[])=>({organizationId:org,invoiceIds:ids,amountCents:15000,allocationMode:'oldest_first' as const,staffSelection:true});
 const recordInput=(ids:string[],extra:Record<string,unknown>={})=>({...previewInput(ids),actorUserId:actor,expectedCustomerId:customer,method:'check',appliedAt:new Date(),idempotencyKey:randomUUID(),...extra});
 async function financialRows(){return {invoices:await db.select().from(invoices).where(eq(invoices.organizationId,org)),payments:await db.select().from(payments).where(eq(payments.organizationId,org)),batches:await db.select().from(customerPaymentBatches).where(eq(customerPaymentBatches.organizationId,org)),audits:await db.select().from(auditLogs).where(eq(auditLogs.organizationId,org))};}
+
+test('customer receivables reconcile with the header, filter before paging and snapshot only payable matching invoices', async () => {
+  const [buyer] = await db.insert(customers).values({ organizationId: org, companyName: 'Synthetic receivables buyer' }).returning();
+  const today = organizationBusinessToday(new Date(), 'UTC');
+  const due = (days: number) => new Date(`${addBusinessCalendarDays(today, days)}T12:00:00.000Z`);
+  let invoiceNumber = 1_500_000_000;
+  const issue = async (offset: number | null, patch: Partial<typeof invoices.$inferInsert> = {}) => {
+    const [row] = await db.insert(invoices).values({
+      organizationId: org, customerId: buyer.id, invoiceNumber: invoiceNumber++, status: 'billed', createdByUserId: actor,
+      subtotal: '100', total: '100', tax: '0', subtotalCents: 10000, totalCents: 10000, taxCents: 0,
+      amountPaid: '0', balanceDue: '100', dueDate: offset === null ? null : due(offset),
+      accountingApprovedAt: due(-30), accountingApprovedVersion: 1, ...patch,
+    }).returning();
+    return row;
+  };
+  const settle = (invoiceId: string, amountCents: number, provider = 'manual') => db.insert(payments).values({
+    organizationId: org, invoiceId, amountCents, amount: (amountCents / 100).toFixed(2), status: 'succeeded', provider, method: 'other',
+  });
+  const yesterday = await issue(-1);
+  const partial = await issue(-2);
+  await settle(partial.id, 3000);
+  const credit = await issue(0);
+  await settle(credit.id, 2000, 'customer_credit');
+  const tomorrow = await issue(1);
+  const undated = await issue(null);
+  const fullyPaid = await issue(-3);
+  await settle(fullyPaid.id, 10000);
+  const draft = await issue(-4, { status: 'draft', accountingApprovedAt: null, accountingApprovedVersion: null });
+  const voided = await issue(-5, { status: 'void' });
+  const imported = await issue(-6, {
+    importSource: 'quickbooks', isHistorical: true, qbInvoiceId: 'synthetic-import', historicalArState: 'historical_open_ar_reconciled',
+    historicalArSourceBalanceCents: 4000, historicalArApprovedAt: due(-10), historicalArApprovedByUserId: actor,
+    historicalArApprovalEvidence: { customerId: buyer.id, sourceInvoiceId: 'synthetic-import', sourceStatus: 'open', sourceDate: today,
+      paymentEvidence: 'quickbooks_invoice_balance', originalCents: 10000, remainingCents: 4000, settledInSourceCents: 6000 },
+  });
+  const { getCustomerCreditExposure } = await import('../services/customerCreditExposureService');
+  const header = () => getCustomerCreditExposure(org, buyer, db, { businessDate: today, timezone: 'UTC' });
+  const list = (filter: string, extra = {}) => request(app).get('/api/invoices').query({
+    customerId: buyer.id, customerInvoiceFilter: filter, sortBy: 'dueDate', sortDir: 'asc',
+    includePaidHistorical: '1', includeCanceled: '1', ...extra,
+  });
+  const ids = (response: { body: { data: Array<{ id: string }> } }) => response.body.data.map(row => row.id);
+  const initial = await header();
+  expect(initial).toMatchObject({ outstandingArCents: 49000, overdueArCents: 21000, pendingBillingCents: 10000 });
+  const first = await list('outstanding_ar', { pageSize: 2 });
+  expect(first.status).toBe(200);
+  expect(first.body.pagination).toMatchObject({ totalCount: 6, totalPages: 3 });
+  expect(first.body.customerReceivableTotals).toEqual([{ currency: 'USD', remainingCents: initial.outstandingArCents, payableCount: 5, blockedCount: 1, blockedCents: 4000 }]);
+  expect(ids(first)).toEqual([imported.id, partial.id]);
+  expect(first.body.data[1].customerReceivable).toMatchObject({ daysOverdue: 2, remainingCents: 7000 });
+  expect(ids(await list('outstanding_ar', { page: 3, pageSize: 2 }))).toEqual([tomorrow.id, undated.id]);
+  const overdue = await list('overdue');
+  expect(overdue.body.customerReceivableTotals[0].remainingCents).toBe(initial.overdueArCents);
+  expect(ids(overdue)).toEqual([imported.id, partial.id, yesterday.id]);
+  expect(ids(await list('due_today'))).toEqual([credit.id]);
+  expect(ids(await list('due_within_7_days'))).toEqual([credit.id, tomorrow.id]);
+  expect(ids(await list('current'))).toEqual([credit.id, tomorrow.id]);
+  expect(ids(await list('paid'))).toEqual([fullyPaid.id]);
+  expect(ids(await list('draft'))).toEqual([draft.id]);
+  expect(ids(await list('void'))).toEqual([voided.id]);
+  expect(ids(await list('unpaid'))).toEqual([draft.id, yesterday.id, tomorrow.id, undated.id]);
+  const snapshot = await request(app).get('/api/invoices/customer-payment/matching').query({ customerId: buyer.id, filter: 'outstanding_ar' });
+  expect(snapshot.status).toBe(200);
+  expect(snapshot.body.data).toHaveLength(5);
+  expect(snapshot.body.data).toEqual(expect.arrayContaining([{ invoiceId: credit.id, remainingCents: 8000, currency: 'USD' }, { invoiceId: partial.id, remainingCents: 7000, currency: 'USD' }]));
+  const newlyMatching = await issue(4);
+  expect(snapshot.body.data.some((entry: { invoiceId: string }) => entry.invoiceId === newlyMatching.id)).toBe(false);
+  const selected = [partial.id, credit.id];
+  const expectedRemainingCents = { [partial.id]: 7000, [credit.id]: 8000 };
+  const reviewed = { ...previewInput(selected), expectedCustomerId: buyer.id };
+  const plan = await previewCustomerPayment(reviewed);
+  await settle(credit.id, 8000);
+  await expect(recordCustomerPayment({ ...recordInput(selected), expectedCustomerId: buyer.id, requireExactSelection: true, expectedRemainingCents, expectedAllocations: plan.allocations }))
+    .rejects.toMatchObject({ code: 'PAYMENT_ALLOCATION_STALE' });
+  await expect(previewCustomerPayment({ ...previewInput([partial.id, (await nativeInvoice()).invoice.id]), expectedCustomerId: buyer.id }))
+    .rejects.toMatchObject({ code: 'CUSTOMER_MISMATCH' });
+  await expect(previewCustomerPayment({ ...reviewed, organizationId: randomUUID() })).rejects.toMatchObject({ code: 'INVOICE_NOT_FOUND' });
+  const fresh = await previewCustomerPayment({ ...reviewed, invoiceIds: [partial.id], amountCents: 7000 });
+  await db.update(invoices).set({ currency: 'CAD' }).where(eq(invoices.id, partial.id));
+  await expect(recordCustomerPayment({ ...recordInput([partial.id]), expectedCustomerId: buyer.id, amountCents: 7000,
+    expectedCurrency: 'USD', requireExactSelection: true, expectedRemainingCents: { [partial.id]: 7000 }, expectedAllocations: fresh.allocations }))
+    .rejects.toMatchObject({ code: 'PAYMENT_CURRENCY_MISMATCH' });
+  await db.update(invoices).set({ currency: 'USD' }).where(eq(invoices.id, partial.id));
+  const recorded = await request(app).post('/api/invoices/customer-payment').set('Idempotency-Key', randomUUID()).send({
+    ...reviewed, invoiceIds: [partial.id], amountCents: 7000, method: 'check', requireExactSelection: true, expectedCurrency: 'USD',
+    expectedRemainingCents: { [partial.id]: 7000 }, expectedAllocations: fresh.allocations,
+  });
+  expect(recorded.status).toBe(200);
+  const refreshed = await header();
+  expect(refreshed).toMatchObject({ outstandingArCents: 44000, overdueArCents: 14000 });
+  expect((await list('overdue')).body.customerReceivableTotals[0].remainingCents).toBe(refreshed.overdueArCents);
+  expect((await list('outstanding_ar')).body.customerReceivableTotals[0].remainingCents).toBe(refreshed.outstandingArCents);
+});
 async function expectBlocked(a:any,b:any,code:string){
  const before=await financialRows(),ids=[a.invoice.id,b.invoice.id];
  await expect(previewCustomerPayment(previewInput(ids))).rejects.toMatchObject({code,blockedInvoice:{invoiceId:b.invoice.id,invoiceNumber:b.invoice.invoiceNumber}});

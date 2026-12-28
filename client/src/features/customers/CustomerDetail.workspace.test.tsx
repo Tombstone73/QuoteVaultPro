@@ -3,18 +3,23 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TextDecoder, TextEncoder } from "util";
+import { randomUUID } from "node:crypto";
+import { customerInvoiceTableSortStorageKey } from "@/lib/customerInvoiceTablePreferences";
 Object.assign(globalThis, { TextEncoder, TextDecoder, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
+Object.defineProperty(window.crypto, "randomUUID", { configurable: true, value: randomUUID });
 const { MemoryRouter } = require("react-router-dom") as typeof import("react-router-dom");
 import { TooltipProvider } from "@/components/ui/tooltip";
-const { CustomerHeader, ContactsPanel } = require("./EnhancedCustomerView") as typeof import("./EnhancedCustomerView");
+const { default: EnhancedCustomerView, CustomerHeader, ContactsPanel } = require("./EnhancedCustomerView") as typeof import("./EnhancedCustomerView");
 import { CustomerCompanySections } from "./CustomerCompanySections";
 import type { CustomerWithRelations } from "@/hooks/useCustomer";
 
 jest.mock("@/lib/queryClient", () => ({ apiFetch: jest.fn(), apiRequest: jest.fn() }));
 let mockDeveloper = false;
-jest.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { role: "admin" }, isAdmin: true, isPlatformDeveloper: mockDeveloper }) }));
+let mockInvoiceOperator = false;
+jest.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { role: "admin", ...(mockInvoiceOperator ? { id: "operator", lastActiveOrgId: "test-org" } : {}) }, isAdmin: true, isPlatformDeveloper: mockDeveloper }) }));
 jest.mock("@/hooks/useActiveOrganizationRole", () => ({ useActiveOrganizationRole: () => ({ activeOrgId: "test-org" }) }));
-jest.mock("@/components/invoices/MultiInvoicePaymentDialog", () => ({ MultiInvoicePaymentDialog: () => null }));
+const mockPaymentDialog = jest.fn();
+jest.mock("@/components/invoices/MultiInvoicePaymentDialog", () => ({ MultiInvoicePaymentDialog: (props: unknown) => { mockPaymentDialog(props); return null; } }));
 jest.mock("./TransactionsTab", () => ({ __esModule: true, default: () => null }));
 jest.mock("./CurrentCustomerStatement", () => ({ __esModule: true, default: () => null }));
 jest.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast: jest.fn() }) }));
@@ -63,8 +68,10 @@ const posts = () => fetchMock.mock.calls.filter(([, init]) => init?.method === "
 beforeEach(() => {
   localStorage.clear();
   mockDeveloper = false;
+  mockInvoiceOperator = false;
   records = []; denyPortal = false; denyFolder = false;
   fetchMock.mockReset(); global.fetch = fetchMock;
+  mockPaymentDialog.mockClear();
   fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
     if (init?.method) return response({ success: true });
     if (url.includes("portal-access") || url.includes("portal-impersonation/access")) return response({ success: !denyPortal, data: records }, !denyPortal);
@@ -99,7 +106,7 @@ test('contact portal controls review and confirm a scoped role change without al
 });
 
 test('Login as Customer targets the exact active portal access only for a Developer', async () => {
-  records = [{ id: 'access-a', contactId: contact.id, userId: 'portal-user-a', email: contact.email, status: 'ACTIVE', accessRole: 'BILLING' }];
+  records = [{ id: 'access-a', contactId: contact.id, userId: 'portal-user-a', email: contact.email, status: 'ACTIVE', accessRole: 'BILLING', selectionRevision: 'fixture-revision' }];
   await render(<ContactsPanel customer={customer} layoutMode="full" />);
   expect(host.textContent).not.toContain('Login as Customer');
   mockDeveloper = true;
@@ -111,11 +118,12 @@ test('Login as Customer targets the exact active portal access only for a Develo
   const assign = jest.fn();
   jest.mocked(apiRequest).mockResolvedValue({ json: async () => ({ data: { redirectTo: '/portal?impersonation=1' } }) } as Response);
   const open = jest.spyOn(window, 'open').mockReturnValue({ location: { assign }, close: jest.fn(), opener: null } as unknown as Window);
+  const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true);
   try {
     await click('Login as Customer');
     expect(apiRequest).toHaveBeenCalledWith('POST', '/api/portal/impersonation/start', expect.objectContaining({ customerId: customer.id, accessId: 'access-a' }));
     expect(assign).toHaveBeenCalledWith('/portal?impersonation=1');
-  } finally { open.mockRestore(); }
+  } finally { open.mockRestore(); confirm.mockRestore(); }
   records = [{ ...records[0], status: 'PENDING_INVITE' }];
   await act(async () => { await client.invalidateQueries({ queryKey: [`/api/customers/${customer.id}/portal-impersonation/access`] }); });
   await flush();
@@ -248,13 +256,85 @@ test("company and contacts disclosures default expanded, persist independently, 
   expect(localStorage.getItem("titanos.customerDetail.companyExpanded")).toBe("false");
   expect(localStorage.getItem("titanos.customerDetail.contactsExpanded")).toBe("false");
   const summary = host.querySelector('[data-testid="customer-account-summary"]')!;
-  for (const label of ["Acct", "Limit", "Terms", "Account Credit", "Outstanding A/R", "Pending Billing", "Credit Exposure", "Open Work", "Available Credit"]) expect(summary.textContent).toContain(label);
+  for (const label of ["Acct", "Limit", "Terms", "Account Credit", "Outstanding A/R", "Overdue A/R", "Pending Billing", "Credit Exposure", "Open Work", "Available Credit"]) expect(summary.textContent).toContain(label);
   expect(summary.closest("[hidden]")).toBeNull();
   expect(button("Edit Company").closest("[hidden]")).toBeNull();
   await act(async () => root.render(<></>));
   await render(<><CustomerHeader customer={customer} layoutMode="full" /><ContactsPanel customer={customer} layoutMode="full" /></>);
   expect(companyToggle().getAttribute("aria-expanded")).toBe("false");
   expect(contactsToggle().getAttribute("aria-expanded")).toBe("false");
+});
+
+test("receivables drill-down, exact cross-page selection and payment refresh stay on the customer workspace", async () => {
+  mockInvoiceOperator = true;
+  const { apiFetch } = require("@/lib/queryClient") as typeof import("@/lib/queryClient");
+  const savedSort = JSON.stringify({ version: 1, sortBy: "invoiceNumber", sortDir: "desc" });
+  const sortKey = customerInvoiceTableSortStorageKey("operator", "test-org");
+  localStorage.setItem(sortKey, savedSort);
+  const invoices = Array.from({ length: 51 }, (_, i) => ({
+    id: `invoice-${i + 1}`, invoiceNumber: i + 1, status: "billed", total: "10.00",
+    customerReceivable: { remainingCents: 1000, currency: "USD", dueDate: "2026-01-01", daysOverdue: 1, paymentBlockReason: null },
+  }));
+  const baseFetch = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation((url: string, init?: RequestInit) => /^\/api\/customers\/customer-[ab]$/.test(url)
+    ? Promise.resolve(response({ ...customer, id: url.split('/').at(-1), outstandingAr: "510.00", overdueArCents: 51000 }))
+    : baseFetch(url, init));
+  jest.mocked(apiFetch).mockImplementation(async path => {
+    const url = new URL(path, "https://example.test");
+    const filter = url.searchParams.get("customerInvoiceFilter");
+    if (url.pathname === "/api/invoices/bulk-action-permissions") return response({ data: { payment: true } }) as Response;
+    if (url.pathname === "/api/invoices/customer-payment/matching") return response({ data: invoices.map(inv => ({ invoiceId: inv.id, remainingCents: 1000, currency: "USD" })) }) as Response;
+    if (url.pathname === "/api/invoices") {
+      const page = Number(url.searchParams.get("page"));
+      return response({ data: invoices.slice((page - 1) * 50, page * 50),
+        pagination: { page, pageSize: 50, totalCount: 51, totalPages: 2 }, summary: {},
+        ...(filter ? { customerReceivableTotals: [{ currency: "USD", remainingCents: 51000, payableCount: 51, blockedCount: 0, blockedCents: 0 }] } : {}),
+      }) as Response;
+    }
+    return response([]) as Response;
+  });
+  await render(<EnhancedCustomerView customerId="customer-a" layoutMode="embedded" />);
+  const outstanding = host.querySelector<HTMLButtonElement>('button[title="View Outstanding A/R invoices"]')!;
+  const overdue = host.querySelector<HTMLButtonElement>('button[title="View Overdue A/R invoices"]')!;
+  expect(outstanding.textContent).toContain("$510.00");
+  expect(overdue.textContent).toContain("$510.00");
+  const invoiceRequests = () => jest.mocked(apiFetch).mock.calls.map(([path]) => new URL(path, "https://example.test")).filter(url => url.searchParams.has("customerInvoiceFilter"));
+  await act(async () => outstanding.click()); await flush();
+  expect(invoiceRequests().at(-1)?.searchParams.get("sortBy")).toBe("dueDate");
+  expect(invoiceRequests().at(-1)?.searchParams.get("customerInvoiceFilter")).toBe("outstanding_ar");
+  expect(host.textContent).toContain("51 invoices · $510.00 remaining");
+  await click("Select invoice 1 for payment");
+  act(() => button("Select invoice 3 for payment").dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })));
+  expect(host.textContent).toContain("3 invoices selected · $30.00");
+  await click("Select all payable invoices on this page");
+  expect(host.textContent).toContain("50 invoices selected · $500.00");
+  await click("Next");
+  expect(button("Select invoice 51 for payment").getAttribute("aria-checked")).toBe("false");
+  await click("Select All Matching");
+  expect(host.textContent).toContain("51 invoices selected · $510.00");
+  await click("Select invoice 51 for payment");
+  await click("Sort by Days Overdue");
+  expect(host.textContent).toContain("50 invoices selected · $500.00");
+  expect(localStorage.getItem(sortKey)).toBe(savedSort);
+  await click("Add Payment ($500.00)");
+  const dialog = mockPaymentDialog.mock.lastCall![0];
+  expect(dialog.invoiceIds).toEqual(expect.arrayContaining(["invoice-1", "invoice-50"]));
+  expect(dialog.invoiceIds).toHaveLength(50);
+  expect(dialog.reviewedSelection.customerId).toBe("customer-a");
+  const invalidate = jest.spyOn(client, "invalidateQueries");
+  await act(async () => dialog.onSuccess()); await flush();
+  expect(host.textContent).not.toContain("invoices selected");
+  for (const queryKey of [["invoices"], ["/api/customers/customer-a"], ["/api/customers/customer-a/transactions"]]) expect(invalidate).toHaveBeenCalledWith({ queryKey });
+  await click("Select All Matching");
+  await act(async () => overdue.click()); await flush();
+  expect(invoiceRequests().at(-1)?.searchParams.toString()).toContain("customerInvoiceFilter=overdue");
+  expect(invoiceRequests().at(-1)?.searchParams.get("sortDir")).toBe("asc");
+  expect(invoiceRequests().at(-1)?.searchParams.get("page")).toBe("1");
+  expect(host.textContent).not.toContain("invoices selected");
+  await click("Select All Matching");
+  await render(<EnhancedCustomerView customerId="customer-b" layoutMode="embedded" />);
+  expect(invoiceRequests().at(-1)?.searchParams.get("customerId")).toBe("customer-b");
+  expect(host.textContent).not.toContain("invoices selected");
 });
 
 test("collapsed contacts show current pending count without background refetch reopening the table", async () => {

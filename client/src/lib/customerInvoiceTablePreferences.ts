@@ -8,6 +8,7 @@ export const CUSTOMER_INVOICE_SORT_FIELDS = [
   "invoiceDate",
   "lastSent",
   "dueDate",
+  "daysOverdue",
   "approval",
   "jobStatus",
   "total",

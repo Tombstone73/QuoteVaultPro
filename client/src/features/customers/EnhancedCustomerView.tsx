@@ -6,7 +6,7 @@ import { PortalRoleDialog } from './PortalRoleDialog';
 import { isPortalRole } from '@shared/portalPermissions';
 import { useWorkspaceLocation as useLocation, useWorkspaceNavigate as useNavigate } from "@/contexts/WorkspaceContext";
 import { useState, useMemo, useEffect, useRef, type ReactNode } from "react";
-import { formatInvoiceDocumentDate, formatInvoiceDueDate } from "@/lib/invoiceDocumentDate";
+import { formatInvoiceDocumentDate } from "@/lib/invoiceDocumentDate";
 
 import { formatDistanceToNow, format } from "date-fns";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -92,7 +92,7 @@ import { useCustomer, type CustomerWithRelations } from "@/hooks/useCustomer";
 import { useAuth } from "@/hooks/useAuth";
 import { documentNumberMatchesSearch, resolveDocumentDisplayNumber } from "@shared/documentNumbering";
 import { useOrders, type Order } from "@/hooks/useOrders";
-import { useApproveInvoicesForAccounting, useInvoicesPage, type InvoiceListItem } from "@/hooks/useInvoices";
+import { useApproveInvoicesForAccounting, useCustomerInvoicesPage, useInvoicesPage, type InvoiceListItem } from "@/hooks/useInvoices";
 import { useTableColumnConfig, type ColumnConfig } from "@/hooks/useTableColumnConfig";
 import { useInvoiceTableWidths } from "@/components/invoices/useInvoiceTableWidths";
 import { ResizableTableCell } from "@/components/titan/ResizableTableCell";
@@ -114,7 +114,8 @@ import { ContactFlagPill } from "@/components/ContactFlagPill";
 import { apiFetch, apiRequest } from "@/lib/queryClient";
 import { useActiveOrganizationRole } from "@/hooks/useActiveOrganizationRole";
 import type { InvoiceBulkActionPermissions } from "@shared/invoiceBulkActionPermissions";
-import { canTakePaymentFromInvoiceList } from "@/lib/invoiceListPayment";
+import { applyVisibleRowSelection } from "@/lib/visibleRowRangeSelection";
+import { CUSTOMER_PAYMENT_INVOICE_LIMIT, normalizeCustomerInvoiceFilter, type CustomerInvoiceFilter, type CustomerInvoicePaymentSelection } from "@shared/customerInvoiceReceivables";
 import { MultiInvoicePaymentDialog } from "@/components/invoices/MultiInvoicePaymentDialog";
 import { InvoiceSendQuickAction } from "@/components/invoices/InvoiceSendQuickAction";
 import { CloseJobOverrideAction, CloseJobOverrideDialog, getOrderJobStatus, type CloseJobOverrideTarget } from "@/components/orders/CloseJobOverrideDialog";
@@ -135,6 +136,13 @@ import { customerPaymentTermsLabel } from "@shared/customerCommercialConfigurati
 // ============================================================
 
 type TabType = "orders" | "quotes" | "invoices" | "transactions" | "statement";
+type ReceivableDrillDown = "outstanding_ar" | "overdue";
+
+const CUSTOMER_INVOICE_FILTER_LABELS: Record<CustomerInvoiceFilter, string> = {
+  all: "All Invoices", outstanding_ar: "Outstanding A/R", overdue: "Overdue", due_today: "Due Today",
+  due_within_7_days: "Due Within 7 Days", current: "Current / Not Yet Due", unpaid: "Unpaid (no payments applied)",
+  paid: "Paid", draft: "Draft", void: "Voided", sent: "Sent",
+};
 type TimePeriod = "month" | "year" | "all";
 type LayoutMode = "full" | "embedded";
 
@@ -165,6 +173,7 @@ interface CustomerHeaderProps {
   onBack?: () => void;
   onSectionHome?: () => void;
   onSwitchTab?: (tab: string) => void;
+  onReceivableDrillDown?: (filter: ReceivableDrillDown) => void;
   activitySummary?: CustomerActivitySummary | null;
 }
 
@@ -252,6 +261,7 @@ export function CustomerHeader({
   onBack,
   onSectionHome,
   onSwitchTab,
+  onReceivableDrillDown,
   activitySummary,
 }: CustomerHeaderProps) {
   const [showEditForm, setShowEditForm] = useState(false);
@@ -421,10 +431,16 @@ export function CustomerHeader({
             </div>
 
             {/* Invoice-derived financial exposure */}
-            <div className="text-left" title="Approved invoice balances still owed.">
-              <div className="text-[10px] text-titan-text-muted uppercase tracking-wide">Outstanding A/R</div>
-              <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">{formatCurrency(customer.outstandingAr ?? "0")}</div>
-            </div>
+            {([
+              ["outstanding_ar", "Outstanding A/R", formatCurrency(customer.outstandingAr ?? "0"), "text-emerald-700 dark:text-emerald-300"],
+              ["overdue", "Overdue A/R", customer.overdueArCents === undefined ? "—" : formatCurrency(customer.overdueArCents / 100),
+                (customer.overdueArCents ?? 0) > 0 ? "text-red-700 dark:text-red-300" : "text-titan-text-primary"],
+            ] as const).map(([filter, label, amount, color]) => {
+              const content = <><span className="block text-[10px] text-titan-text-muted uppercase tracking-wide">{label}</span><span className={cn("block text-[11px] font-semibold", color)}>{amount}</span></>;
+              return onReceivableDrillDown ? <button key={filter} type="button" title={`View ${label} invoices`}
+                onClick={() => onReceivableDrillDown(filter)} className="rounded text-left hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring">{content}</button>
+                : <div key={filter} className="text-left">{content}</div>;
+            })}
             <div className="text-left" title="Customer work not yet approved for accounting.">
               <div className="text-[10px] text-titan-text-muted uppercase tracking-wide">Pending Billing</div>
               <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">{formatCurrency(customer.pendingBilling ?? "0")}</div>
@@ -2450,21 +2466,32 @@ const CUSTOMER_INVOICE_COLUMNS: ColumnConfig[] = [
   { id: "approval", label: "Approval", visible: true, order: 7, width: 130, maxWidth: null },
   { id: "jobStatus", label: "Job Status", visible: true, order: 8, width: 150, maxWidth: null },
   { id: "total", label: "Total", visible: true, order: 9, width: 120, maxWidth: null },
-  { id: "balance", label: "Balance", visible: true, order: 10, width: 130, maxWidth: null },
+  { id: "balance", label: "Remaining Balance", visible: true, order: 10, width: 150, maxWidth: null },
   { id: "invoiceStatus", label: "Invoice Status", visible: true, order: 11, width: 150, maxWidth: null },
   { id: "actions", label: "Actions", visible: true, order: 12, locked: true, width: 270, minWidth: 200, maxWidth: 500 },
+  { id: "daysOverdue", label: "Days Overdue", visible: true, order: 13, width: 135, maxWidth: null },
 ];
+
+function receivableMoney(cents: number, currency = "USD") {
+  try {
+    return new Intl.NumberFormat("en-US", { style: "currency", currency, currencyDisplay: currency === "USD" ? "symbol" : "code" }).format(cents / 100);
+  } catch {
+    return `${currency} ${(cents / 100).toFixed(2)}`;
+  }
+}
 
 export function InvoicesTable({
   customerId,
   searchQuery,
   statusFilter,
   customerName,
+  drillDown = false,
 }: {
   customerId: string;
   searchQuery: string;
   statusFilter: string;
   customerName?: string;
+  drillDown?: boolean;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -2486,8 +2513,12 @@ export function InvoicesTable({
     staleTime: 0,
   });
   const canTakePayment = bulkPermissions?.payment === true;
-  const [paymentSelection, setPaymentSelection] = useState<{ scope: string; ids: string[] }>({ scope: "", ids: [] });
-  const [paymentDialog, setPaymentDialog] = useState<{ scope: string; ids: string[] } | null>(null);
+  const [paymentSelection, setPaymentSelection] = useState<{ scope: string; entries: Map<string, CustomerInvoicePaymentSelection> } | null>(null);
+  const [paymentDialog, setPaymentDialog] = useState<{ scope: string; entries: CustomerInvoicePaymentSelection[]; ids: string[] } | null>(null);
+  const [matchingRequest, setMatchingRequest] = useState<AbortController | null>(null);
+  const [selectionError, setSelectionError] = useState("");
+  const selectionAnchor = useRef<string | null>(null);
+  const checkboxClick = useRef<{ id: string; shift: boolean } | null>(null);
   const columnConfig = useTableColumnConfig(`customer_detail_invoices:org_${organizationId || "unknown"}:user_${user?.id || "anonymous"}`, CUSTOMER_INVOICE_COLUMNS);
   const invoiceTableRef = useRef<HTMLTableElement>(null);
   const sizing = useConfiguredColumnLayout(columnConfig, invoiceTableRef, {
@@ -2498,6 +2529,8 @@ export function InvoicesTable({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [sortPreference, setSortPreference] = useState<CustomerInvoiceTableSortPreference>(() => readCustomerInvoiceTableSortPreference(user?.id, organizationId));
+  const [drillDownSort, setDrillDownSort] = useState<CustomerInvoiceTableSortPreference>({ version: 1, sortBy: "dueDate", sortDir: "asc" });
+  const sort = drillDown ? drillDownSort : sortPreference;
   const isAdminOrOwner = Boolean(isAdmin || ["owner", "admin"].includes(String(user?.role || "").toLowerCase()));
 
   // Layout and sort settings are personal operator preferences. They are
@@ -2515,68 +2548,137 @@ export function InvoicesTable({
     const next: CustomerInvoiceTableSortPreference = {
       version: 1,
       sortBy,
-      sortDir: sortPreference.sortBy === sortBy && sortPreference.sortDir === "asc" ? "desc" : "asc",
+      sortDir: sort.sortBy === sortBy && sort.sortDir === "asc" ? "desc" : "asc",
     };
-    setSortPreference(next);
-    persistCustomerInvoiceTableSortPreference(user?.id, organizationId, next);
+    if (drillDown) setDrillDownSort(next);
+    else {
+      setSortPreference(next);
+      persistCustomerInvoiceTableSortPreference(user?.id, organizationId, next);
+    }
     setPage(1);
   };
 
   const resetTable = () => {
     sizing.editorProps.onReset();
-    clearCustomerInvoiceTableSortPreference(user?.id, organizationId);
-    setSortPreference(DEFAULT_CUSTOMER_INVOICE_TABLE_SORT);
+    if (drillDown) setDrillDownSort({ version: 1, sortBy: "dueDate", sortDir: "asc" });
+    else {
+      clearCustomerInvoiceTableSortPreference(user?.id, organizationId);
+      setSortPreference(DEFAULT_CUSTOMER_INVOICE_TABLE_SORT);
+    }
     setPage(1);
   };
 
-  const invoicePage = useInvoicesPage({
+  const customerInvoiceFilter = normalizeCustomerInvoiceFilter(statusFilter);
+  const invoicePage = useCustomerInvoicesPage({
     customerId,
-    includePaidHistorical: true,
-    status: statusFilter === "all" ? undefined : statusFilter,
+    customerInvoiceFilter,
     search: searchQuery || undefined,
-    sortBy: customerInvoiceSortApiField(sortPreference.sortBy),
-    sortDir: sortPreference.sortDir,
+    sortBy: customerInvoiceSortApiField(sort.sortBy),
+    sortDir: sort.sortDir,
     page,
     pageSize,
   });
   const invoices = invoicePage.data?.items ?? [];
   const pagination = invoicePage.data?.pagination;
-  // A selection belongs to this visible Customer view, never another customer,
-  // organization, page, or filter. The server preview remains authoritative.
-  const paymentScope = JSON.stringify([customerId, user?.id, activeOrganization.activeOrgId ?? organizationId, page, pageSize, searchQuery, statusFilter, sortPreference]);
+  // A selection snapshots exact balances for this customer and filter across pages.
+  const paymentScope = JSON.stringify([customerId, user?.id, activeOrganization.activeOrgId ?? organizationId, searchQuery.trim(), customerInvoiceFilter]);
   useEffect(() => {
-    setPaymentSelection({ scope: paymentScope, ids: [] });
+    setPaymentSelection(null);
     setPaymentDialog(null);
+    setSelectionError("");
   }, [paymentScope, canTakePayment]);
-  const payableInvoices = canTakePayment ? invoices.filter(canTakePaymentFromInvoiceList) : [];
-  const selectedPaymentIds = paymentSelection.scope === paymentScope
-    ? paymentSelection.ids.filter(id => payableInvoices.some(invoice => invoice.id === id)) : [];
-  const allPayableSelected = payableInvoices.length > 0 && selectedPaymentIds.length === payableInvoices.length;
+  useEffect(() => {
+    selectionAnchor.current = null;
+    checkboxClick.current = null;
+  }, [paymentScope, page, pageSize, sort]);
+  useEffect(() => () => matchingRequest?.abort(), [matchingRequest, paymentScope, canTakePayment]);
+  useEffect(() => { if (pagination && pagination.page !== page) setPage(pagination.page); }, [page, pagination]);
+
+  const selected = paymentSelection?.scope === paymentScope ? paymentSelection.entries : new Map<string, CustomerInvoicePaymentSelection>();
+  const selectedTotals = new Map<string, number>();
+  for (const entry of selected.values()) selectedTotals.set(entry.currency, (selectedTotals.get(entry.currency) ?? 0) + entry.remainingCents);
+  const selectedAmount = Array.from(selectedTotals).map(([currency, cents]) => receivableMoney(cents, currency)).join(" · ");
+  const payableInvoices = invoices.filter(inv => inv.customerReceivable && !inv.customerReceivable.paymentBlockReason);
+  const payableIds = new Set(payableInvoices.map(inv => inv.id));
+  const pageSelectedCount = payableInvoices.filter(inv => selected.has(inv.id)).length;
+  const filteredTotals = invoicePage.data?.totals ?? [];
+  const payableMatches = filteredTotals.reduce((total, row) => total + row.payableCount, 0);
+  const blockedTotals = filteredTotals.filter(row => row.blockedCount > 0);
   const paymentOpen = canTakePayment && paymentDialog?.scope === paymentScope;
-  const openPayment = (ids: string[]) => {
-    if (!canTakePayment || !ids.length || ids.some(id => !payableInvoices.some(invoice => invoice.id === id))) return;
-    setPaymentDialog(current => current?.scope === paymentScope ? current : { scope: paymentScope, ids });
+  const updateSelection = (nextIds: ReadonlySet<string>) => {
+    const next = new Map(selected);
+    for (const id of next.keys()) if (!nextIds.has(id)) next.delete(id);
+    for (const invoice of payableInvoices) {
+      if (!nextIds.has(invoice.id) || next.has(invoice.id)) continue;
+      const { currency, remainingCents } = invoice.customerReceivable!;
+      next.set(invoice.id, { invoiceId: invoice.id, currency, remainingCents });
+    }
+    setPaymentSelection({ scope: paymentScope, entries: next });
+  };
+  const selectPage = (checked: boolean) => {
+    const ids = new Set(selected.keys());
+    for (const invoice of payableInvoices) {
+      if (checked) ids.add(invoice.id);
+      else ids.delete(invoice.id);
+    }
+    updateSelection(ids);
+  };
+  const selectInvoice = (invoiceId: string, checked: boolean) => {
+    const click = checkboxClick.current;
+    checkboxClick.current = null;
+    const result = applyVisibleRowSelection({
+      currentSelection: new Set(selected.keys()), rows: invoices, getId: inv => inv.id,
+      anchorId: selectionAnchor.current, targetId: invoiceId, checked,
+      shiftKey: click?.id === invoiceId && click.shift,
+      isSelectable: inv => payableIds.has(inv.id) || (!checked && selected.has(inv.id)),
+    });
+    selectionAnchor.current = result.nextAnchorId;
+    updateSelection(result.selectedIds);
+  };
+  const selectMatching = async () => {
+    const request = new AbortController();
+    setMatchingRequest(request);
+    setSelectionError("");
+    const params = new URLSearchParams({ customerId, filter: customerInvoiceFilter });
+    if (searchQuery.trim()) params.set("search", searchQuery.trim());
+    try {
+      const response = await apiFetch(`/api/invoices/customer-payment/matching?${params}`, { signal: request.signal });
+      if (!response.ok) throw new Error("Unable to select matching invoices. Try again.");
+      const body: { data: CustomerInvoicePaymentSelection[] } = await response.json();
+      if (request.signal.aborted) return;
+      selectionAnchor.current = null;
+      setPaymentSelection({ scope: paymentScope, entries: new Map(body.data.map(entry => [entry.invoiceId, entry])) });
+    } catch (error) {
+      if (!request.signal.aborted) setSelectionError(error instanceof Error ? error.message : "Unable to select matching invoices.");
+    } finally {
+      setMatchingRequest(current => current === request ? null : current);
+    }
+  };
+  const openPayment = (entries: CustomerInvoicePaymentSelection[]) => {
+    if (!canTakePayment || paymentOpen || entries.length === 0 || entries.length > CUSTOMER_PAYMENT_INVOICE_LIMIT) return;
+    setPaymentDialog({ scope: paymentScope, entries, ids: entries.map(entry => entry.invoiceId) });
   };
   const paymentSucceeded = () => {
-    setPaymentSelection({ scope: paymentScope, ids: [] });
+    setPaymentSelection(null);
     setPaymentDialog(null);
     // The existing dialog owns payment success; this entry point only refreshes views.
     for (const queryKey of [
       ["invoices"], ["/api/customers"], [`/api/customers/${customerId}`],
       ["/api/customers", customerId, "activity"], [`/api/customers/${customerId}/transactions`],
-      ["customer-current-statement", customerId], ["customerFinancialExposure"],
+      ["customer-current-statement", customerId], ["customerFinancialExposure"], ["payments"], ["accounts-receivable-report"],
+      ["orders"], ["/api/operational-summary"], ["/api/timeline"],
     ]) void queryClient.invalidateQueries({ queryKey });
   };
   const { setTableViewport, dataColumns, actionsColumn, tableWidth, actionsWidth, spareWidth, columnCount, renderResizeHandle } =
     useInvoiceTableWidths(renderedColumns, sizing.resize, canTakePayment ? CUSTOMER_INVOICE_PAYMENT_COLUMN_WIDTH : 0);
   const tableColumns = actionsColumn ? [...dataColumns, null, actionsColumn] : dataColumns;
   const invoiceNavigationSource = useMemo(() => {
-    const params = new URLSearchParams({ customerId, page: String(page), pageSize: String(pageSize), sortBy: customerInvoiceSortApiField(sortPreference.sortBy), sortDir: sortPreference.sortDir });
+    const params = new URLSearchParams({ customerId, customerInvoiceFilter, page: String(page), pageSize: String(pageSize), sortBy: customerInvoiceSortApiField(sort.sortBy), sortDir: sort.sortDir });
     params.set("includePaidHistorical", "1");
-    if (statusFilter !== "all") params.set("status", statusFilter);
+    params.set("includeCanceled", "1");
     if (searchQuery) params.set("search", searchQuery);
     return `/invoices?${params.toString()}`;
-  }, [customerId, page, pageSize, searchQuery, sortPreference.sortBy, sortPreference.sortDir, statusFilter]);
+  }, [customerId, customerInvoiceFilter, page, pageSize, searchQuery, sort.sortBy, sort.sortDir]);
   const invoiceReturnParams = new URLSearchParams({ tab: "invoices" });
   if (searchQuery) invoiceReturnParams.set("search", searchQuery);
   if (statusFilter !== "all") invoiceReturnParams.set("status", statusFilter);
@@ -2607,32 +2709,31 @@ export function InvoicesTable({
     }
   };
 
-  if (!invoicePage.isLoading && invoices.length === 0 && !paymentOpen) {
-    const isFiltered = searchQuery || statusFilter !== "all";
-    return (
-      <div className="py-12 text-center text-titan-text-secondary">
-        {isFiltered ? (
-          <p className="text-sm">No invoices match your filters.</p>
-        ) : (
-          <p className="text-sm">
-            No invoices yet{customerName ? ` for ${customerName}` : ""}.
-          </p>
-        )}
-      </div>
-    );
-  }
-
   return (
     <>
     <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-3">
-      <p className="text-sm text-titan-text-secondary">Invoice layout and sorting apply across all customers.</p>
+      <p className="text-sm text-titan-text-secondary" aria-live="polite">
+        {CUSTOMER_INVOICE_FILTER_LABELS[customerInvoiceFilter]}{pagination && <> · {pagination.totalCount} invoices · {filteredTotals.length ? filteredTotals.map(row => receivableMoney(row.remainingCents, row.currency)).join(" · ") : receivableMoney(0)} remaining</>}
+      </p>
       <ConfiguredColumnEditor {...sizing.editorProps} onReset={resetTable} />
     </div>
-    {canTakePayment && selectedPaymentIds.length > 0 ? <div role="toolbar" aria-label="Selected invoice payments" className="mb-3 flex flex-wrap items-center gap-3">
-      <span className="text-sm">{selectedPaymentIds.length} invoices selected</span>
-      <Button size="sm" disabled={paymentOpen} onClick={() => openPayment(selectedPaymentIds)}>Add Payment</Button>
-      <Button size="sm" variant="outline" disabled={paymentOpen} onClick={() => setPaymentSelection({ scope: paymentScope, ids: [] })}>Clear Selection</Button>
-    </div> : null}
+    {blockedTotals.length > 0 && <p className="mb-3 px-1 text-sm text-titan-text-secondary">
+      {blockedTotals.reduce((count, row) => count + row.blockedCount, 0)} invoices with {blockedTotals.map(row => receivableMoney(row.blockedCents, row.currency)).join(" · ")} remaining require separate payment or accounting review. See each invoice’s balance for the reason.
+    </p>}
+    {canTakePayment && (payableMatches > 0 || selected.size > 0) && <div role="toolbar" aria-label="Selected invoice payments" className="mb-3 flex flex-wrap items-center gap-3 px-1">
+      <Button size="sm" variant="outline" disabled={paymentOpen || !!matchingRequest || !payableMatches} onClick={() => void selectMatching()}>
+        {matchingRequest ? "Selecting…" : "Select All Matching"}
+      </Button>
+      <span className="text-sm" aria-live="polite">{selected.size > 0 ? `${selected.size} invoices selected · ${selectedAmount}` : `${payableMatches} payable across all pages`}</span>
+      {selected.size > 0 && <>
+        <Button size="sm" disabled={paymentOpen || !!matchingRequest || selected.size > CUSTOMER_PAYMENT_INVOICE_LIMIT || selectedTotals.size !== 1}
+          onClick={() => openPayment(Array.from(selected.values()))}>Add Payment ({selectedAmount})</Button>
+        <Button size="sm" variant="outline" disabled={paymentOpen || !!matchingRequest} onClick={() => { setPaymentSelection(null); selectionAnchor.current = null; }}>Clear Selection</Button>
+      </>}
+      {selected.size > CUSTOMER_PAYMENT_INVOICE_LIMIT && <span className="text-sm">Select up to {CUSTOMER_PAYMENT_INVOICE_LIMIT} invoices for one payment.</span>}
+      {selectedTotals.size > 1 && <span className="text-sm">Select invoices in one currency per payment.</span>}
+    </div>}
+    {selectionError && <p role="alert" className="mb-3 px-1 text-sm text-destructive">{selectionError}</p>}
     <div
       ref={setTableViewport}
       role="region"
@@ -2649,16 +2750,16 @@ export function InvoicesTable({
         </colgroup>
         <thead>
           <tr className="bg-titan-bg-card-elevated border-b border-titan-border-subtle">
-            {canTakePayment ? <th className="px-3 py-3"><Checkbox aria-label="Select all payable invoices on this page" disabled={paymentOpen || !payableInvoices.length} checked={allPayableSelected ? true : selectedPaymentIds.length ? "indeterminate" : false} onCheckedChange={checked => setPaymentSelection({ scope: paymentScope, ids: checked === true ? payableInvoices.map(invoice => invoice.id) : [] })} /></th> : null}
+            {canTakePayment ? <th className="px-3 py-3"><Checkbox aria-label="Select all payable invoices on this page" title="Select current page" disabled={paymentOpen || !!matchingRequest || !payableInvoices.length} checked={pageSelectedCount > 0 && pageSelectedCount === payableInvoices.length ? true : pageSelectedCount ? "indeterminate" : false} onCheckedChange={checked => selectPage(checked === true)} /></th> : null}
             {tableColumns.map((column) => {
               if (!column) return <th key="spacer" aria-hidden="true" className="p-0" />;
               const sortable = (CUSTOMER_INVOICE_SORT_FIELDS as readonly string[]).includes(column.id);
-              const active = sortPreference.sortBy === column.id;
+              const active = sort.sortBy === column.id;
               const isActions = column.id === "actions";
-              const alignRight = isActions || column.id === "total" || column.id === "balance";
+              const alignRight = isActions || column.id === "total" || column.id === "balance" || column.id === "daysOverdue";
               return <ConfiguredColumnHead key={column.id} label={columnHeading(column)}
                 align={alignRight ? "right" : "left"}
-                sort={active ? sortPreference.sortDir : "none"}
+                sort={active ? sort.sortDir : "none"}
                 onSort={sortable ? () => updateSort(column.id as CustomerInvoiceSortField) : undefined}
                 className={isActions ? "sticky right-0 z-10 bg-titan-bg-card-elevated" : undefined}
                 divider={renderResizeHandle(column)} />;
@@ -2667,13 +2768,16 @@ export function InvoicesTable({
         </thead>
         <tbody>
           {invoicePage.isLoading ? <tr><td className="px-3 py-8 text-center text-titan-text-secondary" colSpan={columnCount + (canTakePayment ? 1 : 0)}>Loading invoices…</td></tr> : null}
+          {invoicePage.isError && <tr><td className="px-3 py-8 text-center text-destructive" colSpan={columnCount + (canTakePayment ? 1 : 0)}><p role="alert">Unable to load customer invoices.</p><Button variant="link" onClick={() => void invoicePage.refetch()}>Retry</Button></td></tr>}
+          {invoicePage.isSuccess && !invoices.length && <tr><td className="px-3 py-8 text-center text-titan-text-secondary" colSpan={columnCount + (canTakePayment ? 1 : 0)}>No invoices match your filters.</td></tr>}
           {invoices.map((inv: InvoiceListItem) => (
             <tr
               key={inv.id}
               className="border-b border-titan-border-subtle last:border-0 hover:bg-titan-bg-table-row transition-colors cursor-pointer"
               onClick={() => navigate(invoiceDetailPath(inv))}
             >
-              {canTakePayment ? <td className="px-3 py-3" onClick={event => event.stopPropagation()}><Checkbox aria-label={`Select invoice ${inv.invoiceNumber} for payment`} disabled={paymentOpen || !canTakePaymentFromInvoiceList(inv)} checked={selectedPaymentIds.includes(inv.id)} onCheckedChange={checked => setPaymentSelection({ scope: paymentScope, ids: checked === true ? [...selectedPaymentIds.filter(id => id !== inv.id), inv.id] : selectedPaymentIds.filter(id => id !== inv.id) })} /></td> : null}
+              {canTakePayment ? <td className="px-3 py-3" onClick={event => event.stopPropagation()}><Checkbox aria-label={`Select invoice ${inv.invoiceNumber} for payment`} disabled={paymentOpen || !!matchingRequest || (!payableIds.has(inv.id) && !selected.has(inv.id))} checked={selected.has(inv.id)}
+                onClickCapture={event => { checkboxClick.current = { id: inv.id, shift: event.shiftKey }; }} onCheckedChange={checked => selectInvoice(inv.id, checked === true)} /></td> : null}
               {tableColumns.map((column) => {
                 if (!column) return <td key="spacer" aria-hidden="true" className="p-0" />;
                 switch (column.id) {
@@ -2692,13 +2796,17 @@ export function InvoicesTable({
                   case "orderNumber": return <ResizableTableCell key={column.id} columnId={column.id} className="text-titan-text-secondary">{inv.orderNumber || "—"}</ResizableTableCell>;
                   case "invoiceDate": return <ResizableTableCell key={column.id} columnId={column.id} className="text-titan-text-secondary">{formatInvoiceDocumentDate(inv as unknown as Record<string, unknown>, formatDate)}</ResizableTableCell>;
                   case "lastSent": return <ResizableTableCell key={column.id} columnId={column.id} className="text-titan-text-secondary">{inv.lastSentAt ? formatDate(inv.lastSentAt) : "Not sent"}</ResizableTableCell>;
-                  case "dueDate": return <ResizableTableCell key={column.id} columnId={column.id} className="text-titan-text-secondary">{formatInvoiceDueDate(inv as unknown as Record<string, unknown>, formatDate)}</ResizableTableCell>;
+                  case "dueDate": return <ResizableTableCell key={column.id} columnId={column.id} className="text-titan-text-secondary">{inv.customerReceivable?.dueDate ? new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" }).format(new Date(inv.customerReceivable.dueDate)) : "—"}</ResizableTableCell>;
+                  case "daysOverdue": return <ResizableTableCell key={column.id} columnId={column.id} className={cn("text-right", inv.customerReceivable?.daysOverdue ? "font-medium text-destructive" : "text-titan-text-secondary")}>{inv.customerReceivable?.daysOverdue ?? "—"}</ResizableTableCell>;
                   case "approval": return <ResizableTableCell key={column.id} columnId={column.id} className="text-titan-text-secondary">{approvalLabel(inv)}</ResizableTableCell>;
                   case "jobStatus": return <ResizableTableCell key={column.id} columnId={column.id} className="text-titan-text-secondary">{getOrderJobStatus(inv)}</ResizableTableCell>;
                   case "total": return <ResizableTableCell key={column.id} columnId={column.id} className="text-right font-medium text-titan-text-primary">{formatCurrency(inv.displayTotal || inv.total)}</ResizableTableCell>;
-                  case "balance": return <ResizableTableCell key={column.id} columnId={column.id} className="text-right font-medium text-titan-warning">{formatCurrency(inv.displayRemaining ?? inv.balanceDue ?? inv.total)}</ResizableTableCell>;
+                  case "balance": return <ResizableTableCell key={column.id} columnId={column.id} className="text-right font-medium text-titan-warning">
+                    {inv.customerReceivable ? receivableMoney(inv.customerReceivable.remainingCents, inv.customerReceivable.currency) : "—"}
+                    {inv.customerReceivable?.remainingCents && inv.customerReceivable.paymentBlockReason ? <span className="block text-xs text-titan-text-secondary" title={inv.customerReceivable.paymentBlockReason}>Payment review required</span> : null}
+                  </ResizableTableCell>;
                   case "invoiceStatus": return <ResizableTableCell key={column.id} columnId={column.id}><span className={cn("inline-flex items-center px-2 py-0.5 rounded-full text-titan-xs font-medium border", getStatusStyle(inv.status))}>{inv.displayStatus || formatStatusLabel(inv.status)}</span></ResizableTableCell>;
-                  case "actions": return <td key={column.id} className="sticky right-0 z-10 bg-titan-bg-card px-3 py-3" onClick={(event) => event.stopPropagation()}><div className="flex flex-wrap items-center justify-end gap-1 [&>button]:h-7 [&>button]:gap-1 [&>button]:px-1.5 [&>button]:text-xs [&>button>svg]:size-3.5"><Button variant="outline" size="sm" onClick={() => navigate(invoiceDetailPath(inv))} title="View invoice" aria-label={`View invoice ${inv.invoiceNumber}`}><Eye className="size-3.5" aria-hidden="true" /></Button>{canTakePayment && canTakePaymentFromInvoiceList(inv) ? <Button variant="outline" size="sm" disabled={paymentOpen} onClick={() => openPayment([inv.id])} title="Take payment" aria-label={`Take payment for invoice ${inv.invoiceNumber}`}><DollarSign className="size-3.5" aria-hidden="true" /></Button> : null}{isAdminOrOwner && canApprove(inv) ? <Button variant="outline" size="sm" disabled={approveInvoices.isPending} onClick={() => void approve(inv)}><Check className="size-3.5" />Approve</Button> : null}{isAdminOrOwner && String(inv.importSource || "").toLowerCase() !== "quickbooks" ? <InvoiceSendQuickAction invoiceId={inv.id} invoiceNumber={inv.invoiceNumber} alreadySent={Boolean(inv.lastSentAt)} /> : null}<CloseJobOverrideAction target={inv.orderId ? { orderId: inv.orderId, orderNumber: inv.orderNumber, jobName: inv.jobName || inv.orderName, purchaseOrderNumber: inv.purchaseOrderNumber, customerName: inv.companyName || customerName || null, invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, jobStatus: getOrderJobStatus(inv) } : null} isAdminOrOwner={isAdminOrOwner} onOpen={setOverrideTarget} /></div></td>;
+                  case "actions": return <td key={column.id} className="sticky right-0 z-10 bg-titan-bg-card px-3 py-3" onClick={(event) => event.stopPropagation()}><div className="flex flex-wrap items-center justify-end gap-1 [&>button]:h-7 [&>button]:gap-1 [&>button]:px-1.5 [&>button]:text-xs [&>button>svg]:size-3.5"><Button variant="outline" size="sm" onClick={() => navigate(invoiceDetailPath(inv))} title="View invoice" aria-label={`View invoice ${inv.invoiceNumber}`}><Eye className="size-3.5" aria-hidden="true" /></Button>{canTakePayment && payableIds.has(inv.id) && inv.customerReceivable ? <Button variant="outline" size="sm" disabled={paymentOpen || !!matchingRequest} onClick={() => openPayment([{ invoiceId: inv.id, currency: inv.customerReceivable!.currency, remainingCents: inv.customerReceivable!.remainingCents }])} title="Take payment" aria-label={`Take payment for invoice ${inv.invoiceNumber}`}><DollarSign className="size-3.5" aria-hidden="true" /></Button> : null}{isAdminOrOwner && canApprove(inv) ? <Button variant="outline" size="sm" disabled={approveInvoices.isPending} onClick={() => void approve(inv)}><Check className="size-3.5" />Approve</Button> : null}{isAdminOrOwner && String(inv.importSource || "").toLowerCase() !== "quickbooks" ? <InvoiceSendQuickAction invoiceId={inv.id} invoiceNumber={inv.invoiceNumber} alreadySent={Boolean(inv.lastSentAt)} /> : null}<CloseJobOverrideAction target={inv.orderId ? { orderId: inv.orderId, orderNumber: inv.orderNumber, jobName: inv.jobName || inv.orderName, purchaseOrderNumber: inv.purchaseOrderNumber, customerName: inv.companyName || customerName || null, invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, jobStatus: getOrderJobStatus(inv) } : null} isAdminOrOwner={isAdminOrOwner} onOpen={setOverrideTarget} /></div></td>;
                   default: return null;
                 }
               })}
@@ -2709,7 +2817,9 @@ export function InvoicesTable({
     </div>
     {pagination ? <div className="flex flex-wrap items-center justify-between gap-3 px-1 pt-3 text-sm text-titan-text-secondary"><span>{pagination.totalCount === 0 ? "0 invoices" : `${(pagination.page - 1) * pagination.pageSize + 1}-${Math.min(pagination.page * pagination.pageSize, pagination.totalCount)} of ${pagination.totalCount} invoices`}</span><div className="flex items-center gap-2"><Select value={String(pageSize)} onValueChange={(value) => { setPageSize(Number(value)); setPage(1); }}><SelectTrigger className="h-8 w-[118px]"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="25">25 per page</SelectItem><SelectItem value="50">50 per page</SelectItem><SelectItem value="100">100 per page</SelectItem></SelectContent></Select><Button variant="outline" size="sm" disabled={pagination.page <= 1} onClick={() => setPage((current) => Math.max(1, current - 1))}>Previous</Button><span>Page {pagination.page} of {pagination.totalPages}</span><Button variant="outline" size="sm" disabled={pagination.page >= pagination.totalPages} onClick={() => setPage((current) => Math.min(pagination.totalPages, current + 1))}>Next</Button></div></div> : null}
 
-    {paymentOpen && paymentDialog ? <MultiInvoicePaymentDialog open onOpenChange={open => { if (!open) setPaymentDialog(null); }} invoiceIds={paymentDialog.ids} onSuccess={paymentSucceeded} /> : null}
+    {paymentOpen && paymentDialog ? <MultiInvoicePaymentDialog open onOpenChange={open => { if (!open) setPaymentDialog(null); }} invoiceIds={paymentDialog.ids}
+      reviewedSelection={{ customerId, entries: paymentDialog.entries }} onSuccess={paymentSucceeded}
+      onReviewSelection={() => { setPaymentDialog(null); setPaymentSelection(null); void queryClient.invalidateQueries({ queryKey: ["invoices"] }); }} /> : null}
     <CloseJobOverrideDialog target={overrideTarget} onOpenChange={(open) => !open && setOverrideTarget(null)} />
     </>
   );
@@ -2787,6 +2897,15 @@ export default function EnhancedCustomerView({
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [invoiceFilter, setInvoiceFilter] = useState<"all" | "no_invoice" | "has_invoice">("all");
+  const [receivableDrillDown, setReceivableDrillDown] = useState<{ customerId: string; revision: number } | null>(null);
+  const activitySection = useRef<HTMLDivElement>(null);
+  const openReceivables = (filter: ReceivableDrillDown) => {
+    setActiveTab("invoices");
+    setSearchQuery("");
+    setStatusFilter(filter);
+    setInvoiceFilter("all");
+    setReceivableDrillDown(current => ({ customerId, revision: (current?.revision ?? 0) + 1 }));
+  };
 
   const isEmbedded = layoutMode === "embedded";
 
@@ -2800,7 +2919,13 @@ export default function EnhancedCustomerView({
     setSearchQuery(params.get("search") || "");
     setStatusFilter(params.get("status") || "all");
     setInvoiceFilter(invoice === "no_invoice" || invoice === "has_invoice" ? invoice : "all");
+    setReceivableDrillDown(null);
   }, [isEmbedded, location.search]);
+  useEffect(() => {
+    if (activeTab === "invoices" && receivableDrillDown?.customerId === customerId) {
+      activitySection.current?.scrollIntoView?.({ block: "start" });
+    }
+  }, [activeTab, customerId, receivableDrillDown]);
 
   // Data fetching
   const { data: customer, isLoading: isLoadingCustomer } = useCustomer(customerId);
@@ -2817,7 +2942,6 @@ export default function EnhancedCustomerView({
   });
   const invoices = invoicePage.data?.items ?? [];
   const invoiceTotalCount = invoicePage.data?.pagination?.totalCount ?? invoices.length;
-  const isLoadingInvoices = invoicePage.isLoading;
 
   // Historical customer URLs remain useful after a merge: resolve the
   // archived source record to the retained canonical survivor.
@@ -2901,6 +3025,7 @@ export default function EnhancedCustomerView({
         onBack={onBack}
         onSectionHome={onSectionHome}
         onSwitchTab={(tab) => setActiveTab(tab as TabType)}
+        onReceivableDrillDown={openReceivables}
         activitySummary={activitySummary}
       />
 
@@ -2920,7 +3045,7 @@ export default function EnhancedCustomerView({
 
 
       {/* Activity Section */}
-      <div className="mt-4">
+      <div ref={activitySection} className="mt-4 scroll-mt-4">
         {/* Compact Header Bar: Search Left, Tabs Center, Status Right */}
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-2xl bg-[#111827] border border-slate-800 px-4 py-2">
           {/* Left: Search Input */}
@@ -2950,6 +3075,7 @@ export default function EnhancedCustomerView({
                     setSearchQuery("");
                     setStatusFilter("all");
                     setInvoiceFilter("all");
+                    setReceivableDrillDown(null);
                   }}
                   className={cn(
                     "px-3 py-1 text-sm font-medium rounded-full flex items-center gap-2 transition-colors",
@@ -2981,15 +3107,15 @@ export default function EnhancedCustomerView({
             {activeTab !== "transactions" && activeTab !== "statement" && (
               <div className="flex items-center gap-2">
                 {activeTab === "orders" ? <Select value={invoiceFilter} onValueChange={(value) => setInvoiceFilter(value as "all" | "no_invoice" | "has_invoice")}><SelectTrigger className="w-[165px] h-9 text-sm bg-slate-900/50 border-slate-700 text-white rounded-lg"><SelectValue placeholder="Invoice: All" /></SelectTrigger><SelectContent className="bg-slate-900 border-slate-700"><SelectItem value="all" className="text-white">Invoice: All</SelectItem><SelectItem value="no_invoice" className="text-white">Invoice: No Invoice</SelectItem><SelectItem value="has_invoice" className="text-white">Invoice: Has Invoice</SelectItem></SelectContent></Select> : null}
-                <Select value={statusFilter} onValueChange={setStatusFilter}>
-                  <SelectTrigger className="w-[140px] h-9 text-sm bg-slate-900/50 border-slate-700 text-white rounded-lg">
+                <Select value={activeTab === "invoices" ? normalizeCustomerInvoiceFilter(statusFilter) : statusFilter} onValueChange={value => { setStatusFilter(value); setReceivableDrillDown(null); }}>
+                  <SelectTrigger aria-label={activeTab === "invoices" ? "Invoice filter" : "Status filter"} className={cn("h-9 text-sm bg-slate-900/50 border-slate-700 text-white rounded-lg", activeTab === "invoices" ? "w-[210px]" : "w-[140px]")}>
                     <SelectValue placeholder="All Status" />
                   </SelectTrigger>
                   <SelectContent className="bg-slate-900 border-slate-700">
-                    <SelectItem value="all" className="text-white">All Status</SelectItem>
+                    {activeTab !== "invoices" && <SelectItem value="all" className="text-white">All Status</SelectItem>}
                     {activeTab === "orders" && <><SelectItem value="new" className="text-white">New</SelectItem><SelectItem value="in_production" className="text-white">In Production</SelectItem><SelectItem value={CUSTOMER_ORDER_PRODUCTION_COMPLETE_FILTER} className="text-white">Production Complete</SelectItem><SelectItem value="completed" className="text-white">Completed</SelectItem><SelectItem value="shipped" className="text-white">Shipped</SelectItem></>}
                     {activeTab === "quotes" && <><SelectItem value="draft" className="text-white">Draft</SelectItem><SelectItem value="pending_approval" className="text-white">Pending</SelectItem><SelectItem value="approved" className="text-white">Approved</SelectItem><SelectItem value="rejected" className="text-white">Rejected</SelectItem></>}
-                    {activeTab === "invoices" && <><SelectItem value="draft" className="text-white">Draft</SelectItem><SelectItem value="sent" className="text-white">Sent</SelectItem><SelectItem value="paid" className="text-white">Paid</SelectItem><SelectItem value="unpaid" className="text-white">Unpaid</SelectItem><SelectItem value="overdue" className="text-white">Overdue</SelectItem></>}
+                    {activeTab === "invoices" && Object.entries(CUSTOMER_INVOICE_FILTER_LABELS).map(([value, label]) => <SelectItem key={value} value={value} className="text-white">{label}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>
@@ -3028,18 +3154,14 @@ export default function EnhancedCustomerView({
               />
             )}
             {activeTab === "invoices" && (
-              isLoadingInvoices ? (
-                <div className="p-8 text-center text-titan-text-secondary">
-                  Loading invoices...
-                </div>
-              ) : (
                 <InvoicesTable
+                  key={JSON.stringify([customer.id, statusFilter, searchQuery.trim(), receivableDrillDown?.revision])}
                   customerId={customer.id}
                   searchQuery={searchQuery}
                   statusFilter={statusFilter}
                   customerName={customer.companyName}
+                  drillDown={receivableDrillDown?.customerId === customerId}
                 />
-              )
             )}
             {activeTab === "transactions" && <TransactionsTab customerId={customer.id} customer={customer} />}
             {activeTab === "statement" && <CurrentCustomerStatement customerId={customer.id} />}

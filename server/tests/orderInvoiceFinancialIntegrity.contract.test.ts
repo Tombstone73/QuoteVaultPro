@@ -71,12 +71,13 @@ describe("forward Order to Invoice financial integrity", () => {
   });
 
   it("puts live Order-backed creation, duplicate prevention, and ledger-safe synchronization at shared boundaries", async () => {
-    const [ordersRepository, invoiceService, automation, canonicalOrderOperations, customerRoutes, creditPolicy, exposureService, schema] = await Promise.all([
+    const [ordersRepository, invoiceService, automation, canonicalOrderOperations, customerRoutes, customerOperations, creditPolicy, exposureService, schema] = await Promise.all([
       source("server/storage/orders.repo.ts"),
       source("server/invoicesService.ts"),
       source("server/services/billingInvoiceAutomation.ts"),
       source("server/services/orders/canonicalOrderOperations.ts"),
       source("server/routes/customers.routes.ts"),
+      source("server/operations/customers.ts"),
       source("server/services/customerCreditPolicyService.ts"),
       source("server/services/customerCreditExposureService.ts"),
       source("shared/schema.ts"),
@@ -91,14 +92,13 @@ describe("forward Order to Invoice financial integrity", () => {
     expect(invoiceService).toContain('qbSyncStatus: "needs_resync"');
     expect(automation).toContain("ne(invoices.status, \"void\")");
     expect(canonicalOrderOperations).toContain("recalculateEditableOrderFinancialsInTransaction");
-    expect(customerRoutes).toContain("getCustomerCreditExposures");
+    expect(customerOperations).toContain("getListCustomerCreditExposures");
     expect(customerRoutes).toContain("canManageCustomerCredit(req.actorOrgRole ?? req.orgRole)");
     expect(customerRoutes).toContain("customer_credit_limit_updated");
     expect(creditPolicy).toContain("CREDIT_OVERRIDE_REASON_REQUIRED");
     expect(creditPolicy).toContain("canOverrideCustomerCredit");
     expect(exposureService).toContain("canonicalInvoiceCustomerId");
-    expect(exposureService).toContain("normalizeInvoiceAccountingDisplay");
-    expect(exposureService).toContain("isInvoiceApprovedForAccounting");
+    expect(exposureService).toContain("projectCustomerExposureInvoice");
     expect(exposureService).toContain("unbilledOpenOrdersCents");
     expect(exposureService).toContain("openWorkCents");
     expect(schema).toContain('credit_limit_configured_at');

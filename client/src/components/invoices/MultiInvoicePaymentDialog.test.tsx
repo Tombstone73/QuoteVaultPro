@@ -29,10 +29,10 @@ const ids = ['a','b','c','d','e'];
 const eligible = [{ invoiceId: 'b', invoiceNumber: 'B', remainingCents: 10000, dueDate: '2026-01-02' }, { invoiceId: 'd', invoiceNumber: 'D', remainingCents: 25000, dueDate: '2026-01-04' }, { invoiceId: 'e', invoiceNumber: 'E', remainingCents: 7500, dueDate: '2026-01-05' }];
 const button = (text: string) => Array.from(document.querySelectorAll('button')).find(node => node.textContent === text)!;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); }); };
-const render = async (selectedIds = ids) => {
+const render = async (selectedIds = ids, reviewedSelection?: React.ComponentProps<typeof MultiInvoicePaymentDialog>['reviewedSelection']) => {
   const host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client}><MultiInvoicePaymentDialog open onOpenChange={jest.fn()} invoiceIds={selectedIds} onSuccess={success} /></QueryClientProvider>));
+  await act(async () => root.render(<QueryClientProvider client={client}><MultiInvoicePaymentDialog open onOpenChange={jest.fn()} invoiceIds={selectedIds} onSuccess={success} reviewedSelection={reviewedSelection} /></QueryClientProvider>));
   await flush();
 };
 const enter = async (value: string) => { await act(async () => Simulate.change(document.querySelector('#customer-payment-amount')!, { target: { value } } as any)); await flush(); };
@@ -83,6 +83,21 @@ test('all paid is a useful empty state with posting disabled', async () => {
   noPayable = true; await render(); await enter('100');
   expect(document.body.textContent).toContain('No selected invoices have an open balance.');
   expect(button('Record Payment').disabled).toBe(true); expect(posts).toHaveLength(0);
+});
+test('a customer drill-down prefills the selected total and requires explicit review of changed balances', async () => {
+  const entries = eligible.map(invoice => ({ invoiceId: invoice.invoiceId, currency: 'USD', remainingCents: invoice.remainingCents - (invoice.invoiceId === 'b' ? 1000 : 0) }));
+  await render(entries.map(invoice => invoice.invoiceId), { customerId: 'customer', entries });
+  const field = () => document.querySelector<HTMLInputElement>('#customer-payment-amount')!;
+  expect(field().value).toBe('415.00');
+  expect(button('Record Payment').disabled).toBe(true);
+  expect(posts).toHaveLength(0);
+  await act(async () => button('Use updated balances').click()); await flush();
+  expect(field().value).toBe('425.00');
+  expect(button('Record Payment').disabled).toBe(false);
+  await act(async () => button('Record Payment').click()); await flush();
+  expect(posts).toHaveLength(1);
+  expect(posts[0].body).toMatchObject({ invoiceIds: ['b', 'd', 'e'], requireExactSelection: true, amountCents: 42500,
+    expectedCustomerId: 'customer', expectedCurrency: 'USD', expectedRemainingCents: { b: 10000, d: 25000, e: 7500 } });
 });
 test('mixed Customer rejection cannot post a stale valid preview', async () => {
   await render(); await enter('300'); previewError = 'All selected invoices must belong to the same customer.'; await enter('301');

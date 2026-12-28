@@ -108,6 +108,7 @@ export interface CustomerWithRelations {
   creditLimitConfigured?: boolean;
   availableCredit: string | null;
   outstandingAr?: string;
+  overdueArCents?: number;
   pendingBilling?: string;
   unbilledOpenOrders?: string;
   openWork?: string;
