@@ -12,6 +12,12 @@ test('selected QuickBooks queue sync accepts explicit bounded canonical ids', ()
   expect(routes).not.toContain('syncWorker.runSelectedQuickBooksSyncForOrg');
 });
 
+test('previously staged allocation reviews cannot authorize whole-tender transmission on restart', () => {
+  const operations = read('server/operations/quickbooks.ts');
+  expect(operations).toContain("fingerprint(['whole_customer_tender', selection, invoiceRows, paymentRows, allocations])");
+  expect(operations).toContain("await prepare(a,reviewed)!==revision)throw new Error('Stale submission')");
+});
+
 test('selected sync is tenant-scoped, explicit manual-force, sequential, and idempotent-service backed', () => {
   const worker = read('server/services/quickbooksSyncQueueWorker.ts');
   expect(worker).toContain('eq(invoices.organizationId, params.organizationId)');
@@ -125,7 +131,7 @@ test('the selected tab is the sole canonical state predicate and queue discovery
   const listFilters = read('server/services/quickbooksSyncQueueList.ts');
   const listFunction = worker
     .slice(worker.indexOf('export async function listQuickBooksSyncQueueItemsForOrg'))
-    .split('\nconst QUICKBOOKS_SYNC_LEASE_MS')[0];
+    .split('\nexport async function runSelectedQuickBooksSyncForOrg')[0];
 
   expect(worker).toContain('const effectiveState = view;');
   expect(worker).toContain('queue_state = ${effectiveState}');
@@ -177,7 +183,7 @@ test('payment discovery remains tenant-scoped and shows invoice-blocked work as 
   const worker = read('server/services/quickbooksSyncQueueWorker.ts');
   const listFunction = worker
     .slice(worker.indexOf('export async function listQuickBooksSyncQueueItemsForOrg'))
-    .split('\nconst QUICKBOOKS_SYNC_LEASE_MS')[0];
+    .split('\nexport async function runSelectedQuickBooksSyncForOrg')[0];
   const paymentWhere = listFunction.slice(
     listFunction.indexOf('where p.organization_id'),
     listFunction.indexOf('    ), accounting_work'),

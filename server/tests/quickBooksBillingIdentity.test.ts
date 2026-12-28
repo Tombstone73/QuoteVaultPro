@@ -11,6 +11,10 @@ const query = () => {
 };
 jest.unstable_mockModule('../db', () => ({ db: { select: query, update: writes, insert: writes, execute: writes }, pool: {} }));
 jest.unstable_mockModule('../services/invoiceCustomerProjection', () => ({ canonicalInvoiceCustomerId: sql`null`, getCanonicalInvoiceCustomerContext: async () => context }));
+jest.unstable_mockModule('../services/quickBooksTenderEligibility', () => ({
+  readQuickBooksTenderBlockingReason: async () => !batch ? 'The original customer tender is unavailable.'
+    : batch.customerId !== invoice.customerId ? 'The original tender and its allocations require accounting review.' : null,
+}));
 jest.unstable_mockModule('../services/billingOwnershipReview.service', () => ({
   withBillingOwnershipSyncGuard: async (_org: string, _invoice: string, work: any) => work(), assertBillingOwnershipReconciled: async () => {},
   BillingOwnershipReviewError: class extends Error {}, requireBillingOwnershipReviewer: () => {}, getBillingOwnershipReview: async () => null,
@@ -29,12 +33,13 @@ test('QuickBooks Invoice export rejects read-projection/stored-owner divergence 
   expect(writes).not.toHaveBeenCalled();
 });
 test('QuickBooks payment export cannot hide a stale Invoice behind the current Order', async () => {
+  payment.customerPaymentBatchId = null;
   await expect(service.syncSinglePaymentToQuickBooksForOrganization('org', 'payment')).rejects.toThrow('billing ownership differ');
   expect(writes).not.toHaveBeenCalled();
 });
 test.each(['wrong-owner', 'missing'])('QuickBooks payment export rejects %s batch lineage', async scenario => {
   context.storedCustomerId = 'new'; invoice.customerId = 'new';
   batch = scenario === 'missing' ? null : { ...batch, customerId: 'old' };
-  await expect(service.syncSinglePaymentToQuickBooksForOrganization('org', 'payment')).rejects.toThrow('batch and Invoice billing ownership differ');
+  await expect(service.syncSinglePaymentToQuickBooksForOrganization('org', 'payment')).rejects.toMatchObject({ code: 'QB_TENDER_REVIEW_REQUIRED' });
   expect(writes).not.toHaveBeenCalled();
 });

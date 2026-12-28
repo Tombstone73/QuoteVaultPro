@@ -15,6 +15,8 @@ import { getInvoiceQuickBooksApprovalEligibility, isInvoiceApprovedForAccounting
 import { importedReceivablePaymentBlockReason, resolveHistoricalArState } from '../shared/historicalArAuthority';
 import { isBlockedInvoiceStatus } from '../shared/paymentOrchestration';
 import { lockInvoicePaymentContext } from './services/invoicePaymentSession.service';
+import { readQuickBooksTenderBlockingReason } from './services/quickBooksTenderEligibility';
+import { withQuickBooksTenderLease } from './services/quickBooksSyncLease';
 import {
   assertQuickBooksDocumentNumber,
   buildQuickBooksPaymentPayload,
@@ -1529,13 +1531,19 @@ async function syncInvoiceWithReconciledOwnership(organizationId: string, invoic
   return { qbInvoiceId: qb.Id, invoiceVersion: Number(invoice.invoiceVersion || 1) };
 }
 
-async function syncImportedReceivableTender(organizationId: string, selectedPayment: typeof payments.$inferSelect) {
+async function syncQuickBooksTender(organizationId: string, selectedPayment: typeof payments.$inferSelect) {
   const batchId = selectedPayment.customerPaymentBatchId;
+  if (batchId) {
+    const reason = await readQuickBooksTenderBlockingReason(organizationId, selectedPayment.id);
+    if (reason) throw Object.assign(new Error(reason), { code: 'QB_TENDER_REVIEW_REQUIRED', statusCode: 409 });
+  }
   const tenderScope = and(eq(payments.organizationId, organizationId), batchId
     ? eq(payments.customerPaymentBatchId, batchId) : eq(payments.id, selectedPayment.id));
-  return db.transaction(async tx => {
+  const load = async (tx: StaffOperationTransaction, lock = false) => {
     const context = await tx.select({ invoiceId: payments.invoiceId }).from(payments).where(tenderScope);
-    await lockInvoicePaymentContext(tx, organizationId, context.map(row => row.invoiceId));
+    if (lock) await lockInvoicePaymentContext(tx, organizationId, context.map(row => row.invoiceId));
+    const reason = await readQuickBooksTenderBlockingReason(organizationId, selectedPayment.id, tx);
+    if (reason) throw Object.assign(new Error(reason), { code: 'QB_TENDER_REVIEW_REQUIRED', statusCode: 409 });
     const allocations = await tx.select({ payment: payments, invoice: invoices }).from(payments)
       .innerJoin(invoices, and(eq(invoices.id, payments.invoiceId), eq(invoices.organizationId, organizationId)))
       .where(tenderScope).orderBy(asc(payments.id));
@@ -1545,7 +1553,6 @@ async function syncImportedReceivableTender(organizationId: string, selectedPaym
     const totalCents = allocations.reduce((sum, row) => sum + row.payment.amountCents, 0);
     if (!allocations.length || allocations.length !== context.length || (batchId && (
       !batch || batch.provider !== 'manual' || batch.status !== 'succeeded' || totalCents !== batch.amountCents
-      || allocations.some(row => row.payment.metadata?.quickBooksReceivableTender !== true)
     ))) throw new Error('This customer payment requires whole-tender accounting review.');
 
     const customerId = batch?.customerId || allocations[0].invoice.customerId;
@@ -1553,12 +1560,13 @@ async function syncImportedReceivableTender(organizationId: string, selectedPaym
       eq(customers.organizationId, organizationId), eq(customers.id, customerId || ''),
     )).limit(1);
     const qbCustomerId = customer?.externalAccountingId?.trim();
-    const connection = await getActiveConnection(organizationId);
+    const connection = await getActiveConnection(organizationId, tx);
     if (!qbCustomerId || !connection?.companyId) throw new Error('Verify the connected QuickBooks company and existing customer mapping.');
     const currency = batch?.currency || selectedPayment.currency;
     const lines = [];
     for (const { invoice, payment } of allocations) {
       if (invoice.customerId !== customerId || invoice.contactId && !customerId || invoice.currency !== currency || payment.currency !== currency
+        || payment.provider !== 'manual' || payment.customerAccountCreditApplicationId || payment.canceledAt || payment.refundedAt
         || !['succeeded', 'captured'].includes(payment.status) || payment.amountCents <= 0 || isBlockedInvoiceStatus(invoice.status)) {
         throw new Error('A payment allocation changed or has a conflicting billing owner, status, or currency. Review the original tender.');
       }
@@ -1576,14 +1584,22 @@ async function syncImportedReceivableTender(organizationId: string, selectedPaym
       }
       lines.push({ Amount: payment.amountCents / 100, LinkedTxn: [{ TxnId: linkedId, TxnType: 'Invoice' }] });
     }
+    return { allocations, totalCents, qbCustomerId, companyId: connection.companyId, currency, lines,
+      txnDate: (batch?.appliedAt ?? allocations[0].payment.paidAt ?? allocations[0].payment.appliedAt).toISOString().slice(0, 10) };
+  };
+  return withQuickBooksTenderLease(organizationId, batchId || selectedPayment.id, async () => {
+    const snapshot = await db.transaction(tx => load(tx));
+    const { allocations, totalCents, qbCustomerId, companyId, currency, lines, txnDate } = snapshot;
     const expected = new Map(lines.map(line => [line.LinkedTxn[0].TxnId, sourceMoneyCents(line.Amount)]));
     if (expected.size !== lines.length) throw new Error('Multiple local invoices map to the same QuickBooks invoice. Review the accounting mapping.');
     const identity = `PrintersHero receipt ${batchId || selectedPayment.id}`;
     const digest = crypto.createHash('sha256').update(`${organizationId}:${identity}`).digest('hex');
     const reference = `PH-${digest.slice(0, 17)}`;
+    const requestId = `ph-${digest.slice(0, 44)}`;
+    const evidence = fingerprint({ companyId, qbCustomerId, currency, txnDate, totalCents, lines });
     const request = (method: 'GET' | 'POST', endpoint: string, body?: unknown) =>
-      makeQBRequest(method, endpoint, body, organizationId, connection.companyId, AbortSignal.timeout(15_000));
-    const verify = (payment: any) => {
+      makeQBRequest(method, endpoint, body, organizationId, companyId, AbortSignal.timeout(15_000));
+    const verify = (payment: any, trustedExistingId?: string) => {
       const observed = new Map<string, number | null>();
       for (const line of Array.isArray(payment?.Line) ? payment.Line : []) {
         const link = line.LinkedTxn?.[0];
@@ -1591,7 +1607,8 @@ async function syncImportedReceivableTender(organizationId: string, selectedPaym
         if (line.LinkedTxn?.length !== 1 || link.TxnType !== 'Invoice' || observed.has(id)) throw new Error('QuickBooks returned unexpected payment lines.');
         observed.set(id, sourceMoneyCents(line.Amount));
       }
-      if (!payment?.Id || payment.PaymentRefNum !== reference || payment.PrivateNote !== identity || String(payment.CustomerRef?.value) !== qbCustomerId
+      const recognized = payment?.PaymentRefNum === reference && payment.PrivateNote === identity;
+      if (!payment?.Id || (!recognized && String(payment.Id) !== trustedExistingId) || String(payment.CustomerRef?.value) !== qbCustomerId
         || String(payment.CurrencyRef?.value ?? 'USD') !== currency || sourceMoneyCents(payment.TotalAmt) !== totalCents
         || sourceMoneyCents(payment.UnappliedAmt ?? 0) !== 0 || observed.size !== expected.size
         || [...expected].some(([id, amount]) => observed.get(id) !== amount)) {
@@ -1599,9 +1616,38 @@ async function syncImportedReceivableTender(organizationId: string, selectedPaym
       }
       return String(payment.Id);
     };
-    const externalIds = new Set(allocations.map(row => row.payment.externalAccountingId).filter(Boolean));
+    const externalIds = new Set(allocations.map(row => row.payment.externalAccountingId?.trim()).filter(Boolean));
     if (externalIds.size > 1) throw new Error('Multiple QuickBooks payments are already linked to this tender. Review before retrying.');
     const linkedPaymentId = [...externalIds][0];
+    const fullyMappedId = linkedPaymentId && allocations.every(row => row.payment.externalAccountingId?.trim() === linkedPaymentId)
+      ? linkedPaymentId : undefined;
+    const priorSubmission = allocations.find(row => row.payment.metadata?.quickBooksTenderSubmission)?.payment.metadata.quickBooksTenderSubmission;
+    if (priorSubmission && (priorSubmission.companyId !== companyId || priorSubmission.evidence !== evidence)) {
+      throw new Error('The QuickBooks company or tender changed after submission. Accounting review required.');
+    }
+    const assertCurrent = async (tx: StaffOperationTransaction) => {
+      const latest = await load(tx, true);
+      const { allocations: latestAllocations, ...latestEvidence } = latest;
+      if (fingerprint(latestEvidence) !== evidence || latestAllocations.length !== allocations.length
+        || latestAllocations.some((row, index) => row.payment.id !== allocations[index].payment.id
+          || row.payment.externalAccountingId !== allocations[index].payment.externalAccountingId)) {
+        throw new Error('The tender changed during QuickBooks synchronization. Review it before retrying.');
+      }
+      return latestAllocations;
+    };
+    const persistReceipt = async (tx: StaffOperationTransaction, receipt: unknown) => {
+      const qbPaymentId = verify(receipt, fullyMappedId);
+      const [other] = await tx.select({ id: payments.id }).from(payments).where(and(eq(payments.organizationId, organizationId),
+        eq(payments.externalAccountingId, qbPaymentId), sql`(${tenderScope}) is not true`)).limit(1);
+      if (other) throw new Error('The QuickBooks Payment is already linked to a different tender. Accounting review required.');
+      if (fullyMappedId === qbPaymentId && allocations.every(row => row.payment.syncStatus === 'synced')) return { qbPaymentId };
+      const referenceOwner = allocations.find(row => row.payment.quickbooksPaymentReference === reference)?.payment.id ?? allocations[0].payment.id;
+      await tx.update(payments).set({ externalAccountingId: qbPaymentId, syncStatus: 'synced',
+        quickbooksPaymentReference: sql`case when ${payments.id} = ${referenceOwner}
+          then coalesce(${payments.quickbooksPaymentReference}, ${reference}) else ${payments.quickbooksPaymentReference} end`,
+        syncError: null, syncedAt: new Date(), updatedAt: new Date() }).where(tenderScope);
+      return { qbPaymentId };
+    };
     let receipt = linkedPaymentId ? (await request('GET', `/payment/${encodeURIComponent(linkedPaymentId)}`))?.Payment : null;
     if (linkedPaymentId && !receipt) throw new Error('The linked QuickBooks payment is unavailable. Reconcile it before retrying.');
     if (!receipt) {
@@ -1611,29 +1657,50 @@ async function syncImportedReceivableTender(organizationId: string, selectedPaym
       receipt = found[0];
     }
     if (!receipt) {
-      for (const [id, amount] of expected) {
-        const source = (await request('GET', `/invoice/${encodeURIComponent(id)}`))?.Invoice;
-        if (String(source?.Id) !== id || String(source?.CustomerRef?.value) !== qbCustomerId
-          || String(source?.CurrencyRef?.value ?? 'USD') !== currency || (sourceMoneyCents(source?.Balance) ?? -1) < amount!) {
-          throw new Error('QuickBooks invoice ownership, currency, or available balance changed. Review before exporting the PH tender.');
-        }
+      if (priorSubmission || allocations.some(row => row.payment.quickbooksPaymentReference || row.payment.syncStatus === 'synced')) {
+        throw new Error('A prior QuickBooks submission could not be verified. Review the tender before any further submission.');
       }
-      const txnDate = batch?.appliedAt ?? selectedPayment.paidAt ?? selectedPayment.appliedAt;
-      receipt = (await request('POST', `/payment?requestid=ph-${digest.slice(0, 44)}`, {
-        CustomerRef: { value: qbCustomerId }, TotalAmt: totalCents / 100, TxnDate: txnDate.toISOString().slice(0, 10),
-        ...(currency === 'USD' ? {} : { CurrencyRef: { value: currency } }),
-        PaymentRefNum: reference, PrivateNote: identity, Line: lines,
-      }))?.Payment;
+      const invoiceIds = [...expected.keys()];
+      for (let offset = 0; offset < invoiceIds.length; offset += 25) {
+        const batchIds = invoiceIds.slice(offset, offset + 25);
+        const invoiceQuery = `SELECT * FROM Invoice WHERE Id IN (${batchIds.map(id => `'${escapeQBQueryString(id)}'`).join(',')}) MAXRESULTS 25`;
+        const source: any[] = batchIds.length === 1
+          ? [(await request('GET', `/invoice/${encodeURIComponent(batchIds[0])}`))?.Invoice]
+          : (await request('GET', `/query?query=${encodeURIComponent(invoiceQuery)}`))?.QueryResponse?.Invoice ?? [];
+        const byId = new Map(source.map(invoice => [String(invoice?.Id), invoice]));
+        if (source.length !== batchIds.length || batchIds.some(id => {
+          const invoice = byId.get(id);
+          return String(invoice?.CustomerRef?.value) !== qbCustomerId || String(invoice?.CurrencyRef?.value ?? 'USD') !== currency
+            || (sourceMoneyCents(invoice?.Balance) ?? -1) < expected.get(id)!;
+        })) throw new Error('QuickBooks invoice ownership, currency, or available balance changed. Review before exporting the PH tender.');
+      }
+      // Commit the submission identity before making the one external write.
+      // After a crash or timeout, only verified readback can finalize it.
+      await db.transaction(async tx => {
+        const current = await assertCurrent(tx);
+        if (current.some(row => row.payment.metadata?.quickBooksTenderSubmission)) {
+          throw Object.assign(new Error('Another QuickBooks synchronization has already submitted this tender.'), { code: 'QB_TENDER_BUSY' });
+        }
+        await tx.update(payments).set({ metadata: sql`${payments.metadata} || ${JSON.stringify({
+          quickBooksTenderSubmission: { companyId, evidence, requestId },
+        })}::jsonb` }).where(tenderScope);
+      });
+      return db.transaction(async tx => {
+        // Serialize the POST itself with financial edits. Provider lookup and
+        // balance reads above run outside these locks.
+        await assertCurrent(tx);
+        const created = (await request('POST', `/payment?requestid=${requestId}`, {
+          CustomerRef: { value: qbCustomerId }, TotalAmt: totalCents / 100, TxnDate: txnDate,
+          ...(currency === 'USD' ? {} : { CurrencyRef: { value: currency } }),
+          PaymentRefNum: reference, PrivateNote: identity, Line: lines,
+        }))?.Payment;
+        return persistReceipt(tx, created);
+      });
     }
-    const qbPaymentId = verify(receipt);
-    // PaymentRefNum identifies one external tender. Each allocation can point
-    // to that external Payment ID, but the reference column is unique per org.
-    const referenceOwner = allocations[0].payment.id;
-    await tx.update(payments).set({ externalAccountingId: qbPaymentId, syncStatus: 'synced',
-      quickbooksPaymentReference: sql`case when ${payments.id} = ${referenceOwner}
-        then coalesce(${payments.quickbooksPaymentReference}, ${reference}) else ${payments.quickbooksPaymentReference} end`,
-      syncError: null, syncedAt: new Date(), updatedAt: new Date() }).where(tenderScope);
-    return { qbPaymentId };
+    return db.transaction(async tx => {
+      await assertCurrent(tx);
+      return persistReceipt(tx, receipt);
+    });
   });
 }
 
@@ -1654,11 +1721,8 @@ export async function syncSinglePaymentToQuickBooksForOrganization(organizationI
     .where(and(eq(invoices.id, (payment as any).invoiceId), eq(invoices.organizationId, organizationId)))
     .limit(1);
   if (!invoice) throw new Error('Invoice not found for payment');
-  if (payment.metadata?.quickBooksReceivableTender === true || payment.metadata?.quickBooksImportedReceivable === true) {
-    return syncImportedReceivableTender(organizationId, payment);
-  }
-  if (payment.customerPaymentBatchId) {
-    throw new Error('This customer payment needs whole-tender accounting review before QuickBooks synchronization.');
+  if (payment.customerPaymentBatchId || payment.metadata?.quickBooksImportedReceivable === true) {
+    return syncQuickBooksTender(organizationId, payment);
   }
   if (resolveHistoricalArState(invoice) !== null) {
     throw Object.assign(new Error('Imported invoice payments require source reconciliation, not native QuickBooks sync.'), { code: 'IMPORTED_PAYMENT_QB_SYNC_BLOCKED', statusCode: 409 });

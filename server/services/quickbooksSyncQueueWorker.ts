@@ -3,6 +3,8 @@ import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { resolveHistoricalArState } from '@shared/historicalArAuthority';
 import { importedHistoricalInvoiceSql } from '../lib/historicalArAuthoritySql';
 import { randomUUID } from "node:crypto";
+import { claimQuickBooksSyncLease, releaseQuickBooksSyncLease } from './quickBooksSyncLease';
+import { previousGroupedPaymentError, quickBooksTenderBlockingReason, readQuickBooksTenderBlockingReason } from './quickBooksTenderEligibility';
 import { db as defaultDb } from "../db";
 import type { StaffOperationTransaction } from '../operations';
 const db = defaultDb;
@@ -188,23 +190,20 @@ export async function listQuickBooksConnectedOrganizationIds(): Promise<string[]
 
 const managedImportedPaymentSql = sql`coalesce((
   ${approvedImportedArSql} and lower(btrim(${invoices.importSource})) = 'quickbooks'
-  and (${payments.metadata}->>'quickBooksImportedReceivable' = 'true' or ${payments.metadata}->>'quickBooksReceivableTender' = 'true')
+  and (${payments.metadata}->>'quickBooksImportedReceivable' = 'true' or ${payments.customerPaymentBatchId} is not null)
 ), false)`;
-function tenderMappingsReady(batchId: ReturnType<typeof sql>, organizationId: ReturnType<typeof sql>, managed: ReturnType<typeof sql>) {
-  return sql`(not coalesce(${managed}, false) or ${batchId} is null or not exists (
-    select 1 from payments tender_payment
-    join invoices tender_invoice on tender_invoice.id = tender_payment.invoice_id
-      and tender_invoice.organization_id = tender_payment.organization_id
-    where tender_payment.organization_id = ${organizationId} and tender_payment.customer_payment_batch_id = ${batchId}
-      and coalesce(btrim(tender_invoice.qb_invoice_id), '') = ''
-  ))`;
+function automaticTenderEligible(batchId: ReturnType<typeof sql>, status: ReturnType<typeof sql>, metadata: ReturnType<typeof sql>) {
+  return sql`(${batchId} is null or (${status} = 'pending' and coalesce(
+    ${metadata}->>'quickBooksReceivableTender' = 'true' or ${metadata}->>'quickBooksBatchQueued' = 'true', false)
+    and not exists (select 1 from payments tender_sibling where tender_sibling.customer_payment_batch_id = ${batchId}
+      and (tender_sibling.external_accounting_id is not null or tender_sibling.sync_status <> 'pending'))))`;
 }
-const paymentTenderMappingsReady = tenderMappingsReady(sql`${payments.customerPaymentBatchId}`, sql`${payments.organizationId}`,
-  sql`${payments.metadata}->>'quickBooksReceivableTender' = 'true'`);
-const paymentAccountingReadySql = sql`(
+const tenderBlockingReason = quickBooksTenderBlockingReason(sql`${payments.customerPaymentBatchId}`, sql`${payments.organizationId}`);
+const paymentAutomaticTenderEligible = automaticTenderEligible(sql`${payments.customerPaymentBatchId}`, sql`${payments.syncStatus}`, sql`${payments.metadata}`);
+const paymentAccountingReadySql = sql`case when ${payments.customerPaymentBatchId} is not null then ${tenderBlockingReason} = '' else (
   (${invoices.accountingApprovedAt} is not null and ${invoices.accountingApprovalRevokedAt} is null
     and ${invoices.accountingApprovedVersion} = ${invoices.invoiceVersion}) or ${managedImportedPaymentSql}
-) and ${paymentTenderMappingsReady}`;
+) end`;
 
 export async function getQuickBooksSyncQueueCountsForOrg(params: {
   organizationId: string;
@@ -231,6 +230,7 @@ export async function getQuickBooksSyncQueueCountsForOrg(params: {
     lower(${payments.status}) in ('succeeded', 'captured')
     and coalesce(${invoices.qbInvoiceId}, '') <> ''
     and ${paymentAccountingReadySql}
+    and ${paymentAutomaticTenderEligible}
   `;
   const paymentUnsynced = and(
     isNull(payments.externalAccountingId),
@@ -268,7 +268,7 @@ export async function getQuickBooksSyncQueueCountsForOrg(params: {
       pending: sql<number>`coalesce(sum(case when ${paymentQueued} then 1 else 0 end), 0)::int`,
       failed: sql<number>`coalesce(sum(case when ${paymentFailed} then 1 else 0 end), 0)::int`,
       synced: sql<number>`coalesce(sum(case when ${paymentSynced} then 1 else 0 end), 0)::int`,
-      eligible: sql<number>`sum(case when ${payments.syncStatus} in ('pending','failed') and ${payments.accountingUpdatedAt} <= ${cutoff} and lower(${payments.status}) in ('succeeded','captured') and coalesce(${invoices.qbInvoiceId}, '') <> '' and ${paymentAccountingReadySql} then 1 else 0 end)::int`,
+      eligible: sql<number>`sum(case when ${payments.syncStatus} in ('pending','failed') and ${payments.accountingUpdatedAt} <= ${cutoff} and lower(${payments.status}) in ('succeeded','captured') and coalesce(${invoices.qbInvoiceId}, '') <> '' and ${paymentAutomaticTenderEligible} and ${paymentAccountingReadySql} then 1 else 0 end)::int`,
     })
     .from(payments)
     .innerJoin(invoices, and(eq(payments.invoiceId, invoices.id), eq(payments.organizationId, invoices.organizationId)))
@@ -338,7 +338,7 @@ export async function runQuickBooksSyncWorkerForOrg(params: {
     .limit(Math.max(0, limitPerRun));
 
   const eligiblePayments = await db
-    .select({ id: payments.id })
+    .select({ id: payments.id, batchId: payments.customerPaymentBatchId })
     .from(payments)
     .innerJoin(invoices, and(eq(payments.invoiceId, invoices.id), eq(payments.organizationId, invoices.organizationId)))
     .where(
@@ -348,6 +348,8 @@ export async function runQuickBooksSyncWorkerForOrg(params: {
         sql`${payments.accountingUpdatedAt} <= ${cutoff}`,
         sql`lower(${payments.status}) in ('succeeded','captured')`,
         sql`coalesce(${invoices.qbInvoiceId}, '') <> ''`,
+        isNull(payments.externalAccountingId),
+        paymentAutomaticTenderEligible,
         paymentAccountingReadySql
       )
     )
@@ -491,7 +493,10 @@ export async function runQuickBooksSyncWorkerForOrg(params: {
   }
 
   // Payments
+  const attemptedBatches = new Set<string>();
   for (const row of eligiblePayments) {
+    if (row.batchId && attemptedBatches.has(row.batchId)) continue;
+    if (row.batchId) attemptedBatches.add(row.batchId);
     const paymentId = String(row.id);
     const leaseOwner = `automatic:${randomUUID()}`;
     if (!await claimQuickBooksSyncLease({ organizationId, resourceType: 'payment', resourceId: paymentId, leaseOwner })) continue;
@@ -527,6 +532,7 @@ export async function runQuickBooksSyncWorkerForOrg(params: {
 
       result.payments.succeeded += 1;
     } catch (e: any) {
+      if (e?.code === 'QB_TENDER_BUSY') { result.payments.attempted -= 1; continue; }
       const msg = toOneLineHumanMessage(e?.message || e);
       await db
         .update(payments)
@@ -603,6 +609,7 @@ export async function listQuickBooksSyncQueueItemsForOrg(params: {
     or customer_name ilike ${searchPattern}
     or coalesce(reference, '') ilike ${searchPattern}
     or coalesce(payment_reference, '') ilike ${searchPattern}
+      or coalesce(receipt_id, '') ilike ${searchPattern}
   )`);
   const where = sql.join(conditions, sql` and `);
   const sortColumns: Record<QuickBooksSyncQueueSort, string> = {
@@ -707,7 +714,7 @@ export async function listQuickBooksSyncQueueItemsForOrg(params: {
           when p.sync_status = 'pending'
             and lower(p.status) in ('succeeded', 'captured')
             and coalesce(i.qb_invoice_id, '') <> ''
-            and accounting_gate.approved and accounting_gate.tender_ready
+            and accounting_gate.approved and accounting_gate.auto_ready
             then 'queued'
           when p.sync_status in ('failed', 'error') then 'failed'
           else 'unsynced'
@@ -720,23 +727,23 @@ export async function listQuickBooksSyncQueueItemsForOrg(params: {
           and p.external_accounting_id is null
           and p.sync_status <> 'synced'
           and coalesce(i.qb_invoice_id, '') <> ''
-          and accounting_gate.approved and accounting_gate.tender_ready) as eligible,
+          and accounting_gate.approved) as eligible,
         (lower(p.status) in ('succeeded', 'captured')
           and p.external_accounting_id is null
           and p.sync_status in ('pending', 'failed')
           and coalesce(i.qb_invoice_id, '') <> ''
-          and accounting_gate.approved and accounting_gate.tender_ready
+          and accounting_gate.approved and accounting_gate.auto_ready
           and p.accounting_updated_at <= ${cutoff}) as can_transmit,
         (lower(p.status) in ('succeeded', 'captured')
           and p.external_accounting_id is null
           and p.sync_status in ('pending', 'failed')
           and coalesce(i.qb_invoice_id, '') <> ''
-          and accounting_gate.approved and accounting_gate.tender_ready) as can_manual_force,
+          and accounting_gate.approved) as can_manual_force,
         case
           when lower(p.status) not in ('succeeded', 'captured') then 'Only captured or succeeded payments can sync.'
           when coalesce(i.qb_invoice_id, '') = '' then 'Invoice must sync first.'
           when p.external_accounting_id is not null or p.sync_status = 'synced' then 'Already synchronized.'
-          when not accounting_gate.tender_ready then 'Waiting for every tender invoice to synchronize.'
+          when nullif(accounting_gate.tender_reason, '') is not null then accounting_gate.tender_reason
           when not coalesce(accounting_gate.approved, false) then 'Awaiting accounting approval.'
           else null
         end::text as ineligible_reason
@@ -756,9 +763,15 @@ export async function listQuickBooksSyncQueueItemsForOrg(params: {
         when cardinality(array_remove(batch_evidence.methods, 'unknown')) > 1 then batch_evidence.methods
         else array['unknown']::text[] end as methods) method_evidence
       cross join lateral (
-        select coalesce((i.historical_ar_state = 'historical_open_ar_reconciled' and lower(i.import_source) = 'quickbooks' and (p.metadata->>'quickBooksImportedReceivable' = 'true' or p.metadata->>'quickBooksReceivableTender' = 'true')), false) as managed_import,
-          coalesce((i.accounting_approved_at is not null and i.accounting_approval_revoked_at is null and i.accounting_approved_version = i.invoice_version) or (i.historical_ar_state = 'historical_open_ar_reconciled' and lower(i.import_source) = 'quickbooks' and (p.metadata->>'quickBooksImportedReceivable' = 'true' or p.metadata->>'quickBooksReceivableTender' = 'true')), false) as approved,
-          ${tenderMappingsReady(sql`p.customer_payment_batch_id`, sql`p.organization_id`, sql`p.metadata->>'quickBooksReceivableTender' = 'true'`)} as tender_ready
+        select coalesce((i.historical_ar_state = 'historical_open_ar_reconciled' and lower(i.import_source) = 'quickbooks'
+            and (p.customer_payment_batch_id is not null or p.metadata->>'quickBooksImportedReceivable' = 'true')), false) as managed_import,
+          case when p.customer_payment_batch_id is not null then gate.reason = '' else
+            coalesce((i.accounting_approved_at is not null and i.accounting_approval_revoked_at is null and i.accounting_approved_version = i.invoice_version)
+              or (i.historical_ar_state = 'historical_open_ar_reconciled' and lower(i.import_source) = 'quickbooks' and p.metadata->>'quickBooksImportedReceivable' = 'true'), false)
+            end as approved,
+          ${automaticTenderEligible(sql`p.customer_payment_batch_id`, sql`p.sync_status`, sql`p.metadata`)} as auto_ready,
+          gate.reason as tender_reason
+        from lateral (select ${quickBooksTenderBlockingReason(sql`p.customer_payment_batch_id`, sql`p.organization_id`)} as reason) gate
       ) accounting_gate
       where p.organization_id = ${params.organizationId}
         and ((nullif(trim(coalesce(i.import_source, '')), '') is null and i.imported_at is null and i.is_historical = false and i.historical_ar_state is null) or accounting_gate.managed_import)
@@ -841,25 +854,6 @@ export async function listQuickBooksSyncQueueItemsForOrg(params: {
   };
 }
 
-const QUICKBOOKS_SYNC_LEASE_MS = 10 * 60 * 1000;
-
-async function claimQuickBooksSyncLease(input: { organizationId: string; resourceType: 'invoice' | 'payment'; resourceId: string; leaseOwner: string }): Promise<boolean> {
-  const expiresAt = new Date(Date.now() + QUICKBOOKS_SYNC_LEASE_MS);
-  const result: any = await db.execute(sql`
-    insert into quickbooks_sync_leases (organization_id, resource_type, resource_id, lease_owner, lease_expires_at)
-    values (${input.organizationId}, ${input.resourceType}, ${input.resourceId}, ${input.leaseOwner}, ${expiresAt})
-    on conflict (organization_id, resource_type, resource_id) do update
-      set lease_owner = excluded.lease_owner, lease_expires_at = excluded.lease_expires_at, updated_at = now()
-      where quickbooks_sync_leases.lease_expires_at <= now()
-    returning resource_id
-  `);
-  return Array.isArray(result?.rows) ? result.rows.length > 0 : Array.isArray(result) && result.length > 0;
-}
-
-async function releaseQuickBooksSyncLease(input: { organizationId: string; resourceType: 'invoice' | 'payment'; resourceId: string; leaseOwner: string }): Promise<void> {
-  await db.execute(sql`delete from quickbooks_sync_leases where organization_id = ${input.organizationId} and resource_type = ${input.resourceType} and resource_id = ${input.resourceId} and lease_owner = ${input.leaseOwner}`);
-}
-
 export async function runSelectedQuickBooksSyncForOrg(params: {
   organizationId: string;
   items: Array<{ id: string; resourceType: 'invoice' | 'payment' }>;
@@ -869,6 +863,7 @@ export async function runSelectedQuickBooksSyncForOrg(params: {
   if (params.syncMode !== 'manual_force') throw new Error('Selected QuickBooks sync requires explicit manual force intent.');
   const unique = Array.from(new Map(params.items.map((item) => [`${item.resourceType}:${item.id}`, item])).values());
   const result: QuickBooksSelectedSyncResult = { requested: unique.length, synced: 0, failed: 0, skipped: 0, rejected: 0, results: [] };
+  const selectedBatches = new Set<string>();
   if (unique.length === 0) return result;
   const reauth = await isQuickBooksReauthRequiredForOrganization(params.organizationId);
   const auditForce = async (item: { id: string; resourceType: 'invoice' | 'payment' }, outcome: string, reason: string | null, wasStabilityBlocked: boolean, details: Record<string, unknown> = {}) => {
@@ -950,13 +945,21 @@ export async function runSelectedQuickBooksSyncForOrg(params: {
       continue;
     }
 
-    const [payment] = await db.select({ id: payments.id, managedReceivable: managedImportedPaymentSql, status: payments.status, syncStatus: payments.syncStatus, accountingUpdatedAt: payments.accountingUpdatedAt, qbInvoiceId: invoices.qbInvoiceId, invoiceVersion: invoices.invoiceVersion, accountingApprovedAt: invoices.accountingApprovedAt, accountingApprovedVersion: invoices.accountingApprovedVersion, accountingApprovalRevokedAt: invoices.accountingApprovalRevokedAt, qbSyncStatus: invoices.qbSyncStatus, externalAccountingId: invoices.externalAccountingId }).from(payments).innerJoin(invoices, and(eq(payments.invoiceId, invoices.id), eq(payments.organizationId, invoices.organizationId))).where(and(eq(payments.id, item.id), eq(payments.organizationId, params.organizationId))).limit(1);
+    const [payment] = await db.select({ id: payments.id, batchId: payments.customerPaymentBatchId, managedReceivable: managedImportedPaymentSql, status: payments.status, syncStatus: payments.syncStatus, accountingUpdatedAt: payments.accountingUpdatedAt, qbInvoiceId: invoices.qbInvoiceId, invoiceVersion: invoices.invoiceVersion, accountingApprovedAt: invoices.accountingApprovedAt, accountingApprovedVersion: invoices.accountingApprovedVersion, accountingApprovalRevokedAt: invoices.accountingApprovalRevokedAt, qbSyncStatus: invoices.qbSyncStatus, externalAccountingId: invoices.externalAccountingId }).from(payments).innerJoin(invoices, and(eq(payments.invoiceId, invoices.id), eq(payments.organizationId, invoices.organizationId))).where(and(eq(payments.id, item.id), eq(payments.organizationId, params.organizationId))).limit(1);
     if (!payment) { const reason = 'Record not found or not permitted.'; result.rejected++; result.results.push({ ...item, outcome: 'rejected', reason }); await auditForce(item, 'rejected', reason, false); continue; }
     const wasStabilityBlocked = !isAccountingUpdatedBeforeQuickBooksStabilityCutoff(new Date(payment.accountingUpdatedAt), now, stabilityWindowMs);
+    if (payment.batchId) {
+      if (selectedBatches.has(payment.batchId)) {
+        result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason: 'This tender is included in another selected allocation.' }); continue;
+      }
+      const reason = await readQuickBooksTenderBlockingReason(params.organizationId, payment.id);
+      if (reason) { result.rejected++; result.results.push({ ...item, outcome: 'rejected', reason }); await auditForce(item, 'rejected', reason, wasStabilityBlocked); continue; }
+    }
     if (!['pending', 'failed'].includes(String(payment.syncStatus))) { const reason = 'Payment is no longer pending sync.'; result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason }); await auditForce(item, 'skipped', reason, wasStabilityBlocked); continue; }
     if (!['succeeded', 'captured'].includes(String(payment.status).toLowerCase())) { const reason = 'Only captured or succeeded payments can sync.'; result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason }); await auditForce(item, 'skipped', reason, wasStabilityBlocked); continue; }
     if (!payment.qbInvoiceId) { const reason = 'Invoice must sync first.'; result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason }); await auditForce(item, 'skipped', reason, wasStabilityBlocked); continue; }
-    if (!payment.managedReceivable && !isInvoiceApprovedForAccounting(payment as any)) { const reason = 'Approve the invoice for accounting before syncing its payment.'; result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason }); await auditForce(item, 'skipped', reason, wasStabilityBlocked); continue; }
+    if (!payment.batchId && !payment.managedReceivable && !isInvoiceApprovedForAccounting(payment as any)) { const reason = 'Approve the invoice for accounting before syncing its payment.'; result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason }); await auditForce(item, 'skipped', reason, wasStabilityBlocked); continue; }
+    if (payment.batchId) selectedBatches.add(payment.batchId);
     const leaseOwner = `manual_force:${params.actor.userId || 'unknown'}:${randomUUID()}`;
     if (!await claimQuickBooksSyncLease({ organizationId: params.organizationId, resourceType: 'payment', resourceId: item.id, leaseOwner })) {
       const reason = 'Another QuickBooks synchronization is already in progress.';
@@ -968,7 +971,11 @@ export async function runSelectedQuickBooksSyncForOrg(params: {
       result.synced++; result.results.push({ ...item, outcome: 'synced', reason: null }); await auditForce(item, 'synced', null, wasStabilityBlocked);
     } catch (error: any) {
       const reason = toOneLineHumanMessage(error?.message || error);
-      await db.update(payments).set({ syncStatus: 'failed', syncError: reason, updatedAt: new Date() } as any).where(and(eq(payments.id, item.id), eq(payments.organizationId, params.organizationId), isNull(payments.externalAccountingId)));
+      if (error?.code === 'QB_TENDER_BUSY') { result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason }); continue; }
+      await db.update(payments).set({ syncStatus: 'failed', syncError: reason, updatedAt: new Date(),
+        ...(payment.batchId ? { metadata: sql`case when ${payments.syncError} = ${previousGroupedPaymentError}
+          then ${payments.metadata} || '{"quickBooksTenderSyncChecked":true}'::jsonb else ${payments.metadata} end` } : {}),
+      }).where(and(eq(payments.id, item.id), eq(payments.organizationId, params.organizationId), isNull(payments.externalAccountingId)));
       result.failed++; result.results.push({ ...item, outcome: 'failed', reason }); await auditForce(item, 'failed', reason, wasStabilityBlocked);
     } finally {
       await releaseQuickBooksSyncLease({ organizationId: params.organizationId, resourceType: 'payment', resourceId: item.id, leaseOwner }).catch(() => undefined);
@@ -988,6 +995,7 @@ export async function enqueueSelectedQuickBooksSyncForOrg(params: {
 }, db: typeof defaultDb | StaffOperationTransaction = defaultDb): Promise<QuickBooksEnqueueSelectedResult> {
   const unique = Array.from(new Map(params.items.map((item) => [`${item.resourceType}:${item.id}`, item])).values());
   const result: QuickBooksEnqueueSelectedResult = { requested: unique.length, queued: 0, skipped: 0, rejected: 0, results: [] };
+  const queuedBatches = new Set<string>();
 
   for (const item of unique) {
     if (item.resourceType === 'invoice') {
@@ -1009,8 +1017,22 @@ export async function enqueueSelectedQuickBooksSyncForOrg(params: {
       continue;
     }
 
-    const [payment] = await db.select({ id: payments.id, managedReceivable: managedImportedPaymentSql, status: payments.status, syncStatus: payments.syncStatus, externalAccountingId: payments.externalAccountingId, qbInvoiceId: invoices.qbInvoiceId, importSource: invoices.importSource, importedAt: invoices.importedAt, isHistorical: invoices.isHistorical, historicalArState: invoices.historicalArState, invoiceVersion: invoices.invoiceVersion, accountingApprovedAt: invoices.accountingApprovedAt, accountingApprovedVersion: invoices.accountingApprovedVersion, accountingApprovalRevokedAt: invoices.accountingApprovalRevokedAt, qbSyncStatus: invoices.qbSyncStatus }).from(payments).innerJoin(invoices, and(eq(payments.invoiceId, invoices.id), eq(payments.organizationId, invoices.organizationId))).where(and(eq(payments.id, item.id), eq(payments.organizationId, params.organizationId))).limit(1);
+    const [payment] = await db.select({ id: payments.id, batchId: payments.customerPaymentBatchId, managedReceivable: managedImportedPaymentSql, status: payments.status, syncStatus: payments.syncStatus, externalAccountingId: payments.externalAccountingId, qbInvoiceId: invoices.qbInvoiceId, importSource: invoices.importSource, importedAt: invoices.importedAt, isHistorical: invoices.isHistorical, historicalArState: invoices.historicalArState, invoiceVersion: invoices.invoiceVersion, accountingApprovedAt: invoices.accountingApprovedAt, accountingApprovedVersion: invoices.accountingApprovedVersion, accountingApprovalRevokedAt: invoices.accountingApprovalRevokedAt, qbSyncStatus: invoices.qbSyncStatus }).from(payments).innerJoin(invoices, and(eq(payments.invoiceId, invoices.id), eq(payments.organizationId, invoices.organizationId))).where(and(eq(payments.id, item.id), eq(payments.organizationId, params.organizationId))).limit(1);
     if (!payment) { result.rejected++; result.results.push({ ...item, outcome: 'rejected', reason: 'Record not found or not permitted.' }); continue; }
+    if (payment.batchId) {
+      const reason = await readQuickBooksTenderBlockingReason(params.organizationId, payment.id, db);
+      if (reason || queuedBatches.has(payment.batchId) || payment.externalAccountingId) {
+        result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason: reason || (payment.externalAccountingId ? 'Payment is already synchronized.' : 'This tender is included in another selected allocation.') }); continue;
+      }
+      const queued = await db.update(payments).set({ syncStatus: 'pending', syncError: null, updatedAt: new Date(),
+        metadata: sql`${payments.metadata} || '{"quickBooksBatchQueued":true}'::jsonb`,
+      }).where(and(eq(payments.organizationId, params.organizationId), eq(payments.customerPaymentBatchId, payment.batchId),
+        isNull(payments.externalAccountingId), sql`${payments.syncStatus} <> 'synced'`)).returning({ id: payments.id });
+      if (!queued.length) { result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason: 'The tender is already synchronized.' }); continue; }
+      queuedBatches.add(payment.batchId);
+      result.queued++; result.results.push({ ...item, outcome: 'queued', reason: null });
+      continue;
+    }
     if (!payment.managedReceivable && resolveHistoricalArState(payment) !== null) { result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason: 'Payments on imported invoices require reconciliation.' }); continue; }
     if (!['succeeded', 'captured'].includes(String(payment.status).toLowerCase())) { result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason: 'Only captured or succeeded payments can sync.' }); continue; }
     if (!payment.qbInvoiceId) { result.skipped++; result.results.push({ ...item, outcome: 'skipped', reason: 'Invoice must synchronize before its payment can queue.' }); continue; }

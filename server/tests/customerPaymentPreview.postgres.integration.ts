@@ -43,6 +43,126 @@ const previewInput=(ids:string[])=>({organizationId:org,invoiceIds:ids,amountCen
 const recordInput=(ids:string[],extra:Record<string,unknown>={})=>({...previewInput(ids),actorUserId:actor,expectedCustomerId:customer,method:'check',appliedAt:new Date(),idempotencyKey:randomUUID(),...extra});
 async function financialRows(){return {invoices:await db.select().from(invoices).where(eq(invoices.organizationId,org)),payments:await db.select().from(payments).where(eq(payments.organizationId,org)),batches:await db.select().from(customerPaymentBatches).where(eq(customerPaymentBatches.organizationId,org)),audits:await db.select().from(auditLogs).where(eq(auditLogs.organizationId,org))};}
 
+test('native $128.33 legacy tender is one retry and independent tenders cannot reuse its QuickBooks Payment', async () => {
+  const { previousGroupedPaymentError, readQuickBooksTenderBlockingReason } = await import('../services/quickBooksTenderEligibility');
+  const queue = await import('../services/quickbooksSyncQueueWorker');
+  const qb = await import('../quickbooksService');
+  const { quickBooksCredentialManager } = await import('../services/quickbooksCredentialManager');
+  const [connection] = await db.insert(oauthConnections).values({ organizationId: org, provider: 'quickbooks', companyId: 'synthetic-native-realm',
+    accessToken: 'synthetic-token', refreshToken: 'synthetic-refresh', expiresAt: new Date(Date.now() + 3600000) }).returning();
+  await db.update(customers).set({ externalAccountingId: 'qb-native-buyer' }).where(eq(customers.id, customer));
+  const invoiceSources = new Map<string, unknown>();
+  const newTender = async (prefix: string) => {
+    const [a, b] = [await nativeInvoice(), await nativeInvoice()];
+    for (const [index, entry] of [a, b].entries()) {
+      const id = `${prefix}-${index}`;
+      await db.update(invoices).set({ qbInvoiceId: id, accountingApprovedAt: new Date(), accountingApprovedVersion: 1 }).where(eq(invoices.id, entry.invoice.id));
+      invoiceSources.set(id, { Id: id, Balance: 100, CustomerRef: { value: 'qb-native-buyer' } });
+    }
+    const result = await recordCustomerPayment(recordInput([a.invoice.id, b.invoice.id], { allocationMode: 'custom', method: 'other', amountCents: 12833,
+      customAllocations: [{ invoiceId: a.invoice.id, amountCents: 4033 }, { invoiceId: b.invoice.id, amountCents: 8800 }] }));
+    return { result, first: a.invoice.id, second: b.invoice.id, ids: result.payments.map(row => row.id),
+      items: result.payments.map(row => ({ id: row.id, resourceType: 'payment' as const })) };
+  };
+  const env = { QUICKBOOKS_CLIENT_ID: 'synthetic-client', QUICKBOOKS_CLIENT_SECRET: 'synthetic-secret',
+    QUICKBOOKS_REDIRECT_URI: 'https://example.test/callback', QUICKBOOKS_ENVIRONMENT: 'sandbox' };
+  const savedEnv = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const token = jest.spyOn(quickBooksCredentialManager, 'getValidAccessToken').mockResolvedValue('synthetic-token');
+  const success = jest.spyOn(quickBooksCredentialManager, 'recordSuccessfulRequest').mockResolvedValue(undefined);
+  const originalFetch = global.fetch;
+  const posted: Array<{ payload: Record<string, any>; requestId: string | null }> = [];
+  let loseResponse = false;
+  let omitReceipt = false;
+  global.fetch = jest.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    expect(url.origin).toBe('https://sandbox-quickbooks.api.intuit.com');
+    const path = url.pathname.replace('/v3/company/synthetic-native-realm', '');
+    const query = url.searchParams.get('query') ?? '';
+    if (path === '/query' && query.startsWith('SELECT * FROM Invoice WHERE')) {
+      return Response.json({ QueryResponse: { Invoice: [...invoiceSources].filter(([id]) => query.includes(`'${id}'`)).map(([, row]) => row) } });
+    }
+    if (path === '/query') return Response.json({ QueryResponse: { Payment: omitReceipt ? [] : posted.filter(row => query.includes(`'${row.payload.PaymentRefNum}'`)).map(row => row.payload) } });
+    if (path.startsWith('/payment/')) return Response.json({ Payment: posted.find(row => row.payload.Id === path.split('/').at(-1))?.payload });
+    if (path === '/payment' && init?.method === 'POST') {
+      const payload = { ...JSON.parse(String(init.body)), Id: `native-payment-${posted.length + 1}`, UnappliedAmt: 0 };
+      posted.push({ payload, requestId: url.searchParams.get('requestid') });
+      if (loseResponse) throw new Error('Synthetic timeout after remote acceptance');
+      return Response.json({ Payment: payload });
+    }
+    throw new Error(`Unexpected fake QuickBooks request ${path}`);
+  }) as typeof fetch;
+
+  try {
+    const legacy = await newTender('legacy');
+    await db.update(payments).set({ syncStatus: 'failed', syncError: previousGroupedPaymentError, metadata: {} }).where(eq(payments.customerPaymentBatchId, legacy.result.batch.id));
+    const failed = await queue.listQuickBooksSyncQueueItemsForOrg({ organizationId: org, view: 'failed' });
+    expect(failed.items.filter(row => legacy.ids.includes(row.id))).toEqual(legacy.ids.map(() => expect.objectContaining({
+      eligible: true, canManualForce: true, canTransmit: false, receiptId: legacy.result.batch.id,
+    })));
+    await queue.runQuickBooksSyncWorkerForOrg({ organizationId: org, includeFailed: true, limitPerRun: 20, stabilityWindowMs: 0 });
+    expect(posted).toHaveLength(0);
+
+    const force = (items = legacy.items) => queue.runSelectedQuickBooksSyncForOrg({ organizationId: org, items,
+      syncMode: 'manual_force', actor: { userId: actor, userName: null } });
+    expect(await force()).toMatchObject({ requested: 2, synced: 1, skipped: 1 });
+    expect(await force()).toMatchObject({ synced: 0, skipped: 2 });
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({ requestId: expect.stringMatching(/^ph-/), payload: { TotalAmt: 128.33, Line: expect.arrayContaining([
+      { Amount: 40.33, LinkedTxn: [{ TxnId: 'legacy-0', TxnType: 'Invoice' }] },
+      { Amount: 88, LinkedTxn: [{ TxnId: 'legacy-1', TxnType: 'Invoice' }] },
+    ]) } });
+    await expect(qb.syncSinglePaymentToQuickBooksForOrganization(org, legacy.ids[1])).resolves.toEqual({ qbPaymentId: 'native-payment-1' });
+
+    const newer = await newTender('newer');
+    expect(newer.result.payments.every(row => row.syncStatus === 'pending')).toBe(true);
+    await db.update(invoices).set({ qbInvoiceId: null }).where(eq(invoices.id, newer.second));
+    expect(await readQuickBooksTenderBlockingReason(org, newer.ids[0])).toContain('every tender invoice');
+    await db.update(invoices).set({ qbInvoiceId: 'newer-1', accountingApprovedAt: null }).where(eq(invoices.id, newer.second));
+    expect(await readQuickBooksTenderBlockingReason(org, newer.ids[0])).toContain('accounting approval');
+    await db.update(invoices).set({ accountingApprovedAt: new Date() }).where(eq(invoices.id, newer.second));
+    await db.update(payments).set({ currency: 'CAD', status: 'refunded' }).where(eq(payments.id, newer.ids[1]));
+    expect(await readQuickBooksTenderBlockingReason(org, newer.ids[0])).toContain('allocations require accounting review');
+    await db.update(payments).set({ currency: 'USD', status: 'succeeded', externalAccountingId: 'legacy-split-id' }).where(eq(payments.id, newer.ids[1]));
+    expect(await readQuickBooksTenderBlockingReason(org, newer.ids[0])).toContain('Prior QuickBooks allocations');
+    await db.update(payments).set({ externalAccountingId: null }).where(eq(payments.id, newer.ids[1]));
+    await db.update(customerPaymentBatches).set({ provider: 'stripe' }).where(eq(customerPaymentBatches.id, newer.result.batch.id));
+    expect(await readQuickBooksTenderBlockingReason(org, newer.ids[0])).toContain('provider requires separate');
+    await db.update(customerPaymentBatches).set({ provider: 'manual' }).where(eq(customerPaymentBatches.id, newer.result.batch.id));
+    await expect(qb.syncSinglePaymentToQuickBooksForOrganization(randomUUID(), newer.ids[0])).rejects.toThrow('Payment not found');
+
+    await db.update(payments).set({ syncStatus: 'failed', syncError: previousGroupedPaymentError, metadata: {} }).where(eq(payments.customerPaymentBatchId, newer.result.batch.id));
+    expect(await queue.enqueueSelectedQuickBooksSyncForOrg({ organizationId: org, items: newer.items })).toMatchObject({ queued: 1, skipped: 1 });
+    expect(posted).toHaveLength(1);
+    loseResponse = true;
+    const results = await Promise.allSettled(newer.ids.map(id => qb.syncSinglePaymentToQuickBooksForOrganization(org, id)));
+    expect(results.some(outcome => outcome.status === 'rejected' && outcome.reason.code === 'QB_TENDER_BUSY')).toBe(true);
+    expect(posted).toHaveLength(2);
+    omitReceipt = true;
+    await expect(qb.syncSinglePaymentToQuickBooksForOrganization(org, newer.ids[1])).rejects.toThrow('prior QuickBooks submission could not be verified');
+    expect(posted).toHaveLength(2);
+    omitReceipt = false;
+    await expect(qb.syncSinglePaymentToQuickBooksForOrganization(org, newer.ids[1])).resolves.toEqual({ qbPaymentId: 'native-payment-2' });
+    const saved = (await financialRows()).payments.filter(row => newer.ids.includes(row.id));
+    expect(saved.map(row => [row.externalAccountingId, row.syncStatus])).toEqual([['native-payment-2', 'synced'], ['native-payment-2', 'synced']]);
+    expect(posted[0].requestId).not.toEqual(posted[1].requestId);
+
+    loseResponse = false;
+    const automatic = await newTender('auto');
+    expect(await queue.runQuickBooksSyncWorkerForOrg({ organizationId: org, includeFailed: false, limitPerRun: 20, stabilityWindowMs: 0 }))
+      .toMatchObject({ payments: { attempted: 1, succeeded: 1, failed: 0 } });
+    expect(posted).toHaveLength(3);
+    expect((await financialRows()).payments.filter(row => automatic.ids.includes(row.id)).map(row => row.externalAccountingId))
+      .toEqual(['native-payment-3', 'native-payment-3']);
+  } finally {
+    global.fetch = originalFetch;
+    token.mockRestore(); success.mockRestore();
+    for (const [key, value] of Object.entries(savedEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await db.update(customers).set({ externalAccountingId: null }).where(eq(customers.id, customer));
+    await db.delete(oauthConnections).where(eq(oauthConnections.id, connection.id));
+  }
+}, 120_000);
+
 test('customer receivables reconcile with the header, filter before paging and snapshot only payable matching invoices', async () => {
   const [buyer] = await db.insert(customers).values({ organizationId: org, companyName: 'Synthetic receivables buyer' }).returning();
   const today = organizationBusinessToday(new Date(), 'UTC');
@@ -167,6 +287,8 @@ test('one reviewed $6,320.17 tender covers native and imported A/R and retries a
   expect(result).toMatchObject({ appliedAmountCents: 632017, changeDueCents: 0, reused: false });
   expect(result.payments.map(payment => payment.customerPaymentBatchId)).toEqual([result.batch.id, result.batch.id]);
   expect(result.payments.map(payment => payment.amountCents).sort()).toEqual([624817, 7200]);
+  const [connection] = await db.insert(oauthConnections).values({ organizationId: org, provider: 'quickbooks', companyId: 'synthetic-realm',
+    accessToken: 'synthetic-token', refreshToken: 'synthetic-refresh', expiresAt: new Date(Date.now() + 3600000) }).returning();
   const { getQuickBooksSyncQueueCountsForOrg, listQuickBooksSyncQueueItemsForOrg } = await import('../services/quickbooksSyncQueueWorker');
   const queuedBeforeMapping = await listQuickBooksSyncQueueItemsForOrg({ organizationId: org, page: 1, pageSize: 100, view: 'queued' });
   expect(queuedBeforeMapping.items.some(item => result.payments.some(payment => payment.id === item.id))).toBe(false);
@@ -180,8 +302,6 @@ test('one reviewed $6,320.17 tender covers native and imported A/R and retries a
   const header = await request(app).get('/api/invoices').query({ customerId: buyer.id, customerInvoiceFilter: 'overdue' });
   expect(header.body.pagination.totalCount).toBe(0);
 
-  const [connection] = await db.insert(oauthConnections).values({ organizationId: org, provider: 'quickbooks', companyId: 'synthetic-realm',
-    accessToken: 'synthetic-token', refreshToken: 'synthetic-refresh', expiresAt: new Date(Date.now() + 3600000) }).returning();
   const { quickBooksCredentialManager } = await import('../services/quickbooksCredentialManager');
   const qb = await import('../quickbooksService');
   const env = { QUICKBOOKS_CLIENT_ID: 'synthetic-client', QUICKBOOKS_CLIENT_SECRET: 'synthetic-secret',
@@ -200,6 +320,10 @@ test('one reviewed $6,320.17 tender covers native and imported A/R and retries a
     const method = init?.method || 'GET';
     sent.push({ method, path, requestId: url.searchParams.get('requestid') });
     const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
+    if (path === '/query' && url.searchParams.get('query')?.startsWith('SELECT * FROM Invoice WHERE')) {
+      return json({ QueryResponse: { Invoice: [{ Id: 'qb-native', CustomerRef: { value: 'qb-buyer' }, Balance: 6248.17 },
+        { Id: 'qb-import', CustomerRef: { value: 'qb-buyer' }, Balance: 72 }] } });
+    }
     if (path === '/query') return json({ QueryResponse: { Payment: posted ? [posted] : [] } });
     if (path === '/invoice/qb-native' || path === '/invoice/qb-import') return json({ Invoice: {
       Id: path.split('/').at(-1), CustomerRef: { value: 'qb-buyer' }, Balance: path.endsWith('import') ? 72 : 6248.17,

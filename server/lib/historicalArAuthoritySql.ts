@@ -1,8 +1,12 @@
-import { sql } from 'drizzle-orm';
+import { sql, type SQLWrapper } from 'drizzle-orm';
 import { invoices, payments } from '@shared/schema';
 
 /** Mirrors the shared authority resolver in database-side balance filters. */
-export const approvedImportedArSql = sql`(
+type ApprovalColumns = 'historicalArState' | 'historicalArSourceBalanceCents' | 'historicalArApprovedAt'
+  | 'historicalArApprovedByUserId' | 'historicalArApprovalEvidence' | 'customerId' | 'externalAccountingId' | 'qbInvoiceId' | 'totalCents';
+
+export function approvedImportedArCondition(invoices: Record<ApprovalColumns, SQLWrapper>) {
+  return sql`(
   ${invoices.historicalArState} = 'historical_open_ar_reconciled'
   and ${invoices.historicalArSourceBalanceCents} > 0
   and ${invoices.historicalArApprovedAt} is not null
@@ -26,6 +30,9 @@ export const approvedImportedArSql = sql`(
       and mod((${invoices.historicalArApprovalEvidence} ->> 'originalCents')::numeric, 1) = 0
     else false end
 )`;
+}
+
+export const approvedImportedArSql = approvedImportedArCondition(invoices);
 
 export const importedHistoricalInvoiceSql = sql`(
   nullif(trim(coalesce(${invoices.importSource}, '')), '') is not null
