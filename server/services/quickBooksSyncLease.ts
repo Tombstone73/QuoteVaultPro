@@ -23,10 +23,10 @@ export async function releaseQuickBooksSyncLease(input: Lease): Promise<void> {
     and resource_type = ${input.resourceType} and resource_id = ${input.resourceId} and lease_owner = ${input.leaseOwner}`);
 }
 
-export async function withQuickBooksTenderLease<T>(organizationId: string, tenderKey: string, work: () => Promise<T>) {
-  const lease: Lease = { organizationId, resourceType: 'payment', resourceId: `tender:${tenderKey}`, leaseOwner: randomUUID() };
+export async function withQuickBooksPaymentLease<T>(organizationId: string, paymentId: string, work: () => Promise<T>) {
+  const lease: Lease = { organizationId, resourceType: 'payment', resourceId: paymentId, leaseOwner: randomUUID() };
   if (!await claimQuickBooksSyncLease(lease)) {
-    throw Object.assign(new Error('Another QuickBooks synchronization is already processing this tender.'), { code: 'QB_TENDER_BUSY' });
+    throw Object.assign(new Error('Another QuickBooks synchronization is already processing this payment.'), { code: 'QB_PAYMENT_BUSY' });
   }
   try { return await work(); }
   finally { await releaseQuickBooksSyncLease(lease).catch(() => undefined); }

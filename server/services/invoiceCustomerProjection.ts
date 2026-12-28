@@ -36,8 +36,8 @@ export type CanonicalInvoiceCustomerContext = {
 export async function getCanonicalInvoiceCustomerContext(input: {
   organizationId: string;
   invoiceId: string;
-}): Promise<CanonicalInvoiceCustomerContext | null> {
-  const [row] = await db
+}, store: Pick<typeof db, 'select'> = db): Promise<CanonicalInvoiceCustomerContext | null> {
+  const [row] = await store
     .select({
       invoice: invoices,
       orderId: orders.id,

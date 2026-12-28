@@ -2152,15 +2152,10 @@ export async function voidManualPaymentCanonicalInTransaction(input: VoidManualP
     if (String((payment as any).provider || "").toLowerCase() !== "manual") {
       throw Object.assign(new Error("Only manual payments can be voided here."), { code: "PAYMENT_VOID_NOT_ALLOWED" });
     }
-    if (payment.metadata?.quickBooksReceivableTender === true || payment.metadata?.quickBooksImportedReceivable === true) {
-      throw Object.assign(new Error('Review the QuickBooks payment and the original tender before reversing an imported A/R payment.'), { code: 'PAYMENT_VOID_NOT_ALLOWED', statusCode: 409 });
-    }
-    if (payment.customerPaymentBatchId) {
-      const [externalEvidence] = await tx.select({ id: payments.id }).from(payments).where(and(
-        eq(payments.organizationId, input.organizationId), eq(payments.customerPaymentBatchId, payment.customerPaymentBatchId),
-        sql`(${payments.metadata} ? 'quickBooksTenderSubmission' or ${payments.externalAccountingId} is not null or ${payments.syncStatus} = 'synced')`,
-      )).limit(1);
-      if (externalEvidence) throw Object.assign(new Error('Review the QuickBooks Payment and original tender before reversing this allocation.'), {
+    if (payment.metadata?.quickBooksImportedReceivable === true || payment.metadata?.quickBooksTenderSubmission ||
+      payment.metadata?.quickBooksAllocationSubmission || (payment.customerPaymentBatchId && (
+        payment.externalAccountingId || payment.syncStatus === 'synced' || payment.metadata?.quickBooksReceivableTender === true))) {
+      throw Object.assign(new Error('Review the QuickBooks Payment before reversing this allocation.'), {
         code: 'PAYMENT_VOID_NOT_ALLOWED', statusCode: 409,
       });
     }

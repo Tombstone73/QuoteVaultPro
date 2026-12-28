@@ -34,12 +34,16 @@ export function approvedImportedArCondition(invoices: Record<ApprovalColumns, SQ
 
 export const approvedImportedArSql = approvedImportedArCondition(invoices);
 
-export const importedHistoricalInvoiceSql = sql`(
+export function importedHistoricalInvoiceCondition(invoices: Record<'importSource' | 'importedAt' | 'isHistorical' | 'historicalArState', SQLWrapper>) {
+  return sql`(
   nullif(trim(coalesce(${invoices.importSource}, '')), '') is not null
   or ${invoices.importedAt} is not null
   or coalesce(${invoices.isHistorical}, false)
   or ${invoices.historicalArState} is not null
 )`;
+}
+
+export const importedHistoricalInvoiceSql = importedHistoricalInvoiceCondition(invoices);
 
 /** Approved cutover principal less post-cutover ledger settlements. */
 export const importedArRemainingCentsSql = sql`case
