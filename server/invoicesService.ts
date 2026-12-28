@@ -2,7 +2,7 @@ import { resolveInvoicePaymentTerms } from '../shared/invoicePaymentTerms';
 import { lockInvoicePaymentContext, retireInvoicePaymentSessions } from './services/invoicePaymentSession.service';
 import { db } from './db';
 import { auditLogs, customerAccountCreditApplications, customerAccountCredits, customerContacts, customers, invoices, invoiceEmailLogs, invoiceLineItems, organizations, payments, orders, orderLineItems, stripeRefundRequests } from '../shared/schema';
-import { asc, count, desc, eq, and, ilike, inArray, isNull, notInArray, or, sql, ne } from 'drizzle-orm';
+import { asc, count, desc, eq, and, getTableColumns, ilike, inArray, isNull, notInArray, or, sql, ne } from 'drizzle-orm';
 import type { CustomerInvoiceFilter, CustomerInvoiceFilteredTotals, CustomerInvoicePaymentSelection, CustomerInvoiceReceivable } from '@shared/customerInvoiceReceivables';
 import type { InvoiceAccountingPaymentInput } from '@shared/invoiceAccountingDisplay';
 import { customerReceivableDaysOverdue, customerReceivableDueDate, matchesCustomerInvoiceFilter, projectCustomerExposureInvoice } from './lib/customerInvoiceReceivables';
@@ -12,7 +12,8 @@ import { InsertInvoice, InsertInvoiceEmailLog, InsertInvoiceLineItem, InsertPaym
 import { getInvoiceFinancialLifecycleStatus } from '../shared/rollups/invoicePaymentRollup';
 import { normalizeInvoiceAccountingDisplay } from '../shared/invoiceAccountingDisplay';
 import { approvedImportedArSql, importedArRemainingCentsSql, importedHistoricalInvoiceSql } from './lib/historicalArAuthoritySql';
-import { formatSharedInvoiceNumber } from '../shared/documentNumbering';
+import { formatSharedInvoiceNumber, normalizeDocumentNumberSearch, numericCoreFromSearch } from '../shared/documentNumbering';
+import { importedInvoiceJobDescriptionSql, importedInvoiceLinesMatch, importedInvoiceReferenceSql, invoiceJobDescriptionSql, invoiceReferenceSql } from './lib/importedInvoiceDiscovery';
 import {
   allocateDocumentNumber,
   isDocumentNumberUniqueViolation,
@@ -257,6 +258,7 @@ export type InvoiceListSortBy =
   | 'customer'
   | 'contact'
   | 'jobName'
+  | 'jobOrder'
   | 'orderNumber'
   | 'purchaseOrderNumber'
   | 'issueDate'
@@ -329,7 +331,7 @@ export interface ListInvoicesForOrganizationOptions {
   offset?: number;
 }
 
-export type EnrichedInvoiceListItem = Invoice & {
+export type EnrichedInvoiceListItem = Omit<Invoice, 'qbLineItemsSnapshot'> & {
   effectiveCustomerId: string | null;
   customerName: string | null;
   companyName: string | null;
@@ -370,6 +372,7 @@ export function normalizeInvoiceListSortBy(sortBy: unknown): InvoiceListSortBy {
     case 'customer':
     case 'contact':
     case 'jobName':
+    case 'jobOrder':
     case 'orderNumber':
     case 'poNumber':
     case 'purchaseOrderNumber':
@@ -462,11 +465,15 @@ function invoiceListSortExpression(sortBy: InvoiceListSortBy, organizationId: st
     case 'contact':
       return sql`lower(trim(coalesce(${customerContacts.firstName}, '') || ' ' || coalesce(${customerContacts.lastName}, '')))`;
     case 'jobName':
-      return sql`lower(coalesce(${orders.label}, ''))`;
+      return sql`lower(coalesce(${invoiceJobDescriptionSql}, ''))`;
+    case 'jobOrder':
+      return sql`case when ${invoices.orderId} is null and ${importedHistoricalInvoiceSql}
+        then lower(coalesce(${importedInvoiceJobDescriptionSql}, ''))
+        else coalesce(${orders.displayNumber}, ${orders.orderNumber}, ${invoices.sourceOrderNumber}::text, '') end`;
     case 'orderNumber':
       return sql`coalesce(${orders.displayNumber}, ${orders.orderNumber}, ${invoices.sourceOrderNumber}::text, '')`;
     case 'purchaseOrderNumber':
-      return sql`lower(coalesce(${invoices.customerPoNumber}, ${orders.poNumber}, ''))`;
+      return sql`lower(coalesce(${invoiceReferenceSql}, ''))`;
     case 'dueDate':
       return sql`coalesce(${invoices.dueDate}, '9999-12-31'::timestamptz)`;
     case 'lastSentAt':
@@ -505,6 +512,52 @@ function invoiceListSortExpression(sortBy: InvoiceListSortBy, organizationId: st
     default:
       return sql`coalesce(${invoices.issueDate}, '9999-12-31'::timestamptz)`;
   }
+}
+
+const { qbLineItemsSnapshot: _snapshot, ...invoiceListColumns } = getTableColumns(invoices);
+const invoiceCustomerNameSql = sql<string | null>`coalesce(${customers.companyName},
+  nullif(trim(concat_ws(' ', ${customerContacts.firstName}, ${customerContacts.lastName})), ''), ${customerContacts.email})`;
+
+export async function searchStaffInvoices(organizationId: string, query: string) {
+  const search = query.trim();
+  if (search.length < 2) return [];
+  const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`;
+  const normalizedNumber = normalizeDocumentNumberSearch(search);
+  const numberCore = numericCoreFromSearch(search);
+  const matchesDocument = normalizedNumber
+    ? sql`(regexp_replace(lower(coalesce(${invoices.displayNumber}, '')), '[^a-z0-9]', '', 'g') like ${`%${normalizedNumber}%`}
+          or ${invoices.invoiceNumber}::text like ${`%${normalizedNumber}%`}
+          or regexp_replace(lower(coalesce(${invoices.qbDocNumber}, '')), '[^a-z0-9]', '', 'g') like ${`%${normalizedNumber}%`})`
+    : undefined;
+  return db.select({
+    id: invoices.id, invoiceNumber: invoices.invoiceNumber, displayNumber: invoices.displayNumber,
+    numberCore: invoices.numberCore, status: invoices.status, issueDate: invoices.issueDate,
+    customerName: invoiceCustomerNameSql, reference: invoiceReferenceSql, jobDescription: invoiceJobDescriptionSql,
+  }).from(invoices)
+    .leftJoin(orders, and(eq(orders.id, invoices.orderId), eq(orders.organizationId, organizationId)))
+    .leftJoin(customers, and(eq(customers.id, canonicalInvoiceCustomerId), eq(customers.organizationId, organizationId)))
+    .leftJoin(customerContacts, and(
+      eq(customerContacts.id, sql<string>`coalesce(${invoices.contactId}, ${orders.contactId})`),
+      eq(customerContacts.organizationId, organizationId),
+    ))
+    .where(and(eq(invoices.organizationId, organizationId), or(
+      matchesDocument,
+      numberCore !== null && numberCore <= 2147483647 ? eq(invoices.numberCore, numberCore) : undefined,
+      ilike(customers.companyName, pattern),
+      sql`trim(concat_ws(' ', ${customerContacts.firstName}, ${customerContacts.lastName})) ilike ${pattern}`,
+      ilike(invoiceReferenceSql, pattern),
+      ilike(orders.label, pattern),
+      importedInvoiceLinesMatch(pattern),
+    )))
+    .orderBy(desc(invoices.createdAt), desc(invoices.id))
+    .limit(5);
+}
+
+export async function readImportedInvoiceDiscovery(organizationId: string, invoiceId: string) {
+  const [display] = await db.select({ reference: importedInvoiceReferenceSql,
+    referenceSource: invoices.qbPoSource, jobDescription: importedInvoiceJobDescriptionSql,
+  }).from(invoices).where(and(eq(invoices.organizationId, organizationId), eq(invoices.id, invoiceId), importedHistoricalInvoiceSql)).limit(1);
+  return display ?? null;
 }
 
 export async function listInvoicesForOrganization(
@@ -622,9 +675,12 @@ export async function listInvoicesPageForOrganization(
     sql`trim(coalesce(${customerContacts.firstName}, '') || ' ' || coalesce(${customerContacts.lastName}, '')) ILIKE ${contactPattern}`,
   ));
   const jobPattern = contains(columnFilters.jobName);
-  if (jobPattern) whereClauses.push(ilike(orders.label, jobPattern));
+  if (jobPattern) whereClauses.push(or(ilike(orders.label, jobPattern), importedInvoiceLinesMatch(jobPattern)));
   const poPattern = contains(columnFilters.purchaseOrderNumber);
-  if (poPattern) whereClauses.push(or(ilike(invoices.customerPoNumber, poPattern), ilike(orders.poNumber, poPattern)));
+  if (poPattern) whereClauses.push(or(
+    ilike(invoiceReferenceSql, poPattern),
+    sql`not ${importedHistoricalInvoiceSql} and ${orders.poNumber} ilike ${poPattern}`,
+  ));
   const orderPattern = contains(columnFilters.orderNumber);
   if (orderPattern) whereClauses.push(or(
     ilike(orders.displayNumber, orderPattern),
@@ -689,9 +745,10 @@ export async function listInvoicesPageForOrganization(
       ilike(orders.displayNumber, pattern),
       ilike(orders.orderNumber, pattern),
       sql`${invoices.sourceOrderNumber}::text ILIKE ${pattern}`,
-      ilike(orders.poNumber, pattern),
-      ilike(invoices.customerPoNumber, pattern),
+      sql`not ${importedHistoricalInvoiceSql} and ${orders.poNumber} ilike ${pattern}`,
+      ilike(invoiceReferenceSql, pattern),
       ilike(orders.label, pattern),
+      importedInvoiceLinesMatch(pattern),
     ));
   }
 
@@ -702,16 +759,16 @@ export async function listInvoicesPageForOrganization(
   const customerJoin = and(eq(customers.id, canonicalInvoiceCustomerId), eq(customers.organizationId, opts.organizationId));
   const contactJoin = and(eq(customerContacts.id, sql<string>`coalesce(${invoices.contactId}, ${orders.contactId})`), eq(customerContacts.organizationId, opts.organizationId));
   const listFields = {
-      invoice: invoices,
+      invoice: invoiceListColumns,
       effectiveCustomerId: canonicalInvoiceCustomerId,
-      customerName: sql<string | null>`coalesce(${customers.companyName}, nullif(trim(concat_ws(' ', ${customerContacts.firstName}, ${customerContacts.lastName})), ''), ${customerContacts.email})`,
+      customerName: invoiceCustomerNameSql,
       companyName: customers.companyName,
       contactName: sql<string | null>`nullif(trim(coalesce(${customerContacts.firstName}, '') || ' ' || coalesce(${customerContacts.lastName}, '')), '')`,
       contactEmail: customerContacts.email,
       orderNumber: sql<string | null>`coalesce(${orders.displayNumber}, ${orders.orderNumber}, ${invoices.sourceOrderNumber}::text)`,
       orderName: orders.label,
-      jobName: orders.label,
-      purchaseOrderNumber: sql<string | null>`coalesce(${invoices.customerPoNumber}, ${orders.poNumber})`,
+      jobName: invoiceJobDescriptionSql,
+      purchaseOrderNumber: invoiceReferenceSql,
       orderState: orders.state,
       orderStatus: orders.status,
       orderStatusPillValue: orders.statusPillValue,

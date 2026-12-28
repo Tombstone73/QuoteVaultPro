@@ -11,10 +11,8 @@
  */
 
 import type { Express } from "express";
-import { eq, desc } from "drizzle-orm";
-import { db } from "../db";
-import { invoices } from "@shared/schema";
 import { storage } from "../storage";
+import { searchStaffInvoices } from "../invoicesService";
 import { z } from 'zod';
 import { defineStaffRead, staffActorFromRequest, StaffOperationError, staffOperationsFor } from '../operations';
 import { sealedReadEvidence } from '../operations/readEvidence';
@@ -115,24 +113,8 @@ export function registerSearchRoutes(
         });
 
       // Search invoices
-      const allInvoices = await db
-        .select()
-        .from(invoices)
-        .where(eq(invoices.organizationId, organizationId))
-        .orderBy(desc(invoices.createdAt));
-
-      const matchingInvoices = allInvoices
-        .filter((invoice: any) =>
-          documentNumberMatchesSearch({
-            query,
-            displayNumber: invoice.displayNumber,
-            numberCore: invoice.numberCore,
-            legacyNumber: invoice.invoiceNumber,
-          }) ||
-          String(invoice.customerName || '').toLowerCase().includes(lowerQuery)
-        )
-        .slice(0, 5)
-        .map((invoice: any) => {
+      const matchingInvoices = (await searchStaffInvoices(organizationId, query))
+        .map((invoice) => {
           const displayNumber = resolveDocumentDisplayNumber({
             displayNumber: invoice.displayNumber,
             numberCore: invoice.numberCore,
@@ -141,7 +123,9 @@ export function registerSearchRoutes(
           return {
             id: invoice.id,
             title: `Invoice ${displayNumber}`,
-            subtitle: [invoice.customerName, invoice.status, invoice.issueDate ? new Date(invoice.issueDate).toLocaleDateString() : null].filter(Boolean).join(" • ") || undefined,
+            subtitle: [invoice.customerName, invoice.reference, invoice.jobDescription, invoice.status,
+              invoice.issueDate ? new Date(invoice.issueDate).toLocaleDateString() : null]
+              .filter(Boolean).join(" • ") || undefined,
             url: `/invoices/${invoice.id}`,
           };
         });

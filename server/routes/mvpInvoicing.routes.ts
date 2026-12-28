@@ -26,7 +26,8 @@ import { stageInvoiceTransition } from '../services/invoiceOperationalDependenci
 
 import { auditLogs, companySettings, customerContactLinks, customerContacts, customerPortalAccess, customers, invoiceLineItems, invoiceReminderLogs, invoices, orders, organizations, payments, paymentWebhookEvents, manualPaymentMethodSchema } from "../../shared/schema";
 import { stripeDiagnosticHandler, stripeDiagnosticLimiter } from "../services/stripePaymentDiagnostics";
-import { createInvoiceEmailLog, createInvoiceFromOrder, getInvoiceSendStatus, getInvoiceSendStatuses, getInvoiceWithRelations, listInvoicesPageForOrganization, refreshInvoiceStatus, voidManualPaymentCanonical } from "../invoicesService";
+import { createInvoiceEmailLog, createInvoiceFromOrder, getInvoiceSendStatus, getInvoiceSendStatuses, getInvoiceWithRelations, listInvoicesPageForOrganization, readImportedInvoiceDiscovery, refreshInvoiceStatus, voidManualPaymentCanonical } from "../invoicesService";
+import { isImportedHistoricalInvoice } from "@shared/historicalArAuthority";
 import { invoiceListQueryValues, invoiceListQueryIds, invoiceListQueryBoolean, invoiceListColumnFilters } from "../invoiceListFilters";
 import { READY_TO_FINALIZE_JOB_STATUSES, READY_TO_FINALIZE_SEND_STATUS } from '@shared/invoiceReadyToFinalize';
 import { analyticsDateWindow } from '../services/reporting/calendarWindow';
@@ -1416,7 +1417,11 @@ export async function registerMvpInvoicingRoutes(
       const customerInvoiceView = timezone && query.customerInvoiceFilter
         ? { filter: query.customerInvoiceFilter, timezone, businessDate: organizationBusinessToday(new Date(), timezone) }
         : undefined;
-      const includePaidHistorical = invoiceListQueryBoolean(query.includePaidHistorical, 'includePaidHistorical');
+      const searchIncludesHistory = [query.search, query.customer, query.invoiceNumber, query.jobName, query.purchaseOrderNumber]
+        .some(value => value?.trim());
+      const includePaidHistorical = query.includePaidHistorical === undefined
+        ? searchIncludesHistory
+        : invoiceListQueryBoolean(query.includePaidHistorical, 'includePaidHistorical');
       const includeCanceled = invoiceListQueryBoolean(query.includeCanceled, 'includeCanceled');
       const columnFilters = invoiceListColumnFilters(query.preset === 'ready_to_finalize'
         ? {...query, jobStatus: READY_TO_FINALIZE_JOB_STATUSES.join(','), sendStatus: READY_TO_FINALIZE_SEND_STATUS} : query);
@@ -1710,13 +1715,17 @@ export async function registerMvpInvoicingRoutes(
       const rel = await getInvoiceWithRelations(invoiceId, organizationId);
       if (!rel || rel.invoice.organizationId !== organizationId) throw new StaffOperationError(404, 'Invoice not found');
 
-      const sendTracking = await getInvoiceSendStatus(invoiceId);
+      const [sendTracking, importedInvoiceDiscovery] = await Promise.all([
+        getInvoiceSendStatus(invoiceId),
+        isImportedHistoricalInvoice(rel.invoice) ? readImportedInvoiceDiscovery(organizationId, invoiceId) : null,
+      ]);
       const normalizedInvoice = withNormalizedInvoiceDisplay({ ...(rel.invoice as any), ...sendTracking }, rel.payments as any);
       const normalizedQuickBooksLines = normalizeQuickBooksLineItemsSnapshot((rel.invoice as any).qbLineItemsSnapshot);
 
       return {
         ...rel, invoice: normalizedInvoice, importedQuickBooksLineItems: normalizedQuickBooksLines.lines,
         importedQuickBooksLineItemsUnavailableMessage: normalizedQuickBooksLines.unavailableMessage,
+        importedInvoiceDiscovery,
       };
   }
   operations.register(defineStaffRead({ id: 'invoices.detail', description: 'Read the staff invoice detail, payment rollup and imported line presentation.',

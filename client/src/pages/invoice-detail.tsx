@@ -303,6 +303,7 @@ export default function InvoiceDetailPage() {
   ), [stripeRefundRequests.data]);
   const importedQuickBooksLineItems = data?.importedQuickBooksLineItems ?? [];
   const importedQuickBooksLineItemsUnavailableMessage = data?.importedQuickBooksLineItemsUnavailableMessage ?? null;
+  const importedDiscovery = data?.importedInvoiceDiscovery;
 
   useEffect(() => {
     takePaymentAutoLaunchRef.current = false;
@@ -2045,6 +2046,23 @@ export default function InvoiceDetailPage() {
           </DialogContent>
         </Dialog>
 
+        {isStaffUser && (importedDiscovery?.reference || importedDiscovery?.jobDescription) ? (
+          <dl className="flex flex-wrap gap-x-6 gap-y-2 text-sm" aria-label="Imported invoice references">
+            {importedDiscovery.reference && (
+              <div className="min-w-0">
+                <dt className="text-xs text-muted-foreground">PO / Reference</dt>
+                <dd className="break-words font-medium">{importedDiscovery.reference}</dd>
+              </div>
+            )}
+            {importedDiscovery.jobDescription && (
+              <div className="min-w-0">
+                <dt className="text-xs text-muted-foreground">Imported job description</dt>
+                <dd className="break-words font-medium">{importedDiscovery.jobDescription}</dd>
+              </div>
+            )}
+          </dl>
+        ) : null}
+
         {/* Financial Summary (top, staff-clear) */}
         <Card>
           <CardHeader className="pb-2">
@@ -2225,9 +2243,11 @@ export default function InvoiceDetailPage() {
                   <div className="mt-1 text-sm font-semibold">{formatCurrency((invoice as any).qbImportBalanceDue ?? (invoice as any).displayRemaining ?? 0)}</div>
                 </div>
                 <div className="rounded-md border bg-card/50 p-3 sm:col-span-2">
-                  <div className="text-xs font-medium text-muted-foreground">Customer PO / Description</div>
-                  <div className="mt-1 text-sm font-semibold">{invoice.customerPoNumber || '—'}</div>
-                  {invoice.qbPoSource ? (
+                  <div className="text-xs font-medium text-muted-foreground">{isImportedInvoice ? 'Reference Source' : 'Customer PO / Description'}</div>
+                  <div className="mt-1 text-sm font-semibold">
+                    {isImportedInvoice ? formatPoSource(importedDiscovery?.referenceSource) || '—' : invoice.customerPoNumber || '—'}
+                  </div>
+                  {!isImportedInvoice && invoice.qbPoSource ? (
                     <div className="mt-1 text-xs text-muted-foreground">Source: {formatPoSource(invoice.qbPoSource)}</div>
                   ) : null}
                 </div>
@@ -3254,15 +3274,18 @@ export default function InvoiceDetailPage() {
                     <span className="text-sm font-medium text-right">{invoiceJobContext.orderNumber ?? "—"}</span>
                   </div>
 
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="text-sm text-muted-foreground">PO #</span>
-                    <span className="text-sm font-medium text-right">{invoiceJobContext.purchaseOrderNumber ?? "—"}</span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="text-sm text-muted-foreground">Job</span>
-                    <span className="text-sm font-medium text-right">{invoiceJobContext.jobLabel ?? "—"}</span>
-                  </div>
+                  {!isImportedInvoice && (
+                    <>
+                      <div className="flex items-center justify-between gap-4">
+                        <span className="text-sm text-muted-foreground">PO #</span>
+                        <span className="text-sm font-medium text-right">{invoiceJobContext.purchaseOrderNumber ?? "—"}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-4">
+                        <span className="text-sm text-muted-foreground">Job</span>
+                        <span className="text-sm font-medium text-right">{invoiceJobContext.jobLabel ?? "—"}</span>
+                      </div>
+                    </>
+                  )}
 
                   <div className="flex items-center justify-between gap-4">
                     <span className="text-sm text-muted-foreground">Issue Date</span>

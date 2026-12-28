@@ -75,7 +75,7 @@ export function clearCustomerInvoiceTableSortPreference(userId?: string | null, 
 
 export function customerInvoiceSortApiField(sortBy: CustomerInvoiceSortField) {
   switch (sortBy) {
-    case "jobOrder": return "orderNumber";
+    case "jobOrder": return "jobOrder";
     case "poNumber": return "purchaseOrderNumber";
     case "invoiceDate": return "issueDate";
     case "lastSent": return "lastSentAt";

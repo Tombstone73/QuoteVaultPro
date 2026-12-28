@@ -38,6 +38,7 @@ describe("Customer Detail invoice table sort preferences", () => {
 
   test("maps Customer Detail labels only to allowlisted invoice API fields", () => {
     expect(customerInvoiceSortApiField("invoiceDate")).toBe("issueDate");
+    expect(customerInvoiceSortApiField("jobOrder")).toBe("jobOrder");
     expect(customerInvoiceSortApiField("lastSent")).toBe("lastSentAt");
     expect(customerInvoiceSortApiField("invoiceStatus")).toBe("status");
     expect(customerInvoiceSortApiField("approval")).toBe("approval");

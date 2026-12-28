@@ -5,6 +5,7 @@ import type { PaymentReceiptLink } from "@shared/paymentReceiptHistory";
 import type { CustomerInvoiceFilter, CustomerInvoiceFilteredTotals, CustomerInvoiceReceivable } from '@shared/customerInvoiceReceivables';
 import type { InvoiceEmailRecipient } from '@shared/invoiceEmailRecipients';
 import { apiFetch, apiRequest } from '@/lib/queryClient';
+import { useDebouncedValue } from './useCustomerSearch';
 
 const invoicesKey = ['invoices'] as const;
 const invoiceEmailQueueKey = [...invoicesKey, 'email-queue'] as const;
@@ -59,7 +60,7 @@ export type ReminderListStatus =
 
 interface InvoiceCustomerVisibility { customerVisible?: boolean; customerReleaseEligible?: boolean; }
 
-export interface InvoiceListItem extends Omit<Invoice, 'lastSentAt' | 'lastSentVia'>, InvoiceAccountingDisplay, InvoiceCustomerVisibility {
+export interface InvoiceListItem extends Omit<Invoice, 'lastSentAt' | 'lastSentVia' | 'qbLineItemsSnapshot'>, InvoiceAccountingDisplay, InvoiceCustomerVisibility {
   customerReceivable?: CustomerInvoiceReceivable;
   customerName: string | null;
   companyName: string | null;
@@ -197,6 +198,7 @@ interface InvoiceWithRelations {
   payments: Payment[];
   importedQuickBooksLineItems?: QuickBooksLineItemDisplay[];
   importedQuickBooksLineItemsUnavailableMessage?: string | null;
+  importedInvoiceDiscovery?: { reference: string | null; referenceSource: string | null; jobDescription: string | null } | null;
 }
 
 export interface InvoicePaymentWithCreatedBy extends Payment {
@@ -256,8 +258,11 @@ export function useInvoicesPage(filters: {
   page?: number;
   pageSize?: number;
 } & InvoiceListColumnFilterQuery) {
-  return useQuery<InvoiceListResponse>({
+  const searchScope = JSON.stringify([filters.search, filters.jobName, filters.purchaseOrderNumber]);
+  const searchReady = useDebouncedValue(searchScope) === searchScope;
+  const query = useQuery<InvoiceListResponse>({
     queryKey: invoiceKeys.list(filters),
+    enabled: searchReady,
     // Poll only while this visible page contains active delivery work. This
     // lets Queue → Sending → Sent/Failed replace the temporary queue label
     // with authoritative backend state without manufacturing Last Sent in
@@ -268,7 +273,7 @@ export function useInvoicesPage(filters: {
         ? 5_000
         : false;
     },
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const params = new URLSearchParams();
       if (filters?.status) params.append('status', filters.status);
       if (filters?.includePaidHistorical) params.append('includePaidHistorical', '1');
@@ -296,7 +301,7 @@ export function useInvoicesPage(filters: {
       // The production UI has an explicit API origin. Do not bypass it with a
       // same-origin fetch, which would send this authoritative list read to a
       // Vercel rewrite instead of the active production backend.
-      const res = await apiFetch(`/api/invoices?${params}`);
+      const res = await apiFetch(`/api/invoices?${params}`, { signal });
       if (!res.ok) throw new Error('Failed to fetch invoices');
       const data = await res.json();
       if (!data.summary || !data.pagination) {
@@ -310,6 +315,7 @@ export function useInvoicesPage(filters: {
       };
     },
   });
+  return { ...query, isLoading: !searchReady || query.isLoading };
 }
 
 export function useCustomerInvoicesPage(filters: {
@@ -321,8 +327,11 @@ export function useCustomerInvoicesPage(filters: {
   page: number;
   pageSize: number;
 }) {
-  return useQuery<{ items: InvoiceListItem[]; pagination: InvoiceListPagination; totals: CustomerInvoiceFilteredTotals[] }>({
+  const search = filters.search ?? '';
+  const searchReady = useDebouncedValue(search) === search;
+  const query = useQuery<{ items: InvoiceListItem[]; pagination: InvoiceListPagination; totals: CustomerInvoiceFilteredTotals[] }>({
     queryKey: invoiceKeys.list(filters),
+    enabled: searchReady,
     refetchInterval: query => query.state.data?.items.some(invoice =>
       ['queued', 'processing', 'retrying'].includes(invoice.emailDeliveryStatus || '')) ? 5_000 : false,
     queryFn: async ({ signal }) => {
@@ -339,6 +348,7 @@ export function useCustomerInvoicesPage(filters: {
       return { items: result.data, pagination: result.pagination, totals: result.customerReceivableTotals };
     },
   });
+  return { ...query, isLoading: !searchReady || query.isLoading };
 }
 
 export class InvoiceDetailRequestError extends Error {
