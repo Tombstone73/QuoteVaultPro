@@ -3,7 +3,8 @@ import { ShippingCarrierField } from '@/components/orders/ShippingCarrierField';
 import { normalizeShippingCarrier } from '@shared/shippingCarrier';
 import { UpsPayerFields, upsPayerDraft, upsPayerLabel } from '@/components/orders/UpsPayerFields';
 import { upsTransportationPayerInputSchema, type UpsPayerView, type UpsTransportationPayerInput } from '@shared/upsTransportationPayer';
-import { editorSemanticEqual } from '@/lib/editorSemanticState';
+import { editorSemanticEqual, remainingEditorPatch } from '@/lib/editorSemanticState';
+import { isEarlierOrderRevision, publishSavedOrder, readOrderForSave, refreshOrderSaveQueries } from "@/features/orders/orderSaveCache";
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
 import { workspaceNumberTitle } from "@/features/workspaces/workspaceTitles";
 import { resolveDocumentDisplayNumber } from "@shared/documentNumbering";
@@ -84,10 +85,6 @@ import { cn, formatPhoneForDisplay, phoneToTelHref } from "@/lib/utils";
 import { resolveInventoryPolicyFromOrgPreferences } from "@shared/inventoryPolicy";
 import { useNavigationGuard } from "@/contexts/NavigationGuardContext";
 import { buildReferrer } from "@/lib/nav/smartBack";
-import {
-  notifyBrowserRouterOfCurrentUrlSoon,
-  recoverBrowserRouterMismatchSoon,
-} from "@/lib/nav/browserRouterSync";
 // TitanOS State Architecture
 import { OrderStatusPillSelector } from "@/components/OrderStatusPillSelector";
 import { 
@@ -344,7 +341,8 @@ export default function OrderDetail() {
   const [isSavingOrder, setIsSavingOrder] = useState(false);
   const savingOrderRef = useRef(false);
   const savingShippingRef = useRef(false);
-  const [shippingSaveStatus, setShippingSaveStatus] = useState<"idle" | "unsaved" | "saving" | "saved" | "failed">("idle");
+  const shippingReceipt = useRef<{ patch: Record<string, unknown>; order: OrderDetailOrder } | null>(null);
+  const [shippingSaveStatus, setShippingSaveStatus] = useState<"idle" | "unsaved" | "saving" | "saved" | "failed" | "unverified">("idle");
   useEffect(() => { setShippingSaveStatus("idle"); }, [orderId]);
   const [pendingOrderPatch, setPendingOrderPatch] = useState<Record<string, any>>({});
   const [upsPayerEdit, setUpsPayerEdit] = useState<{ orderId: string; payer: UpsTransportationPayerInput } | null>(null);
@@ -1043,8 +1041,8 @@ export default function OrderDetail() {
     },
     [getOrderDirtyAuditSnapshot],
   );
-  const routeLocationRef = useRef(location);
-  routeLocationRef.current = location;
+  const latestHeaderDraft = useRef({ pendingOrderPatch, jobLabelDraft, poNumberDraft, pendingUpsPayer });
+  latestHeaderDraft.current = { pendingOrderPatch, jobLabelDraft, poNumberDraft, pendingUpsPayer };
 
   const applyOrderPatch = async (patch: Record<string, any>) => {
     if (!canEditSafeOrderMetadata) return;
@@ -1069,18 +1067,32 @@ export default function OrderDetail() {
     setShippingSaveStatus("unsaved");
   };
 
-  const readPersistedOrder = async (intendedCarrier?: string | null): Promise<OrderDetailOrder> => {
-    const response = await apiFetch('/api/orders/' + encodeURIComponent(orderId ?? ''), {
-      credentials: 'include', cache: 'no-store',
-    });
-    if (!response.ok) throw new Error('Could not read back the saved Order. Your shipping details remain available for retry.');
-    const persisted = await response.json() as OrderDetailOrder;
-    if (!persisted || persisted.id !== orderId) throw new Error('Order readback did not match the saved Order. Your shipping details remain available for retry.');
-    queryClient.setQueryData(["orders", "detail", orderId], persisted);
-    if (intendedCarrier !== undefined && normalizeShippingCarrier(persisted.carrier) !== intendedCarrier) {
-      throw new Error("The preferred shipping carrier did not match the saved Order. Review and retry.");
+  const readPersistedOrder = async (intendedCarrier: string | null | undefined, receipt: OrderDetailOrder): Promise<OrderDetailOrder> => {
+    if (!orderId) throw new Error("Could not identify the saved Order.");
+    const persisted = await readOrderForSave(orderId) as OrderDetailOrder;
+    if (isEarlierOrderRevision(persisted.updatedAt, receipt.updatedAt)) {
+      throw new Error("The Order view returned an older version. Check the saved shipping details again.");
     }
+    if (intendedCarrier !== undefined && normalizeShippingCarrier(persisted.carrier) !== intendedCarrier) {
+      throw new Error("The preferred shipping carrier did not match the saved Order. Review its saved details.");
+    }
+    publishSavedOrder(queryClient, orderId, persisted);
     return persisted;
+  };
+
+  const saveOrderHeader = async (patch: Record<string, unknown>, shipTo: ReturnType<typeof normalizedOrderShipTo> | null, carrier?: string | null) => {
+    const previous = shippingReceipt.current;
+    const receipt = previous && previous.order.id === orderId && editorSemanticEqual(previous.patch, patch)
+      ? previous.order : await updateOrder.mutateAsync(patch) as OrderDetailOrder;
+    if (!shipTo && carrier === undefined) return;
+    shippingReceipt.current = { patch, order: receipt };
+    try {
+      if (shipTo) await saveAndVerifyOrderShipTo(shipTo, async () => receipt, () => readPersistedOrder(carrier, receipt));
+      else await readPersistedOrder(carrier, receipt);
+      shippingReceipt.current = null;
+    } catch (error) {
+      throw Object.assign(new Error(error instanceof Error ? error.message : "Could not refresh the saved shipping details."), { code: "SHIPPING_READBACK_UNCONFIRMED" });
+    }
   };
 
   const stageOrderDiscount = (amount: number, retainEquivalent = false) => {
@@ -1571,12 +1583,18 @@ export default function OrderDetail() {
 
   const savedJobLabel = persistedOrder?.label ?? "";
   const savedPoNumber = persistedOrder?.poNumber ?? "";
+  const jobLabelBaseline = useRef<{ orderId: typeof orderId; value: string } | null>(null);
+  const poNumberBaseline = useRef<{ orderId: typeof orderId; value: string } | null>(null);
   useEffect(() => {
-    setJobLabelDraft(savedJobLabel);
+    const previous = jobLabelBaseline.current;
+    jobLabelBaseline.current = { orderId, value: savedJobLabel };
+    setJobLabelDraft(current => !previous || previous.orderId !== orderId || current === previous.value ? savedJobLabel : current);
   }, [orderId, savedJobLabel]);
 
   useEffect(() => {
-    setPoNumberDraft(savedPoNumber);
+    const previous = poNumberBaseline.current;
+    poNumberBaseline.current = { orderId, value: savedPoNumber };
+    setPoNumberDraft(current => !previous || previous.orderId !== orderId || current === previous.value ? savedPoNumber : current);
   }, [orderId, savedPoNumber]);
 
   useEffect(() => {
@@ -1668,6 +1686,9 @@ export default function OrderDetail() {
     savingOrderRef.current = true;
     setIsSavingOrder(true);
     try {
+      const submittedDraft = latestHeaderDraft.current;
+      let retainedLineDraft = false;
+      let headerErrorCode: string | undefined;
       logOrderDirtyAudit("before-save");
       const nextPatch: Record<string, any> = { ...pendingOrderPatch };
       if (hasStagedCarrier) {
@@ -1719,6 +1740,7 @@ export default function OrderDetail() {
             return { ok: false, error: "Save or discard changes on the open line item first." };
           }
           const r = await api.saveDirtyLineItem();
+          retainedLineDraft = !!r.retainedDraft;
           logOrderDirtyAudit("after-line-item-save-step");
           return { ok: r.saved, error: r.error };
         },
@@ -1726,9 +1748,7 @@ export default function OrderDetail() {
         saveOrderLevelChanges: async () => {
           try {
             if (nextPatch.discount !== undefined) {
-              const response = await apiFetch(`/api/orders/${orderId}`, { credentials: "include" });
-              if (!response.ok) throw new Error("Could not reload the Order subtotal before saving its discount.");
-              const currentOrder = await response.json() as OrderDetailOrder;
+              const currentOrder = await readOrderForSave(orderId);
               const subtotalCents = Math.round(Number(currentOrder.subtotal) * 100);
               const discountCents = orderDiscountMode === "percent"
                 ? resolveOrderDiscountCents(subtotalCents, 0, orderDiscountPercent)
@@ -1739,19 +1759,10 @@ export default function OrderDetail() {
               }
               nextPatch.discount = discountCents / 100;
             }
-            if (intendedShipTo) {
-              await saveAndVerifyOrderShipTo(intendedShipTo, () => updateOrder.mutateAsync({ ...nextPatch }),
-                () => readPersistedOrder(nextPatch.carrier));
-            } else {
-              await updateOrder.mutateAsync({ ...nextPatch });
-              await readPersistedOrder(nextPatch.carrier);
-            }
-            if (nextPatch.upsPayer) await queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "ups-payer"] });
-            await queryClient.invalidateQueries({ queryKey: ["orders", "detail", orderId] });
-            await queryClient.invalidateQueries({ queryKey: ["invoices"] });
-            await queryClient.refetchQueries({ queryKey: ["invoices"], type: "active" });
+            await saveOrderHeader(nextPatch, intendedShipTo, nextPatch.carrier);
             return { ok: true };
           } catch (error: any) {
+            headerErrorCode = error?.code;
             if (proposedCustomerId && error?.code === "ORDER_INVOICE_CUSTOMER_REVIEW_REQUIRED") {
               return { ok: false, customerReviewRequired: true, error: error.message };
             }
@@ -1780,16 +1791,14 @@ export default function OrderDetail() {
         // the Lines and Totals panels always describe the same authoritative
         // server snapshot.  Keep the rejected header draft for a safe retry.
         setDraftLineItemTotalsCents({});
-        try {
-          await queryClient.invalidateQueries({ queryKey: ["orders", "detail", orderId] });
-          await queryClient.refetchQueries({ queryKey: ["orders", "detail", orderId], type: "active" });
-        } catch (refreshError) {
-          console.error("[OrderSave] Failed to restore authoritative Order after a rejected save", refreshError);
-        }
+        refreshOrderSaveQueries(queryClient, { queryKey: ["orders", "detail", orderId], exact: true });
 
         // Failure at either step leaves that layer's dirty state intact.
+        const shippingUnverified = headerErrorCode === "SHIPPING_READBACK_UNCONFIRMED";
+        if (shippingUnverified) setShippingSaveStatus("unverified");
         toast({
-          title: result.failedStep === "lineItem" ? "Line item not saved" : "Order not saved",
+          title: shippingUnverified ? "Order saved. Check shipping details." : headerErrorCode === "ORDER_SAVE_UNCONFIRMED"
+            ? "Order save could not be confirmed" : result.failedStep === "lineItem" ? "Check line item save" : "Order not saved",
           description: result.error || "Could not save changes.",
           variant: "destructive",
         });
@@ -1814,13 +1823,10 @@ export default function OrderDetail() {
             description: `${routed.length} routed; ${blocked.length} need attention. Review line-item operational status for exact blockers.`,
             variant: blocked.length > 0 ? "destructive" : undefined,
           });
-          await Promise.all([
-            queryClient.invalidateQueries({ queryKey: ["orders", "detail", orderId] }),
-            queryClient.invalidateQueries({ queryKey: ["/api/prepress/queue"] }),
-            queryClient.invalidateQueries({ queryKey: ["/api/proofing/queue"] }),
-            queryClient.invalidateQueries({ queryKey: ["/api/design/queue"] }),
-            queryClient.invalidateQueries({ queryKey: ["/api/operational-summary"] }),
-          ]);
+          refreshOrderSaveQueries(queryClient, { queryKey: ["orders", "detail", orderId], exact: true });
+          for (const key of ["/api/prepress/queue", "/api/proofing/queue", "/api/design/queue", "/api/operational-summary"]) {
+            void queryClient.invalidateQueries({ queryKey: [key] });
+          }
         } catch (error: any) {
           // The save remains valid even when a downstream route is unavailable.
           toast({ title: "Order saved; routing needs attention", description: error?.message || "Routing could not be completed.", variant: "destructive" });
@@ -1832,14 +1838,17 @@ export default function OrderDetail() {
       if (hasShipToChanges) setShippingSaveStatus("saved");
       toast({ title: "Order saved" });
 
-      // Commit-and-exit: clear all dirty state then leave the explicit edit route.
-      // Direct navigate() is intentionally allowed after a successful save; the
-      // global guard only intercepts explicit guardedNavigate() calls.
+      const latest = latestHeaderDraft.current;
+      const retainedHeaderDraft = Object.keys(remainingEditorPatch(latest.pendingOrderPatch, submittedDraft.pendingOrderPatch)).length > 0
+        || latest.jobLabelDraft.trim() !== submittedDraft.jobLabelDraft.trim()
+        || latest.poNumberDraft.trim() !== submittedDraft.poNumberDraft.trim()
+        || latest.pendingUpsPayer !== submittedDraft.pendingUpsPayer;
+      setPendingOrderPatch(current => remainingEditorPatch(current, submittedDraft.pendingOrderPatch));
+      setUpsPayerEdit(current => current?.payer === submittedDraft.pendingUpsPayer ? null : current);
+      if (retainedHeaderDraft || retainedLineDraft) return;
       orderDirtyRef.current = false;
       setHasDirtyLineItem(false);
       setDraftLineItemTotalsCents({});
-      setPendingOrderPatch({});
-      setUpsPayerEdit(null);
       setOrderDiscountMode("amount");
       setOrderDiscountPercent(0);
       logOrderDirtyAudit("after-clear-before-navigate");
@@ -1847,17 +1856,12 @@ export default function OrderDetail() {
       navigate(postSavePath, {
         state: {
           ...((location.state && typeof location.state === "object") ? location.state : {}),
+          titanWorkspaceSaved: true,
           newlyRequiredProofLineIds: [
             ...((location.state as { newlyRequiredProofLineIds?: string[] } | null)?.newlyRequiredProofLineIds ?? []),
             ...newlyRequiredProofLineIdsRef.current,
           ],
         },
-      });
-      notifyBrowserRouterOfCurrentUrlSoon();
-      recoverBrowserRouterMismatchSoon({
-        targetPath: postSavePath,
-        getReactRouterPath: () =>
-          `${routeLocationRef.current.pathname}${routeLocationRef.current.search}${routeLocationRef.current.hash}`,
       });
     } finally {
       savingOrderRef.current = false;
@@ -1934,19 +1938,14 @@ export default function OrderDetail() {
     }
     const intended = hasStagedShipToChanges ? normalizedOrderShipTo(order) : null;
     const carrier = hasStagedCarrier ? preferredCarrier : undefined;
-    const save = () => updateOrder.mutateAsync({
+    const patch = {
       ...intended, ...(carrier !== undefined ? { carrier } : {}), ...(pendingUpsPayer ? { upsPayer: pendingUpsPayer } : {}),
-    });
+    };
     savingShippingRef.current = true;
     setShippingSaveStatus("saving");
     try {
-      if (intended) await saveAndVerifyOrderShipTo(intended, save, () => readPersistedOrder(carrier));
-      else {
-        await save();
-        await readPersistedOrder(carrier);
-      }
+      await saveOrderHeader(patch, intended, carrier);
       if (pendingUpsPayer) {
-        await queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId, "ups-payer"] });
         setUpsPayerEdit(null);
       }
       setPendingOrderPatch(previous => {
@@ -1958,8 +1957,9 @@ export default function OrderDetail() {
       setShippingSaveStatus("saved");
       toast({ title: "Shipping details saved" });
     } catch (error: any) {
-      setShippingSaveStatus("failed");
-      toast({ title: "Shipping details not saved", description: error?.message || "Could not verify the saved shipping details.", variant: "destructive" });
+      const unverified = error?.code === "SHIPPING_READBACK_UNCONFIRMED";
+      setShippingSaveStatus(unverified ? "unverified" : "failed");
+      toast({ title: unverified ? "Order saved. Check shipping details." : "Shipping save could not be confirmed", description: error?.message || "Could not verify the saved shipping details.", variant: "destructive" });
     } finally {
       savingShippingRef.current = false;
     }
@@ -2013,15 +2013,8 @@ export default function OrderDetail() {
    */
   const recalculateOrderTotals = async () => {
     if (!orderId) return;
-    try {
-      setDraftLineItemTotalsCents({});
-    } catch (error) {
-      console.error("[recalculateOrderTotals] Failed to clear draft totals:", error);
-    } finally {
-      // Always refresh from authoritative server state.
-      await queryClient.invalidateQueries({ queryKey: ["orders", "detail", orderId] });
-      await queryClient.refetchQueries({ queryKey: ["orders", "detail", orderId], type: "active" });
-    }
+    setDraftLineItemTotalsCents({});
+    refreshOrderSaveQueries(queryClient, { queryKey: ["orders", "detail", orderId], exact: true });
   };
 
   const handleLineItemStatusChange = async (lineItemId: string, newStatus: string) => {
@@ -3589,7 +3582,7 @@ export default function OrderDetail() {
                                 {shippingSaveStatus === "saving" ? "Saving shipping details..." : "Save Shipping Details"}
                               </Button>
                               <span role="status" className="text-xs text-muted-foreground">
-                                {shippingSaveStatus === "saving" ? "Saving" : shippingSaveStatus === "failed" ? "Save failed — edits kept for retry" : hasStagedShippingDetails ? "Unsaved changes" : shippingSaveStatus === "saved" ? "Saved and verified" : ""}
+                                {shippingSaveStatus === "saving" ? "Saving" : shippingSaveStatus === "unverified" ? "Saved. Shipping verification pending." : shippingSaveStatus === "failed" ? "Check the saved details. Edits were kept." : hasStagedShippingDetails ? "Unsaved changes" : shippingSaveStatus === "saved" ? "Saved and verified" : ""}
                               </span>
                             </div>
                           </div>

@@ -42,7 +42,7 @@ function response(status: number, body: unknown): Response {
 function queryOptions(result: unknown) {
   return result as {
     queryKey: readonly unknown[];
-    queryFn: () => Promise<unknown>;
+    queryFn: (context?: { signal: AbortSignal }) => Promise<unknown>;
     enabled?: boolean;
     refetchInterval?: (query: { state: { data?: unknown } }) => number | false;
     refetchOnMount?: string;
@@ -102,17 +102,18 @@ describe('staff invoice query cache contract', () => {
     fetch.mockResolvedValueOnce(response(200, { data: [{ id: 'payment-a' }] }));
     fetch.mockResolvedValueOnce(response(403, { error: 'Access denied' }));
 
-    await expect(queryOptions(useInvoice(undefined)).queryFn()).resolves.toBeNull();
+    const context = { signal: new AbortController().signal };
+    await expect(queryOptions(useInvoice(undefined)).queryFn(context)).resolves.toBeNull();
     expect(fetch).not.toHaveBeenCalled();
-    await expect(detail.queryFn()).resolves.toEqual({ invoice: { id: invoiceId } });
+    await expect(detail.queryFn(context)).resolves.toEqual({ invoice: { id: invoiceId } });
     await expect(payments.queryFn()).resolves.toEqual([{ id: 'payment-a' }]);
-    const error = await detail.queryFn().catch((reason: unknown) => reason);
+    const error = await detail.queryFn(context).catch((reason: unknown) => reason);
     expect(error).toBeInstanceOf(InvoiceDetailRequestError);
     expect(error).toMatchObject({ message: 'Access denied', status: 403 });
     expect(fetch.mock.calls).toStrictEqual([
-      ['/api/invoices/invoice-a', { credentials: 'include', cache: 'no-store' }],
+      ['/api/invoices/invoice-a', { credentials: 'include', cache: 'no-store', signal: context.signal }],
       ['/api/invoices/invoice-a/payments', { credentials: 'include', cache: 'no-store' }],
-      ['/api/invoices/invoice-a', { credentials: 'include', cache: 'no-store' }],
+      ['/api/invoices/invoice-a', { credentials: 'include', cache: 'no-store', signal: context.signal }],
     ]);
   });
 

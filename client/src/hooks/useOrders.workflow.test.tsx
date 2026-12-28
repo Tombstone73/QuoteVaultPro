@@ -2,7 +2,7 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { orderDetailQueryKey, retryLineEditorRead, useUpdateOrderLineItem, useUpdateOrderLineItemCommercialPricing } from './useOrders';
+import { orderDetailQueryKey, retryLineEditorRead, useUpdateOrder, useUpdateOrderLineItem, useUpdateOrderLineItemCommercialPricing } from './useOrders';
 import { apiFetch } from '@/lib/queryClient';
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 jest.mock('react-router-dom', () => ({ useNavigate: () => jest.fn() }));
@@ -12,7 +12,9 @@ jest.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast }) }));
 let root: Root, mutate: any;
 let client: QueryClient;
 let commercial: ReturnType<typeof useUpdateOrderLineItemCommercialPricing>;
+let header: ReturnType<typeof useUpdateOrder>;
 function Harness() {
+  header = useUpdateOrder('order');
   mutate = useUpdateOrderLineItem('order');
   commercial = useUpdateOrderLineItemCommercialPricing('order');
   return null;
@@ -20,19 +22,58 @@ function Harness() {
 const request = { id: 'line', data: { requiresDesign: false, requiresPrepress: false, requiresProofApproval: true, expectedUpdatedAt: '2026-10-28T00:00:00.000Z' } };
 const line = { id: 'line', requiresDesign: false, requiresPrepress: false, requiresProofApproval: true, updatedAt: '2026-10-28T00:00:01.000Z' };
 beforeEach(() => {
-  jest.clearAllMocks();
+  jest.clearAllMocks(); (apiFetch as jest.Mock).mockReset();
   const host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
   client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
   act(() => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>));
 });
 afterEach(() => { act(() => root.unmount()); document.body.innerHTML = ''; });
+
+test('closing the Order observer while the header write is pending still marks its Invoice stale', async () => {
+  const invoice = ['invoices', 'invoice'];
+  client.setQueryData(invoice, { invoice: { orderId: 'order' } });
+  let respond!: (value: unknown) => void;
+  (apiFetch as jest.Mock).mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
+  let save!: Promise<unknown>;
+  await act(async () => { save = header.mutateAsync({ label: 'Saved label' }); });
+  act(() => root.render(null));
+  respond({ ok: true, json: async () => ({ id: 'order', label: 'Saved label' }) });
+  await save;
+  expect(client.getQueryState(invoice)?.isInvalidated).toBe(true);
+  expect(client.getQueryData(orderDetailQueryKey('order'))).toMatchObject({ label: 'Saved label' });
+});
+
+test('a missing header response uses authoritative readback and never resends the uncertain patch', async () => {
+  const previous = { id: 'order', label: 'Before', updatedAt: '2026-10-28T00:00:00.000Z' };
+  const saved = { ...previous, label: 'Saved', updatedAt: '2026-10-28T00:00:01.000Z' };
+  client.setQueryData(orderDetailQueryKey('order'), previous);
+  (apiFetch as jest.Mock).mockRejectedValueOnce(new Error('connection lost'))
+    .mockResolvedValueOnce({ ok: true, json: async () => previous })
+    .mockResolvedValueOnce({ ok: true, json: async () => saved });
+  await act(async () => {
+    await expect(header.mutateAsync({ label: 'Saved' })).rejects.toMatchObject({ code: 'ORDER_SAVE_UNCONFIRMED' });
+    await expect(header.mutateAsync({ label: 'Saved' })).resolves.toEqual(saved);
+  });
+  expect((apiFetch as jest.Mock).mock.calls.map(([, options]) => options.method ?? 'GET')).toEqual(['PATCH', 'GET', 'GET']);
+});
+
+test('header validation errors preserve the server message and allow a corrected save', async () => {
+  const fixed = { id: 'order', poNumber: 'Valid PO' };
+  (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: false, status: 400, json: async () => ({ message: 'Enter a purchase order number.' }) })
+    .mockResolvedValueOnce({ ok: true, json: async () => fixed });
+  await act(async () => {
+    await expect(header.mutateAsync({ poNumber: null })).rejects.toThrow('Enter a purchase order number.');
+    await expect(header.mutateAsync({ poNumber: 'Valid PO' })).resolves.toEqual(fixed);
+  });
+  expect((apiFetch as jest.Mock).mock.calls.map(([, options]) => options.method)).toEqual(['PATCH', 'PATCH']);
+});
 test('success waits for a fresh Order read confirming every requested requirement', async () => {
   (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => line })
-    .mockResolvedValueOnce({ ok: true, json: async () => ({ lineItems: [line] }) });
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'order', lineItems: [line] }) });
   let result: any;
   await act(async () => { result = await mutate.mutateAsync(request); });
   expect(result).toEqual(line);
-  expect((apiFetch as jest.Mock).mock.calls[1]).toEqual(['/api/orders/order', { credentials: 'include', cache: 'no-store' }]);
+  expect((apiFetch as jest.Mock).mock.calls[1]).toEqual(['/api/orders/order', { credentials: 'include', cache: 'no-store', signal: expect.any(AbortSignal) }]);
   expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Success' }));
 });
 test.each(['requiresProofApproval', 'requiresDesign', 'requiresPrepress'])('a discarded %s in the PATCH response cannot produce success', async field => {
@@ -42,7 +83,7 @@ test.each(['requiresProofApproval', 'requiresDesign', 'requiresPrepress'])('a di
 });
 test('a later authoritative mismatch is an error rather than a success', async () => {
   (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => line })
-    .mockResolvedValueOnce({ ok: true, json: async () => ({ lineItems: [{ ...line, requiresProofApproval: false }] }) });
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'order', lineItems: [{ ...line, requiresProofApproval: false }] }) });
   await act(async () => { await expect(mutate.mutateAsync(request)).rejects.toThrow('Proof approval'); });
   expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Success' }));
 });
@@ -77,13 +118,13 @@ const workflow = { toState: 'ready_for_production', activeOwnerJobId: 'next-job'
 const routed = { ...line, workflowState: workflow.toState, activeOwnerJobId: workflow.activeOwnerJobId, activeOwnerStationKey: workflow.activeOwnerStationKey, activeOwnerStepKey: workflow.activeOwnerStepKey };
 test.each(['workflowState', 'activeOwnerJobId', 'activeOwnerStationKey', 'activeOwnerStepKey'])('withdrawal requires fresh matching %s before success', async field => {
   (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => ({ ...routed, withdrawalWorkflow: workflow }) })
-    .mockResolvedValueOnce({ ok: true, json: async () => ({ lineItems: [{ ...routed, [field]: 'stale' }] }) });
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'order', lineItems: [{ ...routed, [field]: 'stale' }] }) });
   await act(async () => { await expect(mutate.mutateAsync(request)).rejects.toMatchObject({ code: 'ROUTING_SAVE_UNCONFIRMED' }); });
   expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Success' }));
 });
 test('withdrawal success requires the confirmed successor on fresh readback', async () => {
   (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => ({ ...routed, withdrawalWorkflow: workflow }) })
-    .mockResolvedValueOnce({ ok: true, json: async () => ({ lineItems: [routed] }) });
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'order', lineItems: [routed] }) });
   await act(async () => { await expect(mutate.mutateAsync(request)).resolves.toEqual(routed); });
   expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Success' }));
 });
@@ -107,7 +148,7 @@ const replacementLine = {
 
 test('product replacement confirms product, options, quantity, exact total, and artwork in mocked readback', async () => {
   (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => replacementLine })
-    .mockResolvedValueOnce({ ok: true, json: async () => ({ lineItems: [replacementLine] }) });
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'order', lineItems: [replacementLine] }) });
   let result: any;
   await act(async () => { result = await mutate.mutateAsync(replacementRequest); });
   expect(result).toMatchObject({
@@ -125,7 +166,7 @@ test.each([
   ['selected options', { optionSelectionsJson: { schemaVersion: 2, selected: { old: { value: 'stale' } } } }],
 ])('product replacement rejects a mismatched %s in mocked readback', async (_field, patch) => {
   (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => replacementLine })
-    .mockResolvedValueOnce({ ok: true, json: async () => ({ lineItems: [{ ...replacementLine, ...patch }] }) });
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'order', lineItems: [{ ...replacementLine, ...patch }] }) });
   await act(async () => { await expect(mutate.mutateAsync(replacementRequest)).rejects.toMatchObject({ code: 'LINE_SAVE_UNCONFIRMED' }); });
   expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Success' }));
 });
@@ -135,13 +176,13 @@ const returned = { ...line, requiresPrepress: true, workflowState: 'in_prepress'
 const returnRequest = { ...request, data: { ...request.data, requiresPrepress: true } };
 test('Prepress return succeeds only after fresh checkbox, workflow and owner readback', async () => {
   (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => ({ ...returned, prepressReturnWorkflow: prepressWorkflow }) })
-    .mockResolvedValueOnce({ ok: true, json: async () => ({ lineItems: [returned] }) });
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'order', lineItems: [returned] }) });
   await act(async () => { await expect(mutate.mutateAsync(returnRequest)).resolves.toEqual(returned); });
   expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Success' }));
 });
 test.each(['workflowState', 'activeOwnerJobId', 'activeOwnerStationKey', 'activeOwnerStepKey'])('Prepress return rejects unconfirmed %s', async field => {
   (apiFetch as jest.Mock).mockResolvedValueOnce({ ok: true, json: async () => ({ ...returned, prepressReturnWorkflow: prepressWorkflow }) })
-    .mockResolvedValueOnce({ ok: true, json: async () => ({ lineItems: [{ ...returned, [field]: 'stale' }] }) });
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 'order', lineItems: [{ ...returned, [field]: 'stale' }] }) });
   await act(async () => { await expect(mutate.mutateAsync(returnRequest)).rejects.toMatchObject({ code: 'ROUTING_SAVE_UNCONFIRMED' }); });
   expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Success' }));
 });
@@ -215,5 +256,5 @@ test('refresh retry ignores an older sibling and only restores a cached PBV2 tre
     id: 'order', lineItems: [{ ...compactLine, pbv2SnapshotJson: { ...compactLine.pbv2SnapshotJson, treeJson: savedLine.pbv2SnapshotJson.treeJson } }, currentSibling],
   });
   expect((apiFetch as jest.Mock).mock.calls).toEqual(Array.from({ length: 2 }, () =>
-    ['/api/orders/order?view=line-editor', { credentials: 'include', cache: 'no-store' }]));
+    ['/api/orders/order?view=line-editor', { credentials: 'include', cache: 'no-store', signal: expect.any(AbortSignal) }]));
 });

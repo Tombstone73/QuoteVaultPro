@@ -8,6 +8,8 @@ import type { CancelOrderRequest } from "@shared/orderCancellation";
 import type { MediaFitSnapshot } from "@shared/mediaFit";
 import { apiFetch } from "@/lib/queryClient";
 import { OrderLineItemApiError, parseOrderLineItemApiError } from "@/features/orders/orderLineItemApiError";
+import { publishSavedOrder, readOrderForSave, refreshOrderBillingViews, refreshOrderSaveQueries } from "@/features/orders/orderSaveCache";
+import { editorNumberEqual, editorSemanticEqual } from "@/lib/editorSemanticState";
 import { correctOrderLinePricing, saveOrderLine, type CorrectOrderLinePricingInput, type SaveOrderLineInput } from "@/features/orders/orderLineSave";
 import { orderDetailQueryKey, type Order, type OrderLineItem, type OrderRow, type OrderWithRelations } from "@/features/orders/orderReadModel";
 
@@ -83,7 +85,7 @@ export function invalidateOrderOperationalQueries(queryClient: QueryClient, orde
     // List Close Job actions subscribe to this canonical preview separately
     // from the Order detail/list projections.
     queryClient.invalidateQueries({ queryKey: ["orders", orderId, "historical-fulfillment-reconciliation"] });
-    if (!options?.detailAlreadyRefreshed) queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId) });
+    if (!options?.detailAlreadyRefreshed) refreshOrderSaveQueries(queryClient, { queryKey: orderDetailQueryKey(orderId), exact: true });
     queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(orderId) });
     queryClient.invalidateQueries({ queryKey: ["/api/orders", orderId] });
     queryClient.invalidateQueries({ queryKey: [`/api/orders/${orderId}/attachments`] });
@@ -415,9 +417,9 @@ export function useOrderListPreviews(organizationId: string | null, orderIds: st
 export function useOrder(id: string | undefined) {
   return useQuery<OrderWithRelations>({
     queryKey: id ? orderDetailQueryKey(id) : ["orders", "detail", "undefined"],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!id) throw new Error("Order ID is required");
-      const response = await apiFetch(`/api/orders/${id}`, { credentials: "include" });
+      const response = await apiFetch(`/api/orders/${id}`, { credentials: "include", cache: "no-store", signal });
       if (!response.ok) throw new Error("Failed to fetch order");
       return response.json();
     },
@@ -564,41 +566,68 @@ export function useCreateOrder() {
 export function useUpdateOrder(id: string, options: { suppressSuccessToast?: boolean; suppressErrorToast?: boolean } = {}) {
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const uncertainWrite = useRef<{ orderId: string; submitted: Record<string, unknown>; previousRevision?: string } | null>(null);
+
+  async function checkUncertainWrite(write: NonNullable<typeof uncertainWrite.current>, submitted: Record<string, unknown>) {
+    refreshOrderBillingViews(queryClient, id);
+    const current = await readOrderForSave(id).catch(() => null);
+    if (current) publishSavedOrder(queryClient, id, current);
+    const advanced = current && Date.parse(current.updatedAt) > Date.parse(write.previousRevision ?? "");
+    if (advanced) {
+      uncertainWrite.current = null;
+      if (editorSemanticEqual(write.submitted, submitted) && Object.entries(submitted).every(([field, expected]) => {
+        if (!Object.hasOwn(current, field)) return false;
+        const persisted = (current as unknown as Record<string, unknown>)[field];
+        return typeof expected === "number" ? editorNumberEqual(persisted, expected) : editorSemanticEqual(persisted, expected);
+      })) return current;
+    }
+    throw new OrderLineItemApiError(
+      advanced ? "The saved Order was refreshed. Review it against your draft before saving again."
+        : "The save outcome is uncertain. Check the saved Order before retrying. This request was not sent again.",
+      "ORDER_SAVE_UNCONFIRMED",
+    );
+  }
 
   return useMutation({
     mutationFn: async (data: any) => {
+      if (uncertainWrite.current?.orderId === id) return checkUncertainWrite(uncertainWrite.current, data);
+      const write = { orderId: id, submitted: data, previousRevision: queryClient.getQueryData<OrderWithRelations>(orderDetailQueryKey(id))?.updatedAt };
       const response = await apiFetch(`/api/orders/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(data),
         credentials: "include",
-      });
+      }).catch(() => null);
+      if (!response || response.status >= 500) {
+        uncertainWrite.current = write;
+        return checkUncertainWrite(write, data);
+      }
       if (!response.ok) {
         const error = await response.json().catch(() => null);
         throw new OrderLineItemApiError(error?.message || error?.error || "Failed to update order", error?.code, error?.details);
       }
-      return response.json();
+      const saved = await response.json().catch(() => null);
+      if (saved?.id === id) return saved;
+      uncertainWrite.current = write;
+      return checkUncertainWrite(write, data);
     },
     onSuccess: (updatedOrder, submittedPatch) => {
+      const previous = queryClient.getQueryData<OrderWithRelations>(orderDetailQueryKey(id));
+      publishSavedOrder(queryClient, id, updatedOrder);
       const nonWorkflowPatch = isNonWorkflowOrderHeaderPatch(submittedPatch);
       if (nonWorkflowPatch) {
         queryClient.invalidateQueries({ queryKey: ["orders", "list"] });
-        queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(id) });
+        refreshOrderSaveQueries(queryClient, { queryKey: orderDetailQueryKey(id), exact: true });
         queryClient.invalidateQueries({ queryKey: orderTimelineQueryKey(id) });
         queryClient.invalidateQueries({ queryKey: ["/api/orders", id] });
       } else {
-        invalidateOrderOperationalQueries(queryClient, id);
+        invalidateOrderOperationalQueries(queryClient, id, { detailAlreadyRefreshed: true });
+        refreshOrderSaveQueries(queryClient, { queryKey: orderDetailQueryKey(id), exact: true });
       }
       // An owner change can retarget the untouched Order-backed Invoice too.
       if (!nonWorkflowPatch || 'poNumber' in submittedPatch) {
-        queryClient.invalidateQueries({ queryKey: ["invoices"] });
+        refreshOrderBillingViews(queryClient, id, previous, updatedOrder);
       }
-      
-      // Optimistically update the detail cache
-      queryClient.setQueryData(orderDetailQueryKey(id), (old: any) => {
-        if (!old) return updatedOrder;
-        return { ...old, ...updatedOrder };
-      });
       
       if (!options.suppressSuccessToast) {
         toast({
@@ -910,6 +939,7 @@ export function useCreateOrderLineItem(orderId: string) {
       });
     },
     onSuccess: (_created: any, variables: any) => {
+      refreshOrderBillingViews(queryClient, orderId);
       invalidateOrderOperationalQueries(queryClient, orderId);
       toast({
         title: variables?.duplicateSourceLineItemId ? "Item duplicated" : "Success",
@@ -944,6 +974,7 @@ export function useDeleteOrderLineItem(orderId: string) {
       return response.json();
     },
     onSuccess: () => {
+      refreshOrderBillingViews(queryClient, orderId);
       invalidateOrderOperationalQueries(queryClient, orderId);
       toast({
         title: "Success",
@@ -977,6 +1008,7 @@ export function useUpdateOrderLineItemTaxability(orderId: string) {
     },
     onSuccess: () => {
       invalidateOrderOperationalQueries(queryClient, orderId);
+      refreshOrderBillingViews(queryClient, orderId);
       toast({ title: "Tax updated", description: "The Order and its live Invoice were recalculated." });
     },
     onError: (error: Error) => toast({ title: "Tax update failed", description: error.message, variant: "destructive" }),
@@ -1003,6 +1035,7 @@ export function useUpdateOrderTaxTreatment(orderId: string) {
     },
     onSuccess: () => {
       invalidateOrderOperationalQueries(queryClient, orderId);
+      refreshOrderBillingViews(queryClient, orderId);
       toast({ title: "Tax settings updated", description: "The Order and its live Invoice were recalculated." });
     },
     onError: (error: Error) => toast({ title: "Tax settings failed", description: error.message, variant: "destructive" }),
@@ -1031,6 +1064,7 @@ export function useRecordCompletedOrderLineItemCorrection(orderId: string) {
     },
     onSuccess: () => {
       invalidateOrderOperationalQueries(queryClient, orderId);
+      refreshOrderBillingViews(queryClient, orderId);
       toast({ title: "Record corrected", description: "The Order and its live Invoice were recalculated without reopening production." });
     },
     onError: (error: Error) => toast({ title: "Record correction failed", description: error.message, variant: "destructive" }),
@@ -1054,6 +1088,7 @@ export function useCorrectiveRemoveOrderLineItem(orderId: string) {
     },
     onSuccess: () => {
       invalidateOrderOperationalQueries(queryClient, orderId);
+      refreshOrderBillingViews(queryClient, orderId);
       toast({ title: "Work canceled and line removed", description: "The active production job was canceled and the line was removed from commercial totals." });
     },
     onError: (error: Error) => toast({ title: "Corrective removal failed", description: error.message, variant: "destructive" }),

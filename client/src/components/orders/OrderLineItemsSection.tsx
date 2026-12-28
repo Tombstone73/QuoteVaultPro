@@ -55,6 +55,8 @@ import { ReturnUpstreamDialog } from "@/components/production/ReturnUpstreamDial
 import { canReturnUpstream, type ReturnUpstreamTarget } from "@/lib/returnUpstream";
 import { requiresExplicitProofReturn, shouldWarnAfterProofRequirementSave } from "@/lib/proofRequirementWarning";
 import type { PrepressQueueItem } from "@/hooks/useOrders";
+import { refreshOrderSaveQueries } from "@/features/orders/orderSaveCache";
+import { remainingEditorPatch } from "@/lib/editorSemanticState";
 import { isSessionExpiredError, notifySessionExpired, SESSION_EXPIRED_MESSAGE } from "@/lib/authUtils";
 import { getThumbSrc } from "@/lib/getThumbSrc";
 import { LineItemAttachmentsPanel } from "@/components/LineItemAttachmentsPanel";
@@ -583,7 +585,7 @@ export type OrderLineItemsSectionHandle = {
    * Persists the currently-expanded line item when it has unsaved edits.
    * No-op (resolves `{ saved: true }`) when nothing is dirty.
    */
-  saveDirtyLineItem: () => Promise<{ saved: boolean; error?: string }>;
+  saveDirtyLineItem: () => Promise<{ saved: boolean; error?: string; retainedDraft?: boolean }>;
   /** Returns the current expanded-line dirty reporters for save/nav diagnostics. */
   getDirtyDiagnostics: () => OrderLineItemDirtyDiagnostics;
 };
@@ -1481,10 +1483,10 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       const payload = await response.json();
       return payload.data as LineItemDesignBriefDetail;
     },
-    onSuccess: async (detail) => {
+    onSuccess: (detail) => {
       designBriefSnapshotRef.current[detail.orderLineItemId] = toDesignBriefDraft(detail);
       setDesignBriefSavedAt(detail.orderLineItemId);
-      await queryClient.invalidateQueries({ queryKey: ["orders", "lineItemDesignBrief", orderId, detail.orderLineItemId] });
+      refreshOrderSaveQueries(queryClient, { queryKey: ["orders", "lineItemDesignBrief", orderId, detail.orderLineItemId] });
     },
   });
 
@@ -2547,6 +2549,15 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
     400
   );
 
+  const latestLineDraft = useRef({ fields: "", titles: pendingTitles });
+  latestLineDraft.current = {
+    fields: stableStringify([expandedItem?.id, currentDraftProductId, currentDraftProductVariantId, pbv2TreeVersionId,
+      widthText, heightText, qty, notes, notesDraftById, optionSelections, optionSelectionsV2.selected,
+      requiresDesignInput, requiresPrepressInput, requiresProofApprovalInput, useSameArtworkBothSides, designBriefDraft]),
+    titles: pendingTitles,
+  };
+  const savingLineChanges = useRef(false);
+
   // Persists the currently-expanded line item. Returns a result instead of
   // throwing so the parent's Save Order orchestration can decide what to do.
   // `silent` suppresses the per-mutation toast (the orchestrator shows one).
@@ -2751,12 +2762,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       if (isRoutingRejection) {
         setRoutingSaveError({ lineItemId: itemId, message: error.message });
       } else {
-        try {
-          await queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId) });
-          await queryClient.refetchQueries({ queryKey: orderDetailQueryKey(orderId), type: "active" });
-        } catch (refreshError) {
-          console.error("[OrderLineItemsSection] Failed to restore authoritative Order after a rejected line save", refreshError);
-        }
+        refreshOrderSaveQueries(queryClient, { queryKey: orderDetailQueryKey(orderId), exact: true });
       }
       if (error instanceof OrderLineItemApiError && error.code === "COMPLETED_LINE_ITEM_REPLACEMENT_REQUIRED" && correctionPayload) {
         setRecordCorrectionTarget({
@@ -2777,15 +2783,21 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
   };
 
   // Collapsed rows may have pending names as well as the open row's configuration.
-  const saveLineChanges = async (onlyId?: string) => {
-    if (isDirty && expandedItem && (!onlyId || onlyId === expandedItem.id)) {
-      const result = await saveExpandedLineItem({ silent: !onlyId });
-      if (!result.saved) return result;
-    }
+  const saveLineChanges = async (onlyId?: string): Promise<{ saved: boolean; error?: string; retainedDraft?: boolean }> => {
+    if (savingLineChanges.current) return { saved: false, error: "This Order already has a line save in progress." };
+    savingLineChanges.current = true;
+    const submitted = latestLineDraft.current;
+    const expandedId = expandedItem?.id;
+    const submittedPricing = expandedId ? pricingRevision.current[expandedId] : undefined;
     try {
+      if (isDirty && expandedItem && (!onlyId || onlyId === expandedItem.id)) {
+        const result = await saveExpandedLineItem({ silent: !onlyId });
+        if (!result.saved) return result;
+      }
       for (const [id, customTitle] of Object.entries(pendingTitles)) {
         if (onlyId && id !== onlyId) continue;
-        const saved = await updateLineItemSilent.mutateAsync({ id, data: { customTitle } });
+        const expectedUpdatedAt = workflowEditVersionRef.current[id] ?? lineItems.find(item => item.id === id)?.updatedAt;
+        const saved = await updateLineItemSilent.mutateAsync({ id, data: { customTitle, expectedUpdatedAt } });
         if (saved.updatedAt) workflowEditVersionRef.current[id] = saved.updatedAt;
         setPendingTitles(current => {
           if (current[id] !== customTitle) return current;
@@ -2794,9 +2806,14 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
           return next;
         });
       }
-      return { saved: true };
+      const retainedDraft = latestLineDraft.current.fields !== submitted.fields
+        || Object.keys(remainingEditorPatch(latestLineDraft.current.titles, submitted.titles)).length > 0
+        || (expandedId !== undefined && pricingRevision.current[expandedId] !== submittedPricing);
+      return { saved: true, retainedDraft };
     } catch (error) {
       return { saved: false, error: error instanceof Error ? error.message : "Could not save the line name." };
+    } finally {
+      savingLineChanges.current = false;
     }
   };
 
@@ -2908,12 +2925,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
       }
     } catch (err: any) {
       if (deleted) return;
-      try {
-        await queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId) });
-        await queryClient.refetchQueries({ queryKey: orderDetailQueryKey(orderId), type: "active" });
-      } catch (refreshError) {
-        console.error("[OrderLineItemsSection] Failed to restore authoritative Order after rejected removal", refreshError);
-      }
+      refreshOrderSaveQueries(queryClient, { queryKey: orderDetailQueryKey(orderId), exact: true });
       if (err instanceof OrderLineItemApiError && err.code === "LINE_ITEM_ACTIVE_WORKFLOW_REMOVE_BLOCKED") {
         const activeJob = (err.details as any)?.activeJob;
         setCorrectiveRemoveTarget({ id: itemId, activeJob });

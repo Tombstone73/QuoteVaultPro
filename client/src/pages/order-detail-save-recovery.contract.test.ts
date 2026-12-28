@@ -8,8 +8,8 @@ describe("Order Detail rejected-save recovery", () => {
     const page = read("client/src/pages/order-detail.tsx");
 
     expect(page).toContain('setDraftLineItemTotalsCents({});');
-    expect(page).toContain('await queryClient.invalidateQueries({ queryKey: ["orders", "detail", orderId] });');
-    expect(page).toContain('await queryClient.refetchQueries({ queryKey: ["orders", "detail", orderId], type: "active" });');
+    expect(page).toContain('refreshOrderSaveQueries(queryClient, { queryKey: ["orders", "detail", orderId], exact: true });');
+    expect(page).not.toContain('await queryClient.refetchQueries({ queryKey: ["invoices"]');
     expect(page).not.toContain('body: JSON.stringify({ subtotal: subtotal.toFixed(2), total: total.toFixed(2) })');
   });
 
@@ -31,8 +31,7 @@ describe("Order Detail rejected-save recovery", () => {
     const section = read("client/src/components/orders/OrderLineItemsSection.tsx");
 
     expect(section).toContain('onDraftLineItemPricingChange?.(itemId, null);');
-    expect(section).toContain('Failed to restore authoritative Order after a rejected line save');
-    expect(section).toContain('Failed to restore authoritative Order after rejected removal');
+    expect(section.match(/refreshOrderSaveQueries\(queryClient, \{ queryKey: orderDetailQueryKey\(orderId\), exact: true \}\);/g)).toHaveLength(2);
   });
 
   test("projects legacy fulfillment methods canonically and never stages a visually unchanged method", () => {
