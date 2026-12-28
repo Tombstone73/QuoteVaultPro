@@ -1706,11 +1706,31 @@ test('ordinary material review retains the confirmation after cancellation and r
     await db.update(s.aiExecutionPlans).set({expiresAt:expiration}).where(eq(s.aiExecutionPlans.id,pending.planId));
     expect(await plans()).toHaveLength(2);
     expect(await rows()).toHaveLength(0);
-    await pending.confirm().set(signed()).expect(200);
+    const goResponse = await pending.confirm().set(signed()).expect(200);
     await describe('succeeded');
     const [saved]=await rows();
     expect(saved).toMatchObject({sku:material.sku,vendorSku:material.vendorSku,preferredVendorId:vendor.id,stockQuantity:'0.000000',costPerUnit:'0.3526',
       vendorCostPerUnit:'238.0000',inventoryUnitsPerPurchaseUnit:'675.000000',vendorProductUrl:productUrl});
+    const [storedReceipt] = await db.select({ result: s.aiIdempotencyRecords.resultSummary }).from(s.aiIdempotencyRecords).where(and(
+      eq(s.aiIdempotencyRecords.orgId, org), eq(s.aiIdempotencyRecords.actorUserId, actor),
+      eq(s.aiIdempotencyRecords.planId, pending.planId), eq(s.aiIdempotencyRecords.status, 'completed')));
+    const reopened = await request(app).get(url + '/plans').set(signed()).expect(200);
+    const restoredPlan = reopened.body.data.find((plan: { id: string }) => plan.id === pending.planId);
+    const status = await request(app).get(`/api/assistant/plans/${pending.planId}/status`).set(signed()).expect(200);
+    const materialReceipt = { status: 'succeeded', details: { material: {
+      id: saved.id, name: material.name, sku: material.sku, created: true,
+    } } };
+    expect({
+      go: goResponse.body.data.result,
+      persisted: storedReceipt?.result,
+      reopened: restoredPlan?.executionResult,
+      status: status.body.data.executionResult,
+    }).toMatchObject({ go: materialReceipt, persisted: materialReceipt, reopened: materialReceipt, status: materialReceipt });
+    if (process.env.PH_CAPTURE_SYNTHETIC_MATERIAL_GO === '1') {
+      await writeFile(path.join(process.cwd(), 'node_modules/.cache/material-go-trace.json'), JSON.stringify({
+        go: goResponse.body.data.result, reopened: restoredPlan.executionResult,
+      }));
+    }
     expect(await db.select().from(s.materialProductLinks).where(eq(s.materialProductLinks.materialId,saved.id))).toHaveLength(0);
     decide=async ({observations})=>{
       if(!observations.length) return dispatch('materials.list',{search:material.vendorSku});

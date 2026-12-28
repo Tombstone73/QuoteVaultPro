@@ -445,6 +445,7 @@ export function ResultCards({
   onRetry,
   conversationId,
   historical = false,
+  canPrepareGenericPlan = true,
   narrativeContent,
 }: {
   cards: AssistantStructuredCard[];
@@ -465,6 +466,7 @@ export function ResultCards({
   onRetry?: () => void;
   conversationId?: string | null;
   historical?: boolean;
+  canPrepareGenericPlan?: boolean;
   narrativeContent?: string;
 }) {
   const [diagnosticsOpen, setDiagnosticsOpen] = React.useState(false);
@@ -647,7 +649,9 @@ export function ResultCards({
         return plan ? <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={planCard} context={context} onCancel={retired ? undefined : onCancelPlan} onConfirm={retired ? undefined : confirmGenericPlan} onMatchMaterial={retired?undefined:onMatchMaterial} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} allowGenericConfirmation genericActionLabel={genericProposal.humanAction} confirmationError={genericConfirmErrors[plan.id]} /> : null;
       }
       if (retired) return <p key={index} className="text-sm text-muted-foreground">Earlier review: {genericProposal.title}</p>;
-      return <AssistantGenericActionProposalCard key={`proposal-${genericProposal.turnId}-${index}`} proposal={genericProposal} onCreatePlan={createGenericPlan} creating={genericCreatingTurns[genericProposal.turnId]} error={genericCreateErrors[genericProposal.turnId]} />;
+      return <AssistantGenericActionProposalCard key={`proposal-${genericProposal.turnId}-${index}`} proposal={genericProposal}
+        onCreatePlan={createGenericPlan} creating={genericCreatingTurns[genericProposal.turnId]} error={genericCreateErrors[genericProposal.turnId]}
+        canPrepare={canPrepareGenericPlan} autoPrepare={!historical} />;
     }
     const plan = toAssistantPlanCardModel(card);
     if (plan) return <AssistantPlanCard key={`plan-${plan.id}-${index}`} card={card} context={context} onCancel={onCancelPlan} onConfirm={onConfirmPlan} cancelling={cancellingPlanId === plan.id} confirming={confirmingPlanId === plan.id} />;
@@ -881,9 +885,16 @@ function ConversationContent() {
       if (plan.turnId && !restored[plan.turnId]) restored[plan.turnId] = { turnId: plan.turnId, plan, confirmationToken: null };
     }
     for (const [turnId, entry] of Object.entries(executionPlans)) {
-      const current = restored[turnId]?.plan as { id?: unknown; status?: unknown } | undefined;
-      const local = entry.plan as { id?: unknown; status?: unknown } | undefined;
-      if (current?.id === local?.id && (["succeeded", "partially_failed", "failed", "cancelled", "expired", "invalidated"].includes(String(current?.status)) || (current?.status === "executing" && local?.status === "awaiting_confirmation"))) continue;
+      const current = restored[turnId]?.plan as { id?: unknown; status?: unknown; executionResult?: unknown } | undefined;
+      const local = entry.plan as { id?: unknown; status?: unknown; executionResult?: unknown } | undefined;
+      if (current && local && current.id === local.id && (["succeeded", "partially_failed", "failed", "cancelled", "expired", "invalidated"].includes(String(current.status)) || (current.status === "executing" && local.status === "awaiting_confirmation"))) {
+        // Keep server terminal state and its cleared token. A result-less
+        // refetch must not erase the receipt just returned by the same GO.
+        if (current.status === local.status && !current.executionResult && local.executionResult) {
+          restored[turnId] = { ...restored[turnId], plan: { ...current, executionResult: local.executionResult } };
+        }
+        continue;
+      }
       restored[turnId] = entry;
     }
     return restored;
@@ -1053,7 +1064,9 @@ function ConversationContent() {
                 const narrative = <AssistantMessageContent content={message.content} />;
                 const content = clarifications.some(view => view.incomplete || (view.purchasing && message.content === view.question)) ? null : reviewFirst && message.content ? <details className="mt-2 text-sm"><summary className="cursor-pointer font-medium">Full assistant response</summary>{narrative}</details> : narrative;
                 return <article key={message.id} className="max-w-3xl">{!reviewFirst && content}<ResultCards cards={message.structuredCards ?? []} presentation={message.presentation} responseState={message.responseState} context={context} conversationId={activeConversationId} narrativeContent={message.content}
-                  onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onMatchMaterial={matchPurchaseMaterial} supersededProposalIds={supersededProposalIds} historical={index !== messages.length - 1} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} />{reviewFirst && content}<div className="mt-2 flex flex-wrap items-start gap-x-2 gap-y-1"><time className="text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /><AssistantReplySources cards={message.structuredCards ?? []} /></div></article>;
+                  onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onMatchMaterial={matchPurchaseMaterial} supersededProposalIds={supersededProposalIds} historical={index !== messages.length - 1}
+                  canPrepareGenericPlan={persistedPlans.isSuccess && !persistedPlans.isFetching && !persistedPlans.isPaused}
+                  executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} />{reviewFirst && content}<div className="mt-2 flex flex-wrap items-start gap-x-2 gap-y-1"><time className="text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /><AssistantReplySources cards={message.structuredCards ?? []} /></div></article>;
               })}
               <AssistantWorkingIndicator active={assistantWorking.active} label={visibleTurn?.loadingReply ? 'Loading saved reply…' : assistantWorking.label} startedAt={visibleTurn?.startedAt} />
               {visibleTurnNotice ? <p role="status" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{visibleTurnNotice}<TurnElapsed timing={turnNotice?.timing} /></p> : null}

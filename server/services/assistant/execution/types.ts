@@ -246,6 +246,7 @@ export interface ExecutionCommandResult {
   /** Bounded post-execution presentation data. This never feeds another command. */
   details?: {
     purchaseOrder?: {action:string; number:string; href:string};
+    material?: { id: string; name: string; sku?: string | null; created: boolean };
     purchasing?: { outcome: "associated" | "created" | "duplicate"; purchaseOrderId: string; poNumber: string; documentId: string };
     quote?: { id: string; displayNumber: string; totalCents: number; sourceLink: string };
     order?: { id: string; displayNumber: string; sourceLink: string };

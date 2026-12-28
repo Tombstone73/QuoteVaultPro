@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { and, eq, gt, sql } from 'drizzle-orm';
 import { aiConfirmations, aiExecutionPlans, aiMessages, aiMessageAttachments, organizationAiSettings } from '@shared/schema';
 import { hasCurrentStaffMembership } from '../../../operations/currentStaffMembership';
-import type { AssistantContextEnvelope } from '@shared/assistantContracts';
+import { assistantMaterialReceiptSchema, type AssistantContextEnvelope } from '@shared/assistantContracts';
 import { db } from '../../../db';
 import type { StaffOperationActor, StaffOperationRegistry } from '../../../operations';
 import { DrizzleAssistantExecutionRepository } from '../../../storage/assistantExecution.repo';
@@ -61,7 +61,7 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
     };
     const presentation = {title: review.operation, summary: review.snapshot.preview.summary,
       nativeReview: {operation: review.operation, input: review.snapshot.input, details: review.snapshot.preview.details, revision: review.snapshot.revision, ...(review.snapshot.humanChallenge && {humanChallenge:review.snapshot.humanChallenge})}, sideEffects: review.snapshot.effects, affectedRecords: []};
-    // Never include a writer response in a plan, execution result, or audit.
+    // Persist only explicitly projected receipt fields, never a raw writer response.
     // Only the fresh invocation can hand a private delivery handle to HTTP.
     let deliveryHandle: unknown;
     const command: ExecutionCommandDefinition = {
@@ -75,14 +75,20 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
         }}, review.snapshot.input, tx, {humanChallenge:confirmation?.humanChallenge});
         if (isStaffLinkDelivery(writerResult) || isBrowserDelivery(writerResult) || hasOwnerInvite(writerResult)) deliveryHandle = writerResult;
         const purchaseOrder = purchaseOrderCompletion(review.operation, writerResult, review.snapshot.preview.details.lines);
+        const material = review.operation === 'materials.create' && writerResult && typeof writerResult === 'object'
+          && 'data' in writerResult && 'created' in writerResult && writerResult.data && typeof writerResult.data === 'object'
+          ? assistantMaterialReceiptSchema.safeParse({ ...writerResult.data, created: writerResult.created }).data
+          : undefined;
         const productConfigurationChanged = review.operation === 'products.edit_live_configuration' ||
           (review.operation === 'products.edit_draft_configuration' && Array.isArray(review.snapshot.preview.details.pricingChecks));
         const summary = purchaseOrder ? `${purchaseOrder.action} ${purchaseOrder.number}` :
+          material ? `${material.created ? 'Created material' : 'Returned existing material'} ${material.name}.` :
           productConfigurationChanged ? (review.operation === 'products.edit_live_configuration' ? 'Published' : 'Draft saved') :
           staffBatchSummary(writerResult)??`Completed ${review.operation}.`;
         const partial = isPartialBatch(writerResult);
         return {status: partial ? 'partially_failed' : 'succeeded', summary,
-          ...(purchaseOrder && {details:{purchaseOrder}}), ...(productConfigurationChanged && {details:{productConfigurationChanged}}),
+          ...(purchaseOrder && {details:{purchaseOrder}}), ...(material && {details:{material}}),
+          ...(productConfigurationChanged && {details:{productConfigurationChanged}}),
           steps: [{commandName: review.operation, commandVersion: review.snapshot.version, status: partial ? 'failed' : 'succeeded', summary}]};
       },
     };
