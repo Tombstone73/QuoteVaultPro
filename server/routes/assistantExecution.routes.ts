@@ -28,6 +28,8 @@ import {
 import { getRequestOrganizationId } from "../tenantContext";
 import { requireAssistantEnabled } from "./assistantEnablement";
 import { OrganizationAssistantCapabilityResolver } from "../services/assistant/assistantCapabilities";
+import { AssistantService, AssistantServiceError } from "../services/assistant/assistantService";
+import { canContinueExecution } from "../services/assistant/executionContinuation";
 import { DrizzleAssistantExecutionRepository } from "../storage/assistantExecution.repo";
 import { DrizzleAssistantRepository } from "../storage/assistant.repo";
 import { ExecutionPlanError, ExecutionPlanningService } from "../services/assistant/execution";
@@ -196,6 +198,9 @@ async function readReadinessResults(actor: ExecutionActorScope, planIds: string[
 }
 
 function safeError(res: Response, error: unknown) {
+  if (error instanceof AssistantServiceError) {
+    return res.status(error.statusCode).json({error:{code:error.code, message:error.message, retryable:error.statusCode === 503 || error.code === "ASSISTANT_TURN_BUSY"}});
+  }
   if (error instanceof CanonicalQuoteOperationError && error.code === 'QUOTE_STALE') {
     return res.status(409).json({error: {code: 'plan_stale', message: 'The quote changed. Request a fresh review.', retryable: false}});
   }
@@ -223,6 +228,8 @@ export interface AssistantExecutionRouteDependencies {
   service?: ExecutionPlanningService;
   compositeService?: CompositeExecutionPlanningService;
   conversationRepository?: Pick<DrizzleAssistantRepository, "getConversation">;
+  continuationService?: Pick<AssistantService, "continueExecution">;
+  readContinuationReceipt?: DrizzleAssistantExecutionRepository["readCompletedExecution"];
 }
 
 function compositePlanDto(plan: any) {
@@ -338,7 +345,8 @@ const supersedeBy = new Map<string, string>([
 function reviewedProposal(registry: ReturnType<typeof createProductionAssistantCommandRegistry>, conversation: Awaited<ReturnType<DrizzleAssistantRepository["getConversation"]>>, conversationId: string, turnId: string) {
   const messages = conversation?.messages.filter(message => message.turnId === turnId) ?? [];
   const replies = messages.filter(message => message.role === "assistant");
-  if (replies.length !== 1 || messages.filter(message => message.role === "user").length !== 1) throw freshProposal();
+  if (replies.length !== 1 || messages.length !== 2 || !messages.some(message =>
+    message.role === "user" || (message.role === "system" && replies[0].cleanEvidence?.continuation))) throw freshProposal();
   const cards = Array.isArray(replies[0].structuredCards) ? replies[0].structuredCards.filter((card): card is {kind: string; plan?: unknown} =>
     typeof card === "object" && card !== null && "kind" in card && (card.kind === "action_proposal" || card.kind === "action_plan")) : [];
   if (cards.length !== 1 || cards[0].kind !== "action_proposal") throw freshProposal();
@@ -386,6 +394,10 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
   const service = dependencies.service ?? production.service;
   const compositeService = dependencies.compositeService ?? createQuoteInternalNoteCompositeExecutionService();
   const conversationRepository = dependencies.conversationRepository ?? new DrizzleAssistantRepository();
+  const continuation = dependencies.continuationService ?? new AssistantService(new DrizzleAssistantRepository(),
+    new OrganizationAssistantCapabilityResolver(), undefined, undefined, native);
+  const receipts = new DrizzleAssistantExecutionRepository();
+  const readReceipt = dependencies.readContinuationReceipt ?? receipts.readCompletedExecution.bind(receipts);
   const guarded = [middleware.isAuthenticated, middleware.tenantContext, requireAssistantEnabled(dependencies.enablement)];
 
   app.post("/api/assistant/conversations/:conversationId/plans", ...guarded, async (req, res) => {
@@ -402,6 +414,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
         conversationId: req.params.conversationId,
       });
       const conversationId = req.params.conversationId;
+      if (conversation?.messages.at(-1)?.turnId !== input.turnId) throw freshProposal();
       const proposal = reviewedProposal(production.metadataRegistry, conversation, conversationId, input.turnId);
       if (proposal.native) {
         const prepared = await runNativeReview(native, {...staffActorFromRequest(req),previewReads:bindPreviewReads(req)}, conversationId, input.turnId, proposal.native, input.context);
@@ -528,6 +541,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
         try {
           if (!plan.turnId) throw freshProposal();
           const owner = conversation ?? await conversationRepository.getConversation({ organizationId: actor.organizationId, userId: actor.userId, conversationId: plan.conversationId });
+          if (owner?.messages.at(-1)?.turnId !== plan.turnId) throw freshProposal();
           verifyPlan(plan, reviewedProposal(production.metadataRegistry, owner, plan.conversationId, plan.turnId), plan.conversationId, plan.turnId);
         } catch (error) {
           if (!(error instanceof ExecutionPlanError) || error.code !== "PLAN_EXPIRED") throw error;
@@ -562,17 +576,50 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
     if (!current) throw new ExecutionPlanError("PLAN_NOT_FOUND", "Plan not found.");
     return (await restoredDtos(actor, [current]))[0];
   }
+  function listAuthorizedPlans(req: Request, actor: ExecutionActorScope, conversationId: string) {
+    return service.listConversationPlans(actor, conversationId, async plan => {
+      if (!isNativeHistory(plan)) return false;
+      try { await authorizeNativeView(req, plan); return true; } catch { return false; }
+    });
+  }
   app.get("/api/assistant/conversations/:conversationId/plans", ...guarded, async (req, res) => {
     try {
       const actor = scope(req);
       const conversation = await conversationRepository.getConversation({ organizationId: actor.organizationId, userId: actor.userId, conversationId: req.params.conversationId });
       if (!conversation) throw new ExecutionPlanError("PLAN_NOT_FOUND", "Conversation plans are not available.");
-      const plans = await service.listConversationPlans(actor, req.params.conversationId, async plan => {
-        if (!isNativeHistory(plan)) return false;
-        try { await authorizeNativeView(req, plan); return true; } catch { return false; }
-      });
-      return res.json({ success: true, data: await restoredDtos(actor, plans.filter(plan => isNativeHistory(plan) || hasReadinessOutcome(plan) || isExecutingIntake(plan) || plan.commandName === quoteDraftCreateCommandName || plan.commandName === quoteDraftUpdateCommandName), conversation) });
+      const plans = await listAuthorizedPlans(req, actor, req.params.conversationId);
+      const newest = conversation.messages?.at(-1);
+      const pending = conversation.status === "active" && conversation.operatorMode === "model_driven_v1" && newest?.role === "assistant"
+        ? plans.find(plan => plan.turnId === newest.turnId && canContinueExecution(plan)) : undefined;
+      const pendingReceipt = pending && await readReceipt(pending);
+      const data = await restoredDtos(actor, plans.filter(plan => canContinueExecution(plan) || isNativeHistory(plan) || hasReadinessOutcome(plan) || isExecutingIntake(plan) || plan.commandName === quoteDraftCreateCommandName || plan.commandName === quoteDraftUpdateCommandName), conversation);
+      return res.set("Cache-Control", "private, no-store").json({ success: true, data, continuationPlanId: pendingReceipt ? pending!.id : null });
     } catch (error) { return safeError(res, error); }
+  });
+  app.post("/api/assistant/plans/:planId/continuation", ...guarded, async (req, res) => {
+    const controller = new AbortController();
+    const onClose = () => { if (!res.writableEnded) controller.abort(); };
+    res.on("close", onClose);
+    try {
+      z.object({}).strict().parse(req.body ?? {});
+      const actor = scope(req);
+      const plan = await service.getPlan(actor, req.params.planId);
+      const notAvailable = () => new ExecutionPlanError("PLAN_NOT_FOUND", "Plan not found.");
+      if (!canContinueExecution(plan)) throw notAvailable();
+      const authorized = await listAuthorizedPlans(req, actor, plan.conversationId);
+      const current = authorized.find(candidate => candidate.id === plan.id);
+      if (!current) throw notAvailable();
+      const receipt = await readReceipt(current);
+      if (!receipt) throw notAvailable();
+      const staff = staffActorFromRequest(req);
+      const turnId = await continuation.continueExecution({
+        ...staff, email: staff.email ?? null, ipAddress: staff.ipAddress ?? null, userAgent: staff.userAgent ?? null,
+        previewReads: bindPreviewReads(req),
+      }, current, receipt, controller.signal, authorized);
+      return res.set("Cache-Control", "private, no-store").json({ success: true, data: { turnId } });
+    } catch (error) {
+      if (!controller.signal.aborted) return safeError(res, error);
+    } finally { res.off("close", onClose); }
   });
   app.get("/api/assistant/plans/:planId", ...guarded, async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
@@ -596,6 +643,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
       const plan = await service.getPlan(actor, req.params.planId);
       if (!plan.turnId) throw freshProposal();
       const conversation = await conversationRepository.getConversation({ organizationId: actor.organizationId, userId: actor.userId, conversationId: plan.conversationId });
+       if (!canContinueExecution(plan) && conversation?.messages.at(-1)?.turnId !== plan.turnId) throw freshProposal();
        const proposal = reviewedProposal(production.metadataRegistry, conversation, plan.conversationId, plan.turnId);
        verifyPlan(plan, proposal, plan.conversationId, plan.turnId);
        if (proposal.native) {

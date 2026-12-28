@@ -14,6 +14,8 @@ const mockMutation = () => ({ mutateAsync: jest.fn(async () => undefined), isPen
 let mockHistoryFailure: number | "offline" | null = null;
 const mockRefetchHistory = jest.fn(async () => undefined);
 const mockConfirmPlan = jest.fn(async () => undefined);
+const mockContinue = jest.fn();
+let mockPendingContinuation: string | null = null;
 const mockCreateChat = jest.fn(async () => ({ id: "conversation_1" }));
 jest.mock("@/lib/apiConfig", () => ({ apiUrl: (path: string) => path, resolveCanonicalApiRequestUrl: (path: string) => path }));
 let mockPathname = "/products";
@@ -31,7 +33,8 @@ jest.mock("@/hooks/useAssistantApi", () => ({
     error: typeof mockHistoryFailure === "number" ? new ApiRequestError("private server detail", mockHistoryFailure, null, null) : null,
     refetch: mockRefetchHistory,
   },
-  useAssistantConversationPlans: () => ({ data: [], isLoading: false }),
+  useAssistantConversationPlans: () => ({ data: { plans: [], continuationPlanId: mockPendingContinuation }, isLoading: false }),
+  useContinueAssistantExecution: () => ({ mutate: mockContinue, isPending: false }),
   useCreateAssistantConversation: () => ({ ...mockMutation(), mutateAsync: mockCreateChat }),
   useUpdateAssistantConversation: mockMutation,
   useArchiveAssistantConversations: mockMutation,
@@ -164,6 +167,28 @@ test("New chat uses only ordinary creation and denied history is never displayed
     expect(container.textContent).not.toContain("sensitive cached answer");
   } finally {
     mockHistoryFailure = null;
+    await act(async () => root.unmount());
+    client.clear();
+  }
+});
+
+test("opening an unfinished conversation continues its saved execution once without confirming again", async () => {
+  mockPendingContinuation = "completed-plan";
+  mockContinue.mockClear();
+  mockConfirmPlan.mockClear();
+  let workspace!: ReturnType<typeof useAssistantWorkspace>;
+  function Harness() { workspace = useAssistantWorkspace(); return <AssistantOverlay />; }
+  const host = document.createElement("div"), root = createRoot(host), client = new QueryClient();
+  const render = () => root.render(<QueryClientProvider client={client}><AssistantWorkspaceProvider><Harness /></AssistantWorkspaceProvider></QueryClientProvider>);
+  try {
+    await act(async () => render());
+    await act(async () => { workspace.setPresentation("floating"); workspace.setActiveConversationId("conversation_1"); });
+    await act(async () => render());
+    expect(mockContinue).toHaveBeenCalledTimes(1);
+    expect(mockContinue).toHaveBeenCalledWith({planId:"completed-plan",conversationId:"conversation_1"});
+    expect(mockConfirmPlan).not.toHaveBeenCalled();
+  } finally {
+    mockPendingContinuation = null;
     await act(async () => root.unmount());
     client.clear();
   }

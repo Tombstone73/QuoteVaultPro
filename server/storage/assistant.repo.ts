@@ -184,13 +184,20 @@ export class DrizzleAssistantRepository implements AssistantRepository {
     if (!row) return null;
     const messages = await db.select().from(aiMessages).where(and(eq(aiMessages.orgId, input.organizationId),
       eq(aiMessages.conversationId, input.conversationId), eq(aiMessages.turnId, row.turn.id)));
-    const userMessage = messages.find(message => message.role === "user");
+    const userMessage = messages.find(message => message.role === "user" || message.role === "system");
     const assistantMessage = messages.find(message => message.role === "assistant");
     const conversation = await this.getConversation(input);
     if (!userMessage || !assistantMessage || !conversation) return null;
     return { turnId: row.turn.id, correlationId: row.turn.correlationId,
       status: row.turn.status === "failed" ? "failed" : "responded", conversation,
       userMessage: conversation.messages.find(message => message.id === userMessage.id) ?? toMessage(userMessage), assistantMessage: toMessage(assistantMessage) };
+  }
+
+  async getContinuationContext(input: AssistantScope & { conversationId: string; turnId: string }) {
+    const [snapshot] = await db.select({ context: aiContextSnapshots.sanitizedContext }).from(aiContextSnapshots)
+      .where(and(eq(aiContextSnapshots.orgId, input.organizationId), eq(aiContextSnapshots.userId, input.userId),
+        eq(aiContextSnapshots.conversationId, input.conversationId), eq(aiContextSnapshots.turnId, input.turnId))).limit(1);
+    return snapshot?.context;
   }
 
   async recordTurnPersistenceFailure(input: AssistantScope & { conversationId: string; correlationId: string;
@@ -309,6 +316,7 @@ export class DrizzleAssistantRepository implements AssistantRepository {
     conversationId: string;
     actor: { userId: string; email: string | null; ipAddress: string | null; userAgent: string | null };
     message: string;
+    continuation?: boolean;
     attachmentIds?: string[];
     context: AssistantContextEnvelope;
     clientRequestId?: string;
@@ -397,7 +405,7 @@ export class DrizzleAssistantRepository implements AssistantRepository {
           conversationId: conversation.id,
           turnId: turn.id,
           actorUserId: input.actor.userId,
-          role: "user",
+          role: input.continuation ? "system" : "user",
           sequence: nextSequence,
           content: input.message,
           correlationId: input.correlationId,

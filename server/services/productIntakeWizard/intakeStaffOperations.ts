@@ -10,7 +10,7 @@ import { productIntakeSessions, productIntakeQuestions, productIntakeAnswers, pr
 import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
 import { createDbProductIntakeDraftCreator, prepareIntakeDraft } from './productIntakeDraftService';
 import { createDbProductIntakeDraftReviewService } from './productIntakeDraftReviewService';
-import { createDbProductIntakeSessionStore, generateProductIntakeQuestions, resolveProductIntakeAnswersForPersistence } from './productIntakeSessionService';
+import { createDbProductIntakeSessionStore, generateProductIntakeQuestions, resolveProductIntakeAnswersForPersistence, ProductIntakeSessionError } from './productIntakeSessionService';
 import { generateProductIntakeBrief, type ProductIntakeBriefInput } from './productIntakeBriefService';
 import { catalogMigrationLabAnalyzerRequestSchema } from '@shared/catalogMigrationLabSchemas';
 
@@ -45,6 +45,13 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
   const registry = staffOperationsFor(app);
   const store = (tx?: StaffOperationTransaction) => dependencies.productIntakeSessionStore ?? createDbProductIntakeSessionStore(tx ?? db);
   const review = (tx?: StaffOperationTransaction) => dependencies.productIntakeDraftReviewService ?? createDbProductIntakeDraftReviewService(tx ?? db);
+  const draftReview = async (actor: StaffOperationActor, sessionId: string, tx?: StaffOperationTransaction) => {
+    try { return await review(tx).getDraftReview(target(actor, sessionId)); }
+    catch (error) {
+      if (error instanceof ProductIntakeSessionError) throw new StaffOperationError(error.statusCode, error.message, error.errorCode);
+      throw error;
+    }
+  };
   async function cleanup(actor:StaffOperationActor, filter:z.infer<typeof intakeCleanupFilter>, tx?:StaffOperationTransaction) {
     const database=tx ?? db;
     const sessions=await database.select({id:productIntakeSessions.id,status:productIntakeSessions.status,updatedAt:productIntakeSessions.updatedAt,productId:productIntakeSessions.createdProductId}).from(productIntakeSessions).where(and(eq(productIntakeSessions.organizationId,actor.organizationId),filter.mode==='selected' ? inArray(productIntakeSessions.id,filter.sessionIds) : filter.mode==='abandoned' ? eq(productIntakeSessions.status,'abandoned') : sql`${productIntakeSessions.aiBriefJson}->>'source' = 'rule_based_fallback'`)).orderBy(productIntakeSessions.id);
@@ -103,12 +110,21 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
       return {revision:revision(prepared), summary:`Create inactive ${prepared.productName} and PBV2 draft`,details:{product, configuration:{...prepared.treeJson,meta}, quality:prepared.draftQuality}};
     }, execute:(actor,{sessionId},tx) => (dependencies.productIntakeDraftCreator ?? createDbProductIntakeDraftCreator(tx)).createDraftFromSession(target(actor,sessionId)),
   }));
-  registry.register(defineStaffRead({...policy, id:'product_intake.draft_review',description:'Inspect the draft product, PBV2 groups, option values, pricing and publish readiness.',transports:[{method:'GET',path:`${basePath}/sessions/:id/draft-review`}],input:session,read:(actor,{sessionId}) => review().getDraftReview(target(actor,sessionId))}));
+  registry.register(defineStaffRead({...policy, id:'product_intake.draft_review',description:'Inspect the created draft product and PBV2 version. Use product_intake.inspect for sessions without a draft.',transports:[{method:'GET',path:`${basePath}/sessions/:id/draft-review`}],input:session,
+    read:(actor,{sessionId}) => draftReview(actor,sessionId),
+    sourceLinks:(data,{sessionId}) => {
+      const {product,pbv2Tree} = data as Awaited<ReturnType<typeof draftReview>>;
+      return [
+        {label:'Review Product Intake draft',href:`/admin/product-intake/sessions/${encodeURIComponent(sessionId)}/review`,entityId:sessionId},
+        {label:'Open editable product draft',href:`/products/${encodeURIComponent(product.id)}/edit?draftTreeVersionId=${encodeURIComponent(pbv2Tree.id)}`,entityId:product.id},
+      ];
+    },
+  }));
   registry.register(defineStaffRead({...policy,id:'product_intake.draft_link',description:'Find the intake session linked to a product.',transports:[{method:'GET',path:`${basePath}/products/:productId/draft-link`}],input:z.object({productId:z.string().min(1)}).strict(),read:(actor,{productId})=>review().getDraftLinkForProduct({organizationId:actor.organizationId,productId})}));
   registry.register(defineStaffProtected({...policy,id:'product_intake.abandon',description:'Abandon an intake session.',transports:[{method:'POST',path:`${basePath}/sessions/:id/abandon`}],version:'1',input:session,effects:['Mark the selected intake session abandoned'],preview:async(actor,{sessionId},tx)=>{const before=await detail(actor,sessionId,tx);return {revision:revision(before),summary:'Abandon intake session',details:{sessionId,before:before.session.status,after:'abandoned'}};},execute:(actor,{sessionId},tx)=>store(tx).abandonSession(target(actor,sessionId))}));
   registry.register(defineStaffProtected({...policy, id:'product_intake.activate',description:'Activate an inactive intake product after its PBV2 tree was published.',transports:[{method:'POST',path:`${basePath}/sessions/:id/activate-product`}],input:session,version:'1',effects:['Activate the published intake product and record audit'],
     preview:async (actor,{sessionId},tx) => {
-      const current = await review(tx).getDraftReview(target(actor,sessionId));
+      const current = await draftReview(actor,sessionId,tx);
       const blocker = current.publishReadiness.findings.find(f => f.severity === 'ERROR');
       if (blocker || current.intake.status !== 'draft_created' || current.product.isActive || current.pbv2Tree.status !== 'ACTIVE' || !current.publishReadiness.activeTreeAssigned) throw new StaffOperationError(409,blocker?.message ?? 'An inactive product with a published tree is required');
       return {revision:revision(current),summary:`Activate ${current.product.name}`,details:{productId:current.product.id,activeTree:current.pbv2Tree.id,readiness:current.publishReadiness}};
@@ -116,7 +132,7 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
   }));
   registry.register(defineStaffProtected({...policy, id:'product_intake.draft_pricing',description:'Edit inactive draft PBV2 base pricing (integer cents).',transports:[{method:'PATCH',path:`${basePath}/sessions/:id/draft-pricing`}],input:session.extend({base:productIntakeDraftPricingPatchRequestSchema.shape.base.strict().refine(v => Object.keys(v).length > 0)}).strict(),version:'1',effects:['Update PBV2 draft base pricing and record audit'],
     preview:async (actor,{sessionId,base},tx) => {
-      const current = await review(tx).getDraftReview(target(actor,sessionId));
+      const current = await draftReview(actor,sessionId,tx);
       if (!current.publishReadiness.productInactive || !current.publishReadiness.pbv2TreeDraft) throw new StaffOperationError(409,'Inactive draft required');
       return {revision:revision(current),summary:`Edit draft pricing for ${current.product.name}`, details:{sessionId, before:current.pbv2Tree.basePricing, after:{...current.pbv2Tree.basePricing,...base}}};
     }, execute:(actor,{sessionId,base},tx) => review(tx).updateDraftPricing({...target(actor,sessionId),base}),

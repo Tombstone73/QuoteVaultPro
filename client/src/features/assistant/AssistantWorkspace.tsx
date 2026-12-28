@@ -4,7 +4,7 @@ import { Bot, Expand, Maximize2, Minus, PanelBottom, PanelLeft, PanelRight, Refr
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import { useArchiveAssistantConversations, useAssistantConversation, useAssistantConversationPlans, useAssistantConversations, useCancelAssistantPlan, useConfirmAssistantQuoteInternalNote, useCreateAssistantConversation, useCreateAssistantExecutionPlan, useUpdateAssistantConversation } from "@/hooks/useAssistantApi";
+import { useArchiveAssistantConversations, useAssistantConversation, useAssistantConversationPlans, useAssistantConversations, useCancelAssistantPlan, useConfirmAssistantQuoteInternalNote, useContinueAssistantExecution, useCreateAssistantConversation, useCreateAssistantExecutionPlan, useUpdateAssistantConversation } from "@/hooks/useAssistantApi";
 import { useAssistantWorkspace } from "./AssistantWorkspaceProvider";
 import { useConversationSelection } from "./useConversationSelection";
 import type { AssistantPresentation } from "./types";
@@ -868,6 +868,15 @@ function ConversationContent() {
   const archiveConversations = useArchiveAssistantConversations();
   const detail = useAssistantConversation(activeConversationId, enabled);
   const persistedPlans = useAssistantConversationPlans(activeConversationId, enabled);
+  const { mutate: continueExecution, isPending: continuing, error: continuationError, variables: continuationRequest } = useContinueAssistantExecution();
+  const attemptedContinuations = React.useRef(new Set<string>());
+  const pendingContinuation = persistedPlans.data?.continuationPlanId;
+  React.useEffect(() => {
+    if (!enabled || !activeConversationId || !pendingContinuation || activeTurn || continuing || attemptedContinuations.current.has(pendingContinuation)) return;
+    attemptedContinuations.current.add(pendingContinuation);
+    continueExecution({ planId: pendingContinuation, conversationId: activeConversationId });
+  }, [activeConversationId, activeTurn, continueExecution, continuing, enabled, pendingContinuation]);
+  const visibleContinuation = continuing && continuationRequest?.conversationId === activeConversationId;
   const cancelPlan = useCancelAssistantPlan();
   const [privateLink, setPrivateLink] = React.useState<{ conversationId: string; url: string } | null>(null);
   React.useEffect(() => { setPrivateLink(null); }, [activeConversationId, enabled]);
@@ -877,13 +886,16 @@ function ConversationContent() {
   const createExecutionPlan = useCreateAssistantExecutionPlan();
   const restoredExecutionPlans = React.useMemo(() => {
     const restored: typeof executionPlans = {};
-    for (const plan of persistedPlans.data ?? []) {
+    for (const plan of persistedPlans.data?.plans ?? []) {
       if (plan.turnId && !restored[plan.turnId]) restored[plan.turnId] = { turnId: plan.turnId, plan, confirmationToken: null };
     }
     for (const [turnId, entry] of Object.entries(executionPlans)) {
-      const current = restored[turnId]?.plan as { id?: unknown; status?: unknown } | undefined;
-      const local = entry.plan as { id?: unknown; status?: unknown } | undefined;
-      if (current?.id === local?.id && (["succeeded", "partially_failed", "failed", "cancelled", "expired", "invalidated"].includes(String(current?.status)) || (current?.status === "executing" && local?.status === "awaiting_confirmation"))) continue;
+      const current = restored[turnId]?.plan as { id?: unknown; status?: unknown; executionResult?: unknown } | undefined;
+      const local = entry.plan as { id?: unknown; status?: unknown; executionResult?: unknown } | undefined;
+      if (current?.id === local?.id && (["succeeded", "partially_failed", "failed", "cancelled", "expired", "invalidated"].includes(String(current?.status)) || (current?.status === "executing" && local?.status === "awaiting_confirmation"))) {
+        if (!current?.executionResult && local?.executionResult) restored[turnId] = { ...restored[turnId], plan: { ...current, executionResult: local.executionResult } };
+        continue;
+      }
       restored[turnId] = entry;
     }
     return restored;
@@ -910,7 +922,7 @@ function ConversationContent() {
   const submitCurrentDraft = async () => {
     const message = draft;
     const attachmentIds = draftImages.filter(image => image.state === "ready" && image.attachment).map(image => image.attachment!.id);
-    if ((!message.trim() && !attachmentIds.length) || message.length > ASSISTANT_MESSAGE_MAX_CONTENT_CHARS || draftImages.some(image => image.state !== "ready") || activeTurn || !toolsEnabled) return;
+    if ((!message.trim() && !attachmentIds.length) || message.length > ASSISTANT_MESSAGE_MAX_CONTENT_CHARS || draftImages.some(image => image.state !== "ready") || activeTurn || visibleContinuation || confirmPlan.isPending || !toolsEnabled) return;
     await sendOrdinaryTurn(message, true, attachmentIds);
   };
   const inspectSelectedAttachment = (attachmentId:string, pending=false) => {
@@ -938,10 +950,18 @@ function ConversationContent() {
     await Promise.all([detail.refetch(),persistedPlans.refetch()]);
   };
   const confirmQuoteNotePlan = async (input: { planId: string; expectedPlanVersion: number; confirmationToken: string; context: AssistantContextEnvelope }) => {
-    const result = await confirmPlan.mutateAsync(input);
-    const data = result && typeof result === "object" ? result as { plan?: unknown; result?: unknown } : null;
-    if (data?.plan) updateExecutionPlan(input.planId, data.result ? { ...(data.plan as object), executionResult: data.result } : data.plan);
-    return result;
+    try {
+      const result = await confirmPlan.mutateAsync(input);
+      if (result?.plan) updateExecutionPlan(input.planId, result.result ? { ...(result.plan as object), executionResult: result.result } : result.plan);
+      if (result?.result && activeConversationId && !attemptedContinuations.current.has(input.planId)) {
+        attemptedContinuations.current.add(input.planId);
+        continueExecution({ planId: input.planId, conversationId: activeConversationId });
+      }
+      return result;
+    } finally {
+      // A lost confirmation response may still have committed an execution receipt.
+      void persistedPlans.refetch();
+    }
   };
 
   const retry = async (message: string) => {
@@ -1056,6 +1076,15 @@ function ConversationContent() {
                   onCancelPlan={(planId, expectedPlanVersion) => cancelPlan.mutateAsync({ planId, expectedPlanVersion })} onConfirmPlan={confirmQuoteNotePlan} onCreatePlan={createPlanFromProposal} onMatchMaterial={matchPurchaseMaterial} supersededProposalIds={supersededProposalIds} historical={index !== messages.length - 1} executionPlans={restoredExecutionPlans} cancellingPlanId={cancelPlan.isPending ? cancelPlan.variables.planId : undefined} confirmingPlanId={confirmPlan.isPending ? confirmPlan.variables.planId : undefined} diagnosticsEnabled={Boolean(capabilities?.diagnosticsEnabled)} correlationId={message.correlationId} onRetry={previousUserMessage ? () => void retry(previousUserMessage) : undefined} />{reviewFirst && content}<div className="mt-2 flex flex-wrap items-start gap-x-2 gap-y-1"><time className="text-[11px] text-muted-foreground">{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><TurnElapsed timing={turnTimings?.[`${activeConversationId}:${message.id}`]} /><AssistantReplySources cards={message.structuredCards ?? []} /></div></article>;
               })}
               <AssistantWorkingIndicator active={assistantWorking.active} label={visibleTurn?.loadingReply ? 'Loading saved reply…' : assistantWorking.label} startedAt={visibleTurn?.startedAt} />
+              {visibleContinuation && <p role="status" className="text-sm text-muted-foreground">Checking the result and continuing your request…</p>}
+              {continuationError && continuationRequest && continuationRequest.conversationId === activeConversationId && (
+                <div role="status" className="space-y-2 text-sm">
+                  <p>{actionErrorMessage(continuationError, "The assistant could not finish the follow-up. Review the saved action result before doing anything else.")}</p>
+                  {(continuationRequest.planId === pendingContinuation || persistedPlans.isError) && (
+                    <Button type="button" variant="outline" size="sm" onClick={() => continueExecution(continuationRequest)}>Retry follow-up</Button>
+                  )}
+                </div>
+              )}
               {visibleTurnNotice ? <p role="status" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{visibleTurnNotice}<TurnElapsed timing={turnNotice?.timing} /></p> : null}
             </div>
           </div>
@@ -1063,7 +1092,7 @@ function ConversationContent() {
         </div>
         <form className="relative max-h-[65%] shrink-0 overflow-y-auto overscroll-contain border-t bg-background/95 p-3 sm:px-4" onSubmit={(event) => void submit(event)} data-testid="assistant-composer">
           <label className="sr-only" htmlFor="assistant-message">Message the assistant</label>
-          <AssistantComposer value={draft} onChange={setDraft} onRequestSend={() => void submitCurrentDraft()} onInspectImage={id=>inspectSelectedAttachment(id,true)} onStop={() => stopTurn(activeTurn)} turnPending={Boolean(activeTurn && !activeTurn.loadingReply)} disabled={Boolean(activeTurn) || !toolsEnabled || createConversation.isPending} placeholder={toolsEnabled ? "Ask about this workspace" : "Business questions unavailable"} images={draftImages} onAddImages={createConversation.isPending ? undefined : addDraftImages} onRemoveImage={key => { void removeDraftImage(key); }} onRetryImage={key => { void retryDraftImage(key); }} />
+          <AssistantComposer value={draft} onChange={setDraft} onRequestSend={() => void submitCurrentDraft()} onInspectImage={id=>inspectSelectedAttachment(id,true)} onStop={() => stopTurn(activeTurn)} turnPending={Boolean(activeTurn && !activeTurn.loadingReply)} disabled={Boolean(activeTurn) || visibleContinuation || confirmPlan.isPending || !toolsEnabled || createConversation.isPending} placeholder={toolsEnabled ? "Ask about this workspace" : "Business questions unavailable"} images={draftImages} onAddImages={createConversation.isPending ? undefined : addDraftImages} onRemoveImage={key => { void removeDraftImage(key); }} onRetryImage={key => { void retryDraftImage(key); }} />
           <p className={cn("mt-2 text-xs leading-5 text-muted-foreground", composerHelper.compact && "truncate")} title={composerHelper.compact ? composerHelper.fullText : undefined} aria-label={composerHelper.compact ? composerHelper.fullText : undefined}>{composerHelper.text}</p>
         </form>
       </section>

@@ -34,7 +34,7 @@ export interface StaffOperationActor {
 }
 
 export class StaffOperationError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly code?: string) { super(message); }
 }
 export class StaffOperationUnavailable extends StaffOperationError {
   constructor() { super(404,'Staff operation unavailable'); }
