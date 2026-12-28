@@ -53,9 +53,17 @@ function selectPayable(rows: Awaited<ReturnType<typeof load>>, input: { staffSel
     throw new CustomerPaymentOperationError("CUSTOMER_MISMATCH", "All selected invoices must belong to the same customer. Select one customer's invoices and try again.");
   }
   const eligible = input.staffSelection ? rows.filter(row => !row.excludedReason) : rows;
-  if (input.staffSelection && eligible.some(row => isImportedHistoricalInvoice(row.invoice))
-    && new Set(eligible.map(row => row.invoice.currency || 'USD')).size > 1) {
-    throw new CustomerPaymentOperationError('PAYMENT_CURRENCY_MISMATCH', 'Select invoices in one currency for this customer payment.');
+  if (input.staffSelection && rows.some(row => isImportedHistoricalInvoice(row.invoice))) {
+    const excluded = rows.find(row => row.excludedReason);
+    if (excluded) {
+      const invoiceNumber = excluded.invoice.displayNumber || excluded.invoice.invoiceNumber;
+      throw new CustomerPaymentOperationError('PAYMENT_ALLOCATION_STALE',
+        `Remove invoice ${invoiceNumber} from the selection before taking payment. ${excluded.excludedReason}`,
+        409, { invoiceId: excluded.invoice.id, invoiceNumber });
+    }
+    if (new Set(eligible.map(row => row.invoice.currency || 'USD')).size > 1) {
+      throw new CustomerPaymentOperationError('PAYMENT_CURRENCY_MISMATCH', 'Select invoices in one currency for this customer payment.');
+    }
   }
   return { rows: eligible, selectedCount: rows.length, eligibleCount: eligible.length,
     excludedCount: rows.length - eligible.length,
@@ -136,7 +144,6 @@ export async function recordCustomerPayment(input: Input,runner:Pick<typeof db,'
     const selection = selectPayable(selected, { ...input, staffSelection });
     const rows = selection.rows;
     if (staffSelection && selected.some(row => isImportedHistoricalInvoice(row.invoice))) {
-      if (selection.excludedCount > 0) throw new CustomerPaymentOperationError('PAYMENT_ALLOCATION_STALE', 'An invoice is no longer payable. Review the selected invoices before recording payment.');
       const [customer] = await tx.select({ id: customers.id }).from(customers)
         .where(and(eq(customers.organizationId, input.organizationId), eq(customers.id, selected[0].owner.customerId))).limit(1);
       if (!customer) throw new CustomerPaymentOperationError('CUSTOMER_MISMATCH', 'Verify the imported receivable customer before recording payment.');

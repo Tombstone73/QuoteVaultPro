@@ -116,6 +116,11 @@ test('customer receivables reconcile with the header, filter before paging and s
   await settle(credit.id, 8000);
   await expect(recordCustomerPayment({ ...recordInput(selected), expectedCustomerId: buyer.id, requireExactSelection: true, expectedRemainingCents, expectedAllocations: plan.allocations }))
     .rejects.toMatchObject({ code: 'PAYMENT_ALLOCATION_STALE' });
+  const mixedWithPaidInvoice = [imported.id, credit.id];
+  await expect(previewCustomerPayment({ ...previewInput(mixedWithPaidInvoice), expectedCustomerId: buyer.id }))
+    .rejects.toMatchObject({ code: 'PAYMENT_ALLOCATION_STALE' });
+  await expect(recordCustomerPayment({ ...recordInput(mixedWithPaidInvoice), expectedCustomerId: buyer.id }))
+    .rejects.toMatchObject({ code: 'PAYMENT_ALLOCATION_STALE' });
   await expect(previewCustomerPayment({ ...previewInput([partial.id, (await nativeInvoice()).invoice.id]), expectedCustomerId: buyer.id }))
     .rejects.toMatchObject({ code: 'CUSTOMER_MISMATCH' });
   await expect(previewCustomerPayment({ ...reviewed, organizationId: randomUUID() })).rejects.toMatchObject({ code: 'INVOICE_NOT_FOUND' });
