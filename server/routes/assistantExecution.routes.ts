@@ -1,4 +1,3 @@
-import { purchaseOrderCompletionSchema } from '@shared/purchaseOrderCompletion';
 import type { Express, Request, RequestHandler, Response } from "express";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -21,6 +20,7 @@ import { runNativeReview } from '../services/assistant/execution/nativeOperation
 import {
   assistantCancelExecutionPlanRequestSchema,
   assistantConfirmationRequestSchema,
+  assistantCompletedExecutionReceiptSchema,
   assistantCreateExecutionPlanRequestSchema,
   assistantContextEnvelopeSchema,
   type AssistantExecutionPlan,
@@ -508,17 +508,29 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
   }
   const isExecutingIntake = (plan: ExecutionPlanRecord) => plan.commandName === productionIntakeCommandName && plan.status === "executing";
   async function restoredDtos(actor: ExecutionActorScope, plans: ExecutionPlanRecord[], conversation?: Awaited<ReturnType<DrizzleAssistantRepository["getConversation"]>>) {
-    const purchaseIds = plans.filter(plan => plan.commandName === nativeReviewAction && plan.status === 'succeeded'
-      && plan.preview.nativeReview?.operation.startsWith('purchase_orders.')).map(plan => plan.id);
-    const purchases = new Map<string, z.infer<typeof purchaseOrderCompletionSchema>>();
-    if (purchaseIds.length) {
+    const completedNativePlans = new Map(plans.filter(plan => plan.commandName === nativeReviewAction
+      && ['succeeded', 'failed', 'partially_failed'].includes(plan.status)).map(plan => [plan.id, plan]));
+    const nativeReceipts = new Map<string, z.infer<typeof assistantCompletedExecutionReceiptSchema>>();
+    if (completedNativePlans.size) {
+      // The plans have already passed current receipt authorization. Rehydrate only
+      // the display fields emitted by the native executor, never the reviewed inputs.
+      const displayReceipt = assistantCompletedExecutionReceiptSchema.extend({
+        steps: assistantCompletedExecutionReceiptSchema.shape.steps.element.strip().array().max(25),
+      }).strip();
       const rows = await db.select({id:aiIdempotencyRecords.planId,result:aiIdempotencyRecords.resultSummary})
         .from(aiIdempotencyRecords).where(and(eq(aiIdempotencyRecords.orgId,actor.organizationId),
           eq(aiIdempotencyRecords.actorUserId,actor.userId),eq(aiIdempotencyRecords.commandName,nativeReviewAction),
-          eq(aiIdempotencyRecords.status,'completed'),inArray(aiIdempotencyRecords.planId,purchaseIds)));
+          eq(aiIdempotencyRecords.status,'completed'),inArray(aiIdempotencyRecords.planId,Array.from(completedNativePlans.keys()))));
       for (const row of rows) {
-        const saved = z.object({status:z.literal('succeeded'),details:z.object({purchaseOrder:purchaseOrderCompletionSchema})}).safeParse(row.result);
-        if (row.id && saved.success) purchases.set(row.id,saved.data.details.purchaseOrder);
+        const plan = row.id ? completedNativePlans.get(row.id) : undefined;
+        const operation = plan?.preview.nativeReview?.operation;
+        const saved = displayReceipt.safeParse(row.result);
+        if (!plan || !operation || !saved.success || saved.data.status !== plan.status
+          || saved.data.steps.some(step => step.commandName !== operation)) continue;
+        const { details, ...receipt } = saved.data;
+        const material = operation === 'materials.create' ? details?.material : undefined;
+        const purchaseOrder = operation.startsWith('purchase_orders.') ? details?.purchaseOrder : undefined;
+        nativeReceipts.set(plan.id, { ...receipt, ...(material && {details:{material}}), ...(purchaseOrder && {details:{purchaseOrder}}) });
       }
     }
     const ids = plans.filter(hasReadinessOutcome).map(plan => plan.id);
@@ -534,9 +546,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
           return planDto({ ...plan, status: "expired", failureSummary: error.message });
         }
       }
-      const purchaseOrder = purchases.get(plan.id);
-      if (purchaseOrder) return {...planDto(plan), executionResult:{status:'succeeded' as const, summary:`${purchaseOrder.action} ${purchaseOrder.number}`,steps:[],details:{purchaseOrder}}};
-      const result = results?.get(plan.id);
+      const result = nativeReceipts.get(plan.id) ?? results?.get(plan.id);
       if (result) return { ...planDto(plan), executionResult: result };
       if (isExecutingIntake(plan) || (plan.commandName === productionIntakeCommandName && hasReadinessOutcome(plan))) {
         const args = productionOperationInputSchema.safeParse(plan.sanitizedArguments);
@@ -571,7 +581,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
         if (!isNativeHistory(plan)) return false;
         try { await authorizeNativeView(req, plan); return true; } catch { return false; }
       });
-      return res.json({ success: true, data: await restoredDtos(actor, plans.filter(plan => isNativeHistory(plan) || hasReadinessOutcome(plan) || isExecutingIntake(plan) || plan.commandName === quoteDraftCreateCommandName || plan.commandName === quoteDraftUpdateCommandName), conversation) });
+      return res.set('Cache-Control', 'private, no-store').json({ success: true, data: await restoredDtos(actor, plans.filter(plan => isNativeHistory(plan) || hasReadinessOutcome(plan) || isExecutingIntake(plan) || plan.commandName === quoteDraftCreateCommandName || plan.commandName === quoteDraftUpdateCommandName), conversation) });
     } catch (error) { return safeError(res, error); }
   });
   app.get("/api/assistant/plans/:planId", ...guarded, async (req, res) => {
@@ -580,7 +590,7 @@ export function registerAssistantExecutionRoutes(app: Express, middleware: { isA
     catch (error) { if (error instanceof ExecutionPlanError && error.code === "PLAN_NOT_FOUND") { try { return res.json({ success: true, data: compositePlanDto(await compositeService.getPlan(scope(req), req.params.planId)) }); } catch (compositeError) { return safeError(res, compositeError); } } return safeError(res, error); }
   });
   app.get("/api/assistant/plans/:planId/status", ...guarded, async (req, res) => {
-    try { return res.json({ success: true, data: await restoredPlan(req) }); }
+    try { return res.set('Cache-Control', 'private, no-store').json({ success: true, data: await restoredPlan(req) }); }
     catch (error) { return safeError(res, error); }
   });
   app.post("/api/assistant/plans/:planId/cancel", ...guarded, async (req, res) => {

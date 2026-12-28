@@ -256,8 +256,8 @@ export function useCreateAssistantExecutionPlan() {
       const response = await apiRequest("POST", `/api/assistant/conversations/${encodeURIComponent(conversationId)}/plans`, { turnId, context });
       return unwrap<AssistantCreatedExecutionPlan>(await response.json());
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: conversationsKey });
+    onSuccess: (_, { conversationId }) => {
+      void queryClient.invalidateQueries({ queryKey: [...conversationsKey, conversationId, "plans"], exact: true });
     },
   });
 }
@@ -307,7 +307,11 @@ export function useConfirmAssistantQuoteInternalNote(onPrivateLink?: (url: strin
       } else if (result && plan && typeof plan === "object" && "action" in plan && (plan.action === "fulfillment.adjust_physical_readiness" || plan.action === "production.complete_job" || plan.action === "production.intake_line_items")) {
         invalidateFulfillment(queryClient, context.entityType === "order" ? context.entityId ?? undefined : undefined);
       }
-      queryClient.invalidateQueries({ queryKey: conversationsKey });
+      // GO changes the plan, not the saved transcript. Refetching the transcript
+      // here unmounts the review and can restart a proposal's auto-prepare effect.
+      if (plan && typeof plan === "object" && "conversationId" in plan && typeof plan.conversationId === "string") {
+        void queryClient.invalidateQueries({ queryKey: [...conversationsKey, plan.conversationId, "plans"], exact: true });
+      }
     },
   });
 }

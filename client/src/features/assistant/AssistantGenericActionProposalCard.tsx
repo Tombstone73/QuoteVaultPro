@@ -80,13 +80,16 @@ export function toGenericActionProposal(card: unknown, supportingCards: unknown[
   return { turnId, command, humanAction: actionLabel(command), title: text(cardRecord.title) ?? actionLabel(command), summary: text(cardRecord.summary) ?? text(details?.summary), sourceLinks, affectedEntities: affected(details, sourceLinks), parameters: parameters(details, command), riskLevel: text(cardRecord.riskLevel) ?? text(proposal.riskLevel) ?? text(details?.riskLevel), warnings: Array.from(new Set([...strings(cardRecord.warnings), ...strings(details?.warnings)])) };
 }
 
-export function AssistantGenericActionProposalCard({ proposal, onCreatePlan, creating, error }: { proposal: GenericActionProposal; onCreatePlan: (turnId: string) => Promise<unknown> | void; creating?: boolean; error?: string | null }) {
+export function AssistantGenericActionProposalCard({ proposal, onCreatePlan, creating, error, canPrepare = true, autoPrepare = true }: {
+  proposal: GenericActionProposal; onCreatePlan: (turnId: string) => Promise<unknown> | void;
+  creating?: boolean; error?: string | null; canPrepare?: boolean; autoPrepare?: boolean;
+}) {
   const autoPrepareStarted = React.useRef(false);
   React.useEffect(() => {
-    if (autoPrepareStarted.current) return;
+    if (!canPrepare || !autoPrepare || autoPrepareStarted.current) return;
     autoPrepareStarted.current = true;
     void onCreatePlan(proposal.turnId);
-  }, [onCreatePlan, proposal.turnId]);
+  }, [onCreatePlan, proposal.turnId, canPrepare, autoPrepare]);
   return <section className="mt-2 rounded-md border border-primary/25 bg-background/80 p-3 text-xs" aria-label={`Action proposal: ${proposal.title}`}>
     <p className="font-semibold">{proposal.title}</p>
     {proposal.review && <NativeReviewDetails review={proposal.review}/>}
@@ -95,7 +98,10 @@ export function AssistantGenericActionProposalCard({ proposal, onCreatePlan, cre
     {proposal.parameters.length ? <dl className="mt-2 grid gap-1 sm:grid-cols-2">{proposal.parameters.map((parameter) => <div key={`${parameter.label}-${parameter.value}`}><dt className="inline font-medium">{parameter.label}: </dt><dd className="inline">{parameter.value}</dd></div>)}</dl> : null}
     {proposal.warnings.length ? <div className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 p-2"><p className="flex items-center gap-1 font-medium"><AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />Warnings</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{proposal.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul></div> : null}
     {error ? <p className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2" role="alert">Unable to prepare the server plan: {error}</p> : null}
-    <p className="mt-3 rounded bg-muted/60 p-2 text-muted-foreground">The server is preparing the protected plan. This card cannot execute the action; only the plan's GO control can do that.</p>
-    <div className="mt-2"><Button type="button" size="sm" disabled={!error || creating} onClick={() => void onCreatePlan(proposal.turnId)}>{error ? (creating ? "Preparing plan…" : "Retry plan preparation") : "Preparing plan…"}</Button></div>
+    {canPrepare ? <>
+      <p className="mt-3 rounded bg-muted/60 p-2 text-muted-foreground">Review the protected plan before selecting GO.</p>
+      <div className="mt-2"><Button type="button" size="sm" disabled={creating || (autoPrepare && !error)}
+        onClick={() => void onCreatePlan(proposal.turnId)}>{creating || (autoPrepare && !error) ? "Preparing plan…" : error ? "Retry plan preparation" : "Prepare plan"}</Button></div>
+    </> : <p className="mt-3 text-muted-foreground">Checking for a saved review…</p>}
   </section>;
 }

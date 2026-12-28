@@ -1401,6 +1401,21 @@ export const assistantExecutionStepResultSchema = z.object({
   startedAt: assistantIsoDateTimeSchema.nullable(),
   completedAt: assistantIsoDateTimeSchema.nullable(),
 }).strict();
+export const assistantMaterialReceiptSchema = z.object({
+  id: z.string().regex(/^[a-zA-Z0-9_-]{1,160}$/),
+  name: z.string().trim().min(1).max(255),
+  sku: z.string().trim().max(160).nullable().optional(),
+  created: z.boolean(),
+});
+export const assistantCompletedExecutionReceiptSchema = z.object({
+  status: z.enum(["succeeded", "partially_failed", "failed"]),
+  summary: z.string().max(1_000),
+  details: z.object({
+    purchaseOrder: purchaseOrderCompletionSchema.optional(),
+    material: assistantMaterialReceiptSchema.optional(),
+  }).optional(),
+  steps: z.array(z.object({ commandName: z.string().max(120), status: z.enum(assistantExecutionStepStatusValues), summary: z.string().max(1_000) }).strict()).max(25),
+}).strict();
 export const assistantExecutionPlanSchema = z.object({
   id: assistantSafeIdentifierSchema,
   conversationId: assistantSafeIdentifierSchema,
@@ -1420,11 +1435,7 @@ export const assistantExecutionPlanSchema = z.object({
   staleReason: z.string().trim().min(1).max(500).nullable(),
   failureSummary: z.string().trim().min(1).max(1_000).nullable(),
   steps: z.array(assistantExecutionStepResultSchema).max(20),
-  executionResult: z.discriminatedUnion("status", [z.object({
-    status: z.enum(["succeeded", "partially_failed", "failed"]), summary: z.string().max(1_000),
-    details: z.object({purchaseOrder:purchaseOrderCompletionSchema}).optional(),
-    steps: z.array(z.object({ commandName: z.string().max(120), status: z.enum(assistantExecutionStepStatusValues), summary: z.string().max(1_000) }).strict()).max(25),
-  }).strict(), z.object({
+  executionResult: z.discriminatedUnion("status", [assistantCompletedExecutionReceiptSchema, z.object({
     status: z.enum(["executing", "observed"]), summary: z.string().max(1_000),
     steps: z.array(z.object({ commandName: z.literal("production.intake_line_items"), status: z.enum(["succeeded", "failed", "skipped", "unknown"]), summary: z.string().max(1_000) }).strict()).max(25),
   }).strict()]).optional(),
