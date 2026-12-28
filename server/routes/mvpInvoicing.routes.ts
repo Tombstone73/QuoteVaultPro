@@ -31,6 +31,8 @@ import { invoiceListQueryValues, invoiceListQueryIds, invoiceListQueryBoolean, i
 import { READY_TO_FINALIZE_JOB_STATUSES, READY_TO_FINALIZE_SEND_STATUS } from '@shared/invoiceReadyToFinalize';
 import { analyticsDateWindow } from '../services/reporting/calendarWindow';
 import { getOrganizationTimezone } from '../services/orderDueDateService';
+import { organizationBusinessToday } from '../lib/orderDueDate';
+import { customerInvoiceFilters } from '@shared/customerInvoiceReceivables';
 import { buildInvoiceEmailSentAudit } from "../lib/invoiceEmailAudit";
 import { getInvoiceListReminderInfo, getInvoiceReminderPreviewForOrg, getInvoiceReminderSettingsForOrg, upsertInvoiceReminderSettingsForOrg } from "../invoiceReminderService";
 import { queueReminder, queueReminderRun } from '../operations/invoiceReminders';
@@ -1002,7 +1004,7 @@ export async function registerMvpInvoicingRoutes(
   // One customer payment allocated across selected invoice balances.
   // This route deliberately never delegates to the single-invoice payment route.
   // ------------------------------------------------------------
-  const customerPaymentSchema = z.object({ expectedCustomerId: z.string().min(1).optional(), invoiceIds: z.array(z.string().min(1)).min(1).max(100), amountCents: z.coerce.number().int().positive(), allocationMode: z.enum(customerPaymentAllocationModes), customAllocations: z.array(z.object({ invoiceId: z.string().min(1), amountCents: z.coerce.number().int().nonnegative() })).optional(), method: manualPaymentMethodSchema.optional(), appliedAt: z.string().optional(), notes: z.string().max(5000).optional(), reference: z.string().max(255).optional(), expectedRemainingCents: z.record(z.string(), z.coerce.number().int().nonnegative()).optional(), expectedAllocations: z.array(z.object({ invoiceId: z.string().min(1), amountCents: z.coerce.number().int().positive() })).min(1).max(100).optional() });
+  const customerPaymentSchema = z.object({ expectedCustomerId: z.string().min(1).optional(), invoiceIds: z.array(z.string().min(1)).min(1).max(100), amountCents: z.coerce.number().int().positive(), allocationMode: z.enum(customerPaymentAllocationModes), customAllocations: z.array(z.object({ invoiceId: z.string().min(1), amountCents: z.coerce.number().int().nonnegative() })).optional(), method: manualPaymentMethodSchema.optional(), appliedAt: z.string().optional(), notes: z.string().max(5000).optional(), reference: z.string().max(255).optional(), expectedRemainingCents: z.record(z.string(), z.coerce.number().int().nonnegative()).optional(), expectedAllocations: z.array(z.object({ invoiceId: z.string().min(1), amountCents: z.coerce.number().int().positive() })).min(1).max(100).optional(), requireExactSelection: z.boolean().optional(), expectedCurrency: z.string().max(8).optional() });
   const bulkPermissions = defineStaffRead({ id: 'invoices.bulkActionPermissions', description: 'Inspect the current staff member’s permissions for bulk invoice actions.',
     transports: [{method:'GET', path:'/api/invoices/bulk-action-permissions'}], input:z.object({}).strict(), available:()=>true,
     authorize:()=>{}, pureReadFields:{}, read:a=>invoiceBulkGrantsForActor(a.organizationId,a.userId,a.organizationRole) });
@@ -1012,7 +1014,7 @@ export async function registerMvpInvoicingRoutes(
     catch (error) { return res.status(error instanceof StaffOperationError ? error.status : 500).json({ success: false, error: 'Unable to resolve Invoice permissions.' }); }
   });
   app.post('/api/invoices/customer-payment/preview', isAuthenticated, tenantContext, requireInvoiceBulkAction('payment'), async (req: any, res) => {
-    try { const body = customerPaymentSchema.omit({ method: true, appliedAt: true, notes: true, reference: true, expectedRemainingCents: true, expectedAllocations: true }).parse(req.body || {}); return res.json({ success: true, data: await operations.read(previewInvoicePayment.id,staffActorFromRequest(req),body) }); }
+    try { const body = customerPaymentSchema.omit({ method: true, appliedAt: true, notes: true, reference: true, expectedRemainingCents: true, expectedAllocations: true, requireExactSelection: true, expectedCurrency: true }).parse(req.body || {}); return res.json({ success: true, data: await operations.read(previewInvoicePayment.id,staffActorFromRequest(req),body) }); }
     catch (error: any) { return res.status(error?.statusCode || error.status || (error?.name === 'ZodError' ? 400 : 500)).json({ error: error.message || 'Unable to preview customer payment.', code: error.code, blockedInvoice: error.blockedInvoice }); }
   });
   app.post('/api/invoices/customer-payment', isAuthenticated, tenantContext, requireInvoiceBulkAction('payment'), async (req: any, res) => {
@@ -1417,6 +1419,7 @@ export async function registerMvpInvoicingRoutes(
   const text = z.string().optional();
   const values = z.union([z.string(), z.array(z.string())]).optional();
   const listQuery = z.object({ status: values, customerId: text, customerIds: values, invoiceIds: z.array(z.string().min(1).max(128)).max(200).optional(), orderId: text, search: text,
+    customerInvoiceFilter: z.enum(customerInvoiceFilters).optional(),
     preset: z.literal('ready_to_finalize').optional(), postedFrom: z.string().date().optional(), postedThrough: z.string().date().optional(),
     sortBy: text, sortDir: text, includePaidHistorical: text, includeCanceled: text, includeSummary: text, pageSize: text, limit: text,
     page: text, offset: text, accountingApproval: values, customer: text, contact: text, jobName: text, purchaseOrderNumber: text,
@@ -1429,6 +1432,13 @@ export async function registerMvpInvoicingRoutes(
       const statusValues = invoiceListQueryValues(query.status, ['draft', 'finalized', 'sent', 'unpaid', 'partially_paid', 'credit', 'paid', 'paid_historical', 'overdue', 'billed', 'void'], 'status');
       const { customerId, orderId, search, sortBy, sortDir } = query;
       const customerIds = invoiceListQueryIds(query.customerIds);
+      if (query.customerInvoiceFilter && (!customerId?.trim() || customerIds?.length || query.excludeCustomerId || query.excludeCustomerIds)) {
+        throw new StaffOperationError(400, 'Choose one customer for the invoice receivables view.');
+      }
+      const timezone = query.customerInvoiceFilter ? await getOrganizationTimezone(organizationId) : null;
+      const customerInvoiceView = timezone && query.customerInvoiceFilter
+        ? { filter: query.customerInvoiceFilter, timezone, businessDate: organizationBusinessToday(new Date(), timezone) }
+        : undefined;
       const includePaidHistorical = invoiceListQueryBoolean(query.includePaidHistorical, 'includePaidHistorical');
       const includeCanceled = invoiceListQueryBoolean(query.includeCanceled, 'includeCanceled');
       const columnFilters = invoiceListColumnFilters(query.preset === 'ready_to_finalize'
@@ -1450,6 +1460,7 @@ export async function registerMvpInvoicingRoutes(
         status: statusValues?.length === 1 ? statusValues[0] : undefined,
         statuses: statusValues && statusValues.length > 1 ? statusValues : undefined,
         customerId,
+        customerInvoiceView,
         customerIds,
         invoiceIds: query.invoiceIds,
         issuedAtStart: query.postedFrom ? postedWindow?.start : undefined,
@@ -1523,6 +1534,7 @@ export async function registerMvpInvoicingRoutes(
         data: rows.map((row) => withNormalizedInvoiceDisplay(
           {
             ...row,
+            ...(invoicePage.customerReceivables ? { customerReceivable: invoicePage.customerReceivables.rows[row.id] } : {}),
             ...(sendStatuses.get(row.id) || {
               lastSentAt: null,
               lastSentVia: null,
@@ -1563,12 +1575,37 @@ export async function registerMvpInvoicingRoutes(
           totalPages: invoicePage.totalPages,
         },
         ...(permissions.includes('finance.read') ? { totalsByCurrency: invoicePage.totalsByCurrency } : {}),
+        ...(invoicePage.customerReceivables ? { customerReceivableTotals: invoicePage.customerReceivables.totals } : {}),
         // Dashboard facts are tenant-wide by design. They intentionally do
         // not fluctuate with the current search/filter/page result.
         ...(summary ? { summary } : {}),
       };
     },
   }));
+  const matchingPaymentInvoices = defineStaffRead({
+    id: 'invoices.customerPaymentSelection',
+    description: 'Read the exact payable invoice identifiers and balances in a single customer invoice filter.',
+    transports: [{ method: 'GET', path: '/api/invoices/customer-payment/matching' }],
+    input: z.object({ customerId: z.string().trim().min(1).max(128), filter: z.enum(customerInvoiceFilters), search: z.string().optional() }).strict(),
+    available: async actor => (await invoiceBulkGrantsForActor(actor.organizationId, actor.userId, actor.organizationRole)).payment,
+    authorize: () => {},
+    async read({ organizationId }, { customerId, filter, search }) {
+      const timezone = await getOrganizationTimezone(organizationId);
+      const result = await listInvoicesPageForOrganization({
+        organizationId, customerId, search, includeCanceled: true, includePaidHistorical: true,
+        customerInvoiceView: { filter, timezone, businessDate: organizationBusinessToday(new Date(), timezone), selectionOnly: true },
+      });
+      return result.customerReceivables?.selection ?? [];
+    },
+  });
+  operations.register(matchingPaymentInvoices);
+  app.get('/api/invoices/customer-payment/matching', isAuthenticated, tenantContext, requireInvoiceBulkAction('payment'), async (req: any, res) => {
+    try {
+      res.json({ data: await operations.read(matchingPaymentInvoices.id, staffActorFromRequest(req), req.query) });
+    } catch (error: any) {
+      res.status(error?.statusCode || error?.status || 500).json({ error: error.message || 'Unable to select matching invoices.' });
+    }
+  });
   app.get("/api/invoices", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!getRequestOrganizationId(req)) return res.status(500).json({ error: 'Missing organization context' });

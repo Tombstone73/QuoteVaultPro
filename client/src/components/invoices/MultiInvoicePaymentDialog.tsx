@@ -13,6 +13,7 @@ import { useActiveOrganizationRole } from '@/hooks/useActiveOrganizationRole';
 import { useToast } from '@/hooks/use-toast';
 import { parseTenderedAmountCents, reconcileCustomerPaymentEntry } from '@/lib/customerPaymentTender';
 import type { CustomerPaymentAllocation, CustomerPaymentAllocationMode } from '@shared/customerPaymentAllocation';
+import type { CustomerInvoicePaymentSelection } from '@shared/customerInvoiceReceivables';
 
 type Preview = {
   customerId: string; customerName?: string | null; selectedCount: number; eligibleCount: number; excludedCount: number;
@@ -25,11 +26,17 @@ type CardAvailability = {
   status: 'loading' | 'ready' | 'unavailable' | 'permission' | 'ineligible' | 'error';
   message: string;
 };
-const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 const invoiceLabel = (invoice: Preview['invoices'][number]) => invoice.invoiceDisplayNumber || String(invoice.invoiceNumber);
 const localPaymentDate = () => { const now = new Date(); return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 16); };
 
-export function MultiInvoicePaymentDialog({ open, onOpenChange, invoiceIds, onSuccess }: { open: boolean; onOpenChange(value: boolean): void; invoiceIds: string[]; onSuccess(): void }) {
+type ReviewedSelection = { customerId: string; entries: readonly CustomerInvoicePaymentSelection[] };
+
+export function MultiInvoicePaymentDialog({ open, onOpenChange, invoiceIds, onSuccess, reviewedSelection, onReviewSelection }: {
+  open: boolean; onOpenChange(value: boolean): void; invoiceIds: string[]; onSuccess(): void;
+  reviewedSelection?: ReviewedSelection; onReviewSelection?(): void;
+}) {
+  const currency = reviewedSelection?.entries[0]?.currency || 'USD';
+  const money = (cents: number) => `${currency === 'USD' ? '$' : `${currency} `}${(cents / 100).toFixed(2)}`;
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState('check');
   const [paymentDate, setPaymentDate] = useState(localPaymentDate);
@@ -46,13 +53,14 @@ export function MultiInvoicePaymentDialog({ open, onOpenChange, invoiceIds, onSu
   const [custom, setCustom] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
+  const [acceptedBalances, setAcceptedBalances] = useState<ReadonlyMap<string, CustomerInvoicePaymentSelection> | null>(null);
   const submitting = useRef(false);
   const request = useRef<{ signature: string; key: string } | null>(null);
   const { toast } = useToast();
   const mutation = useRecordCustomerInvoicePayment();
   const tenderedAmountCents = parseTenderedAmountCents(amount);
   const previewAmountCents = Math.max(1, tenderedAmountCents ?? 1);
-  const selectionKey = JSON.stringify(invoiceIds);
+  const selectionKey = JSON.stringify([reviewedSelection?.customerId, invoiceIds]);
   const previewKey = JSON.stringify([selectionKey, previewAmountCents, mode, refresh]);
   const preview = previewState?.key === previewKey ? previewState.data : null;
   const displayPreview = previewState?.selectionKey === selectionKey ? previewState.data : null;
@@ -61,9 +69,18 @@ export function MultiInvoicePaymentDialog({ open, onOpenChange, invoiceIds, onSu
     mode, customAmounts: custom, returnChange: returnChangeKey === changeKey }), [displayPreview, tenderedAmountCents, mode, custom, returnChangeKey, changeKey]);
   const validTenderedAmount = tenderedAmountCents != null && tenderedAmountCents > 0;
   const validPaymentDate = paymentDate !== '' && !Number.isNaN(new Date(paymentDate).getTime());
+  const reviewBalances = acceptedBalances ?? new Map(reviewedSelection?.entries.map(entry => [entry.invoiceId, entry]));
+  const eligibilityChanged = Boolean(reviewedSelection && displayPreview && (
+    displayPreview.customerId !== reviewedSelection.customerId || displayPreview.invoices.length !== invoiceIds.length
+    || displayPreview.invoices.some(invoice => !reviewBalances.has(invoice.invoiceId)
+      || reviewBalances.get(invoice.invoiceId)?.currency !== (invoice.currency || 'USD'))
+  ));
+  const balancesChanged = Boolean(reviewedSelection && displayPreview && !eligibilityChanged && displayPreview.invoices.some(invoice =>
+    reviewBalances.get(invoice.invoiceId)?.remainingCents !== invoice.remainingCents));
+  const needsReview = !!reviewedSelection && (!!error || eligibilityChanged || balancesChanged);
 
   useEffect(() => {
-    if (open) { setCardScope(null); setCardAvailability(null); setMethod('check'); setMode('oldest_first'); setPreviewState(null); setCustom({}); setError(''); setAmount(''); setPaymentDate(localPaymentDate()); setReference(''); setNotes(''); setReturnChangeKey(null); submitting.current = false; request.current = null; }
+    if (open) { setCardScope(null); setCardAvailability(null); setMethod('check'); setMode('oldest_first'); setPreviewState(null); setCustom({}); setError(''); setAcceptedBalances(null); setAmount(reviewedSelection ? (reviewedSelection.entries.reduce((sum, entry) => sum + entry.remainingCents, 0) / 100).toFixed(2) : ''); setPaymentDate(localPaymentDate()); setReference(''); setNotes(''); setReturnChangeKey(null); submitting.current = false; request.current = null; }
   }, [open, selectionKey]);
   useEffect(() => {
     if (!open || !invoiceIds.length) return;
@@ -71,7 +88,7 @@ export function MultiInvoicePaymentDialog({ open, onOpenChange, invoiceIds, onSu
     setError('');
     void apiFetch('/api/invoices/customer-payment/preview', {
       method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ invoiceIds, amountCents: previewAmountCents, allocationMode: mode === 'custom' ? 'oldest_first' : mode }),
+      body: JSON.stringify({ invoiceIds, expectedCustomerId: reviewedSelection?.customerId, amountCents: previewAmountCents, allocationMode: mode === 'custom' ? 'oldest_first' : mode }),
     }).then(async response => {
       const body = await response.json().catch(() => ({}));
       if (cancelled) return;
@@ -133,6 +150,7 @@ export function MultiInvoicePaymentDialog({ open, onOpenChange, invoiceIds, onSu
 
 
   const submit = () => {
+    if (needsReview) return;
     if (isCard) {
       if (!preview || !cardAvailable || !preview.eligibleCount || cardScope) return;
       if (!window.confirm(`Confirm one card payment\nCustomer: ${preview.customerName || preview.customerId} (${preview.customerId})\nPayment: ${money(preview.totalOutstandingCents)}\nMethod: Credit Card\nDate and reference: assigned when Stripe confirms\n${preview.invoices.map(invoice => `Invoice ${invoiceLabel(invoice)}: ${money(invoice.remainingCents)}`).join('\n')}\nTotal applied: ${money(preview.totalOutstandingCents)}\nUnapplied credit: $0.00 · Change: $0.00\nContinue to secure card entry?`)) return;
@@ -155,6 +173,7 @@ export function MultiInvoicePaymentDialog({ open, onOpenChange, invoiceIds, onSu
       appliedAt, reference: reference.trim() || undefined, notes: notes.trim() || undefined, expectedAllocations: amounts.allocations,
       idempotencyKey: request.current.key, expectedCustomerId: preview.customerId,
       expectedRemainingCents: Object.fromEntries(preview.invoices.map(x => [x.invoiceId, x.remainingCents])),
+      ...(reviewedSelection ? { requireExactSelection: true, expectedCurrency: currency } : {}),
     }, {
       onSuccess: response => {
         const result = response.data;
@@ -226,8 +245,16 @@ export function MultiInvoicePaymentDialog({ open, onOpenChange, invoiceIds, onSu
           {currentCardAvailability && ['error', 'ineligible', 'unavailable'].includes(currentCardAvailability.status) && <Button type="button" variant="link"
             onClick={() => setRefresh(value => value + 1)}>Retry availability check</Button>}
         </div>}
-        {error && <div role="alert" className="text-sm text-destructive">{error}<Button type="button" variant="link" disabled={mutation.isPending} onClick={() => setRefresh(value => value + 1)}>Refresh preview</Button><Button type="button" variant="link" disabled={mutation.isPending} onClick={() => onOpenChange(false)}>Change selection</Button></div>}
-        <div className="flex justify-end gap-2"><Button disabled={mutation.isPending} variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button><Button disabled={mutation.isPending || !preview || (isCard ? !cardAvailable || !preview.eligibleCount : !validTenderedAmount || !validPaymentDate || !amounts.ready)} onClick={submit}>{mutation.isPending ? 'Recording…' : isCard ? 'Continue to Card Payment' : 'Record Payment'}</Button></div>
+        {eligibilityChanged && <div role="alert" className="text-sm text-destructive">Invoice eligibility changed. Review the selection again.<Button type="button" variant="link" onClick={onReviewSelection}>Review selection</Button></div>}
+        {balancesChanged && displayPreview && <div role="alert" className="text-sm text-destructive">Invoice balances changed. Review the updated amounts before continuing.
+          <Button type="button" variant="link" disabled={mutation.isPending || !preview || !!error} onClick={() => {
+            setAcceptedBalances(new Map(displayPreview.invoices.map(invoice => [invoice.invoiceId, { invoiceId: invoice.invoiceId, remainingCents: invoice.remainingCents, currency: invoice.currency || 'USD' }])));
+            setAmount((displayPreview.totalOutstandingCents / 100).toFixed(2));
+            setCustom({}); setMode('oldest_first'); setReturnChangeKey(null);
+          }}>Use updated balances</Button>
+        </div>}
+        {error && <div role="alert" className="text-sm text-destructive">{error}<Button type="button" variant="link" disabled={mutation.isPending} onClick={() => setRefresh(value => value + 1)}>Refresh preview</Button><Button type="button" variant="link" disabled={mutation.isPending} onClick={() => onReviewSelection ? onReviewSelection() : onOpenChange(false)}>Change selection</Button></div>}
+        <div className="flex justify-end gap-2"><Button disabled={mutation.isPending} variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button><Button disabled={mutation.isPending || !preview || needsReview || (isCard ? !cardAvailable || !preview.eligibleCount : !validTenderedAmount || !validPaymentDate || !amounts.ready)} onClick={submit}>{mutation.isPending ? 'Recording…' : isCard ? 'Continue to Card Payment' : 'Record Payment'}</Button></div>
       </div>
     </DialogContent>
   </Dialog>

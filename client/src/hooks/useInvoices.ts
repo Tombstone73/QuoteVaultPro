@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient, type QueryClient } from '@tansta
 import type { Invoice, Payment, InvoiceLineItem } from '@shared/schema';
 import type { InvoiceAccountingDisplay, QuickBooksLineItemDisplay } from '@shared/invoiceAccountingDisplay';
 import type { PaymentReceiptLink } from "@shared/paymentReceiptHistory";
+import type { CustomerInvoiceFilter, CustomerInvoiceFilteredTotals, CustomerInvoiceReceivable } from '@shared/customerInvoiceReceivables';
 import type { InvoiceEmailRecipient } from '@shared/invoiceEmailRecipients';
 import { apiFetch, apiRequest } from '@/lib/queryClient';
 
@@ -50,6 +51,7 @@ export type ReminderListStatus =
 interface InvoiceCustomerVisibility { customerVisible?: boolean; customerReleaseEligible?: boolean; }
 
 export interface InvoiceListItem extends Omit<Invoice, 'lastSentAt' | 'lastSentVia'>, InvoiceAccountingDisplay, InvoiceCustomerVisibility {
+  customerReceivable?: CustomerInvoiceReceivable;
   customerName: string | null;
   companyName: string | null;
   contactName: string | null;
@@ -301,6 +303,35 @@ export function useInvoicesPage(filters: {
   });
 }
 
+export function useCustomerInvoicesPage(filters: {
+  customerId: string;
+  customerInvoiceFilter: CustomerInvoiceFilter;
+  search?: string;
+  sortBy: string;
+  sortDir: 'asc' | 'desc';
+  page: number;
+  pageSize: number;
+}) {
+  return useQuery<{ items: InvoiceListItem[]; pagination: InvoiceListPagination; totals: CustomerInvoiceFilteredTotals[] }>({
+    queryKey: invoiceKeys.list(filters),
+    refetchInterval: query => query.state.data?.items.some(invoice =>
+      ['queued', 'processing', 'retrying'].includes(invoice.emailDeliveryStatus || '')) ? 5_000 : false,
+    queryFn: async ({ signal }) => {
+      const params = new URLSearchParams({
+        customerId: filters.customerId, customerInvoiceFilter: filters.customerInvoiceFilter,
+        sortBy: filters.sortBy, sortDir: filters.sortDir, page: String(filters.page), pageSize: String(filters.pageSize),
+        includePaidHistorical: '1', includeCanceled: '1',
+      });
+      if (filters.search) params.set('search', filters.search);
+      const response = await apiFetch(`/api/invoices?${params}`, { signal });
+      if (!response.ok) throw new Error('Unable to load customer invoices.');
+      const result = await response.json();
+      if (!result.pagination || !Array.isArray(result.customerReceivableTotals)) throw new Error('Customer invoice totals are unavailable.');
+      return { items: result.data, pagination: result.pagination, totals: result.customerReceivableTotals };
+    },
+  });
+}
+
 export class InvoiceDetailRequestError extends Error {
   constructor(message: string, public readonly status: number) {
     super(message);
@@ -386,7 +417,7 @@ export function useRecordManualInvoicePayment() {
 export function useRecordCustomerInvoicePayment() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (payload: { idempotencyKey: string; expectedCustomerId: string; invoiceIds: string[]; amountCents: number; allocationMode: 'oldest_first' | 'proportional' | 'custom'; customAllocations?: { invoiceId: string; amountCents: number }[]; method: string; appliedAt?: string; notes?: string; reference?: string; expectedRemainingCents: Record<string, number>; expectedAllocations?: { invoiceId: string; amountCents: number }[] }) => {
+    mutationFn: async (payload: { idempotencyKey: string; expectedCustomerId: string; invoiceIds: string[]; amountCents: number; allocationMode: 'oldest_first' | 'proportional' | 'custom'; customAllocations?: { invoiceId: string; amountCents: number }[]; method: string; appliedAt?: string; notes?: string; reference?: string; expectedRemainingCents: Record<string, number>; expectedAllocations?: { invoiceId: string; amountCents: number }[]; requireExactSelection?: boolean; expectedCurrency?: string }) => {
       const response = await apiFetch('/api/invoices/customer-payment', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': payload.idempotencyKey }, credentials: 'include', body: JSON.stringify(payload) });
       const data = await response.json().catch(() => ({})); if (!response.ok) throw new Error((data as any).error || 'Failed to record customer payment'); return data;
     },

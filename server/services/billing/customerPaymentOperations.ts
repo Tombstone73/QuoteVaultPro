@@ -3,11 +3,9 @@ import { db } from "../../db";
 import { auditLogs, customerPaymentBatches, customers, invoices, orders, payments } from "../../../shared/schema";
 import { allocateCustomerPayment, type CustomerPaymentAllocation, type CustomerPaymentAllocationMode } from "../../../shared/customerPaymentAllocation";
 import { computeInvoicePaymentRollup, getInvoiceFinancialLifecycleStatus } from "../../../shared/rollups/invoicePaymentRollup";
-import { getInvoiceFinancialPaymentEligibility } from "../../../shared/paymentOrchestration";
-import { resolveCanonicalInvoiceCustomerOwnership } from "../../../shared/invoiceCustomerOwnership";
+import { CUSTOMER_PAYMENT_INVOICE_LIMIT } from '@shared/customerInvoiceReceivables';
+import { inspectCustomerPaymentInvoice } from '../../lib/customerPaymentInvoiceEligibility';
 import { lockInvoicePaymentContext } from "../invoicePaymentSession.service";
-import { isCanceledOrder } from "../../../shared/operationalState";
-import { resolveHistoricalArState } from "../../../shared/historicalArAuthority";
 import { afterOperationalCommit, withOperationalEventScope } from '../operationalDependencyEvents';
 import { stageInvoiceTransition } from '../invoiceOperationalDependencies';
 
@@ -21,46 +19,34 @@ function invoiceBlocked(invoice: typeof invoices.$inferSelect, code: string, rea
 }
 const heldQuickBooksReason = "Grouped customer payment is held for accounting review; grouped QuickBooks payment sync is not yet enabled.";
 const cents = (value: number) => (value / 100).toFixed(2);
-type Input = { staffSelection?: boolean; expectedCustomerId?: string; organizationId: string; actorUserId: string | null; invoiceIds: string[]; amountCents: number; allocationMode: CustomerPaymentAllocationMode; customAllocations?: CustomerPaymentAllocation[]; method: string; appliedAt: Date; notes?: string; reference?: string; idempotencyKey: string; expectedRemainingCents?: Record<string, number>; expectedAllocations?: CustomerPaymentAllocation[]; provider?: "manual" | "stripe"; stripePaymentIntentId?: string; stripeAccountId?: string; existingBatchId?: string };
+type Input = { staffSelection?: boolean; requireExactSelection?: boolean; expectedCurrency?: string; expectedCustomerId?: string; organizationId: string; actorUserId: string | null; invoiceIds: string[]; amountCents: number; allocationMode: CustomerPaymentAllocationMode; customAllocations?: CustomerPaymentAllocation[]; method: string; appliedAt: Date; notes?: string; reference?: string; idempotencyKey: string; expectedRemainingCents?: Record<string, number>; expectedAllocations?: CustomerPaymentAllocation[]; provider?: "manual" | "stripe"; stripePaymentIntentId?: string; stripeAccountId?: string; existingBatchId?: string };
 
 function assertInput(input: Input) {
   if (!Array.isArray(input.invoiceIds) || input.invoiceIds.length === 0) throw new CustomerPaymentOperationError("INVOICES_REQUIRED", "Select at least one invoice.", 400);
-  if (input.invoiceIds.length > 100) throw new CustomerPaymentOperationError("BULK_LIMIT_EXCEEDED", "A customer payment can allocate to at most 100 invoices.", 400);
+  if (input.invoiceIds.length > CUSTOMER_PAYMENT_INVOICE_LIMIT) throw new CustomerPaymentOperationError("BULK_LIMIT_EXCEEDED", `A customer payment can allocate to at most ${CUSTOMER_PAYMENT_INVOICE_LIMIT} invoices.`, 400);
   if (new Set(input.invoiceIds).size !== input.invoiceIds.length) throw new CustomerPaymentOperationError("DUPLICATE_INVOICE_IDS", "Invoice IDs must be unique.", 400);
   if (!Number.isInteger(input.amountCents) || input.amountCents <= 0) throw new CustomerPaymentOperationError("PAYMENT_AMOUNT_INVALID", "Payment amount must be a positive number of cents.", 400);
   if (!input.idempotencyKey.trim()) throw new CustomerPaymentOperationError("IDEMPOTENCY_KEY_REQUIRED", "An idempotency key is required.", 400);
 }
-async function load(tx: any, organizationId: string, ids: string[], staffSelection = false) {
+async function load(tx: Pick<typeof db, 'select'>, organizationId: string, ids: string[], staffSelection = false) {
   // Drizzle detects a null joined object from its first selected column. The
   // full Order table now starts with nullable Redo provenance, not its identity.
   // Select only the canonical eligibility fields, with the non-null PK first.
   const rows = await tx.select({ invoice: invoices, order: { id: orders.id, organizationId: orders.organizationId, customerId: orders.customerId, contactId: orders.contactId, state: orders.state, status: orders.status, canceledAt: orders.canceledAt } }).from(invoices).leftJoin(orders, and(eq(orders.id, invoices.orderId), eq(orders.organizationId, organizationId))).where(and(eq(invoices.organizationId, organizationId), inArray(invoices.id, ids)));
-  if (rows.length !== ids.length) throw new CustomerPaymentOperationError("INVOICE_NOT_FOUND", "A selected Invoice is unavailable in this organization. Refresh the invoice list and remove unavailable invoices from the selection.", 404, { invoiceId: ids.find(id => !rows.some((row: any) => row.invoice.id === id))!, invoiceNumber: null });
+  if (rows.length !== ids.length) throw new CustomerPaymentOperationError("INVOICE_NOT_FOUND", "A selected Invoice is unavailable in this organization. Refresh the invoice list and remove unavailable invoices from the selection.", 404, { invoiceId: ids.find(id => !rows.some(row => row.invoice.id === id))!, invoiceNumber: null });
   const paymentRows = await tx.select().from(payments).where(and(eq(payments.organizationId, organizationId), inArray(payments.invoiceId, ids)));
-  const byInvoice = new Map<string, any[]>(); for (const row of paymentRows) byInvoice.set(row.invoiceId, [...(byInvoice.get(row.invoiceId) || []), row]);
-  return rows.map((row: any) => {
+  const byInvoice = new Map<string, typeof paymentRows>(); for (const row of paymentRows) byInvoice.set(row.invoiceId, [...(byInvoice.get(row.invoiceId) || []), row]);
+  return rows.map(row => {
     const invoice = row.invoice; const order = row.order;
-    if (resolveHistoricalArState(invoice) !== null) throw invoiceBlocked(invoice, "IMPORTED_AR_PAYMENT_REVIEW_REQUIRED", "its imported accounting balance requires a separately approved reconciliation workflow.");
-    if (!staffSelection && String(invoice.importSource || "").toLowerCase() === "quickbooks") throw invoiceBlocked(invoice, "IMPORTED_QB_PAYMENT_RECONCILIATION_REQUIRED", "its imported QuickBooks balance must be reconciled from QuickBooks.");
-    if (invoice.orderId && (!order || (!staffSelection && isCanceledOrder(order)))) throw invoiceBlocked(invoice, order ? "ORDER_CANCELLED" : "ORDER_NOT_FOUND", order ? "its linked Order is cancelled." : "its linked Order could not be verified.");
-    const owner = resolveCanonicalInvoiceCustomerOwnership({ invoiceCustomerId: invoice.customerId, invoiceContactId: invoice.contactId, invoiceImportSource: invoice.importSource, linkedOrderId: invoice.orderId, linkedOrderCustomerId: order?.customerId, linkedOrderContactId: order?.contactId });
-    if (!owner.customerId) throw invoiceBlocked(invoice, "CONTACT_INVOICE_CUSTOMER_PAYMENT_UNSUPPORTED", "it is Contact-owned and cannot enter a Customer payment batch. Use the existing invoice-scoped payment interface.");
-    if (owner.customerId !== invoice.customerId || (invoice.orderId && !order?.customerId)) throw invoiceBlocked(invoice, "BILLING_OWNERSHIP_REVIEW_REQUIRED", "its Customer billing ownership could not be verified against its linked Order.");
-    const rollup = computeInvoicePaymentRollup({ invoiceTotalCents: Number(invoice.totalCents || 0), payments: (byInvoice.get(invoice.id) || []).map((p: any) => ({ id: p.id, status: p.status, amountCents: Number(p.amountCents || 0) })) });
-    const eligibility = getInvoiceFinancialPaymentEligibility({ invoiceStatus: invoice.status, remainingCents: rollup.amountDueCents });
-    if (!staffSelection && !eligibility.payable) throw new CustomerPaymentOperationError("INVOICE_NOT_PAYABLE", eligibility.blockedReason || "Invoice cannot accept payment.");
-    // A blocked relationship or lifecycle may never become an implicit partial
-    // batch. Zero balances remain the existing, explicitly reported exclusions.
-    if (staffSelection && order && isCanceledOrder(order)) throw invoiceBlocked(invoice, "ORDER_CANCELLED", "its linked Order is cancelled.");
-    if (staffSelection && !eligibility.payable && rollup.amountDueCents > 0) throw invoiceBlocked(invoice, "INVOICE_NOT_PAYABLE", "its current status does not permit payment. " + (eligibility.blockedReason || ""));
-    const excludedReason = String(invoice.importSource || "").toLowerCase() === "quickbooks"
-      ? "Imported QuickBooks invoices must be reconciled from QuickBooks."
-      : order && isCanceledOrder(order) ? "Cancelled orders cannot receive payments." : eligibility.blockedReason;
-    return { invoice, order, owner, payments: byInvoice.get(invoice.id) || [], rollup, excludedReason };
+    const rollup = computeInvoicePaymentRollup({ invoiceTotalCents: Number(invoice.totalCents || 0), payments: (byInvoice.get(invoice.id) || []).map(p => ({ id: p.id, status: p.status, amountCents: Number(p.amountCents || 0) })) });
+    const { owner, failure, excludedReason } = inspectCustomerPaymentInvoice(invoice, order, rollup.amountDueCents, staffSelection);
+    if (failure) throw invoiceBlocked(invoice, failure.code, failure.reason);
+    if (!staffSelection && excludedReason) throw new CustomerPaymentOperationError("INVOICE_NOT_PAYABLE", excludedReason);
+    return { invoice, order, owner: { ...owner, customerId: owner.customerId! }, payments: byInvoice.get(invoice.id) || [], rollup, excludedReason };
   });
 }
 /** Validate the entire selection before filtering: paid rows never hide another Customer. */
-function selectPayable(rows: any[], input: { staffSelection?: boolean; expectedCustomerId?: string }) {
+function selectPayable(rows: Awaited<ReturnType<typeof load>>, input: { staffSelection?: boolean; expectedCustomerId?: string }) {
   const customers = new Set(rows.map(row => row.owner.customerId));
   if (customers.size !== 1 || (input.expectedCustomerId && !customers.has(input.expectedCustomerId))) {
     throw new CustomerPaymentOperationError("CUSTOMER_MISMATCH", "All selected invoices must belong to the same customer. Select one customer's invoices and try again.");
@@ -70,7 +56,7 @@ function selectPayable(rows: any[], input: { staffSelection?: boolean; expectedC
     excludedCount: rows.length - eligible.length,
     excludedInvoices: input.staffSelection ? rows.filter(row => row.excludedReason).map(row => ({ invoiceId: row.invoice.id, invoiceNumber: row.invoice.displayNumber || row.invoice.invoiceNumber, reason: row.excludedReason })) : [] };
 }
-function allocations(rows: any[], input: Input) {
+function allocations(rows: Awaited<ReturnType<typeof load>>, input: Input) {
   const customers = new Set(rows.map((x) => x.owner.customerId));
   if (customers.size !== 1) throw new CustomerPaymentOperationError("CUSTOMER_MISMATCH", "Selected invoices must belong to the same customer.");
   const totalOutstandingCents = rows.reduce((sum, row) => sum + row.rollup.amountDueCents, 0);
@@ -85,6 +71,19 @@ function allocations(rows: any[], input: Input) {
     throw new CustomerPaymentOperationError(error.message === "Overpayment not allowed." ? "OVERPAYMENT_NOT_ALLOWED" : "ALLOCATION_INVALID", error.message, 400);
   }
 }
+
+function assertReviewedSelection(input: Input, rows: Awaited<ReturnType<typeof load>>) {
+  if (!input.requireExactSelection) return;
+  const balances = input.expectedRemainingCents;
+  if (!input.expectedCustomerId || !input.expectedAllocations || !balances || rows.length !== input.invoiceIds.length
+    || Object.keys(balances).length !== rows.length || rows.some(row => balances[row.invoice.id] !== row.rollup.amountDueCents)) {
+    throw new CustomerPaymentOperationError('PAYMENT_ALLOCATION_STALE', 'Invoice eligibility or balances changed. Refresh and review this selection before recording payment.');
+  }
+  if (!input.expectedCurrency || rows.some(row => (row.invoice.currency || 'USD') !== input.expectedCurrency)) {
+    throw new CustomerPaymentOperationError('PAYMENT_CURRENCY_MISMATCH', 'An invoice currency changed or does not match the reviewed payment. Review the selection before recording payment.');
+  }
+}
+
 export async function previewCustomerPayment(input: Omit<Input, "actorUserId" | "idempotencyKey" | "method" | "appliedAt">,runner:Pick<typeof db,'transaction'>=db) {
   assertInput({ ...input, actorUserId: "preview", idempotencyKey: "preview", method: "other", appliedAt: new Date() });
   return runner.transaction(async (tx) => {
@@ -131,6 +130,7 @@ export async function recordCustomerPayment(input: Input,runner:Pick<typeof db,'
     const selected = await load(tx, input.organizationId, input.invoiceIds, staffSelection);
     const selection = selectPayable(selected, { ...input, staffSelection });
     const rows = selection.rows;
+    assertReviewedSelection(input, rows);
     if (!rows.length) throw new CustomerPaymentOperationError("NO_PAYABLE_BALANCE", "No selected invoices have an open balance.");
     if ((!staffSelection || input.allocationMode === "custom" || input.expectedAllocations) && input.expectedRemainingCents && rows.some((x) => Number(input.expectedRemainingCents![x.invoice.id]) !== x.rollup.amountDueCents)) throw new CustomerPaymentOperationError("PAYMENT_ALLOCATION_STALE", "Invoice balances changed. Refresh the allocation preview and try again.");
     const totalOutstandingCents = rows.reduce((sum, row) => sum + row.rollup.amountDueCents, 0);

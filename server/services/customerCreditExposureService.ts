@@ -2,11 +2,9 @@ import { and, eq, inArray, isNull, notInArray } from "drizzle-orm";
 
 import { customerCreditSummaries, invoices, orderLineItems, orders, payments, products } from "@shared/schema";
 import { buildCustomerCreditExposure, creditExposureFromTotals, parseMoneyToCents, type CustomerCreditExposure, type CustomerExposureInvoice } from "@shared/customerCreditExposure";
-import { resolveHistoricalArState } from "@shared/historicalArAuthority";
-import { normalizeInvoiceAccountingDisplay } from "@shared/invoiceAccountingDisplay";
 import { unbilledOrderExposureCents } from "@shared/orderCreditHold";
 import { db } from "../db";
-import { isInvoiceApprovedForAccounting } from "../lib/invoiceAccountingApproval";
+import { customerReceivableDaysOverdue, customerReceivableDueDate, projectCustomerExposureInvoice } from "../lib/customerInvoiceReceivables";
 import { canonicalInvoiceCustomerId } from "./invoiceCustomerProjection";
 
 export type CreditCustomer = { id: string; creditLimit?: unknown; creditLimitConfiguredAt?: unknown };
@@ -48,8 +46,9 @@ export async function getCustomerCreditExposures(
   organizationId: string,
   customers: CreditCustomer[],
   runner: ExposureReader = db,
-): Promise<Map<string, CustomerCreditExposure>> {
-  const result = new Map<string, CustomerCreditExposure>();
+  aging?: { businessDate: string; timezone: string },
+): Promise<Map<string, CustomerCreditExposure & { overdueArCents?: number }>> {
+  const result = new Map<string, CustomerCreditExposure & { overdueArCents?: number }>();
   if (customers.length === 0) return result;
 
   const customerIds = Array.from(new Set(customers.map((customer) => customer.id))).filter(Boolean);
@@ -89,25 +88,25 @@ export async function getCustomerCreditExposures(
   const activeOrderOwners = new Map(activeOrders.map((order) => [order.id, order.customerId]));
   const activeInvoiceTotals = new Map<string, number>();
   const invoiceRowsByCustomer = new Map<string, CustomerExposureInvoice[]>();
+  const overdueByCustomer = new Map<string, number>();
   for (const row of invoiceRows) {
     const invoice = row.invoice;
     const status = String(invoice.status || "").toLowerCase();
 
     const customerId = row.canonicalCustomerId;
     if (!customerId || !customerIds.includes(customerId)) continue;
-    const display = normalizeInvoiceAccountingDisplay({ ...invoice, payments: paymentsByInvoice.get(invoice.id) ?? [] });
+    const { display, exposure, bucket } = projectCustomerExposureInvoice(invoice, paymentsByInvoice.get(invoice.id) ?? []);
+    if (aging && bucket === 'outstanding_ar') {
+      const dueDate = customerReceivableDueDate(invoice, aging.timezone);
+      if ((customerReceivableDaysOverdue(dueDate, aging.businessDate, bucket) ?? 0) > 0) {
+        overdueByCustomer.set(customerId, (overdueByCustomer.get(customerId) ?? 0) + exposure.remainingCents);
+      }
+    }
     if (invoice.orderId && activeOrderOwners.get(invoice.orderId) === customerId && !inactiveInvoiceStatuses.includes(status)) {
       activeInvoiceTotals.set(invoice.orderId, (activeInvoiceTotals.get(invoice.orderId) ?? 0) + display.totalCents);
     }
     const customerInvoices = invoiceRowsByCustomer.get(customerId) ?? [];
-    customerInvoices.push({
-      status: invoice.status,
-      approvedForAccounting: resolveHistoricalArState(invoice) === 'historical_open_ar_reconciled'
-        || isInvoiceApprovedForAccounting(invoice),
-      remainingCents: display.remainingCents,
-      creditCents: display.creditCents,
-      displayStatus: display.displayStatus,
-    });
+    customerInvoices.push(exposure);
     invoiceRowsByCustomer.set(customerId, customerInvoices);
   }
 
@@ -125,11 +124,12 @@ export async function getCustomerCreditExposures(
   }
 
   for (const customer of customers) {
-    result.set(customer.id, buildCustomerCreditExposure(customer.creditLimit, invoiceRowsByCustomer.get(customer.id) ?? [], {
+    const position = buildCustomerCreditExposure(customer.creditLimit, invoiceRowsByCustomer.get(customer.id) ?? [], {
       creditLimitConfigured: isCreditLimitConfigured(customer),
       unbilledOpenOrdersCents: unbilledByCustomer.get(customer.id) ?? 0,
       openWorkCents: openWorkByCustomer.get(customer.id) ?? 0,
-    }));
+    });
+    result.set(customer.id, { ...position, ...(aging ? { overdueArCents: overdueByCustomer.get(customer.id) ?? 0 } : {}) });
   }
   return result;
 }
@@ -169,6 +169,7 @@ export async function getListCustomerCreditExposures(
     : getCustomerCreditExposures(organizationId, customers, runner);
 }
 
-export async function getCustomerCreditExposure(organizationId: string, customer: CreditCustomer, runner: ExposureReader = db) {
-  return (await getCustomerCreditExposures(organizationId, [customer], runner)).get(customer.id) ?? emptyExposure(customer);
+export async function getCustomerCreditExposure(organizationId: string, customer: CreditCustomer, runner: ExposureReader = db, aging?: { businessDate: string; timezone: string }) {
+  return (await getCustomerCreditExposures(organizationId, [customer], runner, aging)).get(customer.id)
+    ?? { ...emptyExposure(customer), overdueArCents: aging ? 0 : undefined };
 }
