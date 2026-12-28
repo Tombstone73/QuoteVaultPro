@@ -174,6 +174,7 @@ export type PortalCartReviewDto = {
   reviewToken: string;
   currency: string;
   fulfillmentMethod: 'pickup' | 'ship';
+  paymentTerms?: import('@shared/customerCommercialConfiguration').CustomerPaymentTerm;
   orderDetails?: import('@shared/portalStorefrontOrderDetails').PortalStorefrontOrderDetails;
   pickupLocation: { name: string; line1: string; line2: string | null; city: string; state: string; postalCode: string; country: string } | null;
   shipping?: {

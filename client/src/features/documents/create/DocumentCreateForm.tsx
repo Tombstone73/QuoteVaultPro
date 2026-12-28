@@ -40,6 +40,8 @@ type LineItemDraft = {
   unitPrice: number;
   linePrice: number;
   priceBreakdown: any;
+  pbv2TreeVersionId?: string;
+  pbv2SnapshotJson?: unknown;
   displayOrder: number;
   notes?: string;
 };
@@ -97,7 +99,13 @@ export function DocumentCreateForm({
   const [currentNotes, setCurrentNotes] = useState("");
   const [optionSelections, setOptionSelections] = useState<Record<string, OptionSelection>>({});
   const [isCalculating, setIsCalculating] = useState(false);
-  const [calculatedPrice, setCalculatedPrice] = useState<number | null>(null);
+  const [pricing, setPricing] = useState<{
+    linePrice: number;
+    priceBreakdown: unknown;
+    pbv2TreeVersionId?: string;
+    pbv2SnapshotJson?: unknown;
+  } | null>(null);
+  const calculatedPrice = pricing?.linePrice ?? null;
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   const contacts = selectedCustomer?.contacts || [];
@@ -186,9 +194,8 @@ export function DocumentCreateForm({
   }, [optionSelections]);
 
   // Auto-calculate price with debounce
-  const triggerAutoCalculate = useCallback(async () => {
+  const triggerAutoCalculate = useCallback(async (signal: AbortSignal) => {
     if (!currentProductId || !currentWidth || !currentHeight || !currentQuantity) {
-      setCalculatedPrice(null);
       return;
     }
 
@@ -197,7 +204,6 @@ export function DocumentCreateForm({
     const quantityNum = parseInt(currentQuantity);
 
     if (isNaN(widthNum) || widthNum <= 0 || isNaN(heightNum) || heightNum <= 0 || isNaN(quantityNum) || quantityNum <= 0) {
-      setCalculatedPrice(null);
       return;
     }
 
@@ -212,6 +218,7 @@ export function DocumentCreateForm({
 
       const payload: any = {
         productId: currentProductId,
+        customerId: selectedCustomerId || null,
         variantId: currentVariantId,
         width: widthNum,
         height: heightNum,
@@ -229,25 +236,29 @@ export function DocumentCreateForm({
 
       const response = await apiRequest("POST", "/api/quotes/calculate", payload);
       const data = await response.json();
-      setCalculatedPrice(data.price || 0);
+      if (!signal.aborted && typeof data.linePrice === "number" && Number.isFinite(data.linePrice)) setPricing(data);
     } catch (error) {
-      setCalculatedPrice(null);
+      if (!signal.aborted) setPricing(null);
     } finally {
-      setIsCalculating(false);
+      if (!signal.aborted) setIsCalculating(false);
     }
-  }, [currentProductId, currentVariantId, currentWidth, currentHeight, currentQuantity, buildSelectedOptionsPayload]);
+  }, [currentProductId, currentVariantId, currentWidth, currentHeight, currentQuantity, buildSelectedOptionsPayload, products, selectedCustomerId]);
 
   // Debounced auto-calculation
   useEffect(() => {
+    const controller = new AbortController();
+    setPricing(null);
+    setIsCalculating(false);
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
     }
 
     debounceTimerRef.current = setTimeout(() => {
-      triggerAutoCalculate();
+      void triggerAutoCalculate(controller.signal);
     }, 500);
 
     return () => {
+      controller.abort();
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
       }
@@ -256,7 +267,7 @@ export function DocumentCreateForm({
 
   // Add line item
   const handleAddLineItem = () => {
-    if (!currentProductId || calculatedPrice === null) {
+    if (!currentProductId || pricing === null) {
       toast({
         title: "Missing Information",
         description: "Please select a product and wait for price calculation",
@@ -289,9 +300,11 @@ export function DocumentCreateForm({
         height: heightNum,
       },
       selectedOptions: selectedOptionsArray,
-      unitPrice: calculatedPrice / quantityNum,
-      linePrice: calculatedPrice,
-      priceBreakdown: {},
+      unitPrice: pricing.linePrice / quantityNum,
+      linePrice: pricing.linePrice,
+      priceBreakdown: pricing.priceBreakdown,
+      pbv2TreeVersionId: pricing.pbv2TreeVersionId,
+      pbv2SnapshotJson: pricing.pbv2SnapshotJson,
       displayOrder: lineItems.length,
       notes: currentNotes,
     };
@@ -307,7 +320,7 @@ export function DocumentCreateForm({
     setCurrentQuantity("1");
     setCurrentNotes("");
     setOptionSelections({});
-    setCalculatedPrice(null);
+    setPricing(null);
   };
 
   // Delete line item
@@ -377,6 +390,8 @@ export function DocumentCreateForm({
         specsJson: item.specsJson,
         selectedOptions: item.selectedOptions,
         priceBreakdown: item.priceBreakdown,
+        pbv2TreeVersionId: item.pbv2TreeVersionId,
+        pbv2SnapshotJson: item.pbv2SnapshotJson,
         displayOrder: item.displayOrder,
         notes: item.notes,
       })),

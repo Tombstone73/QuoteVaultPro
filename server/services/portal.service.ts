@@ -1,5 +1,6 @@
 import { customLineTitle } from "@shared/lineItemTitle";
-import { portalRoleAllows, unsupportedPortalPricingFields } from '@shared/portalPermissions';
+import { portalRoleAllows } from '@shared/portalPermissions';
+import { unsupportedPbv2AccountPricingFields } from './pricing/pbv2AccountPricing';
 import { requirePortalAction, PortalPermissionError, portalAccessRole } from './portalAuthorization';
 import { formatOrderDeadline } from "@shared/orderDeadline";
 import { confirmGroupedStripePayment, validateGroupedStripePayment } from "./billing/groupedStripePaymentOperations";
@@ -1388,7 +1389,7 @@ export async function getPortalSession(req: Request): Promise<PortalSessionDto> 
           returnTo: staffPreview.returnTo,
         }
       : null,
-    accountPricing: { supported: unsupportedPortalPricingFields(scope.customer).length === 0, unsupportedFields: unsupportedPortalPricingFields(scope.customer) },
+    accountPricing: { supported: unsupportedPbv2AccountPricingFields(scope.customer).length === 0, unsupportedFields: unsupportedPbv2AccountPricingFields(scope.customer) },
     permissions: {
       canViewInvoices: true,
       canPayInvoices: staffPreview ? canExecutePreviewPayments : portalRoleAllows(portalAccessRole(req), "payment"),

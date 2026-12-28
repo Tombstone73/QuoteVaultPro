@@ -9,6 +9,7 @@ import PortalArtworkUpload from '@/components/portal/PortalArtworkUpload';
 import PortalCartFulfillment, { PortalShippingAddress } from '@/components/portal/PortalCartFulfillment';
 import type { PortalStorefrontFulfillment } from '@shared/portalStorefrontFulfillment';
 import { dateOnlyDeadline, formatOrderDeadline } from '@shared/orderDeadline';
+import { customerPaymentTermsLabel } from '@shared/customerCommercialConfiguration';
 import { DEFAULT_ORDER_IDENTIFIER_POLICY, ORDER_IDENTIFIER_POLICY_LABELS } from '@shared/orderIntakePolicy';
 import {
   emptyPortalStorefrontOrderDetails, PORTAL_LINE_TITLE_MAX, PORTAL_ORDER_LABEL_MAX, PORTAL_ORDER_PO_MAX,
@@ -292,6 +293,7 @@ export default function PortalCartPage() {
               <span>{currentReview.shippingCents ? money(currentReview.shippingCents, currentReview.currency) : 'No charge'}</span>
             </p> : null}
             <p className="flex justify-between font-semibold"><span>Total</span><span>{money(currentReview.totalCents, currentReview.currency)}</span></p>
+            {currentReview.paymentTerms ? <p className="flex justify-between"><span>Invoice terms</span><span>{customerPaymentTermsLabel(currentReview.paymentTerms)}</span></p> : null}
             <p className="text-xs text-muted-foreground">Placing this Order creates an Invoice for staff review. It does not charge you or send the Invoice.</p>
             <Button className="w-full" disabled={busy || !canOrder} onClick={() => void placeOrder()}>{busy ? 'Placing Order…' : 'Place Order'}</Button>
             <Button className="w-full" variant="outline" disabled={busy} onClick={() => void requestReview()}>Refresh totals</Button>
