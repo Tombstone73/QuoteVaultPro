@@ -227,7 +227,7 @@ export function useInvoices(filters?: {
 }) {
   return useQuery<InvoiceListItem[]>({
     queryKey: invoiceKeys.list(filters),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const params = new URLSearchParams();
       if (filters?.status) params.append('status', filters.status);
       if (filters?.customerId) params.append('customerId', filters.customerId);
@@ -236,7 +236,7 @@ export function useInvoices(filters?: {
       if (filters?.search) params.append('search', filters.search);
       if (filters?.sortBy) params.append('sortBy', filters.sortBy);
       if (filters?.sortDir) params.append('sortDir', filters.sortDir);
-      const res = await apiFetch(`/api/invoices?${params}`);
+      const res = await apiFetch(`/api/invoices?${params}`, { signal, cache: 'no-store' });
       if (!res.ok) throw new Error('Failed to fetch invoices');
       const data = await res.json();
       return data.data as InvoiceListItem[];
@@ -301,7 +301,7 @@ export function useInvoicesPage(filters: {
       // The production UI has an explicit API origin. Do not bypass it with a
       // same-origin fetch, which would send this authoritative list read to a
       // Vercel rewrite instead of the active production backend.
-      const res = await apiFetch(`/api/invoices?${params}`, { signal });
+      const res = await apiFetch(`/api/invoices?${params}`, { signal, cache: 'no-store' });
       if (!res.ok) throw new Error('Failed to fetch invoices');
       const data = await res.json();
       if (!data.summary || !data.pagination) {
@@ -341,7 +341,7 @@ export function useCustomerInvoicesPage(filters: {
         includePaidHistorical: '1', includeCanceled: '1',
       });
       if (filters.search) params.set('search', filters.search);
-      const response = await apiFetch(`/api/invoices?${params}`, { signal });
+      const response = await apiFetch(`/api/invoices?${params}`, { signal, cache: 'no-store' });
       if (!response.ok) throw new Error('Unable to load customer invoices.');
       const result = await response.json();
       if (!result.pagination || !Array.isArray(result.customerReceivableTotals)) throw new Error('Customer invoice totals are unavailable.');
@@ -362,11 +362,11 @@ export class InvoiceDetailRequestError extends Error {
 export function useInvoice(id: string | undefined) {
   return useQuery({
     queryKey: invoiceKeys.detail(id),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!id) return null;
       // Invoice financial state must be authoritative after a payment settles.
       // Avoid accepting a browser-cached representation during settlement.
-      const res = await apiFetch(`/api/invoices/${id}`, { credentials: 'include', cache: 'no-store' });
+      const res = await apiFetch(`/api/invoices/${id}`, { credentials: 'include', cache: 'no-store', signal });
       if (!res.ok) {
         const body = await res.json().catch(() => null);
         throw new InvoiceDetailRequestError(body?.error || 'Unable to load invoice', res.status);

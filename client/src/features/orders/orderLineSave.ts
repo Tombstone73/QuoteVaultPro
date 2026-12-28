@@ -4,6 +4,7 @@ import { navigationStep } from "@/lib/orderNavigationTrace";
 import { apiFetch } from "@/lib/queryClient";
 import { OrderLineItemApiError, parseOrderLineItemApiError } from "./orderLineItemApiError";
 import { orderDetailQueryKey, type OrderWithRelations } from "./orderReadModel";
+import { isEarlierOrderRevision, publishSavedOrder, readOrderForSave, refreshOrderBillingViews, refreshOrderSaveQueries } from "./orderSaveCache";
 
 export type SaveOrderLineInput = { id: string; data: any; editor?: boolean };
 
@@ -28,6 +29,7 @@ function savedBeforeRefresh(queryClient: QueryClient, orderId: string, id: strin
     throw new OrderLineItemApiError("Could not confirm the saved line. Refresh and review it.", "LINE_SAVE_UNCONFIRMED");
   }
   const key = orderDetailQueryKey(orderId);
+  void queryClient.cancelQueries({ queryKey: key, exact: true });
   queryClient.setQueryData<OrderWithRelations>(key, previous => {
     if (!previous) return previous;
     return { ...previous, lineItems: previous.lineItems.map(line => {
@@ -46,25 +48,22 @@ function savedBeforeRefresh(queryClient: QueryClient, orderId: string, id: strin
   return { ...receipt, refreshFailed: true };
 }
 
-export function retryLineEditorRead(queryClient: QueryClient, orderId: string, lineId: string) {
-  return readEditedOrder(queryClient, orderId, true, lineId);
+export async function retryLineEditorRead(queryClient: QueryClient, orderId: string, lineId: string) {
+  const order = await readEditedOrder(queryClient, orderId, true);
+  if (!order.lineItems.some(line => line.id === lineId)) throw new Error("The saved line is unavailable in the current Order.");
+  publishSavedOrder(queryClient, orderId, order);
+  return order;
 }
 
-async function readEditedOrder(queryClient: QueryClient, orderId: string, compact: boolean, retryLineId?: string) {
+async function readEditedOrder(queryClient: QueryClient, orderId: string, compact: boolean) {
   const key = orderDetailQueryKey(orderId);
-  if (compact) await queryClient.cancelQueries({ queryKey: key, exact: true });
-  const response = await apiFetch('/api/orders/' + orderId + (compact ? '?view=line-editor' : ''), { credentials: 'include', cache: 'no-store' });
-  if (!response.ok) throw new Error('Order readback failed');
-  const order: OrderWithRelations = await response.json();
+  const order = await readOrderForSave(orderId, compact ? "line-editor" : undefined);
   if (compact) {
     const previous = queryClient.getQueryData<OrderWithRelations>(key);
     const previousById = new Map(previous?.lineItems.map(line => [line.id, line]));
-    if (retryLineId) {
-      const line = order.lineItems.find(candidate => candidate.id === retryLineId);
-      if (order.id !== orderId || !line || order.lineItems.some(candidate => {
-        const cached = previousById.get(candidate.id);
-        return cached && Date.parse(String(candidate.updatedAt)) < Date.parse(String(cached.updatedAt));
-      })) throw new Error("Order refresh did not return the current saved version");
+    if (isEarlierOrderRevision(order.updatedAt, previous?.updatedAt)
+      || order.lineItems.some(line => isEarlierOrderRevision(line.updatedAt, previousById.get(line.id)?.updatedAt))) {
+      throw new OrderLineItemApiError("Order refresh did not return the current saved version. Review the Order before retrying.", "LINE_SAVE_UNCONFIRMED");
     }
     order.lineItems = order.lineItems.map(line => {
       const cached = previousById.get(line.id);
@@ -78,7 +77,6 @@ async function readEditedOrder(queryClient: QueryClient, orderId: string, compac
       if (version ? version !== cachedVersion : String(line.pricedAt) !== String(cached.pricedAt)) return line;
       return { ...line, pbv2SnapshotJson: { ...snapshot, treeJson: cachedSnapshot.treeJson } };
     });
-    queryClient.setQueryData(key, order);
   }
   return order;
 }
@@ -95,12 +93,31 @@ async function readOrderAfterLineWrite(
   try {
     if (editor) navigationStep("reading");
     return { kind: "readback", order: await readEditedOrder(queryClient, orderId, editor) } as const;
-  } catch {
+  } catch (error) {
+    // A contradictory read must never be treated as a transport failure.
+    if (error instanceof OrderLineItemApiError) throw error;
     if (!editor) {
       throw new OrderLineItemApiError('The line was saved but its Order readback could not be confirmed. Refresh before retrying.', 'ROUTING_SAVE_UNCONFIRMED');
     }
-    return { kind: "receipt", line: savedBeforeRefresh(queryClient, orderId, id, submitted, receipt) } as const;
+    const line = savedBeforeRefresh(queryClient, orderId, id, submitted, receipt);
+    void queryClient.invalidateQueries({ queryKey: orderDetailQueryKey(orderId), exact: true, refetchType: "none" });
+    return { kind: "receipt", line } as const;
   }
+}
+
+async function writeOrderLine(queryClient: QueryClient, orderId: string, path: string, data: unknown, failure: string) {
+  const response = await apiFetch(path, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data), credentials: "include",
+  }).catch(() => null);
+  if (response && !response.ok && response.status < 500) throw await parseOrderLineItemApiError(response, failure);
+  // A write can commit before the response or a post-commit projection fails.
+  // Reconcile the views, retain the draft, and let the existing version check
+  // reject a stale retry. Never send a second write from this path.
+  refreshOrderBillingViews(queryClient, orderId);
+  const receipt = response?.ok ? await response.json().catch(() => null) : null;
+  if (receipt) return receipt;
+  refreshOrderSaveQueries(queryClient, { queryKey: orderDetailQueryKey(orderId), exact: true });
+  throw new OrderLineItemApiError("Could not confirm the write. Check the saved line and current version before retrying.", "LINE_SAVE_UNCONFIRMED");
 }
 
 export async function saveOrderLine(
@@ -124,16 +141,8 @@ export async function saveOrderLine(
     sqft: coerceOptionalNumber(data.sqft),
   };
 
-  const response = await apiFetch(`/api/order-line-items/${id}${editor ? "?view=line-editor" : ""}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    credentials: "include",
-  });
-  if (!response.ok) {
-    throw await parseOrderLineItemApiError(response, "Failed to update line item");
-  }
-  const updatedLineItem = await response.json();
+  const updatedLineItem = await writeOrderLine(queryClient, orderId,
+    `/api/order-line-items/${id}${editor ? "?view=line-editor" : ""}`, payload, "Failed to update line item");
   const fields = ['requiresDesign', 'requiresPrepress', 'requiresProofApproval'] as const;
   const requested = fields.filter(field => typeof data[field] === 'boolean');
   const productSave = data.productId !== undefined;
@@ -170,6 +179,10 @@ export async function saveOrderLine(
     || persisted.activeOwnerStepKey !== workflow.activeOwnerStepKey)) {
     throw new OrderLineItemApiError('The requirement was saved but its workflow ownership could not be confirmed. Refresh and review the line.', 'ROUTING_SAVE_UNCONFIRMED');
   }
+  if (isEarlierOrderRevision(persisted.updatedAt, updatedLineItem.updatedAt)) {
+    throw new OrderLineItemApiError("Order readback was older than the saved line. Refresh and review it.", "LINE_SAVE_UNCONFIRMED");
+  }
+  if (editor) publishSavedOrder(queryClient, orderId, order);
   return persisted;
 }
 
@@ -179,18 +192,15 @@ export async function correctOrderLinePricing(
   orderId: string,
   { id, data, editor = false }: CorrectOrderLinePricingInput,
 ) {
-  const response = await apiFetch(`/api/order-line-items/${id}/commercial-pricing${editor ? "?view=line-editor" : ""}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-    credentials: "include",
-  });
-  if (!response.ok) throw await parseOrderLineItemApiError(response, "Failed to correct line item pricing");
-  const result = await response.json();
+  const result = await writeOrderLine(queryClient, orderId,
+    `/api/order-line-items/${id}/commercial-pricing${editor ? "?view=line-editor" : ""}`, data, "Failed to correct line item pricing");
   if (!editor) return result;
   const readback = await readOrderAfterLineWrite(queryClient, orderId, id, data, result, editor);
   if (readback.kind === "receipt") return readback.line;
   const line = readback.order.lineItems.find(item => item.id === id);
-  if (line) return line;
+  if (line && !isEarlierOrderRevision(line.updatedAt, result.updatedAt)) {
+    publishSavedOrder(queryClient, orderId, readback.order);
+    return line;
+  }
   throw new OrderLineItemApiError("The price was saved but readback could not be confirmed. Refresh before retrying.", "LINE_SAVE_UNCONFIRMED");
 }

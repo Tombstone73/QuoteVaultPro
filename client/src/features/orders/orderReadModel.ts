@@ -21,6 +21,7 @@ export type Order = {
   redoSource?: import("@shared/orderRedo").RedoOrderReference | null;
   relatedRedos?: import("@shared/orderRedo").RedoOrderReference[];
   id: string;
+  organizationId?: string;
   orderNumber: string;
   quoteId: string | null;
   sourceQuoteNumber: number | null;
@@ -111,6 +112,7 @@ export type OrderLineItem = {
 };
 
 export type OrderWithRelations = Order & {
+  invoiceSummary?: OrderRow["invoiceSummary"];
   displayNumber?: string | null;
   numberCore?: number | null;
   creditHold?: OrderCreditHold;

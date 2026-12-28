@@ -10,6 +10,7 @@ import * as schema from '@shared/schema';
 import { registerOrderRoutes } from '../routes/orders.routes';
 import { registerQuoteRoutes } from '../routes/quotes.routes';
 import { priceLineItem } from '../services/pricing/PricingService';
+import { createInvoiceFromOrderInTransaction } from '../invoicesService';
 
 test('Order Details saves measured sparse edits through the browser and persists canonical pricing', async () => {
   const suffix = randomUUID();
@@ -42,6 +43,8 @@ test('Order Details saves measured sparse edits through the browser and persists
     status: 'new', workflowState: 'new', pbv2TreeVersionId: tree.id, pbv2SnapshotJson: priced.pbv2SnapshotJson, pricedAt: new Date('2026-12-01T12:00:00Z'),
     optionSelectionsJson: { schemaVersion: 2, selected: { finish: { value: 'gloss' } } }, selectedOptions: priced.pbv2SnapshotJson.selectedOptions,
   }).returning();
+  const invoice = await db.transaction(tx => createInvoiceFromOrderInTransaction(tx, org.id, order.id, actor.id, { terms: 'net_30' }));
+  const readInvoice = async () => (await db.select().from(schema.invoices).where(eq(schema.invoices.id, invoice.id)))[0];
   const app = express();
   app.use(express.json());
   const authenticate: express.RequestHandler = (req, _res, next) => {
@@ -69,6 +72,9 @@ test('Order Details saves measured sparse edits through the browser and persists
   const [saved] = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id, line.id));
   expect(saved).toMatchObject({ quantity: 12, totalPrice: '72.00', pbv2TreeVersionId: tree.id });
   expect(Number((await db.select().from(schema.orders).where(eq(schema.orders.id, order.id)))[0].total)).toBe(72);
+  expect(await readInvoice()).toMatchObject({ totalCents: 7200 });
+  expect(await db.select().from(schema.invoiceLineItems).where(eq(schema.invoiceLineItems.invoiceId, invoice.id)))
+    .toEqual([expect.objectContaining({ orderLineItemId: line.id, quantity: expect.anything() })]);
   if (mode === 'baseline') return;
 
   const linePath = '/api/order-line-items/' + line.id;
@@ -126,4 +132,12 @@ test('Order Details saves measured sparse edits through the browser and persists
   expect(repriced).toMatchObject({ quantity: 14, unitPrice: '6.00', totalPrice: '84.00', optionSelectionsJson: { selected: { finish: { value: 'gloss' } } } });
   expect(repriced.pricedAt!.getTime()).toBeGreaterThan(legacy.pricedAt!.getTime());
   expect(Number((await db.select().from(schema.orders).where(eq(schema.orders.id, order.id)))[0].total)).toBe(84);
+  expect(await readInvoice()).toMatchObject({ totalCents: 8400 });
+
+  await db.insert(schema.payments).values({ organizationId: org.id, invoiceId: invoice.id, provider: 'manual',
+    status: 'succeeded', amount: '5.00', amountCents: 500, method: 'cash', createdByUserId: actor.id });
+  const protectedInvoice = await readInvoice();
+  await patch({ quantity: 15 }, repriced.updatedAt).expect(200);
+  expect(await readLine()).toMatchObject({ quantity: 15, totalPrice: '90.00' });
+  expect(await readInvoice()).toEqual(protectedInvoice);
 }, 205_000);
