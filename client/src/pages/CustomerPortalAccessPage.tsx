@@ -46,6 +46,7 @@ type PortalCompanyRow = {
   companyName: string;
   companyPortalState: "disabled" | "enabled" | "suspended";
   portalOrderingEnabled: boolean;
+  portalShippingChargeCents?: number | null;
   primaryContactName: string | null;
   primaryContactEmail: string | null;
   eligibleContactsCount: number;
@@ -134,6 +135,9 @@ export default function CustomerPortalAccessPage() {
   const [selectedContacts, setSelectedContacts] = useState<Set<string>>(new Set());
   const [accessRoles, setAccessRoles] = useState<Record<string, PortalAccessRole>>({});
   const [reviewAction, setReviewAction] = useState<BulkAction | null>(null);
+  const [shippingCompany, setShippingCompany] = useState<PortalCompanyRow | null>(null);
+  const [shippingMode, setShippingMode] = useState<'off' | 'absorbed' | 'fixed'>('off');
+  const [shippingDollars, setShippingDollars] = useState('');
 
   const orderingPath = '/api/customer-portal-onboarding/online-ordering';
   const orderingQuery = useQuery<{ data: { enabled: boolean } }>({
@@ -156,6 +160,25 @@ export default function CustomerPortalAccessPage() {
     onSettled: async (_result, _error, { customerId }) => {
       await queryClient.invalidateQueries({ queryKey: [customerId ? '/api/customer-portal-onboarding/companies' : orderingPath] });
     },
+  });
+  function openShipping(company: PortalCompanyRow) {
+    const charge = company.portalShippingChargeCents;
+    setShippingMode(charge == null ? 'off' : charge === 0 ? 'absorbed' : 'fixed');
+    setShippingDollars(charge ? (charge / 100).toFixed(2) : '');
+    setShippingCompany(company);
+  }
+
+  const fixedShippingCents = /^\d{1,8}(?:\.\d{1,2})?$/.test(shippingDollars)
+    ? Math.round(Number(shippingDollars) * 100) : 0;
+  const validFixedShipping = fixedShippingCents > 0 && fixedShippingCents <= 2_147_483_647;
+  const shippingUpdate = useMutation({
+    mutationFn: async (settings: { customer: PortalCompanyRow; shippingCents: number | null }) =>
+      apiRequest('PATCH', `/api/customers/${encodeURIComponent(settings.customer.customerId)}/portal-shipping`, {
+        shippingCents: settings.shippingCents, expectedShippingCents: settings.customer.portalShippingChargeCents ?? null,
+      }),
+    onSuccess: () => { setShippingCompany(null); toast({ title: 'Portal shipping saved' }); },
+    onError: error => toast({ title: 'Could not save portal shipping', description: parseApiError(error), variant: 'destructive' }),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ['/api/customer-portal-onboarding/companies'] }),
   });
 
   const query = useQuery<{ success: true; data: PortalOnboardingResponse }>({
@@ -440,6 +463,11 @@ export default function CustomerPortalAccessPage() {
                         onCheckedChange={(enabled) => orderingUpdate.mutate({ customerId: row.customerId, enabled })} />
                       {row.portalOrderingEnabled ? (organizationOrderingEnabled === false ? 'Allowed · paused' : 'Allowed') : 'Off'}
                     </label>
+                    {row.portalShippingChargeCents !== undefined ? <Button size="sm" variant="ghost"
+                      aria-label={`Portal shipping for ${row.companyName}`} onClick={() => openShipping(row)}>
+                      {row.portalShippingChargeCents === null ? 'Shipping off' : row.portalShippingChargeCents === 0
+                        ? 'Shipping absorbed' : `Shipping $${(row.portalShippingChargeCents / 100).toFixed(2)}`}
+                    </Button> : null}
                   </TableCell>
                   <TableCell>
                     <div className="flex max-w-[260px] flex-wrap gap-1">
@@ -455,6 +483,33 @@ export default function CustomerPortalAccessPage() {
             </TableBody>
           </Table>
         </DataCard>
+        <Dialog open={!!shippingCompany} onOpenChange={open => { if (!open && !shippingUpdate.isPending) setShippingCompany(null); }}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Portal shipping</DialogTitle>
+              <DialogDescription>{shippingCompany?.companyName} · Select the per-Order charge for eligible U.S. shipping.</DialogDescription>
+            </DialogHeader>
+            <fieldset className="space-y-2 text-sm" disabled={shippingUpdate.isPending}>
+              <legend className="sr-only">Shipping charge policy</legend>
+              <label className="flex items-center gap-2"><input type="radio" name="company-shipping-mode" checked={shippingMode === 'off'}
+                onChange={() => setShippingMode('off')} />Shipping off</label>
+              <label className="flex items-center gap-2"><input type="radio" name="company-shipping-mode" checked={shippingMode === 'absorbed'}
+                onChange={() => setShippingMode('absorbed')} />Shop absorbs shipping</label>
+              <label className="flex items-center gap-2"><input type="radio" name="company-shipping-mode" checked={shippingMode === 'fixed'}
+                onChange={() => setShippingMode('fixed')} />Fixed charge</label>
+              {shippingMode === 'fixed' ? <label className="block space-y-1">Charge in USD
+                <Input inputMode="decimal" value={shippingDollars} onChange={event => setShippingDollars(event.target.value)} />
+              </label> : null}
+            </fieldset>
+            <DialogFooter>
+              <Button disabled={shippingUpdate.isPending || (shippingMode === 'fixed' && !validFixedShipping)} onClick={() => {
+                if (!shippingCompany) return;
+                shippingUpdate.mutate({ customer: shippingCompany,
+                  shippingCents: shippingMode === 'off' ? null : shippingMode === 'absorbed' ? 0 : fixedShippingCents });
+              }}>Save portal shipping</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
         <section aria-label="Recent portal batches" className="space-y-2">
           <h2 className="font-semibold">Recent portal batches</h2>
           <Button variant="outline" size="sm" onClick={() => batches.refetch()}>Refresh status</Button>

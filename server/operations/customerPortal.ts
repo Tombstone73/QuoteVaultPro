@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { and, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { PORTAL_ROLES } from '@shared/portalPermissions';
+import { portalShippingChargeChangeSchema } from '@shared/portalStorefrontFulfillment';
 import { auditLogs, customers, customerPortalCompanySettings, organizations } from '@shared/schema';
 import { db } from '../db';
 import { activateCustomerPortalAccess, assertCustomerPortalTransition, cancelCustomerPortalInvite, changeCustomerPortalRole, disableCustomerPortalAccess, getAccessForAdmin, listCustomerPortalAccess, suspendCustomerPortalAccess } from '../services/customerPortalAccessService';
@@ -35,6 +36,7 @@ async function companySelection(a: StaffOperationActor, ids: string[], tx?: Staf
 
 const organizationOrderingPath = '/api/customer-portal-onboarding/online-ordering';
 const companyOrderingPath = '/api/customers/:customerId/portal-ordering';
+const companyShippingPath = '/api/customers/:customerId/portal-shipping';
 const orderingChange = z.object({ enabled: z.boolean(), expectedEnabled: z.boolean() }).strict();
 
 async function organizationOrdering(a: StaffOperationActor, tx?: StaffOperationTransaction) {
@@ -52,10 +54,11 @@ async function companyOrdering(a: StaffOperationActor, customerId: string, tx?: 
     .where(and(eq(customers.organizationId, a.organizationId), eq(customers.id, customerId))).limit(1);
   const [customer] = await (tx ? query.for('no key update') : query);
   if (!customer) throw new StaffOperationError(404, 'Customer unavailable.');
-  const [settings] = await store.select({ enabled: customerPortalCompanySettings.portalOrderingEnabled })
+  const [settings] = await store.select({ enabled: customerPortalCompanySettings.portalOrderingEnabled,
+    shippingCents: customerPortalCompanySettings.portalShippingChargeCents })
     .from(customerPortalCompanySettings).where(and(eq(customerPortalCompanySettings.organizationId, a.organizationId),
       eq(customerPortalCompanySettings.customerId, customerId))).limit(1);
-  return { name: customer.name, enabled: settings?.enabled ?? false };
+  return { name: customer.name, enabled: settings?.enabled ?? false, shippingCents: settings?.shippingCents ?? null };
 }
 
 function assertExpectedOrdering(current: boolean, change: z.infer<typeof orderingChange>) {
@@ -119,6 +122,39 @@ export function registerCustomerPortalOperations(ops: StaffOperationRegistry) {
         await auditOrderingChange(tx, a, change.enabled, enabled, customerId);
       }
       return { customerId, enabled: change.enabled };
+    } }));
+
+  const shippingChange = portalShippingChargeChangeSchema.extend({ customerId: id });
+  async function checkedShippingChange(a: StaffOperationActor, change: z.output<typeof shippingChange>, tx?: StaffOperationTransaction) {
+    const current = await companyOrdering(a, change.customerId, tx);
+    if (current.shippingCents !== change.expectedShippingCents && current.shippingCents !== change.shippingCents) {
+      throw new StaffOperationError(409, 'The customer shipping charge changed. Review the saved charge.');
+    }
+    return current;
+  }
+  ops.register(defineStaffProtected({ id: 'portal.set_customer_shipping_charge',
+    description: 'Set the accepted fixed or absorbed charge for storefront shipping, or turn it off.',
+    version: '1', effects: ['Save this customer’s portal shipping charge', 'Record the audited decision'], available,
+    transports: [{ method: 'PATCH', path: companyShippingPath }], input: shippingChange, authorize: () => {},
+    authorizeReceipt: async (a, { customerId }, tx) => { await companyOrdering(a, customerId, tx); },
+    async preview(a, change, tx) {
+      const current = await checkedShippingChange(a, change, tx);
+      return { summary: `Set portal shipping for ${current.name}`,
+        details: { customerId: change.customerId, before: current.shippingCents, after: change.shippingCents },
+        revision: revision(current.shippingCents) };
+    },
+    async execute(a, change, tx) {
+      const current = await checkedShippingChange(a, change, tx);
+      if (current.shippingCents !== change.shippingCents) {
+        const fields = { portalShippingChargeCents: change.shippingCents, updatedByUserId: a.userId, updatedAt: new Date() };
+        await tx.insert(customerPortalCompanySettings).values({ organizationId: a.organizationId, customerId: change.customerId, ...fields })
+          .onConflictDoUpdate({ target: [customerPortalCompanySettings.organizationId, customerPortalCompanySettings.customerId], set: fields });
+        await tx.insert(auditLogs).values({ organizationId: a.organizationId, userId: a.userId,
+          ipAddress: a.ipAddress, userAgent: a.userAgent, actionType: 'PORTAL_CUSTOMER_SHIPPING_CHANGED',
+          entityType: 'customer', entityId: change.customerId, description: 'Changed the customer’s portal shipping charge.',
+          oldValues: { shippingCents: current.shippingCents }, newValues: { shippingCents: change.shippingCents } });
+      }
+      return { shippingCents: change.shippingCents };
     } }));
 
   const filters = z.object({ filter: z.string().max(80).optional(), search: z.string().max(256).optional() }).strict();

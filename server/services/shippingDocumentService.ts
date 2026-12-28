@@ -1,5 +1,5 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
-import { companySettings, customers, materials, orderLineItems, orders, organizations, shipmentItems, shipmentOrders, shipmentPackages, shipments } from "@shared/schema";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { companySettings, customers, materials, orderLineItems, orders, organizations, portalStorefrontCarts, shipmentItems, shipmentOrders, shipmentPackages, shipments } from "@shared/schema";
 import { shipmentDateValue } from "@shared/fulfillmentVerification";
 import { shipmentShippingContextSchema, shippingDocumentSourceSchema, shippingPartyValidationErrors, type ShippingDocumentLine, type ShippingDocumentSource, type ShippingParty } from "@shared/shippingDocuments";
 import { db } from "../db";
@@ -50,6 +50,9 @@ export async function getShippingDocumentSource(
   const orderRows = await executor.select({
     id: orders.id, orderNumber: orders.orderNumber, displayNumber: orders.displayNumber,
     customerId: orders.customerId, customerName: customers.companyName, poNumber: orders.poNumber,
+    storefront: sql<boolean>`exists (select 1 from ${portalStorefrontCarts}
+      where ${portalStorefrontCarts.organizationId} = ${orders.organizationId}
+      and ${portalStorefrontCarts.orderId} = ${orders.id} and ${portalStorefrontCarts.status} = 'submitted')`,
   }).from(orders)
     .leftJoin(customers, and(eq(customers.id, orders.customerId), eq(customers.organizationId, orgId)))
     .where(and(eq(orders.organizationId, orgId), inArray(orders.id, orderIds))).orderBy(asc(orders.orderNumber));
@@ -139,6 +142,7 @@ export async function getShippingDocumentSource(
     carrier: trackingPackages.length === 1 ? trackingPackages[0].carrier : shipment.carrier,
     serviceLevel: shipment.serviceLevel, trackingNumber: trackingPackages.length === 1 && !trackingPackages[0].packageId ? trackingPackages[0].trackingNumber : null,
     destination: context.destination, blindShipping: context.blindShipping, sender,
+    ...(context.blindShipping && orderRows.some(order => order.storefront) ? { storefrontBlindPacking: true } : {}),
     orders: orderRows.map((order) => ({
       id: order.id, orderNumber: order.displayNumber ?? order.orderNumber, customerId: order.customerId,
       customerName: order.customerName, poNumber: order.poNumber,

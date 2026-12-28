@@ -160,6 +160,12 @@ export type PortalCartDto = {
   orderingBlockedReason?: string | null;
   orderDetails?: import('@shared/portalStorefrontOrderDetails').PortalStorefrontOrderDetails;
   identifierPolicy?: import('@shared/orderIntakePolicy').OrderIdentifierPolicy;
+  fulfillment?: import('@shared/portalStorefrontFulfillment').PortalStorefrontFulfillment;
+  shipping?: {
+    shippingCents: number;
+    accountAddress: import('@shared/shippingDocuments').ShippingParty | null;
+    blindShippingRequired: boolean;
+  } | null;
   lines: PortalCartLineDto[];
   files: Array<{ id: string; lineId: string; fileName: string; sizeBytes: number }>;
 };
@@ -167,9 +173,16 @@ export type PortalCartReviewDto = {
   cartVersion: number;
   reviewToken: string;
   currency: string;
-  fulfillmentMethod: 'pickup';
+  fulfillmentMethod: 'pickup' | 'ship';
   orderDetails?: import('@shared/portalStorefrontOrderDetails').PortalStorefrontOrderDetails;
-  pickupLocation: { name: string; line1: string; line2: string | null; city: string; state: string; postalCode: string; country: string };
+  pickupLocation: { name: string; line1: string; line2: string | null; city: string; state: string; postalCode: string; country: string } | null;
+  shipping?: {
+    destination: import('@shared/shippingDocuments').ShippingParty;
+    blindShipping: boolean;
+    blindSender: import('@shared/shippingDocuments').ShippingParty | null;
+    carrier: string | null;
+    payer: 'company';
+  } | null;
   lines: Array<{ id: string; productName: string; customTitle?: string | null; quantity: number; totalCents: number }>;
   subtotalCents: number;
   taxCents: number;
@@ -177,7 +190,7 @@ export type PortalCartReviewDto = {
   totalCents: number;
 };
 export type PortalCartSubmitDto =
-  | { status: 'placed'; orderId: string; orderNumber: string | number; totalCents: number; currency: string; artworkStatus: string }
+  | { status: 'placed'; orderId: string; orderNumber: string | number; totalCents: number; currency: string; artworkStatus: string; fulfillmentMethod?: 'pickup' | 'ship' }
   | { status: 'changed'; review: PortalCartReviewDto };
 
 export function usePortalCart() {

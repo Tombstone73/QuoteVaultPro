@@ -57,6 +57,18 @@ describe("shipping document renderer", () => {
     expect(html).toContain("&lt;img src=x onerror=&quot;alert(&#39;x&#39;)&quot;&gt;&amp;");
   });
 
+  test("storefront blind packing slips omit wholesale references and product text while internal documents retain them", () => {
+    const input = { ...source(), storefrontBlindPacking: true };
+    const packingSlip = renderShippingDocumentHtml(input, "packing_slip");
+    for (const safe of ["Approved blind sender", "Approved recipient", "Item 1", "<strong>Qty</strong><p>5</p>"]) {
+      expect(packingSlip).toContain(safe);
+    }
+    for (const privateText of ["PO-APPROVED", "20538", "Approved saved item", "Saved Coroplast", "CUSTOMER_NAME_PRIVATE"]) {
+      expect(packingSlip).not.toContain(privateText);
+      expect(renderShippingDocumentHtml(input, "shipment_manifest")).toContain(privateText);
+    }
+  });
+
   test("manifest separates total quantities, package splits, unpacked balance and internal notes", () => {
     const input = source();
     const before = JSON.stringify(input);
