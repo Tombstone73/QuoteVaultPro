@@ -1,16 +1,16 @@
 import { createHash } from 'node:crypto';
 import type { Express, Request } from 'express';
 import { z } from 'zod';
-import { productIntakeAnswersPatchRequestSchema, productIntakeDraftPricingPatchRequestSchema, productIntakeSessionListQuerySchema, productIntakeWizardAnalyzeRequestSchema } from '@shared/productIntakeWizardSchemas';
+import { productIntakeAnswersPatchRequestSchema, productIntakeDraftPricingPatchRequestSchema, productIntakeSessionListQuerySchema, productIntakeWizardAnalyzeRequestFields, productIntakeWizardAnalyzeRequestSchema } from '@shared/productIntakeWizardSchemas';
 import { db } from '../../db';
 import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
 import { analyzeCatalogMigrationSource, CATALOG_MIGRATION_LAB_MAX_SOURCE_BYTES } from '../catalogMigrationLab/analyzer';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { productIntakeSessions, productIntakeQuestions, productIntakeAnswers, productIntakeAiDiagnostics, users } from '@shared/schema';
-import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
+import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffInputValidationError, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
 import { createDbProductIntakeDraftCreator, prepareIntakeDraft } from './productIntakeDraftService';
 import { createDbProductIntakeDraftReviewService } from './productIntakeDraftReviewService';
-import { createDbProductIntakeSessionStore, generateProductIntakeQuestions, resolveProductIntakeAnswersForPersistence, ProductIntakeSessionError } from './productIntakeSessionService';
+import { createDbProductIntakeSessionStore, generateProductIntakeQuestions, projectProductIntakeAnswerUpdate, validateProductIntakeCorrectionReferences, ProductIntakeSessionError } from './productIntakeSessionService';
 import { generateProductIntakeBrief, type ProductIntakeBriefInput } from './productIntakeBriefService';
 import { catalogMigrationLabAnalyzerRequestSchema } from '@shared/catalogMigrationLabSchemas';
 
@@ -69,9 +69,13 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
     if (!result) throw new StaffOperationError(404, 'Product intake session not found');
     return result;
   };
-  const source = z.object({request:boundedStaffDocument(z.record(z.unknown())),useConfiguredAnalysis:z.boolean().default(false)}).strict();
+  const source = z.object({request:boundedStaffDocument(productIntakeWizardAnalyzeRequestFields.strict()),useConfiguredAnalysis:z.boolean().default(false)}).strict();
   const analyze = async (actor: StaffOperationActor, input:z.infer<typeof source>, tx?: StaffOperationTransaction) => {
-    const request=productIntakeWizardAnalyzeRequestSchema.parse(input.request);
+    const parsed=productIntakeWizardAnalyzeRequestSchema.safeParse(input.request);
+    if (!parsed.success) throw new StaffInputValidationError(new z.ZodError(
+      parsed.error.issues.map(issue => ({...issue,path:['request',...issue.path]})),
+    ));
+    const request=parsed.data;
     if(Buffer.byteLength(request.description ?? request.jsonText ?? JSON.stringify(request.analyzerRequest ?? request.sourceJson ?? ''),'utf8')>CATALOG_MIGRATION_LAB_MAX_SOURCE_BYTES) throw new StaffOperationError(413,'Source exceeds intake limit');
     const refs = await references(actor.organizationId, tx);
     const analyzer = request.sourceType==='text_description' ? null : analyzeCatalogMigrationSource(request.analyzerRequest ?? catalogMigrationLabAnalyzerRequestSchema.parse({adapter:'infoflo-json',fileName:request.fileName,jsonText:request.jsonText,sourceJson:request.sourceJson}), {materials:refs.materials});
@@ -92,23 +96,46 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
   }));
   registry.register(defineStaffRead({...policy, id:'product_intake.list', description:'Find wizard sessions in the current organization.', transports:[{method:'GET',path:`${basePath}/sessions`}], input:productIntakeSessionListQuerySchema.strict(), read:(actor, filters) => store().listSessions(actor.organizationId, filters)}));
   registry.register(defineStaffRead({...policy, id:'product_intake.inspect', description:'Read the current brief, readiness, questions, configured choices and answers.', transports:[{method:'GET',path:`${basePath}/sessions/:id`}], input:session, read:(actor,{sessionId}) => detail(actor,sessionId)}));
-  registry.register(defineStaffProtected({...policy, id:'product_intake.answer', description:'Answer current wizard questions using their native keys and choices.', transports:[{method:'PATCH',path:`${basePath}/sessions/:id/answers`}], version:'1',effects:['Update intake answers, corrected brief, questions and readiness'],
+  const intakeErrors = async <T>(work: () => Promise<T>) => {
+    try { return await work(); }
+    catch (error) {
+      if (error instanceof ProductIntakeSessionError) throw new StaffOperationError(error.statusCode, error.message, error.errorCode);
+      throw error;
+    }
+  };
+  registry.register(defineStaffProtected({...policy, id:'product_intake.answer', description:'Answer native intake questions or propose partial structured corrections to product identity, material, workflow, options and selling rates. Inspect canonical state after GO.', transports:[{method:'PATCH',path:`${basePath}/sessions/:id/answers`}], version:'2',effects:['Update intake answers, corrected brief and readiness'],
     input:session.extend({form:boundedStaffDocument(productIntakeAnswersPatchRequestSchema.strict())}).strict(),
-    preview:async (actor,{sessionId,form:{answers}},tx) => {
+    authorize:(actor,{form}) => {
+      if (form.corrections?.requiresDesign !== undefined && actor.organizationRole !== 'admin' && actor.organizationRole !== 'owner') {
+        throw new StaffOperationError(403,'Organization administrators can change the design requirement.');
+      }
+    },
+    preview:(actor,{sessionId,form:{answers,corrections}},tx) => intakeErrors(async () => {
+      if (tx && !dependencies.productIntakeSessionStore) await tx.select({id:productIntakeSessions.id}).from(productIntakeSessions)
+        .where(and(eq(productIntakeSessions.organizationId,actor.organizationId),eq(productIntakeSessions.id,sessionId))).for('update');
       const current = await detail(actor,sessionId,tx);
       if (['abandoned','draft_created'].includes(current.session.status)) throw new StaffOperationError(409,'This session is no longer taking answers');
-      const resolved = resolveProductIntakeAnswersForPersistence({questions:current.questions, answers});
-      return {revision:revision(current), summary:'Update product intake answers', details:{sessionId, answers:resolved.map(({question,answer}) => ({question:question.label, answer}))}};
-    }, execute:(actor,{sessionId,form:{answers}},tx) => store(tx).upsertAnswers({...target(actor,sessionId), answers}),
+      const {resolved,brief} = projectProductIntakeAnswerUpdate(current,answers,corrections);
+      await validateProductIntakeCorrectionReferences(tx ?? db,actor.organizationId,brief);
+      return {revision:revision(current), summary:'Update product intake configuration', details:{
+        sessionId, answers:resolved.map(({question,answer}) => ({question:question.label, answer})),
+        ...(corrections && {corrections}),
+      }};
+    }), execute:(actor,{sessionId,form:{answers,corrections}},tx) =>
+      intakeErrors(() => store(tx).upsertAnswers({...target(actor,sessionId), answers, corrections})),
   }));
   registry.register(defineStaffProtected({...policy, id:'product_intake.create_draft',description:'Create the inactive product and its PBV2 DRAFT from the ready wizard session.',transports:[{method:'POST',path:`${basePath}/sessions/:id/create-draft`}], version:'1',effects:['Create inactive product','Create PBV2 draft','Link intake session and record audit'],input:session,
-    preview:async (actor,{sessionId},tx) => {
+    preview:(actor,{sessionId},tx) => intakeErrors(async () => {
       // IDs and creation time are allocated by the writer, never by the model.
       const prepared = await prepareIntakeDraft(tx ?? db,target(actor,sessionId),'(new product)',new Date(0));
       const {id:_allocatedId,...product} = prepared.productValues;
       const {updatedAt:_allocatedTime,...meta} = prepared.treeJson.meta ?? {};
-      return {revision:revision(prepared), summary:`Create inactive ${prepared.productName} and PBV2 draft`,details:{product, configuration:{...prepared.treeJson,meta}, quality:prepared.draftQuality}};
-    }, execute:(actor,{sessionId},tx) => (dependencies.productIntakeDraftCreator ?? createDbProductIntakeDraftCreator(tx)).createDraftFromSession(target(actor,sessionId)),
+      return {revision:revision(prepared), summary:`Create inactive ${prepared.productName} and PBV2 draft`,details:{
+        product, ...(prepared.requiresDesign !== undefined && {designConfiguration:{requiresDesign:prepared.requiresDesign}}),
+        configuration:{...prepared.treeJson,meta}, quality:prepared.draftQuality,
+      }};
+    }), execute:(actor,{sessionId},tx) =>
+      intakeErrors(() => (dependencies.productIntakeDraftCreator ?? createDbProductIntakeDraftCreator(tx)).createDraftFromSession(target(actor,sessionId))),
   }));
   registry.register(defineStaffRead({...policy, id:'product_intake.draft_review',description:'Inspect the created draft product and PBV2 version. Use product_intake.inspect for sessions without a draft.',transports:[{method:'GET',path:`${basePath}/sessions/:id/draft-review`}],input:session,
     read:(actor,{sessionId}) => draftReview(actor,sessionId),

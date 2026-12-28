@@ -30,7 +30,9 @@ import type {
   ProductIntakeDraftQuality,
   ProductIntakeSessionDetail,
 } from "@shared/productIntakeWizardSchemas";
+import { isProductIntakeOptionQuestion, isRetiredProductIntakeQuestion } from "@shared/productIntakeWizardSchemas";
 import { apiRequest } from "@/lib/queryClient";
+import { Input } from "@/components/ui/input";
 import { useAuth } from "@/hooks/useAuth";
 import { canUsePlatformTools } from "@/lib/platformAccess";
 import { canUseProductPlanning } from "@/lib/productPlanningAccess";
@@ -324,6 +326,11 @@ function answerDraftsFromDetail(detail: ProductIntakeSessionDetail | null): Reco
   ]));
 }
 
+function editableIntakeQuestions(detail: ProductIntakeSessionDetail) {
+  return detail.questions.filter((question) => question.questionKey !== "confirm-category" && !isRetiredProductIntakeQuestion(question) &&
+    !detail.brief.corrections?.optionGroups?.some((group) => isProductIntakeOptionQuestion(question.questionKey, group.normalizedGroup)));
+}
+
 function draftCreationUnavailableReason(session: ProductIntakeSession | undefined, readiness: ProductIntakeReadiness): string | null {
   if (session?.status === "draft_created" || session?.createdProductId || session?.createdPbv2TreeVersionId) {
     return "Draft product was already created for this session.";
@@ -526,6 +533,7 @@ export function ProductIntakeQuestionsWizard({
   answers,
   readiness,
   answerDrafts,
+  identity,
   onAnswerChange,
   onSave,
   onAbandon,
@@ -540,6 +548,7 @@ export function ProductIntakeQuestionsWizard({
   answers: ProductIntakeAnswer[];
   readiness: ProductIntakeReadiness;
   answerDrafts: Record<string, unknown>;
+  identity?: { name: string; category: string; onNameChange: (value: string) => void; onCategoryChange: (value: string) => void };
   onAnswerChange: (questionKey: string, value: unknown) => void;
   onSave: () => void;
   onAbandon: () => void;
@@ -569,6 +578,18 @@ export function ProductIntakeQuestionsWizard({
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
+        {identity && !hasCreatedDraft && session?.status !== "abandoned" && (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="block space-y-1 text-sm">
+              <span>Product name</span>
+              <Input value={identity.name} maxLength={255} onChange={(event) => identity.onNameChange(event.target.value)} />
+            </label>
+            <label className="block space-y-1 text-sm">
+              <span>Category</span>
+              <Input value={identity.category} maxLength={100} onChange={(event) => identity.onCategoryChange(event.target.value)} />
+            </label>
+          </div>
+        )}
         {questions.length === 0 ? (
           <div className="text-sm text-muted-foreground">No follow-up questions were generated.</div>
         ) : questions.map((question) => {
@@ -1221,10 +1242,12 @@ function hasProductIntakeDraftAnswer(question: ProductIntakeQuestion, value: unk
 export function buildProductIntakeAnswerPatchPayload(
   questions: ProductIntakeQuestion[],
   answerDrafts: Record<string, unknown>,
+  initial?: Record<string, unknown>,
 ) {
   return questions.flatMap((question) => {
     const answer = answerDrafts[question.questionKey];
-    return hasProductIntakeDraftAnswer(question, answer)
+    return hasProductIntakeDraftAnswer(question, answer) &&
+      (!initial || JSON.stringify(answer) !== JSON.stringify(initial[question.questionKey]))
       ? [{ questionId: question.id, questionKey: question.questionKey, answer }]
       : [];
   });
@@ -1566,6 +1589,8 @@ export default function CatalogMigrationLab() {
   const [intakeSessionDetail, setIntakeSessionDetail] = useState<ProductIntakeSessionDetail | null>(null);
   const [createdDraftQuality, setCreatedDraftQuality] = useState<ProductIntakeDraftQuality | null>(null);
   const [answerDrafts, setAnswerDrafts] = useState<Record<string, unknown>>({});
+  const [intakeName, setIntakeName] = useState("");
+  const [intakeCategory, setIntakeCategory] = useState("");
   const [intakeRunState, setIntakeRunState] = useState<ProductIntakeRunState>(() => initialProductIntakeRunState());
   const [intakeRunNow, setIntakeRunNow] = useState(() => Date.now());
   const intakeAbortControllerRef = useRef<AbortController | null>(null);
@@ -1662,6 +1687,8 @@ export default function CatalogMigrationLab() {
 
   useEffect(() => {
     setAnswerDrafts(answerDraftsFromDetail(intakeSessionDetail));
+    setIntakeName(intakeSessionDetail?.brief.productIdentity.likelyProductName.value ?? "");
+    setIntakeCategory(intakeSessionDetail?.brief.productIdentity.category.value ?? "");
   }, [intakeSessionDetail]);
 
   useEffect(() => {
@@ -1844,8 +1871,16 @@ export default function CatalogMigrationLab() {
   const saveAnswersMutation = useMutation({
     mutationFn: async () => {
       if (!intakeSessionDetail) throw new Error("No intake session is selected.");
+      const identity = intakeSessionDetail.brief.productIdentity;
+      const corrections = {
+        ...(intakeName.trim() && intakeName.trim() !== identity.likelyProductName.value ? { name: intakeName.trim() } : {}),
+        ...(intakeCategory.trim() && intakeCategory.trim() !== identity.category.value ? { category: intakeCategory.trim() } : {}),
+      };
       const response = await apiRequest("PATCH", `/api/admin/product-intake-wizard/sessions/${intakeSessionDetail.session.id}/answers`, {
-        answers: buildProductIntakeAnswerPatchPayload(intakeSessionDetail.questions, answerDrafts),
+        answers: buildProductIntakeAnswerPatchPayload(
+          editableIntakeQuestions(intakeSessionDetail), answerDrafts, answerDraftsFromDetail(intakeSessionDetail),
+        ),
+        ...(Object.keys(corrections).length ? { corrections } : {}),
       });
       const json = await response.json();
       if (!json?.success) throw new Error(json?.message ?? "Failed to save answers");
@@ -1858,7 +1893,7 @@ export default function CatalogMigrationLab() {
       void sessionsQuery.refetch();
       toast({
         title: "Answers saved",
-        description: detail.readiness.status === "ready_for_draft" ? "Session is ready for Phase 3 draft generation." : "Required follow-up answers are still open.",
+        description: detail.readiness.canCreateDraft ? "Session is ready for inactive draft creation." : detail.readiness.penalties?.find((penalty) => penalty.severity === "blocker")?.label ?? "Review the intake before creating a draft.",
       });
     },
     onError: (error: any) => {
@@ -2265,10 +2300,11 @@ export default function CatalogMigrationLab() {
               <ProductIntakeSessionSummary session={intakeSessionDetail.session} readiness={intakeSessionDetail.readiness} diagnosticsCount={diagnosticsQuery.data?.length ?? 0} />
               <ProductIntakeQuestionsWizard
                 session={intakeSessionDetail.session}
-                questions={intakeSessionDetail.questions}
+                questions={editableIntakeQuestions(intakeSessionDetail)}
                 answers={intakeSessionDetail.answers}
                 readiness={intakeSessionDetail.readiness}
                 answerDrafts={answerDrafts}
+                identity={{ name: intakeName, category: intakeCategory, onNameChange: setIntakeName, onCategoryChange: setIntakeCategory }}
                 onAnswerChange={(questionKey, value) => setAnswerDrafts((current) => ({ ...current, [questionKey]: value }))}
                 onSave={() => saveAnswersMutation.mutate()}
                 onAbandon={() => abandonSessionMutation.mutate()}
@@ -2552,10 +2588,11 @@ export default function CatalogMigrationLab() {
                     <ProductIntakeSessionSummary session={intakeSessionDetail.session} readiness={intakeSessionDetail.readiness} diagnosticsCount={diagnosticsQuery.data?.length ?? 0} />
                     <ProductIntakeQuestionsWizard
                       session={intakeSessionDetail.session}
-                      questions={intakeSessionDetail.questions}
+                      questions={editableIntakeQuestions(intakeSessionDetail)}
                       answers={intakeSessionDetail.answers}
                       readiness={intakeSessionDetail.readiness}
                       answerDrafts={answerDrafts}
+                      identity={{ name: intakeName, category: intakeCategory, onNameChange: setIntakeName, onCategoryChange: setIntakeCategory }}
                       onAnswerChange={(questionKey, value) => setAnswerDrafts((current) => ({ ...current, [questionKey]: value }))}
                       onSave={() => saveAnswersMutation.mutate()}
                       onAbandon={() => abandonSessionMutation.mutate()}

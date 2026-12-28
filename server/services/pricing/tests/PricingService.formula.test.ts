@@ -141,6 +141,29 @@ describe("PricingService formula evaluation", () => {
     }));
   });
 
+  test.each([
+    [4, 4, 1, 20, 25],
+    [4, 4, 34, 40, 50],
+    [47, 12, 1, 20, 25],
+    [47, 12.01, 1, 40, 50],
+    [60, 10, 1, 100, 125],
+  ])("48-inch full-width roll rates for %sx%s, qty %s", (widthIn, heightIn, quantity, single, double) => {
+    const layout = {
+      printable_width: 48, billing_width_increment: 48, billing_length_increment: 12,
+      piece_allowance_x: 0.25, piece_allowance_y: 0.25, allow_rotation: 1,
+    };
+    for (const [rate, expected] of [[5, single], [6.25, double]]) {
+      const result = evaluatePricingPreviewFromTree({
+        treeJson: makeTree(undefined, { pricingV2: { base: { perSqftCents: rate * 100 } }, formulaVariables: layout }),
+        widthIn, heightIn, quantity,
+        pricingFormulaOverride: "billed_linear_feet * printable_width / 12 * base_price",
+        debug: true,
+      });
+      expect(result.totalPrice).toBe(expected);
+      expect(result.debug?.rollLayout?.billingPanelWidthIn).toBe(48);
+    }
+  });
+
   test("Math.ceil produces helpful unsupported-function error", () => {
     const err = runFormulaExpectError("Math.ceil(sqft * q) * p");
     expect(err).not.toBeNull();

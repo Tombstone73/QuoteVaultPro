@@ -20,6 +20,7 @@ import { AiProviderTimeoutError, AiProviderUnavailableError, type AiProviderAdap
 import type { ProductIntakeAiDiagnosticsStore } from "./productIntakeDiagnosticsService";
 import { normalizeChoiceLabels, stripDefaultChoiceAnnotation } from "./productIntakeOptionHelpers";
 import { hasCompleteNaturalLanguageQuantityTiers, parseNaturalLanguageQuantityTiers } from "./quantityTierParsing";
+import { findIntakeSellingRate, intakePieceRates, intakeSqftRates } from "./productIntakeSellingRates";
 
 export type ProductIntakeTemplateReference = {
   id: string;
@@ -189,7 +190,7 @@ function extractTextDescriptionSignals(description: string): TextDescriptionSign
   const materialReferences: string[] = [];
   const customSize = hasDimensionsRequiredInstruction(description);
   const quantityBasedPricing = /quantity[\s-]*(?:based|tier|break|pricing)|qty[\s-]*(?:based|tier|break|pricing)/i.test(description) || hasCompleteNaturalLanguageQuantityTiers(description);
-  const perPiecePricing = /\$\s*\d[\d,]*(?:\.\d{1,2})?\s*(?:\/|per\s+)?(?:each|piece|pc|item|unit)\b/i.test(description);
+  const perPiecePricing = Boolean(findIntakeSellingRate(description, intakePieceRates));
   const quantityOnly = /\bquantity[-\s]?only\b/i.test(description);
   const serviceFee = /\b(?:service\s+(?:product|fee)|service[-\s]?fee)\b/i.test(description);
   const excludesProduction = /\b(?:must\s+not|does\s+not|doesn't|do\s+not)\s+(?:create|require|need|have)\s+(?:a\s+)?production(?:\s+work|\s+job)?\b/i.test(description);
@@ -751,6 +752,8 @@ function fallbackBrief(input: ProductIntakeBriefInput, fallbackReason: string | 
   const product = firstProduct(input.analyzer);
   const sourceName = sourceLabel(input.request);
   const text = input.request.description ?? input.request.jsonText ?? "";
+  const sqftSellingRate = findIntakeSellingRate(text, intakeSqftRates);
+  const pieceSellingRate = findIntakeSellingRate(text, intakePieceRates);
   const textSignals = input.request.description ? extractTextDescriptionSignals(input.request.description) : null;
   const textCategory = inferCategoryFromText(text);
   const readiness = input.analyzer?.migrationReadiness.find((row) => row.sourceProductName === (product?.name ?? product?.sku));
@@ -930,12 +933,12 @@ function fallbackBrief(input: ProductIntakeBriefInput, fallbackReason: string | 
           evidence: [evidence("$.description.pricing", "Quantity", textSignals.perPiecePricing ? "Per piece" : textSignals.sizes.join(", ") || "Custom size", "Product quantity behavior was parsed from the text description.")],
         }
       : analyzerBehaviors.quantityBehavior,
-    pricingAnalysis: /\$\s*\d[\d,]*(?:\.\d{1,2})?\s*(?:\/|per\s+)?(?:sq\.?\s*ft|sqft|square\s*foot|square\s*feet|sf)\b/i.test(text)
+    pricingAnalysis: sqftSellingRate
       ? {
           behavior: "square_foot",
           confidence: 94,
           notes: "Explicit base rate per square foot",
-          evidence: [evidence("$.description.pricing", "Square-foot base rate", text.match(/\$\s*\d[\d,]*(?:\.\d{1,2})?\s*(?:\/|per\s+)?(?:sq\.?\s*ft|sqft|square\s*foot|square\s*feet|sf)\b/i)?.[0] ?? null, "An explicit square-foot rate was stated in the text description.")],
+          evidence: [evidence("$.description.pricing", "Square-foot base rate", sqftSellingRate.source, "A selling rate was found in the text description.")],
         }
       : /formula|rounded\s+sqft|round(?:ed)?\s+square\s+foot|ceil|adjusted\s+dimensions|add\s+0\.25|0\.25"?\s+to\s+width|0\.25"?\s+to\s+height/i.test(text) &&
       /sticker|decal|label|vinyl/i.test(text)
@@ -945,11 +948,11 @@ function fallbackBrief(input: ProductIntakeBriefInput, fallbackReason: string | 
           notes: "Sticker-style adjusted rounded square-foot formula",
           evidence: [evidence("$.description.pricing_formula", "Pricing formula", "Adjusted rounded square footage", "Formula pricing instructions were stated in the text description.")],
         }
-      : textSignals.perPiecePricing
+      : pieceSellingRate
       ? {
           behavior: "per_piece",
           confidence: 100,
-          notes: text.match(/\$\s*\d[\d,]*(?:\.\d{1,2})?\s*(?:\/|per\s+)?(?:each|piece|pc|item|unit)\b/i)?.[0] ?? "Explicit per-piece price",
+          notes: pieceSellingRate.source,
           evidence: [evidence("$.description.pricing", "Per-piece price", text.match(/\$\s*\d[\d,]*(?:\.\d{1,2})?\s*(?:\/|per\s+)?(?:each|piece|pc|item|unit)\b/i)?.[0] ?? null, "An explicit per-piece rate was stated in the text description.")],
         }
       : textSignals.quantityBasedPricing
@@ -1120,7 +1123,7 @@ function fallbackBrief(input: ProductIntakeBriefInput, fallbackReason: string | 
 function normalizeExplicitOperationalSemantics(brief: ProductIntakeBrief, sourceText: string): ProductIntakeBrief {
   const quantityOnly = /\bquantity[-\s]?only\b/i.test(sourceText);
   const serviceFee = /\b(?:service\s+(?:product|fee)|service[-\s]?fee)\b/i.test(sourceText);
-  const perPiece = sourceText.match(/\$\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(?:\/|per\s+)?(?:each|piece|pc|item|unit)\b/i)?.[0] ?? null;
+  const perPiece = findIntakeSellingRate(sourceText, intakePieceRates)?.source ?? null;
   const materialUnset = /\b(?:do\s+not\s+select\s+(?:a\s+)?material|leave\s+material\s+unset)\b/i.test(sourceText);
   const noOptions = /\b(?:do\s+not\s+set|leave)\s+(?:any\s+)?options?\b/i.test(sourceText);
   const requiresProofApproval = /\b(?:require|requires?)\s+(?:customer\s+)?proof\s+approval\b|\bproof\s+(?:required|needed|mandatory)\b/i.test(sourceText);

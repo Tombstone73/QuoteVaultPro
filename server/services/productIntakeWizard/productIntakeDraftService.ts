@@ -34,9 +34,12 @@ import type { ProductOptionPricingMatrix } from "@shared/productOptionPricingMat
 import type { ProductOptionRule } from "@shared/productOptionRules";
 import { cloneTemplateIntoTree } from "@shared/pbv2/optionGroupTemplates";
 import { buildProductIntakeQuantityMetadata, type ProductIntakeQuantityPricingBehavior } from "@shared/productIntakeQuantityMetadata";
+import { isProductIntakeOptionQuestion } from "@shared/productIntakeWizardSchemas";
 import { db as defaultDb } from "../../db";
+import { productDesignConfigRepository } from "../../storage/productDesignConfig.repo";
 import { normalizeChoicePricingAnswer, stripDefaultChoiceAnnotation } from "./productIntakeOptionHelpers";
-import { correctedStateBlockers, ProductIntakeSessionError } from "./productIntakeSessionService";
+import { correctedStateBlockers, ProductIntakeSessionError, validateProductIntakeCorrectionReferences } from "./productIntakeSessionService";
+import { findIntakeSellingRate, intakePieceRates, intakeSqftRates } from "./productIntakeSellingRates";
 import { parseNaturalLanguageQuantityTiers } from "./quantityTierParsing";
 import { canonicalProductMaterialProposalFromTrustedId, validateCanonicalProductMaterialSelection } from "../products/canonicalProductMaterialOperations";
 
@@ -229,18 +232,12 @@ function firstPriceMatch(text: string, patterns: RegExp[]): { cents: number; sou
 function extractPricingFromText(text: string): Pick<IntakePricingAnalysis, "base" | "sources"> {
   const base: IntakePricingBase = {};
   const sources: string[] = [];
-  const perSqft = firstPriceMatch(text, [
-    /\$(\d[\d,]*(?:\.\d{1,2})?)\s*(?:\/|per\s+)?(?:sq\.?\s*ft|sqft|square\s*foot|square\s*feet|sf)\b/i,
-    /(?:sq\.?\s*ft|sqft|square\s*foot|square\s*feet|sf)\s*(?:price|rate)?\s*[:=]?\s*\$(\d[\d,]*(?:\.\d{1,2})?)/i,
-  ]);
+  const perSqft = findIntakeSellingRate(latestExplicitCorrection(text), intakeSqftRates);
   if (perSqft) {
     base.perSqftCents = perSqft.cents;
     sources.push(perSqft.source);
   }
-  const perPiece = firstPriceMatch(text, [
-    /\$(\d[\d,]*(?:\.\d{1,2})?)\s*(?:\/|per\s+)?(?:each|piece|pc|item|unit)\b/i,
-    /(?:each|piece|pc|item|unit)\s*(?:price|rate)?\s*[:=]?\s*\$(\d[\d,]*(?:\.\d{1,2})?)/i,
-  ]);
+  const perPiece = findIntakeSellingRate(latestExplicitCorrection(text), intakePieceRates);
   if (perPiece) {
     base.perPieceCents = perPiece.cents;
     sources.push(perPiece.source);
@@ -427,7 +424,12 @@ function isStickerFormulaProduct(brief: ProductIntakeBrief, text: string): boole
   return isSticker && customSize && formulaDriven;
 }
 
-function formulaAssignmentForBrief(brief: ProductIntakeBrief, text: string): ProductIntakeFormulaAssignment | null {
+function formulaAssignmentForBrief(brief: ProductIntakeBrief, text: string, answers: ProductIntakeAnswerLike[] = []): ProductIntakeFormulaAssignment | null {
+  if (brief.corrections?.pricingFormulaId === null || (brief.corrections?.pricingModel && brief.corrections.pricingModel !== "formula")) return null;
+  const selected = answers.find(({ questionKey }) => questionKey === "choose-pricing-formula")?.answer;
+  if (selected === "MANUAL_REVIEW") return null;
+  if (selected === "STICKER_ADJUSTED_ROUNDED_SQFT") return STICKER_ADJUSTED_ROUNDED_SQFT_FORMULA;
+  if (selected === "DEFAULT_SQFT") return null; // Native area pricing without a custom formula.
   if (!isStickerFormulaProduct(brief, text)) return null;
   return STICKER_ADJUSTED_ROUNDED_SQFT_FORMULA;
 }
@@ -438,8 +440,9 @@ function formulaAssignmentForBrief(brief: ProductIntakeBrief, text: string): Pro
  * brief and its source text cannot disagree about whether dimensions apply.
  */
 function isQuantityOnlyIntake(brief: ProductIntakeBrief, sourceText: string): boolean {
-  return brief.workflowIntent === "service_fee"
-    || brief.sizeBehavior.behavior === "none"
+  if (brief.workflowIntent === "service_fee") return true;
+  if (brief.corrections?.sizeBehavior) return brief.corrections.sizeBehavior === "none";
+  return brief.sizeBehavior.behavior === "none"
     || /\b(?:quantity[-\s]?only|service\s+(?:product|fee)|service[-\s]?fee)\b/i.test(sourceText);
 }
 
@@ -585,9 +588,18 @@ function analyzeDraftPricing(args: {
   answers?: ProductIntakeAnswerLike[];
 }): IntakePricingAnalysis {
   const text = collectBriefText(args.brief, args.sourceText, args.sourceJson);
-  const detected = extractPricingFromText(text);
+  const detected = extractPricingFromText(args.sourceText?.trim() || text);
   const answered = mergeAnswerPricing(detected.base, args.answers);
-  const parsedTiers = parseNaturalLanguageQuantityTiers(text);
+  const { corrections } = args.brief;
+  for (const field of ["perSqftCents", "perPieceCents", "minimumChargeCents"] as const) {
+    if (corrections?.[field] === undefined) continue;
+    const amount = corrections[field];
+    if (amount === null) delete answered.base[field];
+    else answered.base[field] = amount;
+  }
+  const parsedTiers = parseNaturalLanguageQuantityTiers(
+    corrections?.pricingModel && corrections.pricingModel !== "quantity_tiers" && corrections.pricingModel !== "matrix_or_tiered" ? "" : text,
+  );
   const qtyTiers: PricingV2Tier[] = parsedTiers.errors.length === 0 && parsedTiers.missingRateQuestions.length === 0
     ? parsedTiers.tiers.map((tier) => ({
       id: `qty_${tier.minQty}`,
@@ -747,15 +759,17 @@ function optionChoices(option: ProductIntakeOption, answers: ProductIntakeAnswer
         ...(choice.requiresProof || (affectsProof && !inactiveChoice) ? ["requires_proof"] : []),
         ...(affectsRouting && !inactiveChoice ? [`routing:${safeKey(option.normalizedGroup || option.label, "custom_option")}`] : []),
       ]);
+      const price = pricingForChoice({
+        choice,
+        modeOverride: pricingModeAnswer,
+        amountOverride: priceAnswers.get(safeKey(choice.label, "choice")),
+      });
       return {
         value: uniqueValue,
         label: choice.label,
         sortOrder: seen.size - 1,
-        ...pricingForChoice({
-          choice,
-          modeOverride: pricingModeAnswer,
-          amountOverride: priceAnswers.get(safeKey(choice.label, "choice")),
-        }),
+        ...price,
+        ...(choice.pricingImpact?.length ? { pricingImpact: [...(price.pricingImpact ?? []), ...choice.pricingImpact] } : {}),
         ...(Number.isFinite(choice.weightOz) ? { weightOz: Number(choice.weightOz) } : {}),
         ...(workflowTags.length > 0 ? { workflowTags } : {}),
       };
@@ -1367,8 +1381,8 @@ function assignChoicePercentImpact(args: {
   };
 }
 
-function applyFormulaProductBehaviors(tree: OptionTreeV2, sourceText: string, formulaAssignment: ProductIntakeFormulaAssignment | null) {
-  if (!formulaAssignment) return;
+function applyFormulaProductBehaviors(tree: OptionTreeV2, sourceText: string, formulaAssignment: ProductIntakeFormulaAssignment | null, dependency?: unknown) {
+  if (!formulaAssignment && dependency !== true) return;
   const contourNode = inputNodeByConcept({
     tree,
     selectionKeys: ["contour_cutting", "cut_type"],
@@ -1396,11 +1410,12 @@ function applyFormulaProductBehaviors(tree: OptionTreeV2, sourceText: string, fo
     ...(contourSelectionKey ? [{ selectionKey: contourSelectionKey, percent: contourPercent, label: "Contour Cutting surcharge" }] : []),
     ...(weedSelectionKey ? [{ selectionKey: weedSelectionKey, percent: weedPercent, label: "Weed and Tape surcharge" }] : []),
   ];
-  for (const impact of impacts) {
+  for (const impact of formulaAssignment ? impacts : []) {
     assignChoicePercentImpact({ tree, ...impact });
   }
 
-  if (contourSelectionKey && weedSelectionKey && contourYes) {
+  const applyDependency = dependency !== false && Boolean(contourSelectionKey && weedSelectionKey && contourYes);
+  if (applyDependency && contourSelectionKey && weedSelectionKey && contourYes) {
     const rule: ProductOptionRule = {
       id: "rule_contour_cutting_weed_and_tape",
       label: "Contour Cutting controls Weed and Tape",
@@ -1420,23 +1435,21 @@ function applyFormulaProductBehaviors(tree: OptionTreeV2, sourceText: string, fo
     }
   }
 
+  if (!formulaAssignment) return;
   tree.meta = {
     ...(tree.meta ?? {}),
     pricingProfileKey: formulaAssignment.pricingProfileKey,
     pricingFormula: formulaAssignment.expression,
-    formulaOutputMeaning: "final_price",
-    outputMeaning: "final_price",
-    formulaVariables: {},
-    pricingFormulaVariables: {},
+    // Linked formulas retain the library's variables and output meaning via
+    // the canonical product/preview formula resolver.
+    ...(formulaAssignment.pricingFormulaId ? {} : { formulaOutputMeaning: "final_price", outputMeaning: "final_price" }),
     productIntake: {
       ...(tree.meta?.productIntake ?? { sessionId: "", productName: "", confidence: 0 }),
       productClassification: {
         type: "FORMULA_PRODUCT",
         confidence: 92,
         reasons: [
-          "Sticker/decal product uses custom width and height.",
-          "Source includes adjusted rounded square-foot formula instructions.",
-          "No explicit matrix rows were required for pricing.",
+          formulaAssignment.pricingFormulaId ? "An active pricing formula is linked to the draft." : "The intake configuration uses a formula for dimensional pricing.",
         ],
       },
       formulaAssignment: {
@@ -1449,7 +1462,7 @@ function applyFormulaProductBehaviors(tree: OptionTreeV2, sourceText: string, fo
         pricingFormulaId: formulaAssignment.pricingFormulaId ?? null,
       },
       generatedBehaviors: {
-        optionRules: contourSelectionKey && weedSelectionKey && contourYes ? ["rule_contour_cutting_weed_and_tape"] : [],
+        optionRules: applyDependency ? ["rule_contour_cutting_weed_and_tape"] : [],
         pricingImpacts: [
           ...(contourPercent != null && contourSelectionKey ? [{ selectionKey: contourSelectionKey, choice: "yes", mode: "addPercent", percent: contourPercent, basis: "base" }] : []),
           ...(weedPercent != null && weedSelectionKey ? [{ selectionKey: weedSelectionKey, choice: "yes", mode: "addPercent", percent: weedPercent, basis: "base" }] : []),
@@ -1659,6 +1672,7 @@ function hasExactSourceMaterialReference(brief: ProductIntakeBrief, material: { 
 
 function confirmedMaterialId(brief: ProductIntakeBrief, answers: ProductIntakeAnswerLike[] = []): string | null {
   if (brief.materialSelection === "unset" || brief.workflowIntent === "service_fee") return null;
+  if (brief.corrections?.primaryMaterialId !== undefined) return brief.corrections.primaryMaterialId;
   const explicitId = selectedMaterialAnswerId(brief, answers);
   if (explicitId) return explicitId;
   const matches = new Set(brief.materialAnalysis.likelyMaterialMatches
@@ -1830,7 +1844,8 @@ export function buildProductIntakeDraftTree(args: {
   const usedEdgeIds = new Set<string>();
   const sourceText = collectBriefText(args.brief, args.sourceText, args.sourceJson);
   const quantityOnly = isQuantityOnlyIntake(args.brief, sourceText);
-  const fixedDimensionsRequested = Boolean(parseFixedDimensionText(sourceText)) && /\b(?:fixed(?:[-\s]?size|\s+dimensions?)?|does\s+not\s+(?:ask\s+for|require)\s+dimensions)\b/i.test(sourceText);
+  const fixedDimensionsRequested = !args.brief.corrections?.sizeBehavior && Boolean(parseFixedDimensionText(sourceText)) &&
+    /\b(?:fixed(?:[-\s]?size|\s+dimensions?)?|does\s+not\s+(?:ask\s+for|require)\s+dimensions)\b/i.test(sourceText);
   const sizeOption = [...args.brief.requiredOptions, ...args.brief.optionalOptions].find(isSizeOption) ?? null;
   const sizeMode = quantityOnly ? "none" as const : fixedDimensionsRequested ? "fixed_dropdown" as const : resolveSizeMode(args.brief, sizeOption);
   const fixedDimensions = fixedDimensionsForBrief(args.brief, sizeOption, sourceText, sizeMode);
@@ -1851,7 +1866,7 @@ export function buildProductIntakeDraftTree(args: {
   // tier. Never carry a category-derived square-foot formula into that tree.
   const formulaAssignment = quantityOnly
     ? null
-    : args.formulaAssignment ?? formulaAssignmentForBrief(args.brief, sourceText);
+    : args.formulaAssignment ?? formulaAssignmentForBrief(args.brief, sourceText, args.answers);
   let tree: OptionTreeV2 = {
     schemaVersion: 2,
     status: "DRAFT",
@@ -2026,7 +2041,9 @@ export function buildProductIntakeDraftTree(args: {
     });
   }
 
-  applyFormulaProductBehaviors(tree, sourceText, formulaAssignment);
+  applyFormulaProductBehaviors(tree, sourceText, formulaAssignment,
+    args.answers?.find(({ questionKey }) => questionKey === "confirm-weed-and-tape-contour-rule")?.answer,
+  );
 
   const matrixSourceText = appendMatrixAnswerSourceText({
     sourceText,
@@ -2130,7 +2147,8 @@ export function buildProductIntakeProductValues(args: {
   // Keep the persisted product lifecycle semantics aligned with the PBV2 DRAFT
   // generated from the same explicit intake text. The assistant must not turn a
   // service/quantity-only request into a dimensioned production product.
-  const serviceFee = args.brief.workflowIntent === "service_fee" || /\b(?:service\s+(?:product|fee)|service[-\s]?fee)\b/i.test(sourceText);
+  const serviceFee = args.brief.workflowIntent === "service_fee" ||
+    (!args.brief.corrections?.workflowIntent && /\b(?:service\s+(?:product|fee)|service[-\s]?fee)\b/i.test(sourceText));
   const quantityOnly = isQuantityOnlyIntake(args.brief, sourceText);
   const proofRequired = args.brief.requiresProofApproval ?? /\b(?:proof\s+(?:required|needed|mandatory)|requires?\s+proof)\b/i.test(sourceText);
   // The tree and product record must agree: quantity-only pricing uses the
@@ -2145,7 +2163,7 @@ export function buildProductIntakeProductValues(args: {
     id: args.productId,
     organizationId: args.organizationId,
     name: productName,
-    description: summaryEvidence || `Inactive product draft generated from Product Intake for ${productName}.`,
+    description: args.brief.corrections?.description ?? (summaryEvidence || `Inactive product draft generated from Product Intake for ${productName}.`),
     productTypeId: args.productTypeId,
     category: args.brief.productIdentity.category.value,
     pricingMode: pricingModeForBrief(args.brief),
@@ -2170,6 +2188,7 @@ export function buildProductIntakeProductValues(args: {
 }
 
 function resolveProductTypeId(brief: ProductIntakeBrief, rows: Array<{ id: string; name: string }>): string | null {
+  if (brief.corrections?.productTypeId !== undefined) return brief.corrections.productTypeId;
   const expected = compactText(brief.productIdentity.productType.value, "").toLowerCase();
   if (!expected) return null;
   const exact = rows.find((row) => row.name.toLowerCase() === expected);
@@ -2195,6 +2214,7 @@ export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, u
         }
 
         const brief = productIntakeBriefSchema.parse(sessionRow.aiBriefJson);
+        await validateProductIntakeCorrectionReferences(tx, organizationId, brief);
         const correctedStateErrors = correctedStateBlockers(brief, sessionRow.confidenceJson?.correctedStateContract);
         if (correctedStateErrors.length > 0) {
           throw new ProductIntakeSessionError(
@@ -2204,7 +2224,7 @@ export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, u
           );
         }
         const productName = compactText(brief.productIdentity.likelyProductName.value, "Product Intake Draft");
-        const answerRows = await tx
+        const storedAnswers: ProductIntakeAnswerLike[] = await tx
           .select({
             questionKey: productIntakeAnswers.questionKey,
             answer: productIntakeAnswers.answerJson,
@@ -2214,6 +2234,9 @@ export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, u
             eq(productIntakeAnswers.organizationId, organizationId),
             eq(productIntakeAnswers.sessionId, sessionId),
           ));
+        const answerRows = storedAnswers.filter(({ questionKey }) => !brief.corrections?.optionGroups?.some((group) =>
+          isProductIntakeOptionQuestion(questionKey, group.normalizedGroup),
+        ));
         const customOptionErrors = validateProductIntakeCustomOptions(brief, answerRows);
         if (customOptionErrors.length > 0) {
           throw new ProductIntakeSessionError(
@@ -2244,8 +2267,8 @@ export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, u
         const formulaSourceText = collectBriefText(brief, sessionRow.sourceText, sessionRow.sourceJson);
         let formulaAssignment = isQuantityOnlyIntake(brief, formulaSourceText)
           ? null
-          : formulaAssignmentForBrief(brief, formulaSourceText);
-        if (formulaAssignment) {
+          : formulaAssignmentForBrief(brief, formulaSourceText, answerRows);
+        if (formulaAssignment || brief.corrections?.pricingFormulaId) {
           const requestedFormulaAssignment = formulaAssignment;
           const formulaRows = await tx
             .select({
@@ -2261,27 +2284,27 @@ export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, u
               eq(pricingFormulas.organizationId, organizationId),
               eq(pricingFormulas.isActive, true),
             ));
-          const normalizedTargetCode = safeKey(formulaAssignment.code, "formula");
+          const normalizedTargetCode = safeKey(formulaAssignment?.code ?? "", "formula");
           const matchedFormula = formulaRows.find((row: any) => {
+            if (brief.corrections?.pricingFormulaId) return row.id === brief.corrections.pricingFormulaId;
             const rowCode = safeKey(String(row.code ?? ""), "formula");
             const rowName = safeKey(String(row.name ?? ""), "formula");
             const expression = String(row.expression ?? "").replace(/\s+/g, "");
             return rowCode === normalizedTargetCode ||
               rowName.includes("sticker_adjusted_rounded") ||
               rowName.includes("sticker_rounded") ||
-              expression === requestedFormulaAssignment.expression.replace(/\s+/g, "");
+              expression === requestedFormulaAssignment?.expression.replace(/\s+/g, "");
           });
           if (matchedFormula?.expression) {
             formulaAssignment = {
-              ...formulaAssignment,
               pricingFormulaId: matchedFormula.id,
-              code: matchedFormula.code ?? formulaAssignment.code,
-              name: matchedFormula.name ?? formulaAssignment.name,
-              pricingProfileKey: matchedFormula.pricingProfileKey ?? formulaAssignment.pricingProfileKey,
+              code: matchedFormula.code ?? formulaAssignment?.code ?? matchedFormula.id,
+              name: matchedFormula.name ?? formulaAssignment?.name ?? "Library formula",
+              pricingProfileKey: matchedFormula.pricingProfileKey ?? formulaAssignment?.pricingProfileKey ?? "default",
               expression: matchedFormula.expression,
               config: matchedFormula.config && typeof matchedFormula.config === "object" && !Array.isArray(matchedFormula.config)
                 ? matchedFormula.config as Record<string, unknown>
-                : formulaAssignment.config,
+                : formulaAssignment?.config ?? {},
             };
           }
         }
@@ -2295,7 +2318,7 @@ export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, u
           const [material] = await tx.select({ id: materials.id, name: materials.name, sku: materials.sku, organizationId: materials.organizationId, isActive: materials.isActive })
             .from(materials).where(and(eq(materials.organizationId, organizationId), eq(materials.id, productValues.primaryMaterialId))).limit(1);
           productValues.primaryMaterialId = material?.isActive &&
-            (selectedMaterialAnswerId(brief, answerRows) === material.id || hasExactSourceMaterialReference(brief, material))
+            (brief.corrections?.primaryMaterialId === material.id || selectedMaterialAnswerId(brief, answerRows) === material.id || hasExactSourceMaterialReference(brief, material))
             ? validateCanonicalProductMaterialSelection(canonicalProductMaterialProposalFromTrustedId(productValues.primaryMaterialId), material)?.id ?? null
             : null;
         }
@@ -2316,7 +2339,7 @@ export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, u
           throw new ProductIntakeSessionError(500, "Generated PBV2 draft tree is missing draft quality metadata.", "PBV2_DRAFT_INVALID");
         }
 
-        return { productValues, treeJson, draftQuality, productName, sessionRevision: toIso(sessionRow.updatedAt) };
+        return { productValues, treeJson, draftQuality, productName, requiresDesign: brief.corrections?.requiresDesign, sessionRevision: toIso(sessionRow.updatedAt) };
 }
 
 export function createDbProductIntakeDraftCreator(database: any = defaultDb): ProductIntakeDraftCreator {
@@ -2326,8 +2349,11 @@ export function createDbProductIntakeDraftCreator(database: any = defaultDb): Pr
         const now = new Date();
         const productId = randomUUID();
         const pbv2TreeVersionId = randomUUID();
-        const { productValues, treeJson, draftQuality, productName } = await prepareIntakeDraft(tx, {organizationId, sessionId, userId}, productId, now);
+        const { productValues, treeJson, draftQuality, productName, requiresDesign } = await prepareIntakeDraft(tx, {organizationId, sessionId, userId}, productId, now);
         await tx.insert(products).values(productValues);
+        if (requiresDesign !== undefined) {
+          await productDesignConfigRepository.upsertForProduct(organizationId, productId, { requiresDesign }, tx);
+        }
         await tx.insert(pbv2TreeVersions).values({
           id: pbv2TreeVersionId,
           organizationId,

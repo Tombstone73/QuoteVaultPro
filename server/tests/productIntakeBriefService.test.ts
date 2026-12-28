@@ -95,7 +95,7 @@ describe("Product Intake Wizard schemas", () => {
       orgId: "org-service-fee",
       request: productIntakeWizardAnalyzeRequestSchema.parse({
         sourceType: "text_description",
-        description: "Create a new inactive product called DEV Test Service 080426. It is quantity-only and costs $20 per piece. It is a service fee and must not create production work. Use the Print Products category.",
+        description: "Create a new inactive product called DEV Test Service 080426. It is quantity-only and sells for $20 per piece. It is a service fee and must not create production work. Use the Print Products category.",
       }),
       analyzer: null,
       templates: [],
@@ -158,7 +158,7 @@ describe("Product Intake Wizard schemas", () => {
 
     expect(brief.sizeBehavior.behavior).toBe("custom_size");
     expect([...brief.requiredOptions, ...brief.optionalOptions].map((option) => option.normalizedGroup)).not.toEqual(expect.arrayContaining(["Dimensions", "Width", "Height", "Size"]));
-    expect(generateProductIntakeQuestions(brief).map((question) => question.question)).not.toEqual(expect.arrayContaining([expect.stringMatching(/what choices should (?:dimensions|width|height|size) have/i)]));
+    expect(generateProductIntakeQuestions(brief).map((question) => question.label)).not.toEqual(expect.arrayContaining([expect.stringMatching(/what choices should (?:dimensions|width|height|size) have/i)]));
   });
 
   test("removes a live-AI Dimensions option after canonical measurement normalization", async () => {
@@ -186,7 +186,7 @@ describe("Product Intake Wizard schemas", () => {
     expect(brief.source).toBe("live_ai");
     expect(brief.sizeBehavior.behavior).toBe("custom_size");
     expect([...brief.requiredOptions, ...brief.optionalOptions]).toEqual([]);
-    expect(generateProductIntakeQuestions(brief).map((question) => question.question)).not.toEqual(expect.arrayContaining([expect.stringMatching(/what choices should dimensions have/i)]));
+    expect(generateProductIntakeQuestions(brief).map((question) => question.label)).not.toEqual(expect.arrayContaining([expect.stringMatching(/what choices should dimensions have/i)]));
   });
 
   test("accepts JSON and text-description requests", () => {
