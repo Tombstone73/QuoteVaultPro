@@ -93,16 +93,16 @@ export default function LocalBridgeSettings() {
       </div>
       <div className="space-y-2 rounded border p-4">
         <h3 className="font-medium">PrintersHero Print Agent</h3>
-        <PrintBridgeRecovery />
+
         <p className="text-sm text-muted-foreground">Install this agent on the Windows computer that can access your printer queues. One paired installation can serve multiple printer profiles for Travelers, Quick Notes, UPS labels, and shipping documents. It includes .NET; WebView2 and the Windows printer drivers must also be installed.</p>
         <Button asChild><a href={travelerAgentDownloadUrl}>Download PrintersHero Print Agent</a></Button>
         <ol className="list-decimal space-y-1 pl-5 text-sm">
-          <li>Install or locate the existing Print Agent on that workstation. For an update, extract over its stable folder and run <code>setup-agent.cmd</code>; setup reuses its saved pairing and startup task.</li>
+          <li>Install or locate the existing Print Agent on that workstation. For an update, extract the new download and open setup. Existing pairing is reused.</li>
           <li>Pair a new installation with one token below. That token authorizes this installation to claim this tenant's assigned print jobs and report its queues; it is not a token per printer. Create another only for a different installation, a revoked or lost pairing, or a compromised token.</li>
           <li>Confirm the agent reports version 1.0.28 or newer and its installed Windows queues below. An older agent can use only its original Traveler queue.</li>
           <li><Link className="underline" to="/settings/printers">Create a printer profile</Link> for each exact queue, choose its document purpose and media, set defaults, then use Test Print. Spool submission still requires checking the physical printer.</li>
         </ol>
-        <p className="text-xs text-muted-foreground">On the workstation, run <code>.\setup-agent.ps1 -Check</code> for installation, task, process, and API diagnostics. Use <code>.\scripts\manage-agent-task.ps1 -Action status</code> to inspect the startup task, or <code>.\scripts\manage-agent-task.ps1 -Action restart</code> after installing another Windows queue. Logs: <code>%LOCALAPPDATA%\PrintersHero\print-agent.log</code>. Cloud deployment does not update the workstation.</p>
+        <p className="text-xs text-muted-foreground">Open PrintersHero Print Agent from the Windows Start menu to manage the connection and view logs.</p>
       </div>
       <div className="space-y-2 rounded border p-4">
         <h3 className="font-medium">Legacy Local Bridge Agent</h3>
@@ -138,6 +138,7 @@ export default function LocalBridgeSettings() {
           <div key={agent.id} className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
             <div className="min-w-0 space-y-1">
               <PrintBridgeConnection status={agent.status} connectionHealth={agent.connectionHealth} />
+              {paired && agent.status === "active" && <PrintBridgeRecovery agent={agent} />}
               <p className="font-medium">{agent.name} · {agent.status === "active" ? "Registered / enabled" : agent.status}</p>
               <p className="text-sm text-muted-foreground">Workstation: {agent.machineLabel || "Not paired yet"} · Reported version: {agent.agentVersion || "Not reported"}</p>
               <p className="text-sm text-muted-foreground">Initial Traveler queue: {agent.configuredTravelerPrinterName || "Not configured"}</p>

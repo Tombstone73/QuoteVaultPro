@@ -1,50 +1,29 @@
-PrintersHero Print Agent
+# PrintersHero Print Agent for Windows
 
-1. Extract this complete folder to a stable local location.
-2. Create a Local Bridge / Print Agent pairing token in PrintersHero Settings.
-3. Double-click setup-agent.cmd.
-4. Approve the one-time Windows administrator prompt for the signed-in Windows
-   user. It creates the startup task. If it fails, the Administrator setup
-   window shows the error and stays open.
-5. If prompted, install Microsoft Edge WebView2 Runtime from the official
-   Microsoft page, then run setup again.
-6. Choose the initial Traveler Windows printer queue, then paste the pairing
-   token. Add other queues as printer profiles in PrintersHero after setup.
-   Production setup uses https://api.printershero.com (not the web-app URL).
-7. When every setup check shows [OK], create or review printer profiles for
-   the reported queues and run Test Print for each intended media type.
+Install the Print Agent on the Windows workstation with the printer drivers and Microsoft Edge WebView2 Runtime. Extract the complete release ZIP and open **setup-agent.cmd** while signed in as the Windows user who prints. Run setup normally from File Explorer. The agent and shortcuts are installed for that user.
 
-The installed task loads the current saved pairing configuration at every
-startup, so a successful setup uses the selected token immediately. It uses a
-direct Supabase Realtime wake subscription and negotiated presence. With a
-compatible, opted-in backend, idle presence does not access PostgreSQL. An
-authoritative recovery check catches missed signals every ten minutes by
-default. The backend can configure this interval.
-A heartbeat discovers queued work after a missed wake; claimed, failed and
-submitted jobs are never automatically replayed. Keep the extracted package
-folder in its chosen location after setup.
+## Install or upgrade
 
-For diagnostics run: setup-agent.ps1 -Check
-For removal run:     setup-agent.ps1 -Uninstall
+- For a first installation, follow setup to select the original Traveler queue and enter the PrintersHero pairing token. Use PrintersHero printer profiles to map additional queues on the same workstation.
+- For an upgrade or repair, extract the updated ZIP and open setup again. Setup reuses complete saved pairing, API, and printer settings and works without an API request. The downloaded folder can be removed after setup.
+- If an installation is already printing, setup stages the new files for the next Windows sign-in. After current printing finishes, you can also exit the old agent and launch the new one from Start. For an older agent without an Exit command, use the next sign-in.
+- To include a desktop shortcut, pass **-DesktopShortcut** to setup. The **PrintersHero Print Agent** Start Menu entry is always installed.
 
-See README.md for troubleshooting and release-build details.
+## Start and manage
 
-Shipping documents use the same paired agent and a profile's exact Windows queue.
-Enable Packing Slip, Shipment Manifest, or Package Ticket on the printer profile
-only if its paper is suitable. Agents older than 1.0.25 cannot receive these jobs.
-Submitted means accepted by Windows, not confirmed physical printing.
-UPS labels require agent 1.0.26 or newer, a shipping-label printer profile,
-and a Windows printer driver configured for 4 x 6 inch stock. The agent prints
-the GIF through Windows; it does not send ZPL directly.
-One paired 1.0.30 installation can serve multiple Windows printer queues. A
-pairing token identifies the installation, not each physical printer. To add
-a newly installed queue, restart the agent, then map it on the Printers page.
-Use scripts\manage-agent-task.ps1 -Action restart to restart the task.
+Open **PrintersHero Print Agent** from the Windows Start menu or double-click its tray icon. The window shows the local printer, workstation, connection, last successful heartbeat, and startup setting. **Stop** pauses printing with the window still available. **Restart** reconnects the print worker. Stop, Restart, and Exit wait for an idle queue by asking you to finish an active job first. Closing the management window hides it in the tray.
 
-Shipping Labels Test Print includes a portrait 4x6 alignment page, an inset
-border, four corner marks and a non-shipping TEST barcode. Physical printer
-alignment still requires an operator-observed test.
+PrintersHero’s **Start Print Agent** button can open the installed app on the computer running the browser. If the printer is on another workstation, open PrintersHero Print Agent there. For older installs and browsers that do not open the app, use the Windows Start menu.
 
-Production Item Labels use the printer profile's configured portrait media.
-Enable Production Item Labels on the profile and match its label width and
-height to a media form reported by that queue's Windows driver.
+Windows starts the agent at sign-in in the interactive user session. The task allows battery operation, does not require network access at logon, and can retry a failed process up to three times at one-minute intervals. The app reconnects after transient outages using bounded backoff. If printing stopped mid-job, check the printer before deciding whether to retry. Reconnecting only wakes work that is still queued.
+
+## Support and uninstall
+
+- **Open log folder** opens %LOCALAPPDATA%\PrintersHero, containing print-agent.log and print-agent-launcher.log.
+- Run setup-agent.cmd with **-Check** for local installation diagnostics. Connection confirmation comes from the running agent.
+- Run setup-agent.cmd with **-Uninstall** after printing finishes to remove the managed task, shortcuts, protocol, and installed release files. Keep pairing for a later reinstall or opt to remove the local settings during uninstall.
+- The app needs the signed-in user’s desktop, printer visibility, and WebView2. Keep the dedicated print workstation signed in for unattended printing.
+
+## Release build
+
+From the repository root, run windows-print-agent\scripts\build-release.ps1. The self-contained win-x64 ZIP is written to windows-print-agent\release\PrintersHero-Traveler-Print-Agent-win-x64.zip. Copy the validated ZIP to server\assets\print-agent for the authenticated PrintersHero download. Customers install the new version on their workstations.
