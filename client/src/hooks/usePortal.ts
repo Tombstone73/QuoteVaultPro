@@ -151,12 +151,15 @@ export type PortalCartLineDto = PortalStorePriceRequest & {
   treeVersionId: string;
   widthIn: number | null;
   heightIn: number | null;
+  customTitle?: string | null;
 };
 export type PortalCartDto = {
   id: string | null;
   version: number;
   canOrder: boolean;
   orderingBlockedReason?: string | null;
+  orderDetails?: import('@shared/portalStorefrontOrderDetails').PortalStorefrontOrderDetails;
+  identifierPolicy?: import('@shared/orderIntakePolicy').OrderIdentifierPolicy;
   lines: PortalCartLineDto[];
   files: Array<{ id: string; lineId: string; fileName: string; sizeBytes: number }>;
 };
@@ -165,8 +168,9 @@ export type PortalCartReviewDto = {
   reviewToken: string;
   currency: string;
   fulfillmentMethod: 'pickup';
+  orderDetails?: import('@shared/portalStorefrontOrderDetails').PortalStorefrontOrderDetails;
   pickupLocation: { name: string; line1: string; line2: string | null; city: string; state: string; postalCode: string; country: string };
-  lines: Array<{ id: string; productName: string; quantity: number; totalCents: number }>;
+  lines: Array<{ id: string; productName: string; customTitle?: string | null; quantity: number; totalCents: number }>;
   subtotalCents: number;
   taxCents: number;
   shippingCents: number;
@@ -183,7 +187,7 @@ export function usePortalCart() {
   });
 }
 
-export function portalCartRequest<T>(path: string, method: 'POST' | 'PUT' | 'DELETE', body?: unknown) {
+export function portalCartRequest<T>(path: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', body?: unknown) {
   return portalFetch<T>(`/api/portal/cart${path}`, {
     method, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });

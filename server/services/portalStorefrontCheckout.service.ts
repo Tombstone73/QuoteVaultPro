@@ -27,6 +27,11 @@ import { storageApplicationService } from './storage/StorageApplicationService';
 import { isCurrentCartReview } from './portalStorefrontCheckout.policy';
 import { activePortalAccessRequired, scopedStorefrontAccessId, storefrontOrderingBlockedReason } from './portalStorefrontOrdering';
 import type { StagedPortalArtwork } from './portalArtworkSource';
+import { checkOrderIdentifiers, orderIdentifierPolicyFromSettings } from '@shared/orderIntakePolicy';
+import { dateOnlyDeadline } from '@shared/orderDeadline';
+import { withLineTitle } from '@shared/lineItemTitle';
+import { emptyPortalStorefrontOrderDetails, portalStorefrontDetailsUpdateSchema } from '@shared/portalStorefrontOrderDetails';
+import { loadOrderIdentifierPolicy, OrderIdentifierRequiredError } from './orders/orderIntakePolicy';
 
 const lineInput = z.object({
   productId: z.string().uuid(),
@@ -91,6 +96,8 @@ async function cartDto(executor: typeof db | Transaction, cart: CartRow | null, 
   return {
     id: cart?.id ?? null, version: cart?.version ?? 0, canOrder: orderingBlockedReason === null,
     orderingBlockedReason,
+    orderDetails: cart?.orderDetails ?? emptyPortalStorefrontOrderDetails,
+    identifierPolicy: await loadOrderIdentifierPolicy(scope.organizationId, executor),
     lines: (cart?.lines ?? []).map(line => ({ ...line, productName: nameById.get(line.productId) ?? 'Unavailable Product' })),
     files: files.filter(file => cart?.lines.some(line => line.id === file.lineId)),
   };
@@ -151,10 +158,34 @@ export async function updatePortalStorefrontCartLine(req: Request, lineId: strin
     if (!current) throw new PortalAccessError(404, 'Cart item not found.');
     if (current.productId !== next.productId) throw new PortalAccessError(400, 'Replace this cart item by removing it and adding the new Product.');
     const [updated] = await tx.update(portalStorefrontCarts).set({
-      lines: cart.lines.map(line => line.id === lineId ? { ...next, id: lineId } : line),
+      lines: cart.lines.map(line => line.id === lineId ? { ...next, id: lineId, customTitle: line.customTitle } : line),
       version: cart.version + 1, review: null, updatedAt: new Date(),
     }).where(eq(portalStorefrontCarts.id, cart.id)).returning();
     return cartDto(tx, updated!, scope);
+  });
+}
+
+export async function updatePortalStorefrontOrderDetails(req: Request) {
+  const scope = scopedAccess(req);
+  const parsed = portalStorefrontDetailsUpdateSchema.safeParse(req.body);
+  if (!parsed.success) throw new PortalAccessError(400, parsed.error.issues[0]?.message ?? 'Invalid Order details.');
+  const { cartId, version, orderDetails, lineTitles } = parsed.data;
+  return db.transaction(async tx => {
+    await requireOrdering(req, scope, tx);
+    const cart = await findOpenCart(tx, scope, true);
+    if (!cart || cart.id !== cartId) throw new PortalAccessError(404, 'Cart not found.');
+    if (cart.version !== version) throw new PortalAccessError(409, 'The cart changed. Reload the cart before saving Order details.');
+    const lines = new Map(cart.lines.map(line => [line.id, line]));
+    if (Object.keys(lineTitles).some(lineId => !lines.has(lineId))) throw new PortalAccessError(404, 'Cart item not found.');
+    const headerChanged = !isDeepStrictEqual(cart.orderDetails ?? emptyPortalStorefrontOrderDetails, orderDetails);
+    const linesChanged = Object.entries(lineTitles).some(([lineId, title]) => (lines.get(lineId)?.customTitle ?? null) !== title);
+    if (!headerChanged && !linesChanged) return cartDto(tx, cart, scope);
+    const [saved] = await tx.update(portalStorefrontCarts).set({
+      orderDetails,
+      lines: cart.lines.map(line => Object.hasOwn(lineTitles, line.id) ? { ...line, customTitle: lineTitles[line.id] } : line),
+      version: cart.version + 1, review: null, updatedAt: new Date(),
+    }).where(eq(portalStorefrontCarts.id, cart.id)).returning();
+    return cartDto(tx, saved!, scope);
   });
 }
 
@@ -257,6 +288,11 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
   if (!organization || !settings || !pickup?.line1 || !pickup.city || !pickup.state || !pickup.postalCode) {
     throw new PortalAccessError(409, 'Pickup location is incomplete in Company Settings. Contact the shop before placing this Order.');
   }
+  const identifierPolicy = orderIdentifierPolicyFromSettings(organization.settings);
+  const details = cart.orderDetails ?? emptyPortalStorefrontOrderDetails;
+  const { issue, ...identifiers } = checkOrderIdentifiers(identifierPolicy, details);
+  if (issue) throw new PortalAccessError(409, issue.message);
+  const orderDetails = { ...identifiers, requestedDate: details.requestedDate };
   const currency = String(organization.settings?.currency || 'USD').toUpperCase();
   if (currency !== 'USD') throw new PortalAccessError(409, 'Online ordering is not yet configured for this currency. Contact the shop for a Quote.');
   const preferences = organization.settings?.preferences;
@@ -311,10 +347,12 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
   const taxCents = Math.round(totals.taxAmount * 100);
   const summary = {
     cartVersion: cart.version, currency, fulfillmentMethod: 'pickup' as const,
+    identifierPolicy, orderDetails,
     pickupLocation: { name: settings.companyName, line1: pickup.line1, line2: pickup.line2 ?? null,
       city: pickup.city, state: pickup.state, postalCode: pickup.postalCode, country: pickup.country || 'US' },
     lines: pricedLines.map(({ line, product, price }) => ({ id: line.id, productId: product.id,
-      treeVersionId: line.treeVersionId, productName: product.name, quantity: line.quantity, totalCents: price.lineTotalCents })),
+      treeVersionId: line.treeVersionId, productName: product.name, customTitle: line.customTitle ?? null,
+      quantity: line.quantity, totalCents: price.lineTotalCents })),
     subtotalCents, taxCents, shippingCents: 0, totalCents: subtotalCents + taxCents,
   };
   return { summary, pricedLines, totals, files };
@@ -386,11 +424,16 @@ export async function submitPortalStorefrontCart(req: Request) {
       auditDescription: `Customer placed portal pickup Order from cart ${cart.id}.`,
       payload: {
         customerId: scope.customerId, contactId: scope.contactId, createdByUserId: scope.userId!, status: 'new',
+        label: priced.summary.orderDetails.label, poNumber: priced.summary.orderDetails.poNumber,
+        ...(priced.summary.orderDetails.requestedDate ? {
+          deadlineJson: { requested: dateOnlyDeadline(priced.summary.orderDetails.requestedDate), accepted: null },
+        } : {}),
         shippingMethod: 'pickup', shippingCents: 0, shippingChargeDecision: 'unset',
         productionIntakePolicy: 'deferred', taxRate: priced.totals.taxRate,
         taxAmount: priced.totals.taxAmount, taxableSubtotal: priced.totals.taxableSubtotal,
         lineItems: priced.pricedLines.map(({ line, product, price, widthIn, heightIn, selections, blankCoroplast, requiresProofApproval, requiresPrepress, productTypeName }, index) => ({
           productId: product.id, productType: productTypeName, description: product.name,
+          ...(line.customTitle ? { specsJson: withLineTitle(null, line.customTitle) } : {}),
           width: widthIn ?? 0, height: heightIn ?? 0, quantity: line.quantity,
           unitPrice: price.lineTotalCents / 100 / line.quantity, totalPrice: price.lineTotalCents / 100,
           selectedOptions: price.pbv2SnapshotJson.selectedOptions ?? [], optionSelectionsJson: selections,
@@ -402,7 +445,8 @@ export async function submitPortalStorefrontCart(req: Request) {
         })),
       },
     }).catch(error => {
-      if (error instanceof CanonicalOrderOperationError && error.code === 'ORDER_IDENTITY_REQUIRED') {
+      if (error instanceof OrderIdentifierRequiredError ||
+          (error instanceof CanonicalOrderOperationError && error.code === 'ORDER_IDENTITY_REQUIRED')) {
         throw new PortalAccessError(409, error.message);
       }
       throw error;
