@@ -48,6 +48,7 @@ export type PortalSessionDto = {
     canViewOrders: boolean;
     canViewQuotes: boolean;
     canPlaceOrders: boolean;
+    orderingBlockedReason?: string | null;
     canRespondToQuotes: boolean;
     canRespondToProofs: boolean;
     canUploadFiles: boolean;
@@ -154,6 +155,7 @@ export type PortalCartDto = {
   id: string | null;
   version: number;
   canOrder: boolean;
+  orderingBlockedReason?: string | null;
   lines: PortalCartLineDto[];
   files: Array<{ id: string; lineId: string; fileName: string; sizeBytes: number }>;
 };
@@ -174,7 +176,10 @@ export type PortalCartSubmitDto =
   | { status: 'changed'; review: PortalCartReviewDto };
 
 export function usePortalCart() {
-  return useQuery({ queryKey: ['/api/portal/cart'], queryFn: () => portalFetch<PortalCartDto>('/api/portal/cart') });
+  return useQuery({
+    queryKey: ['/api/portal/cart'], queryFn: () => portalFetch<PortalCartDto>('/api/portal/cart'),
+    refetchOnMount: 'always', refetchOnWindowFocus: 'always',
+  });
 }
 
 export function portalCartRequest<T>(path: string, method: 'POST' | 'PUT' | 'DELETE', body?: unknown) {

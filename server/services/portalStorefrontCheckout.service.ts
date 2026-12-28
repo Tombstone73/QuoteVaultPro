@@ -19,7 +19,8 @@ import { priceLineItem } from './pricing/PricingService';
 import { isUnprintedCoroplast } from '@shared/blankCoroplast';
 import { recordPortalFollowUpItem } from './portalFollowUps';
 import { storageApplicationService } from './storage/StorageApplicationService';
-import { canPortalPlaceOrder, isCurrentCartReview } from './portalStorefrontCheckout.policy';
+import { isCurrentCartReview } from './portalStorefrontCheckout.policy';
+import { activePortalAccessRequired, scopedStorefrontAccessId, storefrontOrderingBlockedReason } from './portalStorefrontOrdering';
 
 const lineInput = z.object({
   productId: z.string().uuid(),
@@ -31,26 +32,19 @@ const lineInput = z.object({
 }).strict();
 
 type CartRow = typeof portalStorefrontCarts.$inferSelect;
-type AccessScope = ReturnType<typeof getPortalScope> & { accessId: string; canOrder: boolean };
+type AccessScope = ReturnType<typeof getPortalScope> & { accessId: string };
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-function scopedAccess(req: Request, mutation: boolean): AccessScope {
+function scopedAccess(req: Request): AccessScope {
   const scope = getPortalScope(req);
-  const access = (req as Request & { portalAccess?: {
-    id: string; userId: string | null; organizationId: string; customerId: string;
-    contactId: string | null; status: string; accessRole: string;
-  } | null; staffPortalPreview?: unknown }).portalAccess;
-  if (!access || access.status !== 'ACTIVE' || access.userId !== scope.userId ||
-      access.organizationId !== scope.organizationId || access.customerId !== scope.customerId ||
-      access.contactId !== scope.contactId) {
-    throw new PortalAccessError(403, 'Active customer portal access is required.');
-  }
-  const staffPreview = Boolean((req as Request & { staffPortalPreview?: unknown }).staffPortalPreview);
-  const canOrder = canPortalPlaceOrder(access.accessRole, staffPreview);
-  if (mutation && !canOrder) {
-    throw new PortalAccessError(403, 'A Buyer or Company Admin portal account is required to place Orders.');
-  }
-  return { ...scope, accessId: access.id, canOrder };
+  const accessId = scopedStorefrontAccessId(req, scope);
+  if (!accessId) throw new PortalAccessError(403, activePortalAccessRequired);
+  return { ...scope, accessId };
+}
+
+async function requireOrdering(req: Request, scope: AccessScope, tx?: Transaction) {
+  const message = await storefrontOrderingBlockedReason(req, scope, tx);
+  if (message) throw new PortalAccessError(403, message);
 }
 
 async function findOpenCart(executor: typeof db | Transaction, scope: AccessScope, lock = false): Promise<CartRow | null> {
@@ -76,7 +70,7 @@ async function getOrCreateOpenCart(tx: Transaction, scope: AccessScope): Promise
   return cart;
 }
 
-async function cartDto(executor: typeof db | Transaction, cart: CartRow | null, scope: AccessScope) {
+async function cartDto(executor: typeof db | Transaction, cart: CartRow | null, scope: AccessScope, orderingBlockedReason: string | null = null) {
   const productIds = Array.from(new Set((cart?.lines ?? []).map(line => line.productId)));
   const names = productIds.length ? await executor.select({ id: products.id, name: products.name })
     .from(products).where(and(eq(products.organizationId, scope.organizationId), inArray(products.id, productIds))) : [];
@@ -89,15 +83,18 @@ async function cartDto(executor: typeof db | Transaction, cart: CartRow | null, 
     eq(portalStorefrontCartFiles.cartId, cart.id), isNull(portalStorefrontCartFiles.removedAt),
   )) : [];
   return {
-    id: cart?.id ?? null, version: cart?.version ?? 0, canOrder: scope.canOrder,
+    id: cart?.id ?? null, version: cart?.version ?? 0, canOrder: orderingBlockedReason === null,
+    orderingBlockedReason,
     lines: (cart?.lines ?? []).map(line => ({ ...line, productName: nameById.get(line.productId) ?? 'Unavailable Product' })),
     files: files.filter(file => cart?.lines.some(line => line.id === file.lineId)),
   };
 }
 
 export async function getPortalStorefrontCart(req: Request) {
-  const scope = scopedAccess(req, false);
-  return cartDto(db, await findOpenCart(db, scope), scope);
+  const scope = scopedAccess(req);
+  const [cart, blockedReason] = await Promise.all([findOpenCart(db, scope), storefrontOrderingBlockedReason(req, scope)]);
+  if (blockedReason === activePortalAccessRequired) throw new PortalAccessError(403, blockedReason);
+  return cartDto(db, cart, scope, blockedReason);
 }
 
 async function checkedLine(req: Request, raw: unknown): Promise<PortalStorefrontCartLine> {
@@ -122,9 +119,11 @@ async function checkedLine(req: Request, raw: unknown): Promise<PortalStorefront
 }
 
 export async function addPortalStorefrontCartLine(req: Request) {
-  const scope = scopedAccess(req, true);
+  const scope = scopedAccess(req);
+  await requireOrdering(req, scope);
   const line = await checkedLine(req, req.body);
   return db.transaction(async tx => {
+    await requireOrdering(req, scope, tx);
     const cart = await getOrCreateOpenCart(tx, scope);
     if (cart.lines.length >= 30) throw new PortalAccessError(409, 'The cart already has 30 items.');
     const [updated] = await tx.update(portalStorefrontCarts).set({
@@ -135,9 +134,11 @@ export async function addPortalStorefrontCartLine(req: Request) {
 }
 
 export async function updatePortalStorefrontCartLine(req: Request, lineId: string) {
-  const scope = scopedAccess(req, true);
+  const scope = scopedAccess(req);
+  await requireOrdering(req, scope);
   const next = await checkedLine(req, req.body);
   return db.transaction(async tx => {
+    await requireOrdering(req, scope, tx);
     const cart = await findOpenCart(tx, scope, true);
     if (!cart) throw new PortalAccessError(404, 'Cart not found.');
     const current = cart.lines.find(line => line.id === lineId);
@@ -152,8 +153,9 @@ export async function updatePortalStorefrontCartLine(req: Request, lineId: strin
 }
 
 export async function removePortalStorefrontCartLine(req: Request, lineId: string) {
-  const scope = scopedAccess(req, true);
+  const scope = scopedAccess(req);
   return db.transaction(async tx => {
+    await requireOrdering(req, scope, tx);
     const cart = await findOpenCart(tx, scope, true);
     if (!cart || !cart.lines.some(line => line.id === lineId)) throw new PortalAccessError(404, 'Cart item not found.');
     const now = new Date();
@@ -170,7 +172,8 @@ export async function removePortalStorefrontCartLine(req: Request, lineId: strin
 }
 
 export async function uploadPortalStorefrontCartFile(req: Request, lineId: string) {
-  const scope = scopedAccess(req, true);
+  const scope = scopedAccess(req);
+  await requireOrdering(req, scope);
   const cart = await findOpenCart(db, scope);
   if (!cart || !cart.lines.some(line => line.id === lineId)) throw new PortalAccessError(404, 'Cart item not found.');
   const submission = parsePortalFileSubmissionPayload(req.body);
@@ -186,6 +189,7 @@ export async function uploadPortalStorefrontCartFile(req: Request, lineId: strin
     resource: { organizationId: scope.organizationId, resourceType: 'customer', resourceId: scope.customerId },
     source: { kind: 'buffer', buffer: submission.buffer, originalFilename: submission.fileName, mimeType: submission.mimeType },
     persistLink: async (tx, stored) => {
+      await requireOrdering(req, scope, tx);
       // An upload can outlive a cart mutation. Recheck ownership before linking.
       const [live] = await tx.select().from(portalStorefrontCarts).where(and(
         eq(portalStorefrontCarts.id, cart.id), eq(portalStorefrontCarts.organizationId, scope.organizationId),
@@ -207,8 +211,9 @@ export async function uploadPortalStorefrontCartFile(req: Request, lineId: strin
 }
 
 export async function removePortalStorefrontCartFile(req: Request, fileId: string) {
-  const scope = scopedAccess(req, true);
+  const scope = scopedAccess(req);
   return db.transaction(async tx => {
+    await requireOrdering(req, scope, tx);
     const cart = await findOpenCart(tx, scope, true);
     if (!cart) throw new PortalAccessError(404, 'Cart not found.');
     const [file] = await tx.update(portalStorefrontCartFiles).set({ removedAt: new Date() }).where(and(
@@ -292,11 +297,13 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
 }
 
 export async function reviewPortalStorefrontCart(req: Request) {
-  const scope = scopedAccess(req, true);
+  const scope = scopedAccess(req);
+  await requireOrdering(req, scope);
   const cart = await findOpenCart(db, scope);
   if (!cart) throw new PortalAccessError(409, 'Cart is empty.');
   const priced = await calculateReview(req, cart, scope);
   return db.transaction(async tx => {
+    await requireOrdering(req, scope, tx);
     const locked = await findOpenCart(tx, scope, true);
     if (!locked || locked.id !== cart.id || locked.version !== cart.version) {
       throw new PortalAccessError(409, 'Cart changed while totals were calculated. Review the current cart again.');
@@ -311,11 +318,12 @@ export async function reviewPortalStorefrontCart(req: Request) {
 const submitInput = z.object({ reviewToken: z.string().uuid(), submissionKey: z.string().uuid() }).strict();
 
 export async function submitPortalStorefrontCart(req: Request) {
-  const scope = scopedAccess(req, true);
+  const scope = scopedAccess(req);
   const parsed = submitInput.safeParse(req.body);
   if (!parsed.success) throw new PortalAccessError(400, 'Review the current cart before placing the Order.');
   const { reviewToken, submissionKey } = parsed.data;
   return withOperationalEventScope(() => db.transaction(async tx => {
+    await requireOrdering(req, scope, tx);
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`portal-checkout:${scope.organizationId}:${submissionKey}`}))`);
     const [prior] = await tx.select().from(portalStorefrontCarts).where(and(
       eq(portalStorefrontCarts.organizationId, scope.organizationId), eq(portalStorefrontCarts.submissionKey, submissionKey),

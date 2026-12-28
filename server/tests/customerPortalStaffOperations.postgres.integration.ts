@@ -5,7 +5,7 @@ import request from 'supertest';
 import { and, eq, sql } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import { portalMailScheduler } from '../services/accountMailScheduling';
-import { auditLogs, customers, customerContacts, customerContactLinks, customerPortalAccess, organizationAiSettings, organizations, users, userOrganizations } from '@shared/schema';
+import { auditLogs, customers, customerContacts, customerContactLinks, customerPortalAccess, customerPortalCompanySettings, organizationAiSettings, organizations, users, userOrganizations } from '@shared/schema';
 import { deliverNextPortalMail } from '../services/portalMailWorker';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
@@ -17,6 +17,50 @@ import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
 
 const url = safeTestDatabaseUrl({ TEST_DATABASE_URL: process.env.TEST_DATABASE_URL });
 if (!url || url !== process.env.DATABASE_URL || !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname)) throw new Error('Disposable loopback PostgreSQL required');
+
+test('owner and admin can manage tenant-scoped ordering separately from portal access, with one audit per change', async () => {
+  const org = randomUUID(), other = randomUUID(), user = randomUUID();
+  await db.insert(organizations).values([org, other].map(id => ({ id, name: 'Ordering organization', slug: id })));
+  await db.insert(users).values({ id: user, role: 'admin' });
+  const [customer, foreign] = await db.insert(customers).values([org, other].map(organizationId => ({ organizationId, companyName: 'Ordering customer' }))).returning();
+  await db.insert(customerPortalCompanySettings).values({ organizationId: org, customerId: customer.id, state: 'suspended' });
+  const app = express();
+  app.use(express.json());
+  const identity: express.RequestHandler = (req, _res, next) => {
+    const role = req.get('x-test-role') ?? 'admin';
+    Object.assign(req, { user: { id: user, accountType: 'INTERNAL_USER', role }, organizationId: org, orgRole: role });
+    next();
+  };
+  const requireOrgOwnerAdmin: express.RequestHandler = (req, res, next) => {
+    if (req.orgRole === 'owner' || req.orgRole === 'admin') next();
+    else res.sendStatus(403);
+  };
+  registerCustomerPortalAccessAdminRoutes(app, { isAuthenticated: identity, tenantContext: identity, requireOrgOwnerAdmin });
+  const path = '/api/customer-portal-onboarding/online-ordering';
+  const customerPath = `/api/customers/${customer.id}/portal-ordering`;
+  const enable = { enabled: true, expectedEnabled: false };
+  const pause = { enabled: false, expectedEnabled: true };
+
+  await request(app).get(path).expect(200).expect(res => expect(res.body.data.enabled).toBe(false));
+  await request(app).patch(path).set('x-test-role', 'employee').send(enable).expect(403);
+  await request(app).patch(`/api/customers/${foreign.id}/portal-ordering`).send(enable).expect(404);
+  await request(app).patch(customerPath).send({ ...enable, organizationId: other }).expect(400);
+  await request(app).patch(path).set('x-test-role', 'owner').send(enable).expect(200);
+  await request(app).patch(path).send(enable).expect(200);
+  await request(app).patch(customerPath).send(enable).expect(200);
+  await request(app).patch(customerPath).send(enable).expect(200);
+  await request(app).get('/api/customer-portal-onboarding/companies?filter=ordering_enabled').expect(200).expect(res => {
+    expect(res.body.data.rows).toEqual([expect.objectContaining({ customerId: customer.id, companyPortalState: 'suspended', portalOrderingEnabled: true })]);
+  });
+  await request(app).patch(path).send(pause).expect(200);
+  const [company] = await db.select().from(customerPortalCompanySettings).where(eq(customerPortalCompanySettings.customerId, customer.id));
+  expect(company).toMatchObject({ state: 'suspended', portalOrderingEnabled: true });
+  expect((await db.select().from(organizations).where(eq(organizations.id, other)))[0].portalOrderingEnabled).toBe(false);
+  const records = await db.select().from(auditLogs).where(eq(auditLogs.organizationId, org));
+  expect(records).toHaveLength(3);
+  expect(records).toEqual(expect.arrayContaining([expect.objectContaining({ entityId: customer.id, userId: user,
+    actionType: 'PORTAL_CUSTOMER_ORDERING_CHANGED', oldValues: { portalOrderingEnabled: false }, newValues: { portalOrderingEnabled: true } })]));
+});
 
 test('portal admin operations deny employee and foreign targets; only fresh human GO changes role and audits once', async () => {
   // Migration-only column omitted by the local db:push bootstrap.

@@ -78,6 +78,7 @@ type InviteTokenLike = {
 type CompanySettingLike = {
   customerId: string;
   state: PortalCompanyState | string;
+  portalOrderingEnabled?: boolean;
 };
 
 export type PortalOnboardingContact = {
@@ -102,6 +103,7 @@ export type PortalOnboardingCompanyRow = {
   customerId: string;
   companyName: string;
   companyPortalState: PortalCompanyState;
+  portalOrderingEnabled: boolean;
   primaryContactName: string | null;
   primaryContactEmail: string | null;
   eligibleContactsCount: number;
@@ -228,7 +230,7 @@ export function buildPortalOnboardingRows(input: {
   now?: Date;
 }): PortalOnboardingCompanyRow[] {
   const now = input.now ?? new Date();
-  const settingsByCustomer = new Map(input.companySettings?.map((setting) => [setting.customerId, String(setting.state) as PortalCompanyState]) ?? []);
+  const settingsByCustomer = new Map(input.companySettings?.map((setting) => [setting.customerId, setting]) ?? []);
   const contactsById = new Map(input.contacts.map((contact) => [contact.id, contact]));
   const accessByContact = new Map(input.accesses.filter((access) => access.contactId).map((access) => [access.contactId!, access]));
   const activeAccessByEmail = new Map<string, AccessLike[]>();
@@ -264,7 +266,7 @@ export function buildPortalOnboardingRows(input: {
             || (email && (activeAccessByEmail.get(email) ?? []).some((candidate) => candidate.customerId !== company.id)));
           const eligibility = baseEligibility({
             company,
-            companyPortalState: settingsByCustomer.get(company.id) ?? "enabled",
+            companyPortalState: (settingsByCustomer.get(company.id)?.state as PortalCompanyState | undefined) ?? "enabled",
             contact,
             relationship,
             duplicateEmail,
@@ -329,7 +331,8 @@ export function buildPortalOnboardingRows(input: {
       return {
         customerId: company.id,
         companyName: company.companyName,
-        companyPortalState: settingsByCustomer.get(company.id) ?? "enabled",
+        companyPortalState: (settingsByCustomer.get(company.id)?.state as PortalCompanyState | undefined) ?? "enabled",
+        portalOrderingEnabled: settingsByCustomer.get(company.id)?.portalOrderingEnabled === true,
         primaryContactName: primary?.name ?? null,
         primaryContactEmail: primary?.email ?? null,
         eligibleContactsCount: mappedContacts.filter((contact) => contact.eligible).length,
@@ -358,6 +361,7 @@ export function filterPortalOnboardingRows(rows: PortalOnboardingCompanyRow[], f
     }
     if (filter === "no_portal_access") return row.companyPortalState === "disabled" && row.activeCount === 0 && row.alreadyInvitedCount === 0;
     if (filter === "portal_enabled") return row.companyPortalState === "enabled";
+    if (filter === "ordering_enabled") return row.portalOrderingEnabled;
     if (filter === "no_eligible_email") return row.eligibleContactsCount === 0;
     if (filter === "multiple_contacts" || filter === "needs_contact_review") return row.rolloutStatus === "needs_contact_review";
     if (filter === "auto_eligible") return row.rolloutStatus === "auto_eligible";

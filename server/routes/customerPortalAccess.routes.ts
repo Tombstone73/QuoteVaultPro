@@ -193,6 +193,32 @@ export function registerCustomerPortalAccessAdminRoutes(app: Express, deps: Admi
     }
   });
 
+  app.get('/api/customer-portal-onboarding/online-ordering', ...adminGuards, async (req, res) => {
+    try {
+      const data = await operations.read('portal.ordering_settings', staffActorFromRequest(req), {});
+      res.json({ success: true, data });
+    } catch (err) { return sendRouteError(res, err); }
+  });
+
+  const orderingChange = z.object({ enabled: z.boolean(), expectedEnabled: z.boolean() }).strict();
+  app.patch('/api/customer-portal-onboarding/online-ordering', ...adminGuards, async (req, res) => {
+    const parsed = orderingChange.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ success: false, message: 'Select a valid ordering setting.' });
+    try {
+      const data = await execute(req, 'portal.set_organization_ordering', parsed.data);
+      res.json({ success: true, data });
+    } catch (err) { return sendRouteError(res, err); }
+  });
+
+  app.patch('/api/customers/:customerId/portal-ordering', ...adminGuards, async (req, res) => {
+    const parsed = orderingChange.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ success: false, message: 'Select a valid ordering setting.' });
+    try {
+      const data = await execute(req, 'portal.set_customer_ordering', { ...parsed.data, customerId: req.params.customerId });
+      res.json({ success: true, data });
+    } catch (err) { return sendRouteError(res, err); }
+  });
+
   app.get("/api/customer-portal-onboarding/export.csv", ...adminGuards, async (req, res) => {
     try {
       const result = await operations.read('portal.exportOnboarding', staffActorFromRequest(req), req.query) as { rows: PortalOnboardingCompanyRow[] };

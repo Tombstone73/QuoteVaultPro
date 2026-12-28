@@ -24,7 +24,15 @@ export default function PortalCartPage() {
   const [error, setError] = useState<string | null>(null);
   const submissionKey = useRef<string | null>(null);
   const cart = cartQuery.data;
-  const canOrder = sessionQuery.data?.permissions.canPlaceOrders === true;
+  const canOrder = sessionQuery.data?.permissions.canPlaceOrders === true && cart?.canOrder !== false;
+  const orderingBlockedReason = cart?.orderingBlockedReason ?? sessionQuery.data?.permissions.orderingBlockedReason;
+
+  function refreshOrderingAccess(cause: unknown) {
+    if (cause instanceof PortalApiError && cause.status === 403) {
+      void queryClient.invalidateQueries({ queryKey: ['/api/portal/me'] });
+      void queryClient.invalidateQueries({ queryKey: ['/api/portal/cart'] });
+    }
+  }
 
   async function run(action: () => Promise<unknown>) {
     if (busy || !canOrder) return;
@@ -36,6 +44,7 @@ export default function PortalCartPage() {
       submissionKey.current = null;
       await queryClient.invalidateQueries({ queryKey: ['/api/portal/cart'] });
     } catch (cause) {
+      refreshOrderingAccess(cause);
       setError(cause instanceof Error ? cause.message : 'Could not update the cart. Please retry.');
     } finally { setBusy(false); }
   }
@@ -58,6 +67,7 @@ export default function PortalCartPage() {
       setReview(next);
       submissionKey.current = crypto.randomUUID();
     } catch (cause) {
+      refreshOrderingAccess(cause);
       setReview(null);
       setError(cause instanceof Error ? cause.message : 'Could not calculate checkout totals.');
     } finally { setBusy(false); }
@@ -84,6 +94,7 @@ export default function PortalCartPage() {
         await queryClient.invalidateQueries({ queryKey: ['/api/portal/orders'] });
       }
     } catch (cause) {
+      refreshOrderingAccess(cause);
       // Keep the same submission key after a timeout, so a retry can only
       // recover the original Order. Re-review on a confirmed cart conflict.
       if (cause instanceof PortalApiError && cause.status === 409) {
@@ -112,7 +123,7 @@ export default function PortalCartPage() {
       <Button asChild variant="outline"><Link to="/portal/store">Continue shopping</Link></Button>
     </header>
     {error ? <p role="alert" className="rounded-md border border-destructive/40 p-3 text-sm text-destructive">{error}</p> : null}
-    {!canOrder ? <p className="rounded-md border p-3 text-sm">A Buyer or Company Admin portal account is required to order. Staff preview and Viewer access are read-only.</p> : null}
+    {sessionQuery.data && !canOrder ? <p className="rounded-md border p-3 text-sm">{orderingBlockedReason ?? 'A Buyer or Company Admin portal account is required to order.'}</p> : null}
     {cartQuery.isPending ? <Loader2 className="animate-spin" aria-label="Loading cart" /> : cartQuery.isError ?
       <p role="alert">Could not load your cart. <Button variant="outline" onClick={() => void cartQuery.refetch()}>Retry</Button></p> :
       !cart?.lines.length ? <Card><CardContent className="py-8 text-center">Your cart is empty.</CardContent></Card> : <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_300px]">

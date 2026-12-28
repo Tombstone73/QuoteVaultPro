@@ -86,6 +86,32 @@ async function savedDesign(db: Pool) {
     where d.organization_id='inbound-bootstrap-test'`)).rows;
 }
 
+async function saveStorefrontCart(db: Pool) {
+  await db.query(`
+    insert into users (id) values ('ordering-migration-buyer');
+    insert into customers (id, organization_id, company_name) values ('ordering-migration-customer', 'inbound-bootstrap-test', 'Ordering migration fixture');
+    insert into customer_portal_company_settings (organization_id, customer_id, state)
+      values ('inbound-bootstrap-test', 'ordering-migration-customer', 'enabled');
+    insert into customer_portal_access (id, organization_id, customer_id, user_id, email, status, access_role)
+      values ('ordering-migration-access', 'inbound-bootstrap-test', 'ordering-migration-customer', 'ordering-migration-buyer', 'ordering-migration@example.invalid', 'ACTIVE', 'BUYER');
+    insert into products (id, organization_id, name, description, storefront_visible, portal_orderable)
+      values ('ordering-migration-product', 'inbound-bootstrap-test', 'Ordering migration product', 'Fixture', true, true);
+    insert into portal_storefront_carts (id, organization_id, customer_id, access_id, lines, version)
+      values ('ordering-migration-cart', 'inbound-bootstrap-test', 'ordering-migration-customer', 'ordering-migration-access',
+        '[{"productId":"ordering-migration-product","quantity":2}]', 3);
+  `);
+}
+
+async function savedStorefront(db: Pool) {
+  return (await db.query(`
+    select cart.lines, cart.version, cart.status, access.status as access_status, prefs.state, product.portal_orderable
+    from portal_storefront_carts cart
+    join customer_portal_access access on access.id=cart.access_id
+    join customer_portal_company_settings prefs on (prefs.organization_id,prefs.customer_id)=(cart.organization_id,cart.customer_id)
+    join products product on (product.organization_id,product.id)=(cart.organization_id,cart.lines->0->>'productId')
+    where cart.id='ordering-migration-cart'`)).rows;
+}
+
 function expectedRecord(migration: Entry) {
   const hash = createHash('sha256')
     .update(readFileSync(path.join(migrationsFolder, `${migration.tag}.sql`))).digest('hex');
@@ -142,6 +168,9 @@ test.each([
     const objects = await cartonObjects(db);
     const design = await savedDesign(db);
     expect(design).toHaveLength(1);
+    await saveStorefrontCart(db);
+    const storefront = await savedStorefront(db);
+    expect(storefront).toHaveLength(1);
 
     await migrate(drizzle(db), { ...migrationOptions, migrationsFolder });
     const applied = journal.entries.filter(item => item.when > auditedFrontier.when);
@@ -149,6 +178,10 @@ test.each([
     expect((await ledger(db)).slice(before.length)).toEqual(applied.map(expectedRecord));
     expect(await cartonObjects(db)).toEqual(objects);
     expect(await savedDesign(db)).toEqual(design);
+    expect(await savedStorefront(db)).toEqual(storefront);
+    expect((await db.query(`select o.portal_ordering_enabled as organization_enabled, s.portal_ordering_enabled as customer_enabled
+      from organizations o join customer_portal_company_settings s on s.organization_id=o.id
+      where s.customer_id='ordering-migration-customer'`)).rows).toEqual([{ organization_enabled: false, customer_enabled: false }]);
     expect(await cartonDefinitions(db)).toEqual(await cartonDefinitions(freshDatabase));
     await expect(db.query("update carton_design_revisions set thumbnail='changed'")).rejects.toThrow(
       'Carton revisions are immutable',

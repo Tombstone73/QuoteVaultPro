@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { and, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { PORTAL_ROLES } from '@shared/portalPermissions';
-import { customers, customerPortalCompanySettings } from '@shared/schema';
+import { auditLogs, customers, customerPortalCompanySettings, organizations } from '@shared/schema';
 import { db } from '../db';
 import { activateCustomerPortalAccess, assertCustomerPortalTransition, cancelCustomerPortalInvite, changeCustomerPortalRole, disableCustomerPortalAccess, getAccessForAdmin, listCustomerPortalAccess, suspendCustomerPortalAccess } from '../services/customerPortalAccessService';
 import { candidateTargets, enablePortalForCompanies, listPortalOnboardingBatches, listPortalOnboardingCompanies, runPortalOnboardingAction } from '../services/customerPortalOnboardingService';
@@ -33,7 +33,94 @@ async function companySelection(a: StaffOperationActor, ids: string[], tx?: Staf
   return rows.map(row => ({ ...row, state: settings.find(s => s.id === row.id)?.state ?? 'enabled' }));
 }
 
+const organizationOrderingPath = '/api/customer-portal-onboarding/online-ordering';
+const companyOrderingPath = '/api/customers/:customerId/portal-ordering';
+const orderingChange = z.object({ enabled: z.boolean(), expectedEnabled: z.boolean() }).strict();
+
+async function organizationOrdering(a: StaffOperationActor, tx?: StaffOperationTransaction) {
+  const query = (tx ?? db).select({ enabled: organizations.portalOrderingEnabled }).from(organizations)
+    .where(eq(organizations.id, a.organizationId)).limit(1);
+  const [row] = await (tx ? query.for('no key update') : query);
+  if (!row) throw new StaffOperationError(404, 'Organization unavailable.');
+  return row;
+}
+
+async function companyOrdering(a: StaffOperationActor, customerId: string, tx?: StaffOperationTransaction) {
+  const store = tx ?? db;
+  // Lock the customer even when its portal settings row has not been created yet.
+  const query = store.select({ name: customers.companyName }).from(customers)
+    .where(and(eq(customers.organizationId, a.organizationId), eq(customers.id, customerId))).limit(1);
+  const [customer] = await (tx ? query.for('no key update') : query);
+  if (!customer) throw new StaffOperationError(404, 'Customer unavailable.');
+  const [settings] = await store.select({ enabled: customerPortalCompanySettings.portalOrderingEnabled })
+    .from(customerPortalCompanySettings).where(and(eq(customerPortalCompanySettings.organizationId, a.organizationId),
+      eq(customerPortalCompanySettings.customerId, customerId))).limit(1);
+  return { name: customer.name, enabled: settings?.enabled ?? false };
+}
+
+function assertExpectedOrdering(current: boolean, change: z.infer<typeof orderingChange>) {
+  if (current !== change.expectedEnabled && current !== change.enabled) {
+    throw new StaffOperationError(409, 'Online ordering settings changed. Review the current setting.');
+  }
+}
+
+async function auditOrderingChange(tx: StaffOperationTransaction, a: StaffOperationActor, enabled: boolean, previous: boolean, customerId?: string) {
+  await tx.insert(auditLogs).values({
+    organizationId: a.organizationId, userId: a.userId, ipAddress: a.ipAddress, userAgent: a.userAgent,
+    actionType: customerId ? 'PORTAL_CUSTOMER_ORDERING_CHANGED' : 'PORTAL_ORGANIZATION_ORDERING_CHANGED',
+    entityType: customerId ? 'customer' : 'organization', entityId: customerId ?? a.organizationId,
+    description: customerId ? 'Changed customer online ordering permission.' : 'Changed organization online ordering availability.',
+    oldValues: { portalOrderingEnabled: previous }, newValues: { portalOrderingEnabled: enabled },
+  });
+}
+
 export function registerCustomerPortalOperations(ops: StaffOperationRegistry) {
+  ops.register(defineStaffRead({ id: 'portal.ordering_settings', description: 'Read organization online ordering availability.', available,
+    transports: [{ method: 'GET', path: organizationOrderingPath }], input: z.object({}).strict(), authorize: () => {},
+    read: a => organizationOrdering(a) }));
+  ops.register(defineStaffProtected({ id: 'portal.set_organization_ordering', description: 'Enable or pause storefront ordering for this organization.',
+    version: '1', effects: ['Change organization online ordering availability', 'Record the audited change'], available,
+    transports: [{ method: 'PATCH', path: organizationOrderingPath }], input: orderingChange,
+    authorize: () => {}, authorizeReceipt: () => {},
+    async preview(a, change, tx) {
+      const { enabled } = await organizationOrdering(a, tx);
+      assertExpectedOrdering(enabled, change);
+      return { summary: change.enabled ? 'Enable online ordering' : 'Pause online ordering',
+        details: { before: enabled, after: change.enabled }, revision: revision(enabled) };
+    },
+    async execute(a, change, tx) {
+      const { enabled } = await organizationOrdering(a, tx);
+      assertExpectedOrdering(enabled, change);
+      if (enabled !== change.enabled) {
+        await tx.update(organizations).set({ portalOrderingEnabled: change.enabled, updatedAt: new Date() })
+          .where(eq(organizations.id, a.organizationId));
+        await auditOrderingChange(tx, a, change.enabled, enabled);
+      }
+      return { enabled: change.enabled };
+    } }));
+  ops.register(defineStaffProtected({ id: 'portal.set_customer_ordering', description: 'Grant or revoke storefront ordering for a customer.',
+    version: '1', effects: ['Change one customer’s online ordering permission', 'Record the audited change'], available,
+    transports: [{ method: 'PATCH', path: companyOrderingPath }], input: orderingChange.extend({ customerId: id }),
+    authorize: () => {}, authorizeReceipt: async (a, { customerId }, tx) => { await companyOrdering(a, customerId, tx); },
+    async preview(a, change, tx) {
+      const { enabled, name } = await companyOrdering(a, change.customerId, tx);
+      assertExpectedOrdering(enabled, change);
+      return { summary: `${change.enabled ? 'Allow' : 'Revoke'} online ordering for ${name}`,
+        details: { customerId: change.customerId, before: enabled, after: change.enabled }, revision: revision(enabled) };
+    },
+    async execute(a, change, tx) {
+      const { customerId } = change;
+      const { enabled } = await companyOrdering(a, customerId, tx);
+      assertExpectedOrdering(enabled, change);
+      if (enabled !== change.enabled) {
+        const fields = { portalOrderingEnabled: change.enabled, updatedByUserId: a.userId, updatedAt: new Date() };
+        await tx.insert(customerPortalCompanySettings).values({ organizationId: a.organizationId, customerId, ...fields })
+          .onConflictDoUpdate({ target: [customerPortalCompanySettings.organizationId, customerPortalCompanySettings.customerId], set: fields });
+        await auditOrderingChange(tx, a, change.enabled, enabled, customerId);
+      }
+      return { customerId, enabled: change.enabled };
+    } }));
+
   const filters = z.object({ filter: z.string().max(80).optional(), search: z.string().max(256).optional() }).strict();
   ops.register(defineStaffRead({ id: 'portal.companies', description: 'Review portal onboarding eligibility and invitations.', available,
     transports: [{ method: 'GET', path: '/api/customer-portal-onboarding/companies' }], input: filters,

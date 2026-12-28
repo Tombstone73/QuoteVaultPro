@@ -18,7 +18,10 @@ export function mountDiagnosticCart(ops:StaffOperationRegistry) {
     if(!a.diagnosticCart)throw new StaffOperationError(403,'Diagnostic cart unavailable.');
     return a.diagnosticCart.resolve(a);
   };
-  const read=async(a:StaffOperationActor)=>getPortalStorefrontCart(await resolve(a));
+  const read = async (a: StaffOperationActor) => {
+    const { id, version, lines, files } = await getPortalStorefrontCart(await resolve(a));
+    return { id, version, lines, files, canOrder: false };
+  };
   ops.register(defineStaffRead({id:'portal.diagnostics.cart',description:'Read the cart of the exact login already selected in this developer diagnostic browser session.',
     input:z.object({}).strict(),transports:[{method:'GET',path:'/api/portal/cart'}],
     available:async a=>{try{await resolve(a);return true;}catch{return false;}},authorize:async a=>{await resolve(a);},read,
