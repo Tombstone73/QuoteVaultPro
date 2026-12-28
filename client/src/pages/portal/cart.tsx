@@ -4,7 +4,14 @@ import { Loader2, ShoppingCart } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
 import PortalArtworkUpload from '@/components/portal/PortalArtworkUpload';
+import { dateOnlyDeadline, formatOrderDeadline } from '@shared/orderDeadline';
+import { DEFAULT_ORDER_IDENTIFIER_POLICY, ORDER_IDENTIFIER_POLICY_LABELS } from '@shared/orderIntakePolicy';
+import {
+  emptyPortalStorefrontOrderDetails, PORTAL_LINE_TITLE_MAX, PORTAL_ORDER_LABEL_MAX, PORTAL_ORDER_PO_MAX,
+  type PortalStorefrontDetailsUpdate, type PortalStorefrontOrderDetails,
+} from '@shared/portalStorefrontOrderDetails';
 import {
   PortalApiError, portalCartRequest, usePortalCart, usePortalSession,
   type PortalCartDto, type PortalCartReviewDto, type PortalCartSubmitDto,
@@ -22,10 +29,16 @@ export default function PortalCartPage() {
   const [placed, setPlaced] = useState<Extract<PortalCartSubmitDto, { status: 'placed' }> | null>(null);
   const [cartBusy, setBusy] = useState(false);
   const [artworkBusy, setArtworkBusy] = useState(false);
+  const [draft, setDraft] = useState<PortalStorefrontDetailsUpdate | null>(null);
+  const [savedMessage, setSavedMessage] = useState<string | null>(null);
   const busy = cartBusy || artworkBusy;
   const [error, setError] = useState<string | null>(null);
   const submissionKey = useRef<string | null>(null);
   const cart = cartQuery.data;
+  const draftForCart = draft && draft.cartId === cart?.id ? draft : null;
+  const details = draftForCart?.orderDetails ?? cart?.orderDetails ?? emptyPortalStorefrontOrderDetails;
+  const identifierPolicy = cart?.identifierPolicy ?? DEFAULT_ORDER_IDENTIFIER_POLICY;
+  const currentReview = !draftForCart && review?.cartVersion === cart?.version ? review : null;
   const canOrder = sessionQuery.data?.permissions.canPlaceOrders === true && cart?.canOrder !== false;
   const orderingBlockedReason = cart?.orderingBlockedReason ?? sessionQuery.data?.permissions.orderingBlockedReason;
 
@@ -34,6 +47,32 @@ export default function PortalCartPage() {
       void queryClient.invalidateQueries({ queryKey: ['/api/portal/me'] });
       void queryClient.invalidateQueries({ queryKey: ['/api/portal/cart'] });
     }
+    if (cause instanceof PortalApiError && cause.status === 409) {
+      void queryClient.invalidateQueries({ queryKey: ['/api/portal/cart'] });
+    }
+  }
+
+  function editDetails(change: (current: PortalStorefrontDetailsUpdate) => PortalStorefrontDetailsUpdate) {
+    if (!cart?.id) return;
+    const { id, version } = cart;
+    setSavedMessage(null);
+    setDraft(current => change(current?.cartId === id ? current : {
+      cartId: id, version, orderDetails: cart.orderDetails ?? emptyPortalStorefrontOrderDetails, lineTitles: {},
+    }));
+  }
+
+  function editHeader(field: keyof PortalStorefrontOrderDetails, value: string) {
+    editDetails(current => ({ ...current, orderDetails: { ...current.orderDetails, [field]: value || null } }));
+  }
+
+  async function saveDetails() {
+    if (!draftForCart) return;
+    const saved = await portalCartRequest<PortalCartDto>('/details', 'PATCH', draftForCart);
+    queryClient.setQueryData(['/api/portal/cart'], saved);
+    setDraft(null);
+    setReview(null);
+    submissionKey.current = null;
+    setSavedMessage('Order details saved.');
   }
 
   async function run(action: () => Promise<unknown>) {
@@ -56,6 +95,7 @@ export default function PortalCartPage() {
     setBusy(true);
     setError(null);
     try {
+      await saveDetails();
       const next = await portalCartRequest<PortalCartReviewDto>('/review', 'POST');
       setReview(next);
       submissionKey.current = crypto.randomUUID();
@@ -67,19 +107,19 @@ export default function PortalCartPage() {
   }
 
   async function placeOrder() {
-    if (busy || !review || !canOrder) return;
+    if (busy || !currentReview || !canOrder) return;
     setBusy(true);
     setError(null);
     try {
       const key = submissionKey.current ?? crypto.randomUUID();
       submissionKey.current = key;
       const result = await portalCartRequest<PortalCartSubmitDto>('/submit', 'POST', {
-        reviewToken: review.reviewToken, submissionKey: key,
+        reviewToken: currentReview.reviewToken, submissionKey: key,
       });
       if (result.status === 'changed') {
         setReview(result.review);
         submissionKey.current = crypto.randomUUID();
-        setError('Product prices or tax changed. Review the updated total, then place the Order again.');
+        setError('Checkout changed. Review the updated Order details and total, then place the Order again.');
       } else {
         setPlaced(result);
         setReview(null);
@@ -119,11 +159,48 @@ export default function PortalCartPage() {
     {sessionQuery.data && !canOrder ? <p className="rounded-md border p-3 text-sm">{orderingBlockedReason ?? 'A Buyer or Company Admin portal account is required to order.'}</p> : null}
     {cartQuery.isPending ? <Loader2 className="animate-spin" aria-label="Loading cart" /> : cartQuery.isError ?
       <p role="alert">Could not load your cart. <Button variant="outline" onClick={() => void cartQuery.refetch()}>Retry</Button></p> :
-      !cart?.lines.length ? <Card><CardContent className="py-8 text-center">Your cart is empty.</CardContent></Card> : <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_300px]">
-        <div className="space-y-3">{cart.lines.map(line => <Card key={line.id}><CardHeader><CardTitle className="text-base">{line.productName}</CardTitle></CardHeader>
+      !cart?.lines.length ? <Card><CardContent className="py-8 text-center">Your cart is empty.</CardContent></Card> : <>
+      <Card>
+        <CardHeader><CardTitle className="text-base">Order details</CardTitle></CardHeader>
+        <CardContent className="space-y-3 text-sm">
+          <p className="text-muted-foreground">{ORDER_IDENTIFIER_POLICY_LABELS[identifierPolicy]}.</p>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <label className="space-y-1 font-medium">Job Label
+              <Input value={details.label ?? ''} maxLength={PORTAL_ORDER_LABEL_MAX}
+                required={identifierPolicy === 'label_required'} disabled={busy || !canOrder}
+                onChange={event => editHeader('label', event.target.value)} />
+            </label>
+            <label className="space-y-1 font-medium">Customer PO number
+              <Input value={details.poNumber ?? ''} maxLength={PORTAL_ORDER_PO_MAX}
+                required={identifierPolicy === 'po_required'} disabled={busy || !canOrder}
+                onChange={event => editHeader('poNumber', event.target.value)} />
+            </label>
+            <label className="space-y-1 font-medium">Requested pickup date
+              <Input type="date" value={details.requestedDate ?? ''} disabled={busy || !canOrder}
+                aria-describedby="pickup-date-hint" onChange={event => editHeader('requestedDate', event.target.value)} />
+              <span id="pickup-date-hint" className="block text-xs font-normal text-muted-foreground">Optional. The shop will confirm availability.</span>
+            </label>
+          </div>
+          {draftForCart ? <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="outline" disabled={busy || !canOrder} onClick={() => void run(saveDetails)}>Save Order details</Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setDraft(null); setError(null); }}>Discard edits</Button>
+          </div> : null}
+          {savedMessage ? <p role="status" className="text-muted-foreground">{savedMessage}</p> : null}
+        </CardContent>
+      </Card>
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_300px]">
+        <div className="space-y-3">{cart.lines.map((line, index) => <Card key={line.id}><CardHeader><CardTitle className="text-base">{line.productName}</CardTitle></CardHeader>
           <CardContent className="space-y-3 text-sm">
             <p>Quantity {line.quantity}{line.widthIn && line.heightIn ? ` · ${line.widthIn} × ${line.heightIn} in` : ''}</p>
             {Object.keys(line.selections).length ? <p className="text-muted-foreground">Options: {Object.entries(line.selections).map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join(', ') : String(value)}`).join(' · ')}</p> : null}
+            <label className="block space-y-1 font-medium">Job description for item {index + 1}
+              <Input placeholder="Optional" maxLength={PORTAL_LINE_TITLE_MAX} disabled={busy || !canOrder}
+                value={draftForCart && Object.hasOwn(draftForCart.lineTitles, line.id) ? draftForCart.lineTitles[line.id] ?? '' : line.customTitle ?? ''}
+                onChange={event => {
+                  const title = event.target.value;
+                  editDetails(current => ({ ...current, lineTitles: { ...current.lineTitles, [line.id]: title || null } }));
+                }} />
+            </label>
             <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="outline" asChild><Link to={`/portal/store/${encodeURIComponent(line.productId)}?cartLine=${encodeURIComponent(line.id)}`}>Edit configuration</Link></Button>
               <Button size="sm" variant="outline" disabled={busy || !canOrder} onClick={() => void run(() => portalCartRequest<PortalCartDto>(`/items/${encodeURIComponent(line.id)}`, 'DELETE'))}>Remove</Button>
@@ -146,18 +223,24 @@ export default function PortalCartPage() {
           </CardContent></Card>)}</div>
         <Card className="h-fit"><CardHeader><CardTitle className="text-base">Checkout</CardTitle></CardHeader><CardContent className="space-y-3 text-sm">
           <p>Pickup at the shop. Tax is calculated using the current policy.</p>
-          {!review ? <Button className="w-full" disabled={busy || !canOrder} onClick={() => void requestReview()}>{busy ? 'Calculating…' : 'Review totals'}</Button> : <>
-            <p className="font-medium">{review.pickupLocation.name}</p>
-            <p>{review.pickupLocation.line1}, {review.pickupLocation.city}, {review.pickupLocation.state} {review.pickupLocation.postalCode}</p>
-            {review.lines.map(line => <p key={line.id} className="flex justify-between gap-2"><span>{line.productName} × {line.quantity}</span><span>{money(line.totalCents, review.currency)}</span></p>)}
-            <p className="flex justify-between"><span>Subtotal</span><span>{money(review.subtotalCents, review.currency)}</span></p>
-            <p className="flex justify-between"><span>Tax</span><span>{money(review.taxCents, review.currency)}</span></p>
-            <p className="flex justify-between font-semibold"><span>Total</span><span>{money(review.totalCents, review.currency)}</span></p>
+          {!currentReview ? <Button className="w-full" disabled={busy || !canOrder} onClick={() => void requestReview()}>{busy ? 'Calculating…' : 'Review totals'}</Button> : <>
+            <p className="font-medium">{currentReview.pickupLocation.name}</p>
+            <p>{currentReview.pickupLocation.line1}, {currentReview.pickupLocation.city}, {currentReview.pickupLocation.state} {currentReview.pickupLocation.postalCode}</p>
+            {currentReview.orderDetails?.label ? <p className="break-words">Job Label: {currentReview.orderDetails.label}</p> : null}
+            {currentReview.orderDetails?.poNumber ? <p className="break-words">Customer PO: {currentReview.orderDetails.poNumber}</p> : null}
+            {currentReview.orderDetails?.requestedDate ? <p>Requested pickup: {formatOrderDeadline(dateOnlyDeadline(currentReview.orderDetails.requestedDate))} · Awaiting confirmation</p> : null}
+            {currentReview.lines.map(line => <div key={line.id}>
+              <p className="flex justify-between gap-2"><span>{line.productName} × {line.quantity}</span><span>{money(line.totalCents, currentReview.currency)}</span></p>
+              {line.customTitle ? <p className="break-words text-muted-foreground">{line.customTitle}</p> : null}
+            </div>)}
+            <p className="flex justify-between"><span>Subtotal</span><span>{money(currentReview.subtotalCents, currentReview.currency)}</span></p>
+            <p className="flex justify-between"><span>Tax</span><span>{money(currentReview.taxCents, currentReview.currency)}</span></p>
+            <p className="flex justify-between font-semibold"><span>Total</span><span>{money(currentReview.totalCents, currentReview.currency)}</span></p>
             <p className="text-xs text-muted-foreground">Placing this Order creates an Invoice for staff review. It does not charge you or send the Invoice.</p>
             <Button className="w-full" disabled={busy || !canOrder} onClick={() => void placeOrder()}>{busy ? 'Placing Order…' : 'Place Order'}</Button>
             <Button className="w-full" variant="outline" disabled={busy} onClick={() => void requestReview()}>Refresh totals</Button>
           </>}
         </CardContent></Card>
-      </div>}
+      </div></>}
   </div>;
 }

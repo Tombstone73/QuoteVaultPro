@@ -7,7 +7,10 @@ jest.mock('@/hooks/usePortal', () => ({
   usePortalCart: jest.fn(), usePortalSession: jest.fn(), portalCartRequest: jest.fn(),
   PortalApiError: jest.requireActual<typeof import('@/hooks/usePortal')>('@/hooks/usePortal').PortalApiError,
 }));
-jest.mock('@tanstack/react-query', () => ({ ...jest.requireActual('@tanstack/react-query'), useQueryClient: () => ({ invalidateQueries: jest.fn() }) }));
+jest.mock('@tanstack/react-query', () => ({
+  ...jest.requireActual('@tanstack/react-query'),
+  useQueryClient: () => ({ invalidateQueries: jest.fn(), setQueryData: jest.fn() }),
+}));
 
 Object.assign(globalThis, { TextDecoder, TextEncoder });
 Object.defineProperty(globalThis, 'crypto', { value: { randomUUID: () => 'submission-key-1' }, configurable: true });
@@ -87,7 +90,7 @@ test('changed checkout totals require a second explicit acceptance', async () =>
   await act(async () => { Array.from(host.querySelectorAll('button')).find(button => button.textContent === 'Review totals')?.click(); });
   await act(async () => { Array.from(host.querySelectorAll('button')).find(button => button.textContent === 'Place Order')?.click(); });
   expect(host.textContent).toContain('$43.50');
-  expect(host.textContent).toContain('Review the updated total');
+  expect(host.textContent).toContain('Review the updated Order details and total');
   expect(host.textContent).not.toContain('Order received');
   expect(request).toHaveBeenCalledTimes(2);
 });
@@ -105,4 +108,43 @@ test('failed submission preserves reviewed inputs and retries with the same key'
   const submitCalls = request.mock.calls.filter(([path]) => path === '/submit');
   expect(submitCalls).toHaveLength(2);
   expect(submitCalls[0][2].submissionKey).toBe(submitCalls[1][2].submissionKey);
+});
+
+test('shows saved identifiers and line descriptions after reload, and hides submission while details are edited', async () => {
+  const previous = cartHook.mock.results.at(-1)?.value;
+  const orderDetails = { label: 'Summer event', poNumber: 'PO-742/A', requestedDate: '2030-06-12' };
+  cartHook.mockReturnValue({ ...previous, data: { ...previous.data, identifierPolicy: 'po_required', orderDetails,
+    lines: [{ ...previous.data.lines[0], customTitle: 'Main entrance' }, previous.data.lines[1]] } });
+  await act(async () => { root.unmount(); root = createRoot(host); root.render(<MemoryRouter><PortalCartPage /></MemoryRouter>); });
+  expect(host.textContent).toContain('Customer PO required');
+  const labeledInput = (label: string) => Array.from(host.querySelectorAll('label')).find(el => el.textContent?.includes(label))?.querySelector('input');
+  expect(labeledInput('Customer PO number')?.value).toBe('PO-742/A');
+  expect(labeledInput('Customer PO number')?.required).toBe(true);
+  expect(labeledInput('Job description for item 1')?.value).toBe('Main entrance');
+
+  request.mockResolvedValue({
+    cartVersion: 2, reviewToken: 'review-1', currency: 'USD', orderDetails,
+    pickupLocation: { name: 'Shop', line1: '1 Main', city: 'Town', state: 'IN', postalCode: '46000' },
+    lines: [{ id: 'line-1', productName: 'Banner', customTitle: 'Main entrance', quantity: 2, totalCents: 4000 }],
+    subtotalCents: 4000, taxCents: 0, totalCents: 4000,
+  });
+  const button = (label: string) => Array.from(host.querySelectorAll('button')).find(el => el.textContent === label);
+  await act(async () => { button('Review totals')?.click(); });
+  expect(host.textContent).toContain('Customer PO: PO-742/A');
+  expect(host.textContent).toContain('Requested pickup: Jun 12, 2030 · Awaiting confirmation');
+  expect(host.textContent).toContain('Main entrance');
+  expect(button('Place Order')).toBeDefined();
+
+  const input = labeledInput('Job description for item 1')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'Side entrance');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(button('Place Order')).toBeUndefined();
+  request.mockResolvedValue({ ...previous.data, version: 3, orderDetails });
+  await act(async () => { button('Save Order details')?.click(); });
+  expect(request).toHaveBeenCalledWith('/details', 'PATCH', {
+    cartId: 'cart-1', version: 2, orderDetails, lineTitles: { 'line-1': 'Side entrance' },
+  });
+  expect(host.textContent).toContain('Order details saved.');
 });

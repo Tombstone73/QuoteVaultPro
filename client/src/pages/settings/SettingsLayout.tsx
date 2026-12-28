@@ -1326,7 +1326,7 @@ export function ProductionSettings() {
           id="order-intake"
           title="Order Intake"
           summary={ORDER_IDENTIFIER_POLICY_LABELS[orderIdentifierPolicy]}
-          help="Choose what staff must provide for new orders and what happens after saving."
+          help="Choose the identifiers required for new staff and storefront Orders, and what happens when staff save an Order."
         >
           <div className="space-y-2 rounded-titan-lg border border-titan-border-subtle p-4">
             <Label htmlFor="order-identifier-policy">Required order identifier</Label>
@@ -1337,7 +1337,7 @@ export function ProductionSettings() {
                 {ORDER_IDENTIFIER_POLICIES.map(value => <SelectItem key={value} value={value}>{ORDER_IDENTIFIER_POLICY_LABELS[value]}</SelectItem>)}
               </SelectContent>
             </Select>
-            <p className="text-titan-xs text-titan-text-muted">In either-field mode, one identifier is enough and staff can enter both.</p>
+            <p className="text-titan-xs text-titan-text-muted">In either-field mode, staff and storefront buyers can enter one or both identifiers.</p>
           </div>
           <div className="space-y-2 rounded-titan-lg border border-titan-border-subtle p-4">
             <Label htmlFor="order-save-routing-mode">After saving a new order</Label>

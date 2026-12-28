@@ -92,11 +92,20 @@ async function additionalAccess(role: 'BUYER' | 'COMPANY_ADMIN' | 'VIEWER' | 'BI
   });
 }
 
+async function saveTestOrderDetails(makeRequest: (body?: Record<string, unknown>) => Request) {
+  const cart = await checkout.getPortalStorefrontCart(makeRequest());
+  await checkout.updatePortalStorefrontOrderDetails(makeRequest({
+    cartId: cart.id, version: cart.version, lineTitles: {},
+    orderDetails: { label: 'Synthetic storefront job', poNumber: null, requestedDate: null },
+  }));
+}
+
 async function prepareOneLineCart(makeRequest: (body?: Record<string, unknown>) => Request) {
   await checkout.addPortalStorefrontCartLine(makeRequest({
     productId, treeVersionId: treeId, quantity: 1, widthIn: 24, heightIn: 18,
     selections: validSelections(),
   }));
+  await saveTestOrderDetails(makeRequest);
   return checkout.reviewPortalStorefrontCart(makeRequest());
 }
 
@@ -340,7 +349,8 @@ databaseTest('canonical two-line checkout persists exactly one Order, linked Inv
   const readback = await checkout.getPortalStorefrontCart(request());
   expect(readback.lines).toHaveLength(2);
   expect(readback.lines.map(line => line.quantity)).toEqual([1, 2]);
-  for (const [index, line] of readback.lines.entries()) {
+  for (let index = 0; index < readback.lines.length; index++) {
+    const line = readback.lines[index];
     const fileRecordId = randomUUID();
     await pool.query(`insert into file_records
       (id, organization_id, original_filename, mime_type, size_bytes)
@@ -352,6 +362,7 @@ databaseTest('canonical two-line checkout persists exactly one Order, linked Inv
     [organizationId, readback.id, line.id, fileRecordId, `checkout-${index + 1}.png`]);
   }
   await pool.query(`update portal_storefront_carts set version = version + 1 where id = $1`, [readback.id]);
+  await saveTestOrderDetails(request);
   const review = await checkout.reviewPortalStorefrontCart(request());
   expect(review).toMatchObject({ fulfillmentMethod: 'pickup', currency: 'USD' });
   expect(review.subtotalCents).toBeGreaterThan(0);
@@ -654,6 +665,7 @@ databaseTest('production artwork resumes, links exactly once, and survives nativ
   try {
     await db.update(schema.products).set({ artworkPolicy: 'required', requiresProofApproval: true }).where(eq(schema.products.id, productId));
     const cart = await checkout.addPortalStorefrontCartLine(buyer({ productId, treeVersionId: treeId, quantity: 1, widthIn: 24, heightIn: 18, selections: validSelections() }));
+    await saveTestOrderDetails(buyer);
     const lineId = cart.lines[0].id;
     const pdfPath = path.join(root, 'original.pdf');
     const tiffPath = path.join(root, 'original.tiff');
@@ -756,6 +768,101 @@ databaseTest('production artwork resumes, links exactly once, and survives nativ
     if (path.dirname(root) === cache && path.basename(root).startsWith('portal-artwork-')) await rm(root, { recursive: true, force: true });
   }
 }, 240_000);
+
+databaseTest('Order details inherit the canonical identifier policy and persist through Order, Invoice, and Traveler', async () => {
+  const { getInvoiceOrderContext } = await import('../services/invoiceOrderContext');
+  const { getOrderTravelerSource } = await import('../services/orderTravelerSourceService');
+  const buyer = await additionalAccess();
+  const otherAccess = await additionalAccess();
+  const viewer = await additionalAccess('VIEWER');
+  const product = { productId, treeVersionId: treeId, quantity: 1, widthIn: 24, heightIn: 18, selections: validSelections() };
+  await checkout.addPortalStorefrontCartLine(buyer(product));
+  const cart = await checkout.addPortalStorefrontCartLine(buyer({ ...product, quantity: 2 }));
+  const [first, second] = cart.lines;
+  const baseDetails = { label: '  Summer event  ', poNumber: null, requestedDate: '2030-06-12' };
+  const body = { cartId: cart.id, version: cart.version, orderDetails: baseDetails,
+    lineTitles: { [first.id]: '  Main entrance  ', [second.id]: 'Service entrance' } };
+  await expect(checkout.reviewPortalStorefrontCart(buyer())).rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining('Job Label or customer PO') });
+  await expect(checkout.updatePortalStorefrontOrderDetails(otherAccess(body))).rejects.toMatchObject({ statusCode: 404 });
+  await expect(checkout.updatePortalStorefrontOrderDetails(viewer(body))).rejects.toMatchObject({ statusCode: 403 });
+  const crossTenant = Object.assign(buyer(body), { organizationId: randomUUID() });
+  await expect(checkout.updatePortalStorefrontOrderDetails(crossTenant)).rejects.toMatchObject({ statusCode: 403 });
+  await expect(checkout.updatePortalStorefrontOrderDetails(buyer({ ...body, lineTitles: { [randomUUID()]: 'foreign line' } })))
+    .rejects.toMatchObject({ statusCode: 404 });
+  await expect(checkout.updatePortalStorefrontOrderDetails(buyer({ ...body, orderDetails: { ...baseDetails, poNumber: 'P'.repeat(65) } })))
+    .rejects.toMatchObject({ statusCode: 400 });
+  await expect(checkout.updatePortalStorefrontOrderDetails(buyer({ ...body, orderDetails: { ...baseDetails, requestedDate: '2030-02-30' } })))
+    .rejects.toMatchObject({ statusCode: 400 });
+  const saved = await checkout.updatePortalStorefrontOrderDetails(buyer(body));
+  expect(await checkout.getPortalStorefrontCart(buyer())).toMatchObject({ id: cart.id, version: saved.version,
+    orderDetails: { label: 'Summer event', poNumber: null, requestedDate: '2030-06-12' },
+    lines: [{ id: first.id, customTitle: 'Main entrance' }, { id: second.id, customTitle: 'Service entrance' }] });
+  await expect(checkout.updatePortalStorefrontOrderDetails(buyer(body))).rejects.toMatchObject({ statusCode: 409 });
+  const same = await checkout.updatePortalStorefrontOrderDetails(buyer({ ...body, version: saved.version }));
+  expect(same.version).toBe(saved.version);
+  await checkout.updatePortalStorefrontCartLine(buyer({ ...product, quantity: 3 }), first.id);
+  const optionalReview = await checkout.reviewPortalStorefrontCart(buyer());
+  expect(optionalReview).toMatchObject({ identifierPolicy: 'label_or_po',
+    orderDetails: { label: 'Summer event', poNumber: null },
+    lines: [{ customTitle: 'Main entrance', quantity: 3 }, { customTitle: 'Service entrance' }] });
+  const [org] = await db.select({ settings: schema.organizations.settings }).from(schema.organizations)
+    .where(eq(schema.organizations.id, organizationId));
+  const setPolicy = (identifierPolicy: import('@shared/orderIntakePolicy').OrderIdentifierPolicy) =>
+    db.update(schema.organizations).set({ settings: {
+      ...org.settings, preferences: { ...org.settings?.preferences, orders: { ...org.settings?.preferences?.orders, identifierPolicy } },
+    } }).where(eq(schema.organizations.id, organizationId));
+  try {
+    await setPolicy('po_required');
+    expect((await checkout.getPortalStorefrontCart(buyer())).identifierPolicy).toBe('po_required');
+    await expect(checkout.submitPortalStorefrontCart(buyer({ reviewToken: optionalReview.reviewToken, submissionKey: randomUUID() })))
+      .rejects.toMatchObject({ statusCode: 409, message: 'Customer PO is required.' });
+    const beforePo = await checkout.getPortalStorefrontCart(buyer());
+    const poSaved = await checkout.updatePortalStorefrontOrderDetails(buyer({
+      ...body, version: beforePo.version, orderDetails: { ...baseDetails, poNumber: '  PO-742/A  ' },
+    }));
+    await expect(checkout.submitPortalStorefrontCart(buyer({ reviewToken: optionalReview.reviewToken, submissionKey: randomUUID() })))
+      .rejects.toMatchObject({ statusCode: 409 });
+    const poReview = await checkout.reviewPortalStorefrontCart(buyer());
+    const lineEdit = await checkout.updatePortalStorefrontOrderDetails(buyer({
+      ...body, version: poSaved.version, orderDetails: poSaved.orderDetails, lineTitles: { [second.id]: 'Side entrance' },
+    }));
+    await expect(checkout.submitPortalStorefrontCart(buyer({ reviewToken: poReview.reviewToken, submissionKey: randomUUID() })))
+      .rejects.toMatchObject({ statusCode: 409 });
+    const review = await checkout.reviewPortalStorefrontCart(buyer());
+    expect(review).toMatchObject({ cartVersion: lineEdit.version, orderDetails: { label: 'Summer event', poNumber: 'PO-742/A' },
+      lines: [{ customTitle: 'Main entrance' }, { customTitle: 'Side entrance' }] });
+    const before = await orderCounts();
+    const submission = { reviewToken: review.reviewToken, submissionKey: randomUUID() };
+    const placed = await checkout.submitPortalStorefrontCart(buyer(submission));
+    expect(await checkout.submitPortalStorefrontCart(buyer(submission))).toMatchObject({ orderId: placed.status === 'placed' ? placed.orderId : null });
+    expect(await orderCounts()).toEqual({ orders: before.orders + 1, invoices: before.invoices + 1, intake: before.intake + 1 });
+    if (placed.status !== 'placed') throw new Error('Expected one native Order');
+    const [order] = await db.select().from(schema.orders).where(eq(schema.orders.id, placed.orderId));
+    expect(order).toMatchObject({ label: 'Summer event', poNumber: 'PO-742/A', dueDate: null, promisedDate: null,
+      deadlineJson: { requested: { date: '2030-06-12', kind: 'date_only' }, accepted: null } });
+    expect(order.requestedDueDate?.slice(0, 10)).toBe('2030-06-12');
+    const rows = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId, order.id)).orderBy(schema.orderLineItems.sortOrder);
+    expect(rows).toMatchObject([
+      { productId, specsJson: { customTitle: 'Main entrance' } },
+      { productId, specsJson: { customTitle: 'Side entrance' } },
+    ]);
+    const [invoice] = await db.select().from(schema.invoices).where(eq(schema.invoices.orderId, order.id));
+    expect(await getInvoiceOrderContext({ organizationId, orderId: invoice.orderId })).toMatchObject({ poNumber: 'PO-742/A', jobLabel: 'Summer event' });
+    const invoiceLines = await db.select().from(schema.invoiceLineItems).where(eq(schema.invoiceLineItems.invoiceId, invoice.id));
+    expect(invoiceLines).toEqual(expect.arrayContaining([expect.objectContaining({ specsJson: expect.objectContaining({ customTitle: 'Side entrance' }) })]));
+    expect(await getOrderTravelerSource(organizationId, order.id)).toMatchObject({ poNumber: 'PO-742/A', jobLabel: 'Summer event', dueDate: null,
+      lineItems: [{ description: 'Main entrance' }, { description: 'Side entrance' }] });
+    expect(await getOrderTravelerSource(randomUUID(), order.id)).toBeNull();
+    await setPolicy('label_required');
+    await checkout.addPortalStorefrontCartLine(buyer(product));
+    const next = await checkout.getPortalStorefrontCart(buyer());
+    await checkout.updatePortalStorefrontOrderDetails(buyer({ cartId: next.id, version: next.version,
+      orderDetails: { label: null, poNumber: 'PO-ONLY', requestedDate: null }, lineTitles: {} }));
+    await expect(checkout.reviewPortalStorefrontCart(buyer())).rejects.toMatchObject({ statusCode: 409, message: 'Job Label is required.' });
+  } finally {
+    await db.update(schema.organizations).set({ settings: org.settings }).where(eq(schema.organizations.id, organizationId));
+  }
+});
 
 databaseTest('simultaneous same-key submissions commit one Order and Invoice', async () => {
   const buyer = await additionalAccess();

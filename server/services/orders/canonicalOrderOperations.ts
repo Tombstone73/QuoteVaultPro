@@ -103,8 +103,7 @@ class CanonicalOrderOperations {
 
   /** Checkout and Assistant compose creation with their own state changes in one transaction. */
   async createInTransaction(tx: OrderTransaction, input: { organizationId: string; actorUserId: string; source: 'assistant' | 'storefront'; payload: CreateOrderPayload; auditDescription?: string }) {
-    // Storefront checkout does not collect staff intake identifiers.
-    const payload = input.source === 'storefront' ? input.payload : {
+    const payload = {
       ...input.payload, ...requireOrderIdentifiers(await loadOrderIdentifierPolicy(input.organizationId, tx), input.payload),
     };
     const identity = await this.normalizeOwnerIdentity({ organizationId: input.organizationId, customerId: input.payload.customerId, contactId: input.payload.contactId });

@@ -1941,6 +1941,9 @@
     },
     {
       "idx":301,"version":"7","when":1799452800000,"tag":"0307_portal_ordering_permissions","breakpoints":true
+    },
+    {
+      "idx":302,"version":"7","when":1799539200000,"tag":"0308_portal_storefront_order_details","breakpoints":true
     }
   ]
 }

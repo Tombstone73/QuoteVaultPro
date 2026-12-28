@@ -3347,6 +3347,7 @@ export type PortalStorefrontCartLine = {
   widthIn: number | null;
   heightIn: number | null;
   selections: Record<string, string | number | boolean | string[]>;
+  customTitle?: string | null;
 };
 
 /** One independent, durable cart per active portal access (not per company). */
@@ -3358,6 +3359,7 @@ export const portalStorefrontCarts = pgTable("portal_storefront_carts", {
   status: varchar("status", { length: 16 }).$type<"open" | "submitted" | "abandoned">().notNull().default("open"),
   version: integer("version").notNull().default(0),
   lines: jsonb("lines").$type<PortalStorefrontCartLine[]>().notNull().default(sql`'[]'::jsonb`),
+  orderDetails: jsonb("order_details").$type<import('./portalStorefrontOrderDetails').PortalStorefrontOrderDetails | null>(),
   review: jsonb("review").$type<Record<string, unknown> | null>(),
   submissionKey: varchar("submission_key", { length: 64 }),
   orderId: varchar("order_id").references(() => orders.id, { onDelete: "restrict" }),
