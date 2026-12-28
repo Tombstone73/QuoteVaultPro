@@ -327,13 +327,11 @@ export class TitanManagedStorageAdapter implements StorageProviderAdapter {
 
     if (storageTarget === "supabase" && isSupabaseConfigured()) {
       const absolutePath = resolveLocalStoragePath(input.sourceRelativePath);
-      const buffer = await fs.readFile(absolutePath);
-      const checksum = input.checksum ?? computeChecksum(buffer);
       const extension = input.extension ?? getFileExtension(input.originalFilename);
       const storedFilename = input.storedFilename ?? generateStoredFilename(input.originalFilename);
       const relativePath = buildRelativePath(input.resource, storedFilename);
       const supabase = new SupabaseStorageService();
-      const uploaded = await supabase.uploadFile(relativePath, buffer, input.mimeType || "application/octet-stream");
+      const uploaded = await supabase.uploadStagedFile(relativePath, absolutePath, input.mimeType || "application/octet-stream", input.sizeBytes);
 
       return {
         providerType: this.providerType,
@@ -341,7 +339,7 @@ export class TitanManagedStorageAdapter implements StorageProviderAdapter {
         bucket: TITAN_MANAGED_BUCKET,
         objectKey: normalizeObjectKeyForDb(uploaded.path),
         localPathRef: null,
-        checksum,
+        checksum: input.checksum ?? null,
         sizeBytes: input.sizeBytes,
         mimeType: input.mimeType,
         originalFilename: input.originalFilename,

@@ -16,7 +16,7 @@ import { resolveHistoricalArState } from '@shared/historicalArAuthority';
 import { hasEstablishedInvoiceDate, hasFirstApprovalInvoiceDateAnchor } from '@shared/invoicePaymentTerms';
 import { invoiceDocumentDatePart } from '../lib/invoiceDocumentDate';
 
-import { storefrontOrderingBlockedReason } from './portalStorefrontOrdering';
+import { scopedStorefrontAccessId, storefrontOrderingBlockedReason } from './portalStorefrontOrdering';
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import type { Request } from "express";
 import { z } from "zod";
@@ -30,6 +30,7 @@ import {
   customerContacts,
   customerContactLinks,
   customerPaymentBatches,
+  customerPortalAccess,
   customers,
   integrationConnections,
   invoiceLineItems,
@@ -77,7 +78,9 @@ import { recordPortalFollowUpItem } from "./portalFollowUps";
 import { resolveDocumentDisplayNumber } from "@shared/documentNumbering";
 import { resolvePortalInvoiceIdentity } from "../lib/portalInvoiceIdentity";
 import { storageApplicationService } from "./storage/StorageApplicationService";
-import { readArtworkFileForOrganization } from "./artwork/ArtworkFileAccessService";
+import type { StagedPortalArtwork } from './portalArtworkSource';
+import type { StaffOperationTransaction } from '../operations';
+import { ArtworkOriginalAccessError, readArtworkFileForOrganization, resolveArtworkDownloadForOrganization } from "./artwork/ArtworkFileAccessService";
 import { resolveStripeRuntimeConfig, type StripeBrowserRuntimeConfig } from "./stripeRuntimeConfig.service";
 import { assertStripeAttemptIntent, findStripePaymentAttempt, retireCanceledStripeAttempt, recordStripePaymentAttemptIntent, reserveStripePaymentAttempt, resumeStripePaymentAttemptIntent } from "./stripePaymentAttempt.service";
 import { canonicalInvoiceCustomerId } from "./invoiceCustomerProjection";
@@ -189,6 +192,8 @@ export type PortalFileDownloadResult = {
   mimeType: string;
   bytes?: Buffer;
   objectPath?: string;
+  handle?: { kind: 'signed_url' | 'local_path'; value: string };
+  sizeBytes?: number | null;
 };
 
 export type PortalFileSubmissionResultDto = {
@@ -2780,6 +2785,35 @@ async function getScopedPortalOrderId(scope: PortalScope, orderId: string): Prom
   return order?.id ?? null;
 }
 
+export async function resolvePortalOrderArtworkTarget(req: Request, orderId: string, lineId: string | null, tx?: StaffOperationTransaction) {
+  await requirePortalAction(req, 'file');
+  const scope = getPortalScope(req);
+  const accessId = scopedStorefrontAccessId(req, scope);
+  if (!accessId) throw new PortalPermissionError();
+  const executor = tx ?? db;
+  if (tx) {
+    const [access] = await tx.select({ role: customerPortalAccess.accessRole }).from(customerPortalAccess).where(and(
+      eq(customerPortalAccess.id, accessId), eq(customerPortalAccess.organizationId, scope.organizationId),
+      eq(customerPortalAccess.customerId, scope.customerId), eq(customerPortalAccess.userId, scope.userId!),
+      eq(customerPortalAccess.status, 'ACTIVE'), scope.contactId ? eq(customerPortalAccess.contactId, scope.contactId) : isNull(customerPortalAccess.contactId),
+    )).limit(1).for('share');
+    if (!portalRoleAllows(access?.role, 'file')) throw new PortalPermissionError();
+  }
+  const orderQuery = executor.select({ id: orders.id }).from(orders).where(and(
+    eq(orders.id, orderId), eq(orders.organizationId, scope.organizationId), eq(orders.customerId, scope.customerId),
+  )).limit(1);
+  const [order] = await (tx ? orderQuery.for('share') : orderQuery);
+  if (!order) throw new PortalAccessError(404, 'Order not found.');
+  if (lineId) {
+    const query = executor.select({ id: orderLineItems.id }).from(orderLineItems).where(and(
+      eq(orderLineItems.id, lineId), eq(orderLineItems.orderId, order.id),
+    )).limit(1);
+    const [line] = await (tx ? query.for('share') : query);
+    if (!line) throw new PortalAccessError(404, 'Order item not found.');
+  }
+  return { scope, accessId };
+}
+
 async function getScopedPortalQuoteId(scope: PortalScope, quoteId: string): Promise<string | null> {
   const [quote] = await db
     .select({
@@ -2822,10 +2856,13 @@ async function submitPortalFile(args: {
   req: Request;
   entityType: "quote" | "order";
   entityId: string;
+  staged?: StagedPortalArtwork;
+  lineId?: string | null;
 }): Promise<PortalFileSubmissionResultDto | null> {
   await requirePortalAction(args.req, "file");
   const scope = getPortalScope(args.req);
-  const submission = parsePortalFileSubmissionPayload(args.req.body);
+  const legacy = args.staged ? null : parsePortalFileSubmissionPayload(args.req.body);
+  const submission = legacy ? { ...legacy, source: { kind: 'buffer' as const, buffer: legacy.buffer, originalFilename: legacy.fileName, mimeType: legacy.mimeType } } : args.staged!;
   const scopedEntityId = args.entityType === "quote"
     ? await getScopedPortalQuoteId(scope, args.entityId)
     : await getScopedPortalOrderId(scope, args.entityId);
@@ -2840,14 +2877,11 @@ async function submitPortalFile(args: {
       organizationId: scope.organizationId,
       resourceType: args.entityType,
       resourceId: scopedEntityId,
+      lineItemId: args.lineId,
     },
-    source: {
-      kind: "buffer",
-      buffer: submission.buffer,
-      originalFilename: submission.fileName,
-      mimeType: submission.mimeType,
-    },
+    source: submission.source,
     persistLink: async (tx, stored) => {
+      if (args.staged) await resolvePortalOrderArtworkTarget(args.req, scopedEntityId, args.lineId ?? null, tx);
       const attachmentValues = {
         organizationId: scope.organizationId,
         fileRecordId: stored.fileRecord.id,
@@ -2881,8 +2915,9 @@ async function submitPortalFile(args: {
           }).returning()
         : await tx.insert(orderAttachments).values({
             ...attachmentValues,
+            ...(args.staged ? { id: args.staged.uploadId } : {}),
             orderId: scopedEntityId,
-            orderLineItemId: null,
+            orderLineItemId: args.lineId ?? null,
             quoteId: null,
             role: "reference",
             side: "na",
@@ -2938,6 +2973,10 @@ export async function submitPortalQuoteFile(req: Request, quoteId: string): Prom
 
 export async function submitPortalOrderFile(req: Request, orderId: string): Promise<PortalFileSubmissionResultDto | null> {
   return submitPortalFile({ req, entityType: "order", entityId: orderId });
+}
+
+export async function submitStagedPortalOrderArtwork(req: Request, orderId: string, lineId: string | null, staged: StagedPortalArtwork) {
+  return submitPortalFile({ req, entityType: 'order', entityId: orderId, lineId, staged });
 }
 
 async function getCustomerVisibleProofAttachmentIds(scope: PortalScope, orderId: string): Promise<Set<string>> {
@@ -3127,9 +3166,15 @@ async function selectPortalOrderFile(req: Request, orderId: string, fileId: stri
 export async function getPortalOrderFileDownload(req: Request, orderId: string, fileId: string): Promise<PortalFileDownloadResult | null> {
   const target = await selectPortalOrderFile(req, orderId, fileId);
   if (!target) return null;
-  if (target.kind === 'attachment') return portalAttachmentDownload(target.attachment);
-  const file = await readArtworkFileForOrganization({organizationId:target.organizationId, fileRecordId:target.fileRecordId, variant:'original'});
-  return file ? {filename:sanitizeDownloadFilename(file.filename, `artwork-${target.relationshipId}`), mimeType:file.mimeType, bytes:file.buffer} : null;
+  const fileRecordId = target.kind === 'attachment' ? target.attachment.fileRecordId : target.fileRecordId;
+  if (!fileRecordId) return target.kind === 'attachment' ? portalAttachmentDownload(target.attachment) : null;
+  try {
+    const file = await resolveArtworkDownloadForOrganization(getPortalScope(req).organizationId, fileRecordId);
+    return file ? { ...file, filename: sanitizeDownloadFilename(file.filename, `artwork-${fileId}`) } : null;
+  } catch (error) {
+    if (error instanceof ArtworkOriginalAccessError && error.statusCode === 404) return null;
+    throw error;
+  }
 }
 
 async function selectPortalQuoteFile(req: Request, quoteId: string, fileId: string) {

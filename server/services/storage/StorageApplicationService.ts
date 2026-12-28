@@ -47,6 +47,11 @@ export type StorageWriteResult<TLinked> = {
   storageJob: StorageJob;
 };
 
+export type ArtworkUploadSource =
+  | { kind: 'buffer'; buffer: Buffer; originalFilename: string; mimeType: string }
+  | { kind: 'upload-session'; uploadId: string; expectedPurpose: 'quote-attachment' | 'order-attachment' | 'portal-artwork';
+      expectedParentId: string; portal?: { customerId: string; accessId: string } };
+
 export class StorageApplicationService {
   async initiateUpload(input: {
     organizationId: string;
@@ -99,18 +104,7 @@ export class StorageApplicationService {
     requestedTarget?: string | null;
     resource: StorageResourceContext;
     source:
-      | {
-          kind: "buffer";
-          buffer: Buffer;
-          originalFilename: string;
-          mimeType: string;
-        }
-      | {
-          kind: "upload-session";
-          uploadId: string;
-          expectedPurpose: "quote-attachment" | "order-attachment";
-          expectedParentId: string;
-        }
+      | ArtworkUploadSource
       | {
           kind: "existing-key";
           fileUrl: string;
@@ -173,6 +167,7 @@ export class StorageApplicationService {
 
     let storedObject: StoredObjectDescriptor | null = null;
     let sourceUploadMeta: Awaited<ReturnType<typeof loadUploadSessionMeta>> | null = null;
+    let linkPrepared = false;
 
     try {
       if (input.source.kind === "buffer") {
@@ -188,7 +183,7 @@ export class StorageApplicationService {
         });
       } else if (input.source.kind === "upload-session") {
         stage = "load_upload_session";
-        sourceUploadMeta = await loadOwnedUpload(input.source.uploadId, input.organizationId, input.createdByUserId);
+        sourceUploadMeta = await loadOwnedUpload(input.source.uploadId, input.organizationId, input.createdByUserId, input.source.portal);
         if (sourceUploadMeta.purpose !== input.source.expectedPurpose) {
           throw new Error("Upload session purpose mismatch");
         }
@@ -198,7 +193,9 @@ export class StorageApplicationService {
         const parentId =
           sourceUploadMeta.purpose === "quote-attachment"
             ? sourceUploadMeta.quoteId
-            : sourceUploadMeta.orderId;
+            : sourceUploadMeta.portal
+              ? sourceUploadMeta.portal.target.kind === 'cart' ? sourceUploadMeta.portal.target.cartId : sourceUploadMeta.portal.target.orderId
+              : sourceUploadMeta.orderId;
         if (parentId && parentId !== input.source.expectedParentId) {
           throw new Error("Upload session parent mismatch");
         }
@@ -211,7 +208,7 @@ export class StorageApplicationService {
           sizeBytes: sourceUploadMeta.sizeBytes || 0,
           checksum: sourceUploadMeta.checksum || null,
           extension: sourceUploadMeta.extension || null,
-          storedFilename: sourceUploadMeta.storedFilename || null,
+          storedFilename: sourceUploadMeta.portal ? null : sourceUploadMeta.storedFilename || null,
           requestedTarget: input.requestedTarget,
           providerConfig,
           resource: input.resource,
@@ -485,20 +482,23 @@ export class StorageApplicationService {
           legacyRelativePath: persistedObject.objectKey ?? persistedObject.localPathRef ?? null,
         });
 
+        linkPrepared = true;
         return { fileRecord, placement, linkedRecord };
       });
 
-      if (sourceUploadMeta) {
-        stage = "mark_upload_session_linked";
-        sourceUploadMeta.linkedAt = new Date().toISOString();
-        await saveUploadSessionMeta(sourceUploadMeta.uploadId, sourceUploadMeta);
+      // Housekeeping follows the commit. A failure here must never remove the
+      // canonical object or report a committed attachment as rejected.
+      if (sourceUploadMeta) try {
         const sourcePath = sourceUploadMeta.relativePath ?? null;
         const canonicalPath = persistedObject.localPathRef ?? persistedObject.objectKey ?? null;
-        if (sourcePath && sourcePath !== canonicalPath) {
-          await deleteFile(sourcePath).catch(() => false);
+        sourceUploadMeta.linkedAt = new Date().toISOString();
+        sourceUploadMeta.linkedSourceIsCanonical = sourcePath === canonicalPath;
+        await saveUploadSessionMeta(sourceUploadMeta.uploadId, sourceUploadMeta);
+        if (sourcePath && sourcePath !== canonicalPath && !await deleteFile(sourcePath)) {
+          throw new Error('Could not delete the temporary upload source.');
         }
         await deleteUploadSession(sourceUploadMeta.uploadId);
-      }
+      } catch { console.warn('[StorageApplicationService] Upload staging cleanup remains pending.', { jobId: storageJob.id }); }
 
       stage = "complete_storage_job";
       const completedJob = await storageJobRepository.updateState(storageJob.id, {
@@ -506,6 +506,9 @@ export class StorageApplicationService {
         fileRecordId: finalized.fileRecord.id,
         finishedAt: new Date(),
         errorText: null,
+      }).catch(() => {
+        console.warn('[StorageApplicationService] Committed upload job status update failed.', { jobId: storageJob.id });
+        return storageJob;
       });
 
       return {
@@ -527,7 +530,9 @@ export class StorageApplicationService {
         code: error?.code ?? null,
       });
 
-      if (storedObject) {
+      // A lost COMMIT acknowledgment can leave the link durable. Only remove
+      // this destination on a known failure before the link was prepared.
+      if (storedObject && !linkPrepared && !(sourceUploadMeta?.portal && storedObject.localPathRef === sourceUploadMeta.relativePath)) {
         await adapter.deleteObject({
           providerConfig,
           objectKey: storedObject.objectKey,

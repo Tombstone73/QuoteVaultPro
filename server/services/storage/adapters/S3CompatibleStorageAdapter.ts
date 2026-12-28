@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { createReadStream } from 'node:fs';
 import fs from "fs/promises";
 import {
   CopyObjectCommand,
@@ -54,7 +55,7 @@ function buildDirectUploadKey(organizationId: string, fileName?: string | null, 
 export class S3CompatibleStorageAdapter implements StorageProviderAdapter {
   readonly providerType: StorageProviderConfig["providerType"] = "s3";
 
-  private createClient(config: StorageProviderConfig): { client: S3Client; normalized: ReturnType<typeof normalizeS3CompatibleStorageProviderConfig> } {
+  private createClient(config: StorageProviderConfig, streaming = false): { client: S3Client; normalized: ReturnType<typeof normalizeS3CompatibleStorageProviderConfig> } {
     const normalized = normalizeS3CompatibleStorageProviderConfig(config.configJson);
     if (!normalized.bucketName.trim()) {
       throw new Error("Bucket name is required.");
@@ -78,6 +79,7 @@ export class S3CompatibleStorageAdapter implements StorageProviderAdapter {
         region: normalized.region,
         endpoint: normalized.endpoint,
         forcePathStyle: normalized.forcePathStyle,
+        ...(streaming ? { requestChecksumCalculation: 'WHEN_REQUIRED' as const } : {}),
         credentials: {
           accessKeyId: normalized.accessKeyId,
           secretAccessKey: normalized.secretAccessKey,
@@ -248,22 +250,29 @@ export class S3CompatibleStorageAdapter implements StorageProviderAdapter {
     resource: StorageResourceContext;
   }): Promise<StoredObjectDescriptor> {
     const absolutePath = resolveLocalStoragePath(input.sourceRelativePath);
-    const buffer = await fs.readFile(absolutePath);
-    const stored = await this.putObject({
-      buffer,
-      originalFilename: input.originalFilename,
-      mimeType: input.mimeType || "application/octet-stream",
-      requestedTarget: input.requestedTarget,
-      providerConfig: input.providerConfig,
-      resource: input.resource,
-    });
+    if ((await fs.stat(absolutePath)).size !== input.sizeBytes) throw new Error('Staged artwork size changed before storage.');
+    const { client, normalized } = this.createClient(input.providerConfig, true);
+    const target = normalizeRequestedStorageTarget(input.requestedTarget);
+    const storedFilename = input.storedFilename ?? (target?.split('/').pop() || generateStoredFilename(input.originalFilename));
+    const objectKey = target ?? buildRelativePath(input.resource, storedFilename, normalized.pathPrefix);
+    const Bucket = normalized.bucketName;
+    const source = createReadStream(absolutePath);
+    try {
+      await client.send(new PutObjectCommand({ Bucket, Key: objectKey, Body: source,
+        ContentLength: input.sizeBytes, ContentType: input.mimeType || 'application/octet-stream' }));
+      const verified = await client.send(new HeadObjectCommand({ Bucket, Key: objectKey }));
+      if (verified.ContentLength !== input.sizeBytes) throw new Error('Storage could not verify the original file size.');
+    } catch (error) {
+      if (!target) await client.send(new DeleteObjectCommand({ Bucket, Key: objectKey })).catch(() => undefined);
+      throw error;
+    } finally { source.destroy(); }
 
     return {
-      ...stored,
-      checksum: input.checksum ?? stored.checksum,
+      providerType: this.providerType, storageTarget: 's3', bucket: Bucket, objectKey, localPathRef: null,
+      checksum: input.checksum ?? null,
       sizeBytes: input.sizeBytes,
-      storedFilename: input.storedFilename ?? stored.storedFilename,
-      extension: input.extension ?? stored.extension,
+      originalFilename: input.originalFilename, mimeType: input.mimeType, storedFilename,
+      extension: input.extension ?? getFileExtension(input.originalFilename), persistenceConfirmed: true,
     };
   }
 

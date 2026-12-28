@@ -7,6 +7,7 @@
  */
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { randomUUID } from 'crypto';
+import { openAsBlob } from 'node:fs';
 
 // Environment variables
 const SUPABASE_URL = process.env.SUPABASE_URL;
@@ -169,7 +170,7 @@ export class SupabaseStorageService {
    */
   async uploadFile(
     path: string,
-    buffer: Buffer,
+    buffer: Buffer | Blob,
     contentType: string
   ): Promise<{
     path: string;
@@ -187,6 +188,9 @@ export class SupabaseStorageService {
       });
 
     if (error) {
+      if ('statusCode' in error && Number(error.statusCode) === 413) {
+        throw Object.assign(new Error('The shop’s storage provider rejected this file size. Contact the shop for its current upload limit.'), { statusCode: 413 });
+      }
       throw new Error(`Failed to upload file: ${error.message}`);
     }
 
@@ -213,6 +217,21 @@ export class SupabaseStorageService {
       path: data.path,
       publicUrl: urlData?.publicUrl || null,
     };
+  }
+
+  /** Node's disk-backed Blob streams through fetch without loading the original into heap. */
+  async uploadStagedFile(path: string, absolutePath: string, contentType: string, sizeBytes: number) {
+    const source = await openAsBlob(absolutePath, { type: contentType });
+    if (source.size !== sizeBytes) throw new Error('Staged artwork size changed before storage.');
+    const upload = await this.uploadFile(path, source, contentType);
+    try {
+      const { data, error } = await getSupabaseClient().storage.from(this.bucket).info(this.normalizeObjectPath(upload.path));
+      if (error || Number(data?.size ?? data?.metadata?.size) !== sizeBytes) throw new Error('Storage could not verify the original file size.');
+      return upload;
+    } catch (error) {
+      await this.deleteFile(upload.path).catch(() => false);
+      throw error;
+    }
   }
 
   /**

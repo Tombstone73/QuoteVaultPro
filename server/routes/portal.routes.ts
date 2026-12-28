@@ -1,5 +1,6 @@
 import { buildContentDisposition } from "../lib/contentDisposition";
-import { portalMutationLimiter, portalPricingLimiter, portalPaymentLimiter } from '../middleware/portalRateLimit';
+import { portalMutationLimiter, portalPricingLimiter, portalPaymentLimiter, portalArtworkChunkLimiter } from '../middleware/portalRateLimit';
+import { startPortalArtworkUpload, getPortalArtworkUpload, putPortalArtworkChunk, finishPortalArtworkUpload, cancelPortalArtworkUpload } from '../services/portalArtworkUploads';
 import { requirePortalAction } from '../services/portalAuthorization';
 import { recoverPortalGroupedStripePayment } from "../services/portal.service";
 import { validatePortalStripePayment, validatePortalGroupedStripePayment } from '../services/portal.service';
@@ -8,7 +9,8 @@ import {diagnosticCartActor} from '../operations/diagnosticCart';
 import { stripeDiagnosticHandler, stripeDiagnosticLimiter } from "../services/stripePaymentDiagnostics";
 import { getPortalStripeDiagnosticScope } from "../services/portal.service";
 import { Readable } from "node:stream";
-import { promises as fsPromises } from "node:fs";
+import { createReadStream, promises as fsPromises } from "node:fs";
+import { pipeline } from 'node:stream/promises';
 
 import {
   approvePortalQuote,
@@ -220,14 +222,28 @@ function contentDispositionFilename(filename: string) {
 }
 
 async function sendPortalFile(res: Response, result: PortalFileDownloadResult, proofDisposition?: "inline" | "attachment") {
-  const filename = contentDispositionFilename(result.filename);
   res.setHeader("Content-Type", result.mimeType || "application/octet-stream");
   res.setHeader("Cache-Control", "private, no-store");
-  res.setHeader("Content-Disposition", proofDisposition
-    ? buildContentDisposition(proofDisposition, result.filename) : `attachment; filename="${filename}"`);
+  res.setHeader("Content-Disposition", buildContentDisposition(proofDisposition ?? 'attachment', result.filename));
 
   if (result.bytes) {
     return res.status(200).send(result.bytes);
+  }
+
+  if (result.handle) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const abort = new AbortController();
+    res.once('close', () => abort.abort());
+    const { kind, value } = result.handle;
+    const stream = kind === 'local_path'
+      ? await fsPromises.access(value).then(() => createReadStream(value))
+      : await fetch(value, { redirect: 'error', signal: abort.signal }).then(upstream => {
+          if (!upstream.ok || !upstream.body) throw new Error('The original could not be read from storage.');
+          return Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+        });
+    if (result.sizeBytes) res.setHeader('Content-Length', result.sizeBytes);
+    await pipeline(stream, res);
+    return;
   }
 
   if (!result.objectPath) {
@@ -287,13 +303,14 @@ function portalFileDownload(
         return res.status(404).json({ success: false, message: "Not found" });
       }
 
-      return sendPortalFile(res, result);
+      return await sendPortalFile(res, result);
     } catch (error) {
       console.error("[Portal] file request failed", {
         path: req.path,
         method: req.method,
         message: error instanceof Error ? error.message : String(error),
       });
+      if (res.headersSent || res.destroyed) return res.destroy();
       return sendPortalError(res, error);
     }
   };
@@ -401,6 +418,14 @@ export function registerPortalRoutes(
     portalPostById("fileId", removePortalStorefrontCartFile));
   app.post("/api/portal/cart/review", ...portalMiddlewares, portalPost(reviewPortalStorefrontCart));
   app.post("/api/portal/cart/submit", ...portalMiddlewares, portalPost(submitPortalStorefrontCart));
+
+  const artworkUploads = '/api/portal/artwork/:kind/:targetId/uploads';
+  app.post(artworkUploads, ...portalMiddlewares, portalPost(startPortalArtworkUpload));
+  app.get(`${artworkUploads}/:uploadId`, ...portalMiddlewares, portalGet(getPortalArtworkUpload));
+  app.put(`${artworkUploads}/:uploadId/chunks/:chunkIndex`, isAuthenticated, portalContext, denyStaffPreviewMutations,
+    portalArtworkChunkLimiter, portalPost(putPortalArtworkChunk));
+  app.post(`${artworkUploads}/:uploadId/complete`, ...portalMiddlewares, portalPost(finishPortalArtworkUpload));
+  app.delete(`${artworkUploads}/:uploadId`, ...portalMiddlewares, portalPost(cancelPortalArtworkUpload));
   app.get("/api/portal/debug/customer-quotes", isAuthenticated, tenantContext, requireNonProductionStaff, async (req: Request, res: Response) => {
     try {
       const customerId = String(req.query.customerId || "").trim();

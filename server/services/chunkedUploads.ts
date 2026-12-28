@@ -13,7 +13,14 @@ import {
 } from "../utils/fileStorage";
 import { getWorkerIntervalOverride, isWorkerEnabled, logWorkerStatus } from "../workers/workerGates";
 
-export type UploadPurpose = "quote-attachment" | "order-attachment";
+export type UploadPurpose = "quote-attachment" | "order-attachment" | "portal-artwork";
+
+export type PortalUploadBinding = {
+  customerId: string;
+  accessId: string;
+  note: string | null;
+  target: { kind: 'cart'; cartId: string; lineId: string } | { kind: 'order'; orderId: string; lineId: string | null };
+};
 
 type UploadSessionStatus = "initiated" | "uploading" | "finalized" | "failed";
 
@@ -24,6 +31,7 @@ type UploadSessionMeta = {
   purpose: UploadPurpose;
   quoteId: string | null;
   orderId: string | null;
+  portal?: PortalUploadBinding;
 
   originalFilename: string;
   mimeType: string;
@@ -44,6 +52,7 @@ type UploadSessionMeta = {
   extension?: string;
   checksum?: string;
   linkedAt?: string | null;
+  linkedSourceIsCanonical?: boolean;
 };
 
 export const DEFAULT_CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8MB
@@ -92,6 +101,7 @@ export async function createUploadSession(input: {
   sizeBytes: number;
   chunkSizeBytes?: number;
   ttlMs?: number;
+  portal?: PortalUploadBinding;
 }): Promise<{ uploadId: string; chunkSizeBytes: number; totalChunks: number; expiresAt: string }> {
   const uploadId = crypto.randomUUID();
   if (!input.filename || input.filename.length > 255 || /[\\/:\x00-\x1f]/.test(input.filename) || !Number.isSafeInteger(input.sizeBytes) || input.sizeBytes < 0) throw Object.assign(new Error('Invalid upload metadata'), {statusCode:400});
@@ -109,6 +119,7 @@ export async function createUploadSession(input: {
     purpose: input.purpose,
     quoteId: input.quoteId ?? null,
     orderId: input.orderId ?? null,
+    ...(input.portal ? { portal: input.portal } : {}),
     originalFilename: input.filename,
     mimeType: input.mimeType,
     sizeBytes: input.sizeBytes,
@@ -132,15 +143,53 @@ export async function loadUploadSessionMeta(uploadId: string): Promise<UploadSes
 }
 
 export async function saveUploadSessionMeta(uploadId: string, meta: UploadSessionMeta): Promise<void> {
-  await fsPromises.writeFile(metaPath(uploadId), JSON.stringify(meta, null, 2), "utf8");
+  const destination = metaPath(uploadId);
+  const temporary = `${destination}.${crypto.randomUUID()}`;
+  try {
+    await fsPromises.writeFile(temporary, JSON.stringify(meta, null, 2), { encoding: 'utf8', flag: 'wx' });
+    await fsPromises.rename(temporary, destination);
+  } finally { await fsPromises.rm(temporary, { force: true }); }
 }
 
-export async function loadOwnedUpload(uploadId: string, organizationId: string, userId: string | null) {
+export async function loadOwnedUpload(uploadId: string, organizationId: string, userId: string | null, portal?: { customerId: string; accessId: string }) {
   const meta = await loadUploadSessionMeta(uploadId).catch(() => null);
-  if (!meta || !userId || meta.uploadId !== uploadId || meta.organizationId !== organizationId || meta.createdByUserId !== userId || !(Date.parse(meta.expiresAt) > Date.now())) {
+  if (!meta || !userId || meta.uploadId !== uploadId || meta.organizationId !== organizationId || meta.createdByUserId !== userId || !(Date.parse(meta.expiresAt) > Date.now()) ||
+      (portal ? meta.purpose !== 'portal-artwork' || meta.portal?.customerId !== portal.customerId || meta.portal.accessId !== portal.accessId : meta.purpose === 'portal-artwork')) {
     throw Object.assign(new Error('Upload session not found'), { statusCode: 404 });
   }
   return meta;
+}
+
+const activePortalUploads = new Set<string>();
+
+/** Chunk files are local to the API instance, as with staff staging. */
+export async function withPortalUploadLock<T>(id: string, action: () => Promise<T>): Promise<T> {
+  if (activePortalUploads.has(id)) throw Object.assign(new Error('This upload is busy. Retry in a moment.'), { statusCode: 409 });
+  activePortalUploads.add(id);
+  try { return await action(); } finally { activePortalUploads.delete(id); }
+}
+
+export async function getReceivedUploadChunks(meta: UploadSessionMeta): Promise<number[]> {
+  if (meta.status === 'finalized') return Array.from({ length: meta.totalChunks }, (_, index) => index);
+  const entries = await fsPromises.readdir(chunksDir(meta.uploadId));
+  return entries.filter(entry => /^\d+\.part$/.test(entry)).map(entry => Number.parseInt(entry, 10)).sort((a, b) => a - b);
+}
+
+export async function reservePortalUploadSpace(organizationId: string, accessId: string, sizeBytes: number): Promise<void> {
+  await ensureDirectory(getTempRoot());
+  // Also reclaim abandoned portal staging on demand when background workers are disabled.
+  await cleanupExpiredUploadSessions({ portalOnly: true, limit: 20 });
+  const entries = await fsPromises.readdir(getTempRoot(), { withFileTypes: true });
+  const sessions = await Promise.all(entries.filter(entry => entry.isDirectory()).map(entry => loadUploadSessionMeta(entry.name).catch(() => null)));
+  const portalSessions = sessions.filter(meta => meta?.portal && !meta.linkedAt && Date.parse(meta.expiresAt) > Date.now());
+  if (portalSessions.filter(meta => meta?.organizationId === organizationId && meta?.portal?.accessId === accessId).length >= 3) {
+    throw Object.assign(new Error('Finish or cancel an existing artwork upload first.'), { statusCode: 429 });
+  }
+  const available = await fsPromises.statfs(getTempRoot());
+  const reserved = portalSessions.reduce((sum, meta) => sum + (meta?.sizeBytes ?? 0), 0);
+  if ((reserved + sizeBytes) * 2 > available.bavail * available.bsize - 64 * 1024 * 1024) {
+    throw Object.assign(new Error('Artwork staging is temporarily full. Please try again later.'), { statusCode: 503 });
+  }
 }
 
 export async function writeUploadChunkFromStream(options: {
@@ -171,6 +220,7 @@ export async function finalizeUploadSession(options: {
   organizationId: string;
   quoteId?: string;
   orderId?: string;
+  portal?: boolean;
 }): Promise<{
   fileId: string;
   filename: string;
@@ -184,7 +234,7 @@ export async function finalizeUploadSession(options: {
   if (meta.organizationId !== options.organizationId) {
     throw new Error("Upload session does not belong to this organization");
   }
-  if (meta.purpose !== "quote-attachment" && meta.purpose !== "order-attachment") {
+  if ((meta.purpose === 'portal-artwork') !== (options.portal === true) || (options.portal && !meta.portal)) {
     throw new Error("Unsupported upload purpose");
   }
 
@@ -230,17 +280,23 @@ export async function finalizeUploadSession(options: {
   meta.status = "uploading";
   await saveUploadSessionMeta(meta.uploadId, meta);
 
-  const storedFilename = generateStoredFilename(meta.originalFilename);
+  const storedFilename = meta.portal && meta.storedFilename ? meta.storedFilename : generateStoredFilename(meta.originalFilename);
   const tempOrderResourceId = `draft-${meta.uploadId}`;
   const relativePath = generateRelativePath({
     organizationId: meta.organizationId,
-    resourceType: meta.purpose === "quote-attachment" ? "quote" : "order",
-    resourceId: meta.purpose === "quote-attachment" ? options.quoteId! : (options.orderId ?? tempOrderResourceId),
+    resourceType: meta.purpose === "quote-attachment" ? "quote" : meta.purpose === 'portal-artwork' ? 'customer' : 'order',
+    resourceId: meta.purpose === "quote-attachment" ? options.quoteId! : (meta.portal?.customerId ?? options.orderId ?? tempOrderResourceId),
     storedFilename,
   });
 
   const absolutePath = getAbsolutePath(relativePath);
   await ensureDirectory(path.dirname(absolutePath));
+  if (meta.portal) {
+    if (meta.relativePath === relativePath) await fsPromises.rm(absolutePath, { force: true });
+    meta.relativePath = relativePath;
+    meta.storedFilename = storedFilename;
+    await saveUploadSessionMeta(meta.uploadId, meta);
+  }
 
   const hash = crypto.createHash("sha256");
 
@@ -264,13 +320,6 @@ export async function finalizeUploadSession(options: {
 
   const checksum = hash.digest("hex");
 
-  // Cleanup chunk parts
-  try {
-    await fsPromises.rm(chunksDir(meta.uploadId), { recursive: true, force: true });
-  } catch {
-    // best-effort
-  }
-
   meta.status = "finalized";
   meta.finalizedAt = new Date().toISOString();
   meta.storedFilename = storedFilename;
@@ -278,6 +327,7 @@ export async function finalizeUploadSession(options: {
   meta.extension = getFileExtension(meta.originalFilename);
   meta.checksum = checksum;
   await saveUploadSessionMeta(meta.uploadId, meta);
+  await fsPromises.rm(chunksDir(meta.uploadId), { recursive: true, force: true }).catch(() => undefined);
 
   return {
     fileId: meta.uploadId,
@@ -293,7 +343,13 @@ export async function deleteUploadSession(uploadId: string): Promise<void> {
   await fsPromises.rm(sessionDir(uploadId), { recursive: true, force: true });
 }
 
-export async function cleanupExpiredUploadSessions(): Promise<{ deleted: number; errors: number }> {
+export async function cancelPortalUploadSession(meta: UploadSessionMeta): Promise<void> {
+  if (meta.purpose !== 'portal-artwork' || meta.linkedAt) return;
+  if (meta.relativePath) await fsPromises.rm(getAbsolutePath(meta.relativePath), { force: true });
+  await deleteUploadSession(meta.uploadId);
+}
+
+export async function cleanupExpiredUploadSessions(options: { portalOnly?: boolean; limit?: number } = {}): Promise<{ deleted: number; errors: number }> {
   const root = getTempRoot();
   let deleted = 0;
   let errors = 0;
@@ -315,17 +371,21 @@ export async function cleanupExpiredUploadSessions(): Promise<{ deleted: number;
   const finalizedUnlinkedGraceMs = getFinalizedUnlinkedGraceMs();
 
   for (const entry of entries) {
+    if (options.limit != null && deleted >= options.limit) break;
     if (!entry.isDirectory()) continue;
     const uploadId = entry.name;
+    if (activePortalUploads.has(uploadId)) continue;
     try {
       const meta = await loadUploadSessionMeta(uploadId);
+      if (options.portalOnly && !meta.portal) continue;
       const expiresAtMs = Date.parse(meta.expiresAt);
 
       // Non-finalized sessions: purge when expired (fast cleanup)
       if (meta.status !== "finalized") {
         const isExpired = Number.isFinite(expiresAtMs) && expiresAtMs <= now;
         if (!isExpired) continue;
-        await deleteUploadSession(uploadId);
+        if (meta.portal) await cancelPortalUploadSession(meta);
+        else await deleteUploadSession(uploadId);
         deleted += 1;
         continue;
       }
@@ -338,6 +398,7 @@ export async function cleanupExpiredUploadSessions(): Promise<{ deleted: number;
         // If somehow still present, treat as expired-only cleanup.
         const isExpired = Number.isFinite(expiresAtMs) && expiresAtMs <= now;
         if (!isExpired) continue;
+        if (meta.portal && !meta.linkedSourceIsCanonical && meta.relativePath) await fsPromises.rm(getAbsolutePath(meta.relativePath), { force: true });
         await deleteUploadSession(uploadId);
         deleted += 1;
         continue;

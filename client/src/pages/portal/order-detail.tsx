@@ -268,7 +268,7 @@ export default function PortalOrderDetailPage() {
         entityId={order.id}
       />
 
-      <PortalFileSubmissionCard entity="orders" entityId={order.id} />
+      <PortalFileSubmissionCard entity="orders" entityId={order.id} orderLines={order.lineItems} />
     </div>
   );
 }

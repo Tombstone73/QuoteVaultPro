@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
+import PortalArtworkUpload from './PortalArtworkUpload';
 import {
   portalDashboardKeys,
   portalOrderKeys,
@@ -18,11 +19,41 @@ import {
   usePortalSession,
 } from "@/hooks/usePortal";
 
-export default function PortalFileSubmissionCard({
+export default function PortalFileSubmissionCard({ entity, entityId, orderLines }: {
+  entity: 'orders' | 'quotes'; entityId: string; orderLines?: Array<{ id: string; name: string }>;
+}) {
+  if (entity === 'quotes') return <QuoteFileSubmissionCard entity="quotes" entityId={entityId} />;
+  return <OrderArtworkSubmissionCard entityId={entityId} orderLines={orderLines} />;
+}
+
+function OrderArtworkSubmissionCard({ entityId, orderLines }: { entityId: string; orderLines?: Array<{ id: string; name: string }> }) {
+  const queryClient = useQueryClient();
+  const canUpload = usePortalSession().data?.permissions.canUploadFiles === true;
+  return <Card>
+    <CardHeader>
+      <CardTitle>Send artwork</CardTitle>
+      <CardDescription>PDF, JPG, PNG, or TIFF. Up to 500 MiB, subject to the shop’s storage limit. Staff review each original before production.</CardDescription>
+    </CardHeader>
+    <CardContent>
+      {!canUpload ? <p role="status" className="text-sm text-muted-foreground">Buyer or Company Admin access is required to submit files.</p> : null}
+      <fieldset disabled={!canUpload} className="min-w-0">
+        <PortalArtworkUpload key={entityId} destination={{ kind: 'order', id: entityId }} disabled={!canUpload} lines={orderLines}
+          onComplete={async () => {
+            await Promise.all([
+              queryClient.invalidateQueries({ queryKey: portalDashboardKeys.all }),
+              queryClient.invalidateQueries({ queryKey: portalOrderKeys.files(entityId) }),
+            ]);
+          }} />
+      </fieldset>
+    </CardContent>
+  </Card>;
+}
+
+function QuoteFileSubmissionCard({
   entity,
   entityId,
 }: {
-  entity: "orders" | "quotes";
+  entity: "quotes";
   entityId: string;
 }) {
   const queryClient = useQueryClient();
@@ -50,7 +81,7 @@ export default function PortalFileSubmissionCard({
       if (fileInputRef.current) fileInputRef.current.value = "";
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: portalDashboardKeys.all }),
-        queryClient.invalidateQueries({ queryKey: entity === "orders" ? portalOrderKeys.files(entityId) : portalQuoteKeys.files(entityId) }),
+        queryClient.invalidateQueries({ queryKey: portalQuoteKeys.files(entityId) }),
       ]);
     } catch (error) {
       toast({
