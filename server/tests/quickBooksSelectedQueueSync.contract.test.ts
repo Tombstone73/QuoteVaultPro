@@ -12,9 +12,9 @@ test('selected QuickBooks queue sync accepts explicit bounded canonical ids', ()
   expect(routes).not.toContain('syncWorker.runSelectedQuickBooksSyncForOrg');
 });
 
-test('previously staged allocation reviews cannot authorize whole-tender transmission on restart', () => {
+test('previously staged whole-tender reviews cannot authorize allocation transmission', () => {
   const operations = read('server/operations/quickbooks.ts');
-  expect(operations).toContain("fingerprint(['whole_customer_tender', selection, invoiceRows, paymentRows, allocations])");
+  expect(operations).toContain("fingerprint(['invoice_payment_allocation', selection, invoiceRows, paymentRows])");
   expect(operations).toContain("await prepare(a,reviewed)!==revision)throw new Error('Stale submission')");
 });
 
@@ -24,7 +24,7 @@ test('selected sync is tenant-scoped, explicit manual-force, sequential, and ide
   expect(worker).toContain('eq(payments.organizationId, params.organizationId)');
   expect(worker).toContain('Invoice is no longer pending sync.');
   expect(worker).toContain("syncMode: 'manual_force'");
-  expect(worker).toContain('Invoice must sync first.');
+  expect(read('server/services/quickBooksPaymentEligibility.ts')).toContain('Invoice must sync first.');
   expect(worker).toContain('isAccountingUpdatedBeforeQuickBooksStabilityCutoff');
   expect(worker).toContain("actionType: 'quickbooks_manual_force_sync'");
   expect(worker).toContain('syncSingleInvoiceToQuickBooksForOrganization(params.organizationId, item.id)');
@@ -175,8 +175,8 @@ test('Force Sync payment export records only a safe reference diagnostic and ret
   const service = read('server/quickbooksService.ts');
 
   expect(service).toContain("console.info('[QuickBooks] Payment pre-send payload'");
-  expect(service).toContain("paymentReferenceShape: paymentRefNum.startsWith('PMT-') ? 'PMT-*' : 'other'");
-  expect(service).toContain("SELECT Id FROM Payment WHERE PaymentRefNum");
+  expect(service).toContain("paymentReferenceShape: reference.startsWith('PMT-') ? 'PMT-*' : 'other'");
+  expect(service).toContain("SELECT * FROM Payment WHERE PaymentRefNum");
 });
 
 test('payment discovery remains tenant-scoped and shows invoice-blocked work as unsynced instead of hiding or queueing it', () => {

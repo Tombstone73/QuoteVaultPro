@@ -58,18 +58,12 @@ async function selectedRevision(a:Actor, selection:z.infer<typeof items>, tx?:Tx
     batchId:payments.customerPaymentBatchId})
     .from(payments).innerJoin(invoices,and(eq(payments.invoiceId,invoices.id),eq(payments.organizationId,invoices.organizationId)))
     .where(and(eq(payments.organizationId,a.organizationId),inArray(payments.id,paymentIds))).orderBy(payments.id):[];
-  const batchIds = [...new Set(paymentRows.flatMap(row => row.batchId ? [row.batchId] : []))];
-  if (!batchIds.length) {
-    return fingerprint([selection, invoiceRows, paymentRows.map(({ batchId: _batchId, ...row }) => row)]);
-  }
-  const allocations = await store.select({ id: payments.id, batchId: payments.customerPaymentBatchId, updated: payments.updatedAt,
-    amountCents: payments.amountCents, status: payments.status, syncStatus: payments.syncStatus, qbPaymentId: payments.externalAccountingId,
-    invoiceUpdated: invoices.updatedAt, invoiceVersion: invoices.invoiceVersion, qbInvoiceId: invoices.qbInvoiceId })
-    .from(payments).innerJoin(invoices, and(eq(payments.invoiceId, invoices.id), eq(payments.organizationId, invoices.organizationId)))
-    .where(and(eq(payments.organizationId, a.organizationId), inArray(payments.customerPaymentBatchId, batchIds))).orderBy(payments.id);
-  // A staged review of individual allocations from an older release cannot
-  // authorize the newly supported whole-tender transmission on restart.
-  return fingerprint(['whole_customer_tender', selection, invoiceRows, paymentRows, allocations]);
+  // Invalidate reviews prepared under the whole-tender contract.
+  return batchAwarePaymentRevision(selection, invoiceRows, paymentRows);
+}
+function batchAwarePaymentRevision(selection: unknown, invoiceRows: unknown, paymentRows: Array<{ batchId: string | null }>) {
+  if (paymentRows.some(row => row.batchId)) return fingerprint(['invoice_payment_allocation', selection, invoiceRows, paymentRows]);
+  return fingerprint([selection, invoiceRows, paymentRows.map(({ batchId: _batchId, ...row }) => row)]);
 }
 export const listJobs = (organizationId:string,status:typeof jobs.$inferSelect.status|undefined,limit:number) => db.select(jobColumns).from(jobs)
   .where(and(jobScope(organizationId),status ? eq(jobs.status,status) : undefined)).orderBy(desc(jobs.createdAt),jobs.id).limit(limit);
@@ -248,7 +242,7 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
   }
   stage('invoice_retry','/api/invoices/:id/retry-qb-sync',targetId,'Retry an approved invoice sync and record the outcome.','invoices','push',(a,i)=>runRecordAction(a,i.id,'invoice_retry'));
   stage('invoice_sync','/api/invoices/:id/qb/sync',targetId,'Synchronize one approved tenant invoice.','invoices','push',(a,i)=>runRecordAction(a,i.id,'invoice_sync'));
-  stage('payment_sync','/api/payments/:id/qb/sync',targetId,'Synchronize an eligible payment or its complete customer tender.','invoices','push',(a,i)=>runRecordAction(a,i.id,'payment_sync'));
+  stage('payment_sync','/api/payments/:id/qb/sync',targetId,'Synchronize the selected eligible invoice payment allocation.','invoices','push',(a,i)=>runRecordAction(a,i.id,'payment_sync'));
   stage('disconnect','/disconnect',empty,'Disconnect this organization from QuickBooks, attempting revocation of its current authorization.','customers','pull',async a=>{await qb.disconnectConnectionForOrganization(a.organizationId);return {outcome:'disconnected'};});
   stage('sync_selected','/queue/sync-selected',items,'Force sync only the selected eligible local records.','invoices','push',async(a,i)=>{
     const {requested,synced,failed,skipped,rejected}=await queue.runSelectedQuickBooksSyncForOrg({organizationId:a.organizationId,items:i.items,syncMode:'manual_force',actor:{userId:a.userId,userName:null}});return {requested,synced,failed,skipped,rejected};});
