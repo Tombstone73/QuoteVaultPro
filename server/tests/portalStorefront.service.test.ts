@@ -203,7 +203,7 @@ test('linked-only customers require the matching customer/product relation', asy
 
 test('price preview delegates to the same server priceLineItem input as Quote/Order, without writes', async () => {
   const result = await previewPortalStorefrontPrice({ body: { quantity: 100, widthIn: 24, heightIn: 18, selections: { option_1: 'double', option_2: 'top' } } } as any, 'product-a');
-  expect(priceLineItem).toHaveBeenCalledWith({ organizationId: 'org-a', productId: 'product-a', quantity: 100, widthIn: 24, heightIn: 18, pbv2ExplicitSelections: { sides: 'double', grommets: 'top' }, pbv2TreeVersionIdOverride: 'tree-a' });
+  expect(priceLineItem).toHaveBeenCalledWith({ organizationId: 'org-a', productId: 'product-a', quantity: 100, widthIn: 24, heightIn: 18, pbv2ExplicitSelections: { sides: 'double', grommets: 'top' }, pbv2TreeVersionIdOverride: 'tree-a', accountPricing: customer });
   expect(result?.totalCents).toBe(10500);
   expect(result?.unitPriceCents).toBe(105);
   expect(result).not.toHaveProperty('pbv2SnapshotJson');
@@ -252,10 +252,22 @@ test('newly revealed required options are returned without calculating a prematu
   expect(priceLineItem).toHaveBeenCalledTimes(1);
 });
 
-test('customer modifiers fail closed until canonical Quote/Order PBV2 pricing supports them', async () => {
-  customer.defaultDiscountPercent = '10';
+test('margin-dependent pricing routes to the staff Quote workflow', async () => {
+  customer.defaultMarginPercent = '10';
   await expect(previewPortalStorefrontPrice({ body: { quantity: 1 } } as any, 'product-a')).rejects.toMatchObject({ statusCode: 422, code: 'ACCOUNT_PRICING_UNAVAILABLE' });
   expect(priceLineItem).not.toHaveBeenCalled();
+});
+
+test('canonical account pricing applies one adjustment and preserves the published PBV2 floor', async () => {
+  const { resolvePbv2AccountAdjustment } = await import('../services/pricing/pbv2AccountPricing');
+  const discounts = { pricingTier: 'default', defaultDiscountPercent: '25', defaultMarkupPercent: null, defaultMarginPercent: null };
+  expect(resolvePbv2AccountAdjustment(discounts, 1500, 1400)).toMatchObject({
+    rule: 'discount', percent: 25, publishedTotalCents: 1500, sellingTotalCents: 1400,
+  });
+  expect(resolvePbv2AccountAdjustment({ ...discounts, defaultMarkupPercent: '15' }, 1500, 1400)).toMatchObject({
+    rule: 'markup', percent: 15, sellingTotalCents: 1725,
+  });
+  expect(resolvePbv2AccountAdjustment({ ...discounts, defaultMarginPercent: '25' }, 1500, 1400)).toBeUndefined();
 });
 
 test('missing published pricing is a permanent safe state', async () => {

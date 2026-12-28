@@ -1,4 +1,5 @@
 import { calculatedProductPrice } from '../operations/productInspection';
+import { loadPbv2AccountPricingSettings } from '../services/pricing/pbv2AccountPricing';
 import { OrderDeadlineValidationError } from "../services/orderDeadlineService";
 import { orderDeadlineStateSchema } from "@shared/orderDeadline";
 import { prepareLineCreateRequest, readLineCreateResult, runLineCreateRequest } from "../services/lineCreateRequests";
@@ -286,13 +287,14 @@ async function recalculateQuoteBundleParent(parentLineItemId: string, executor: 
   return updated ?? null;
 }
 
-async function prepareQuoteLineRepricing(organizationId: string, quoteId: string, executor:Pick<typeof db,'select'>) {
+async function prepareQuoteLineRepricing(organizationId: string, quoteId: string, customerId: string | null, executor:Pick<typeof db,'select'>) {
   const lineRows = await executor
     .select()
     .from(quoteLineItems)
     .where(eq(quoteLineItems.quoteId, quoteId)).orderBy(quoteLineItems.id);
 
   const { priceLineItem } = await import("../services/pricing/PricingService");
+  const accountPricing = await loadPbv2AccountPricingSettings(organizationId, customerId, executor);
 
   const patches=[];
   for (const line of lineRows) {
@@ -317,6 +319,7 @@ async function prepareQuoteLineRepricing(organizationId: string, quoteId: string
       heightIn: height,
       pbv2ExplicitSelections: optionSelectionsJson.selected || {},
       pbv2TreeVersionIdOverride: undefined,
+      accountPricing,
     });
 
     const baseLinePrice = pricingResult.lineTotalCents / 100;
@@ -562,6 +565,9 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
         changed = true;
       }
       const { priceLineItem } = await import("../services/pricing/PricingService");
+      const customerId = header.customerId === undefined ? existing.customerId : header.customerId;
+      const accountPricing = lines.create.length || lines.update.some(line => !("customTitle" in line.data))
+        ? await loadPbv2AccountPricingSettings(organizationId, customerId, tx) : undefined;
       const created: Array<{ clientKey: string; id: string }> = [];
       for (const item of lines.update) {
         const previous = byId.get(item.id)!;
@@ -590,7 +596,7 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
           if (!product) throw new QuoteEditorSaveError("QUOTE_LINE_PRODUCT_NOT_FOUND", "Line product was not found for this organization.", 404);
           const dimensions = dimensionsForProductPricing(product, incoming.width, incoming.height);
           if (dimensions.widthIn <= 0 || dimensions.heightIn <= 0) throw new QuoteEditorSaveError("QUOTE_LINE_DIMENSIONS_INVALID", "Line dimensions must be positive.", 400);
-          const priced = await priceLineItem({ organizationId, productId: incoming.productId, quantity: incoming.quantity, widthIn: dimensions.widthIn, heightIn: dimensions.heightIn, pbv2ExplicitSelections: (incoming.optionSelectionsJson as any)?.selected || {}, pbv2TreeVersionIdOverride: undefined });
+          const priced = await priceLineItem({ organizationId, productId: incoming.productId, quantity: incoming.quantity, widthIn: dimensions.widthIn, heightIn: dimensions.heightIn, pbv2ExplicitSelections: (incoming.optionSelectionsJson as any)?.selected || {}, accountPricing });
           Object.assign(update, { pbv2TreeVersionId: priced.pbv2TreeVersionId, pbv2SnapshotJson: priced.pbv2SnapshotJson, pricedAt: new Date(), selectedOptions: priced.pbv2SnapshotJson.selectedOptions || [], isTaxableSnapshot: product.isTaxable ?? true, linePrice: priced.lineTotalCents / 100, priceBreakdown: { basePrice: priced.breakdown.baseCents / 100, optionsPrice: priced.breakdown.optionsCents / 100, total: priced.lineTotalCents / 100, formula: "", nestingDetails: priced.breakdown.nestingDetails ?? null, pricingMethod: priced.breakdown.pricingMethod }, formulaLinePrice: null, overridePriceCents: null, overrideAt: null, overrideByUserId: null });
         }
         const clearsOverride = incoming.priceOverride === null || incoming.priceOverrideMode === null || incoming.overridePriceCents === null;
@@ -622,7 +628,7 @@ export async function saveQuoteEditor(input: { organizationId: string; actorUser
         if (!product) throw new QuoteEditorSaveError("QUOTE_LINE_PRODUCT_NOT_FOUND", "Line product was not found for this organization.", 404);
         const dimensions = dimensionsForProductPricing(product, incoming.width, incoming.height);
         if (dimensions.widthIn <= 0 || dimensions.heightIn <= 0) throw new QuoteEditorSaveError("QUOTE_LINE_DIMENSIONS_INVALID", "Line dimensions must be positive.", 400);
-        const priced = await priceLineItem({ organizationId, productId: incoming.productId, quantity: incoming.quantity, widthIn: dimensions.widthIn, heightIn: dimensions.heightIn, pbv2ExplicitSelections: (incoming.optionSelectionsJson as any)?.selected || {}, pbv2TreeVersionIdOverride: undefined });
+        const priced = await priceLineItem({ organizationId, productId: incoming.productId, quantity: incoming.quantity, widthIn: dimensions.widthIn, heightIn: dimensions.heightIn, pbv2ExplicitSelections: (incoming.optionSelectionsJson as any)?.selected || {}, accountPricing });
         const clearsOverride = incoming.priceOverride === null || incoming.priceOverrideMode === null || incoming.overridePriceCents === null;
         const explicitOverride = hasExplicitPriceOverrideMetadata(incoming);
         if (hasQuoteLineItemOverridePatch(incoming) && !clearsOverride && !explicitOverride) {
@@ -694,10 +700,10 @@ export function registerQuoteRoutes(
 
   app.post("/api/quotes/calculate", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
-      const {productId,variantId,width,height,quantity,pbv2TreeVersionIdOverride,expectedTreeVersionId,overridePriceCents}=req.body;
+      const {productId,variantId,customerId,width,height,quantity,pbv2TreeVersionIdOverride,expectedTreeVersionId,overridePriceCents}=req.body;
       let selections=req.body.optionSelectionsJson;
       if(typeof selections==='string'){try{selections=JSON.parse(selections);}catch{return res.status(400).json({message:'Invalid optionSelectionsJson format'});}}
-      return res.json(await operations.read(calculatedProductPrice.id,staffActorFromRequest(req),{productId,variantId,width,height,quantity,pbv2TreeVersionIdOverride,expectedTreeVersionId,overridePriceCents,optionSelectionsJson:selections??{}}));
+      return res.json(await operations.read(calculatedProductPrice.id,staffActorFromRequest(req),{productId,variantId,customerId,width,height,quantity,pbv2TreeVersionIdOverride,expectedTreeVersionId,overridePriceCents,optionSelectionsJson:selections??{}}));
     } catch(pricingError:any){
       if(pricingError instanceof StaffOperationError)return res.status(pricingError.status).json({message:pricingError.message});
       const productId=req.body?.productId;
@@ -1464,8 +1470,10 @@ export function registerQuoteRoutes(
             currentTotal: q.totalPrice, headings } };
       }
       const changedLines=[...i.form.lines.create.map(l=>l.data),...i.form.lines.update.flatMap(l=>"customTitle" in l.data || !haveLineItemPricingDriversChanged({existingLineItem:before.get(l.id)!,incomingUpdate:l.data,pbv2ExplicitSelections:(l.data.optionSelectionsJson as any)?.selected}) ? [] : [l.data])];
+      const accountPricing = changedLines.length ? await loadPbv2AccountPricingSettings(a.organizationId,
+        i.form.header.customerId === undefined ? q.customerId : i.form.header.customerId, ex) : undefined;
       const priced=await Promise.all(changedLines.map(async l=>{const product=await storage.getProductById(a.organizationId,l.productId);if(!product)throw new StaffOperationError(404,'Product unavailable.');const dimensions=dimensionsForProductPricing(product,l.width,l.height);
-        const result=await (await import('../services/pricing/PricingService')).priceLineItem({organizationId:a.organizationId,productId:l.productId,quantity:l.quantity,...dimensions,pbv2ExplicitSelections:(l.optionSelectionsJson as any)?.selected??{}});
+        const result=await (await import('../services/pricing/PricingService')).priceLineItem({organizationId:a.organizationId,productId:l.productId,quantity:l.quantity,...dimensions,pbv2ExplicitSelections:(l.optionSelectionsJson as any)?.selected??{},accountPricing});
         return {productId:l.productId,treeVersion:result.pbv2TreeVersionId,calculatedCents:result.lineTotalCents};}));
       const details={quoteId:q.id,revision:q.revision,header:await projectQuoteEditorHeader(a.organizationId,q,i.form.header,ex),lines:i.form.lines,priced,currentTotal:q.totalPrice};
       return {revision:String(q.revision),summary:`Save changes to quote ${q.quoteNumber} at revision ${q.revision}.`,details};},
@@ -1709,8 +1717,9 @@ export function registerQuoteRoutes(
 
       if(expectedRevision!==undefined&&expectedRevision!==existing.revision)throw new CanonicalQuoteOperationError('QUOTE_STALE','The quote changed after this proposal was prepared.');
       const refresh=subtotal!==undefined||taxRate!==undefined||taxAmount!==undefined||totalPrice!==undefined||discountAmount!==undefined||shippingCents!==undefined||!isPartialUpdate;
-      const patches=refresh?await prepareQuoteLineRepricing(organizationId,id,tx??db):[];
-      const final={...existing,...updateData};const totals=refresh?calculateQuoteAggregateTotals({lineItems:existingLineItems.map(l=>({...l,...patches.find(p=>p.id===l.id)?.changes})),discountAmount:final.discountAmount,taxRate:final.taxRate,shippingCents:final.shippingCents}):null;
+      const final={...existing,...updateData};
+      const patches=refresh?await prepareQuoteLineRepricing(organizationId,id,final.customerId,tx??db):[];
+      const totals=refresh?calculateQuoteAggregateTotals({lineItems:existingLineItems.map(l=>({...l,...patches.find(p=>p.id===l.id)?.changes})),discountAmount:final.discountAmount,taxRate:final.taxRate,shippingCents:final.shippingCents}):null;
       const [previousNote]=normalizedListLabel!==undefined?await (tx??db).select().from(quoteListNotes).where(and(eq(quoteListNotes.organizationId,organizationId),eq(quoteListNotes.quoteId,id))):[];
       const details={quoteId:id,revision:existing.revision,changes:updateData,totals,repriced:patches.map(p=>({id:p.id,linePrice:p.changes.linePrice,tree:p.changes.pbv2TreeVersionId})),listNote:normalizedListLabel===undefined?null:{previous:previousNote??null,next:normalizedListLabel},inbound:status!==undefined&&status!==existing.status?await inboundQuoteEvidence(a,id,tx):[]};
       return {details,async apply(db:StaffOperationTransaction){
@@ -1939,6 +1948,7 @@ export function registerQuoteRoutes(
       const pricingResult = await priceLineItem({
         organizationId,
         productId: lineItem.productId,
+        accountPricing: await loadPbv2AccountPricingSettings(organizationId, quote.customerId, executor),
         quantity: parseInt(lineItem.quantity),
         widthIn,
         heightIn,
@@ -2441,6 +2451,7 @@ export function registerQuoteRoutes(
         const pricingResult = await priceLineItem({
           organizationId,
           productId: pricingProductId,
+          accountPricing: await loadPbv2AccountPricingSettings(organizationId, quote.customerId, tx),
           quantity: lineItem.quantity !== undefined ? parseInt(lineItem.quantity) : currentLineItem.quantity,
           widthIn: pricingDimensions.widthIn,
           heightIn: pricingDimensions.heightIn,

@@ -6,6 +6,7 @@ import { resolvePbv2RuntimeDimensions } from '@shared/pbv2/fixedDimensions';
 import { db } from '../db';
 import { storage } from '../storage';
 import { priceLineItem } from '../services/pricing/PricingService';
+import { loadPbv2AccountPricingSettings } from '../services/pricing/pbv2AccountPricing';
 import { readPbv2OverrideConfig } from '../lib/pbv2OverrideConfig';
 import { boundedStaffDocument } from './boundedStaffDocument';
 import { defineStaffRead, StaffOperationError } from './index';
@@ -15,7 +16,7 @@ import { summarizeCatalogCalculation } from '../services/pricing/catalogCalculat
 const target=z.object({productId:z.string().min(1)}).strict();
 const policy={available:()=>true,authorize:()=>{},choices:async(a:{organizationId:string})=>({products:await db.select({id:products.id,name:products.name}).from(products).where(eq(products.organizationId,a.organizationId)).orderBy(asc(products.name),asc(products.id)).limit(250)})}; // Actual lookups always include organizationId, including known IDs outside this picker.
 const selection=boundedStaffDocument(z.record(z.unknown()));
-const form=target.extend({width:z.coerce.number().finite().optional(),height:z.coerce.number().finite().optional(),quantity:z.coerce.number().positive(),variantId:z.string().nullish(),optionSelectionsJson:selection.optional(),pbv2TreeVersionIdOverride:z.string().nullish(),expectedTreeVersionId:z.string().optional(),overridePriceCents:z.coerce.number().finite().optional()});
+const form=target.extend({width:z.coerce.number().finite().optional(),height:z.coerce.number().finite().optional(),quantity:z.coerce.number().positive(),variantId:z.string().nullish(),customerId:z.string().nullish(),optionSelectionsJson:selection.optional(),pbv2TreeVersionIdOverride:z.string().nullish(),expectedTreeVersionId:z.string().optional(),overridePriceCents:z.coerce.number().finite().optional()});
 
 export const productSummary=defineStaffRead({...policy,id:'products.get_summary',description:'Inspect the selected staff catalog product, its production requirements and available PBV2 choice keys.',transports:[{method:'GET',path:'/api/products/:id'}],input:target,
   read:async(a,{productId})=>{
@@ -41,7 +42,9 @@ async function calculate(organizationId:string,i:z.infer<typeof form>){
   if(!(dimensions.widthIn>0&&dimensions.heightIn>0))throw new StaffOperationError(400,'width and height must be positive');
   const raw=i.optionSelectionsJson??{};
   const selections=raw.schemaVersion===2&&typeof raw.selected==='object'&&raw.selected!==null&&!Array.isArray(raw.selected)?raw.selected as Record<string,unknown>:raw;
-  const result=await priceLineItem({organizationId,productId:p.id,quantity:i.quantity,...dimensions,pbv2ExplicitSelections:selections,pbv2TreeVersionIdOverride:selected,overridePriceCents:i.overridePriceCents===undefined?undefined:Math.max(0,Math.round(i.overridePriceCents))});
+  const accountPricing = await loadPbv2AccountPricingSettings(organizationId, i.customerId);
+  if (i.customerId && !accountPricing) throw new StaffOperationError(404, 'Customer not found');
+  const result=await priceLineItem({organizationId,productId:p.id,quantity:i.quantity,...dimensions,pbv2ExplicitSelections:selections,pbv2TreeVersionIdOverride:selected,accountPricing,overridePriceCents:i.overridePriceCents===undefined?undefined:Math.max(0,Math.round(i.overridePriceCents))});
   const {baseCents,optionsCents,pricingMethod}=result.breakdown,total=result.lineTotalCents;
   return {success:true,linePrice:total/100,priceBreakdown:{basePriceCents:baseCents,optionsPriceCents:optionsCents,lineTotalCents:total,basePrice:baseCents/100,optionsPrice:optionsCents/100,total:total/100,pricingMethod},pbv2TreeVersionId:result.pbv2TreeVersionId,pbv2SnapshotJson:result.pbv2SnapshotJson,product:{id:p.id,name:p.name,pbv2ActiveTreeVersionId:p.pbv2ActiveTreeVersionId,measurementMode:p.measurementMode,pricingProfileKey:p.pricingProfileKey},variant:null};
 }

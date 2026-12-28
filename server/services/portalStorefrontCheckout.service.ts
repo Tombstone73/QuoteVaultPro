@@ -36,6 +36,10 @@ import { defaultShipmentCarrierFromSettings } from '@shared/shippingCarrier';
 import { portalStorefrontFulfillmentSchema } from '@shared/portalStorefrontFulfillment';
 import { manualCustomerShippingCharge } from './ups/upsCharges';
 import { resolveStorefrontShipTo, storefrontAccountShipTo } from './portalStorefrontShipping';
+import { CUSTOMER_PAYMENT_TERM_VALUES } from '@shared/customerCommercialConfiguration';
+import { deriveOrderCreditHold } from '@shared/orderCreditHold';
+import { getCustomerCreditExposure } from './customerCreditExposureService';
+import { lockCustomerCreditPosition } from './customerCreditPolicyService';
 
 const lineInput = z.object({
   productId: z.string().uuid(),
@@ -326,6 +330,10 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
     eq(customers.id, scope.customerId), eq(customers.organizationId, scope.organizationId),
   )).limit(1).for('share');
   if (!customer) throw new PortalAccessError(403, 'Customer account is unavailable.');
+  const paymentTerms = CUSTOMER_PAYMENT_TERM_VALUES.find(term => term === customer.paymentTerms);
+  if (!paymentTerms || paymentTerms === 'custom') {
+    throw new PortalAccessError(409, 'Your payment terms need staff review. Contact the shop for a Quote.');
+  }
   scope = { ...scope, customer };
   const pricingRequest: Request = Object.assign(Object.create(req), { portalCustomer: customer });
   if (cart.lines.length === 0) throw new PortalAccessError(409, 'Add at least one Product to the cart.');
@@ -388,7 +396,7 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
     const heightIn = fixed?.heightIn ?? line.heightIn ?? undefined;
     const price = await priceLineItem({ organizationId: scope.organizationId, productId: product.id,
       quantity: line.quantity, widthIn, heightIn, pbv2ExplicitSelections: selected,
-      pbv2TreeVersionIdOverride: line.treeVersionId });
+      pbv2TreeVersionIdOverride: line.treeVersionId, accountPricing: customer });
     if (price.lineTotalCents !== preview.totalCents) throw new PortalAccessError(409, `Pricing changed for ${product.name}. Review the cart again.`);
     const [productType] = product.productTypeId ? await db.select({ name: productTypes.name, requiresPrepressOverride: productTypes.requiresPrepressOverride })
       .from(productTypes).where(and(eq(productTypes.id, product.productTypeId), eq(productTypes.organizationId, scope.organizationId))).limit(1) : [];
@@ -405,15 +413,26 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
   } : origin);
   const subtotalCents = pricedLines.reduce((sum, row) => sum + row.price.lineTotalCents, 0);
   const taxCents = Math.round(totals.taxAmount * 100);
+  const totalCents = subtotalCents + taxCents + shippingCents;
+  if (tx) await lockCustomerCreditPosition(tx, scope.organizationId, customer.id);
+  const position = await getCustomerCreditExposure(scope.organizationId, customer, executor);
+  if (deriveOrderCreditHold({ state: 'open' }, {
+    ...position, creditExposureCents: position.creditExposureCents + totalCents,
+  }).held) {
+    const message = (position.creditLimitCents ?? 0) <= 0
+      ? 'Online checkout requires approved account credit. Contact the shop to arrange payment or request a Quote.'
+      : 'This Order exceeds the available account credit. Contact the shop to arrange payment or request a Quote.';
+    throw new PortalAccessError(409, message);
+  }
   const summary = {
-    cartVersion: cart.version, currency, fulfillmentMethod: fulfillment.method,
+    cartVersion: cart.version, currency, fulfillmentMethod: fulfillment.method, paymentTerms,
     identifierPolicy, orderDetails, shipping,
     pickupLocation: shipping ? null : { name: settings.companyName, line1: pickup.line1, line2: pickup.line2 ?? null,
       city: pickup.city, state: pickup.state, postalCode: pickup.postalCode, country: pickup.country || 'US' },
     lines: pricedLines.map(({ line, product, price }) => ({ id: line.id, productId: product.id,
       treeVersionId: line.treeVersionId, productName: product.name, customTitle: line.customTitle ?? null,
       quantity: line.quantity, totalCents: price.lineTotalCents })),
-    subtotalCents, taxCents, shippingCents, totalCents: subtotalCents + taxCents + shippingCents,
+    subtotalCents, taxCents, shippingCents, totalCents,
   };
   return { summary, pricedLines, totals, files };
 }
@@ -522,13 +541,14 @@ export async function submitPortalStorefrontCart(req: Request) {
       }
       throw error;
     });
-    const linkedInvoices = await tx.select({ totalCents: invoices.totalCents, shippingCents: invoices.shippingCents,
+    const linkedInvoices = await tx.select({ totalCents: invoices.totalCents, shippingCents: invoices.shippingCents, terms: invoices.terms,
       customerReleasedAt: invoices.customerReleasedAt, lastSentAt: invoices.lastSentAt,
       accountingApprovedAt: invoices.accountingApprovedAt })
       .from(invoices).where(and(eq(invoices.organizationId, scope.organizationId), eq(invoices.orderId, order.id)));
     const linkedInvoice = linkedInvoices[0];
     const persistedOrderTotalCents = Math.round(Number(order.total) * 100);
     if (linkedInvoices.length !== 1 || !linkedInvoice || linkedInvoice.totalCents !== priced.summary.totalCents ||
+        linkedInvoice.terms !== priced.summary.paymentTerms ||
         linkedInvoice.shippingCents !== priced.summary.shippingCents || order.shippingCents !== priced.summary.shippingCents ||
         persistedOrderTotalCents !== priced.summary.totalCents || linkedInvoice.customerReleasedAt ||
         linkedInvoice.lastSentAt || linkedInvoice.accountingApprovedAt) {

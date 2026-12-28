@@ -1,4 +1,4 @@
-import { unsupportedPortalPricingFields } from '@shared/portalPermissions';
+import { unsupportedPbv2AccountPricingFields } from './pricing/pbv2AccountPricing';
 import { and, arrayContains, eq, exists, ilike, or } from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
 import type { Request } from 'express';
@@ -360,10 +360,8 @@ export async function pricePortalStorefrontConfiguration(req: Request, productId
   const product = await loadVisibleProduct(req, productId);
   if (!product) return null;
   if (!hasStorefrontPricing(product)) throw new PortalProductPriceError(422, 'PRODUCT_PRICING_NOT_CONFIGURED', 'Product pricing is not configured.');
-  // Staff PBV2 Quote/Order pricing does not currently apply these customer
-  // commercial fields. Fail closed instead of displaying a misleading price.
   const customer = scope.customer;
-  const unsupportedFields = unsupportedPortalPricingFields(customer);
+  const unsupportedFields = unsupportedPbv2AccountPricingFields(customer);
   if (unsupportedFields.length) {
     throw new PortalProductPriceError(422, 'ACCOUNT_PRICING_UNAVAILABLE', `Pricing is unavailable for this account (${unsupportedFields.join(', ')}). Contact the shop for a Quote.`);
   }
@@ -401,6 +399,7 @@ export async function pricePortalStorefrontConfiguration(req: Request, productId
       organizationId: scope.organizationId, productId: product.id, quantity,
       widthIn, heightIn, pbv2ExplicitSelections: selections,
       pbv2TreeVersionIdOverride: product.pbv2ActiveTreeVersionId ?? undefined,
+      accountPricing: customer,
     });
     if (!Number.isSafeInteger(priced.lineTotalCents) || priced.lineTotalCents < 0) throw new Error('Invalid pricing output');
     return {

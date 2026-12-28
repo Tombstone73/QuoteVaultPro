@@ -64,6 +64,7 @@ import { blankCoroplastOptionEvaluationTree, blankCoroplastRate, isUnprintedCoro
 import { skipsRequiredPrintOptionValidation } from '../../../shared/productPricingValidation';
 import { buildNumericSelectionFormulaVariables } from '../../../shared/pbv2/numericSelectionFormulaVariables';
 import { bindCommercialQuantityToFormulaVariables } from '../../../shared/pbv2/commercialQuantityFormulaVariables';
+import { resolvePbv2AccountAdjustment } from './pbv2AccountPricing';
 import {
   collectPbv2WeightMaterialIds,
   resolvePbv2WeightSource,
@@ -88,6 +89,8 @@ export type PricingInput = {
   pbv2ExplicitSelections: Record<string, any>; // Option selections from frontend
   pbv2TreeVersionIdOverride?: string; // Optional: use specific tree version
   overridePriceCents?: number | null; // Manual price override (if set, skip calculation)
+  /** Tenant-scoped account settings supplied by the calling service. */
+  accountPricing?: Parameters<typeof resolvePbv2AccountAdjustment>[0];
 };
 
 export type PricingOutput = {
@@ -125,6 +128,7 @@ export type PBV2PricingSnapshot = {
     totalCents: number;
     nestingDetails?: unknown;
     pricingMethod?: string;
+    accountAdjustment?: ReturnType<typeof resolvePbv2AccountAdjustment>;
   };
   pbv2PricingSnapshot?: PBV2RuntimePricingSnapshot;
 };
@@ -1007,9 +1011,11 @@ export async function priceLineItem(input: PricingInput): Promise<PricingOutput>
   // NOTE: basePriceCents already includes quantity (line-total from calculateBasePrice)
   // NOTE: optionsCents already includes quantity (evaluator multiplies internally)
   const optionsCents = Math.round(evalResult.optionsPrice * 100);
-  const lineTotalCents = basePriceCents + optionsCents;
+  const publishedTotalCents = basePriceCents + optionsCents;
 
-  assertQuantityOnlyPriceConfigured(product, lineTotalCents);
+  assertQuantityOnlyPriceConfigured(product, publishedTotalCents);
+  const accountAdjustment = resolvePbv2AccountAdjustment(input.accountPricing, publishedTotalCents, baseDetails.minimumChargeCents);
+  const lineTotalCents = accountAdjustment?.sellingTotalCents ?? publishedTotalCents;
 
   // Debug log to verify quantity applied once
   console.log('[PBV2_PRICING_DEBUG]', {
@@ -1048,7 +1054,8 @@ export async function priceLineItem(input: PricingInput): Promise<PricingOutput>
     pricing: {
       baseCents: basePriceCents,
       optionsCents,
-      totalCents: lineTotalCents, // Changed from totalCents to lineTotalCents for clarity
+      totalCents: lineTotalCents,
+      ...(accountAdjustment ? { accountAdjustment } : {}),
       nestingDetails: baseDetails.nestingDetails,
       pricingMethod,
     },
@@ -1063,7 +1070,7 @@ export async function priceLineItem(input: PricingInput): Promise<PricingOutput>
       quantity,
       baseDetails,
       formulaBasePrice,
-      calculatedPriceCents: lineTotalCents,
+      calculatedPriceCents: publishedTotalCents,
       capturedAt: pricedAt,
       resolvedWeightSource,
     }),

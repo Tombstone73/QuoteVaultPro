@@ -166,8 +166,8 @@ beforeAll(async () => {
     ($1, 'design', 'Synthetic Design', 10, true), ($1, 'prepress', 'Synthetic Prepress', 20, true),
     ($1, 'roll', 'Synthetic Roll', 30, true)`, [organizationId]);
   await pool.query(`insert into users (id) values ($1)`, [userId]);
-  await pool.query(`insert into customers (id, organization_id, company_name, email)
-    values ($1, $2, 'Synthetic buyer', 'buyer@example.invalid')`, [customerId, organizationId]);
+  await pool.query(`insert into customers (id, organization_id, company_name, email, credit_limit, credit_limit_configured_at)
+    values ($1, $2, 'Synthetic buyer', 'buyer@example.invalid', 100000, now())`, [customerId, organizationId]);
   customer = (await db.select().from(schema.customers).where(eq(schema.customers.id, customerId)))[0]!;
   await pool.query(`insert into customer_portal_access
     (id, organization_id, customer_id, user_id, email, status, access_role)
@@ -888,6 +888,7 @@ databaseTest('storefront shipping uses the approved charge and hands a blind des
     await db.update(schema.customers).set({
       shippingStreet1: '200 Account Road', shippingCity: 'Indianapolis', shippingState: 'IN', shippingCountry: 'US', shippingPostalCode: '46201',
       billingStreet1: '100 Alternate Street', billingCity: 'Indianapolis', billingState: 'IN', billingCountry: 'US', billingPostalCode: '46202',
+      defaultMarkupPercent: '12.5',
     }).where(eq(schema.customers.id, customerId));
     const preferences = { ...org.settings?.preferences, defaultShipmentCarrier: 'UPS' };
     await db.update(schema.organizations).set({ settings: { ...org.settings, preferences } }).where(eq(schema.organizations.id, organizationId));
@@ -942,6 +943,7 @@ databaseTest('storefront shipping uses the approved charge and hands a blind des
       blindShippingAddressSource: 'custom', blindShippingAddress: { address1: '100 Alternate Street' } });
     const [invoice] = await db.select().from(schema.invoices).where(eq(schema.invoices.orderId, order.id));
     expect(invoice).toMatchObject({ shippingCents: 1600, totalCents: change.review.totalCents, taxCents: change.review.taxCents });
+    expect(invoice.totalCents).toBe(change.review.subtotalCents + change.review.taxCents + 1600);
     const financials = await calculateEditableOrderFinancialSnapshot(db, { organizationId, orderId: order.id });
     expect(Math.round((financials?.total ?? 0) * 100)).toBe(change.review.totalCents);
     expect(await resolveShipmentShippingContext(organizationId, [order.id])).toMatchObject({ source: 'order', blindShipping: true,
@@ -979,6 +981,7 @@ databaseTest('storefront shipping uses the approved charge and hands a blind des
     await db.update(schema.pbv2TreeVersions).set({ treeJson: originalTree.treeJson }).where(eq(schema.pbv2TreeVersions.id, treeId));
     await db.update(schema.organizations).set({ settings: org.settings }).where(eq(schema.organizations.id, organizationId));
     await db.update(schema.customers).set({
+      defaultMarkupPercent: originalCustomer.defaultMarkupPercent,
       shippingStreet1: originalCustomer.shippingStreet1, shippingCity: originalCustomer.shippingCity, shippingState: originalCustomer.shippingState,
       shippingCountry: originalCustomer.shippingCountry, shippingPostalCode: originalCustomer.shippingPostalCode,
       billingStreet1: originalCustomer.billingStreet1, billingCity: originalCustomer.billingCity, billingState: originalCustomer.billingState,
@@ -1155,40 +1158,143 @@ databaseTest('per-access ownership, viewer role, preview, and price/cart tamperi
 });
 
 
-databaseTest('customer terms, tax exemption and production credit hold survive canonical checkout', async () => {
+databaseTest('published PBV2 account discounts and markups match staff pricing and persisted storefront lines', async () => {
+  const app = express();
+  app.use(express.json());
+  const authenticate: RequestHandler = (req, _res, next) => {
+    Object.assign(req, { organizationId, orgRole: 'admin', user: { id: userId, accountType: 'INTERNAL_USER' } });
+    next();
+  };
+  const { registerQuoteRoutes } = await import('../routes/quotes.routes');
+  registerQuoteRoutes(app, { isAuthenticated: authenticate, tenantContext: authenticate, isAdmin: authenticate });
+  const product = { productId, treeVersionId: treeId, quantity: 10, widthIn: 24, heightIn: 18, selections: validSelections() };
+  const input = { productId, quantity: product.quantity, width: 24, height: 18,
+    optionSelectionsJson: storefront.decodeSelections(createPbv2BannerProductTreeJson() as never, product.selections) };
+  const staffPrice = (account?: string) => http(app).post('/api/quotes/calculate').send({ ...input, customerId: account });
   const buyer = await additionalAccess();
-  await pool.query(`update customers set payment_terms = 'net_30', is_tax_exempt = true,
-    credit_limit = 0, credit_limit_configured_at = now() where id = $1`, [customerId]);
-  try {
-    // A middleware snapshot from before the change must not determine commercial terms.
-    const fresh = (await pool.query('select * from customers where id = $1', [customerId])).rows[0];
+  const changes = (patch: Partial<typeof schema.customers.$inferInsert>) =>
+    db.update(schema.customers).set(patch).where(eq(schema.customers.id, customerId));
+  const preview = async () => {
     const [row] = await db.select().from(schema.customers).where(eq(schema.customers.id, customerId));
-    const scopedBuyer = (body: Record<string, unknown> = {}) => Object.assign(buyer(body), { portalCustomer: row });
-    expect(fresh.payment_terms).toBe('net_30');
-    const review = await prepareOneLineCart(scopedBuyer);
-    expect(review.taxCents).toBe(0);
-    const placed = await checkout.submitPortalStorefrontCart(scopedBuyer({ reviewToken: review.reviewToken, submissionKey: randomUUID() }));
-    if (placed.status !== 'placed') throw new Error('Expected placed Order');
-    const saved = await pool.query(`select i.terms, i.due_date, i.terms_started_at, i.tax_cents,
-      i.customer_released_at, i.accounting_approved_at, o.customer_id
-      from invoices i join orders o on o.id = i.order_id where o.id = $1`, [placed.orderId]);
-    expect(saved.rows).toHaveLength(1);
-    expect(saved.rows[0]).toMatchObject({ terms: 'net_30', due_date: null, terms_started_at: null,
-      tax_cents: 0, customer_released_at: null, accounting_approved_at: null, customer_id: customerId });
-    const { getOrderCreditHold, assertProductionCredit } = await import('../services/orderCreditHoldService');
-    expect((await getOrderCreditHold(db, { organizationId, orderId: placed.orderId })).creditHold.held).toBe(true);
-    await expect(assertProductionCredit(db, { organizationId, orderId: placed.orderId, stationKey: 'roll' }))
-      .rejects.toMatchObject({ code: 'PRODUCTION_CREDIT_HOLD' });
+    return storefront.previewPortalStorefrontPrice(Object.assign(buyer(product), { portalCustomer: row }), productId);
+  };
+  try {
+    const standard = (await staffPrice().expect(200)).body;
+    expect((await preview())?.totalCents).toBe(Math.round(standard.linePrice * 100));
+    const foreignId = randomUUID();
+    const foreignOrg = randomUUID();
+    await db.insert(schema.organizations).values({ id: foreignOrg, name: 'Foreign pricing fixture', slug: foreignOrg });
+    try {
+      await db.insert(schema.customers).values({ id: foreignId, organizationId: foreignOrg, companyName: 'Foreign fixture', defaultMarkupPercent: '80' });
+      await staffPrice(foreignId).expect(404);
+    } finally {
+      await db.delete(schema.organizations).where(eq(schema.organizations.id, foreignOrg));
+    }
+    await changes({ defaultDiscountPercent: '10', taxRateOverride: '0.0125' });
+    const discount = (await staffPrice(customerId).expect(200)).body;
+    expect(discount.linePrice).toBeLessThan(standard.linePrice);
+    expect((await preview())?.totalCents).toBe(Math.round(discount.linePrice * 100));
+    await checkout.addPortalStorefrontCartLine(buyer(product));
+    await saveTestOrderDetails(buyer);
+    const review = await checkout.reviewPortalStorefrontCart(buyer());
+    expect(review.subtotalCents).toBe(Math.round(discount.linePrice * 100));
+    expect(review.taxCents).toBe(Math.round(review.subtotalCents * 0.0125));
+    const before = await orderCounts();
+    await changes({ defaultMarkupPercent: '20' });
+    const markup = (await staffPrice(customerId).expect(200)).body;
+    expect(markup.linePrice).toBe(Math.round(standard.linePrice * 120) / 100);
+    expect((await preview())?.totalCents).toBe(Math.round(markup.linePrice * 100));
+    const submissionKey = randomUUID();
+    const changed = await checkout.submitPortalStorefrontCart(buyer({ reviewToken: review.reviewToken, submissionKey }));
+    if (changed.status !== 'changed') throw new Error('Expected changed price to require a fresh review');
+    expect(await orderCounts()).toEqual(before);
+    const placed = await checkout.submitPortalStorefrontCart(buyer({ reviewToken: changed.review.reviewToken, submissionKey }));
+    if (placed.status !== 'placed') throw new Error('Expected one Order');
+    const [line] = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId, placed.orderId));
+    expect(Number(line.totalPrice)).toBe(markup.linePrice);
+    expect(line.pbv2SnapshotJson).toMatchObject({ treeVersionId: treeId,
+      pricing: { totalCents: changed.review.subtotalCents, accountAdjustment: {
+        rule: 'markup', publishedTotalCents: Math.round(standard.linePrice * 100), sellingTotalCents: changed.review.subtotalCents,
+      } },
+    });
   } finally {
-    await pool.query(`update customers set payment_terms = 'due_on_receipt', is_tax_exempt = false,
-      credit_limit_configured_at = null where id = $1`, [customerId]);
+    await changes({ defaultDiscountPercent: null, defaultMarkupPercent: null, taxRateOverride: null });
   }
 });
 
-databaseTest('unsupported account modifiers fail closed without checkout writes', async () => {
+databaseTest('customer credit and account terms are checked again before native Order and Invoice creation', async () => {
   const buyer = await additionalAccess();
-  for (const patch of [{ pricingTier: 'wholesale' }, { defaultDiscountPercent: '5' },
-    { defaultMarkupPercent: '10' }, { defaultMarginPercent: '25' }]) {
+  const before = await orderCounts();
+  const review = await prepareOneLineCart(buyer);
+  const submission = { reviewToken: review.reviewToken, submissionKey: randomUUID() };
+  const setCommercial = (changes: Partial<typeof schema.customers.$inferInsert>) =>
+    db.update(schema.customers).set(changes).where(eq(schema.customers.id, customerId));
+  try {
+    for (const changes of [
+      { paymentTerms: 'custom' }, { paymentTerms: 'prepayment_required' },
+      { paymentTerms: 'net_30', creditLimit: '0', creditLimitConfiguredAt: new Date() },
+      { creditLimit: '100000', creditLimitConfiguredAt: null },
+      { creditLimit: '0.01', creditLimitConfiguredAt: new Date() },
+    ]) {
+      await setCommercial(changes);
+      await expect(checkout.submitPortalStorefrontCart(buyer(submission))).rejects.toMatchObject({
+        statusCode: 409, message: expect.stringContaining('Quote'),
+      });
+      expect(await orderCounts()).toEqual(before);
+    }
+    await expect(checkout.reviewPortalStorefrontCart(buyer())).rejects.toMatchObject({ statusCode: 409 });
+    await setCommercial({ creditLimit: '100000', paymentTerms: 'net_30', isTaxExempt: true });
+    const changed = await checkout.submitPortalStorefrontCart(buyer(submission));
+    if (changed.status !== 'changed') throw new Error('Expected a new review');
+    expect(changed.review).toMatchObject({ paymentTerms: 'net_30', taxCents: 0 });
+    expect(await orderCounts()).toEqual(before);
+    const submitted = { ...submission, reviewToken: changed.review.reviewToken };
+    const placed = await checkout.submitPortalStorefrontCart(buyer(submitted));
+    if (placed.status !== 'placed') throw new Error('Expected placed Order');
+    await setCommercial({ creditLimit: '0' });
+    expect(await checkout.submitPortalStorefrontCart(buyer(submitted))).toMatchObject({ orderId: placed.orderId });
+    expect(await orderCounts()).toEqual({ orders: before.orders + 1, invoices: before.invoices + 1, intake: before.intake + 1 });
+    const saved = await pool.query(`select i.terms, i.due_date, i.terms_started_at, i.tax_cents,
+      i.customer_released_at, i.accounting_approved_at, o.customer_id,
+      (select count(*)::int from payments p where p.invoice_id = i.id) as payment_count
+      from invoices i join orders o on o.id = i.order_id where o.id = $1`, [placed.orderId]);
+    expect(saved.rows).toHaveLength(1);
+    expect(saved.rows[0]).toMatchObject({ terms: 'net_30', due_date: null, terms_started_at: null,
+      tax_cents: 0, customer_released_at: null, accounting_approved_at: null, customer_id: customerId, payment_count: 0 });
+  } finally {
+    await setCommercial({ paymentTerms: 'due_on_receipt', isTaxExempt: false, creditLimit: '100000', creditLimitConfiguredAt: new Date() });
+  }
+});
+
+databaseTest('concurrent Buyers cannot both spend the same available account credit', async () => {
+  const { getCustomerCreditExposure } = await import('../services/customerCreditExposureService');
+  const first = await additionalAccess();
+  const second = await additionalAccess();
+  const [firstReview, secondReview] = await Promise.all([prepareOneLineCart(first), prepareOneLineCart(second)]);
+  const [billingAccount] = await db.select().from(schema.customers).where(eq(schema.customers.id, customerId));
+  const { creditExposureCents } = await getCustomerCreditExposure(organizationId, billingAccount, db);
+  const before = await orderCounts();
+  const setLimit = (creditLimit: string) => db.update(schema.customers).set({ creditLimit }).where(eq(schema.customers.id, customerId));
+  try {
+    await setLimit(((creditExposureCents + firstReview.totalCents) / 100).toFixed(2));
+    const results = await Promise.allSettled([
+      checkout.submitPortalStorefrontCart(first({ reviewToken: firstReview.reviewToken, submissionKey: randomUUID() })),
+      checkout.submitPortalStorefrontCart(second({ reviewToken: secondReview.reviewToken, submissionKey: randomUUID() })),
+    ]);
+    expect(results).toContainEqual(expect.objectContaining({ status: 'fulfilled', value: expect.objectContaining({ status: 'placed' }) }));
+    expect(results).toContainEqual(expect.objectContaining({ status: 'rejected', reason: expect.objectContaining({
+      statusCode: 409, message: expect.stringContaining('available account credit'),
+    }) }));
+    expect(await orderCounts()).toEqual({ orders: before.orders + 1, invoices: before.invoices + 1, intake: before.intake + 1 });
+  } finally {
+    await setLimit(billingAccount.creditLimit!);
+  }
+});
+
+databaseTest('unsupported account pricing fails closed without checkout writes', async () => {
+  const buyer = await additionalAccess();
+  for (const patch of [{ pricingTier: 'wholesale' }, { defaultDiscountPercent: '100' },
+    { defaultMarginPercent: '25', defaultMarkupPercent: '10' }]) {
     const reviewed = await prepareOneLineCart(buyer);
     const before = await orderCounts();
     await db.update(schema.customers).set(patch).where(eq(schema.customers.id, customerId));

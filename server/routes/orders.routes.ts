@@ -249,6 +249,7 @@ import { validateDirectOrderDiscount } from "../services/orders/directOrderDisco
 import { mergeOrderHeaderWithCustomerSnapshot, normalizeOrderPatchFulfillmentMethod, normalizeOrderPatchShipping } from "../services/orders/orderHeaderUpdatePolicy";
 import { classifyTerminalOrderPatch } from "@shared/terminalOrderEditPolicy";
 import { canOverrideCustomerCredit, CustomerCreditPolicyError } from "../services/customerCreditPolicyService";
+import { loadPbv2AccountPricingSettings } from "../services/pricing/pbv2AccountPricing";
 import { canonicalFulfillmentOperations } from "../services/fulfillment/canonicalFulfillmentOperations";
 import { parseUpsPayerInput } from "../services/ups/upsPayers";
 import { FulfillmentHttpError } from "../services/fulfillment/types";
@@ -6839,6 +6840,7 @@ export async function registerOrderRoutes(
                 heightIn: pricingDimensions.heightIn,
                 pbv2ExplicitSelections: savedSelections || pbv2ExplicitSelections || lineItemData.optionSelectionsJson?.selected || {},
                 pbv2TreeVersionIdOverride: productTree.id,
+                accountPricing: await loadPbv2AccountPricingSettings(organizationId, order.customerId, runner),
             });
             if (savedSelections) {
                 const applied=pricingResult.pbv2SnapshotJson.selections ?? {};
@@ -7813,7 +7815,7 @@ export async function registerOrderRoutes(
             const query = runner
                 .select({
                     id: orderLineItems.id,
-                    line:orderLineItems,orderNumber:orders.orderNumber,
+                    line:orderLineItems,orderNumber:orders.orderNumber,customerId:orders.customerId,
                     orderState: orders.state,
                     orderStatus: orders.status,
                     orderCanceledAt: orders.canceledAt,
@@ -8040,6 +8042,7 @@ export async function registerOrderRoutes(
                     heightIn: pricingDimensions.heightIn,
                     pbv2ExplicitSelections: effectivePbv2Selections,
                     pbv2TreeVersionIdOverride: productTree.id,
+                    accountPricing: await loadPbv2AccountPricingSettings(organizationId, ownership.customerId, runner),
                 });
 
                 // Structured logging for PBV2 repricing
@@ -8641,6 +8644,7 @@ export async function registerOrderRoutes(
                 // operation. Normal saved-order updates continue to reprice only
                 // on established pricing-driver changes.
                 pbv2TreeVersionIdOverride: undefined,
+                accountPricing: await loadPbv2AccountPricingSettings(organizationId, li.customerId, tx ?? db),
             }).catch((error: any) => {
                 throw Object.assign(new Error(error?.message || "PBV2 recompute failed"), { statusCode: 400 });
             });

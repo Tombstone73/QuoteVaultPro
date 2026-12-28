@@ -2,7 +2,25 @@ import { customers } from "@shared/schema";
 import { parseMoneyToCents } from "@shared/customerCreditExposure";
 import { getCustomerCreditExposure } from "./customerCreditExposureService";
 import { db } from "../db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+
+/**
+ * Serialize a prospective credit decision with committed invoice, payment
+ * and Order changes using the same locks as the credit summary triggers.
+ */
+export async function lockCustomerCreditPosition(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  organizationId: string,
+  customerId: string,
+) {
+  await tx.execute(sql`select lock_customer_credit_summary_scope_shared(${organizationId}::varchar)`);
+  await tx.execute(sql`
+    insert into customer_credit_summary_customer_locks (organization_id, customer_id)
+    values (${organizationId}, ${customerId})
+    on conflict (organization_id, customer_id) do update
+      set generation = customer_credit_summary_customer_locks.generation + 1
+  `);
+}
 
 export class CustomerCreditPolicyError extends Error {
   constructor(
