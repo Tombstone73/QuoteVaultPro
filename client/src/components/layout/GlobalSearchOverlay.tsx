@@ -114,15 +114,6 @@ export function GlobalSearchOverlay({
   const totalResults = Object.values(results).reduce((sum, arr) => sum + arr.length, 0);
   const hasResults = totalResults > 0;
   
-  console.log("[GLOBAL SEARCH OVERLAY] Rendering with:", {
-    query,
-    isLoading,
-    totalResults,
-    hasResults,
-    customersCount: results?.customers?.length || 0,
-    results
-  });
-
   if (isLoading) {
     return (
       <div

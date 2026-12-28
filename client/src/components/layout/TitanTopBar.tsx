@@ -190,10 +190,8 @@ export function TitanTopBar({ onMenuClick, showMenuButton = false }: TitanTopBar
   // Handle search input changes
   const handleSearchChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value;
-    console.log("[TITAN TOP BAR] Search input changed to:", value);
     setSearchQuery(value);
     setShowSearchResults(value.length >= 2);
-    console.log("[TITAN TOP BAR] Show results:", value.length >= 2);
   };
 
   // Handle search input key presses
@@ -298,15 +296,12 @@ export function TitanTopBar({ onMenuClick, showMenuButton = false }: TitanTopBar
             </button>
           )}
           {showSearchResults && (
-            <>
-              {console.log("[TITAN TOP BAR] Rendering GlobalSearchOverlay with:", { results, isLoading, searchQuery, showSearchResults })}
-              <GlobalSearchOverlay
-                results={results}
-                isLoading={isLoading}
-                query={searchQuery}
-                onResultClick={handleResultClick}
-              />
-            </>
+            <GlobalSearchOverlay
+              results={results}
+              isLoading={isLoading}
+              query={searchQuery}
+              onResultClick={handleResultClick}
+            />
           )}
         </div>
       </div>

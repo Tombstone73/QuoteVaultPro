@@ -2458,7 +2458,7 @@ const CUSTOMER_INVOICE_PAYMENT_COLUMN_WIDTH = 48;
 const CUSTOMER_INVOICE_COLUMNS: ColumnConfig[] = [
   { id: "invoiceNumber", label: "Invoice #", visible: true, order: 0, locked: true, width: 140, maxWidth: null },
   { id: "jobOrder", label: "Job / Order", visible: true, order: 1, width: 220, autoSizing: { grow: 1 }, maxWidth: null },
-  { id: "poNumber", label: "PO #", visible: true, order: 2, width: 130, maxWidth: null },
+  { id: "poNumber", label: "PO / Reference", visible: true, order: 2, width: 130, maxWidth: null },
   { id: "orderNumber", label: "Order #", visible: true, order: 3, width: 130, maxWidth: null },
   { id: "invoiceDate", label: "Invoice Date", visible: true, order: 4, width: 145, maxWidth: null },
   { id: "lastSent", label: "Last Sent", visible: true, order: 5, width: 145, maxWidth: null },

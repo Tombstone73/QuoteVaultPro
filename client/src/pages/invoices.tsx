@@ -69,7 +69,7 @@ const GLOBAL_INVOICE_COLUMNS: ColumnConfig[] = [
   { id: "customer", label: "Customer", visible: true, order: 1, width: 220, autoSizing: { grow: 2 }, maxWidth: null },
   { id: "contact", label: "Contact", visible: true, order: 2, width: 190, autoSizing: { grow: 1 }, maxWidth: null },
   { id: "jobName", label: "Job / Order Name", visible: true, order: 3, width: 260, autoSizing: { grow: 3 }, maxWidth: null },
-  { id: "purchaseOrderNumber", label: "PO #", visible: true, order: 4, width: 140, maxWidth: null },
+  { id: "purchaseOrderNumber", label: "PO / Reference", visible: true, order: 4, width: 140, maxWidth: null },
   { id: "orderNumber", label: "Order #", visible: true, order: 5, width: 130, maxWidth: null },
   { id: "invoiceNumber", label: "Invoice #", visible: true, order: 6, required: true, width: 140, maxWidth: null },
   { id: "issueDate", label: "Issue Date", visible: true, order: 7, width: 130, maxWidth: null },
@@ -119,7 +119,7 @@ const columnFilterLabels: Record<keyof InvoiceListColumnFilterQuery, string> = {
   customer: "Customer",
   contact: "Contact",
   jobName: "Job / Order",
-  purchaseOrderNumber: "PO #",
+  purchaseOrderNumber: "PO / Reference",
   columnOrderNumber: "Order #",
   invoiceNumber: "Invoice #",
   issueDateFrom: "Issue from",
@@ -1103,7 +1103,7 @@ export default function InvoicesListPage() {
                   <label className="grid gap-1 text-sm"><span>Customer / Company contains</span><Input value={columnFilters.customer || ""} onChange={(event) => setColumnFilter("customer", event.target.value)} placeholder="e.g. Acme" /></label>
                   <label className="grid gap-1 text-sm"><span>Contact</span><Input value={columnFilters.contact || ""} onChange={(event) => setColumnFilter("contact", event.target.value)} placeholder="Name or email" /></label>
                   <label className="grid gap-1 text-sm"><span>Job / Order Name</span><Input value={columnFilters.jobName || ""} onChange={(event) => setColumnFilter("jobName", event.target.value)} /></label>
-                  <label className="grid gap-1 text-sm"><span>PO #</span><Input value={columnFilters.purchaseOrderNumber || ""} onChange={(event) => setColumnFilter("purchaseOrderNumber", event.target.value)} /></label>
+                  <label className="grid gap-1 text-sm"><span>PO / Reference</span><Input value={columnFilters.purchaseOrderNumber || ""} onChange={(event) => setColumnFilter("purchaseOrderNumber", event.target.value)} /></label>
                   <label className="grid gap-1 text-sm"><span>Order #</span><Input value={columnFilters.columnOrderNumber || ""} onChange={(event) => setColumnFilter("columnOrderNumber", event.target.value)} /></label>
                   <label className="grid gap-1 text-sm"><span>Invoice #</span><Input value={columnFilters.invoiceNumber || ""} onChange={(event) => setColumnFilter("invoiceNumber", event.target.value)} /></label>
                   <label className="grid gap-1 text-sm"><span>Issue date</span><Select value={issueDatePreset} onValueChange={setIssueDatePreset}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">All Dates</SelectItem><SelectItem value="today">Today</SelectItem><SelectItem value="last_7_days">Last 7 Days</SelectItem><SelectItem value="last_30_days">Last 30 Days</SelectItem><SelectItem value="this_month">This Month</SelectItem><SelectItem value="last_month">Last Month</SelectItem><SelectItem value="custom">Custom Range</SelectItem></SelectContent></Select></label>
