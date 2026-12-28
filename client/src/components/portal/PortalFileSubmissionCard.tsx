@@ -32,7 +32,7 @@ function OrderArtworkSubmissionCard({ entityId, orderLines }: { entityId: string
   return <Card>
     <CardHeader>
       <CardTitle>Send artwork</CardTitle>
-      <CardDescription>PDF, JPG, PNG, or TIFF. Up to 500 MiB, subject to the shop’s storage limit. Staff review each original before production.</CardDescription>
+      <CardDescription>PDF, JPG, PNG, or TIFF. Staff review each original before production.</CardDescription>
     </CardHeader>
     <CardContent>
       {!canUpload ? <p role="status" className="text-sm text-muted-foreground">Buyer or Company Admin access is required to submit files.</p> : null}

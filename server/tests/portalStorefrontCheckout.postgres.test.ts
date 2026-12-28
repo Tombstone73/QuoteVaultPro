@@ -621,6 +621,7 @@ databaseTest('production artwork resumes, links exactly once, and survives nativ
   const portal = await import('../services/portal.service');
   const { reviewCustomerUpload } = await import('../services/customerUploadReview.service');
   const { createLineItemProofVersionFromExistingAttachment } = await import('../services/proofingService');
+  const { storageApplicationService } = await import('../services/storage/StorageApplicationService');
   const buyer = await additionalAccess();
   const otherBuyer = await additionalAccess();
   const viewer = await additionalAccess('VIEWER');
@@ -628,8 +629,10 @@ databaseTest('production artwork resumes, links exactly once, and survives nativ
   const root = await mkdtemp(path.join(cache, 'portal-artwork-'));
   const storageRoot = process.env.FILE_STORAGE_ROOT;
   const stagingRoot = process.env.FILE_UPLOAD_TEMP_ROOT;
+  const portalLimit = process.env.PORTAL_ARTWORK_MAX_BYTES;
   process.env.FILE_STORAGE_ROOT = path.join(root, 'originals');
   process.env.FILE_UPLOAD_TEMP_ROOT = path.join(root, 'staging');
+  delete process.env.PORTAL_ARTWORK_MAX_BYTES;
   const makeRequest = (identity: typeof buyer, kind: 'cart' | 'order', targetId: string,
     body: Record<string, unknown> = {}, uploadId?: string) => Object.assign(identity(body), { params: { kind, targetId, uploadId } });
 
@@ -665,6 +668,23 @@ databaseTest('production artwork resumes, links exactly once, and survives nativ
     await expect(artwork.startPortalArtworkUpload(makeRequest(otherBuyer, 'cart', lineId, pdf))).rejects.toMatchObject({ statusCode: 404 });
     await expect(artwork.startPortalArtworkUpload(makeRequest(buyer, 'cart', lineId, { ...pdf, sizeBytes: PORTAL_ARTWORK_DEFAULT_MAX_BYTES + 1 })))
       .rejects.toMatchObject({ statusCode: 413 });
+    const provider = jest.spyOn(storageApplicationService, 'preflightCanonicalUpload');
+    const supabase = { storageTarget: 'supabase' as const, maxCloudBytes: Number.MAX_SAFE_INTEGER, method: 'PUT' as const };
+    try {
+      provider.mockResolvedValueOnce(supabase);
+      await expect(artwork.startPortalArtworkUpload(makeRequest(buyer, 'cart', lineId, pdf)))
+        .rejects.toMatchObject({ statusCode: 413, message: expect.stringContaining('52,428,800') });
+      process.env.PORTAL_ARTWORK_MAX_BYTES = String(PORTAL_ARTWORK_DEFAULT_MAX_BYTES);
+      provider.mockResolvedValueOnce(supabase);
+      const approved = await artwork.startPortalArtworkUpload(makeRequest(buyer, 'cart', lineId, pdf));
+      expect(approved.maxUploadBytes).toBe(PORTAL_ARTWORK_DEFAULT_MAX_BYTES);
+      await artwork.cancelPortalArtworkUpload(makeRequest(buyer, 'cart', lineId, {}, approved.uploadId));
+      provider.mockResolvedValueOnce({ ...supabase, maxUploadBytes: 50 * 1024 * 1024 });
+      await expect(artwork.startPortalArtworkUpload(makeRequest(buyer, 'cart', lineId, pdf))).rejects.toMatchObject({ statusCode: 413 });
+    } finally {
+      delete process.env.PORTAL_ARTWORK_MAX_BYTES;
+      provider.mockRestore();
+    }
     const upload = await artwork.startPortalArtworkUpload(makeRequest(buyer, 'cart', lineId, pdf));
     const scoped = makeRequest(buyer, 'cart', lineId, {}, upload.uploadId);
     await expect(sessions.loadOwnedUpload(upload.uploadId, organizationId, portal.getPortalScope(scoped).userId)).rejects.toMatchObject({ statusCode: 404 });
@@ -732,6 +752,7 @@ databaseTest('production artwork resumes, links exactly once, and survives nativ
     await db.update(schema.products).set({ artworkPolicy: 'not_required', requiresProofApproval: false }).where(eq(schema.products.id, productId));
     if (storageRoot === undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT = storageRoot;
     if (stagingRoot === undefined) delete process.env.FILE_UPLOAD_TEMP_ROOT; else process.env.FILE_UPLOAD_TEMP_ROOT = stagingRoot;
+    if (portalLimit === undefined) delete process.env.PORTAL_ARTWORK_MAX_BYTES; else process.env.PORTAL_ARTWORK_MAX_BYTES = portalLimit;
     if (path.dirname(root) === cache && path.basename(root).startsWith('portal-artwork-')) await rm(root, { recursive: true, force: true });
   }
 }, 240_000);
