@@ -71,6 +71,15 @@ export class DrizzleAssistantExecutionRepository implements ExecutionPlanReposit
     return rows.map(toPlan);
   }
 
+  async readCompletedExecution(plan: ExecutionPlanRecord): Promise<ExecutionCommandResult | null> {
+    const [row] = await this.connection.select({ result: aiIdempotencyRecords.resultSummary }).from(aiIdempotencyRecords)
+      .where(and(eq(aiIdempotencyRecords.orgId, plan.organizationId), eq(aiIdempotencyRecords.actorUserId, plan.userId),
+        eq(aiIdempotencyRecords.planId, plan.id), eq(aiIdempotencyRecords.commandName, plan.commandName),
+        eq(aiIdempotencyRecords.commandVersion, plan.commandVersion), eq(aiIdempotencyRecords.status, "completed"))).limit(1);
+    const receipt = toStoredResult(row?.result);
+    return receipt?.status === plan.status ? receipt : null;
+  }
+
   async update(plan: ExecutionPlanRecord, expectedVersion: number): Promise<ExecutionPlanRecord | null> {
     const now = plan.updatedAt;
     const timestamps = {

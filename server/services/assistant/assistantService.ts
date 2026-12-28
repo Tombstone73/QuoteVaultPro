@@ -8,6 +8,7 @@ import {
   type AssistantBulkArchiveConversationsRequest,
   type AssistantUpdateConversationRequest,
   type AssistantTurnRequest,
+  assistantContextEnvelopeSchema,
 } from "@shared/assistantContracts";
 import type { AssistantOperatorEvidence } from "@shared/assistantOperatorEvidence";
 import { presentNativeReview, summarizeSavedNativeProposal } from '@shared/nativeReviewPresentation';
@@ -29,6 +30,8 @@ import type { AiConversationMessage } from "../ai/providers/AiProviderAdapter";
 import type { AssistantImageAttachment } from "@shared/assistantContracts";
 import { aiProviderResolver } from "../ai/aiProviderResolver";
 import { resolveAiProviderCapabilities } from "../ai/providers/providerCapabilities";
+import { approvedExecutionEvidence, canContinueExecution, continuationRequestPrefix, maxExecutionContinuations, protectedExecutionTarget } from "./executionContinuation";
+import type { ExecutionCommandResult, ExecutionPlanRecord } from "./execution/types";
 import {
   getAssistantCapabilityProjection,
 } from "./assistantCapabilities";
@@ -105,6 +108,19 @@ export interface AssistantTurnResult {
   assistantMessage: AssistantMessageRecord;
 }
 
+type ModelDrivenTurnInput = {
+  scope: AssistantScope;
+  conversationId: string;
+  actor: AssistantActor;
+  request: AssistantTurnRequest;
+  correlationId: string;
+  signal?: AbortSignal;
+  continuation?: NonNullable<AssistantOperatorEvidence["continuation"]> & {
+    evidence: ReturnType<typeof approvedExecutionEvidence>;
+    earlierTargets: ReturnType<typeof protectedExecutionTarget>[];
+  };
+};
+
 export interface AssistantRepository {
   isHistoricalToolFreeTurn?(input: AssistantScope & {conversationId: string; turnId: string}): Promise<boolean>;
   getNativeReviewExecution?: ReviewExecutionLookup;
@@ -114,6 +130,7 @@ export interface AssistantRepository {
   getConversation(scope: AssistantScope & { conversationId: string }): Promise<AssistantConversationDetailRecord | null>;
   getLatestAssistantMessage(scope: AssistantScope & { conversationId: string }): Promise<AssistantMessageRecord | null>;
   getTurnByClientRequestId?(input: AssistantScope & { conversationId: string; clientRequestId: string }): Promise<AssistantTurnResult | null>;
+  getContinuationContext?(input: AssistantScope & { conversationId: string; turnId: string }): Promise<unknown>;
   recordTurnPersistenceFailure?(input: AssistantScope & { conversationId: string; correlationId: string; stage: string; databaseCode: string | null; constraint: string | null; table: string | null }): Promise<void>;
   updateConversation(input: AssistantScope & { conversationId: string; patch: AssistantUpdateConversationRequest }): Promise<AssistantConversationRecord | null>;
   archiveConversations(input: AssistantScope & { conversationIds: string[] }): Promise<AssistantConversationRecord[]>;
@@ -121,6 +138,7 @@ export interface AssistantRepository {
     conversationId: string;
     actor: AssistantActor;
     message: string;
+    continuation?: boolean;
     attachmentIds?: string[];
     context: AssistantContextEnvelope;
     clientRequestId?: string;
@@ -154,6 +172,9 @@ export interface AssistantCapabilityResolver {
 
 function hasPermission(actor: AssistantActor | undefined, permission: string): boolean {
   return Boolean(actor?.permissions?.includes(permission));
+}
+function sourceAttachmentChanged(previous: readonly string[], current: readonly string[]) {
+  return JSON.stringify([...previous].sort()) !== JSON.stringify([...current].sort());
 }
 function operatorConversationHistory(messages: AssistantMessageRecord[], dependencies?: Set<string>): AiConversationMessage[] {
   const history: AiConversationMessage[] = [];
@@ -303,6 +324,9 @@ export class AssistantService {
     // Routes validate this too; retain a service boundary so future callers
     // cannot persist arbitrary context, form data, or identity fields.
     const request = assistantTurnRequestSchema.parse(data);
+    if (request.clientRequestId?.startsWith(continuationRequestPrefix)) {
+      throw new AssistantServiceError("ASSISTANT_REQUEST_ID_CONFLICT", "This request ID is reserved for execution follow-up.", 409);
+    }
     const requireCapability = async () => {
       const capability = await this.getCapabilities(scope, actor);
       if (!capability.conversationsEnabled) {
@@ -363,6 +387,58 @@ export class AssistantService {
       throw new AssistantServiceError("ASSISTANT_RESERVATION_UNAVAILABLE", "Cannot reserve this conversation. Check the direct database session connection and retry.", 503);
     }
     throw new AssistantServiceError("ASSISTANT_TURN_BUSY", "A turn is in progress. Retry after it finishes.", 409);
+  }
+
+  async continueExecution(actor: AssistantActor, plan: ExecutionPlanRecord, receipt: ExecutionCommandResult, requestSignal?: AbortSignal,
+    authorizedPlans: readonly ExecutionPlanRecord[] = []) {
+    const scope = { organizationId: plan.organizationId, userId: plan.userId };
+    const conversationId = plan.conversationId;
+    const key = { ...scope, conversationId, clientRequestId: continuationRequestPrefix + plan.id };
+    if (actor.userId !== scope.userId || !hasPermission(actor, "assistant.internal_staff") ||
+      !canContinueExecution(plan) || receipt.status !== plan.status) throw this.notFound();
+    if (!this.repo.withTurnReservation || !this.repo.getTurnByClientRequestId || !this.repo.getContinuationContext) {
+      throw new AssistantServiceError("ASSISTANT_RESERVATION_UNAVAILABLE", "Execution follow-up is unavailable. The action result was saved.", 503);
+    }
+    const result = await this.repo.withTurnReservation({ ...scope, conversationId }, async (reservationSignal) => {
+      const signal = requestSignal ? AbortSignal.any([requestSignal, reservationSignal]) : reservationSignal;
+      signal.throwIfAborted();
+      const conversation = await this.getConversation(scope, conversationId, actor);
+      if (conversation.status !== "active" || conversation.operatorMode !== "model_driven_v1") throw this.newChatRequired();
+      const previous = await this.repo.getTurnByClientRequestId!(key);
+      if (previous?.assistantMessage.cleanEvidence?.continuation?.planId === plan.id) return previous.turnId;
+      const source = conversation.messages.at(-1);
+      if (source?.role !== "assistant" || source.turnId !== plan.turnId || source.historyWithheld) {
+        throw new AssistantServiceError("ASSISTANT_TURN_STALE", "A newer conversation turn superseded this follow-up.", 409);
+      }
+      const lineage = source.cleanEvidence?.continuation;
+      const objectiveTurnId = lineage?.objectiveTurnId ?? source.cleanEvidence?.objectiveTurnId ?? plan.turnId!;
+      const depth = (lineage?.depth ?? 0) + 1;
+      const objective = conversation.messages.find(message => message.turnId === objectiveTurnId && message.role === "user" && !message.historyWithheld);
+      const context = assistantContextEnvelopeSchema.safeParse(await this.repo.getContinuationContext!({ ...scope, conversationId, turnId: plan.turnId! }));
+      if (!objective || !context.success) throw new AssistantServiceError("ASSISTANT_TURN_STALE", "The original request or its saved context is unavailable. The action result was saved.", 409);
+      const capability = await this.getCapabilities(scope, actor);
+      if (!capability.conversationsEnabled) throw new AssistantServiceError("ASSISTANT_DISABLED", "The assistant is disabled. The action result was saved.", 503);
+      const earlierIds = new Set(conversation.messages.flatMap(message => {
+        const prior = message.cleanEvidence?.continuation;
+        return prior?.objectiveTurnId === objectiveTurnId ? [prior.planId] : [];
+      }));
+      const earlierTargets = authorizedPlans.filter(candidate => earlierIds.has(candidate.id) && canContinueExecution(candidate)).map(protectedExecutionTarget);
+      const input = {
+        scope, conversationId, actor, correlationId: crypto.randomUUID(), signal,
+        request: { message: objective.content, context: context.data, attachmentIds: [], clientRequestId: key.clientRequestId },
+        continuation: { planId: plan.id, objectiveTurnId, depth, evidence: approvedExecutionEvidence(plan, receipt), earlierTargets },
+      };
+      if (depth > maxExecutionContinuations) {
+        const saved = await this.persistOperatorResponse(input, {
+          response: "The approved action result is saved. Automatic follow-up reached its limit before I could verify the remaining work. Review the result and tell me which work to continue.",
+          status: "failed", errorCode: "continuation_limit", cards: [], audits: [],
+        }, { provider: null, model: null, evidence: { version: 3, authority: "", attachmentIds: [], observations: [], continuation: { planId: plan.id, objectiveTurnId, depth } } });
+        return saved.turnId;
+      }
+      return (await this.createModelDrivenTurn(input, conversation, capability.toolsEnabled)).turnId;
+    });
+    if (result) return result;
+    throw new AssistantServiceError("ASSISTANT_TURN_BUSY", "A conversation turn is already in progress. The action result was saved.", 409);
   }
 
   private async cleanHistoryAuthority(conversation: AssistantConversationDetailRecord, actor: AssistantActor, replay?: AssistantMessageRecord): Promise<AssistantConversationDetailRecord> {
@@ -483,7 +559,7 @@ export class AssistantService {
     return null;
   }
 
-  private async createModelDrivenTurn(input: { scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal }, conversation: AssistantConversationDetailRecord, toolsEnabled: boolean) {
+  private async createModelDrivenTurn(input: ModelDrivenTurnInput, conversation: AssistantConversationDetailRecord, toolsEnabled: boolean) {
     const { scope, actor, request, conversationId, correlationId, signal } = input;
     const authority = createHash('sha256').update(JSON.stringify([scope.organizationId, actor.userId, actor.organizationRole ?? null, Array.from(new Set(actor.permissions)).sort()])).digest('hex');
     const dependencies = new Set<string>();
@@ -496,8 +572,14 @@ export class AssistantService {
     const attachmentIds = selectedAttachmentId ? [selectedAttachmentId] : request.attachmentIds.length ? request.attachmentIds : lastEvidence?.attachmentIds ?? documents.activeAttachmentIds;
     if (!request.attachmentIds.length && attachmentIds.length) await getAssistantImageRows({ ...scope, conversationId }, attachmentIds);
     const evidence: AssistantOperatorEvidence = { version: 3, projectedHistory: true, authority, attachmentIds, ...(request.attachmentAction && {attachmentAction:request.attachmentAction}), observations: [], historyDependencies:[] };
+    const continuation = input.continuation;
+    if (continuation) evidence.continuation = { planId: continuation.planId, objectiveTurnId: continuation.objectiveTurnId, depth: continuation.depth };
+    else if (lastEvidence?.awaitingObjectiveInput && !sourceAttachmentChanged(lastEvidence.attachmentIds, attachmentIds)) {
+      evidence.objectiveTurnId = lastEvidence.continuation?.objectiveTurnId ?? lastEvidence.objectiveTurnId;
+    }
     const config = toolsEnabled ? await this.operatorProviderResolver.resolveProvider({ orgId: scope.organizationId, feature: "assistant" }).catch(() => null) : null;
     const resolved = { provider: config?.provider ?? null, model: config?.model ?? null, evidence };
+    if (continuation && !config?.enabled) throw new AssistantServiceError("ASSISTANT_DISABLED", "The action result was saved. A configured assistant provider is required to finish the follow-up.", 503);
     if (!config?.enabled) return this.persistOperatorResponse(input, { response: ASSISTANT_UNAVAILABLE_REPLY, status: "failed", errorCode: "operator_unavailable", cards: [{kind: "provider_unavailable", title: "Provider unavailable", summary: ASSISTANT_UNAVAILABLE_REPLY, sourceLinks: [], toolStatus: "failed"}], audits: [] }, resolved);
     const audits: AssistantToolExecutionAudit[] = [];
     const gateway = createCleanCapabilityGateway({ vision: resolveAiProviderCapabilities(config).vision, staffOperations: this.staffOperations, writeAudit: audit => { audits.push(audit); },
@@ -510,7 +592,7 @@ export class AssistantService {
         const card=assistantStructuredCardSchema.safeParse(raw);
         return card.success && card.data.kind==='action_proposal' && card.data.plan?.operation==='orders.createConfigured';
       })));
-    const sourceChanged = lastEvidence && JSON.stringify([...attachmentIds].sort()) !== JSON.stringify([...lastEvidence.attachmentIds].sort());
+    const sourceChanged = lastEvidence && sourceAttachmentChanged(lastEvidence.attachmentIds, attachmentIds);
     const retainedHistory = salesOrderInProgress ? history : sourceChanged ? [] : documents.history;
     evidence.historyDependencies = retainedHistory.length ? Array.from(dependencies) : [];
     const staffSuppliedUrls = new Set<string>();
@@ -524,15 +606,24 @@ export class AssistantService {
       ? await this.latestMaterialReview(conversation, scope, dependencies) : null;
     const shopInstructions = await listActiveShopInstructions(scope.organizationId).catch(() => []);
     const run = await runtime.run({ goal: request.message, taskId: correlationId, signal, shopInstructions,
+      ...(continuation && { approvedExecution: { operation: continuation.evidence.operation, input: continuation.evidence.input },
+        earlierApprovedExecutions: continuation.earlierTargets }),
       ...(selectedAttachmentId && {initialCalls:[{toolName:'application.dispatch',arguments:{operation:'attachments.inspect',arguments:{attachmentId:selectedAttachmentId}}}]}),
       conversationMessages: retainedHistory, initialWorkingSummary: null,
        trustedContext: { scope, conversationId, actor, permissions: actor.permissions ?? [], context: request.context, readOnly: Boolean(selectedAttachmentId),
         priorReplyUnavailable: conversation.messages.some(message=>message.role==='assistant' && message.historyWithheld),
         correlationId, goal: request.message, activeAttachmentIds: attachmentIds, staffSuppliedUrls: Array.from(staffSuppliedUrls),
         publicSearchContext: retainedHistory.map(message => message.content),
-        task: { id: conversationId, domain: null, canonicalProductIntentProposalId: null, entityReferences: [], trustedObservations: savedReview ? [savedReview] : [] } } });
+        task: { id: conversationId, domain: null, canonicalProductIntentProposalId: null, entityReferences: [],
+          trustedObservations: continuation ? [continuation.evidence.observation] : savedReview ? [savedReview] : [] } } });
     signal?.throwIfAborted();
+    if (run.status === "awaiting_input" && (continuation || evidence.objectiveTurnId)) evidence.awaitingObjectiveInput = true;
+    if (continuation && run.status === "failed" && run.diagnostics.terminalFailure === "operator_decision_unavailable") {
+      throw new AssistantServiceError("ASSISTANT_CONTINUATION_UNAVAILABLE", "The action result was saved. The model could not continue. Retry the follow-up.", 503);
+    }
     const cards = run.observations.flatMap(observation => observation.presentation?.cards ?? []);
+    if (continuation) cards.push({kind:"partial_result", title:"Approved action result",
+      summary:continuation.evidence.observation.data.summary, sourceLinks:continuation.evidence.links});
     const publicPages = new Map<string, { label: string; href: string }>();
     for (const observation of run.observations) {
       if (['web.open', 'web.render'].includes(observation.toolName) && observation.status === 'succeeded' && publicPages.size < 10) {
@@ -581,7 +672,7 @@ export class AssistantService {
   }
 
   private async persistOperatorResponse(
-    input: { scope: AssistantScope; conversationId: string; actor: AssistantActor; request: AssistantTurnRequest; correlationId: string; signal?: AbortSignal },
+    input: ModelDrivenTurnInput,
     result: { response: string; status: "responded" | "failed"; errorCode: string | null; cards: AssistantStructuredCard[]; audits: AssistantToolExecutionAudit[] },
     clean: { provider: string | null; model: string | null; evidence: AssistantOperatorEvidence; observations?: readonly AssistantOperatorObservation[] },
   ): Promise<AssistantTurnResult> {
@@ -604,6 +695,7 @@ export class AssistantService {
     }
     const persisted = await this.persistFoundationTurn({
       ...input.scope, conversationId: input.conversationId, actor: input.actor, message: input.request.message, context: input.request.context,
+      continuation: Boolean(input.continuation),
       clientRequestId: input.request.clientRequestId, attachmentIds: input.request.attachmentIds, response: result.response, correlationId: input.correlationId, status: result.status,
       structuredCards: result.cards, initialTitle: input.request.message.trim().slice(0, 96),
       provider: clean.provider, model: clean.model,

@@ -9,7 +9,7 @@ import express from 'express';
 import { eq,sql } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import request from 'supertest';
-import { organizations, organizationAiSettings, orderLineItems, orders, pbv2TreeVersions, productIntakeSessions, products, productVariants, mediaAssets, materials, customers, quoteLineItems, quotes, users, userOrganizations } from '@shared/schema';
+import { organizations, organizationAiSettings, orderLineItems, orders, pbv2TreeVersions, productIntakeQuestions, productIntakeSessions, products, productVariants, mediaAssets, materials, customers, quoteLineItems, quotes, users, userOrganizations } from '@shared/schema';
 import { presentNativeReview } from '@shared/nativeReviewPresentation';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
@@ -19,6 +19,8 @@ import { registerOrderRoutes } from '../routes/orders.routes';
 import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab.routes';
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
+import { AssistantService } from '../services/assistant/assistantService';
+import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
 import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
 import { originalFormula, originalVinylConfiguration, vinylChange, allMatrixChecks } from './helpers/productPricingCandidateFixture';
 import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
@@ -26,7 +28,7 @@ import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
 const url = safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
 if (!url || url !== process.env.DATABASE_URL || !['127.0.0.1','localhost','[::1]'].includes(new URL(url).hostname)) throw new Error('Disposable loopback PostgreSQL required');
 
-async function staffFixture(options:{platformDeveloper?:boolean;organizationRole?:string}={}) {
+async function staffFixture(options:{platformDeveloper?:boolean;organizationRole?:string;decide?:AssistantOperatorDecisionProvider["decide"]}={}) {
   const organizationId = randomUUID(), userId = randomUUID();
   await db.insert(organizations).values({id:organizationId,name:'Synthetic product review',slug:organizationId});
   await db.insert(users).values({id:userId,role:'admin',isPlatformDeveloper:options.platformDeveloper===true});
@@ -35,12 +37,17 @@ async function staffFixture(options:{platformDeveloper?:boolean;organizationRole
   const app = express(); app.use(express.json());
   const auth:express.RequestHandler = (req,_res,next) => {Object.assign(req,{organizationId,orgRole:options.organizationRole ?? 'admin',user:{id:userId,role:'admin',accountType:'INTERNAL_USER',isPlatformDeveloper:options.platformDeveloper===true}}); next();};
   const middleware = {isAuthenticated:auth,isAdmin:auth,tenantContext:auth,isAdminOrOwner:auth,requireOrgOwnerAdmin:auth};
-  registerProductRoutes(app,middleware); registerAssistantExecutionRoutes(app,middleware);
+  const registry = staffOperationsFor(app);
+  const assistant = options.decide && new AssistantService(new DrizzleAssistantRepository(),
+    {getCapabilities: async () => ({enabled:true,toolsEnabled:true})}, () => ({decide:options.decide!}),
+    {resolveProvider: async () => ({enabled:true,provider:'openai',endpoint:'https://example.invalid',model:'fixture',apiKey:'fixture'} as any)}, registry);
+  registerProductRoutes(app,middleware);
+  registerAssistantExecutionRoutes(app,middleware,{continuationService:assistant});
   registerQuoteRoutes(app,middleware);
   registerCatalogMigrationLabRoutes(app,{...middleware,assertInternalUser:()=>true});
   const actor = {organizationId,userId,organizationRole:options.organizationRole ?? 'admin',permissions:['assistant.internal_staff']};
-  const registry = staffOperationsFor(app), gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
-  return {organizationId,userId,app,actor,registry,gateway,middleware};
+  const gateway = createCleanCapabilityGateway({vision:false,staffOperations:registry});
+  return {organizationId,userId,app,actor,registry,gateway,middleware,assistant};
 }
 
 test('ordinary summary and sheet price inspect the same staff product and selection without writes or private fields',async()=>{
@@ -599,8 +606,33 @@ test('editing a specific unpublished draft never publishes; a stale pricing chan
   expect((await db.select().from(products).where(eq(products.id,product.id)))[0].pbv2ActiveTreeVersionId).toBeNull();
 });
 
-test('ready wizard session creates the reviewed inactive product and configured PBV2 draft only on GO', async () => {
-  const {organizationId,userId,app,actor,gateway,registry} = await staffFixture();
+test('GO continues an intake answer into a separately approved draft and verifies the saved product', async () => {
+  let sessionId: string;
+  const objective = 'Save the intake answer and create an editable product draft.';
+  const call = (operation:string,args:Record<string,unknown>) => ({toolName:'application.dispatch',arguments:{operation,arguments:args}});
+  const answer = () => call('product_intake.answer',{sessionId,form:{answers:[{questionKey:'staff-note',answer:'Confirmed'}]}});
+  const decide = jest.fn<AssistantOperatorDecisionProvider["decide"]>(async input => {
+    expect(input.goal).toBe(objective);
+    if (!input.afterApprovedExecution) return {kind:'call_tools',calls:[answer()]};
+    const approved = input.trustedObservations?.find(item => item.toolName === 'approved_execution')?.data;
+    if (expect.objectContaining({operation:'product_intake.answer'}).asymmetricMatch(approved)) {
+      if (input.step === 1) return {kind:'call_tools',calls:[answer(),call('product_intake.draft_review',{sessionId}),call('product_intake.inspect',{sessionId})]};
+      expect(input.observations).toEqual(expect.arrayContaining([
+        expect.objectContaining({toolName:'product_intake.answer',status:'rejected'}),
+        expect.objectContaining({toolName:'product_intake.draft_review',status:'rejected',failureCode:'INTAKE_DRAFT_NOT_CREATED'}),
+        expect.objectContaining({toolName:'product_intake.inspect',status:'succeeded'}),
+      ]));
+      return {kind:'call_tools',calls:[call('product_intake.create_draft',{sessionId})]};
+    }
+    expect(approved).toMatchObject({operation:'product_intake.create_draft',status:'succeeded'});
+    if (input.step === 1) return {kind:'call_tools',calls:[answer(),call('product_intake.draft_review',{sessionId})]};
+    expect(input.observations).toEqual(expect.arrayContaining([
+      expect.objectContaining({toolName:'product_intake.answer',status:'rejected'}),
+      expect.objectContaining({toolName:'product_intake.draft_review',status:'succeeded'}),
+    ]));
+    return {kind:'complete',response:'The editable product draft and PBV2 draft are verified.'};
+  });
+  const {organizationId,userId,app,actor,registry,assistant} = await staffFixture({decide});
   const fact = (value:string) => ({value,confidence:95,evidence:[]});
   const [session] = await db.insert(productIntakeSessions).values({organizationId,sourceType:'text_description',status:'ready_for_draft',sourceText:'Custom banner. Price $2 per square foot.',createdByUserId:userId,updatedByUserId:userId,aiBriefJson:{
     workflowState:'REVIEW_READY', source:'live_ai', fallbackReason:null, overallConfidence:95,
@@ -610,11 +642,36 @@ test('ready wizard session creates the reviewed inactive product and configured 
     requiredOptions:[],optionalOptions:[{label:'Grommets',normalizedGroup:'grommets',required:false,confidence:90,sampleValues:['None','Corners'],sourcePaths:[],templateMatches:[],evidence:[]}],
     templateMatches:[],redundantFields:[],sourceEvidence:[],draftWarnings:[],missingDecisions:[],
   }}).returning();
+  sessionId = session.id;
   const args = {sessionId:session.id};
-  const staged = await dispatchNativeGoFixture(app,gateway,actor,'product_intake.create_draft',args);
+  await db.insert(productIntakeQuestions).values({organizationId,sessionId,questionKey:'staff-note',questionType:'text',label:'Staff note'});
+  const repo = new DrizzleAssistantRepository();
+  const scope = {organizationId,userId};
+  const owner = {...actor,email:null,ipAddress:null,userAgent:null};
+  const {id:conversationId} = await repo.createConversation(scope);
+  const context = assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Staff',capturedAt:new Date().toISOString(),unsavedChanges:false});
+  const first = await assistant!.createTurn(scope,conversationId,owner,{message:objective,attachmentIds:[],context});
+  const plansUrl = `/api/assistant/conversations/${conversationId}/plans`;
+  const go = async (turnId:string) => {
+    const prepared = (await request(app).post(plansUrl).send({turnId,context}).expect(201)).body.data;
+    await request(app).post(`/api/assistant/plans/${prepared.plan.id}/confirmations`)
+      .send({expectedPlanVersion:prepared.plan.planVersion,confirmationToken:prepared.confirmationToken,context}).expect(200);
+    return prepared.plan.id as string;
+  };
+  const resume = (id:string) => request(app).post(`/api/assistant/plans/${id}/continuation`).send({});
+  const firstPlan = await go(first.turnId);
+  const other = await staffFixture();
+  await request(other.app).post(`/api/assistant/plans/${firstPlan}/continuation`).send({}).expect(404);
+  expect((await request(app).get(plansUrl).expect(200)).body.continuationPlanId).toBe(firstPlan);
   expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
-  await staged.go().expect(200);
-  await staged.go();
+  const next = (await resume(firstPlan).expect(200)).body.data.turnId;
+  expect((await resume(firstPlan).expect(200)).body.data.turnId).toBe(next);
+  expect((await request(app).get(plansUrl).expect(200)).body.continuationPlanId).toBeNull();
+  expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
+  await request(app).post(plansUrl).send({turnId:first.turnId,context}).expect(409);
+  const draftPlan = await go(next);
+  await resume(draftPlan).expect(200);
+  expect(decide).toHaveBeenCalledTimes(5);
   const rows = await db.select().from(products).where(eq(products.organizationId,organizationId));
   expect(rows).toHaveLength(1);
   expect(rows[0]).toMatchObject({name:'Configured banner',isActive:false,pbv2ActiveTreeVersionId:null});
@@ -623,6 +680,10 @@ test('ready wizard session creates the reviewed inactive product and configured 
   expect(versions[0].status).toBe('DRAFT');
   expect(JSON.stringify(versions[0].treeJson.nodes)).toContain('Corners');
   expect(await registry.read('product_intake.draft_review',actor,args)).toMatchObject({product:{id:rows[0].id},pbv2Tree:{id:versions[0].id,status:'DRAFT'}});
+  const loaded = (await repo.getConversation({...scope,conversationId}))!;
+  expect(loaded.messages.filter(m => m.role === 'user')).toHaveLength(1);
+  expect(loaded.messages.at(-1)).toMatchObject({role:'assistant',content:'The editable product draft and PBV2 draft are verified.',
+    structuredCards:expect.arrayContaining([expect.objectContaining({sourceLinks:expect.arrayContaining([expect.objectContaining({href:`/products/${rows[0].id}/edit?draftTreeVersionId=${versions[0].id}`})])})])});
 });
 
 test('tested unpublished drafts share the production calculator, bind all cells, and leave the live product unchanged until publication',async()=>{

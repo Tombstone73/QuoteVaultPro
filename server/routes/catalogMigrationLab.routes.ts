@@ -121,7 +121,7 @@ async function safeCurrentDatabaseIdentifier(): Promise<string | null> {
 }
 
 function handleProductIntakeRouteError(error: any, res: Response, fallbackMessage: string) {
-  if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,errorCode:error.status===404?'SESSION_NOT_FOUND':'UNKNOWN_SOURCE_SHAPE'});
+  if(error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,errorCode:error.code ?? (error.status===404?'SESSION_NOT_FOUND':'UNKNOWN_SOURCE_SHAPE')});
   if (error instanceof SyntaxError) {
     return res.status(400).json({
       success: false,
