@@ -295,7 +295,7 @@ export const PBV2_PRICING_VARIABLES: PricingVariableDefinition[] = [
   {
     key: "billed_linear_feet",
     label: "Billed Linear Feet",
-    description: "Customer-billable roll length from the canonical roll layout after billing-length increment rounding. Use with a configured linear-foot sell rate.",
+    description: "Whole job billable roll length in feet, after canonical length rounding. Requires a valid roll layout. A per-linear-foot selling rate already includes the billed width. To convert length to full printable-width area, multiply by printable width in feet.",
     example: 4,
     category: "Derived",
     aliases: [],

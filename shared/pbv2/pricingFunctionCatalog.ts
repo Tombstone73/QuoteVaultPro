@@ -3,6 +3,7 @@ export interface PricingFunctionDefinition {
   signature: string;
   description: string;
   example: string;
+  parameters?: Record<string, string>;
 }
 
 export const PBV2_PRICING_FUNCTIONS: PricingFunctionDefinition[] = [
@@ -54,10 +55,21 @@ export const PBV2_PRICING_FUNCTIONS: PricingFunctionDefinition[] = [
   {
     key: "roll_nesting_billable_sqft",
     signature:
-      "roll_nesting_billable_sqft(w, h, q, printable_width, piece_allowance_x, piece_allowance_y, billing_width_increment, billing_length_increment)",
+      "roll_nesting_billable_sqft(w, h, q, printable_width, piece_allowance_x, piece_allowance_y, billing_width_increment, billing_length_increment, allow_rotation?)",
     description:
-      "Calculates billable square footage for nested roll-media jobs. It uses printable roll width, total production allowances, quantity rows, and billing panel increments while keeping inventory consumption separate.",
+      "Returns rounded billing-panel area in square feet for the whole nested job. It rounds occupied production width up to the width increment and nested length up to the length increment. Set the width increment equal to printable width to bill a full printable panel. A 12-inch width increment bills 12-inch panels. This is separate from physical roll consumption and does not include a selling rate.",
     example:
-      "roll_nesting_billable_sqft(4, 4, 100, 50, 0.25, 0.25, 12, 12) => 16",
+      "roll_nesting_billable_sqft(4, 4, 1, 48, 0.25, 0.25, 12, 12) => 1; changing the width increment to 48 yields 4",
+    parameters: {
+      w: "Finished piece width in inches.",
+      h: "Finished piece height in inches.",
+      q: "Total piece count.",
+      printable_width: "Usable roll width in inches.",
+      piece_allowance_x: "Total extra production width per piece in inches.",
+      piece_allowance_y: "Total extra production length per piece in inches.",
+      billing_width_increment: "Positive panel width increment in inches.",
+      billing_length_increment: "Positive panel length increment in inches.",
+      allow_rotation: "Optional boolean or 0/1. When omitted, follows configured rotation.",
+    },
   },
 ];

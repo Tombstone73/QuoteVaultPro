@@ -8,11 +8,13 @@ import {
   type ProductIntakeBrief,
   type ProductIntakeQuestion,
   type ProductIntakeSession,
+  type ProductIntakeSessionDetail,
 } from "../../shared/productIntakeWizardSchemas";
 import {
   computeProductIntakeReadiness,
   generateProductIntakeQuestions,
   applyProductIntakeAnswersToBrief,
+  projectProductIntakeAnswerUpdate,
   buildCorrectedStateContract,
   correctedStateBlockers,
   parseProductIntakeChoiceAnswer,
@@ -21,6 +23,7 @@ import {
   resolveProductIntakeAnswersForPersistence,
   resolveProductIntakeSessionStatus,
 } from "../services/productIntakeWizard/productIntakeSessionService";
+import { findIntakeSellingRate, intakeSqftRates } from "../services/productIntakeWizard/productIntakeSellingRates";
 
 function brief(overrides: Partial<ProductIntakeBrief> = {}): ProductIntakeBrief {
   return {
@@ -167,6 +170,36 @@ describe("Product Intake pending option answers", () => {
 });
 
 describe("Product Intake corrected-state readiness", () => {
+  test("category answers and partial corrections share one brief and survive later updates", () => {
+    const inferred = brief();
+    inferred.productIdentity.category.value = null;
+    const question = {
+      id:"category",organizationId:"org_1",sessionId:"sess_1",createdAt:session().createdAt,
+      questionKey:"confirm-category",questionType:"text",required:true,label:"Category",
+      helpText:null,options:null,defaultValue:null,sourcePath:null,confidence:null,sortOrder:1,
+    } satisfies ProductIntakeQuestion;
+    const current = {session:{...session(),brief:inferred},brief:inferred,questions:[question],answers:[],readiness:computeProductIntakeReadiness({
+      session:{...session(),brief:inferred},questions:[question],answers:[],
+    })};
+    const first = projectProductIntakeAnswerUpdate(current,[{questionKey:"confirm-category",answer:"Roll"}],{
+      name:"Synthetic printed film",perSqftCents:500,primaryMaterialId:null,
+      optionGroups:[{label:"Finish",normalizedGroup:"finish",required:true,choices:[{label:"Smooth Finish",value:"smooth_finish",pricing:{mode:"none"}}]}],
+    }).brief;
+    const changed = projectProductIntakeAnswerUpdate({...current,brief:first},[],{
+      optionGroups:[{label:"Finish",normalizedGroup:"finish",defaultChoice:"smooth-finish"}],
+    }).brief;
+    const regenerated = applyProductIntakeAnswersToBrief({...inferred,corrections:changed.corrections},[]);
+    expect(regenerated).toMatchObject({productIdentity:{category:{value:"Roll"},likelyProductName:{value:"Synthetic printed film"}},
+      corrections:{perSqftCents:500},requiredOptions:[{defaultChoice:"smooth_finish",choices:[{value:"smooth_finish"}]}]});
+    expect(computeProductIntakeReadiness({session:{...session(),brief:regenerated},questions:[question],answers:[]}))
+      .toMatchObject({canCreateDraft:true,unansweredRequiredCount:0});
+  });
+
+  test("source selling rates exclude costs and require an explicit correction when rates conflict", () => {
+    expect(findIntakeSellingRate("Ink cost $0.25 per square foot. Selling price $5.00 per square foot.", intakeSqftRates)?.cents).toBe(500);
+    expect(findIntakeSellingRate("Ink cost $0.25 per square foot.", intakeSqftRates)).toBeNull();
+    expect(findIntakeSellingRate("Selling $5 per sqft and $6.25 per sqft.", intakeSqftRates)).toBeNull();
+  });
   test("blocks a ready-looking session when its corrected category or Lamination group is missing", () => {
     const corrected = brief({
       productIdentity: { ...brief().productIdentity, category: { value: "Print Products", confidence: 100, evidence: [] } },
@@ -365,7 +398,6 @@ describe("Product Intake question generation", () => {
     }));
 
     expect(questions.map((question) => question.questionKey)).toEqual(expect.arrayContaining([
-      "select-material",
       "choose-pricing-model",
       "base-price-per-sqft",
       "base-price-per-piece",
@@ -547,7 +579,7 @@ describe("Product Intake question generation", () => {
     expect(byKey.get("custom-option-rounded-corners-choices")?.defaultValue).toBe("No, Yes");
     expect(byKey.get("custom-option-rounded-corners-pricing-model")?.required).toBe(true);
     expect(byKey.get("custom-option-rounded-corners-pricing-values")?.required).toBe(true);
-    expect(byKey.get("custom-option-rounded-corners-weight")).toBeTruthy();
+    expect(byKey.has("custom-option-rounded-corners-weight")).toBe(false);
     expect(byKey.get("custom-option-rounded-corners-routing")).toBeTruthy();
     expect(byKey.get("custom-option-rounded-corners-proof")).toBeTruthy();
     expect(questions.find((question) => question.questionKey.startsWith("review-template-"))?.defaultValue).toBe("product_specific");
@@ -598,11 +630,11 @@ describe("Product Intake question generation", () => {
       organizationId: "org_1",
       sessionId: "sess_1",
       questionKey: "select-material",
-      questionType: "text",
+      questionType: "select",
       label: "Which material should this product use?",
       helpText: null,
       required: true,
-      options: null,
+      options: [{label:"3/16 White Foam Board",value:"mat_1"}],
       defaultValue: null,
       sourcePath: null,
       confidence: null,
@@ -615,7 +647,7 @@ describe("Product Intake question generation", () => {
       sessionId: "sess_1",
       questionId: "q_1",
       questionKey: "select-material",
-      answer: "3/16 White Foam Board",
+      answer: "mat_1",
       answeredByUserId: "user_1",
       answeredAt: "2026-06-05T00:00:00.000Z",
       createdAt: "2026-06-05T00:00:00.000Z",

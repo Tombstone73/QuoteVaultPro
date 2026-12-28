@@ -10,6 +10,7 @@ import {
   validateProductIntakeCustomOptions,
 } from "../services/productIntakeWizard/productIntakeDraftService";
 import { evaluatePricingPreviewFromTree } from "../services/pricing/PricingService";
+import { applyProductIntakeCorrections } from "../services/productIntakeWizard/productIntakeSessionService";
 
 function brief(overrides: Partial<ProductIntakeBrief> = {}): ProductIntakeBrief {
   return {
@@ -63,6 +64,27 @@ function brief(overrides: Partial<ProductIntakeBrief> = {}): ProductIntakeBrief 
     ...overrides,
   };
 }
+
+test.each([
+  { name:"Sheet display",category:"Displays",sizeBehavior:"custom_size",material:"different-sheet",workflow:"standard_production",measurement:"dimensions_required" },
+  { name:"Unprinted hardware",category:"Hardware",sizeBehavior:"none",material:null,workflow:"fulfillment_only",measurement:"quantity_only" },
+  { name:"Setup service",category:"Services",sizeBehavior:"none",material:null,workflow:"service_fee",measurement:"quantity_only" },
+] as const)("structured $name overrides unrelated source assumptions through the same draft path", (scenario) => {
+  const {name,category,sizeBehavior,material,workflow,measurement} = scenario;
+  const input = applyProductIntakeCorrections(brief({requiredOptions:[],optionalOptions:[]}), {
+    name,category,sizeBehavior,quantityBehavior:"per_piece",primaryMaterialId:material,workflowIntent:workflow,
+    requiresProductionJob:workflow==="standard_production",requiresProofApproval:false,perPieceCents:325,
+    optionGroups:[{label:"Handling",normalizedGroup:"handling",choices:[{label:"New choice",value:"new_choice"}]}],
+  });
+  const sourceText = "Inferred fixed dimensions 24x36 and banner material. Ink cost $0.25 per square foot.";
+  const values = buildProductIntakeProductValues({organizationId:"org_1",productId:"prod_1",brief:input,productTypeId:null,
+    sourceText,formulaAssignment:null});
+  const tree = buildProductIntakeDraftTree({brief:input,sessionId:"sess_1",productName:name,userId:"user_1",templates:[],sourceText});
+  expect(values).toMatchObject({name,category,measurementMode:measurement,primaryMaterialId:material,workflowIntent:workflow});
+  expect(tree.meta?.pricingV2?.base).toEqual({perPieceCents:325});
+  expect(inputNode(tree,"handling")?.choices).toEqual(expect.arrayContaining([expect.objectContaining({value:"new_choice"})]));
+  expect(getPbv2FixedDimensions(tree)).toBeNull();
+});
 
 function option(label: string, overrides: Partial<ProductIntakeBrief["requiredOptions"][number]> = {}): ProductIntakeBrief["requiredOptions"][number] {
   return {

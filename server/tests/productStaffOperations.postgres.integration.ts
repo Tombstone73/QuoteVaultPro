@@ -3,13 +3,14 @@ import { spawn } from 'node:child_process';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import path from 'node:path';
 import {assistantContextEnvelopeSchema} from '@shared/assistantContracts';
+import {productIntakeBriefSchema} from '@shared/productIntakeWizardSchemas';
 import {aiMessageAttachments,fileRecords,storagePlacements,storageProviderConfigs} from '@shared/schema';
 import {DrizzleAssistantRepository} from '../storage/assistant.repo';
 import express from 'express';
 import { eq,sql } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import request from 'supertest';
-import { organizations, organizationAiSettings, orderLineItems, orders, pbv2TreeVersions, productIntakeQuestions, productIntakeSessions, products, productVariants, mediaAssets, materials, customers, quoteLineItems, quotes, users, userOrganizations } from '@shared/schema';
+import { organizations, organizationAiSettings, orderLineItems, orders, pbv2OptionGroupTemplates, pbv2TreeVersions, pricingFormulas, productIntakeQuestions, productIntakeSessions, products, productTypes, productVariants, mediaAssets, materials, customers, quoteLineItems, quotes, users, userOrganizations } from '@shared/schema';
 import { presentNativeReview } from '@shared/nativeReviewPresentation';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
@@ -20,6 +21,7 @@ import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
 import { AssistantService } from '../services/assistant/assistantService';
+import { createDbProductIntakeSessionStore } from '../services/productIntakeWizard/productIntakeSessionService';
 import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
 import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
 import { originalFormula, originalVinylConfiguration, vinylChange, allMatrixChecks } from './helpers/productPricingCandidateFixture';
@@ -577,6 +579,37 @@ test('pasted JSON is analyzed deterministically, then creates its wizard session
   expect(await sessions()).toEqual([expect.objectContaining({sourceType:'json_paste',sourceJson:args.request.sourceJson})]);
 });
 
+test('intake discovery recovers from a narrow search and malformed dispatch after abandonment',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const context = {scope:{organizationId,userId:actor.userId},actor:{...actor,email:null,ipAddress:null,userAgent:null},
+    correlationId:randomUUID(),conversationId:randomUUID(),permissions:actor.permissions,goal:'Start another product intake',
+    context:assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Staff',capturedAt:new Date().toISOString(),unsavedChanges:false})};
+  const gatewayCall = (toolName:string, args:Record<string,unknown>) => gateway.execute({toolName,arguments:args,context});
+  const prepare = (description:string) => dispatchNativeGoFixture(app,gateway,actor,'product_intake.start',
+    {request:{sourceType:'text_description',description}});
+  await (await prepare('First synthetic product')).go().expect(200);
+  const [first] = await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.organizationId,organizationId));
+  await (await dispatchNativeGoFixture(app,gateway,actor,'product_intake.abandon',{sessionId:first.id})).go().expect(200);
+  expect(await gatewayCall('application.discover',{kind:'preparation',query:'missing narrow product workflow'}))
+    .toMatchObject({result:{data:{searchStatus:'no_matches',total:0,guidance:expect.any(String)}}});
+  expect(await gatewayCall('application.discover',{kind:'preparation',query:'product_intake',offset:999}))
+    .toMatchObject({result:{data:{searchStatus:'offset_past_end',nextOffset:null}}});
+  expect(await gatewayCall('application.discover',{kind:'preparation',query:'product_intake.start'}))
+    .toMatchObject({result:{data:{operations:[{name:'product_intake.start',kind:'preparation'}]}}});
+  expect(await gatewayCall('application.inspect',{operation:'product_intake.start'}))
+    .toMatchObject({result:{data:{inputSchema:{properties:{request:{properties:{description:{type:'string'}}}}}}}});
+  expect(await gatewayCall('application.dispatch',{operation:'product_intake.start',input:{}}))
+    .toMatchObject({failureCode:'invalid_gateway_envelope'});
+  expect(await gatewayCall('application.dispatch',{operation:'product_intake.start',arguments:{request:{sourceType:'text_description'}}}))
+    .toMatchObject({failureCode:'invalid_operation_arguments',validationIssuePaths:['request.description']});
+  await (await prepare('Second synthetic product')).go().expect(200);
+  const restarted = await registry.read('product_intake.list',actor,{});
+  expect(restarted).toEqual(expect.arrayContaining([
+    expect.objectContaining({id:first.id,status:'abandoned'}),
+    expect.objectContaining({id:expect.not.stringMatching(first.id)}),
+  ]));
+});
+
 test('bulk intake cleanup identifies children and leaves catalog products alone',async()=>{
   const {organizationId,app,actor,registry,gateway}=await staffFixture();
   const start=await dispatchNativeGoFixture(app,gateway,actor,'product_intake.start',{request:{sourceType:'text_description',description:'Printed banner on vinyl'}});
@@ -608,9 +641,33 @@ test('editing a specific unpublished draft never publishes; a stale pricing chan
 
 test('GO continues an intake answer into a separately approved draft and verifies the saved product', async () => {
   let sessionId: string;
+  let materialId: string;
+  let productTypeId: string;
+  let pricingFormulaId: string;
+  let templateIds: string[];
   const objective = 'Save the intake answer and create an editable product draft.';
   const call = (operation:string,args:Record<string,unknown>) => ({toolName:'application.dispatch',arguments:{operation,arguments:args}});
-  const answer = () => call('product_intake.answer',{sessionId,form:{answers:[{questionKey:'staff-note',answer:'Confirmed'}]}});
+  const billedArea = 'billed_linear_feet * printable_width / 12';
+  const name = 'Brushed Metallic Polyester Film';
+  const answer = () => call('product_intake.answer',{sessionId,form:{
+    answers:[{questionKey:'confirm-category',answer:'Roll'}],
+    corrections:{name,description:'Synthetic printed polyester film',primaryMaterialId:materialId,productTypeId,
+      sizeBehavior:'custom_size',quantityBehavior:'per_piece',pricingModel:'formula',pricingFormulaId,perSqftCents:500,
+      requiresProductionJob:true,requiresProofApproval:true,requiresDesign:false,
+      optionGroups:[
+        {label:'Print Layer',normalizedGroup:'print_layer',required:true,selectionMode:'single',choices:[
+          {label:'Single Layer',value:'single',pricing:{mode:'set_per_sqft',amount:5}},
+          {label:'Double Layer',value:'double',pricing:{mode:'set_per_sqft',amount:6.25}},
+        ]},
+        {label:'Finishing',normalizedGroup:'finishing',required:true,defaultChoice:'none',selectionMode:'single',choices:[
+          {label:'None',value:'none',pricing:{mode:'none'}},
+          {label:'Lamination',value:'lamination',pricingImpact:[{mode:'addFormula',formula:billedArea}]},
+          {label:'Mount to Substance 2755',value:'mount',pricingImpact:[{mode:'addFormula',formula:billedArea}]},
+        ]},
+        ...['Contour Cutting','Weed and Tape'].map((label,index)=>({label,normalizedGroup:label,reuseTemplateId:templateIds[index]})),
+      ],
+    },
+  }});
   const decide = jest.fn<AssistantOperatorDecisionProvider["decide"]>(async input => {
     expect(input.goal).toBe(objective);
     if (!input.afterApprovedExecution) return {kind:'call_tools',calls:[answer()]};
@@ -633,18 +690,38 @@ test('GO continues an intake answer into a separately approved draft and verifie
     return {kind:'complete',response:'The editable product draft and PBV2 draft are verified.'};
   });
   const {organizationId,userId,app,actor,registry,assistant} = await staffFixture({decide});
+  const [material] = await db.insert(materials).values({organizationId,name:'Synthetic metallic film',sku:'Natura_SM100',
+    type:'roll',materialForm:'roll',width:'50',rollLengthFt:'100',thickness:'6',thicknessUnit:'mil',
+    costPerUnit:'344',costPerRoll:'344',inventoryUnit:'roll'}).returning();
+  materialId = material.id;
+  const [productType] = await db.insert(productTypes).values({organizationId,name:'Printed media'}).returning();
+  productTypeId = productType.id;
+  const [formula] = await db.insert(pricingFormulas).values({organizationId,name:'Synthetic full-width roll billing',pricingProfileKey:'default',
+    expression:billedArea,config:{formulaOutputMeaning:'billable',variables:{printable_width:48,billing_width_increment:48,
+      billing_length_increment:12,piece_allowance_x:0.25,piece_allowance_y:0.25,allow_rotation:1}}}).returning();
+  pricingFormulaId = formula.id;
+  const templates = await db.insert(pbv2OptionGroupTemplates).values([
+    {label:'Contour Cutting',key:'contour_cutting',amount:200},{label:'Weed and Tape',key:'weed_and_tape',amount:300},
+  ].map(({label,key,amount})=>({organizationId,category:'finishing',name:label,slug:key,templateTree:{
+    schemaVersion:2,rootGroupId:'group',rootNodeIds:['group'],
+    nodes:{group:{id:'group',kind:'group',type:'GROUP',status:'ENABLED',label},option:{id:'option',kind:'question',type:'INPUT',status:'ENABLED',label,key,
+      input:{type:'select',selectionKey:key},choices:[{value:'no',label:'No'},{value:'yes',label:'Yes',pricingImpact:[{mode:'addCents',cents:amount}]}]}},
+    edges:[{id:'edge',fromNodeId:'group',toNodeId:'option'}],
+  }}))).returning();
+  templateIds = templates.map(({id})=>id);
   const fact = (value:string) => ({value,confidence:95,evidence:[]});
-  const [session] = await db.insert(productIntakeSessions).values({organizationId,sourceType:'text_description',status:'ready_for_draft',sourceText:'Custom banner. Price $2 per square foot.',createdByUserId:userId,updatedByUserId:userId,aiBriefJson:{
+  const source = 'A long description instead of a product name. Estimating cost $366 per roll. Ink cost $0.25 per square foot per layer. Selling price $5.00 per square foot.';
+  const [session] = await db.insert(productIntakeSessions).values({organizationId,sourceType:'text_description',status:'needs_answers',sourceText:source,createdByUserId:userId,updatedByUserId:userId,aiBriefJson:{
     workflowState:'REVIEW_READY', source:'live_ai', fallbackReason:null, overallConfidence:95,
-    productIdentity:{likelyProductName:fact('Configured banner'),category:fact('Banner'),productType:fact('Roll')},
+    productIdentity:{likelyProductName:fact('A long description instead of a product name'),category:{value:null,confidence:0,evidence:[]},productType:fact('Unknown')},
     materialAnalysis:{detectedMaterialReferences:[],likelyMaterialMatches:[],confidence:90,evidence:[]},
     sizeBehavior:{behavior:'custom_dimensions',confidence:90,evidence:[]}, quantityBehavior:{behavior:'quantity_based',confidence:90,evidence:[]},pricingAnalysis:{behavior:'area_based',confidence:90,evidence:[]},
-    requiredOptions:[],optionalOptions:[{label:'Grommets',normalizedGroup:'grommets',required:false,confidence:90,sampleValues:['None','Corners'],sourcePaths:[],templateMatches:[],evidence:[]}],
+    requiredOptions:[],optionalOptions:[],
     templateMatches:[],redundantFields:[],sourceEvidence:[],draftWarnings:[],missingDecisions:[],
   }}).returning();
   sessionId = session.id;
   const args = {sessionId:session.id};
-  await db.insert(productIntakeQuestions).values({organizationId,sessionId,questionKey:'staff-note',questionType:'text',label:'Staff note'});
+  await db.insert(productIntakeQuestions).values({organizationId,sessionId,questionKey:'confirm-category',questionType:'text',label:'Product category',required:true});
   const repo = new DrizzleAssistantRepository();
   const scope = {organizationId,userId};
   const owner = {...actor,email:null,ipAddress:null,userAgent:null};
@@ -664,6 +741,16 @@ test('GO continues an intake answer into a separately approved draft and verifie
   await request(other.app).post(`/api/assistant/plans/${firstPlan}/continuation`).send({}).expect(404);
   expect((await request(app).get(plansUrl).expect(200)).body.continuationPlanId).toBe(firstPlan);
   expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
+  const reopened = await createDbProductIntakeSessionStore().getSessionDetail(organizationId, sessionId);
+  expect(reopened).toMatchObject({readiness:{canCreateDraft:true,unansweredRequiredCount:0},brief:{
+    productIdentity:{likelyProductName:{value:name},category:{value:'Roll'}},
+    corrections:{primaryMaterialId:materialId,perSqftCents:500},
+  }});
+  const regenerated = await createDbProductIntakeSessionStore().replaceBrief({organizationId,sessionId,userId,
+    sourceText:'Later derived analysis',brief:productIntakeBriefSchema.parse(session.aiBriefJson)});
+  expect(regenerated).toMatchObject({readiness:{canCreateDraft:true},brief:{productIdentity:{category:{value:'Roll'},likelyProductName:{value:name}}}});
+  const [preservedSource] = await db.select({sourceText:productIntakeSessions.sourceText}).from(productIntakeSessions).where(eq(productIntakeSessions.id,sessionId));
+  expect(preservedSource.sourceText).toBe(source);
   const next = (await resume(firstPlan).expect(200)).body.data.turnId;
   expect((await resume(firstPlan).expect(200)).body.data.turnId).toBe(next);
   expect((await request(app).get(plansUrl).expect(200)).body.continuationPlanId).toBeNull();
@@ -674,11 +761,34 @@ test('GO continues an intake answer into a separately approved draft and verifie
   expect(decide).toHaveBeenCalledTimes(5);
   const rows = await db.select().from(products).where(eq(products.organizationId,organizationId));
   expect(rows).toHaveLength(1);
-  expect(rows[0]).toMatchObject({name:'Configured banner',isActive:false,pbv2ActiveTreeVersionId:null});
+  expect(rows[0]).toMatchObject({name,category:'Roll',productTypeId,primaryMaterialId:materialId,pricingFormulaId,
+    requiresProductionJob:true,requiresProofApproval:true,isActive:false,pbv2ActiveTreeVersionId:null});
+  expect(await registry.read('products.design_config',actor,{productId:rows[0].id})).toMatchObject({requiresDesign:false});
   const versions = await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,rows[0].id));
   expect(versions).toHaveLength(1);
   expect(versions[0].status).toBe('DRAFT');
-  expect(JSON.stringify(versions[0].treeJson.nodes)).toContain('Corners');
+  expect(JSON.stringify(versions[0].treeJson.nodes)).toContain('Mount to Substance 2755');
+  const options = Object.values(versions[0].treeJson.nodes) as Array<{label?:string;input?:{type:string;selectionKey:string}}>;
+  const optionKey = (label:string) => options.find((option)=>option.label===label && option.input?.selectionKey)!.input!.selectionKey;
+  expect(options.find((option)=>option.input?.selectionKey==='finishing')?.input?.type).toBe('select');
+  const cases = [
+    {label:'4x4 single',width:4,height:4,quantity:1,selections:{print_layer:'single',finishing:'none'},expectedTotalCents:2000},
+    {label:'4x4 double',width:4,height:4,quantity:1,selections:{print_layer:'double',finishing:'none'},expectedTotalCents:2500},
+    {label:'4x4 laminated',width:4,height:4,quantity:1,selections:{print_layer:'single',finishing:'lamination'},expectedTotalCents:2400},
+    {label:'4x4 template adjustments',width:4,height:4,quantity:1,selections:{print_layer:'single',finishing:'none',
+      [optionKey('Contour Cutting')]:'yes',[optionKey('Weed and Tape')]:'yes'},expectedTotalCents:2500},
+    {label:'Multiple rows',width:4,height:4,quantity:34,selections:{print_layer:'double',finishing:'mount'},expectedTotalCents:5800},
+    {label:'Exact length increment',width:47,height:12,quantity:1,selections:{print_layer:'single',finishing:'none'},expectedTotalCents:2000},
+    {label:'Over length increment',width:47,height:12.01,quantity:1,selections:{print_layer:'single',finishing:'none'},expectedTotalCents:4000},
+    {label:'Rotated to fit',width:60,height:10,quantity:1,selections:{print_layer:'single',finishing:'none'},expectedTotalCents:10000},
+  ];
+  const price = {productId:rows[0].id,treeVersionId:versions[0].id,cases};
+  expect((await registry.readForDispatch('products.preview_draft_pricing',actor,price)).data)
+    .toMatchObject({cases:cases.map(({label,expectedTotalCents})=>({label,totalCents:expectedTotalCents,matches:true}))});
+  await expect(registry.readForDispatch('products.preview_draft_pricing',actor,{
+    ...price,cases:[{...cases[0],label:'No orientation fits',width:60,height:60}],
+  })).rejects.toThrow();
+  expect((await db.select().from(materials).where(eq(materials.id,materialId)))[0].costPerRoll).toBe('344.0000');
   expect(await registry.read('product_intake.draft_review',actor,args)).toMatchObject({product:{id:rows[0].id},pbv2Tree:{id:versions[0].id,status:'DRAFT'}});
   const loaded = (await repo.getConversation({...scope,conversationId}))!;
   expect(loaded.messages.filter(m => m.role === 'user')).toHaveLength(1);

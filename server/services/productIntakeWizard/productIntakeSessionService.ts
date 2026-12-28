@@ -1,22 +1,31 @@
 import { createHash } from "crypto";
-import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lte, or, sql } from "drizzle-orm";
 import {
   productIntakeAnswers,
   productIntakeAiDiagnostics,
   productIntakeQuestions,
   productIntakeSessions,
+  materials,
+  productTypes,
+  pbv2OptionGroupTemplates,
+  pricingFormulas,
   type ProductIntakeAnswerRow,
   type ProductIntakeQuestionRow,
   type ProductIntakeSessionRow,
 } from "@shared/schema";
 import {
   productIntakeAnswerSchema,
+  productIntakeCorrectionsSchema,
+  productIntakeQuestionKey as normalizeKey,
+  isProductIntakeOptionQuestion,
+  isRetiredProductIntakeQuestion,
   productIntakeQuestionSchema,
   productIntakeReadinessSchema,
   productIntakeSessionSchema,
   type ProductIntakeAnswer,
   type ProductIntakeAnswerPatchItem,
   type ProductIntakeBrief,
+  type ProductIntakeCorrections,
   type ProductIntakeQuestion,
   type ProductIntakeQuestionType,
   type ProductIntakeReadiness,
@@ -28,6 +37,7 @@ import {
 import type { CatalogMigrationLabAnalyzerResult } from "@shared/catalogMigrationLabSchemas";
 import { db as defaultDb } from "../../db";
 import { choicePricingExample, normalizeChoicePricingAnswer, stripDefaultChoiceAnnotation } from "./productIntakeOptionHelpers";
+import { findIntakeSellingRate, intakePieceRates, intakeSqftRates } from "./productIntakeSellingRates";
 
 type NewQuestion = Omit<ProductIntakeQuestion, "id" | "organizationId" | "sessionId" | "createdAt">;
 
@@ -72,6 +82,7 @@ export interface ProductIntakeSessionStore {
     sessionId: string;
     userId: string | null;
     answers: ProductIntakeAnswerPatchItem[];
+    corrections?: ProductIntakeCorrections;
   }): Promise<ProductIntakeSessionDetail | null>;
   /** Replaces a not-yet-created session's derived brief after an explicit
    * conversation correction. Matching valid answers survive; stale questions
@@ -122,14 +133,6 @@ function nullableIso(value: unknown): string | null {
   return toIso(value);
 }
 
-function normalizeKey(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 80) || "question";
-}
-
 function firstEvidencePath(evidence: Array<{ sourcePath: string }> | undefined): string | null {
   return evidence?.find((item) => item.sourcePath)?.sourcePath ?? null;
 }
@@ -167,11 +170,11 @@ function questionForMissingDecision(brief: ProductIntakeBrief, decision: Product
 
   if (decision.id === "select-material") {
     const materialOptions = brief.materialAnalysis.likelyMaterialMatches
-      .filter((match) => match.materialId || match.name)
+      .filter((match) => match.materialId)
       .slice(0, 12)
       .map((match) => ({
         label: `${match.name}${match.sku ? ` (${match.sku})` : ""} - ${match.confidence}%`,
-        value: match.materialId ?? match.name,
+        value: match.materialId!,
       }));
     if (materialOptions.length > 0) {
       return {
@@ -183,14 +186,7 @@ function questionForMissingDecision(brief: ProductIntakeBrief, decision: Product
         defaultValue: materialOptions[0]?.value ?? null,
       };
     }
-    return {
-      ...base,
-      questionType: "text",
-      label: "Which material should this product use?",
-      helpText: "No confident material match was found. Enter the intended material or internal material name.",
-      options: null,
-      defaultValue: null,
-    };
+    return null;
   }
   if (decision.id === "choose-pricing-model") {
     return {
@@ -218,12 +214,7 @@ function questionForMissingDecision(brief: ProductIntakeBrief, decision: Product
     };
   }
 
-  return {
-    ...base,
-    questionType: "text",
-    options: null,
-    defaultValue: null,
-  };
+  return null;
 }
 
 function behaviorQuestion(args: {
@@ -255,7 +246,7 @@ function briefHasExplicitBasePricing(brief: ProductIntakeBrief): boolean {
     ...brief.sourceEvidence.map((item) => `${item.label} ${item.value ?? ""} ${item.reason}`),
     ...brief.pricingAnalysis.evidence.map((item) => `${item.label} ${item.value ?? ""} ${item.reason}`),
   ].join("\n");
-  return /\$\s*\d[\d,]*(?:\.\d{1,2})?\s*(?:\/|per\s+)?(?:sq\.?\s*ft|sqft|square\s*foot|square\s*feet|sf|each|piece|pc|item|unit)\b/i.test(text) ||
+  return Boolean(findIntakeSellingRate(text, intakeSqftRates) ?? findIntakeSellingRate(text, intakePieceRates)) ||
     /(?:minimum|min(?:imum)?\s*(?:charge|order)?|setup\s*minimum)\s*[:=]?\s*\$\s*\d[\d,]*(?:\.\d{1,2})?/i.test(text) ||
     /\$\s*\d[\d,]*(?:\.\d{1,2})?\s*(?:minimum|min(?:imum)?(?:\s*charge)?)\b/i.test(text);
 }
@@ -532,7 +523,6 @@ function customOptionQuestions(brief: ProductIntakeBrief): NewQuestion[] {
       sortOrder: sortBase + 5,
     });
     for (const [suffix, label, defaultValue] of [
-      ["weight", `Does ${optionGroup.label} affect weight?`, optionGroup.affectsWeight ?? false],
       ["routing", `Does ${optionGroup.label} affect production routing?`, optionGroup.affectsRouting ?? false],
       ["proof", `Does ${optionGroup.label} affect proofing?`, optionGroup.affectsProof ?? false],
     ] as const) {
@@ -546,20 +536,11 @@ function customOptionQuestions(brief: ProductIntakeBrief): NewQuestion[] {
         defaultValue,
         sourcePath,
         confidence: optionGroup.confidence,
-        sortOrder: sortBase + (suffix === "weight" ? 6 : suffix === "routing" ? 7 : 8),
+        sortOrder: sortBase + (suffix === "routing" ? 7 : 8),
       });
     }
   });
   return questions;
-}
-
-function needsWorkflowFollowUp(brief: ProductIntakeBrief): boolean {
-  return brief.draftWarnings.some((warning) => {
-    const text = `${warning.code} ${warning.message}`;
-    if (!/routing|prepress|proof/i.test(text)) return false;
-    if (warning.severity === "info" && /proof_required|routing_signal/i.test(warning.code)) return false;
-    return /unknown|missing|unclear|ambiguous|conflict|review|warning|blocker/i.test(text) || warning.severity === "warning";
-  });
 }
 
 export function generateProductIntakeQuestions(brief: ProductIntakeBrief): NewQuestion[] {
@@ -624,21 +605,6 @@ export function generateProductIntakeQuestions(brief: ProductIntakeBrief): NewQu
     }
   }
 
-  if (needsWorkflowFollowUp(brief)) {
-    push({
-      questionKey: "confirm-routing-proof-prepress",
-      questionType: "text",
-      label: "Any routing, proofing, or prepress requirements to preserve?",
-      helpText: "The analyzer found workflow-related uncertainty worth capturing before draft generation.",
-      required: false,
-      options: null,
-      defaultValue: null,
-      sourcePath: firstEvidencePath(brief.draftWarnings.flatMap((warning) => warning.evidence)),
-      confidence: null,
-      sortOrder: 120,
-    });
-  }
-
   return questions.sort((a, b) => a.sortOrder - b.sortOrder || a.questionKey.localeCompare(b.questionKey));
 }
 
@@ -684,7 +650,10 @@ export function applyProductIntakeAnswersToBrief(
     const requiredAnswer = answerByKey.get(`${prefix}-required`) ?? answerByKey.get(`confirm-option-required-${optionKey}`);
     const selectionAnswer = answerByKey.get(`${prefix}-selection-mode`);
     const parsedChoices = choiceAnswer === undefined ? [] : parseProductIntakeChoiceAnswer(choiceAnswer);
-    const choiceLabels = parsedChoices.length ? parsedChoices : optionGroup.choices?.map((choice) => choice.label) ?? optionGroup.sampleValues;
+    const choices = parsedChoices.map((label) =>
+      optionGroup.choices?.find((choice) => normalizeKey(choice.label) === normalizeKey(label)) ?? { value: normalizeKey(label), label },
+    );
+    const choiceLabels = choices.length ? choices.map((choice) => choice.label) : optionGroup.choices?.map((choice) => choice.label) ?? optionGroup.sampleValues;
     const requestedDefault = typeof defaultAnswer === "string" && defaultAnswer.trim()
       ? canonicalChoiceLabel(defaultAnswer)
       : optionGroup.defaultChoice ? canonicalChoiceLabel(optionGroup.defaultChoice) : null;
@@ -693,11 +662,198 @@ export function applyProductIntakeAnswersToBrief(
       ...optionGroup,
       ...(typeof requiredAnswer === "boolean" ? { required: requiredAnswer } : {}),
       ...(selectionAnswer === "single" || selectionAnswer === "multi" ? { selectionMode: selectionAnswer as "single" | "multi" } : {}),
-      ...(parsedChoices.length ? { sampleValues: parsedChoices, choices: parsedChoices.map((label) => ({ value: normalizeKey(label), label })) } : {}),
-      ...(boundDefault ? { defaultChoice: boundDefault } : {}),
+      ...(choices.length ? { sampleValues: choiceLabels, choices } : {}),
+      ...(defaultAnswer !== undefined || choices.length ? { defaultChoice: boundDefault } : {}),
     };
   });
-  return { ...brief, requiredOptions: updated.filter((option) => option.required), optionalOptions: updated.filter((option) => !option.required) };
+  const candidateAnswers = answers.filter(({ questionKey, answer }) => questionKey !== "select-material" ||
+    brief.materialAnalysis.likelyMaterialMatches.some((match) => match.materialId && match.materialId === answer));
+  return applyProductIntakeCorrections({
+    ...brief, requiredOptions: updated.filter((option) => option.required), optionalOptions: updated.filter((option) => !option.required),
+  }, { ...correctionsFromAnswers(candidateAnswers), ...brief.corrections });
+}
+
+function correctionsFromAnswers(answers: Array<Pick<ProductIntakeAnswer, "questionKey" | "answer">>): ProductIntakeCorrections {
+  const values = new Map(answers.map((answer) => [answer.questionKey, answer.answer]));
+  // Older answers can predate validation. Keep each valid field independently.
+  const get = <K extends keyof ProductIntakeCorrections>(field: K, value: unknown) => {
+    const result = productIntakeCorrectionsSchema.shape[field].safeParse(value);
+    return result.success ? result.data : undefined;
+  };
+  return definedCorrections(productIntakeCorrectionsSchema.parse({
+    category: get("category", values.get("confirm-category")),
+    sizeBehavior: get("sizeBehavior", values.get("confirm-size-behavior")),
+    quantityBehavior: get("quantityBehavior", values.get("confirm-quantity-behavior")),
+    pricingModel: get("pricingModel", values.get("choose-pricing-model")),
+    primaryMaterialId: get("primaryMaterialId", values.get("select-material")),
+    perSqftCents: get("perSqftCents", answerCents(values.get("base-price-per-sqft"))),
+    perPieceCents: get("perPieceCents", answerCents(values.get("base-price-per-piece"))),
+    minimumChargeCents: get("minimumChargeCents", answerCents(values.get("minimum-charge"))),
+  }));
+}
+
+function answerCents(value: unknown): number | undefined {
+  return typeof value === "number" && value > 0 ? Math.round(value * 100) : undefined;
+}
+
+function definedCorrections(patch: ProductIntakeCorrections): ProductIntakeCorrections {
+  return Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
+}
+
+export function applyProductIntakeCorrections(brief: ProductIntakeBrief, patch: ProductIntakeCorrections): ProductIntakeBrief {
+  const values = definedCorrections(patch);
+  if (!Object.keys(values).length) return brief;
+  const { name, category, sizeBehavior, quantityBehavior, workflowIntent, requiresProductionJob, requiresProofApproval } = values;
+  const groups = new Map([...brief.requiredOptions, ...brief.optionalOptions].map((group) => [normalizeKey(group.normalizedGroup), group]));
+  for (const group of values.optionGroups ?? []) {
+    const key = normalizeKey(group.normalizedGroup);
+    const prior = groups.get(key);
+    const choices = group.choices ?? prior?.choices;
+    const requestedDefault = group.defaultChoice === undefined ? prior?.defaultChoice : group.defaultChoice;
+    const defaultChoice = requestedDefault && choices?.find((choice) =>
+      [choice.label, choice.value].some((value) => normalizeKey(value) === normalizeKey(requestedDefault)),
+    )?.value;
+    groups.set(key, {
+      ...prior,
+      ...group,
+      selectionMode: group.selectionMode ?? prior?.selectionMode ?? "single",
+      required: group.required ?? prior?.required ?? false,
+      choices,
+      defaultChoice: defaultChoice || requestedDefault,
+      sampleValues: group.choices?.map((choice) => choice.label) ?? prior?.sampleValues ?? [],
+      source: group.reuseTemplateId ? "reusable_template" : "product_specific",
+      templateMatches: [],
+      sourcePaths: prior?.sourcePaths ?? [],
+      evidence: prior?.evidence ?? [],
+      confidence: 100,
+    });
+  }
+  const confirmedBehavior = (behavior: string, prior: ProductIntakeBrief["sizeBehavior"]) =>
+    ({ behavior, confidence: 100, evidence: prior.evidence });
+  return {
+    ...brief,
+    corrections: values,
+    productIdentity: {
+      ...brief.productIdentity,
+      ...(name ? { likelyProductName: { ...brief.productIdentity.likelyProductName, value: name, confidence: 100 } } : {}),
+      ...(category ? { category: { ...brief.productIdentity.category, value: category, confidence: 100 } } : {}),
+    },
+    ...(sizeBehavior ? { sizeBehavior: confirmedBehavior(sizeBehavior, brief.sizeBehavior) } : {}),
+    ...(quantityBehavior ? { quantityBehavior: confirmedBehavior(quantityBehavior, brief.quantityBehavior) } : {}),
+    ...(values.pricingModel ? { pricingAnalysis: confirmedBehavior(values.pricingModel, brief.pricingAnalysis) } : {}),
+    ...(workflowIntent ? { workflowIntent } : {}),
+    ...(requiresProductionJob === undefined ? {} : { requiresProductionJob }),
+    ...(requiresProofApproval === undefined ? {} : { requiresProofApproval }),
+    ...(values.primaryMaterialId === undefined ? {} : { materialSelection: values.primaryMaterialId === null ? "unset" : "auto" }),
+    ...(values.minimumChargeCents === undefined ? {} : { minimumChargeExplicitlyUnset: values.minimumChargeCents === null }),
+    requiredOptions: Array.from(groups.values()).filter((group) => group.required),
+    optionalOptions: Array.from(groups.values()).filter((group) => !group.required),
+  };
+}
+
+export function projectProductIntakeAnswerUpdate(
+  detail: ProductIntakeSessionDetail, incoming: ProductIntakeAnswerPatchItem[], patch: ProductIntakeCorrections = {},
+) {
+  const resolved = resolveProductIntakeAnswersForPersistence({ questions: detail.questions, answers: incoming });
+  const keys = (patch.optionGroups ?? []).map((group) => normalizeKey(group.normalizedGroup));
+  if (new Set(keys).size !== keys.length) {
+    throw new ProductIntakeSessionError(422, "optionGroups.normalizedGroup: Use a distinct key for each group.", "INVALID_CORRECTION");
+  }
+  const newAnswers = resolved.map(({ question, answer }) => ({ questionKey: question.questionKey, answer }));
+  const prospective = new Map(detail.answers.map(({ questionKey, answer }) => [questionKey, { questionKey, answer }]));
+  for (const answer of newAnswers) prospective.set(answer.questionKey, answer);
+  const canonical = applyProductIntakeAnswersToBrief(detail.brief, Array.from(prospective.values()));
+  const groups = new Map((canonical.corrections?.optionGroups ?? []).map((group) => [normalizeKey(group.normalizedGroup), group]));
+  for (const group of patch.optionGroups ?? []) {
+    const key = normalizeKey(group.normalizedGroup);
+    groups.set(key, { ...groups.get(key), ...group });
+  }
+  const corrections = {
+    ...canonical.corrections,
+    ...correctionsFromAnswers(newAnswers),
+    ...patch,
+    ...(groups.size ? { optionGroups: Array.from(groups.values()) } : {}),
+  };
+  const brief = applyProductIntakeCorrections(canonical, corrections);
+  for (const { question } of resolved) {
+    const key = question.questionKey;
+    if (Array.from(groups.keys()).some((group) => isProductIntakeOptionQuestion(key, group))) {
+      throw new ProductIntakeSessionError(422, `Update the structured group instead of answering "${question.label}".`, "QUESTION_REQUIRES_CORRECTION");
+    }
+    if (key.endsWith("-default-choice") && ![...brief.requiredOptions, ...brief.optionalOptions].some((group) =>
+      key === `custom-option-${normalizeKey(group.normalizedGroup)}-default-choice` && group.defaultChoice,
+    )) {
+      throw new ProductIntakeSessionError(422, `Select a choice from the configured group for "${question.label}".`, "INVALID_ANSWER");
+    }
+  }
+  return { resolved, brief };
+}
+
+export async function validateProductIntakeCorrectionReferences(database: Pick<typeof defaultDb, "select">, organizationId: string, brief: ProductIntakeBrief) {
+  const values = brief.corrections;
+  if (!values) return;
+  const reject = (field: string, message: string) => {
+    throw new ProductIntakeSessionError(422, `${field}: ${message}`, "INVALID_CORRECTION");
+  };
+  if (values.primaryMaterialId) {
+    const [material] = await database.select({ id: materials.id }).from(materials).where(and(
+      eq(materials.organizationId, organizationId), eq(materials.id, values.primaryMaterialId), eq(materials.isActive, true),
+    ));
+    if (!material) reject("primaryMaterialId", "Select an active material in your organization.");
+    if (brief.workflowIntent === "service_fee") reject("primaryMaterialId", "A service-fee product cannot use an inventory material.");
+  }
+  if (values.productTypeId) {
+    const [type] = await database.select({ id: productTypes.id }).from(productTypes).where(and(
+      eq(productTypes.organizationId, organizationId), eq(productTypes.id, values.productTypeId),
+    ));
+    if (!type) reject("productTypeId", "Select a product type in your organization.");
+  }
+  if (values.pricingFormulaId) {
+    const [formula] = await database.select({ id: pricingFormulas.id }).from(pricingFormulas).where(and(
+      eq(pricingFormulas.organizationId, organizationId), eq(pricingFormulas.id, values.pricingFormulaId), eq(pricingFormulas.isActive, true),
+    ));
+    if (!formula) reject("pricingFormulaId", "Select an active formula in your organization.");
+    if (brief.sizeBehavior.behavior === "none" || brief.workflowIntent === "service_fee") {
+      reject("pricingFormulaId", "Use native quantity pricing for quantity-only intake products.");
+    }
+  }
+  const templateIds = new Set<string>();
+  for (const group of values.optionGroups ?? []) {
+    const key = normalizeKey(group.normalizedGroup);
+    const option = [...brief.requiredOptions, ...brief.optionalOptions].find((candidate) => normalizeKey(candidate.normalizedGroup) === key);
+    if (!key || !option) reject("optionGroups.normalizedGroup", "Provide a distinct option group key.");
+    if (group.reuseTemplateId) {
+      if (Object.entries(group).some(([field, value]) => value !== undefined &&
+        !["label", "normalizedGroup", "reuseTemplateId"].includes(field))) {
+        reject(`optionGroups.${key}`, "A reused template supplies its own configuration. Edit the native draft to customize it.");
+      }
+      templateIds.add(group.reuseTemplateId);
+      continue;
+    }
+    const choices = option?.choices ?? [];
+    const choiceKeys = choices.map((choice) => normalizeKey(choice.value));
+    if (choices.length > 30 || new Set(choiceKeys).size !== choiceKeys.length || choiceKeys.includes("")) {
+      reject(`optionGroups.${key}.choices`, "Provide up to 30 choices with distinct non-empty keys.");
+    }
+    if (choices.some((choice) => choice.pricing && choice.pricing.mode !== "none" && choice.pricing.amount == null)) {
+      reject(`optionGroups.${key}.choices.pricing.amount`, "Provide an amount for each priced choice.");
+    }
+    if (option?.pricingRequired && (!choices.length || choices.some((choice) => !choice.pricing && !choice.pricingImpact?.length))) {
+      reject(`optionGroups.${key}.choices`, "Confirm pricing or explicitly select no price change for every choice.");
+    }
+    if (!group.reuseTemplateId && !choices.length && !option?.sampleValues.length) reject(`optionGroups.${key}.choices`, "Provide choices or an existing template.");
+    if (option?.defaultChoice && !choices.some((choice) => [choice.label, choice.value].some((value) => normalizeKey(value) === normalizeKey(option.defaultChoice!)))
+      && !option.sampleValues.some((value) => normalizeKey(value) === normalizeKey(option.defaultChoice!))) {
+      reject(`optionGroups.${key}.defaultChoice`, "Select a choice from this group.");
+    }
+  }
+  if (templateIds.size) {
+    const found = await database.select({ id: pbv2OptionGroupTemplates.id }).from(pbv2OptionGroupTemplates).where(and(
+      inArray(pbv2OptionGroupTemplates.id, Array.from(templateIds)), eq(pbv2OptionGroupTemplates.state, "active"),
+      or(eq(pbv2OptionGroupTemplates.organizationId, organizationId), eq(pbv2OptionGroupTemplates.isSystemTemplate, true)),
+    ));
+    if (found.length !== templateIds.size) reject("optionGroups.reuseTemplateId", "Select active templates available to your organization.");
+  }
 }
 
 function validateAnswerValue(question: ProductIntakeQuestion, value: unknown) {
@@ -713,6 +869,17 @@ function validateAnswerValue(question: ProductIntakeQuestion, value: unknown) {
   }
   if ((question.questionType === "select" || question.questionType === "text") && typeof value !== "string") {
     throw new ProductIntakeSessionError(400, `Answer for "${question.label}" must be text.`, "INVALID_ANSWER");
+  }
+  if (question.questionType === "select" && !question.questionKey.endsWith("-default-choice")
+    && !question.options?.some((option) => option.value === value)) {
+    throw new ProductIntakeSessionError(422, `Select an available option for "${question.label}".`, "INVALID_ANSWER");
+  }
+  if (question.questionKey === "confirm-category" && !productIntakeCorrectionsSchema.shape.category.safeParse(value).success) {
+    throw new ProductIntakeSessionError(422, "Category must be between 1 and 100 characters.", "INVALID_ANSWER");
+  }
+  if (["base-price-per-sqft", "base-price-per-piece", "minimum-charge"].includes(question.questionKey)
+    && (!answerCents(value) || !productIntakeCorrectionsSchema.shape.perSqftCents.safeParse(answerCents(value)).success)) {
+    throw new ProductIntakeSessionError(422, `Enter a positive selling amount for "${question.label}".`, "INVALID_ANSWER");
   }
   if (question.questionKey.endsWith("-pricing-values") && typeof value === "string" && value.trim()) {
     const entries = value.split(/[,;\n]+/).map((entry) => entry.trim()).filter(Boolean);
@@ -733,6 +900,7 @@ export function resolveProductIntakeAnswersForPersistence(args: {
   const questionsById = new Map(args.questions.map((question) => [question.id, question]));
   const questionsByKey = new Map(args.questions.map((question) => [question.questionKey, question]));
   const resolved: Array<{ question: ProductIntakeQuestion; answer: unknown }> = [];
+  const seen = new Set<string>();
 
   for (const incoming of args.answers) {
     const question = incoming.questionId
@@ -740,6 +908,13 @@ export function resolveProductIntakeAnswersForPersistence(args: {
       : questionsByKey.get(incoming.questionKey ?? "");
     if (!question) {
       throw new ProductIntakeSessionError(404, "Question not found for this intake session.", "QUESTION_NOT_FOUND");
+    }
+    if (incoming.questionKey && question.questionKey !== incoming.questionKey) {
+      throw new ProductIntakeSessionError(422, "Question ID and key must identify the same intake question.", "INVALID_ANSWER");
+    }
+    if (isRetiredProductIntakeQuestion(question)) {
+      if (!hasAnswerValue(question, incoming.answer)) continue;
+      throw new ProductIntakeSessionError(422, `"${question.label}" needs a structured configuration change.`, "QUESTION_REQUIRES_CORRECTION");
     }
 
     // Blank answers are intentionally ignored. Readiness continues to report
@@ -750,6 +925,10 @@ export function resolveProductIntakeAnswersForPersistence(args: {
       ? normalizeChoicePricingAnswer(incoming.answer, choiceLabels)
       : incoming.answer;
     validateAnswerValue(question, normalizedAnswer);
+    if (seen.has(question.questionKey)) {
+      throw new ProductIntakeSessionError(422, `Provide one answer for "${question.label}".`, "INVALID_ANSWER");
+    }
+    seen.add(question.questionKey);
     resolved.push({ question, answer: normalizedAnswer });
   }
 
@@ -832,10 +1011,15 @@ function correctedPricingContract(brief: ProductIntakeBrief, sourceText: string 
   const marker = "Explicit Product Intake correction (new explicit values override all prior assumptions):";
   const correction = sourceText?.includes(marker) ? sourceText.slice(sourceText.lastIndexOf(marker)) : null;
   const priceText = correction ?? brief.pricingAnalysis.notes ?? "";
-  return {
-    perSqftCents: centsFromText(priceText, /\$(\d[\d,]*(?:\.\d{1,2})?)\s*(?:\/|per\s+)?(?:sq\.?\s*ft|sqft|square\s*foot|square\s*feet)\b/i) ?? prior?.perSqftCents ?? null,
-    perPieceCents: centsFromText(priceText, /\$(\d[\d,]*(?:\.\d{1,2})?)\s*(?:\/|per\s+)?(?:each|piece|pc|item|unit)\b/i) ?? prior?.perPieceCents ?? null,
+  const inferred = {
+    perSqftCents: findIntakeSellingRate(priceText, intakeSqftRates)?.cents ?? prior?.perSqftCents ?? null,
+    perPieceCents: findIntakeSellingRate(priceText, intakePieceRates)?.cents ?? prior?.perPieceCents ?? null,
     minimumChargeCents: centsFromText(priceText, /\$(\d[\d,]*(?:\.\d{1,2})?)\s*(?:minimum|min(?:imum)?\s*charge)\b|(?:minimum|min(?:imum)?\s*charge)\s*(?:is|of|:)?\s*\$(\d[\d,]*(?:\.\d{1,2})?)/i) ?? prior?.minimumChargeCents ?? null,
+  };
+  return {
+    perSqftCents: brief.corrections?.perSqftCents === undefined ? inferred.perSqftCents : brief.corrections.perSqftCents,
+    perPieceCents: brief.corrections?.perPieceCents === undefined ? inferred.perPieceCents : brief.corrections.perPieceCents,
+    minimumChargeCents: brief.corrections?.minimumChargeCents === undefined ? inferred.minimumChargeCents : brief.corrections.minimumChargeCents,
   };
 }
 
@@ -871,7 +1055,7 @@ export function buildCorrectedStateContract(
     materialSelection: brief.materialSelection ?? prior?.materialSelection ?? null,
     requiresProofApproval: brief.requiresProofApproval ?? prior?.requiresProofApproval ?? null,
     productionRoute: brief.productionRoute ?? prior?.productionRoute ?? null,
-    minimumChargeExplicitlyUnset: brief.minimumChargeExplicitlyUnset === true || prior?.minimumChargeExplicitlyUnset === true,
+    minimumChargeExplicitlyUnset: brief.minimumChargeExplicitlyUnset ?? prior?.minimumChargeExplicitlyUnset ?? false,
     requiredOptions: brief.requiredOptions.map(optionContract),
     removedOptionKeys: Array.from(removed),
   };
@@ -882,6 +1066,7 @@ export function buildCorrectedStateContract(
 export function correctedStateBlockers(brief: ProductIntakeBrief, contractValue: unknown = null): string[] {
   const blockers: string[] = [];
   const allOptions = [...brief.requiredOptions, ...brief.optionalOptions];
+  if (!brief.productIdentity.likelyProductName.value?.trim()) blockers.push("Product name is required before creating a draft.");
   if (!brief.productIdentity.category.value?.trim()) blockers.push("Product category is required before creating a draft.");
   const contract = correctedStateContractFromConfidence(contractValue);
   if (!contract) return blockers;
@@ -891,13 +1076,10 @@ export function correctedStateBlockers(brief: ProductIntakeBrief, contractValue:
   if (contract.measurementBehavior && brief.sizeBehavior.behavior !== contract.measurementBehavior) {
     blockers.push("Corrected measurement behavior was not preserved in the current intake revision.");
   }
-  const pricingText = brief.pricingAnalysis.notes ?? "";
-  const perSqftCents = centsFromText(pricingText, /\$(\d[\d,]*(?:\.\d{1,2})?)\s*(?:\/|per\s+)?(?:sq\.?\s*ft|sqft|square\s*foot|square\s*feet)\b/i);
-  const minimumChargeCents = centsFromText(pricingText, /\$(\d[\d,]*(?:\.\d{1,2})?)\s*(?:minimum|min(?:imum)?\s*charge)\b|(?:minimum|min(?:imum)?\s*charge)\s*(?:is|of|:)?\s*\$(\d[\d,]*(?:\.\d{1,2})?)/i);
+  const { perSqftCents, perPieceCents, minimumChargeCents } = correctedPricingContract(brief, null, null);
   if (contract.perSqftCents != null && perSqftCents !== contract.perSqftCents) {
     blockers.push("Corrected per-square-foot price was not preserved in the current intake revision.");
   }
-  const perPieceCents = centsFromText(pricingText, /\$(\d[\d,]*(?:\.\d{1,2})?)\s*(?:\/|per\s+)?(?:each|piece|pc|item|unit)\b/i);
   if (contract.perPieceCents != null && perPieceCents !== contract.perPieceCents) {
     blockers.push("Corrected per-piece price was not preserved in the current intake revision.");
   }
@@ -955,25 +1137,39 @@ export function computeProductIntakeReadiness(args: {
   answers: ProductIntakeAnswer[];
 }): ProductIntakeReadiness {
   const answerByKey = new Map(args.answers.map((answer) => [answer.questionKey, answer]));
+  const { brief } = args.session;
+  const confirmed = brief.corrections;
+  const completed = (question: ProductIntakeQuestion) => {
+    const key = question.questionKey;
+    if (key === "confirm-category") return Boolean(brief.productIdentity.category.value?.trim());
+    if (key === "confirm-size-behavior" && confirmed?.sizeBehavior) return true;
+    if (key === "confirm-quantity-behavior" && confirmed?.quantityBehavior) return true;
+    if (key === "choose-pricing-model" && confirmed?.pricingModel) return true;
+    if (key === "select-material") return confirmed?.primaryMaterialId !== undefined ||
+      brief.materialAnalysis.likelyMaterialMatches.some((match) => match.materialId && match.materialId === answerByKey.get(key)?.answer);
+    if (key.endsWith("-default-choice")) {
+      const group = [...brief.requiredOptions, ...brief.optionalOptions].find((group) =>
+        key === `custom-option-${normalizeKey(group.normalizedGroup || group.label)}-default-choice`,
+      );
+      return Boolean(group?.defaultChoice);
+    }
+    if (confirmed?.optionGroups?.some((group) => isProductIntakeOptionQuestion(key, group.normalizedGroup))) return true;
+    return hasAnswerValue(question, answerByKey.get(key)?.answer);
+  };
   const unansweredRequiredCount = args.questions.filter((question) =>
-    question.required && !hasAnswerValue(question, answerByKey.get(question.questionKey)?.answer),
+    question.required && !completed(question),
   ).length;
-  const answeredCount = args.questions.filter((question) => hasAnswerValue(question, answerByKey.get(question.questionKey)?.answer)).length;
+  const answeredCount = args.questions.filter(completed).length;
   const status = args.session.status === "abandoned" || args.session.status === "draft_created"
     ? args.session.status
     : unansweredRequiredCount > 0
       ? "needs_answers"
       : "ready_for_draft";
   const penalties: Array<{ code: string; label: string; severity: "review" | "blocker" }> = [];
-  const brief = args.session.brief;
   const materialConfidence = brief.materialAnalysis.confidence;
   const bestTemplateReviewCount = brief.templateMatches.filter((match) => match.recommendation === "review_required").length;
-  const materialAnswered = hasAnswerValue(
-    args.questions.find((question) => question.questionKey === "select-material") ?? ({
-      questionType: "text",
-    } as ProductIntakeQuestion),
-    answerByKey.get("select-material")?.answer,
-  );
+  const materialAnswered = confirmed?.primaryMaterialId !== undefined ||
+    brief.materialAnalysis.likelyMaterialMatches.some((match) => match.materialId && match.materialId === answerByKey.get("select-material")?.answer);
   const pricingAnswered = hasAnswerValue(
     args.questions.find((question) => question.questionKey === "choose-pricing-model") ?? ({
       questionType: "text",
@@ -1226,6 +1422,26 @@ export function createDbProductIntakeSessionStore(database: any = defaultDb): Pr
     const readiness = computeProductIntakeReadiness({ session, questions, answers });
     return { session, brief: session.brief, questions, answers, readiness };
   };
+  const scope = (organizationId: string, sessionId: string) =>
+    and(eq(productIntakeSessions.id, sessionId), eq(productIntakeSessions.organizationId, organizationId));
+  const lock = async (organizationId: string, sessionId: string) => {
+    await database.select({ id: productIntakeSessions.id }).from(productIntakeSessions)
+      .where(scope(organizationId, sessionId)).for("update");
+  };
+  const persistRevision = async (detail: ProductIntakeSessionDetail, brief: ProductIntakeBrief, userId: string | null, sourceText: string | null = null) => {
+    const { session } = detail;
+    const confidence = {
+      ...recalculateProductIntakeConfidence({ ...detail, session: { ...session, brief } }),
+      correctedStateContract: buildCorrectedStateContract(brief, sourceText, session.confidence?.correctedStateContract),
+      revision: typeof session.confidence?.revision === "number" ? session.confidence.revision + 1 : 1,
+    };
+    const { status } = computeProductIntakeReadiness({ ...detail, session: { ...session, brief, confidence } });
+    await database.update(productIntakeSessions).set({
+      aiBriefJson: brief, missingDecisionsJson: brief.missingDecisions,
+      status, confidenceJson: confidence, updatedByUserId: userId, updatedAt: new Date(),
+    }).where(scope(session.organizationId, session.id));
+    return getDetail(session.organizationId, session.id);
+  };
 
   return {
     async getSessionSource(organizationId, sessionId) {
@@ -1237,6 +1453,12 @@ export function createDbProductIntakeSessionStore(database: any = defaultDb): Pr
       return row ? { sourceText: row.sourceText ?? null, sourceJson: row.sourceJson ?? null } : null;
     },
     async createFromAnalysis(input) {
+      // Analyzer output is evidence. Only an authorized correction can confirm
+      // configuration or attach tenant references.
+      if (input.brief.corrections) {
+        const { corrections: _unconfirmed, ...brief } = input.brief;
+        input = { ...input, brief };
+      }
       const generatedQuestions = generateProductIntakeQuestions(input.brief);
       const status = resolveProductIntakeSessionStatus(input.brief, generatedQuestions);
       const [sessionRow] = await database.insert(productIntakeSessions).values({
@@ -1323,27 +1545,19 @@ export function createDbProductIntakeSessionStore(database: any = defaultDb): Pr
     getSessionDetail: getDetail,
 
     async upsertAnswers(args) {
+      if (database === defaultDb) {
+        return defaultDb.transaction((tx) => createDbProductIntakeSessionStore(tx).upsertAnswers(args));
+      }
+      await lock(args.organizationId, args.sessionId);
       const detail = await getDetail(args.organizationId, args.sessionId);
       if (!detail) return null;
-      if (detail.session.status === "abandoned") {
-        throw new ProductIntakeSessionError(409, "Abandoned intake sessions cannot be answered.", "SESSION_ABANDONED");
+      if (detail.session.status === "abandoned" || detail.session.status === "draft_created") {
+        throw new ProductIntakeSessionError(409, "Only an unfinished Product Intake session can be corrected.", "SESSION_NOT_CORRECTABLE");
       }
 
       const now = new Date();
-      const resolvedAnswers = resolveProductIntakeAnswersForPersistence({ questions: detail.questions, answers: args.answers });
-      const incomingByKey = new Map(resolvedAnswers.map(({ question, answer }) => [question.questionKey, answer]));
-      const prospectiveAnswers = detail.answers.map((answer) => ({
-        questionKey: answer.questionKey,
-        answer: incomingByKey.has(answer.questionKey) ? incomingByKey.get(answer.questionKey) : answer.answer,
-      }));
-      for (const { question, answer } of resolvedAnswers) {
-        if (!detail.answers.some((existing) => existing.questionKey === question.questionKey)) {
-          prospectiveAnswers.push({ questionKey: question.questionKey, answer });
-        }
-      }
-      // Calculate against the proposed answer set first. This makes a replay of
-      // an already-applied answer a true no-op rather than a new revision.
-      const canonicalBrief = applyProductIntakeAnswersToBrief(detail.brief, prospectiveAnswers);
+      const { resolved: resolvedAnswers, brief: canonicalBrief } = projectProductIntakeAnswerUpdate(detail, args.answers, args.corrections);
+      await validateProductIntakeCorrectionReferences(database, args.organizationId, canonicalBrief);
       const briefChanged = JSON.stringify(canonicalBrief) !== JSON.stringify(detail.brief);
       const answerChanged = resolvedAnswers.some(({ question, answer }) => {
         const existing = detail.answers.find((candidate) => candidate.questionKey === question.questionKey);
@@ -1373,71 +1587,30 @@ export function createDbProductIntakeSessionStore(database: any = defaultDb): Pr
       }
 
       const answeredDetail = await getDetail(args.organizationId, args.sessionId);
-      if (!answeredDetail) return null;
-      // The answer row is audit evidence, not the source of truth. Apply its
-      // canonical question target to the current corrected brief before any
-      // readiness or proposal fingerprint is calculated.
-      if (briefChanged) {
-        await database.update(productIntakeSessions)
-          .set({ aiBriefJson: canonicalBrief as any, missingDecisionsJson: canonicalBrief.missingDecisions as any, updatedByUserId: args.userId, updatedAt: new Date() })
-          .where(and(eq(productIntakeSessions.id, args.sessionId), eq(productIntakeSessions.organizationId, args.organizationId)));
-      }
-      const resolvedDefaultQuestionKeys = [...canonicalBrief.requiredOptions, ...canonicalBrief.optionalOptions]
-        .filter((optionGroup) => Boolean(optionGroup.defaultChoice) && (optionGroup.choices?.length ?? optionGroup.sampleValues.length) > 0)
-        .map((optionGroup) => `custom-option-${normalizeKey(optionGroup.normalizedGroup || optionGroup.label)}-default-choice`);
-      if (resolvedDefaultQuestionKeys.length > 0) {
-        await database.delete(productIntakeQuestions)
-          .where(and(
-            eq(productIntakeQuestions.organizationId, args.organizationId),
-            eq(productIntakeQuestions.sessionId, args.sessionId),
-            inArray(productIntakeQuestions.questionKey, resolvedDefaultQuestionKeys),
-          ));
-      }
-      const nextDetail = await getDetail(args.organizationId, args.sessionId);
-      if (!nextDetail) return null;
-      const nextStatus = nextDetail.readiness.status;
-      const confidenceJson = {
-        ...recalculateProductIntakeConfidence(nextDetail),
-        correctedStateContract: buildCorrectedStateContract(canonicalBrief, null, answeredDetail.session.confidence?.correctedStateContract),
-        revision: typeof answeredDetail.session.confidence?.revision === "number" ? answeredDetail.session.confidence.revision + 1 : 1,
-      };
-      const [updatedSession] = await database.update(productIntakeSessions)
-        .set({ status: nextStatus, confidenceJson, updatedByUserId: args.userId, updatedAt: new Date() })
-        .where(and(eq(productIntakeSessions.id, args.sessionId), eq(productIntakeSessions.organizationId, args.organizationId)))
-        .returning();
-      return updatedSession ? await getDetail(args.organizationId, args.sessionId) : null;
+      return answeredDetail && persistRevision(answeredDetail, canonicalBrief, args.userId);
     },
 
     async replaceBrief(args) {
+      if (database === defaultDb) {
+        return defaultDb.transaction((tx) => createDbProductIntakeSessionStore(tx).replaceBrief(args));
+      }
+      await lock(args.organizationId, args.sessionId);
       const detail = await getDetail(args.organizationId, args.sessionId);
       if (!detail) return null;
       if (detail.session.status === "abandoned" || detail.session.status === "draft_created") {
         throw new ProductIntakeSessionError(409, "Only an unfinished Product Intake session can be corrected.", "SESSION_NOT_CORRECTABLE");
       }
 
-      const now = new Date();
-      const nextQuestions = generateProductIntakeQuestions(args.brief);
-      const priorAnswers = detail.answers.map((answer) => ({ questionKey: answer.questionKey, answer: answer.answer }));
-      const correctedStateContract = buildCorrectedStateContract(args.brief, args.sourceText, detail.session.confidence?.correctedStateContract);
-      await database.delete(productIntakeAnswers)
-        .where(and(eq(productIntakeAnswers.organizationId, args.organizationId), eq(productIntakeAnswers.sessionId, args.sessionId)));
-      await database.delete(productIntakeQuestions)
-        .where(and(eq(productIntakeQuestions.organizationId, args.organizationId), eq(productIntakeQuestions.sessionId, args.sessionId)));
-
-      const [updated] = await database.update(productIntakeSessions)
-        .set({
-          aiBriefJson: args.brief as any,
-          sourceText: args.sourceText,
-          sourceFingerprint: createHash("sha256").update(args.sourceText).digest("hex"),
-          missingDecisionsJson: args.brief.missingDecisions as any,
-          status: resolveProductIntakeSessionStatus(args.brief, nextQuestions),
-          confidenceJson: { originalConfidence: detail.session.confidence?.overallConfidence ?? detail.brief.overallConfidence, currentConfidence: args.brief.overallConfidence, overallConfidence: args.brief.overallConfidence, correctedStateContract, revision: typeof detail.session.confidence?.revision === "number" ? detail.session.confidence.revision + 1 : 1 },
-          updatedByUserId: args.userId,
-          updatedAt: now,
-        })
-        .where(and(eq(productIntakeSessions.id, args.sessionId), eq(productIntakeSessions.organizationId, args.organizationId)))
-        .returning();
-      if (!updated) return null;
+      // Keep the original source and answered questions, including author
+      // and timestamp. Only regenerate questions that have no saved answer.
+      const retained = new Set(detail.answers.map((answer) => answer.questionKey));
+      const unanswered = detail.questions.filter((question) => !retained.has(question.questionKey)).map((question) => question.id);
+      if (unanswered.length) await database.delete(productIntakeQuestions).where(and(
+        eq(productIntakeQuestions.organizationId, args.organizationId), eq(productIntakeQuestions.sessionId, args.sessionId),
+        inArray(productIntakeQuestions.id, unanswered),
+      ));
+      const brief = applyProductIntakeAnswersToBrief({ ...args.brief, corrections: detail.brief.corrections }, detail.answers);
+      const nextQuestions = generateProductIntakeQuestions(brief).filter((question) => !retained.has(question.questionKey));
 
       if (nextQuestions.length) {
         await database.insert(productIntakeQuestions).values(nextQuestions.map((question) => ({
@@ -1458,25 +1631,7 @@ export function createDbProductIntakeSessionStore(database: any = defaultDb): Pr
 
       const refreshed = await getDetail(args.organizationId, args.sessionId);
       if (!refreshed) return null;
-      const retained = resolveProductIntakeAnswersForPersistence({ questions: refreshed.questions, answers: priorAnswers });
-      for (const { question, answer } of retained) {
-        await database.insert(productIntakeAnswers).values({
-          organizationId: args.organizationId,
-          sessionId: args.sessionId,
-          questionId: question.id,
-          questionKey: question.questionKey,
-          answerJson: answer as any,
-          answeredByUserId: args.userId,
-          answeredAt: now,
-        });
-      }
-      const corrected = await getDetail(args.organizationId, args.sessionId);
-      if (!corrected) return null;
-      const [finalSession] = await database.update(productIntakeSessions)
-        .set({ status: corrected.readiness.status, confidenceJson: { ...recalculateProductIntakeConfidence(corrected), correctedStateContract, revision: typeof detail.session.confidence?.revision === "number" ? detail.session.confidence.revision + 1 : 1 }, updatedByUserId: args.userId, updatedAt: new Date() })
-        .where(and(eq(productIntakeSessions.id, args.sessionId), eq(productIntakeSessions.organizationId, args.organizationId)))
-        .returning();
-      return finalSession ? await getDetail(args.organizationId, args.sessionId) : null;
+      return persistRevision(refreshed, brief, args.userId);
     },
 
     async abandonSession(args) {

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { catalogMigrationLabAnalyzerRequestSchema, catalogMigrationLabAnalyzerResultSchema } from "./catalogMigrationLabSchemas";
+import { pricingImpactSchema } from "./optionTreeV2";
 
 export const productIntakeSourceTypeValues = ["uploaded_json", "pasted_json", "text_description"] as const;
 export const productIntakeWorkflowStateValues = ["SOURCE_UPLOADED", "AI_ANALYZED", "REVIEW_READY"] as const;
@@ -78,6 +79,7 @@ export const productIntakeOptionChoiceSchema = z.object({
     amount: z.number().nonnegative().nullable().optional(),
     label: z.string().nullable().optional(),
   }).optional(),
+  pricingImpact: z.array(pricingImpactSchema).max(12).optional(),
   weightOz: z.number().nonnegative().nullable().optional(),
   workflowTags: z.array(z.string().min(1)).optional(),
   requiresProof: z.boolean().nullable().optional(),
@@ -209,6 +211,32 @@ const productIntakeAiRepairActionInputSchema = z.union([
   })),
 ]);
 
+const intakeReference = z.string().trim().min(1).max(160);
+const sellingCents = z.number().int().positive().max(2147483647);
+export const productIntakeCorrectionsSchema = z.object({
+  name: z.string().trim().min(1).max(255).optional(),
+  category: z.string().trim().min(1).max(100).optional(),
+  productTypeId: intakeReference.nullable().optional(),
+  description: z.string().trim().min(1).max(10000).optional(),
+  primaryMaterialId: intakeReference.nullable().optional(),
+  sizeBehavior: z.enum(["fixed_size", "custom_size", "none"]).optional(),
+  quantityBehavior: z.enum(["per_piece", "quantity_tiers", "none"]).optional(),
+  workflowIntent: z.enum(["standard_production", "fulfillment_only", "service_fee"]).optional(),
+  requiresProductionJob: z.boolean().optional(),
+  requiresProofApproval: z.boolean().optional(),
+  requiresDesign: z.boolean().optional(),
+  pricingModel: z.enum(["square_foot", "flat", "quantity_tiers", "matrix_or_tiered", "formula", "manual_quote"]).optional(),
+  pricingFormulaId: intakeReference.nullable().optional(),
+  perSqftCents: sellingCents.nullable().optional(),
+  perPieceCents: sellingCents.nullable().optional(),
+  minimumChargeCents: sellingCents.nullable().optional(),
+  optionGroups: z.array(productIntakeOptionSchema.pick({
+    label: true, normalizedGroup: true, required: true, selectionMode: true,
+    defaultChoice: true, choices: true, reuseTemplateId: true,
+    pricingRequired: true, affectsWeight: true, affectsRouting: true, affectsProof: true,
+  }).partial({ required: true }).strict()).max(30).optional(),
+}).strict();
+
 export const productIntakeBriefSchema = z.object({
   workflowState: z.enum(productIntakeWorkflowStateValues),
   source: z.enum(productIntakeBriefSourceValues),
@@ -223,6 +251,9 @@ export const productIntakeBriefSchema = z.object({
     category: productIntakeConclusionSchema,
     productType: productIntakeConclusionSchema,
   }),
+  // Persist confirmed configuration as part of the canonical brief, separate
+  // from inference and source evidence. Older intake briefs have no corrections.
+  corrections: productIntakeCorrectionsSchema.optional(),
   materialAnalysis: z.object({
     detectedMaterialReferences: z.array(z.string()),
     likelyMaterialMatches: z.array(productIntakeMaterialMatchSchema),
@@ -477,6 +508,7 @@ export const productIntakeAnswerPatchItemSchema = z.object({
 
 export const productIntakeAnswersPatchRequestSchema = z.object({
   answers: z.array(productIntakeAnswerPatchItemSchema).default([]),
+  corrections: productIntakeCorrectionsSchema.optional(),
 });
 
 export const productIntakeSessionListQuerySchema = z.object({
@@ -584,14 +616,15 @@ export const productIntakeAiRunSchema = z.object({
   sourceResult: z.enum(productIntakeAiRunSourceResultValues),
 });
 
-export const productIntakeWizardAnalyzeRequestSchema = z.object({
+export const productIntakeWizardAnalyzeRequestFields = z.object({
   sourceType: z.enum(productIntakeSourceTypeValues),
   fileName: z.string().trim().max(255).optional(),
   jsonText: z.string().optional(),
   sourceJson: z.unknown().optional(),
   description: z.string().trim().max(20000).optional(),
   analyzerRequest: catalogMigrationLabAnalyzerRequestSchema.optional(),
-}).superRefine((value, ctx) => {
+});
+export const productIntakeWizardAnalyzeRequestSchema = productIntakeWizardAnalyzeRequestFields.superRefine((value, ctx) => {
   if (value.sourceType === "text_description") {
     if (!value.description || value.description.trim().length === 0) {
       ctx.addIssue({
@@ -668,6 +701,23 @@ export type ProductIntakeAiDiagnostic = z.infer<typeof productIntakeAiDiagnostic
 export type ProductIntakeAiReadiness = z.infer<typeof productIntakeAiReadinessSchema>;
 export type ProductIntakeAiRun = z.infer<typeof productIntakeAiRunSchema>;
 export type ProductIntakeAnswerPatchItem = z.infer<typeof productIntakeAnswerPatchItemSchema>;
+export type ProductIntakeCorrections = z.infer<typeof productIntakeCorrectionsSchema>;
+
+export function productIntakeQuestionKey(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "question";
+}
+
+export function isProductIntakeOptionQuestion(questionKey: string, normalizedGroup: string): boolean {
+  const key = productIntakeQuestionKey(normalizedGroup);
+  return questionKey === `confirm-option-required-${key}` ||
+    ["required", "selection-mode", "choices", "pricing-model", "pricing-values", "default-choice", "weight", "routing", "proof"]
+      .some((suffix) => questionKey === `custom-option-${key}-${suffix}`);
+}
+
+export function isRetiredProductIntakeQuestion(question: Pick<ProductIntakeQuestion, "questionKey" | "questionType">): boolean {
+  return question.questionKey === "confirm-routing-proof-prepress" || question.questionKey.endsWith("-weight") ||
+    (question.questionKey === "select-material" && question.questionType === "text");
+}
 export type ProductIntakeAnswersPatchRequest = z.infer<typeof productIntakeAnswersPatchRequestSchema>;
 export type ProductIntakeSessionStatus = z.infer<typeof productIntakeSessionSchema>["status"];
 export type ProductIntakeQuestionType = z.infer<typeof productIntakeQuestionSchema>["questionType"];

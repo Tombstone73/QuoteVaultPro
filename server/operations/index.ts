@@ -304,8 +304,9 @@ export class StaffOperationRegistry {
     });
   }
 
-  async discoverPage(actor: StaffOperationActor, options: { query?: string; ids?: readonly string[]; offset?: number; limit?: number; compact?: boolean }) {
-    const visible = await this.authorizedCatalog(actor, options.ids, options.query);
+  async discoverPage(actor: StaffOperationActor, options: { query?: string; ids?: readonly string[]; offset?: number; limit?: number; compact?: boolean; kind?: Operation["kind"] }) {
+    const authorized = await this.authorizedCatalog(actor, options.ids, options.query);
+    const visible = options.kind ? authorized.filter((entry) => entry.kind === options.kind) : authorized;
     const offset = options.offset ?? 0;
     const page = visible.slice(offset, options.limit === undefined ? undefined : offset + options.limit);
     return { total: visible.length, page: page.map(entry => {
