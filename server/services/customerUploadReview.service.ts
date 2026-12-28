@@ -77,7 +77,6 @@ export async function reviewCustomerUpload(input: ReviewCustomerUploadInput, tra
         .where(and(
           eq(orderAttachments.id, input.attachmentId),
           eq(orderAttachments.orderId, input.entityId),
-          isNull(orderAttachments.orderLineItemId),
         ))
         .limit(1);
 
@@ -117,7 +116,7 @@ export async function reviewCustomerUpload(input: ReviewCustomerUploadInput, tra
         .update(orderAttachments)
         .set(commonPatch)
         .where(and(eq(orderAttachments.id, input.attachmentId), eq(orderAttachments.orderId, input.entityId),
-          eq(orderAttachments.customerUploadReviewStatus, 'pending_review'), eq(orderAttachments.portalFileCategory, 'customer_upload'), isNull(orderAttachments.orderLineItemId)))
+          eq(orderAttachments.customerUploadReviewStatus, 'pending_review'), eq(orderAttachments.portalFileCategory, 'customer_upload')))
         .returning();
 
     if (!updated) throw new CustomerUploadReviewError(409, 'Customer upload changed before the review was saved.');

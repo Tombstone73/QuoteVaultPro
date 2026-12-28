@@ -355,6 +355,7 @@ databaseTest('canonical two-line checkout persists exactly one Order, linked Inv
     reviewToken: submittedToken, submissionKey: submittedKey,
   }));
   expect(placed.status).toBe('placed');
+  if (placed.status !== 'placed' || !placed.orderId) throw new Error('Expected a persisted storefront Order');
   submittedOrderId = placed.orderId;
   const result = await pool.query(`select o.id, o.subtotal as order_subtotal, o.tax_amount, o.total, o.shipping_method,
       i.id as invoice_id, i.subtotal_cents, i.tax_cents, i.total_cents,
@@ -397,6 +398,15 @@ databaseTest('canonical two-line checkout persists exactly one Order, linked Inv
   expect(attachments.rows).toHaveLength(2);
   expect(attachments.rows.map(row => row.customer_upload_review_status)).toEqual(['pending_review', 'pending_review']);
   expect(new Set(attachments.rows.map(row => row.order_line_item_id)).size).toBe(2);
+  const { reviewCustomerUpload } = await import('../services/customerUploadReview.service');
+  const reviewInput = { organizationId, entityType: 'order', entityId: placed.orderId, attachmentId: attachments.rows[0].order_attachment_id,
+    actorUserId: userId, actorUserName: 'Synthetic reviewer', status: 'accepted' } as const;
+  await expect(reviewCustomerUpload({ ...reviewInput, organizationId: randomUUID() })).rejects.toMatchObject({ statusCode: 404 });
+  expect(await reviewCustomerUpload(reviewInput)).toMatchObject({ orderLineItemId: attachments.rows[0].order_line_item_id,
+    fileRecordId: attachments.rows[0].file_record_id, customerUploadReviewStatus: 'accepted', role: 'reference', isPrimary: false });
+  await expect(reviewCustomerUpload(reviewInput)).rejects.toMatchObject({ statusCode: 409 });
+  const [artworkReviewAudit] = await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, reviewInput.attachmentId));
+  expect(artworkReviewAudit).toMatchObject({ organizationId, actionType: 'customer_upload.reviewed', newValues: { reviewStatus: 'accepted', workflowStateChanged: false } });
   const intake = await pool.query(`select count(*)::int as n from portal_follow_up_items
     where organization_id = $1 and related_order_id = $2 and event_type = 'ORDER_SUBMITTED'`,
   [organizationId, submittedOrderId]);
