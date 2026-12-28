@@ -1,5 +1,6 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { fileToBase64 } from "@/lib/uploads/fileToBase64";
+import { PORTAL_ARTWORK_DEFAULT_MAX_BYTES, portalArtworkMimeType } from '@shared/portalArtworkUpload';
 
 type PortalEnvelope<T> = {
   success: boolean;
@@ -593,6 +594,61 @@ async function portalFetch<T>(path: string, init?: RequestInit): Promise<T> {
     throw new PortalApiError(payload.message || payload.error || "Portal request failed", response.status, payload.code, payload.referenceId);
   }
   return (payload.data ?? ([] as T)) as T;
+}
+
+export type PortalArtworkDestination = { kind: 'cart' | 'order'; id: string; orderLineId?: string | null };
+export type PortalArtworkUploadResult = { id: string; message?: string; status?: string; lineId?: string };
+type PortalArtworkProgress = { percent: number; saving: boolean };
+type PendingArtworkUpload = { uploadId: string; chunkSizeBytes: number; totalChunks: number; receivedChunks: number[] };
+
+function portalArtworkPath(destination: PortalArtworkDestination) {
+  return `/api/portal/artwork/${destination.kind}/${encodeURIComponent(destination.id)}/uploads`;
+}
+
+export async function uploadPortalArtwork(args: {
+  destination: PortalArtworkDestination; file: File; note?: string; uploadId?: string | null; signal?: AbortSignal;
+  onSession?: (uploadId: string) => void; onProgress?: (progress: PortalArtworkProgress) => void;
+}) {
+  const { file, destination, signal } = args;
+  const path = portalArtworkPath(destination);
+  if (!file.size) throw new Error('Choose a file to submit.');
+  if (file.size > PORTAL_ARTWORK_DEFAULT_MAX_BYTES) throw new Error('Artwork must be 500 MiB or smaller.');
+  if (!portalArtworkMimeType(file.name)) throw new Error('Choose a PDF, JPG, PNG, or TIFF file.');
+  let session: PendingArtworkUpload | undefined;
+  if (args.uploadId) {
+    try {
+      const current = await portalFetch<PendingArtworkUpload | { completed: PortalArtworkUploadResult }>(`${path}/${args.uploadId}`, { signal });
+      if ('completed' in current) return current.completed;
+      session = current;
+    } catch (error) {
+      // Expired or replaced staging can be restarted with the same selected original.
+      if (!(error instanceof PortalApiError) || error.status !== 404) throw error;
+    }
+  }
+  session ??= await portalFetch<PendingArtworkUpload>(path, { method: 'POST', signal, body: JSON.stringify({
+    fileName: file.name, mimeType: file.type, sizeBytes: file.size, note: args.note?.trim() || null, orderLineId: destination.orderLineId ?? null,
+  }) });
+  const { uploadId, chunkSizeBytes, totalChunks, receivedChunks } = session;
+  args.onSession?.(uploadId);
+  const received = new Set(receivedChunks);
+  const sizeOf = (index: number) => Math.min(chunkSizeBytes, file.size - index * chunkSizeBytes);
+  let uploaded = receivedChunks.reduce((bytes, index) => bytes + sizeOf(index), 0);
+  args.onProgress?.({ percent: Math.min(99, Math.floor(uploaded * 100 / file.size)), saving: false });
+  for (let index = 0; index < totalChunks; index++) {
+    if (received.has(index)) continue;
+    const start = index * chunkSizeBytes;
+    await portalFetch(`${path}/${uploadId}/chunks/${index}`, { method: 'PUT', signal,
+      headers: { 'Content-Type': 'application/octet-stream' }, body: file.slice(start, start + sizeOf(index)),
+    });
+    uploaded += sizeOf(index);
+    args.onProgress?.({ percent: Math.min(99, Math.floor(uploaded * 100 / file.size)), saving: false });
+  }
+  args.onProgress?.({ percent: 99, saving: true });
+  return portalFetch<PortalArtworkUploadResult>(`${path}/${uploadId}/complete`, { method: 'POST', signal });
+}
+
+export function cancelPortalArtwork(destination: PortalArtworkDestination, uploadId: string) {
+  return portalFetch(`${portalArtworkPath(destination)}/${uploadId}`, { method: 'DELETE' });
 }
 
 export function portalInvoicePdfUrl(invoiceId: string, download = false) {

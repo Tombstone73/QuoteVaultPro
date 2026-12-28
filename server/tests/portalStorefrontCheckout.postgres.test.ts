@@ -1,5 +1,9 @@
 import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { Readable } from 'node:stream';
 import express, { type Request, type RequestHandler } from 'express';
 import http from 'supertest';
 import { Pool } from 'pg';
@@ -9,6 +13,8 @@ import * as schema from '@shared/schema';
 import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
 import { createPbv2BannerProductTreeJson } from '@shared/pbv2/starterTree';
 import { COROPLAST_FLUTE_KEY, COROPLAST_PRINT_MODE_KEY, withBlankCoroplastPricing } from '@shared/blankCoroplast';
+import { PORTAL_ARTWORK_DEFAULT_MAX_BYTES } from '@shared/portalArtworkUpload';
+import { hashArtworkFile, writeSyntheticArtworkPdf, writeSyntheticArtworkTiff } from './helpers/portalArtworkFixtures';
 
 // Database evidence is opt-in. The guard rejects shared/production targets;
 // ordinary unit-test runs without TEST_DATABASE_URL skip this suite.
@@ -178,6 +184,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   try {
+    await pool.query(`delete from storage_placements p using file_records f where p.file_record_id = f.id and f.organization_id = $1`, [organizationId]);
     await pool.query('delete from organizations where id = $1', [organizationId]);
     await pool.query('delete from users where id = any($1::varchar[])', [createdUserIds]);
   }
@@ -607,6 +614,127 @@ databaseTest('printed storefront and native staff Orders share proof precedence 
       creditLimitConfiguredAt: originalCustomer.creditLimitConfiguredAt }).where(eq(schema.customers.id, customerId));
   }
 });
+
+databaseTest('production artwork resumes, links exactly once, and survives native checkout and Order review', async () => {
+  const artwork = await import('../services/portalArtworkUploads');
+  const sessions = await import('../services/chunkedUploads');
+  const portal = await import('../services/portal.service');
+  const { reviewCustomerUpload } = await import('../services/customerUploadReview.service');
+  const { createLineItemProofVersionFromExistingAttachment } = await import('../services/proofingService');
+  const buyer = await additionalAccess();
+  const otherBuyer = await additionalAccess();
+  const viewer = await additionalAccess('VIEWER');
+  const cache = await realpath('node_modules/.cache');
+  const root = await mkdtemp(path.join(cache, 'portal-artwork-'));
+  const storageRoot = process.env.FILE_STORAGE_ROOT;
+  const stagingRoot = process.env.FILE_UPLOAD_TEMP_ROOT;
+  process.env.FILE_STORAGE_ROOT = path.join(root, 'originals');
+  process.env.FILE_UPLOAD_TEMP_ROOT = path.join(root, 'staging');
+  const makeRequest = (identity: typeof buyer, kind: 'cart' | 'order', targetId: string,
+    body: Record<string, unknown> = {}, uploadId?: string) => Object.assign(identity(body), { params: { kind, targetId, uploadId } });
+
+  async function sendChunk(req: Request, chunkIndex: number, source: NodeJS.ReadableStream, size: number) {
+    return artwork.putPortalArtworkChunk(Object.assign(source, req, {
+      params: { ...req.params, chunkIndex: String(chunkIndex) }, is: () => 'application/octet-stream',
+      get: (name: string) => name === 'content-length' ? String(size) : undefined,
+    }) as unknown as Request);
+  }
+
+  async function transfer(req: Request, filePath: string, size: number, session: { chunkSizeBytes: number; totalChunks: number }, startAt = 0) {
+    for (let index = startAt; index < session.totalChunks; index++) {
+      const start = index * session.chunkSizeBytes;
+      const end = Math.min(size, start + session.chunkSizeBytes);
+      await sendChunk(req, index, createReadStream(filePath, { start, end: end - 1 }), end - start);
+    }
+  }
+
+  try {
+    await db.update(schema.products).set({ artworkPolicy: 'required', requiresProofApproval: true }).where(eq(schema.products.id, productId));
+    const cart = await checkout.addPortalStorefrontCartLine(buyer({ productId, treeVersionId: treeId, quantity: 1, widthIn: 24, heightIn: 18, selections: validSelections() }));
+    const lineId = cart.lines[0].id;
+    const pdfPath = path.join(root, 'original.pdf');
+    const tiffPath = path.join(root, 'original.tiff');
+    await writeSyntheticArtworkPdf(pdfPath, PORTAL_ARTWORK_DEFAULT_MAX_BYTES - 4096);
+    await writeSyntheticArtworkTiff(tiffPath, 8192, 8192);
+    const pdfBytes = (await stat(pdfPath)).size;
+    const tiffBytes = (await stat(tiffPath)).size;
+    expect(pdfBytes).toBeGreaterThan(500_000_000);
+    expect(tiffBytes).toBeGreaterThan(64_000_000);
+    const pdf = { fileName: 'original.pdf', mimeType: 'application/pdf', sizeBytes: pdfBytes };
+    await expect(artwork.startPortalArtworkUpload(makeRequest(viewer, 'cart', lineId, pdf))).rejects.toMatchObject({ statusCode: 403 });
+    await expect(artwork.startPortalArtworkUpload(makeRequest(otherBuyer, 'cart', lineId, pdf))).rejects.toMatchObject({ statusCode: 404 });
+    await expect(artwork.startPortalArtworkUpload(makeRequest(buyer, 'cart', lineId, { ...pdf, sizeBytes: PORTAL_ARTWORK_DEFAULT_MAX_BYTES + 1 })))
+      .rejects.toMatchObject({ statusCode: 413 });
+    const upload = await artwork.startPortalArtworkUpload(makeRequest(buyer, 'cart', lineId, pdf));
+    const scoped = makeRequest(buyer, 'cart', lineId, {}, upload.uploadId);
+    await expect(sessions.loadOwnedUpload(upload.uploadId, organizationId, portal.getPortalScope(scoped).userId)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(artwork.getPortalArtworkUpload(makeRequest(buyer, 'cart', randomUUID(), {}, upload.uploadId))).rejects.toMatchObject({ statusCode: 404 });
+    const crossOrg = makeRequest(buyer, 'cart', lineId, {}, upload.uploadId);
+    crossOrg.organizationId = randomUUID();
+    await expect(artwork.getPortalArtworkUpload(crossOrg)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(sendChunk(scoped, 0, Readable.from([Buffer.from('interrupted')]), upload.chunkSizeBytes)).rejects.toMatchObject({ statusCode: 400 });
+    expect(await artwork.getPortalArtworkUpload(scoped)).toMatchObject({ receivedChunks: [] });
+    for (let retry = 0; retry < 2; retry++) await sendChunk(scoped, 0, createReadStream(pdfPath, { end: upload.chunkSizeBytes - 1 }), upload.chunkSizeBytes);
+    expect(await artwork.getPortalArtworkUpload(scoped)).toMatchObject({ receivedChunks: [0] });
+    await expect(artwork.finishPortalArtworkUpload(scoped)).rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining('incomplete') });
+    await expect(checkout.reviewPortalStorefrontCart(buyer())).rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining('requires artwork') });
+    await transfer(scoped, pdfPath, pdfBytes, upload, 1);
+    const staged = await artwork.finishPortalArtworkUpload(scoped);
+    expect(staged).toMatchObject({ id: upload.uploadId, lineId, fileName: 'original.pdf' });
+    expect(await artwork.finishPortalArtworkUpload(scoped)).toEqual(staged);
+    expect((await checkout.getPortalStorefrontCart(buyer())).files).toHaveLength(1);
+
+    const review = await checkout.reviewPortalStorefrontCart(buyer());
+    const placed = await checkout.submitPortalStorefrontCart(buyer({ reviewToken: review.reviewToken, submissionKey: randomUUID() }));
+    if (placed.status !== 'placed' || !placed.orderId) throw new Error('Expected one native Order');
+    const orderId = placed.orderId;
+    const [line] = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId, orderId));
+    expect(line.requiresProofApproval).toBe(true);
+    const [pdfAttachment] = await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.orderId, orderId));
+    expect(pdfAttachment).toMatchObject({ orderLineItemId: line.id, sizeBytes: pdfBytes, originalFilename: 'original.pdf', customerUploadReviewStatus: 'pending_review' });
+    const pdfDownload = await portal.getPortalOrderFileDownload(buyer(), orderId, pdfAttachment.id);
+    expect(pdfDownload).toMatchObject({ handle: { kind: 'local_path' }, sizeBytes: pdfBytes });
+    expect(await hashArtworkFile(pdfDownload!.handle!.value)).toBe(await hashArtworkFile(pdfPath));
+    await expect(portal.getPortalOrderFileDownload(crossOrg, orderId, pdfAttachment.id)).rejects.toMatchObject({ statusCode: 403 });
+
+    const tiff = { fileName: 'original.tiff', sizeBytes: tiffBytes, note: 'Second original' };
+    await expect(artwork.startPortalArtworkUpload(makeRequest(buyer, 'order', orderId, { ...tiff, orderLineId: randomUUID() })))
+      .rejects.toMatchObject({ statusCode: 404 });
+    await setOrdering('organization', false);
+    try {
+      const orderUpload = await artwork.startPortalArtworkUpload(makeRequest(buyer, 'order', orderId, { ...tiff, orderLineId: line.id }));
+      const orderReq = makeRequest(buyer, 'order', orderId, {}, orderUpload.uploadId);
+      await transfer(orderReq, tiffPath, tiffBytes, orderUpload);
+      const posted = await artwork.finishPortalArtworkUpload(orderReq);
+      expect(posted).toMatchObject({ id: orderUpload.uploadId, entityId: orderId });
+      expect(await artwork.finishPortalArtworkUpload(orderReq)).toEqual(posted);
+      const [tiffAttachment] = await db.select().from(schema.orderAttachments).where(eq(schema.orderAttachments.id, orderUpload.uploadId));
+      expect(tiffAttachment).toMatchObject({ orderLineItemId: line.id, originalFilename: 'original.tiff', mimeType: 'image/tiff', sizeBytes: tiffBytes });
+      const tiffDownload = await portal.getPortalOrderFileDownload(buyer(), orderId, tiffAttachment.id);
+      expect(await hashArtworkFile(tiffDownload!.handle!.value)).toBe(await hashArtworkFile(tiffPath));
+      expect(await reviewCustomerUpload({ organizationId, entityType: 'order', entityId: orderId, attachmentId: pdfAttachment.id,
+        status: 'accepted', actorUserId: userId, actorUserName: 'Synthetic staff' })).toMatchObject({ customerUploadReviewStatus: 'accepted' });
+      const proof = await db.transaction(tx => createLineItemProofVersionFromExistingAttachment(tx, {
+        organizationId, lineItemId: line.id, attachmentId: pdfAttachment.id, createdByUserId: userId,
+      }));
+      expect(proof).toMatchObject({ status: 'draft', lineItemId: line.id });
+      const canceled = await artwork.startPortalArtworkUpload(makeRequest(buyer, 'order', orderId, { ...tiff, orderLineId: line.id }));
+      const canceledReq = makeRequest(buyer, 'order', orderId, {}, canceled.uploadId);
+      await artwork.cancelPortalArtworkUpload(canceledReq);
+      await expect(artwork.finishPortalArtworkUpload(canceledReq)).rejects.toMatchObject({ statusCode: 404 });
+      const abandoned = await artwork.startPortalArtworkUpload(makeRequest(buyer, 'order', orderId, tiff));
+      const meta = await sessions.loadUploadSessionMeta(abandoned.uploadId);
+      await sessions.saveUploadSessionMeta(abandoned.uploadId, { ...meta, expiresAt: new Date(0).toISOString() });
+      expect(await sessions.cleanupExpiredUploadSessions({ portalOnly: true, limit: 1 })).toMatchObject({ deleted: 1, errors: 0 });
+      await expect(sessions.loadUploadSessionMeta(abandoned.uploadId)).rejects.toThrow();
+    } finally { await setOrdering('organization', true); }
+  } finally {
+    await db.update(schema.products).set({ artworkPolicy: 'not_required', requiresProofApproval: false }).where(eq(schema.products.id, productId));
+    if (storageRoot === undefined) delete process.env.FILE_STORAGE_ROOT; else process.env.FILE_STORAGE_ROOT = storageRoot;
+    if (stagingRoot === undefined) delete process.env.FILE_UPLOAD_TEMP_ROOT; else process.env.FILE_UPLOAD_TEMP_ROOT = stagingRoot;
+    if (path.dirname(root) === cache && path.basename(root).startsWith('portal-artwork-')) await rm(root, { recursive: true, force: true });
+  }
+}, 240_000);
 
 databaseTest('simultaneous same-key submissions commit one Order and Invoice', async () => {
   const buyer = await additionalAccess();

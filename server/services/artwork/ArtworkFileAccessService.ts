@@ -22,11 +22,11 @@ export type ArtworkAccessResult = {
  * Canonical authenticated read path for physical artwork files.  Callers supply
  * only a file-record identity; provider/object paths stay inside this layer.
  */
-export async function readArtworkFileForOrganization(args: {
+async function resolveArtworkObjectForOrganization(args: {
   organizationId: string;
   fileRecordId: string;
   variant: ArtworkAccessVariant;
-}): Promise<ArtworkAccessResult | null> {
+}) {
   const fileRecord = await fileRecordRepository.getByIdForOrganization(args.organizationId, args.fileRecordId);
   if (!fileRecord) return null;
 
@@ -51,6 +51,25 @@ export async function readArtworkFileForOrganization(args: {
 
   const adapter = storageRegistry.getAdapter(providerConfig.providerType);
   const object = { providerConfig, objectKey: source.objectKey, localPathRef: "localPathRef" in source ? source.localPathRef : null };
+  return { adapter, object, mimeType: source.mimeType || fileRecord.mimeType || 'application/octet-stream',
+    filename: fileRecord.originalFilename || 'artwork', sizeBytes: fileRecord.sizeBytes };
+}
+
+export async function resolveArtworkDownloadForOrganization(organizationId: string, fileRecordId: string) {
+  const resolved = await resolveArtworkObjectForOrganization({ organizationId, fileRecordId, variant: 'original' });
+  if (!resolved) return null;
+  const { adapter, object, mimeType, filename, sizeBytes } = resolved;
+  return { handle: await adapter.getDownloadHandle(object), mimeType, filename, sizeBytes };
+}
+
+export async function readArtworkFileForOrganization(args: {
+  organizationId: string;
+  fileRecordId: string;
+  variant: ArtworkAccessVariant;
+}): Promise<ArtworkAccessResult | null> {
+  const resolved = await resolveArtworkObjectForOrganization(args);
+  if (!resolved) return null;
+  const { adapter, object, mimeType, filename } = resolved;
   let buffer: Buffer;
   try {
     buffer = await adapter.readObject(object);
@@ -65,9 +84,5 @@ export async function readArtworkFileForOrganization(args: {
     throw new ArtworkOriginalAccessError("ARTWORK_STORAGE_UNAVAILABLE", 503);
   }
 
-  return {
-    buffer,
-    mimeType: source.mimeType || fileRecord.mimeType || "application/octet-stream",
-    filename: fileRecord.originalFilename || "artwork",
-  };
+  return { buffer, mimeType, filename };
 }

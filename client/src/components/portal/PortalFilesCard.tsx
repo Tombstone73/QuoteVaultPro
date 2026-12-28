@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { usePortalDownload } from "@/hooks/usePortalDownload";
 import { portalFileDownloadUrl, type PortalFileDto } from "@/hooks/usePortal";
+import { apiUrl } from '@/lib/apiConfig';
 
 function formatDate(value: string | null) {
   if (!value) return "Date unavailable";
@@ -81,7 +82,13 @@ export default function PortalFilesCard({
                       <p className="mt-1 text-sm text-muted-foreground">Staff review note: {file.customerUploadReviewNote}</p>
                     ) : null}
                   </div>
-                  {file.downloadAvailable ? (
+                  {file.downloadAvailable && entity === 'orders' && (file.fileSize ?? 0) > 1024 * 1024 ? (
+                    <Button asChild variant="outline" className="w-full md:w-auto">
+                      <a href={apiUrl(portalFileDownloadUrl(entity, entityId, file.id))} target="_blank" rel="noopener" aria-label={`Download ${file.displayName}`}>
+                        <Download className="mr-2 h-4 w-4" />Download
+                      </a>
+                    </Button>
+                  ) : file.downloadAvailable ? (
                     <Button type="button" variant="outline" className="w-full md:w-auto" disabled={downloading} onClick={() => void download(portalFileDownloadUrl(entity, entityId, file.id), file.displayName)} aria-label={`Download ${file.displayName}`}>
                       <Download className="mr-2 h-4 w-4" />
                       Download

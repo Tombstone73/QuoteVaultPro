@@ -1,4 +1,3 @@
-import fs from "fs/promises";
 import type { StorageProviderConfig } from "@shared/schema";
 import { normalizeSupabaseStorageProviderConfig } from "@shared/storageSettings";
 import {
@@ -195,11 +194,10 @@ export class SupabaseStorageAdapter implements StorageProviderAdapter {
   }): Promise<StoredObjectDescriptor> {
     const normalized = normalizeSupabaseStorageProviderConfig(input.providerConfig.configJson);
     const absolutePath = resolveLocalStoragePath(input.sourceRelativePath);
-    const buffer = await fs.readFile(absolutePath);
     const service = new SupabaseStorageService(normalized.bucketName.trim());
     const storedFilename = input.storedFilename ?? generateStoredFilename(input.originalFilename);
     const relativePath = buildRelativePath(input.resource, storedFilename, normalized.pathPrefix);
-    const uploaded = await service.uploadFile(relativePath, buffer, input.mimeType || "application/octet-stream");
+    const uploaded = await service.uploadStagedFile(relativePath, absolutePath, input.mimeType || "application/octet-stream", input.sizeBytes);
 
     return {
       providerType: this.providerType,
@@ -207,7 +205,7 @@ export class SupabaseStorageAdapter implements StorageProviderAdapter {
       bucket: normalized.bucketName.trim(),
       objectKey: normalizeObjectKeyForDb(uploaded.path),
       localPathRef: null,
-      checksum: input.checksum ?? computeChecksum(buffer),
+      checksum: input.checksum ?? null,
       sizeBytes: input.sizeBytes,
       mimeType: input.mimeType,
       originalFilename: input.originalFilename,

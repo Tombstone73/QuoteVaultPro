@@ -4,7 +4,7 @@ import { Loader2, ShoppingCart } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { fileToBase64 } from '@/lib/uploads/fileToBase64';
+import PortalArtworkUpload from '@/components/portal/PortalArtworkUpload';
 import {
   PortalApiError, portalCartRequest, usePortalCart, usePortalSession,
   type PortalCartDto, type PortalCartReviewDto, type PortalCartSubmitDto,
@@ -20,7 +20,9 @@ export default function PortalCartPage() {
   const sessionQuery = usePortalSession();
   const [review, setReview] = useState<PortalCartReviewDto | null>(null);
   const [placed, setPlaced] = useState<Extract<PortalCartSubmitDto, { status: 'placed' }> | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [cartBusy, setBusy] = useState(false);
+  const [artworkBusy, setArtworkBusy] = useState(false);
+  const busy = cartBusy || artworkBusy;
   const [error, setError] = useState<string | null>(null);
   const submissionKey = useRef<string | null>(null);
   const cart = cartQuery.data;
@@ -47,15 +49,6 @@ export default function PortalCartPage() {
       refreshOrderingAccess(cause);
       setError(cause instanceof Error ? cause.message : 'Could not update the cart. Please retry.');
     } finally { setBusy(false); }
-  }
-
-  async function upload(lineId: string, file: File) {
-    await run(async () => {
-      if (file.size <= 0 || file.size > 1024 * 1024) throw new Error('Artwork must be 1 MB or smaller.');
-      await portalCartRequest(`/items/${encodeURIComponent(lineId)}/files`, 'POST', {
-        fileName: file.name, mimeType: file.type, dataBase64: await fileToBase64(file), note: null,
-      });
-    });
   }
 
   async function requestReview() {
@@ -141,9 +134,13 @@ export default function PortalCartPage() {
                 <span className="truncate">{file.fileName} · Pending staff review</span>
                 <Button size="sm" variant="ghost" disabled={busy || !canOrder} onClick={() => void run(() => portalCartRequest<PortalCartDto>(`/files/${encodeURIComponent(file.id)}`, 'DELETE'))}>Remove</Button>
               </div>)}
-              <label className="block cursor-pointer text-sm text-primary">Upload artwork now (PDF, JPG, PNG, TIFF; 1 MB max)
-                <input type="file" accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff" className="mt-2 block w-full text-xs" disabled={busy || !canOrder} onChange={event => { const file = event.target.files?.[0]; if (file) void upload(line.id, file); event.currentTarget.value = ''; }} />
-              </label>
+              <p className="mb-2 text-xs text-muted-foreground">PDF, JPG, PNG, or TIFF. Up to 500 MiB, subject to the shop’s storage limit.</p>
+              <PortalArtworkUpload destination={{ kind: 'cart', id: line.id }} disabled={busy || !canOrder} onActivity={setArtworkBusy}
+                onComplete={async () => {
+                  setReview(null);
+                  submissionKey.current = null;
+                  await queryClient.invalidateQueries({ queryKey: ['/api/portal/cart'] });
+                }} />
               <p className="mt-1 text-xs text-muted-foreground">You may send artwork later unless this Product requires it.</p>
             </div>
           </CardContent></Card>)}</div>

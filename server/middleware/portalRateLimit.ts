@@ -15,3 +15,6 @@ const options = { standardHeaders: true, legacyHeaders: false,
 export const portalMutationLimiter = rateLimit({ ...options, windowMs: 60_000, max: 120 });
 export const portalPricingLimiter = rateLimit({ ...options, windowMs: 60_000, max: 60 });
 export const portalPaymentLimiter = rateLimit({ ...options, windowMs: 60_000, max: 30 });
+// 500 MiB takes 125 requests at 4 MiB per chunk. Keep byte traffic separate
+// from the ordinary portal mutation budget so fast transfers can complete.
+export const portalArtworkChunkLimiter = rateLimit({ ...options, windowMs: 60_000, max: 320 });

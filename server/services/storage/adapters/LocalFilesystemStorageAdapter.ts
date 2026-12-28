@@ -186,10 +186,14 @@ export class LocalFilesystemStorageAdapter implements StorageProviderAdapter {
     const normalized = normalizeLocalFilesystemStorageProviderConfig(input.providerConfig.configJson);
     const subfolderPrefix = validateSubfolderPrefix(normalized.subfolderPrefix);
     const sourceAbsolutePath = resolveLocalStoragePath(input.sourceRelativePath);
-    const buffer = await fs.readFile(sourceAbsolutePath);
+    if ((await fs.stat(sourceAbsolutePath)).size !== input.sizeBytes) throw new Error('Staged artwork size changed before storage.');
     const storedFilename = input.storedFilename ?? generateStoredFilename(input.originalFilename);
     const relativePath = buildRelativePath(input.resource, storedFilename, subfolderPrefix);
-    await saveFile(relativePath, buffer);
+    const destination = resolveLocalStoragePath(relativePath);
+    if (sourceAbsolutePath !== destination) {
+      await ensureDirectory(path.dirname(destination));
+      await fs.copyFile(sourceAbsolutePath, destination);
+    }
 
     return {
       providerType: this.providerType,
@@ -197,7 +201,7 @@ export class LocalFilesystemStorageAdapter implements StorageProviderAdapter {
       bucket: null,
       objectKey: null,
       localPathRef: relativePath,
-      checksum: input.checksum ?? computeChecksum(buffer),
+      checksum: input.checksum ?? null,
       sizeBytes: input.sizeBytes,
       mimeType: input.mimeType,
       originalFilename: input.originalFilename,

@@ -26,6 +26,7 @@ import { recordPortalFollowUpItem } from './portalFollowUps';
 import { storageApplicationService } from './storage/StorageApplicationService';
 import { isCurrentCartReview } from './portalStorefrontCheckout.policy';
 import { activePortalAccessRequired, scopedStorefrontAccessId, storefrontOrderingBlockedReason } from './portalStorefrontOrdering';
+import type { StagedPortalArtwork } from './portalArtworkSource';
 
 const lineInput = z.object({
   productId: z.string().uuid(),
@@ -176,23 +177,25 @@ export async function removePortalStorefrontCartLine(req: Request, lineId: strin
   });
 }
 
-export async function uploadPortalStorefrontCartFile(req: Request, lineId: string) {
+export async function resolvePortalCartArtworkTarget(req: Request, lineId: string) {
   const scope = scopedAccess(req);
   await requireOrdering(req, scope);
   const cart = await findOpenCart(db, scope);
   if (!cart || !cart.lines.some(line => line.id === lineId)) throw new PortalAccessError(404, 'Cart item not found.');
-  const submission = parsePortalFileSubmissionPayload(req.body);
-  const existing = await db.select({ id: portalStorefrontCartFiles.id }).from(portalStorefrontCartFiles).where(and(
-    eq(portalStorefrontCartFiles.organizationId, scope.organizationId), eq(portalStorefrontCartFiles.cartId, cart.id),
-    eq(portalStorefrontCartFiles.lineId, lineId), isNull(portalStorefrontCartFiles.removedAt),
-  ));
-  if (existing.length >= 10) throw new PortalAccessError(409, 'A cart item may have at most 10 staged files.');
+  return { scope, cart };
+}
+
+export async function uploadPortalStorefrontCartFile(req: Request, lineId: string, staged?: StagedPortalArtwork) {
+  const { scope, cart } = await resolvePortalCartArtworkTarget(req, lineId);
+  if (staged && staged.source.expectedParentId !== cart.id) throw new PortalAccessError(404, 'Cart item not found.');
+  const legacy = staged ? null : parsePortalFileSubmissionPayload(req.body);
+  const submission = legacy ? { ...legacy, source: { kind: 'buffer' as const, buffer: legacy.buffer, originalFilename: legacy.fileName, mimeType: legacy.mimeType } } : staged!;
   // The customer resource is already supported by every storage adapter. The
   // durable cart link provides finer per-access and per-line authorization.
   const result = await storageApplicationService.finalizeUpload({
     organizationId: scope.organizationId, createdByUserId: scope.userId!,
     resource: { organizationId: scope.organizationId, resourceType: 'customer', resourceId: scope.customerId },
-    source: { kind: 'buffer', buffer: submission.buffer, originalFilename: submission.fileName, mimeType: submission.mimeType },
+    source: submission.source,
     persistLink: async (tx, stored) => {
       await requireOrdering(req, scope, tx);
       // An upload can outlive a cart mutation. Recheck ownership before linking.
@@ -201,7 +204,13 @@ export async function uploadPortalStorefrontCartFile(req: Request, lineId: strin
         eq(portalStorefrontCarts.accessId, scope.accessId), eq(portalStorefrontCarts.status, 'open'),
       )).for('update').limit(1);
       if (!live?.lines.some((line: PortalStorefrontCartLine) => line.id === lineId)) throw new PortalAccessError(409, 'Cart item changed during upload. Retry from the current cart.');
+      const existing = await tx.select({ id: portalStorefrontCartFiles.id }).from(portalStorefrontCartFiles).where(and(
+        eq(portalStorefrontCartFiles.organizationId, scope.organizationId), eq(portalStorefrontCartFiles.cartId, live.id),
+        eq(portalStorefrontCartFiles.lineId, lineId), isNull(portalStorefrontCartFiles.removedAt),
+      ));
+      if (existing.length >= 10) throw new PortalAccessError(409, 'A cart item may have at most 10 staged files.');
       const [file] = await tx.insert(portalStorefrontCartFiles).values({
+        ...(staged ? { id: staged.uploadId } : {}),
         organizationId: scope.organizationId, cartId: cart.id, lineId, fileRecordId: stored.fileRecord.id,
         originalFilename: stored.storedObject.originalFilename, storedFilename: stored.storedObject.storedFilename,
         mimeType: stored.storedObject.mimeType, sizeBytes: stored.storedObject.sizeBytes,
