@@ -8,7 +8,7 @@ param(
   [string]$AgentToken,
   [string]$TravelerPrinter,
   [switch]$NonInteractive,
-  [switch]$ElevatedChild
+  [switch]$DesktopShortcut
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,15 +23,6 @@ if (-not $PSBoundParameters.ContainsKey('ApiBaseUrl')) {
   if (-not [string]::IsNullOrWhiteSpace($savedApiBaseUrl)) { $ApiBaseUrl = $savedApiBaseUrl }
 }
 
-trap {
-  if ($ElevatedChild) {
-    Write-Host ''
-    Write-Host ("Error: {0}" -f $_.Exception.Message) -ForegroundColor Red
-    Write-Host 'Setup did not complete. Review the error above before closing this Administrator setup window.' -ForegroundColor Red
-    [void](Read-Host 'Press Enter to close')
-  }
-  exit 1
-}
 
 function Get-WebView2RuntimeVersion {
   $keys = @(
@@ -107,27 +98,7 @@ function Test-IsAdministrator {
   return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Restart-ElevatedSetup {
-  if (Test-IsAdministrator) { return }
-  if ($NonInteractive) { throw 'Setup requires administrator approval to install or remove the Windows startup task.' }
 
-  $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath), '-ApiBaseUrl', ('"{0}"' -f $ApiBaseUrl), '-ElevatedChild')
-  if ($Uninstall) { $arguments += '-Uninstall' }
-  if ($RemoveConfiguration) { $arguments += '-RemoveConfiguration' }
-  if ($TravelerPrinter) { $arguments += @('-TravelerPrinter', ('"{0}"' -f $TravelerPrinter)) }
-
-  try {
-    $process = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $arguments -Wait -PassThru
-  } catch {
-    throw 'Administrator approval is required to install or remove the Windows startup task.'
-  }
-  exit $process.ExitCode
-}
-
-function Test-TaskInstalled {
-  $null = & schtasks.exe /Query /TN 'PrintersHero Traveler Print Agent' /FO LIST 2>&1
-  return $LASTEXITCODE -eq 0
-}
 
 function Test-AgentRunning {
   return $null -ne (Get-Process -Name 'PrintersHero.PrintAgent' -ErrorAction SilentlyContinue | Select-Object -First 1)
@@ -141,45 +112,30 @@ function Get-PackagedAgentVersion([string]$Path = $script:AgentPath) {
   return $version
 }
 
-function Get-ServerAgentVersion([string]$BaseUrl, [string]$Token) {
-  $heartbeat = Invoke-AgentApi $BaseUrl $Token '/api/local-bridge/heartbeat' @{ name = $env:COMPUTERNAME }
-  if (-not (Test-SuccessStatus $heartbeat)) { throw 'PrintersHero returned an unsuccessful diagnostic status.' }
-  $data = ($heartbeat.Body | ConvertFrom-Json -ErrorAction Stop).data
-  return [string]$data.agentVersion
-}
-
 function Invoke-AgentCheck {
-  $ok = $true
-  $webViewVersion = Get-WebView2RuntimeVersion
-  $ok = (Write-Check 'WebView2 Runtime' ($null -ne $webViewVersion) $webViewVersion) -and $ok
-  $ok = (Write-Check 'Agent executable' (Test-Path -LiteralPath $script:AgentPath -PathType Leaf) $script:AgentPath) -and $ok
-  $configuredPrinter = [Environment]::GetEnvironmentVariable('PRINTERSHERO_TRAVELER_PRINTER', 'User')
-  $printers = Get-InstalledTravelerPrinters
-  $printerFound = $configuredPrinter -and ($printers -contains $configuredPrinter)
-  $ok = (Write-Check 'Initial Traveler printer queue' $printerFound $(if ($configuredPrinter) { $configuredPrinter } else { 'not configured' })) -and $ok
-  $baseUrl = [Environment]::GetEnvironmentVariable('PRINTERSHERO_API_BASE_URL', 'User')
-  $token = [Environment]::GetEnvironmentVariable('PRINTERSHERO_AGENT_TOKEN', 'User')
-  $supabaseUrl = [Environment]::GetEnvironmentVariable('PRINTERSHERO_SUPABASE_URL', 'User')
-  $supabaseKey = [Environment]::GetEnvironmentVariable('PRINTERSHERO_SUPABASE_PUBLISHABLE_KEY', 'User')
-  $configurationPresent = -not [string]::IsNullOrWhiteSpace($baseUrl) -and -not [string]::IsNullOrWhiteSpace($token) -and -not [string]::IsNullOrWhiteSpace($supabaseUrl) -and -not [string]::IsNullOrWhiteSpace($supabaseKey)
-  $ok = (Write-Check 'PrintersHero realtime configuration' $configurationPresent $(if ($supabaseUrl) { $supabaseUrl } else { 'not configured' })) -and $ok
-  $taskInstalled = Test-TaskInstalled
-  $ok = (Write-Check 'Startup task installed' $taskInstalled) -and $ok
-  $running = Test-AgentRunning
-  $ok = (Write-Check 'Agent running' $running) -and $ok
-  if ($configurationPresent) {
-    try {
-      $null = Get-ServerAgentVersion $baseUrl $token
-      $ok = (Write-Check 'PrintersHero authenticated diagnostic successful' $true) -and $ok
-    } catch {
-      $ok = (Write-Check 'PrintersHero authenticated diagnostic successful' $false 'Could not authenticate or reach PrintersHero') -and $ok
-    }
-  } else {
-    $ok = (Write-Check 'PrintersHero authenticated diagnostic successful' $false 'configuration missing') -and $ok
-  }
-  return $ok
+  $installed = [Environment]::GetEnvironmentVariable('PRINTERSHERO_AGENT_PATH', 'User')
+  Write-Check 'WebView2 Runtime' ($null -ne (Get-WebView2RuntimeVersion)) | Out-Null
+  Write-Check 'Installed executable' ([bool]($installed -and (Test-Path -LiteralPath $installed -PathType Leaf))) | Out-Null
+  Write-Check 'Agent running' (Test-AgentRunning) | Out-Null
+  & $script:TaskScript -Action status
 }
 
+function Install-AgentFiles {
+  $root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PrintersHero\PrintAgent'
+  $version = Get-PackagedAgentVersion
+  $hash = (Get-FileHash -LiteralPath (Join-Path $script:PackageRoot 'PrintersHero.PrintAgent.dll')).Hash.Substring(0,16)
+  $release = Join-Path $root "$version-$hash"
+  $exe = Join-Path $release 'PrintersHero.PrintAgent.exe'
+  if ((Test-Path -LiteralPath (Join-Path $release '.installation-complete')) -and (Test-Path -LiteralPath $exe)) { return $exe }
+  New-Item -ItemType Directory -Path $release -Force | Out-Null
+  # A version directory is staged before any task or shortcut points at it.
+  # The previous binary can remain open without being replaced.
+  Get-ChildItem -LiteralPath $script:PackageRoot | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $release -Recurse -Force
+  }
+  New-Item -ItemType File -Path (Join-Path $release '.installation-complete') -Force | Out-Null
+  return $exe
+}
 function Select-TravelerPrinter([string]$RequestedPrinter) {
   $printers = Get-InstalledTravelerPrinters
   if ($printers.Count -eq 0) { throw 'No Windows printers were found. Install the required Windows printer driver, then run setup again.' }
@@ -204,10 +160,11 @@ function Remove-AgentConfiguration {
 
 if ($DefinitionOnly) { return }
 
-if (-not $Check) { Restart-ElevatedSetup }
+if (-not $Check -and (Test-IsAdministrator)) {
+  throw 'Run setup normally in the Windows account that prints. Close the Administrator window and reopen setup-agent.cmd from File Explorer.'
+}
 
 if ($Uninstall) {
-  & $script:TaskScript -Action stop
   & $script:TaskScript -Action uninstall
   $shouldRemove = $RemoveConfiguration
   if (-not $shouldRemove -and -not $NonInteractive) { $shouldRemove = (Read-Host 'Remove saved local PrintersHero configuration too? [Y/N]') -match '^[Yy]$' }
@@ -216,7 +173,7 @@ if ($Uninstall) {
   exit 0
 }
 
-if ($Check) { if (-not (Invoke-AgentCheck)) { exit 1 }; exit 0 }
+if ($Check) { Invoke-AgentCheck; exit 0 }
 
 if (-not (Test-Path -LiteralPath $script:AgentPath -PathType Leaf)) { throw "Agent executable not found at $script:AgentPath. Extract the complete package before running setup." }
 if (-not (Test-Path -LiteralPath $script:TaskScript -PathType Leaf)) { throw 'The task-management script is missing from this package.' }
@@ -225,7 +182,7 @@ $script:SetupVersion = Get-PackagedAgentVersion
 $webViewVersion = Get-WebView2RuntimeVersion
 Write-Host "PrintersHero Print Agent Setup $script:SetupVersion"
 Write-Host 'Installation and connection may take several minutes. Do not close this window.' -ForegroundColor Yellow
-Write-Host '[1/5] Checking prerequisites and selecting a Windows printer...'
+Write-Host 'Checking prerequisites…'
 if ($webViewVersion) {
   Write-Host "Microsoft WebView2 Runtime: Installed ($webViewVersion)"
 } else {
@@ -236,6 +193,21 @@ if ($webViewVersion) {
   }
   throw 'Install Microsoft Edge WebView2 Runtime, then run setup-agent.ps1 again.'
 }
+
+$settings = @('PRINTERSHERO_API_BASE_URL','PRINTERSHERO_AGENT_TOKEN','PRINTERSHERO_TRAVELER_PRINTER','PRINTERSHERO_SUPABASE_URL','PRINTERSHERO_SUPABASE_PUBLISHABLE_KEY')
+$complete = @($settings | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_, 'User')) }).Count -eq 0
+if ($complete -and -not ($PSBoundParameters.ContainsKey('AgentToken') -or $PSBoundParameters.ContainsKey('TravelerPrinter') -or $PSBoundParameters.ContainsKey('ApiBaseUrl'))) {
+  $installed = Install-AgentFiles
+  & $script:TaskScript -Action install -AgentPath $installed -DesktopShortcut:$DesktopShortcut
+  if (Test-AgentRunning) {
+    Write-Host 'Upgrade staged. The current Print Agent can finish its work. The new version starts at the next Windows sign-in or after you exit and reopen the agent.'
+  } else {
+    & $script:TaskScript -Action start
+  }
+  Write-Host "PrintersHero Print Agent $script:SetupVersion installed. Open it from the Windows Start menu."
+  exit 0
+}
+if (Test-AgentRunning) { throw 'Exit the running Print Agent after printing finishes before changing pairing or printer setup.' }
 
 if (-not $TravelerPrinter) {
   $savedTravelerPrinter = [Environment]::GetEnvironmentVariable('PRINTERSHERO_TRAVELER_PRINTER', 'User')
@@ -268,7 +240,7 @@ if (-not ([Uri]$ApiBaseUrl).IsAbsoluteUri -or ([Uri]$ApiBaseUrl).Scheme -ne 'htt
 $ApiBaseUrl = $ApiBaseUrl.TrimEnd('/')
 
 try {
-  Write-Host '[2/5] Verifying pairing with PrintersHero (up to 30 seconds)...'
+  Write-Host 'Verifying pairing with PrintersHero (up to 30 seconds)...'
   $configuration = Invoke-AgentApi $ApiBaseUrl $AgentToken '/api/local-bridge/direct-print/configuration' @{ travelerPrinterName = $selectedPrinter }
   if ($configuration.StatusCode -eq 401) { throw 'The pairing token is invalid or revoked. Create a new Local Bridge token in PrintersHero, copy it, then run setup again.' }
   if (-not (Test-SuccessStatus $configuration)) { throw ("PrintersHero returned HTTP {0} ({1}) while configuring the selected printer through {2}." -f $configuration.StatusCode, $configuration.ReasonPhrase, $ApiBaseUrl) }
@@ -280,47 +252,16 @@ try {
   throw $_
 }
 
-Write-Host '[3/5] Saving this workstation configuration...'
-foreach ($pair in @{ PRINTERSHERO_API_BASE_URL = $ApiBaseUrl; PRINTERSHERO_AGENT_TOKEN = $AgentToken; PRINTERSHERO_TRAVELER_PRINTER = $selectedPrinter; PRINTERSHERO_SUPABASE_URL = $supabaseUrl; PRINTERSHERO_SUPABASE_PUBLISHABLE_KEY = $supabasePublishableKey; PRINTERSHERO_AGENT_PATH = $script:AgentPath }.GetEnumerator()) {
+Write-Host 'Saving this workstation configuration...'
+foreach ($pair in @{ PRINTERSHERO_API_BASE_URL = $ApiBaseUrl; PRINTERSHERO_AGENT_TOKEN = $AgentToken; PRINTERSHERO_TRAVELER_PRINTER = $selectedPrinter; PRINTERSHERO_SUPABASE_URL = $supabaseUrl; PRINTERSHERO_SUPABASE_PUBLISHABLE_KEY = $supabasePublishableKey }.GetEnumerator()) {
   [Environment]::SetEnvironmentVariable($pair.Key, $pair.Value, 'User')
   Set-Item "Env:$($pair.Key)" $pair.Value
 }
 
 $AgentToken = $null
 
-Write-Host '[4/5] Updating the startup task and starting the agent...'
-& $script:TaskScript -Action stop
-& $script:TaskScript -Action install -AgentPath $script:AgentPath
+$installed = Install-AgentFiles
+& $script:TaskScript -Action install -AgentPath $installed -DesktopShortcut:$DesktopShortcut
 & $script:TaskScript -Action start
-Start-Sleep -Seconds 2
-Write-Host ''
-Write-Host 'PrintersHero Print Agent'
-if (-not (Invoke-AgentCheck)) { throw 'Installation checks did not all pass. Review the failed items above.' }
-
-Write-Host '[5/5] Waiting for the server to confirm the running version...'
-$serverAgentVersion = $null
-for ($attempt = 1; $attempt -le 5; $attempt++) {
-  Write-Host ("Connection confirmation attempt {0}/5 (up to 30 seconds)..." -f $attempt)
-  try {
-    $serverAgentVersion = Get-ServerAgentVersion $ApiBaseUrl $env:PRINTERSHERO_AGENT_TOKEN
-    if ($serverAgentVersion -eq $script:SetupVersion) { break }
-  } catch { }
-  Start-Sleep -Seconds 2
-}
-
-Write-Host ''
-Write-Host 'PrintersHero Print Agent installed successfully.' -ForegroundColor Green
-Write-Host ("Version: {0}" -f $script:SetupVersion)
-Write-Host ("Machine: {0}" -f $env:COMPUTERNAME)
-Write-Host ("Printer: {0}" -f $selectedPrinter)
-Write-Host ("Startup task: {0}" -f $(if (Test-TaskInstalled) { 'Installed' } else { 'Not installed' }))
-Write-Host ("Agent process: {0}" -f $(if (Test-AgentRunning) { 'Running' } else { 'Not running' }))
-if ($serverAgentVersion -eq $script:SetupVersion) {
-  Write-Host 'PrintersHero connection: Connected'
-  Write-Host ("Server recognizes agent version: {0}" -f $serverAgentVersion)
-} else {
-  Write-Host 'PrintersHero connection: Version not yet confirmed' -ForegroundColor Yellow
-  Write-Host 'Agent installed, but PrintersHero has not yet confirmed the running agent version.' -ForegroundColor Yellow
-}
-
+Write-Host "PrintersHero Print Agent $script:SetupVersion installed. Open PrintersHero Print Agent from Start to check the connection."
 if (-not $NonInteractive) { [void](Read-Host 'Press Enter to close') }

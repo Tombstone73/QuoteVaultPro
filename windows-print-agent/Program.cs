@@ -23,12 +23,14 @@ static class Program {
   static readonly string AgentVersion = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
   const decimal BaseTravelerTrailingFeedMm = 38.1m;
   const decimal MaxAdditionalTrailingFeedMm = 100m;
-  static readonly string BaseUrl = (Environment.GetEnvironmentVariable("PRINTERSHERO_API_BASE_URL") ?? "").TrimEnd('/');
-  static readonly string Token = Environment.GetEnvironmentVariable("PRINTERSHERO_AGENT_TOKEN") ?? "";
-  static readonly string TravelerPrinter = (Environment.GetEnvironmentVariable("PRINTERSHERO_TRAVELER_PRINTER") ?? "").Trim();
-  static readonly string SupabaseUrl = (Environment.GetEnvironmentVariable("PRINTERSHERO_SUPABASE_URL") ?? "").TrimEnd('/');
-  static readonly string SupabasePublishableKey = Environment.GetEnvironmentVariable("PRINTERSHERO_SUPABASE_PUBLISHABLE_KEY") ?? "";
+  static string Saved(string name) => Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User) ?? "";
+  static readonly string BaseUrl = Saved("PRINTERSHERO_API_BASE_URL").TrimEnd('/');
+  static readonly string Token = Saved("PRINTERSHERO_AGENT_TOKEN");
+  static readonly string TravelerPrinter = Saved("PRINTERSHERO_TRAVELER_PRINTER").Trim();
+  static readonly string SupabaseUrl = Saved("PRINTERSHERO_SUPABASE_URL").TrimEnd('/');
+  static readonly string SupabasePublishableKey = Saved("PRINTERSHERO_SUPABASE_PUBLISHABLE_KEY");
   static readonly string LogPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PrintersHero", "print-agent.log");
+  static readonly string LauncherLog = Path.Combine(Path.GetDirectoryName(LogPath)!, "print-agent-launcher.log");
   static readonly object LogGate = new();
   static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(20) };
   static BridgeTrayController? Tray;
@@ -36,6 +38,10 @@ static class Program {
   static volatile string ConnectionState = "reconnecting";
   static string? ConnectionError;
   static DateTimeOffset? LastHeartbeat;
+  static DateTimeOffset? LastApiContact;
+  static CancellationTokenSource? Worker;
+  static Task WorkerLoops = Task.CompletedTask;
+  static bool Transitioning;
   static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { NumberHandling = JsonNumberHandling.AllowReadingFromString };
   static readonly HashSet<string> CanonicalTravelerWebHosts = new(StringComparer.OrdinalIgnoreCase) { "www.printershero.com", "dev.printershero.com" };
   static readonly StaQueueDrainScheduler QueueDrainScheduler = new(DispatchQueueDrainToSta, DrainDirectPrintQueue, Log);
@@ -46,15 +52,104 @@ static class Program {
   static Client? RealtimeClient;
   static RealtimeChannel? RealtimeChannel;
   static Action? ClearRealtimeHandlers;
-  [STAThread] static void Main(string[] args) {
-    if (args.Contains("--list-printers", StringComparer.OrdinalIgnoreCase)) { foreach (var queue in PrinterSettings.InstalledPrinters.Cast<string>()) Console.WriteLine(queue); return; }
-    if (string.IsNullOrWhiteSpace(BaseUrl) || string.IsNullOrWhiteSpace(Token) || string.IsNullOrWhiteSpace(TravelerPrinter) || string.IsNullOrWhiteSpace(SupabaseUrl) || string.IsNullOrWhiteSpace(SupabasePublishableKey)) throw new InvalidOperationException("PRINTERSHERO_API_BASE_URL, PRINTERSHERO_AGENT_TOKEN, PRINTERSHERO_TRAVELER_PRINTER, PRINTERSHERO_SUPABASE_URL, and PRINTERSHERO_SUPABASE_PUBLISHABLE_KEY are required.");
-    Http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Token);
-    Log("Agent started.");
+  internal static bool IsStartProtocol(string[] args) =>
+    args is ["--protocol", "printershero-print://start" or "printershero-print://start/"];
+
+  [STAThread] static int Main(string[] args) {
+    var protocol = IsStartProtocol(args);
+    var background = args is ["--background"];
+    var exitRequest = args is ["--exit-if-idle"];
+    if (args is ["--list-printers"]) { foreach (var queue in PrinterSettings.InstalledPrinters.Cast<string>()) Console.WriteLine(queue); return 0; }
+    if (args.Length != 0 && !protocol && !background && !exitRequest) return 2;
+    WriteLog(LauncherLog, background ? "Automatic startup requested." : exitRequest ? "Intentional exit requested." : "Interactive startup requested.");
+    try {
+      var sid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+      var key = $"PrintersHero.PrintAgent.{sid}";
+      if (exitRequest) { SignalLocal(key + ".Exit"); return 0; }
+      using var singleton = new Mutex(false, @"Global\" + key);
+      var owner = false;
+      try {
+        try { owner = singleton.WaitOne(0); }
+        catch (AbandonedMutexException) { owner = true; Log("Recovered after an unexpected termination."); }
+        if (!owner) {
+          if (!background) SignalLocal(key + ".Start");
+          return 0;
+        }
+        // Legacy agents do not participate in the mutex. Yield to a running
+        // process in this desktop session until that installation exits.
+        using var current = System.Diagnostics.Process.GetCurrentProcess();
+        foreach (var previous in System.Diagnostics.Process.GetProcessesByName(current.ProcessName)) {
+          using (previous) {
+            if (previous.Id != current.Id && previous.SessionId == current.SessionId && previous.StartTime < current.StartTime) {
+              WriteLog(LauncherLog, "An earlier Print Agent is still running in this Windows session.");
+              if (!background) MessageBox.Show("PrintersHero Print Agent is already running. Look for it in the Windows tray.", "PrintersHero Print Agent");
+              return 0;
+            }
+          }
+        }
+        if (!background && string.Equals(Saved("PRINTERSHERO_AGENT_PATH"), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)) {
+          // Let Task Scheduler own manual recovery starts as well, so its
+          // finite retry policy applies if that process subsequently crashes.
+          singleton.ReleaseMutex();
+          owner = false;
+          if (TryStartScheduledAgent(sid)) {
+            for (var attempt = 0; attempt < 30; attempt++) {
+              if (SignalLocal(key + ".Start")) return 0;
+              Thread.Sleep(150);
+            }
+          }
+          try { owner = singleton.WaitOne(0); }
+          catch (AbandonedMutexException) { owner = true; }
+          if (!owner) return 0;
+          WriteLog(LauncherLog, "Automatic startup unavailable; opening the local management window.");
+        }
+        using var start = new EventWaitHandle(false, EventResetMode.AutoReset, key + ".Start");
+        using var exit = new EventWaitHandle(false, EventResetMode.AutoReset, key + ".Exit");
+        RunApplication(background, start, exit);
+        var result = Environment.ExitCode;
+        WriteLog(LauncherLog, result == 0 ? "Agent exited normally." : $"Unexpected termination (exit {result}). Windows can retry automatic startup.");
+        return result;
+      } finally { if (owner) singleton.ReleaseMutex(); }
+    } catch (Exception ex) {
+      WriteLog(LauncherLog, $"Startup failed ({ex.GetType().Name}).");
+      if (!background) MessageBox.Show("PrintersHero Print Agent could not start. Open setup to repair the installation or check the Print Agent logs.", "PrintersHero Print Agent");
+      return 1;
+    }
+  }
+  static bool SignalLocal(string name) {
+    try { using var signal = EventWaitHandle.OpenExisting(name); return signal.Set(); }
+    catch (WaitHandleCannotBeOpenedException) { return false; }
+  }
+
+  static bool TryStartScheduledAgent(string sid) {
+    try {
+      dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true)!)!;
+      service.Connect();
+      dynamic task = service.GetFolder(@"\").GetTask($"PrintersHero Print Agent ({sid})");
+      var launcher = Path.Combine(AppContext.BaseDirectory, "scripts", "start-agent.ps1");
+      var executable = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+      var expected = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{launcher}\" -Background";
+      dynamic action = task.Definition.Actions.Item(1);
+      if (!task.Enabled || !string.Equals((string)action.Path, executable, StringComparison.OrdinalIgnoreCase) ||
+          !string.Equals((string)action.Arguments, expected, StringComparison.Ordinal))
+        return false;
+      task.Run(null);
+      return true;
+    } catch { return false; }
+  }
+
+  static void RunApplication(bool background, EventWaitHandle start, EventWaitHandle exit) {
+    Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
     ApplicationConfiguration.Initialize();
     using var staDispatcher = new TravelerStaDispatcherForm();
-    using var tray = new BridgeTrayController(() => QueueDrainScheduler.IsBusy, QueueDrainScheduler.TryReserveRestart, QueueDrainScheduler.CancelRestart);
+    using var tray = new BridgeTrayController(AgentVersion, TravelerPrinter, StartWorker,
+      () => _ = StopWorker(false, false), () => _ = StopWorker(true, false), () => _ = StopWorker(false, true));
+    using var controls = new System.Windows.Forms.Timer { Interval = 300 };
     Tray = tray;
+    controls.Tick += (_, _) => {
+      if (exit.WaitOne(0)) _ = StopWorker(false, true);
+      if (start.WaitOne(0)) { StartWorker(); tray.Show(); }
+    };
     staDispatcher.Shown += (_, _) => {
       if (Interlocked.Exchange(ref RealtimeStartupStarted, 1) == 1) return;
       StaDispatcher = staDispatcher;
@@ -63,18 +158,87 @@ static class Program {
         throw new InvalidOperationException("Traveler STA dispatcher did not become ready.");
       }
       Log($"Traveler STA dispatcher ready on thread {StaDispatcherThreadId}.");
-      _ = ReportPresenceLoop();
-      _ = ObserveRealtimeStartup();
+      controls.Start();
+      StartWorker();
+      if (!background) tray.Show();
     };
     staDispatcher.FormClosed += (_, _) => {
       Interlocked.Exchange(ref AgentShuttingDown, 1);
+      Log("Windows or the operator closed the application.");
+      Worker?.Cancel();
       QueueDrainScheduler.Shutdown();
       CleanupRealtimeAttempt(RealtimeClient, RealtimeChannel, ClearRealtimeHandlers);
       StaDispatcher = null;
     };
     Application.Run(staDispatcher);
   }
-  static void Log(string message) { try { lock (LogGate) { Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!); File.AppendAllText(LogPath, $"{DateTimeOffset.UtcNow:O} {message}{Environment.NewLine}"); } } catch (IOException) { /* Diagnostics must not stop recovery or duplicate a print. */ } }
+  static void StartWorker() {
+    if (Worker is not null || Transitioning) return;
+    if (!Uri.TryCreate(BaseUrl, UriKind.Absolute, out var api) || api.Scheme != Uri.UriSchemeHttps ||
+        new[] { Token, TravelerPrinter, SupabaseUrl, SupabasePublishableKey }.Any(string.IsNullOrWhiteSpace)) {
+      ConnectionError = "configuration_missing";
+      Log("Cannot start printing: saved configuration is incomplete or invalid.");
+      RefreshTray();
+      return;
+    }
+    try { _ = CoreWebView2Environment.GetAvailableBrowserVersionString(); }
+    catch (Exception) {
+      ConnectionError = "webview_unavailable";
+      Log("Cannot start printing: WebView2 Runtime unavailable.");
+      RefreshTray();
+      return;
+    }
+    Http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Token);
+    QueueDrainScheduler.CancelRestart();
+    ConnectionState = "reconnecting"; ConnectionError = null; LastApiContact = null;
+    Worker = new CancellationTokenSource();
+    Log("Print worker started.");
+    WorkerLoops = Task.WhenAll(WatchWorker(ReportPresenceLoop, Worker.Token), WatchWorker(ObserveRealtimeStartup, Worker.Token));
+    RefreshTray();
+  }
+
+  static async Task WatchWorker(Func<CancellationToken, Task> loop, CancellationToken cancellation) {
+    try { await loop(cancellation); }
+    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+    catch (Exception ex) {
+      Log($"Unexpected worker exception ({ex.GetType().Name}). Recovery will use the Windows startup task.");
+      Environment.ExitCode = 1;
+      StaDispatcher?.Close();
+    }
+  }
+
+  static async Task StopWorker(bool restart, bool exit) {
+    if (Transitioning) return;
+    if (Worker is not null) {
+      if (!QueueDrainScheduler.TryReserveRestart()) {
+        Log("Intentional stop deferred while printing is active.");
+        MessageBox.Show("A job is being processed. Wait for it to finish before stopping or restarting.", "PrintersHero Print Agent");
+        return;
+      }
+      Transitioning = true;
+      Log(restart ? "Intentional restart requested." : "Intentional stop requested.");
+      RefreshTray();
+      Worker.Cancel();
+      try { await WorkerLoops; }
+      catch (OperationCanceledException) { }
+      catch (Exception ex) { Log($"Worker shutdown warning ({ex.GetType().Name})."); }
+      Worker.Dispose(); Worker = null; LastApiContact = null;
+      ConnectionState = "disconnected"; ConnectionError = null; Transitioning = false;
+      RefreshTray();
+    }
+    if (exit) StaDispatcher?.Close();
+    if (restart) StartWorker();
+  }
+
+  static void Log(string message) => WriteLog(LogPath, message.Replace(Token.Length == 0 ? "\0" : Token, "[redacted]", StringComparison.Ordinal));
+  static void WriteLog(string path, string message) {
+    try {
+      lock (LogGate) {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.AppendAllText(path, $"{DateTimeOffset.UtcNow:O} [{AgentVersion}] {message}{Environment.NewLine}");
+      }
+    } catch (IOException) { } catch (UnauthorizedAccessException) { }
+  }
   static void SetConnection(string state, string? error = null) {
     lock (ConnectionGate) {
       if (ConnectionState == "authentication_required" || (ConnectionState == state && ConnectionError == error)) return;
@@ -90,15 +254,15 @@ static class Program {
       dispatcher.BeginInvoke(new Action(() => {
         ConnectionReport report;
         lock (ConnectionGate) report = new(ConnectionState, ConnectionError);
-        Tray?.Update(report.state, report.error, LastHeartbeat);
+        Tray?.Update(report.state, report.error, LastHeartbeat, Worker is not null, Transitioning, LastApiContact);
       }));
     } catch (InvalidOperationException) { /* Dispatcher is closing. */ }
   }
 
-  static async Task ReportPresenceLoop() {
+  static async Task ReportPresenceLoop(CancellationToken cancellation) {
     var schedule = new PrintPresenceSchedule();
     string[]? reportedQueues = null;
-    while (Volatile.Read(ref AgentShuttingDown) == 0 && ConnectionState != "authentication_required") {
+    while (!cancellation.IsCancellationRequested && ConnectionState != "authentication_required") {
       try {
         var windowsQueues = PrinterSettings.InstalledPrinters.Cast<string>().Order(StringComparer.Ordinal).ToArray();
         var now = DateTimeOffset.UtcNow;
@@ -119,7 +283,7 @@ static class Program {
             await Heartbeat();
           }
         }
-        LastHeartbeat = DateTimeOffset.UtcNow;
+        LastApiContact = DateTimeOffset.UtcNow;
         if (RealtimeClient?.Socket?.IsConnected == true && RealtimeChannel?.State == Supabase.Realtime.Constants.ChannelState.Joined)
           SetConnection("connected");
         RefreshTray();
@@ -130,6 +294,7 @@ static class Program {
             name = Environment.MachineName, agentVersion = AgentVersion, windowsQueues, connection, presenceProtocol = 1,
           });
           schedule.ConfirmHeartbeat(reply?.presenceProtocol ?? 0, reply?.recoveryIntervalSeconds, DateTimeOffset.UtcNow);
+          LastHeartbeat = DateTimeOffset.UtcNow;
           reportedQueues = windowsQueues;
           if (reply?.hasPendingDirectPrintJobs == true) _ = ObserveQueueDrainSignal("heartbeat pending-queue catch-up");
         }
@@ -140,7 +305,7 @@ static class Program {
         SetConnection("disconnected", "api_unavailable");
         Log("Agent presence unavailable.");
       }
-      await Task.Delay(TimeSpan.FromSeconds(30)); // In negotiated mode, normal ticks are memory-only.
+      await Task.Delay(TimeSpan.FromSeconds(30), cancellation); // In negotiated mode, normal ticks are memory-only.
     }
   }
   static bool IsTravelerStaThread() => Environment.CurrentManagedThreadId == StaDispatcherThreadId && Thread.CurrentThread.GetApartmentState() == ApartmentState.STA;
@@ -185,13 +350,13 @@ static class Program {
     return $"printershero:traveler-wake:{tokenHash}";
   }
   static string GetRealtimeBaseEndpoint() => RealtimeConnectionConfiguration.GetRealtimeBaseEndpoint(SupabaseUrl);
-  static async Task ObserveRealtimeStartup() {
-    try { await StartRealtimeWakeSubscriber(); }
-    catch (Exception ex) { Log($"Realtime wake subscriber stopped: {ex.Message}"); }
+  static async Task ObserveRealtimeStartup(CancellationToken cancellation) {
+    try { await StartRealtimeWakeSubscriber(cancellation); }
+    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
   }
-  static async Task StartRealtimeWakeSubscriber() {
+  static async Task StartRealtimeWakeSubscriber(CancellationToken cancellation) {
     var retryDelaySeconds = 3;
-    while (Volatile.Read(ref AgentShuttingDown) == 0) {
+    while (!cancellation.IsCancellationRequested) {
       Client? candidateClient = null;
       RealtimeChannel? candidateChannel = null;
       Action? clearCandidateHandlers = null;
@@ -207,7 +372,7 @@ static class Program {
         });
         // Connect before Channel: required by the installed SDK.
         var connecting = candidateClient.ConnectAsync();
-        try { await connecting.WaitAsync(TimeSpan.FromSeconds(20)); }
+        try { await connecting.WaitAsync(TimeSpan.FromSeconds(20), cancellation); }
         catch {
           var abandoned = candidateClient;
           _ = connecting.ContinueWith(_ => CleanupRealtimeAttempt(abandoned, null, null), TaskScheduler.Default);
@@ -227,22 +392,23 @@ static class Program {
           if (string.Equals(broadcast.Current()?.Event, "queue_changed", StringComparison.Ordinal)) _ = ObserveQueueDrainSignal("realtime queue_changed wake");
         });
         clearCandidateHandlers = () => { broadcast.ClearBroadcastEventHandlers(); candidateChannel.ClearStateChangedHandlers(); candidateClient.ClearStateChangedHandlers(); };
-        await candidateChannel.Subscribe().WaitAsync(TimeSpan.FromSeconds(20));
-        await initialJoin.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        await candidateChannel.Subscribe().WaitAsync(TimeSpan.FromSeconds(20), cancellation);
+        await initialJoin.Task.WaitAsync(TimeSpan.FromSeconds(20), cancellation);
         RealtimeClient = candidateClient; RealtimeChannel = candidateChannel; ClearRealtimeHandlers = clearCandidateHandlers;
         try { await ScheduleQueueDrainOnSta("realtime startup catch-up"); }
         catch { Log("Startup queue catch-up failed; the healthy wake connection remains active."); }
         retryDelaySeconds = 3;
-        while (Volatile.Read(ref AgentShuttingDown) == 0) {
-          await Task.Delay(TimeSpan.FromSeconds(5));
+        while (!cancellation.IsCancellationRequested) {
+          await Task.Delay(TimeSpan.FromSeconds(5), cancellation);
           var ready = candidateClient.Socket?.IsConnected == true && candidateChannel.State == Supabase.Realtime.Constants.ChannelState.Joined;
           if (monitor.NeedsRestart(ready, DateTimeOffset.UtcNow)) throw new InvalidOperationException("Wake channel did not recover within 60 seconds.");
         }
-      } catch { Log("Wake connection unavailable; retrying with bounded local backoff."); }
+      } catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+      catch { Log("Wake connection unavailable; retrying with bounded local backoff."); }
       finally { CleanupRealtimeAttempt(candidateClient, candidateChannel, clearCandidateHandlers); }
-      if (Volatile.Read(ref AgentShuttingDown) == 0) {
+      if (!cancellation.IsCancellationRequested) {
         SetConnection("reconnecting", "realtime_unavailable");
-        await Task.Delay(TimeSpan.FromSeconds(retryDelaySeconds));
+        await Task.Delay(TimeSpan.FromSeconds(retryDelaySeconds), cancellation);
         retryDelaySeconds = Math.Min(retryDelaySeconds * 2, 30);
       }
     }

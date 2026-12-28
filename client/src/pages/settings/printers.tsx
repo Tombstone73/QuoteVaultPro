@@ -91,10 +91,10 @@ export default function PrinterSettingsPage() {
       <ProductionEquipmentOverview />
       {requestedProfileId && !isLoading && !editing &&
         <p role="alert" className="text-sm text-destructive">This printer profile is unavailable. Choose a profile from the list.</p>}
-      <section aria-label="Print Bridge recovery" className="rounded border bg-card p-3 space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-sm font-semibold">Print Bridge</h2><PrintBridgeRecovery /></div>
-        {(agents.data ?? []).map(agent => <div key={agent.id}><p className="text-sm">{agent.machineLabel || agent.name}</p><PrintBridgeConnection status={agent.status} connectionHealth={agent.connectionHealth} /></div>)}
-        {agents.isError && <p role="alert" className="text-sm text-destructive">Could not read bridge status. Check Local Bridge settings or the workstation tray.</p>}
+      <section aria-label="Print Agent recovery" className="rounded border bg-card p-3 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-sm font-semibold">PrintersHero Print Agent</h2></div>
+        {(agents.data ?? []).map(agent => <div key={agent.id}><p className="text-sm">{agent.machineLabel || agent.name}</p><PrintBridgeConnection status={agent.status} connectionHealth={agent.connectionHealth} /><PrintBridgeRecovery agent={agent} /></div>)}
+        {agents.isError && <p role="alert" className="text-sm text-destructive">Could not read Print Agent status.</p>}
       </section>
       <TitanCard className="p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">

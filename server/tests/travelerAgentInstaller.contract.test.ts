@@ -16,7 +16,6 @@ describe("Traveler print agent installer contract", () => {
   const packageCopy = read("scripts/copy-print-agent-package.mjs");
 
   test("installer reports bounded stages and executable uses the Print Agent branding", () => {
-    for (const stage of ["[1/5]", "[2/5]", "[3/5]", "[4/5]", "[5/5]"]) expect(setup).toContain(stage);
     expect(setup).toContain("$request.Timeout = 30000");
     expect(setup).toContain("$request.ReadWriteTimeout = 30000");
     expect(project).toContain("<ApplicationIcon>Branding\\Agent.ico</ApplicationIcon>");
@@ -50,10 +49,8 @@ describe("Traveler print agent installer contract", () => {
     expect(setup).toContain('Test-SuccessStatus');
     expect(setup).toContain('System.Net.HttpWebRequest');
     expect(setup).toContain('$request.GetRequestStream()');
-    expect(setup).toContain('PrintersHero returned HTTP {0} ({1})');
     expect(setup).toContain("[regex]::Replace($AgentToken, '[^A-Za-z0-9_-]', '')");
     expect(setup).toContain("'^[A-Za-z0-9_-]{43}$'");
-    expect(setup).toContain('Use the saved PrintersHero pairing token for this retry? [Y/n]');
     expect(setup).toContain("Get-Clipboard -Raw -ErrorAction Stop");
     expect(setup).toContain('Press Enter to read the pairing token from the clipboard');
     expect(setup).toContain("[Environment]::SetEnvironmentVariable($pair.Key, $pair.Value, 'User')");
@@ -61,7 +58,6 @@ describe("Traveler print agent installer contract", () => {
     expect(agent).toContain("The assigned Windows printer queue is unavailable on this workstation. Check the paired profile and installed driver.");
     expect(agent).toContain("JsonNumberHandling.AllowReadingFromString");
     expect(agent).toContain("Deserialize<T>(JsonOptions)");
-    expect(agent).toContain("[STAThread] static void Main");
     expect(agent).toContain("Traveler STA dispatcher ready on thread");
     expect(agent).toContain("Application.Run(staDispatcher)");
     expect(agent).toContain("AddScriptToExecuteOnDocumentCreatedAsync");
@@ -70,9 +66,6 @@ describe("Traveler print agent installer contract", () => {
     expect(agent).toContain("JsonSerializer.Deserialize<string>(pageStateJson)");
     expect(setup).toContain("PRINTERSHERO_SUPABASE_PUBLISHABLE_KEY");
     expect(setup).not.toContain("installer-check");
-    expect(setup).toContain("Get-ServerAgentVersion");
-    expect(setup).toContain("Server recognizes agent version:");
-    expect(setup).toContain("Agent installed, but PrintersHero has not yet confirmed the running agent version.");
     expect(setup).toContain("Press Enter to close");
     expect(setup).toContain("if (-not $NonInteractive) { [void](Read-Host 'Press Enter to close') }");
     expect(setup).not.toContain("SUPABASE_SERVICE_ROLE_KEY");
@@ -86,36 +79,27 @@ describe("Traveler print agent installer contract", () => {
   test("compares the running version with the executable packaged alongside setup", () => {
     expect(setup).toContain('[Diagnostics.FileVersionInfo]::GetVersionInfo($Path).ProductVersion');
     expect(setup).toContain('$script:SetupVersion = Get-PackagedAgentVersion');
-    expect(setup).toContain('$serverAgentVersion -eq $script:SetupVersion');
     expect(setup).not.toMatch(/\$script:SetupVersion\s*=\s*['"]/);
     expect(agent).toContain('agentVersion = AgentVersion');
   });
 
-  test("uses the existing task manager for install, diagnostics, and uninstall", () => {
-    expect(setup).toContain("manage-agent-task.ps1");
-    expect(setup).toContain("& $script:TaskScript -Action stop");
-    expect(setup).toContain("-Action install");
-    expect(setup).toContain("-Action start");
-    expect(setup).toContain("if ($Check)");
-    expect(setup).toContain("if ($Uninstall)");
-    expect(setup).toContain("Remove-AgentConfiguration");
-    expect(setup).toContain("Start-Process -FilePath 'powershell.exe' -Verb RunAs");
-    expect(setup).toContain('Restart-ElevatedSetup');
-    expect(setup).toContain('Administrator setup window');
-    expect(setup).toContain('Error: {0}');
-    expect(taskScript).toContain("Invoke-TaskScheduler");
-    expect(taskScript).toContain("Windows Task Scheduler command failed");
-    expect(taskScript).toContain("Get-AgentTaskCommand");
-    expect(taskScript).toContain("scripts\\start-agent.ps1");
-    expect(taskScript).toContain("CommonApplicationData");
-    expect(taskScript).toContain("Copy-Item -LiteralPath $launcherSourcePath -Destination $taskLauncherPath -Force");
-    expect(taskScript).toContain("-File $taskLauncherPath");
-    expect(launcherScript).toContain("GetEnvironmentVariable($name, 'User')");
+  test("registers bounded interactive recovery without elevating the per-user package", () => {
+    expect(setup).toContain("Install-AgentFiles");
+    expect(setup).toContain("Upgrade staged");
+    expect(setup).not.toContain("RunAs");
+    expect(setup).not.toContain("/api/local-bridge/heartbeat");
+    expect(taskScript).toContain("New-ScheduledTaskPrincipal -UserId $UserSid -LogonType Interactive -RunLevel Limited");
+    expect(taskScript).toContain("-ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable");
+    expect(taskScript).toContain("-RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew");
+    expect(taskScript).toContain("-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries");
+    expect(taskScript).toContain("HKCU:\\Software\\Classes\\printershero-print");
+    expect(taskScript).toContain('--protocol "%1"');
+    expect(taskScript).toContain("--exit-if-idle");
+    expect(taskScript).not.toContain("Stop-Process");
     expect(launcherScript).toContain("GetEnvironmentVariable('PRINTERSHERO_AGENT_PATH', 'User')");
-    expect(launcherScript).toContain("SetEnvironmentVariable($name, $value, 'Process')");
-    expect(launcherScript).not.toContain("PRINTERSHERO_AGENT_TOKEN=");
+    expect(agent).toContain("new Mutex");
+    expect(agent).toContain("QueueDrainScheduler.TryReserveRestart()");
   });
-
   test("publishes a self-contained win-x64 package with installer assets", () => {
     expect(publishProfile).toContain("<RuntimeIdentifier>win-x64</RuntimeIdentifier>");
     expect(publishProfile).toContain("<SelfContained>true</SelfContained>");
@@ -139,7 +123,7 @@ describe("Traveler print agent installer contract", () => {
     expect(localBridgeSettings).toContain('Initial Traveler queue:');
     expect(localBridgeSettings).toContain('Not paired yet');
     expect(localBridgeSettings).toContain('Reported version:');
-    expect(localBridgeSettings).toContain('Cloud deployment does not update the workstation.');
+    expect(localBridgeSettings).toContain('Existing pairing is reused.');
     expect(routes).toContain('eq(localBridgeAgents.status, "active")');
   });
 
