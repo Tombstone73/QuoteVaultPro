@@ -9,9 +9,9 @@ import { customerReceivableDaysOverdue, customerReceivableDueDate, matchesCustom
 import { inspectCustomerPaymentInvoice } from './lib/customerPaymentInvoiceEligibility';
 import { addBusinessCalendarDays } from './lib/orderDueDate';
 import { InsertInvoice, InsertInvoiceEmailLog, InsertInvoiceLineItem, InsertPayment, type Invoice } from '../shared/schema';
-import { computeInvoicePaymentRollup, getInvoiceFinancialLifecycleStatus } from '../shared/rollups/invoicePaymentRollup';
+import { getInvoiceFinancialLifecycleStatus } from '../shared/rollups/invoicePaymentRollup';
 import { normalizeInvoiceAccountingDisplay } from '../shared/invoiceAccountingDisplay';
-import { approvedImportedArSql, importedHistoricalInvoiceSql } from './lib/historicalArAuthoritySql';
+import { approvedImportedArSql, importedArRemainingCentsSql, importedHistoricalInvoiceSql } from './lib/historicalArAuthoritySql';
 import { formatSharedInvoiceNumber } from '../shared/documentNumbering';
 import {
   allocateDocumentNumber,
@@ -36,7 +36,7 @@ import { deriveInvoiceCustomerSendStatus, type InvoiceCustomerSendStatus } from 
 import { hasAppliedInvoicePayment } from './lib/invoicePaymentEvidence';
 import { orderDiscountInvoiceBlocker } from './services/orders/orderDiscountInvoicePolicy';
 import { afterOperationalCommit, withOperationalEventScope } from './services/operationalDependencyEvents';
-import { resolveHistoricalArState } from '@shared/historicalArAuthority';
+import { computeCollectibleInvoicePaymentRollup, importedReceivablePaymentBlockReason, isImportedHistoricalInvoice, resolveHistoricalArState } from '@shared/historicalArAuthority';
 import { stageInvoiceEmailLog, stageInvoiceTransition } from './services/invoiceOperationalDependencies';
 
 // Map payment terms to days offset
@@ -407,9 +407,7 @@ function canonicalInvoiceRemainingCentsExpression(organizationId: string) {
       and ${payments.organizationId} = ${organizationId}
   ), 0)`;
   return sql`case
-    when ${importedHistoricalInvoiceSql} then case when ${approvedImportedArSql}
-      then least(greatest(coalesce(${invoices.totalCents}, 0), 0), ${invoices.historicalArSourceBalanceCents})
-      else 0 end
+    when ${importedHistoricalInvoiceSql} then ${importedArRemainingCentsSql}
     else greatest(0, coalesce(${invoices.totalCents}, 0) - greatest(0, ${paymentNetCents}))
   end`;
 }
@@ -749,7 +747,7 @@ export async function listInvoicesPageForOrganization(
       dueDate: invoices.dueDate, issueDate: invoices.issueDate, issuedAt: invoices.issuedAt, termsStartedAt: invoices.termsStartedAt,
       order: { id: orders.id, customerId: orders.customerId, contactId: orders.contactId, state: orders.state, status: orders.status, canceledAt: orders.canceledAt },
       payments: sql<InvoiceAccountingPaymentInput[]>`coalesce((select jsonb_agg(jsonb_build_object(
-        'id', ${payments.id}, 'status', ${payments.status}, 'amountCents', ${payments.amountCents}))
+        'id', ${payments.id}, 'status', ${payments.status}, 'amountCents', ${payments.amountCents}, 'externalAccountingId', ${payments.externalAccountingId}))
         from ${payments} where ${payments.invoiceId} = ${invoices.id} and ${payments.organizationId} = ${opts.organizationId}), '[]'::jsonb)`,
     }).from(invoices).leftJoin(orders, orderJoin).leftJoin(customers, customerJoin).leftJoin(customerContacts, contactJoin)
       .where(and(...whereClauses))
@@ -1028,44 +1026,17 @@ export function computeInvoiceFinancialState(
   invoice: Record<string, any>,
   paymentRows: Array<Record<string, any>>,
 ): { amountPaidCents: number; amountDueCents: number; status: string } {
-  const totalCents = Math.max(0, Math.round(Number(invoice.totalCents || 0)));
-  const isImportedFromQuickBooks = String(invoice.importSource || '').trim().toLowerCase() === 'quickbooks';
-
-  if (isImportedFromQuickBooks) {
-    const normalizedDisplay = normalizeInvoiceAccountingDisplay({
-      ...invoice,
-      payments: paymentRows.map((payment: any) => ({
-        id: payment.id,
-        status: payment.status,
-        amountCents: Number(payment.amountCents || 0),
-        syncStatus: payment.syncStatus,
-        externalAccountingId: payment.externalAccountingId,
-        qbReconciledAt: payment.qbReconciledAt,
-      })),
-    });
-    const amountPaidCents = normalizedDisplay.displayPaidCents;
-    const amountDueCents = normalizedDisplay.displayRemainingCents;
-
-    const status = getInvoiceFinancialLifecycleStatus({
-      invoiceStatus: invoice.status,
-      rollup: {
-        amountPaidCents,
-        amountDueCents,
-        paymentStatus: amountDueCents <= 0 ? "paid" : amountPaidCents > 0 ? "partial" : "unpaid",
-      },
-    });
-
-    return { amountPaidCents, amountDueCents, status };
+  const authority = resolveHistoricalArState(invoice);
+  if (authority && authority !== 'historical_open_ar_reconciled') {
+    const display = normalizeInvoiceAccountingDisplay({ ...invoice, payments: paymentRows });
+    return { amountPaidCents: display.paidCents, amountDueCents: 0, status: invoice.status };
   }
-
-  const rollup = computeInvoicePaymentRollup({
-    invoiceTotalCents: totalCents,
-    payments: paymentRows.map((payment: any) => ({
-      id: payment.id,
-      status: normalizePaymentStatus(payment.status),
-      amountCents: Number(payment.amountCents || 0),
-    })),
-  });
+  const rollup = computeCollectibleInvoicePaymentRollup(invoice, paymentRows.map(payment => ({
+    id: payment.id,
+    status: normalizePaymentStatus(payment.status),
+    amountCents: Number(payment.amountCents || 0),
+    externalAccountingId: payment.externalAccountingId,
+  })));
 
   const status = getInvoiceFinancialLifecycleStatus({
     invoiceStatus: invoice.status,
@@ -1809,6 +1780,7 @@ export async function applyPayment(invoiceId: string, userId: string, data: { am
     const rel = await getInvoiceWithRelations(invoiceId);
     if (!rel) throw new Error('Invoice not found');
     const { invoice } = rel;
+    if (isImportedHistoricalInvoice(invoice)) throw new Error('Record imported A/R payments through the canonical staff payment operation.');
     const currentFinancialState = computeInvoiceFinancialState(invoice as any, rel.payments as any);
     const paymentEligibility = getInvoiceFinancialPaymentEligibility({
       invoiceStatus: invoice.status,
@@ -1944,12 +1916,20 @@ export async function recordManualPaymentInTransaction(input: CanonicalManualPay
         code: "INVOICE_PAYMENT_CONTEXT_CHANGED", statusCode: 409,
       });
     }
-    if (resolveHistoricalArState(invoice) !== null || String((invoice as any).importSource || "").toLowerCase() === "quickbooks") {
-      throw Object.assign(new Error("Imported QuickBooks invoices must be reconciled from QuickBooks."), { code: "IMPORTED_QB_PAYMENT_RECONCILIATION_REQUIRED" });
+    const importedBlock = importedReceivablePaymentBlockReason(invoice);
+    if (importedBlock) throw Object.assign(new Error(importedBlock), { code: 'INVOICE_NOT_PAYABLE', statusCode: 409 });
+    if (isImportedHistoricalInvoice(invoice)) {
+      const [owner] = await tx.select({ id: customers.id }).from(customers)
+        .where(and(eq(customers.organizationId, input.organizationId), eq(customers.id, invoice.customerId || ''))).limit(1);
+      if (!owner) throw Object.assign(new Error('Verify the imported invoice customer before taking payment.'), { code: 'INVOICE_NOT_PAYABLE', statusCode: 409 });
     }
+
     if (invoice.orderId) {
       const [order] = await tx.select().from(orders).where(and(eq(orders.id, invoice.orderId), eq(orders.organizationId, input.organizationId))).limit(1);
       if (!order) throw Object.assign(new Error("The invoice order is unavailable."), { code: "ORDER_NOT_FOUND" });
+      if (isImportedHistoricalInvoice(invoice) && order.customerId !== invoice.customerId) {
+        throw Object.assign(new Error('The approved imported invoice customer differs from its linked Order owner.'), { code: 'INVOICE_NOT_PAYABLE', statusCode: 409 });
+      }
       if (isCanceledOrder(order)) throw Object.assign(new Error("Cancelled orders cannot receive payments."), { code: "ORDER_CANCELLED" });
     }
 
@@ -1981,8 +1961,13 @@ export async function recordManualPaymentInTransaction(input: CanonicalManualPay
       note: input.notes?.trim() || null,
       paidAt: input.paidAt ?? new Date(),
       createdByUserId: input.userId,
-      syncStatus: "pending",
-      metadata: { source: `${input.source ?? "assistant"}_manual_payment`, ...(input.reference ? { reference: input.reference } : {}) },
+      syncStatus: isImportedHistoricalInvoice(invoice) && invoice.importSource?.trim().toLowerCase() !== 'quickbooks' ? 'skipped' : 'pending',
+      metadata: {
+        source: `${input.source ?? "assistant"}_manual_payment`,
+        ...(input.reference ? { reference: input.reference } : {}),
+        ...(isImportedHistoricalInvoice(invoice) && invoice.importSource?.trim().toLowerCase() === 'quickbooks'
+          ? { quickBooksImportedReceivable: true } : {}),
+      },
     } as any).returning();
     const nextRows = [...paymentRows, payment] as any;
     const nextState = computeInvoiceFinancialState(invoice as any, nextRows);
@@ -1999,7 +1984,7 @@ export async function recordManualPaymentInTransaction(input: CanonicalManualPay
       description: "Recorded an internal manual payment through the canonical Payment operation.",
       newValues: { invoiceId: invoice.id, amountCents, method: input.method, source: input.source ?? "assistant", reference: input.reference ?? null } as any,
     } as any);
-    return { payment, becamePaid: String(nextState.status).toLowerCase() === "paid", orderId: invoice.orderId ? String(invoice.orderId) : null, reused: false };
+    return { payment, becamePaid: String(nextState.status).toLowerCase() === "paid", orderId: !isImportedHistoricalInvoice(invoice) && invoice.orderId ? String(invoice.orderId) : null, reused: false };
   })();
 
   // An idempotency replay must not immediately undo a deliberate staff reopen.
@@ -2070,7 +2055,7 @@ export async function reconcileInvoicePaymentStateInTransaction(input: {
   ));
   const financialState = computeInvoiceFinancialState(invoice as any, paymentRows as any);
   let status = financialState.status;
-  const isImportedFromQuickBooks = String((invoice as any).importSource || '').trim().toLowerCase() === 'quickbooks';
+  const isImportedFromQuickBooks = isImportedHistoricalInvoice(invoice);
   if (!isImportedFromQuickBooks && status !== 'paid' && invoice.dueDate && new Date(invoice.dueDate) < new Date()) status = 'overdue';
   if (status === invoice.status && toCents(invoice.amountPaid ?? 0) === financialState.amountPaidCents &&
       toCents(invoice.balanceDue ?? 0) === financialState.amountDueCents) {
@@ -2110,6 +2095,9 @@ export async function voidManualPaymentCanonicalInTransaction(input: VoidManualP
     if (String((payment as any).provider || "").toLowerCase() !== "manual") {
       throw Object.assign(new Error("Only manual payments can be voided here."), { code: "PAYMENT_VOID_NOT_ALLOWED" });
     }
+    if (payment.metadata?.quickBooksReceivableTender === true || payment.metadata?.quickBooksImportedReceivable === true) {
+      throw Object.assign(new Error('Review the QuickBooks payment and the original tender before reversing an imported A/R payment.'), { code: 'PAYMENT_VOID_NOT_ALLOWED', statusCode: 409 });
+    }
     const now = new Date();
     const alreadyVoided = String((payment as any).status || "").toLowerCase() === "voided";
     const [updatedPayment] = alreadyVoided ? [payment] : await tx.update(payments).set({
@@ -2148,7 +2136,7 @@ export async function refreshInvoiceStatus(id: string, options?: {
     const result = await reconcileInvoicePaymentStateInTransaction({ tx, organizationId: invoice.organizationId, invoiceId: id });
   if (!result) return null;
   const { updated, invoice: prior, status } = result;
-  if (status === 'paid' && prior.orderId) afterOperationalCommit(async () => {
+  if (status === 'paid' && prior.orderId && !isImportedHistoricalInvoice(prior)) afterOperationalCommit(async () => {
     const { applyWorkflowStatusPillFailSoft } = await import('./services/workflowStatusPillService');
     await applyWorkflowStatusPillFailSoft({
       organizationId: prior.organizationId, orderId: prior.orderId!,

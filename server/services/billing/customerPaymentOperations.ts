@@ -2,7 +2,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../../db";
 import { auditLogs, customerPaymentBatches, customers, invoices, orders, payments } from "../../../shared/schema";
 import { allocateCustomerPayment, type CustomerPaymentAllocation, type CustomerPaymentAllocationMode } from "../../../shared/customerPaymentAllocation";
-import { computeInvoicePaymentRollup, getInvoiceFinancialLifecycleStatus } from "../../../shared/rollups/invoicePaymentRollup";
+import { getInvoiceFinancialLifecycleStatus } from "../../../shared/rollups/invoicePaymentRollup";
+import { computeCollectibleInvoicePaymentRollup, isImportedHistoricalInvoice } from '@shared/historicalArAuthority';
 import { CUSTOMER_PAYMENT_INVOICE_LIMIT } from '@shared/customerInvoiceReceivables';
 import { inspectCustomerPaymentInvoice } from '../../lib/customerPaymentInvoiceEligibility';
 import { lockInvoicePaymentContext } from "../invoicePaymentSession.service";
@@ -38,7 +39,7 @@ async function load(tx: Pick<typeof db, 'select'>, organizationId: string, ids: 
   const byInvoice = new Map<string, typeof paymentRows>(); for (const row of paymentRows) byInvoice.set(row.invoiceId, [...(byInvoice.get(row.invoiceId) || []), row]);
   return rows.map(row => {
     const invoice = row.invoice; const order = row.order;
-    const rollup = computeInvoicePaymentRollup({ invoiceTotalCents: Number(invoice.totalCents || 0), payments: (byInvoice.get(invoice.id) || []).map(p => ({ id: p.id, status: p.status, amountCents: Number(p.amountCents || 0) })) });
+    const rollup = computeCollectibleInvoicePaymentRollup(invoice, byInvoice.get(invoice.id) || []);
     const { owner, failure, excludedReason } = inspectCustomerPaymentInvoice(invoice, order, rollup.amountDueCents, staffSelection);
     if (failure) throw invoiceBlocked(invoice, failure.code, failure.reason);
     if (!staffSelection && excludedReason) throw new CustomerPaymentOperationError("INVOICE_NOT_PAYABLE", excludedReason);
@@ -52,6 +53,10 @@ function selectPayable(rows: Awaited<ReturnType<typeof load>>, input: { staffSel
     throw new CustomerPaymentOperationError("CUSTOMER_MISMATCH", "All selected invoices must belong to the same customer. Select one customer's invoices and try again.");
   }
   const eligible = input.staffSelection ? rows.filter(row => !row.excludedReason) : rows;
+  if (input.staffSelection && eligible.some(row => isImportedHistoricalInvoice(row.invoice))
+    && new Set(eligible.map(row => row.invoice.currency || 'USD')).size > 1) {
+    throw new CustomerPaymentOperationError('PAYMENT_CURRENCY_MISMATCH', 'Select invoices in one currency for this customer payment.');
+  }
   return { rows: eligible, selectedCount: rows.length, eligibleCount: eligible.length,
     excludedCount: rows.length - eligible.length,
     excludedInvoices: input.staffSelection ? rows.filter(row => row.excludedReason).map(row => ({ invoiceId: row.invoice.id, invoiceNumber: row.invoice.displayNumber || row.invoice.invoiceNumber, reason: row.excludedReason })) : [] };
@@ -130,6 +135,12 @@ export async function recordCustomerPayment(input: Input,runner:Pick<typeof db,'
     const selected = await load(tx, input.organizationId, input.invoiceIds, staffSelection);
     const selection = selectPayable(selected, { ...input, staffSelection });
     const rows = selection.rows;
+    if (staffSelection && selected.some(row => isImportedHistoricalInvoice(row.invoice))) {
+      if (selection.excludedCount > 0) throw new CustomerPaymentOperationError('PAYMENT_ALLOCATION_STALE', 'An invoice is no longer payable. Review the selected invoices before recording payment.');
+      const [customer] = await tx.select({ id: customers.id }).from(customers)
+        .where(and(eq(customers.organizationId, input.organizationId), eq(customers.id, selected[0].owner.customerId))).limit(1);
+      if (!customer) throw new CustomerPaymentOperationError('CUSTOMER_MISMATCH', 'Verify the imported receivable customer before recording payment.');
+    }
     assertReviewedSelection(input, rows);
     if (!rows.length) throw new CustomerPaymentOperationError("NO_PAYABLE_BALANCE", "No selected invoices have an open balance.");
     if ((!staffSelection || input.allocationMode === "custom" || input.expectedAllocations) && input.expectedRemainingCents && rows.some((x) => Number(input.expectedRemainingCents![x.invoice.id]) !== x.rollup.amountDueCents)) throw new CustomerPaymentOperationError("PAYMENT_ALLOCATION_STALE", "Invoice balances changed. Refresh the allocation preview and try again.");
@@ -149,6 +160,10 @@ export async function recordCustomerPayment(input: Input,runner:Pick<typeof db,'
       }
     }
     let batch: any = existing;
+    const managedAccountingTender = staffSelection && result.some(allocation => {
+      const invoice = rows.find(row => row.invoice.id === allocation.invoiceId)?.invoice;
+      return invoice?.importSource?.trim().toLowerCase() === 'quickbooks' && isImportedHistoricalInvoice(invoice);
+    });
     if (input.existingBatchId) {
       if (!existing || existing.id !== input.existingBatchId || String(existing.status) !== "pending") throw new CustomerPaymentOperationError("PAYMENT_BATCH_UNAVAILABLE", "Portal payment batch is unavailable.");
       if (existing.customerId !== customerId) throw new CustomerPaymentOperationError("CUSTOMER_MISMATCH", "The payment batch billing owner changed. Review the original payment context before allocation.");
@@ -158,15 +173,15 @@ export async function recordCustomerPayment(input: Input,runner:Pick<typeof db,'
       [batch] = await tx.insert(customerPaymentBatches).values({ organizationId: input.organizationId, customerId, amountCents: appliedAmountCents, method: input.method, allocationMode: input.allocationMode, provider: input.provider || "manual", status: "succeeded", currency: rows[0].invoice.currency || "USD", stripePaymentIntentId: input.stripePaymentIntentId || null, stripeAccountId: input.stripeAccountId || null, confirmedAt: input.provider === "stripe" ? input.appliedAt : null, idempotencyKey: input.idempotencyKey, reference: input.reference?.trim() || null, notes: input.notes?.trim() || null, appliedAt: input.appliedAt, createdByUserId: input.actorUserId } as any).returning();
     }
     const byId = new Map(rows.map((x) => [x.invoice.id, x])); const created: any[] = []; const newlyPaid: any[] = [];
-    for (const allocation of result) { const row = byId.get(allocation.invoiceId)!; const [payment] = await tx.insert(payments).values({ organizationId: input.organizationId, invoiceId: row.invoice.id, customerPaymentBatchId: batch.id, provider: input.provider || "manual", providerIdempotencyKey: `customer-batch:${batch.id}:invoice:${row.invoice.id}`, status: "succeeded", currency: row.invoice.currency || "USD", amount: cents(allocation.amountCents), amountCents: allocation.amountCents, method: input.method, notes: input.notes?.trim() || null, note: input.notes?.trim() || null, paidAt: input.appliedAt, createdByUserId: input.actorUserId, syncStatus: "skipped", syncError: heldQuickBooksReason, metadata: { source: "customer_payment_batch", customerPaymentBatchId: batch.id, allocationMode: input.allocationMode, ...(input.stripeAccountId ? { stripeAccountId: input.stripeAccountId } : {}), ...(input.reference ? { reference: input.reference } : {}) } } as any).returning();
-      const next = computeInvoicePaymentRollup({ invoiceTotalCents: Number(row.invoice.totalCents || 0), payments: [...row.payments, payment].map((p: any) => ({ id: p.id, status: p.status, amountCents: Number(p.amountCents || 0) })) });
+    for (const allocation of result) { const row = byId.get(allocation.invoiceId)!; const [payment] = await tx.insert(payments).values({ organizationId: input.organizationId, invoiceId: row.invoice.id, customerPaymentBatchId: batch.id, provider: input.provider || "manual", providerIdempotencyKey: `customer-batch:${batch.id}:invoice:${row.invoice.id}`, status: "succeeded", currency: row.invoice.currency || "USD", amount: cents(allocation.amountCents), amountCents: allocation.amountCents, method: input.method, notes: input.notes?.trim() || null, note: input.notes?.trim() || null, paidAt: input.appliedAt, createdByUserId: input.actorUserId, ...(managedAccountingTender ? { syncStatus: 'pending', syncError: null } : { syncStatus: "skipped", syncError: heldQuickBooksReason }), metadata: { source: "customer_payment_batch", customerPaymentBatchId: batch.id, allocationMode: input.allocationMode, ...(managedAccountingTender ? { quickBooksReceivableTender: true } : {}), ...(input.stripeAccountId ? { stripeAccountId: input.stripeAccountId } : {}), ...(input.reference ? { reference: input.reference } : {}) } } as any).returning();
+      const next = computeCollectibleInvoicePaymentRollup(row.invoice, [...row.payments, payment]);
       const lifecycleStatus = getInvoiceFinancialLifecycleStatus({ invoiceStatus: row.invoice.status, rollup: next });
       const [updated] = await tx.update(invoices).set({ amountPaid: cents(next.amountPaidCents), balanceDue: cents(next.amountDueCents), status: lifecycleStatus, updatedAt: new Date() }).where(and(eq(invoices.id, row.invoice.id), eq(invoices.organizationId, input.organizationId))).returning();
       stageInvoiceTransition({ organizationId: input.organizationId, invoiceId: row.invoice.id,
         previous: row.invoice, next: updated, origin: input.provider === 'stripe' ? 'integration' : 'staff' });
-      if (staffSelection && lifecycleStatus === "paid") newlyPaid.push({ invoiceId: row.invoice.id, orderId: row.invoice.orderId, paymentId: payment.id }); created.push(payment);
+      if (staffSelection && lifecycleStatus === "paid" && !isImportedHistoricalInvoice(row.invoice)) newlyPaid.push({ invoiceId: row.invoice.id, orderId: row.invoice.orderId, paymentId: payment.id }); created.push(payment);
     }
-    await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "customer_payment_allocated", entityType: "customer_payment_batch", entityId: batch.id, entityName: String(customerId), description: `Allocated one customer payment across ${created.length} invoices.`, newValues: { customerId, amountCents: appliedAmountCents, ...(staffSelection ? { tenderedAmountCents: input.amountCents, changeDueCents: input.amountCents - appliedAmountCents, selectedInvoiceIds: input.invoiceIds, excludedInvoices: selection.excludedInvoices } : {}), allocationMode: input.allocationMode, invoiceIds: result.map((x) => x.invoiceId), allocations: result, quickBooksSync: "held_for_accounting_review" } as any } as any);
+    await tx.insert(auditLogs).values({ organizationId: input.organizationId, userId: input.actorUserId, actionType: "customer_payment_allocated", entityType: "customer_payment_batch", entityId: batch.id, entityName: String(customerId), description: `Allocated one customer payment across ${created.length} invoices.`, newValues: { customerId, amountCents: appliedAmountCents, ...(staffSelection ? { tenderedAmountCents: input.amountCents, changeDueCents: input.amountCents - appliedAmountCents, selectedInvoiceIds: input.invoiceIds, excludedInvoices: selection.excludedInvoices } : {}), allocationMode: input.allocationMode, invoiceIds: result.map((x) => x.invoiceId), allocations: result, quickBooksSync: managedAccountingTender ? "queued_as_one_tender" : "held_for_accounting_review" } as any } as any);
     return { batch, payments: created, newlyPaid, reused: false, appliedAmountCents, changeDueCents: input.amountCents - appliedAmountCents };
   }), { origin: input.provider === 'stripe' ? 'integration' : 'staff' });
   const reconcile=async()=>{for (const paid of outcome.newlyPaid) if (paid.orderId) { try { const { applyWorkflowStatusPillFailSoft } = await import("../workflowStatusPillService"); await applyWorkflowStatusPillFailSoft({ organizationId: input.organizationId, orderId: paid.orderId, triggerKey: "payment_received", actorUserId: input.actorUserId, actorUserName: "System", source: "system", reason: "Invoice paid", metadata: { invoiceId: paid.invoiceId, paymentId: paid.paymentId, customerPaymentBatchId: outcome.batch.id } }); const { reconcileOrderAutoCloseFailSoft } = await import("../orderAutoCloseService"); await reconcileOrderAutoCloseFailSoft({ organizationId: input.organizationId, orderId: paid.orderId, actorUserId: input.actorUserId, actorUserName: "System", source: "manual_payment", metadata: { invoiceId: paid.invoiceId, paymentId: paid.paymentId, customerPaymentBatchId: outcome.batch.id } }); } catch (error) { console.error("Customer payment auto-close reconciliation failed", error); } }};

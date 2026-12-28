@@ -1,7 +1,7 @@
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { invoices, orders, payments } from '@shared/schema';
-import { resolveHistoricalArState } from '@shared/historicalArAuthority';
+import { importedReceivablePaymentBlockReason, isImportedHistoricalInvoice } from '@shared/historicalArAuthority';
 import { isCanceledOrder } from '@shared/operationalState';
 import { getInvoiceFinancialPaymentEligibility } from '@shared/paymentOrchestration';
 import { db } from '../../db';
@@ -10,7 +10,7 @@ import { defineStaffProtected, StaffOperationError } from '../../operations';
 import { lockInvoicePaymentContext } from '../invoicePaymentSession.service';
 
 export const recordManualPaymentOperation = defineStaffProtected({
-  id: 'payments.recordManual', version: '1', description: 'Record money already received on one native invoice; never charge a card or transfer funds.',
+  id: 'payments.recordManual', version: '1', description: 'Record money already received on one invoice; never charge a card or transfer funds.',
   transports: [{ method: 'POST', path: '/api/invoices/:id/payments/manual' }, { method: 'POST', path: '/api/invoices/:id/payments' }, { method: 'POST', path: '/api/payments' }],
   input: z.object({ invoiceId: z.string().min(1).max(128), amountCents: z.number().int().min(1).max(2147483647),
     method: z.enum(['cash','check','wire','bank_transfer','ach','other']), idempotencyKey: z.string().trim().min(1).max(240),
@@ -29,10 +29,14 @@ export const recordManualPaymentOperation = defineStaffProtected({
     if (!invoice) throw new StaffOperationError(404, 'Invoice not found');
     const [used] = await handle.select({ id: payments.id }).from(payments).where(and(eq(payments.organizationId, organizationId), eq(payments.provider, 'manual'), eq(payments.providerIdempotencyKey, `ui:${input.idempotencyKey}`))).limit(1);
     if (used) throw new StaffOperationError(409, 'Payment key already used; inspect the existing payment.');
-    if (resolveHistoricalArState(invoice) !== null || invoice.importSource?.toLowerCase() === 'quickbooks') throw new StaffOperationError(409, 'Imported invoice requires reconciliation.');
+    const importedBlock = importedReceivablePaymentBlockReason(invoice);
+    if (importedBlock) throw new StaffOperationError(409, importedBlock);
     if (invoice.orderId) {
       const [order] = await handle.select().from(orders).where(and(eq(orders.id, invoice.orderId), eq(orders.organizationId, organizationId))).limit(1);
       if (!order || isCanceledOrder(order)) throw new StaffOperationError(409, 'Invoice order is not available for payment.');
+      if (isImportedHistoricalInvoice(invoice) && order.customerId !== invoice.customerId) {
+        throw new StaffOperationError(409, 'The approved imported invoice customer differs from its linked Order owner.');
+      }
     }
     const rows = await handle.select().from(payments).where(and(eq(payments.organizationId, organizationId), eq(payments.invoiceId, invoice.id)));
     const state = computeInvoiceFinancialState(invoice, rows);

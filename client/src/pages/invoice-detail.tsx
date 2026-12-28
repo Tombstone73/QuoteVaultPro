@@ -1,3 +1,4 @@
+import { importedReceivablePaymentBlockReason, isImportedHistoricalInvoice } from '@shared/historicalArAuthority';
 import { staffPaymentMethodDefinitions, type StaffPaymentMethod } from "@shared/paymentMethodCatalog";
 import { useWorkspaceTitle } from "@/features/workspaces/WorkspaceTitle";
 import { workspaceNumberTitle } from "@/features/workspaces/workspaceTitles";
@@ -354,7 +355,9 @@ export default function InvoiceDetailPage() {
   const isImportedFromQuickBooks = !!invoice && Boolean((invoice as any)?.isImportedFromQuickBooks);
   const isHistoricalImport = !!invoice && Boolean((invoice as any)?.isHistorical);
   const importedQuickBooksPaymentSummary = (invoice as any)?.importedQuickBooksPaymentSummary;
-  const importedQuickBooksPaymentsEnabled = isImportedFromQuickBooks && !isHistoricalImport && !!String((invoice as any)?.qbInvoiceId || '').trim();
+  const isImportedInvoice = !!invoice && isImportedHistoricalInvoice(invoice);
+  const importedPaymentBlock = invoice ? importedReceivablePaymentBlockReason(invoice) : null;
+  const importedQuickBooksPaymentsEnabled = isImportedFromQuickBooks && !importedPaymentBlock;
   const importedQbPendingSyncCents = Number(importedQuickBooksPaymentSummary?.pendingSyncCents || 0);
   const importedQbFailedSyncCents = Number(importedQuickBooksPaymentSummary?.failedSyncCents || 0);
   const importedQbSyncedUnreconciledCents = Number(importedQuickBooksPaymentSummary?.syncedUnreconciledCents || 0);
@@ -362,13 +365,13 @@ export default function InvoiceDetailPage() {
   const hasImportedQbPaymentSummary =
     importedQuickBooksPaymentsEnabled &&
     (importedQbPendingSyncCents > 0 || importedQbFailedSyncCents > 0 || importedQbSyncedUnreconciledCents > 0 || importedQbReconciledCents > 0);
-  const paymentActionsLocked = isImportedFromQuickBooks && !importedQuickBooksPaymentsEnabled;
+  const paymentActionsLocked = !!importedPaymentBlock;
   const financialPaymentEligibility = getInvoiceFinancialPaymentEligibility({ invoiceStatus, remainingCents });
   const canSendInvoiceEmail = isAdminOrOwner && !isImportedFromQuickBooks;
   const canMarkInvoiceSent = isAdminOrOwner && !isImportedFromQuickBooks;
-  const canDeleteDraftInvoice = invoice?.status === 'draft' && payments.length === 0 && !isImportedFromQuickBooks;
+  const canDeleteDraftInvoice = invoice?.status === 'draft' && payments.length === 0 && !isImportedInvoice;
   const accountingModeLabel = isImportedFromQuickBooks
-    ? (isHistoricalImport ? 'Historical' : 'Active A/R')
+    ? (isHistoricalImport ? 'Historical' : importedPaymentBlock ? 'Review required' : 'Active A/R')
     : 'Printers Hero';
 
   const invoicePdfViewUrl = invoiceId ? `/api/invoices/${encodeURIComponent(invoiceId)}/pdf` : '';
@@ -380,18 +383,18 @@ export default function InvoiceDetailPage() {
 
   const canRecordPayment = !!invoice && isStaffUser && financialPaymentEligibility.payable && !paymentActionsLocked;
   const epsHostedAvailable =
-    canRecordPayment &&
+    canRecordPayment && !isImportedInvoice &&
     paymentSettings.data?.epsEnabled === true &&
     paymentSettings.data?.epsReady === true &&
     paymentSettings.data?.epsSupportedModes?.includes("hosted_cnp");
-  const canRecordEpsHostedResult = !!invoice && isStaffUser && invoiceStatus !== 'void' && !paymentActionsLocked;
+  const canRecordEpsHostedResult = !!invoice && isStaffUser && invoiceStatus !== 'void' && !isImportedInvoice && !paymentActionsLocked;
 
   const canEditInvoice = !!invoice && isStaffUser && invoiceStatus === 'draft' && !(isImportedFromQuickBooks && isHistoricalImport);
-  const canEditFinancial = canEditInvoice && !isImportedFromQuickBooks;
+  const canEditFinancial = canEditInvoice && !isImportedInvoice;
   const canEditInvoiceReceivable = !!invoice
     && isStaffUser
     && ['draft', 'billed', 'finalized', 'sent', 'partially_paid'].includes(invoiceStatus)
-    && !isImportedFromQuickBooks;
+    && !isImportedInvoice;
   const detailsLockMessage = getInvoiceEditLockMessage(invoiceStatus, "details");
   const receivableLockMessage = isImportedFromQuickBooks
     ? "Imported QuickBooks invoices are read-only for terms and due date."
@@ -1060,6 +1063,7 @@ export default function InvoiceDetailPage() {
     isStaffUser &&
     financialPaymentEligibility.payable &&
     !paymentActionsLocked &&
+    (!isImportedInvoice || (importedQuickBooksPaymentsEnabled && !!invoice.qbInvoiceId)) &&
     stripeConnected &&
     stripeChargesEnabled;
   const availableHostedPaymentProviders = [
@@ -2240,7 +2244,7 @@ export default function InvoiceDetailPage() {
                   return label && <p key={index} className="mt-2 text-sm">{label} {formatCurrencyFromCents(line.amountCents)}</p>;
                 })}
               {Number((invoice as any).sourceSettlementCents) > 0 && (
-                <p className="mt-3 text-sm">Settled in QuickBooks {formatCurrencyFromCents(Number((invoice as any).sourceSettlementCents))}</p>
+                <p className="mt-3 text-sm">Settled before import {formatCurrencyFromCents(Number((invoice as any).sourceSettlementCents))}</p>
               )}
               {isImportedFromQuickBooks ? (
                 <div className="mt-3 text-xs text-muted-foreground">Imported QuickBooks invoices are accounting history or active A/R snapshots only. Production workflow is disabled for this record.</div>
@@ -2784,7 +2788,7 @@ export default function InvoiceDetailPage() {
                           <AlertDescription>
                             <div className="space-y-2">
                               <div>
-                                Printers Hero reduces A/R immediately for local payments on imported QuickBooks invoices. Those payments still need to sync to QuickBooks and later reconcile against the refreshed QuickBooks balance snapshot.
+                                Recorded payments reduce Printers Hero A/R immediately. QuickBooks sync status tracks the separate accounting export.
                               </div>
                               {hasImportedQbPaymentSummary ? (
                                 <div className="flex flex-wrap gap-2 text-xs">
@@ -2847,7 +2851,7 @@ export default function InvoiceDetailPage() {
 
                       {paymentActionsLocked ? (
                         <div className="text-xs text-muted-foreground">
-                          Payments for imported QuickBooks invoices should be reconciled from QuickBooks until payment sync is enabled.
+                          {importedPaymentBlock}
                         </div>
                       ) : null}
 

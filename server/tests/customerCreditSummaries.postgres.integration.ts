@@ -200,7 +200,8 @@ test('mounted list routes use a fixed summary read and paid history adds nothing
       const statements = queries.mock.calls.map(([arg]) => typeof arg === 'string' ? arg : (arg as { text?: string }).text ?? '');
       return {
         summary: statements.filter(text => text.includes('from "customer_credit_summaries"')).length,
-        creditHistory: statements.filter(text => text.includes('from "invoices" left join "orders"') || text.includes('from "payments"')).length,
+        creditHistory: statements.filter(text => !text.includes('from "customer_credit_summaries"')
+          && (text.includes('from "invoices" left join "orders"') || text.includes('from "payments"'))).length,
       };
     } finally {
       queries.mockRestore();
@@ -217,6 +218,20 @@ test('mounted list routes use a fixed summary read and paid history adds nothing
   expect(await readLists()).toEqual({ summary: 2, creditHistory: 0 });
   expect((await positions(f)).get(customer.id)?.outstandingArCents).toBe(0);
   expect(await db.select({ id: invoices.id }).from(invoices).where(and(eq(invoices.organizationId, organizationId), eq(invoices.customerId, customer.id)))).toHaveLength(11000);
+});
+
+test('live and persisted customer views report the post-cutover Imported A/R balance', async () => {
+  const f = await fixture();
+  const { organizationId, userId, customer } = f;
+  const [invoice] = await db.insert(invoices).values({ organizationId, customerId: customer.id, invoiceNumber: 16120, status: 'billed',
+    total: '1000.00', totalCents: 100000, balanceDue: '200.00', createdByUserId: userId, importSource: 'csv', externalAccountingId: 'csv-ref',
+    historicalArState: 'historical_open_ar_reconciled', historicalArSourceBalanceCents: 20000, historicalArApprovedAt: new Date(),
+    historicalArApprovedByUserId: userId, historicalArApprovalEvidence: { sourceInvoiceId: 'csv-ref', customerId: customer.id,
+      sourceStatus: 'open', sourceDate: '2020-01-01', paymentEvidence: 'verified_ledger', originalCents: 100000, remainingCents: 20000 },
+  }).returning();
+  expect((await positions(f)).get(customer.id)?.outstandingArCents).toBe(20000);
+  await db.insert(payments).values({ organizationId, invoiceId: invoice.id, amount: '75.00', amountCents: 7500, provider: 'manual', status: 'succeeded' });
+  expect((await positions(f)).get(customer.id)?.outstandingArCents).toBe(12500);
 });
 
 test('a blocked summary commit does not delay a different customer, but a competing same-customer write waits', async () => {

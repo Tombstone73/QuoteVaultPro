@@ -1,3 +1,5 @@
+import { computeInvoicePaymentRollup, type PaymentRollupInput } from './rollups/invoicePaymentRollup';
+
 /** Imported documents carry their own A/R authority. Local Payment absence is not evidence of debt. */
 export const HISTORICAL_AR_STATES = [
   'historical_closed',
@@ -68,4 +70,31 @@ export function approvedHistoricalArBalanceCents(input: HistoricalArAuthorityInp
   return resolveHistoricalArState(input) === 'historical_open_ar_reconciled'
     ? Number(input.historicalArSourceBalanceCents)
     : 0;
+}
+
+export function importedReceivablePaymentBlockReason(invoice: HistoricalArAuthorityInput & { status?: string | null }): string | null {
+  const authority = resolveHistoricalArState(invoice);
+  if (!authority) return null;
+  if (invoice.isHistorical || authority === 'historical_closed') return 'Historical reference invoices cannot receive payments.';
+  if (authority !== 'historical_open_ar_reconciled') return 'Approve and reconcile the imported invoice as Active A/R before taking payment.';
+  if (String(invoice.status || '').trim().toLowerCase() === 'draft') return 'Imported drafts cannot receive payments.';
+  return null;
+}
+
+/** Apply the PH ledger to the approved cutover balance. A source Payment
+ * already linked at cutover is part of that balance, even if later reconciled
+ * to a local row. Exporting a new PH payment never changes the cutover evidence.
+ */
+export function computeCollectibleInvoicePaymentRollup(
+  invoice: HistoricalArAuthorityInput,
+  payments: readonly (PaymentRollupInput & { externalAccountingId?: string | null })[],
+  invoiceTotalCents = invoice.totalCents ?? 0,
+) {
+  if (!isImportedHistoricalInvoice(invoice)) return computeInvoicePaymentRollup({ invoiceTotalCents, payments: [...payments] });
+  const balance = approvedHistoricalArBalanceCents(invoice);
+  if (!balance) return computeInvoicePaymentRollup({ invoiceTotalCents: 0, payments: [] });
+  const links = (invoice.historicalArApprovalEvidence as { linkedTransactions?: unknown }).linkedTransactions;
+  const sourcePayments = new Set(Array.isArray(links) ? links.filter(link => link?.type === 'Payment').map(link => String(link.id)) : []);
+  return computeInvoicePaymentRollup({ invoiceTotalCents: balance, payments: payments.filter(payment =>
+    !payment.externalAccountingId || !sourcePayments.has(payment.externalAccountingId)) });
 }

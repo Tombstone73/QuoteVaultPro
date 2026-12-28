@@ -140,7 +140,7 @@ describe('normalizeInvoiceAccountingDisplay', () => {
     expect(normalized.displayStatus).toBe('Unpaid');
   });
 
-  test('open imported partial invoice derives paid from total minus QuickBooks balance', () => {
+  test('open imported partial invoice reports source settlement separately from local payments', () => {
     const normalized = normalizeInvoiceAccountingDisplay({
       importSource: 'quickbooks',
       customerId: 'customer-1', externalAccountingId: 'qb-2',
@@ -155,12 +155,13 @@ describe('normalizeInvoiceAccountingDisplay', () => {
       status: 'billed',
     });
 
-    expect(normalized.displayPaid).toBe(75);
+    expect(normalized.displayPaid).toBe(0);
+    expect(normalized.sourceSettlementCents).toBe(7500);
     expect(normalized.displayRemaining).toBe(25);
-    expect(normalized.displayStatus).toBe('Partially Paid');
+    expect(normalized.displayStatus).toBe('Partially Settled');
   });
 
-  test('approved source balance is authoritative; local Payment rows are diagnostics, not inferred debt changes', () => {
+  test('post-import PH payments reduce the approved balance whether or not they have synced', () => {
     const normalized = normalizeInvoiceAccountingDisplay({
       importSource: 'quickbooks',
       customerId: 'customer-1', externalAccountingId: 'qb-3',
@@ -179,9 +180,9 @@ describe('normalizeInvoiceAccountingDisplay', () => {
       ],
     });
 
-    expect(normalized.displayPaid).toBe(0);
-    expect(normalized.displayRemaining).toBe(100);
-    expect(normalized.displayStatus).toBe('Unpaid');
+    expect(normalized.displayPaid).toBe(40);
+    expect(normalized.displayRemaining).toBe(60);
+    expect(normalized.displayStatus).toBe('Partially Paid');
     expect(normalized.importedQuickBooksPaymentSummary.pendingSyncCents).toBe(2500);
     expect(normalized.importedQuickBooksPaymentSummary.syncedUnreconciledCents).toBe(1500);
     expect(normalized.importedQuickBooksPaymentSummary.unreconciledCents).toBe(4000);
@@ -192,7 +193,7 @@ describe('normalizeInvoiceAccountingDisplay', () => {
       importSource: 'quickbooks',
       customerId: 'customer-1', externalAccountingId: 'qb-4',
       historicalArState: 'historical_open_ar_reconciled', historicalArSourceBalanceCents: 6000,
-      historicalArApprovedAt: '2026-01-01', historicalArApprovedByUserId: 'reviewer', historicalArApprovalEvidence: { sourceInvoiceId: 'qb-4', customerId: 'customer-1', originalCents: 10000, remainingCents: 6000, sourceStatus: 'open', sourceDate: '2025-01-01', paymentEvidence: 'source-ledger' },
+      historicalArApprovedAt: '2026-01-01', historicalArApprovedByUserId: 'reviewer', historicalArApprovalEvidence: { sourceInvoiceId: 'qb-4', customerId: 'customer-1', originalCents: 10000, remainingCents: 6000, sourceStatus: 'open', sourceDate: '2025-01-01', paymentEvidence: 'source-ledger', linkedTransactions: [{ type: 'Payment', id: 'qb_pay_1' }] },
       isHistorical: false,
       total: '100.00',
       totalCents: 10000,
@@ -212,7 +213,8 @@ describe('normalizeInvoiceAccountingDisplay', () => {
       ],
     });
 
-    expect(normalized.displayPaid).toBe(40);
+    expect(normalized.displayPaid).toBe(0);
+    expect(normalized.sourceSettlementCents).toBe(4000);
     expect(normalized.displayRemaining).toBe(60);
     expect(normalized.importedQuickBooksPaymentSummary.reconciledCents).toBe(4000);
     expect(normalized.importedQuickBooksPaymentSummary.unreconciledCents).toBe(0);
@@ -226,7 +228,7 @@ describe('resolveInvoicePdfFinancialSummary', () => {
     ['native paid', { totalCents: 10000, status: 'paid', payments: [{ status: 'captured', amountCents: 10000 }] }, { totalCents: 10000, amountPaidCents: 10000, amountDueCents: 0, creditCents: 0, statusLabel: 'Paid' }],
     ['native credit due after Order price decrease', { totalCents: 45000, status: 'credit', payments: [{ status: 'succeeded', amountCents: 50000 }] }, { totalCents: 45000, amountPaidCents: 50000, amountDueCents: 0, creditCents: 5000, statusLabel: 'Credit / Refund Due' }],
     ['unapproved QuickBooks balance', { totalCents: 10000, status: 'billed', importSource: 'quickbooks', qbImportBalanceDue: '100.00' }, { totalCents: 10000, amountPaidCents: 0, amountDueCents: 0, creditCents: 0, statusLabel: 'Historical Review Required' }],
-    ['approved imported partial', { totalCents: 10000, status: 'billed', importSource: 'quickbooks', customerId: 'customer-1', externalAccountingId: 'qb-5', historicalArState: 'historical_open_ar_reconciled', historicalArSourceBalanceCents: 4000, historicalArApprovedAt: '2026-01-01', historicalArApprovedByUserId: 'reviewer', historicalArApprovalEvidence: { sourceInvoiceId: 'qb-5', customerId: 'customer-1', originalCents: 10000, remainingCents: 4000, sourceStatus: 'open', sourceDate: '2025-01-01', paymentEvidence: 'source-ledger' } }, { totalCents: 10000, amountPaidCents: 6000, amountDueCents: 4000, creditCents: 0, statusLabel: 'Partially Paid' }],
+    ['approved imported partial', { totalCents: 10000, status: 'billed', importSource: 'quickbooks', customerId: 'customer-1', externalAccountingId: 'qb-5', historicalArState: 'historical_open_ar_reconciled', historicalArSourceBalanceCents: 4000, historicalArApprovedAt: '2026-01-01', historicalArApprovedByUserId: 'reviewer', historicalArApprovalEvidence: { sourceInvoiceId: 'qb-5', customerId: 'customer-1', originalCents: 10000, remainingCents: 4000, sourceStatus: 'open', sourceDate: '2025-01-01', paymentEvidence: 'source-ledger' } }, { totalCents: 10000, amountPaidCents: 0, amountDueCents: 4000, creditCents: 0, statusLabel: 'Partially Settled' }],
     ['historical QuickBooks paid without local payments', { totalCents: 6000, status: 'paid', importSource: 'quickbooks', isHistorical: true, historicalArState: 'historical_closed', qbImportBalanceDue: '0.00', payments: [] }, { totalCents: 6000, amountPaidCents: 6000, amountDueCents: 0, creditCents: 0, statusLabel: 'Paid' }],
     ['native refund', { totalCents: 750, status: 'paid', payments: [{ status: 'succeeded', amountCents: 750 }, { status: 'refunded', amountCents: 200 }] }, { totalCents: 750, amountPaidCents: 550, amountDueCents: 200, creditCents: 0, statusLabel: 'Partially Paid' }],
   ])('%s keeps every PDF field on the canonical financial projection', (_name, invoice, expected) => {
