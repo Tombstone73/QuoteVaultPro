@@ -99,25 +99,9 @@ export function useAssistantConversationPlans(conversationId: string | null, ena
     queryKey: [...conversationsKey, conversationId, "plans"],
     enabled: enabled && Boolean(conversationId),
     retry: false,
-    queryFn: async (): Promise<{ plans: AssistantExecutionPlan[]; continuationPlanId: string | null }> => {
+    queryFn: async (): Promise<AssistantExecutionPlan[]> => {
       const response = await apiRequest("GET", `/api/assistant/conversations/${encodeURIComponent(conversationId!)}/plans`);
-      const body = await response.json() as { data: AssistantExecutionPlan[]; continuationPlanId?: string | null };
-      return { plans: body.data, continuationPlanId: body.continuationPlanId ?? null };
-    },
-  });
-}
-
-export function useContinueAssistantExecution() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async ({ planId }: { planId: string; conversationId: string }) => {
-      await apiRequest("POST", `/api/assistant/plans/${encodeURIComponent(planId)}/continuation`, {});
-    },
-    onSettled: async (_data, _error, { conversationId }) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: [...conversationsKey, conversationId], exact: true }),
-        queryClient.invalidateQueries({ queryKey: [...conversationsKey, conversationId, "plans"], exact: true }),
-      ]);
+      return unwrap<AssistantExecutionPlan[]>(await response.json());
     },
   });
 }

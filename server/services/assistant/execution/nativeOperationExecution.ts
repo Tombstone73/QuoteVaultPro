@@ -35,19 +35,12 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
       eq(aiMessages.orgId, actor.organizationId), eq(aiMessages.actorUserId, actor.userId), eq(aiMessages.conversationId, conversationId), eq(aiMessages.turnId, turnId))).for('share');
     const replies = messages.filter(m => m.role === 'assistant');
     const cards = replies.flatMap(m => m.cards.filter(c => c.kind === 'action_proposal' || c.kind === 'action_plan'));
-    const origin = messages.find(m => m.role === 'user' || (m.role === 'system' && replies[0]?.evidence?.continuation));
-    if (replies.length !== 1 || messages.length !== 2 || !origin || cards.length !== 1 || cards[0].kind !== 'action_proposal' ||
+    if (replies.length !== 1 || messages.filter(m => m.role === 'user').length !== 1 || cards.length !== 1 || cards[0].kind !== 'action_proposal' ||
       !isDeepStrictEqual(readNativeReview(cards[0].plan, owner), review)) throw stale();
     const [existingPlan]=await tx.select({status:aiExecutionPlans.status}).from(aiExecutionPlans).where(and(
       eq(aiExecutionPlans.id,review.proposalId),eq(aiExecutionPlans.orgId,actor.organizationId),eq(aiExecutionPlans.userId,actor.userId),
       eq(aiExecutionPlans.conversationId,conversationId))).limit(1);
     const completed=['succeeded','partially_failed'].includes(existingPlan?.status??'');
-    if (!completed) {
-      const [newer] = await tx.select({id:aiMessages.id}).from(aiMessages).where(and(
-        eq(aiMessages.orgId, actor.organizationId), eq(aiMessages.conversationId, conversationId),
-        gt(aiMessages.sequence, replies[0].sequence))).limit(1);
-      if (newer) throw stale();
-    }
     if (review.supersedesProposalId) {
       const [parent]=await tx.select({status:aiExecutionPlans.status}).from(aiExecutionPlans).where(and(
         eq(aiExecutionPlans.id,review.supersedesProposalId),eq(aiExecutionPlans.orgId,actor.organizationId),eq(aiExecutionPlans.userId,actor.userId),
@@ -60,7 +53,7 @@ export async function runNativeReview(registry: StaffOperationRegistry, actor: S
       sql`${aiMessages.structuredCards} @> ${JSON.stringify([{plan:{supersedesProposalId:review.proposalId}}])}::jsonb`)).limit(1);
     if (replacement && !completed) throw stale();
 
-    const bound = await tx.select({id:aiMessageAttachments.id}).from(aiMessageAttachments).where(and(eq(aiMessageAttachments.orgId,actor.organizationId),eq(aiMessageAttachments.uploadedByUserId,actor.userId),eq(aiMessageAttachments.conversationId,conversationId),eq(aiMessageAttachments.messageId,origin.id)));
+    const bound = await tx.select({id:aiMessageAttachments.id}).from(aiMessageAttachments).where(and(eq(aiMessageAttachments.orgId,actor.organizationId),eq(aiMessageAttachments.uploadedByUserId,actor.userId),eq(aiMessageAttachments.conversationId,conversationId),eq(aiMessageAttachments.messageId,messages.find(m=>m.role==='user')!.id)));
     const sourceActor={...actor,sourceContext:{conversationId,activeAttachmentIds:bound.length?bound.map(r=>r.id):replies[0].evidence?.attachmentIds??[]}};
     const current = async () => {
       const actual = await registry.preview(review.operation, sourceActor, review.snapshot.input, tx);

@@ -80,13 +80,12 @@ function conversationSummary(row: any) {
 function conversationDetail(row: any) {
   return {
     ...conversationSummary(row),
-    messages: row.messages.filter((message: any) => message.role !== "system").map((message: any) => messageDto(message)),
+    messages: row.messages.map((message: any) => messageDto(message)),
   };
 }
 
 function messageDto(message: any, turnId = message.turnId) {
   const rawCards = Array.isArray(message.structuredCards) ? message.structuredCards : [];
-  const responseState = responseStateForCards(rawCards);
   return {
     id: message.id,
     role: message.role,
@@ -95,7 +94,7 @@ function messageDto(message: any, turnId = message.turnId) {
     // intentionally read only to derive the server-owned presentation then
     // stripped before the browser receives its visible card collection.
     presentation: responsePresentationForCards(rawCards),
-    responseState: message.cleanEvidence?.continuation && responseState ? { ...responseState, retryable: false } : responseState,
+    responseState: responseStateForCards(rawCards),
     structuredCards: withTurnBoundProposals(rawCards.filter((card: any) => card?.kind !== "response_presentation"), turnId),
     attachments: Array.isArray(message.attachments) ? message.attachments : [],
     provider: message.provider ?? null,
