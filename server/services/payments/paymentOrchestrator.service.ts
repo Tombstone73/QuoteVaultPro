@@ -2,7 +2,7 @@ import { and, desc, eq, inArray } from "drizzle-orm";
 import { db } from "../../db";
 import { invoices, orders, payments } from "../../../shared/schema";
 import { normalizeInvoiceAccountingDisplay } from "../../../shared/invoiceAccountingDisplay";
-import { resolveHistoricalArState } from "../../../shared/historicalArAuthority";
+import { importedReceivablePaymentBlockReason } from "../../../shared/historicalArAuthority";
 import { resolveHostedPaymentProvider, type ConfiguredPaymentProvider, type HostedPaymentProvider } from "../../../shared/paymentProviderResolution";
 import {
   getInvoiceFinancialPaymentEligibility,
@@ -29,15 +29,6 @@ function buildDisplayNumber(invoice: Record<string, any>): string | null {
   if (display) return display;
   if (invoice.numberCore != null) return String(invoice.numberCore);
   if (invoice.invoiceNumber != null) return String(invoice.invoiceNumber);
-  return null;
-}
-
-function getImportedQuickBooksBlockReason(invoice: Record<string, any>, remainingBalanceCents: number): string | null {
-  if (String(invoice.importSource || "").trim().toLowerCase() !== "quickbooks") return null;
-  if (resolveHistoricalArState(invoice) !== 'historical_open_ar_reconciled') return "Imported invoice is not approved as open A/R.";
-  if (Boolean(invoice.isHistorical)) return "Historical imported QuickBooks invoices cannot accept payments.";
-  if (!String(invoice.qbInvoiceId || "").trim()) return "Imported QuickBooks invoice is missing its QuickBooks Invoice ID.";
-  if (remainingBalanceCents <= 0) return "Invoice is already paid.";
   return null;
 }
 
@@ -70,7 +61,7 @@ export function getInvoicePaymentEligibility(input: {
   }, 0);
   const amountPaidCents = Math.max(0, asCents(normalized.displayPaidCents ?? fallbackPaidCents));
   const remainingBalanceCents = Math.max(0, asCents(normalized.displayRemainingCents ?? (totalCents - amountPaidCents)));
-  const importedBlock = getImportedQuickBooksBlockReason(input.invoice, remainingBalanceCents);
+  const importedBlock = importedReceivablePaymentBlockReason(input.invoice);
   if (importedBlock) return { payable: false, blockedReason: importedBlock, amountPaidCents, remainingBalanceCents };
   const financialEligibility = getInvoiceFinancialPaymentEligibility({ invoiceStatus: status, remainingCents: remainingBalanceCents });
   return { ...financialEligibility, amountPaidCents, remainingBalanceCents };

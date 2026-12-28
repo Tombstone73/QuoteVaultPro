@@ -55,7 +55,7 @@ import { hasAdminOrOwnerOperationalRole } from "@shared/roleAccess";
 import { readPaymentReceiptHistory } from "../services/paymentReceiptHistoryService";
 import type { PaymentReceipt } from "@shared/paymentReceiptHistory";
 import { canonicalInvoiceCustomerId } from "../services/invoiceCustomerProjection";
-import { approvedImportedArSql, importedHistoricalInvoiceSql } from "../lib/historicalArAuthoritySql";
+import { importedArRemainingCentsSql, importedHistoricalInvoiceSql } from "../lib/historicalArAuthoritySql";
 import {
   CanonicalCustomerContactError,
   canonicalCustomerContactOperations,
@@ -76,8 +76,7 @@ import {
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 
 const customerSafeInvoiceBalanceSql = sql<string>`case
-  when ${importedHistoricalInvoiceSql} then case when ${approvedImportedArSql}
-    then (${invoices.historicalArSourceBalanceCents}::numeric / 100)::text else '0' end
+  when ${importedHistoricalInvoiceSql} then (${importedArRemainingCentsSql}::numeric / 100)::text
   else coalesce(${invoices.balanceDue}, '0')::text end`;
 
 const linkExistingContactSchema = z.object({

@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, notInArray } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 
 import { customerCreditSummaries, invoices, orderLineItems, orders, payments, products } from "@shared/schema";
 import { buildCustomerCreditExposure, creditExposureFromTotals, parseMoneyToCents, type CustomerCreditExposure, type CustomerExposureInvoice } from "@shared/customerCreditExposure";
@@ -142,18 +142,33 @@ export async function getPersistedCustomerCreditExposures(
 ): Promise<Map<string, CustomerCreditExposure>> {
   if (!customers.length) return new Map();
 
-  const rows = await runner.select().from(customerCreditSummaries).where(and(
+  // The persisted projection holds the approved cutover balance for imports.
+  // When a customer has post-import ledger activity, use the same canonical
+  // read as Customer Detail so credit policy sees the settled balance too.
+  const customerIds = customers.map(customer => customer.id);
+  const importedSettlement = runner.select({ customerId: canonicalInvoiceCustomerId.as('effective_customer_id') })
+    .from(invoices)
+    .leftJoin(orders, and(eq(orders.id, invoices.orderId), eq(orders.organizationId, organizationId)))
+    .innerJoin(payments, and(eq(payments.invoiceId, invoices.id), eq(payments.organizationId, organizationId)))
+    .where(and(eq(invoices.organizationId, organizationId), inArray(canonicalInvoiceCustomerId, customerIds),
+      eq(invoices.historicalArState, 'historical_open_ar_reconciled')))
+    .groupBy(canonicalInvoiceCustomerId).as('imported_settlements');
+  const rows = await runner.select({
+    summary: customerCreditSummaries,
+    hasImportedSettlement: sql<boolean>`${importedSettlement.customerId} is not null`,
+  }).from(customerCreditSummaries).leftJoin(importedSettlement, eq(importedSettlement.customerId, customerCreditSummaries.customerId)).where(and(
     eq(customerCreditSummaries.organizationId, organizationId),
-    inArray(customerCreditSummaries.customerId, customers.map((customer) => customer.id)),
+    inArray(customerCreditSummaries.customerId, customerIds),
   ));
-  const byCustomer = new Map(rows.map((row) => [row.customerId, row]));
+  const byCustomer = new Map(rows.map(({ summary, hasImportedSettlement }) => [summary.customerId, { summary, hasImportedSettlement }]));
+  const live = await getCustomerCreditExposures(organizationId, customers.filter(customer => byCustomer.get(customer.id)?.hasImportedSettlement), runner);
   const result = new Map<string, CustomerCreditExposure>();
   for (const customer of customers) {
     const row = byCustomer.get(customer.id);
     if (!row) {
       throw Object.assign(new Error("Customer credit totals are unavailable. Retry or contact support."), { statusCode: 503 });
     }
-    result.set(customer.id, creditExposureFromTotals(customer.creditLimit, row, isCreditLimitConfigured(customer)));
+    result.set(customer.id, live.get(customer.id) ?? creditExposureFromTotals(customer.creditLimit, row.summary, isCreditLimitConfigured(customer)));
   }
   return result;
 }

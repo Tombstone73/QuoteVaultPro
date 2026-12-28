@@ -17,3 +17,12 @@ test("invoice detail preserves HTTP status and only renders not-found for 404", 
   expect(page).toContain("Unable to load invoice");
   expect(page).toContain("onClick={() => void refetch()}");
 });
+
+test('manual payment uses imported receivable authority and refreshes related receivable views', () => {
+  const hook = readClient('src/hooks/useInvoices.ts');
+  const page = readClient('src/pages/invoice-detail.tsx');
+  expect(page).toContain('importedReceivablePaymentBlockReason(invoice)');
+  expect(page).toContain('Recorded payments reduce Printers Hero A/R immediately.');
+  expect(page).not.toContain('Payments for imported QuickBooks invoices should be reconciled from QuickBooks');
+  for (const query of ['accounts-receivable-report', 'customerFinancialExposure', 'customer-current-statement', '/transactions']) expect(hook).toContain(query);
+});

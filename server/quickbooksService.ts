@@ -12,7 +12,9 @@ import { getBillableBundleRoots } from './services/lineItemBundles';
 import { eq, and, asc, desc, or, isNull, isNotNull, inArray, sql } from 'drizzle-orm';
 import type { Customer } from '../shared/schema';
 import { getInvoiceQuickBooksApprovalEligibility, isInvoiceApprovedForAccounting } from './lib/invoiceAccountingApproval';
-import { resolveHistoricalArState } from '../shared/historicalArAuthority';
+import { importedReceivablePaymentBlockReason, resolveHistoricalArState } from '../shared/historicalArAuthority';
+import { isBlockedInvoiceStatus } from '../shared/paymentOrchestration';
+import { lockInvoicePaymentContext } from './services/invoicePaymentSession.service';
 import {
   assertQuickBooksDocumentNumber,
   buildQuickBooksPaymentPayload,
@@ -1527,6 +1529,114 @@ async function syncInvoiceWithReconciledOwnership(organizationId: string, invoic
   return { qbInvoiceId: qb.Id, invoiceVersion: Number(invoice.invoiceVersion || 1) };
 }
 
+async function syncImportedReceivableTender(organizationId: string, selectedPayment: typeof payments.$inferSelect) {
+  const batchId = selectedPayment.customerPaymentBatchId;
+  const tenderScope = and(eq(payments.organizationId, organizationId), batchId
+    ? eq(payments.customerPaymentBatchId, batchId) : eq(payments.id, selectedPayment.id));
+  return db.transaction(async tx => {
+    const context = await tx.select({ invoiceId: payments.invoiceId }).from(payments).where(tenderScope);
+    await lockInvoicePaymentContext(tx, organizationId, context.map(row => row.invoiceId));
+    const allocations = await tx.select({ payment: payments, invoice: invoices }).from(payments)
+      .innerJoin(invoices, and(eq(invoices.id, payments.invoiceId), eq(invoices.organizationId, organizationId)))
+      .where(tenderScope).orderBy(asc(payments.id));
+    const [batch] = batchId ? await tx.select().from(customerPaymentBatches).where(and(
+      eq(customerPaymentBatches.organizationId, organizationId), eq(customerPaymentBatches.id, batchId),
+    )).limit(1) : [];
+    const totalCents = allocations.reduce((sum, row) => sum + row.payment.amountCents, 0);
+    if (!allocations.length || allocations.length !== context.length || (batchId && (
+      !batch || batch.provider !== 'manual' || batch.status !== 'succeeded' || totalCents !== batch.amountCents
+      || allocations.some(row => row.payment.metadata?.quickBooksReceivableTender !== true)
+    ))) throw new Error('This customer payment requires whole-tender accounting review.');
+
+    const customerId = batch?.customerId || allocations[0].invoice.customerId;
+    const [customer] = await tx.select().from(customers).where(and(
+      eq(customers.organizationId, organizationId), eq(customers.id, customerId || ''),
+    )).limit(1);
+    const qbCustomerId = customer?.externalAccountingId?.trim();
+    const connection = await getActiveConnection(organizationId);
+    if (!qbCustomerId || !connection?.companyId) throw new Error('Verify the connected QuickBooks company and existing customer mapping.');
+    const currency = batch?.currency || selectedPayment.currency;
+    const lines = [];
+    for (const { invoice, payment } of allocations) {
+      if (invoice.customerId !== customerId || invoice.contactId && !customerId || invoice.currency !== currency || payment.currency !== currency
+        || !['succeeded', 'captured'].includes(payment.status) || payment.amountCents <= 0 || isBlockedInvoiceStatus(invoice.status)) {
+        throw new Error('A payment allocation changed or has a conflicting billing owner, status, or currency. Review the original tender.');
+      }
+      await assertBillingOwnershipReconciled(organizationId, invoice.id, tx);
+      const linkedId = invoice.qbInvoiceId?.trim();
+      if (!linkedId) throw new Error('Waiting for a verified QuickBooks invoice mapping for every allocation.');
+      if (resolveHistoricalArState(invoice) !== null) {
+        const evidence = invoice.historicalArApprovalEvidence as { sourceCompanyId?: string; sourceCustomerId?: string; sourceInvoiceId?: string } | null;
+        if (importedReceivablePaymentBlockReason(invoice) || invoice.importSource?.trim().toLowerCase() !== 'quickbooks'
+          || evidence?.sourceCompanyId !== connection.companyId || evidence.sourceCustomerId !== qbCustomerId || evidence.sourceInvoiceId !== linkedId) {
+          throw new Error('The imported invoice and its approved QuickBooks company, customer, and invoice mapping must agree.');
+        }
+      } else if (!isInvoiceApprovedForAccounting(invoice)) {
+        throw new Error('Waiting for accounting approval on every native invoice allocation.');
+      }
+      lines.push({ Amount: payment.amountCents / 100, LinkedTxn: [{ TxnId: linkedId, TxnType: 'Invoice' }] });
+    }
+    const expected = new Map(lines.map(line => [line.LinkedTxn[0].TxnId, sourceMoneyCents(line.Amount)]));
+    if (expected.size !== lines.length) throw new Error('Multiple local invoices map to the same QuickBooks invoice. Review the accounting mapping.');
+    const identity = `PrintersHero receipt ${batchId || selectedPayment.id}`;
+    const digest = crypto.createHash('sha256').update(`${organizationId}:${identity}`).digest('hex');
+    const reference = `PH-${digest.slice(0, 17)}`;
+    const request = (method: 'GET' | 'POST', endpoint: string, body?: unknown) =>
+      makeQBRequest(method, endpoint, body, organizationId, connection.companyId, AbortSignal.timeout(15_000));
+    const verify = (payment: any) => {
+      const observed = new Map<string, number | null>();
+      for (const line of Array.isArray(payment?.Line) ? payment.Line : []) {
+        const link = line.LinkedTxn?.[0];
+        const id = String(link?.TxnId ?? '');
+        if (line.LinkedTxn?.length !== 1 || link.TxnType !== 'Invoice' || observed.has(id)) throw new Error('QuickBooks returned unexpected payment lines.');
+        observed.set(id, sourceMoneyCents(line.Amount));
+      }
+      if (!payment?.Id || payment.PaymentRefNum !== reference || payment.PrivateNote !== identity || String(payment.CustomerRef?.value) !== qbCustomerId
+        || String(payment.CurrencyRef?.value ?? 'USD') !== currency || sourceMoneyCents(payment.TotalAmt) !== totalCents
+        || sourceMoneyCents(payment.UnappliedAmt ?? 0) !== 0 || observed.size !== expected.size
+        || [...expected].some(([id, amount]) => observed.get(id) !== amount)) {
+        throw new Error('QuickBooks payment does not match the reviewed tender. Reconcile the existing accounting entry before retrying.');
+      }
+      return String(payment.Id);
+    };
+    const externalIds = new Set(allocations.map(row => row.payment.externalAccountingId).filter(Boolean));
+    if (externalIds.size > 1) throw new Error('Multiple QuickBooks payments are already linked to this tender. Review before retrying.');
+    const linkedPaymentId = [...externalIds][0];
+    let receipt = linkedPaymentId ? (await request('GET', `/payment/${encodeURIComponent(linkedPaymentId)}`))?.Payment : null;
+    if (linkedPaymentId && !receipt) throw new Error('The linked QuickBooks payment is unavailable. Reconcile it before retrying.');
+    if (!receipt) {
+      const query = `SELECT * FROM Payment WHERE PaymentRefNum = '${reference}' MAXRESULTS 2`;
+      const found = (await request('GET', `/query?query=${encodeURIComponent(query)}`))?.QueryResponse?.Payment ?? [];
+      if (found.length > 1) throw new Error('QuickBooks returned duplicate payment reference matches.');
+      receipt = found[0];
+    }
+    if (!receipt) {
+      for (const [id, amount] of expected) {
+        const source = (await request('GET', `/invoice/${encodeURIComponent(id)}`))?.Invoice;
+        if (String(source?.Id) !== id || String(source?.CustomerRef?.value) !== qbCustomerId
+          || String(source?.CurrencyRef?.value ?? 'USD') !== currency || (sourceMoneyCents(source?.Balance) ?? -1) < amount!) {
+          throw new Error('QuickBooks invoice ownership, currency, or available balance changed. Review before exporting the PH tender.');
+        }
+      }
+      const txnDate = batch?.appliedAt ?? selectedPayment.paidAt ?? selectedPayment.appliedAt;
+      receipt = (await request('POST', `/payment?requestid=ph-${digest.slice(0, 44)}`, {
+        CustomerRef: { value: qbCustomerId }, TotalAmt: totalCents / 100, TxnDate: txnDate.toISOString().slice(0, 10),
+        ...(currency === 'USD' ? {} : { CurrencyRef: { value: currency } }),
+        PaymentRefNum: reference, PrivateNote: identity, Line: lines,
+      }))?.Payment;
+    }
+    const qbPaymentId = verify(receipt);
+    // PaymentRefNum identifies one external tender. Each allocation can point
+    // to that external Payment ID, but the reference column is unique per org.
+    const referenceOwner = allocations[0].payment.id;
+    await tx.update(payments).set({ externalAccountingId: qbPaymentId, syncStatus: 'synced',
+      quickbooksPaymentReference: sql`case when ${payments.id} = ${referenceOwner}
+        then coalesce(${payments.quickbooksPaymentReference}, ${reference}) else ${payments.quickbooksPaymentReference} end`,
+      syncError: null, syncedAt: new Date(), updatedAt: new Date() }).where(tenderScope);
+    return { qbPaymentId };
+  });
+}
+
 export async function syncSinglePaymentToQuickBooksForOrganization(organizationId: string, paymentId: string): Promise<{ qbPaymentId: string }>{
   const [payment] = await db
     .select()
@@ -1544,6 +1654,12 @@ export async function syncSinglePaymentToQuickBooksForOrganization(organizationI
     .where(and(eq(invoices.id, (payment as any).invoiceId), eq(invoices.organizationId, organizationId)))
     .limit(1);
   if (!invoice) throw new Error('Invoice not found for payment');
+  if (payment.metadata?.quickBooksReceivableTender === true || payment.metadata?.quickBooksImportedReceivable === true) {
+    return syncImportedReceivableTender(organizationId, payment);
+  }
+  if (payment.customerPaymentBatchId) {
+    throw new Error('This customer payment needs whole-tender accounting review before QuickBooks synchronization.');
+  }
   if (resolveHistoricalArState(invoice) !== null) {
     throw Object.assign(new Error('Imported invoice payments require source reconciliation, not native QuickBooks sync.'), { code: 'IMPORTED_PAYMENT_QB_SYNC_BLOCKED', statusCode: 409 });
   }
@@ -1574,15 +1690,6 @@ export async function syncSinglePaymentToQuickBooksForOrganization(organizationI
   const customerContext = await getCanonicalInvoiceCustomerContext({ organizationId, invoiceId: invoice.id });
   if (customerContext && customerContext.storedCustomerId !== customerContext.resolvedCustomerId) {
     throw new Error('Invoice and Order billing ownership differ. Reconcile the stored billing owner before QuickBooks transmission.');
-  }
-  if (payment.customerPaymentBatchId) {
-    const [batch] = await db.select().from(customerPaymentBatches).where(and(
-      eq(customerPaymentBatches.id, payment.customerPaymentBatchId),
-      eq(customerPaymentBatches.organizationId, organizationId),
-    )).limit(1);
-    if (!batch || batch.customerId !== customerContext?.resolvedCustomerId) {
-      throw new Error('Payment batch and Invoice billing ownership differ. Accounting reconciliation is required.');
-    }
   }
   const customer = customerContext?.customer ?? null;
   if (!customer) throw new Error('Customer not found for invoice');

@@ -4,7 +4,7 @@ import request from 'supertest';
 import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
 import { and, eq, sql } from 'drizzle-orm';
 import { db } from '../db';
-import { auditLogs, customerContacts, customerPaymentBatches, customers, invoices, orders, organizations, payments, userOrganizations, users } from '@shared/schema';
+import { auditLogs, customerAccountCreditApplicationBatches, customerAccountCreditApplications, customerAccountCredits, customerContacts, customerPaymentBatches, customers, invoices, oauthConnections, orders, organizations, payments, userOrganizations, users } from '@shared/schema';
 import { previewCustomerPayment, recordCustomerPayment } from '../services/billing/customerPaymentOperations';
 import { addBusinessCalendarDays, organizationBusinessToday } from '../lib/orderDueDate';
 jest.unstable_mockModule('sharp',()=>({default:()=>{throw new Error('No image processing in synthetic payment tests');}}));
@@ -20,7 +20,13 @@ beforeAll(async()=>{
  const {registerMvpInvoicingRoutes}=await import('../routes/mvpInvoicing.routes');await registerMvpInvoicingRoutes(app,{isAuthenticated:auth,tenantContext:auth});
 },180000);
 afterAll(async()=>{
- if(org){await db.delete(payments).where(eq(payments.organizationId,org));await db.delete(customerPaymentBatches).where(eq(customerPaymentBatches.organizationId,org));await db.delete(auditLogs).where(eq(auditLogs.organizationId,org));await db.delete(invoices).where(eq(invoices.organizationId,org));await db.delete(orders).where(eq(orders.organizationId,org));await db.delete(customerContacts).where(eq(customerContacts.organizationId,org));await db.delete(customers).where(eq(customers.organizationId,org));await db.delete(organizations).where(eq(organizations.id,org));}if(actor)await db.delete(users).where(eq(users.id,actor));
+ if (org) {
+   await db.delete(payments).where(eq(payments.organizationId, org));
+   await db.delete(customerAccountCreditApplications).where(eq(customerAccountCreditApplications.organizationId, org));
+   await db.delete(customerAccountCreditApplicationBatches).where(eq(customerAccountCreditApplicationBatches.organizationId, org));
+   await db.delete(customerAccountCredits).where(eq(customerAccountCredits.organizationId, org));
+ }
+ if(org){await db.delete(customerPaymentBatches).where(eq(customerPaymentBatches.organizationId,org));await db.delete(auditLogs).where(eq(auditLogs.organizationId,org));await db.delete(invoices).where(eq(invoices.organizationId,org));await db.delete(orders).where(eq(orders.organizationId,org));await db.delete(customerContacts).where(eq(customerContacts.organizationId,org));await db.delete(customers).where(eq(customers.organizationId,org));await db.delete(organizations).where(eq(organizations.id,org));}if(actor)await db.delete(users).where(eq(users.id,actor));
 });
 async function nativeInvoice(){
  const order=(await db.insert(orders).values({organizationId:org,customerId:customer,orderNumber:'SYNTH-'+randomUUID(),createdByUserId:actor,state:'production_complete',status:'completed'}).returning())[0];
@@ -66,7 +72,7 @@ test('customer receivables reconcile with the header, filter before paging and s
   const draft = await issue(-4, { status: 'draft', accountingApprovedAt: null, accountingApprovedVersion: null });
   const voided = await issue(-5, { status: 'void' });
   const imported = await issue(-6, {
-    importSource: 'quickbooks', isHistorical: true, qbInvoiceId: 'synthetic-import', historicalArState: 'historical_open_ar_reconciled',
+    importSource: 'quickbooks', isHistorical: false, qbInvoiceId: 'synthetic-import', historicalArState: 'historical_open_ar_reconciled',
     historicalArSourceBalanceCents: 4000, historicalArApprovedAt: due(-10), historicalArApprovedByUserId: actor,
     historicalArApprovalEvidence: { customerId: buyer.id, sourceInvoiceId: 'synthetic-import', sourceStatus: 'open', sourceDate: today,
       paymentEvidence: 'quickbooks_invoice_balance', originalCents: 10000, remainingCents: 4000, settledInSourceCents: 6000 },
@@ -83,7 +89,7 @@ test('customer receivables reconcile with the header, filter before paging and s
   const first = await list('outstanding_ar', { pageSize: 2 });
   expect(first.status).toBe(200);
   expect(first.body.pagination).toMatchObject({ totalCount: 6, totalPages: 3 });
-  expect(first.body.customerReceivableTotals).toEqual([{ currency: 'USD', remainingCents: initial.outstandingArCents, payableCount: 5, blockedCount: 1, blockedCents: 4000 }]);
+  expect(first.body.customerReceivableTotals).toEqual([{ currency: 'USD', remainingCents: initial.outstandingArCents, payableCount: 6, blockedCount: 0, blockedCents: 0 }]);
   expect(ids(first)).toEqual([imported.id, partial.id]);
   expect(first.body.data[1].customerReceivable).toMatchObject({ daysOverdue: 2, remainingCents: 7000 });
   expect(ids(await list('outstanding_ar', { page: 3, pageSize: 2 }))).toEqual([tomorrow.id, undated.id]);
@@ -99,8 +105,8 @@ test('customer receivables reconcile with the header, filter before paging and s
   expect(ids(await list('unpaid'))).toEqual([draft.id, yesterday.id, tomorrow.id, undated.id]);
   const snapshot = await request(app).get('/api/invoices/customer-payment/matching').query({ customerId: buyer.id, filter: 'outstanding_ar' });
   expect(snapshot.status).toBe(200);
-  expect(snapshot.body.data).toHaveLength(5);
-  expect(snapshot.body.data).toEqual(expect.arrayContaining([{ invoiceId: credit.id, remainingCents: 8000, currency: 'USD' }, { invoiceId: partial.id, remainingCents: 7000, currency: 'USD' }]));
+  expect(snapshot.body.data).toHaveLength(6);
+  expect(snapshot.body.data).toEqual(expect.arrayContaining([{ invoiceId: credit.id, remainingCents: 8000, currency: 'USD' }, { invoiceId: partial.id, remainingCents: 7000, currency: 'USD' }, { invoiceId: imported.id, remainingCents: 4000, currency: 'USD' }]));
   const newlyMatching = await issue(4);
   expect(snapshot.body.data.some((entry: { invoiceId: string }) => entry.invoiceId === newlyMatching.id)).toBe(false);
   const selected = [partial.id, credit.id];
@@ -128,6 +134,143 @@ test('customer receivables reconcile with the header, filter before paging and s
   expect(refreshed).toMatchObject({ outstandingArCents: 44000, overdueArCents: 14000 });
   expect((await list('overdue')).body.customerReceivableTotals[0].remainingCents).toBe(refreshed.overdueArCents);
   expect((await list('outstanding_ar')).body.customerReceivableTotals[0].remainingCents).toBe(refreshed.outstandingArCents);
+});
+
+test('one reviewed $6,320.17 tender covers native and imported A/R and retries a single QuickBooks payment', async () => {
+  const [buyer] = await db.insert(customers).values({ organizationId: org, companyName: 'Synthetic mixed tender', externalAccountingId: 'qb-buyer' }).returning();
+  const dueDate = new Date('2020-01-01T12:00:00Z');
+  const [native, imported] = await db.insert(invoices).values([
+    { organizationId: org, customerId: buyer.id, invoiceNumber: 1_600_000_001, createdByUserId: actor, status: 'billed', total: '6248.17', totalCents: 624817,
+      balanceDue: '6248.17', accountingApprovedAt: new Date(), accountingApprovedVersion: 1, dueDate },
+    { organizationId: org, customerId: buyer.id, invoiceNumber: 1_600_000_002, createdByUserId: actor, status: 'billed', total: '72.00', totalCents: 7200,
+      balanceDue: '72.00', qbInvoiceId: 'qb-import', externalAccountingId: 'qb-import', importSource: 'quickbooks', historicalArState: 'historical_open_ar_reconciled',
+      historicalArSourceBalanceCents: 7200, historicalArApprovedAt: new Date(), historicalArApprovedByUserId: actor, dueDate,
+      historicalArApprovalEvidence: { sourceInvoiceId: 'qb-import', sourceCustomerId: 'qb-buyer', sourceCompanyId: 'synthetic-realm', customerId: buyer.id,
+        sourceStatus: 'open', sourceDate: '2020-01-01', paymentEvidence: 'quickbooks_invoice_balance', originalCents: 7200, remainingCents: 7200 } },
+  ]).returning();
+  const { getCustomerStatement } = await import('../services/customerStatement.service');
+  const statement = () => getCustomerStatement({ organizationId: org, customerId: buyer.id });
+  expect((await statement()).openItems.map(item => item.remainingCents).sort()).toEqual([624817, 7200]);
+  const invoiceIds = [native.id, imported.id];
+  const amounts = { [native.id]: 624817, [imported.id]: 7200 };
+  const selected = { ...previewInput(invoiceIds), expectedCustomerId: buyer.id, amountCents: 632017 };
+  const preview = await previewCustomerPayment(selected);
+  expect(preview).toMatchObject({ selectedCount: 2, eligibleCount: 2, totalOutstandingCents: 632017 });
+  const tender = { ...recordInput(invoiceIds), ...selected, requireExactSelection: true, expectedCurrency: 'USD',
+    expectedRemainingCents: amounts, expectedAllocations: preview.allocations };
+  const result = await recordCustomerPayment(tender);
+  expect(result).toMatchObject({ appliedAmountCents: 632017, changeDueCents: 0, reused: false });
+  expect(result.payments.map(payment => payment.customerPaymentBatchId)).toEqual([result.batch.id, result.batch.id]);
+  expect(result.payments.map(payment => payment.amountCents).sort()).toEqual([624817, 7200]);
+  const { getQuickBooksSyncQueueCountsForOrg, listQuickBooksSyncQueueItemsForOrg } = await import('../services/quickbooksSyncQueueWorker');
+  const queuedBeforeMapping = await listQuickBooksSyncQueueItemsForOrg({ organizationId: org, page: 1, pageSize: 100, view: 'queued' });
+  expect(queuedBeforeMapping.items.some(item => result.payments.some(payment => payment.id === item.id))).toBe(false);
+  await db.update(invoices).set({ qbInvoiceId: 'qb-native' }).where(eq(invoices.id, native.id));
+  const counts = await getQuickBooksSyncQueueCountsForOrg({ organizationId: org });
+  expect(counts.payments.pending).toBeGreaterThanOrEqual(2);
+  const queue = await listQuickBooksSyncQueueItemsForOrg({ organizationId: org, page: 1, pageSize: 100, view: 'queued' });
+  expect(queue.items.map(item => item.id)).toEqual(expect.arrayContaining(result.payments.map(payment => payment.id)));
+  expect(await recordCustomerPayment(tender)).toMatchObject({ reused: true, batch: { id: result.batch.id } });
+  expect((await statement()).openItems).toHaveLength(0);
+  const header = await request(app).get('/api/invoices').query({ customerId: buyer.id, customerInvoiceFilter: 'overdue' });
+  expect(header.body.pagination.totalCount).toBe(0);
+
+  const [connection] = await db.insert(oauthConnections).values({ organizationId: org, provider: 'quickbooks', companyId: 'synthetic-realm',
+    accessToken: 'synthetic-token', refreshToken: 'synthetic-refresh', expiresAt: new Date(Date.now() + 3600000) }).returning();
+  const { quickBooksCredentialManager } = await import('../services/quickbooksCredentialManager');
+  const qb = await import('../quickbooksService');
+  const env = { QUICKBOOKS_CLIENT_ID: 'synthetic-client', QUICKBOOKS_CLIENT_SECRET: 'synthetic-secret',
+    QUICKBOOKS_REDIRECT_URI: 'https://example.test/callback', QUICKBOOKS_ENVIRONMENT: 'sandbox' };
+  const savedEnv = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const token = jest.spyOn(quickBooksCredentialManager, 'getValidAccessToken').mockResolvedValue('synthetic-token');
+  const success = jest.spyOn(quickBooksCredentialManager, 'recordSuccessfulRequest').mockResolvedValue(undefined);
+  const originalFetch = global.fetch;
+  const sent: Array<{ method: string; path: string; requestId: string | null }> = [];
+  let posted: Record<string, any> | null = null;
+  global.fetch = jest.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    expect(url.origin).toBe('https://sandbox-quickbooks.api.intuit.com');
+    const path = url.pathname.replace('/v3/company/synthetic-realm', '');
+    const method = init?.method || 'GET';
+    sent.push({ method, path, requestId: url.searchParams.get('requestid') });
+    const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
+    if (path === '/query') return json({ QueryResponse: { Payment: posted ? [posted] : [] } });
+    if (path === '/invoice/qb-native' || path === '/invoice/qb-import') return json({ Invoice: {
+      Id: path.split('/').at(-1), CustomerRef: { value: 'qb-buyer' }, Balance: path.endsWith('import') ? 72 : 6248.17,
+    } });
+    if (method === 'POST' && path === '/payment') {
+      posted = { ...JSON.parse(String(init?.body)), Id: 'qb-mixed-payment', UnappliedAmt: 0 };
+      throw new Error('Synthetic lost response after QuickBooks accepted the payment');
+    }
+    if (path === '/payment/qb-mixed-payment' && method === 'GET') return json({ Payment: posted });
+    throw new Error(`Unexpected mocked provider request ${method} ${path}`);
+  }) as typeof fetch;
+  try {
+    await expect(qb.syncSingleInvoiceToQuickBooksForOrganization(org, imported.id)).rejects.toMatchObject({ code: 'IMPORTED_INVOICE_QB_SYNC_BLOCKED' });
+    await expect(qb.syncSinglePaymentToQuickBooksForOrganization(org, result.payments[0].id)).rejects.toThrow();
+    await expect(qb.syncSinglePaymentToQuickBooksForOrganization(org, result.payments[1].id)).resolves.toEqual({ qbPaymentId: 'qb-mixed-payment' });
+    const posts = sent.filter(entry => entry.method === 'POST');
+    expect(posts).toEqual([{ method: 'POST', path: '/payment', requestId: expect.stringMatching(/^ph-/) }]);
+    expect(posted).toMatchObject({ TotalAmt: 6320.17, CustomerRef: { value: 'qb-buyer' }, Line: expect.arrayContaining([
+      { Amount: 6248.17, LinkedTxn: [{ TxnId: 'qb-native', TxnType: 'Invoice' }] }, { Amount: 72, LinkedTxn: [{ TxnId: 'qb-import', TxnType: 'Invoice' }] },
+    ]) });
+    const saved = (await financialRows()).payments.filter(payment => payment.customerPaymentBatchId === result.batch.id);
+    expect(saved.map(payment => [payment.externalAccountingId, payment.syncStatus])).toEqual([['qb-mixed-payment', 'synced'], ['qb-mixed-payment', 'synced']]);
+    expect(saved.filter(payment => payment.quickbooksPaymentReference)).toHaveLength(1);
+    expect((await statement()).openItems).toHaveLength(0);
+  } finally {
+    global.fetch = originalFetch; token.mockRestore(); success.mockRestore();
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await db.delete(oauthConnections).where(eq(oauthConnections.id, connection.id));
+  }
+});
+
+test('native-free CSV collections use the cutover balance through partial payment, concurrency, void, and grouped settlement', async () => {
+  const [buyer] = await db.insert(customers).values({ organizationId: org, companyName: 'Synthetic CSV buyer' }).returning();
+  const seeded = await db.insert(invoices).values([20000, 3000].map((balance, index) => ({
+    organizationId: org, customerId: buyer.id, invoiceNumber: 1_600_000_020 + index, createdByUserId: actor, status: 'billed' as const,
+    total: '1000.00', totalCents: 100000, balanceDue: (balance / 100).toFixed(2), importSource: 'csv', externalAccountingId: `csv-${index}`,
+    historicalArState: 'historical_open_ar_reconciled' as const, historicalArSourceBalanceCents: balance,
+    historicalArApprovedAt: new Date(), historicalArApprovedByUserId: actor,
+    historicalArApprovalEvidence: { sourceInvoiceId: `csv-${index}`, customerId: buyer.id, sourceDate: '2020-01-01', sourceStatus: 'open',
+      paymentEvidence: 'verified_legacy_ledger', originalCents: 100000, remainingCents: balance },
+  }))).returning();
+  const [first, second] = seeded;
+  expect(first).toMatchObject({ qbInvoiceId: null, orderId: null });
+  const { recordManualPaymentCanonical, voidManualPaymentCanonical, computeInvoiceFinancialState } = await import('../invoicesService');
+  const pay = (amount: number) => recordManualPaymentCanonical({ organizationId: org, invoiceId: first.id, userId: actor,
+    idempotencyKey: randomUUID(), amount, method: 'check' });
+  const read = async () => (await db.select().from(invoices).where(eq(invoices.id, first.id)))[0];
+  await pay(75);
+  expect(await read()).toMatchObject({ totalCents: 100000, historicalArSourceBalanceCents: 20000, balanceDue: '125.00', amountPaid: '75.00' });
+  const results = await Promise.allSettled([pay(100), pay(100)]);
+  expect(results.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+  const authorized = results.find(result => result.status === 'fulfilled');
+  if (!authorized) throw new Error('Expected one synthetic payment');
+  expect((await read()).balanceDue).toBe('25.00');
+  await expect(pay(26)).rejects.toMatchObject({ code: 'OVERPAYMENT_NOT_ALLOWED' });
+  await voidManualPaymentCanonical({ organizationId: org, invoiceId: first.id, paymentId: authorized.value.id, userId: actor });
+  expect((await read()).balanceDue).toBe('125.00');
+  const { issueCustomerCredit, applyCustomerCredit, reverseCustomerCreditApplication } = await import('../services/billing/customerAccountCreditOperations');
+  const credit = { organizationId: org, customerId: buyer.id, actorUserId: actor, amountCents: 500 };
+  await issueCustomerCredit({ ...credit, idempotencyKey: randomUUID(), reason: 'Synthetic credit' });
+  const applied = await applyCustomerCredit({ ...credit, invoiceIds: [first.id], allocationMode: 'oldest_first', idempotencyKey: randomUUID(), appliedAt: new Date() });
+  expect((await read()).balanceDue).toBe('120.00');
+  await reverseCustomerCreditApplication({ ...credit, applicationId: applied.applications[0].id, reason: 'Synthetic reversal' });
+  expect((await read()).balanceDue).toBe('125.00');
+  expect(computeInvoiceFinancialState(first, [{ status: 'succeeded', amountCents: 7500 }, { status: 'refunded', amountCents: 2500 }, { status: 'succeeded', amountCents: 500, provider: 'customer_credit' }]).amountDueCents).toBe(14500);
+  const tenderIds = [first.id, second.id];
+  const request = { ...recordInput(tenderIds), expectedCustomerId: buyer.id, amountCents: 15500 };
+  const preview = await previewCustomerPayment(request);
+  const result = await recordCustomerPayment({ ...request, requireExactSelection: true, expectedCurrency: 'USD',
+    expectedRemainingCents: { [first.id]: 12500, [second.id]: 3000 }, expectedAllocations: preview.allocations });
+  expect(result).toMatchObject({ appliedAmountCents: 15500, changeDueCents: 0 });
+  expect(result.payments.every(payment => payment.syncStatus === 'skipped')).toBe(true);
+  expect(await read()).toMatchObject({ status: 'paid', balanceDue: '0.00', totalCents: 100000, historicalArSourceBalanceCents: 20000 });
 });
 async function expectBlocked(a:any,b:any,code:string){
  const before=await financialRows(),ids=[a.invoice.id,b.invoice.id];

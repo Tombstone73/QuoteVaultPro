@@ -31,9 +31,18 @@ function invalidateInvoiceListAndDetail(queryClient: QueryClient, invoiceId: str
 }
 
 function invalidateInvoicePaymentCaches(queryClient: QueryClient, invoiceId: string) {
+  const customerId = queryClient.getQueryData<InvoiceWithRelations>(invoiceKeys.detail(invoiceId))?.invoice.customerId;
   queryClient.invalidateQueries({ queryKey: orderListKey });
   invalidateInvoiceListAndDetail(queryClient, invoiceId);
   queryClient.invalidateQueries({ queryKey: invoiceKeys.payments(invoiceId) });
+  for (const queryKey of [['payments'], ['accounts-receivable-report'], ['customerFinancialExposure'], ['/api/customers']]) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
+  if (customerId) {
+    for (const queryKey of [[`/api/customers/${customerId}`], [`/api/customers/${customerId}/transactions`], ['customer-current-statement', customerId]]) {
+      void queryClient.invalidateQueries({ queryKey });
+    }
+  }
 }
 
 export type InvoiceEmailStatus = 'not_sent' | 'sent_current' | 'sent_outdated';

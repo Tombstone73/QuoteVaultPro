@@ -1,5 +1,5 @@
 import { computeInvoicePaymentRollup, getInvoicePaymentStatusLabel } from './rollups/invoicePaymentRollup';
-import { approvedHistoricalArBalanceCents, quickBooksSourceSettlementCents, resolveHistoricalArState, type HistoricalArAuthorityInput } from './historicalArAuthority';
+import { approvedHistoricalArBalanceCents, computeCollectibleInvoicePaymentRollup, quickBooksSourceSettlementCents, resolveHistoricalArState, type HistoricalArAuthorityInput } from './historicalArAuthority';
 
 export type InvoiceAccountingDisplayInput = HistoricalArAuthorityInput & {
   status?: string | null;
@@ -243,27 +243,33 @@ export function normalizeInvoiceAccountingDisplay(
         }))
       : [],
   });
+  const activeImport = historicalArState === 'historical_open_ar_reconciled';
+  const importedRollup = activeImport ? computeCollectibleInvoicePaymentRollup(invoice, (invoice.payments ?? []).map(payment => ({
+    id: payment.id, status: payment.status, amountCents: payment.amountCents, externalAccountingId: payment.externalAccountingId,
+  }))) : null;
 
   const rawRemainingCents = rawStatus === 'void' || rawStatus === 'voided'
     ? 0
     : historicalArState
-    ? approvedHistoricalArBalanceCents(invoice)
+    ? importedRollup?.amountDueCents ?? 0
     : nativePaymentRollup.amountDueCents;
 
   const displayRemainingCents = Math.max(0, Math.min(displayTotalCents, rawRemainingCents));
 
-  const sourceSettlementCents = historicalArState === 'historical_review_required' ? null : quickBooksSourceSettlementCents(invoice);
-  const rawPaidCents = historicalArState
+  const sourceSettlementCents = activeImport ? displayTotalCents - approvedHistoricalArBalanceCents(invoice)
+    : historicalArState === 'historical_review_required' ? null : quickBooksSourceSettlementCents(invoice);
+  const rawPaidCents = importedRollup ? importedRollup.amountPaidCents : historicalArState
     ? sourceSettlementCents != null || historicalArState === 'historical_review_required'
       ? (hasPaymentRows && sourceSettlementCents != null ? nativePaymentRollup.amountPaidCents : moneyToCents(invoice.amountPaid))
       : Math.max(0, displayTotalCents - displayRemainingCents)
     : nativePaymentRollup.amountPaidCents;
 
   const displayPaidCents = Math.max(0, rawPaidCents);
-  const creditCents = historicalArState ? 0 : Math.max(0, displayPaidCents - displayTotalCents);
+  const creditCents = importedRollup ? Math.max(0, displayPaidCents - approvedHistoricalArBalanceCents(invoice))
+    : historicalArState ? 0 : Math.max(0, displayPaidCents - displayTotalCents);
   const isFullyPaid = historicalArState !== 'historical_review_required'
     && creditCents === 0 && displayTotalCents > 0 && displayRemainingCents <= 0 && displayPaidCents + (sourceSettlementCents ?? 0) >= displayTotalCents;
-  const carriedBalance = historicalArState === 'historical_open_ar_reconciled' && (sourceSettlementCents ?? 0) > 0;
+  const carriedBalance = activeImport && displayRemainingCents > 0 && (sourceSettlementCents ?? 0) > 0;
   const paymentStatusLabel = historicalArState === 'historical_review_required' ? 'Historical Review Required'
     : carriedBalance ? 'Partially Settled' : historicalArState === 'historical_closed' && sourceSettlementCents != null ? 'Closed in QuickBooks' : centsToPaymentStatusLabel({
     rawStatus,
@@ -281,6 +287,7 @@ export function normalizeInvoiceAccountingDisplay(
   } else if (historicalArState) {
     if (historicalArState === 'historical_review_required') displayStatus = 'Historical Review Required';
     else if (historicalArState === 'historical_closed') displayStatus = 'Paid Historical';
+    else if (creditCents > 0) displayStatus = 'Credit / Refund Due';
     else if (displayRemainingCents <= 0) displayStatus = 'Paid';
     else if (carriedBalance) displayStatus = 'Partially Settled';
     else if (displayPaidCents <= 0) displayStatus = INVOICE_UNPAID_DISPLAY_STATUS;
@@ -319,7 +326,7 @@ export function normalizeInvoiceAccountingDisplay(
     isHistorical,
     accountingSource: isImportedFromQuickBooks ? 'quickbooks' : 'titanos',
     lockedReason: invoice.lockedReason ?? null,
-    productionWorkflowDisabled: isImportedFromQuickBooks,
+    productionWorkflowDisabled: historicalArState !== null,
     importedQuickBooksPaymentSummary,
   };
 }

@@ -49,7 +49,7 @@ import { StatusEmailReviewError } from "../services/statusEmailReview";
 import { integrationConnections } from "../../shared/schema";
 import { resolveQuickBooksPreferencesFromOrgPreferences, type QuickBooksSyncPolicy } from "../../shared/quickBooksPreferences";
 import { normalizeInvoiceAccountingDisplay, normalizeQuickBooksLineItemsSnapshot, resolveInvoicePdfFinancialSummary } from "../../shared/invoiceAccountingDisplay";
-import { resolveHistoricalArState } from "../../shared/historicalArAuthority";
+import { computeCollectibleInvoicePaymentRollup, resolveHistoricalArState } from "../../shared/historicalArAuthority";
 import { resolveHostedPaymentProvider, type HostedPaymentProvider } from "../../shared/paymentProviderResolution";
 import { emailService } from "../emailService";
 import { storage } from "../storage";
@@ -144,9 +144,6 @@ function withInvoiceEmailPreparationTimeout<T>(stage: string, operation: Promise
   });
 }
 
-function isImportedQuickBooksInvoice(invoice: Record<string, any> | null | undefined): boolean {
-  return String(invoice?.importSource || '').trim().toLowerCase() === 'quickbooks';
-}
 
 function toInvoiceAccountingPayments(paymentRows: Array<Record<string, any>> | undefined) {
   return (paymentRows || []).map((payment) => ({
@@ -168,19 +165,6 @@ function withNormalizedInvoiceDisplay<T extends Record<string, any>>(invoice: T,
       payments: paymentRows ? toInvoiceAccountingPayments(paymentRows) : undefined,
     }),
   };
-}
-
-function getImportedQuickBooksPaymentBlockReason(invoice: Record<string, any>, paymentRows: Array<Record<string, any>>) {
-  if (resolveHistoricalArState(invoice) === null) return null;
-  if (!isImportedQuickBooksInvoice(invoice)) return 'Imported invoices require an accounting-approved payment workflow.';
-  if (resolveHistoricalArState(invoice) !== 'historical_open_ar_reconciled') return 'Imported invoice is not approved as open A/R.';
-
-  const normalized = withNormalizedInvoiceDisplay(invoice, paymentRows) as any;
-  if (Boolean(invoice.isHistorical)) return 'Historical imported QuickBooks invoices cannot accept payments.';
-  if (!String(invoice.qbInvoiceId || '').trim()) return 'Imported QuickBooks invoice is missing its QuickBooks Invoice ID.';
-  if (String(invoice.status || '').trim().toLowerCase() === 'void') return 'Cannot pay a void invoice';
-  if (Number(normalized.displayRemainingCents || 0) <= 0) return 'Invoice is already paid';
-  return null;
 }
 
 async function getQuickBooksSyncPolicyForOrganization(organizationId: string): Promise<QuickBooksSyncPolicy> {
@@ -1062,13 +1046,6 @@ export async function registerMvpInvoicingRoutes(
       if (!rel) return res.status(404).json({ error: 'Invoice not found' });
       const inv: any = rel.invoice;
       if (inv.organizationId !== organizationId) return res.status(404).json({ error: 'Invoice not found' });
-      const importedPaymentBlockReason = getImportedQuickBooksPaymentBlockReason(inv, rel.payments as any);
-      if (importedPaymentBlockReason) {
-        return res.status(409).json({
-          error: importedPaymentBlockReason,
-          code: 'IMPORTED_QB_PAYMENT_RECONCILIATION_REQUIRED',
-        });
-      }
 
       const status = String(inv.status || '').toLowerCase();
       if (status === 'void') return res.status(400).json({ error: 'Cannot record payment on a void invoice' });
@@ -1086,7 +1063,7 @@ export async function registerMvpInvoicingRoutes(
       const payment = await postManual(req, { invoiceId: inv.id, amountCents: body.amountCents, method, appliedAt: appliedAt?.toISOString(), notes: body.notes, reference: body.reference, idempotencyKey });
       const refreshed = await getInvoiceWithRelations(inv.id, organizationId);
       if (!refreshed) return res.status(404).json({ error: 'Invoice not found' });
-      const rollup = computeInvoicePaymentRollup({ invoiceTotalCents: Number(refreshed.invoice.totalCents || 0), payments: refreshed.payments.map(p => ({ id: p.id, status: p.status || 'succeeded', amountCents: Number(p.amountCents || 0) })) });
+      const rollup = computeCollectibleInvoicePaymentRollup(refreshed.invoice, refreshed.payments);
       return res.json({ success: true, data: { payment, invoice: refreshed.invoice, rollup } });
     } catch (error: any) {
       if (error?.name === 'ZodError') {
@@ -1930,13 +1907,6 @@ export async function registerMvpInvoicingRoutes(
       if (!rel) return res.status(404).json({ error: "Invoice not found" });
       const inv: any = rel.invoice;
       if (inv.organizationId !== organizationId) return res.status(404).json({ error: "Invoice not found" });
-      const importedPaymentBlockReason = getImportedQuickBooksPaymentBlockReason(inv, rel.payments as any);
-      if (importedPaymentBlockReason) {
-        return res.status(409).json({
-          error: importedPaymentBlockReason,
-          code: 'IMPORTED_QB_PAYMENT_RECONCILIATION_REQUIRED',
-        });
-      }
 
       const { amountCents, amount, method, note, notes } = req.body || {};
       const amt = amountCents !== undefined ? Number(amountCents) / 100 : Number(amount);
@@ -2411,8 +2381,6 @@ export async function registerMvpInvoicingRoutes(
       if ((rel.invoice as any).organizationId !== organizationId) return res.status(404).json({ error: 'Invoice not found' });
 
       if (!userId) return res.status(401).json({ error: 'Missing user' });
-      const importedPaymentBlockReason = getImportedQuickBooksPaymentBlockReason(rel.invoice as any, rel.payments as any);
-      if (importedPaymentBlockReason) return res.status(409).json({ error: importedPaymentBlockReason, code: 'IMPORTED_QB_PAYMENT_RECONCILIATION_REQUIRED' });
       const canonicalMethod = findCanonicalManualPaymentMethod(method);
       if (!canonicalMethod) return res.status(400).json({ error: 'Unsupported manual payment method' });
       const amountCents = Math.round(Number(amount) * 100);

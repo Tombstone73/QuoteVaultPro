@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { invoices } from '@shared/schema';
+import { invoices, payments } from '@shared/schema';
 
 /** Mirrors the shared authority resolver in database-side balance filters. */
 export const approvedImportedArSql = sql`(
@@ -33,3 +33,18 @@ export const importedHistoricalInvoiceSql = sql`(
   or coalesce(${invoices.isHistorical}, false)
   or ${invoices.historicalArState} is not null
 )`;
+
+/** Approved cutover principal less post-cutover ledger settlements. */
+export const importedArRemainingCentsSql = sql`case
+  when ${approvedImportedArSql} and lower(btrim(${invoices.status})) not in ('void','voided','canceled','cancelled')
+  then greatest(0, ${invoices.historicalArSourceBalanceCents} - greatest(0, coalesce((
+    select sum(case when lower(btrim(${payments.status})) = 'refunded' then -greatest(0, ${payments.amountCents})::bigint
+      else greatest(0, ${payments.amountCents})::bigint end)
+    from ${payments}
+    where ${payments.organizationId} = ${invoices.organizationId} and ${payments.invoiceId} = ${invoices.id}
+      and lower(btrim(${payments.status})) in ('succeeded','captured','refunded')
+      and not exists (select 1 from jsonb_array_elements(case
+        when jsonb_typeof(${invoices.historicalArApprovalEvidence}->'linkedTransactions') = 'array'
+        then ${invoices.historicalArApprovalEvidence}->'linkedTransactions' else '[]'::jsonb end) as link
+        where link->>'type' = 'Payment' and link->>'id' = ${payments.externalAccountingId})
+  ), 0))) else 0 end`;

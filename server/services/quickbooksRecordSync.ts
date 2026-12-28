@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { auditLogs, invoices, payments } from '@shared/schema';
 import { db } from '../db';
 import { StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
@@ -23,7 +23,8 @@ export async function recordTarget(a:Actor,id:string,action:RecordAction,store:S
   const [invoice]=await store.select().from(invoices).where(invoiceScope(a.organizationId,payment?.invoiceId??id)).limit(1);
   if(!invoice)throw new RecordSyncError(404,'Invoice not found');
   if(payment){
-    if(!isInvoiceApprovedForAccounting(invoice))throw new RecordSyncError(409,'Approve the invoice for accounting before syncing its payment.','INVOICE_ACCOUNTING_APPROVAL_REQUIRED');
+    const managed = payment.metadata?.quickBooksImportedReceivable === true || payment.metadata?.quickBooksReceivableTender === true;
+    if(!managed && !isInvoiceApprovedForAccounting(invoice))throw new RecordSyncError(409,'Approve the invoice for accounting before syncing its payment.','INVOICE_ACCOUNTING_APPROVAL_REQUIRED');
     if(payment.status!=='succeeded')throw new RecordSyncError(400,'Only succeeded payments can be synced to QuickBooks');
     if(!payment.externalAccountingId && payment.syncStatus!=='synced' && !invoice.qbInvoiceId)throw new RecordSyncError(409,'Invoice must be synced to QuickBooks before syncing payments','QB_INVOICE_NOT_SYNCED');
   }else{
@@ -49,10 +50,11 @@ export async function runRecordAction(a:Actor,id:string,action:RecordAction,stor
     try {
       const r=await qb.syncSinglePaymentToQuickBooksForOrganization(a.organizationId,id);
       await store.update(payments).set({externalAccountingId:r.qbPaymentId,syncStatus:'synced',syncError:null,syncedAt:new Date(),updatedAt:new Date()}).where(where);
-    }catch{
-      await store.update(payments).set({syncStatus:'failed',syncError:'QuickBooks payment sync failed',updatedAt:new Date()}).where(where);
+    }catch(error){
+      const reason = error instanceof Error ? error.message : 'QuickBooks payment sync failed';
+      await store.update(payments).set({syncStatus:'failed',syncError:reason,updatedAt:new Date()}).where(and(where, isNull(payments.externalAccountingId)));
       await audit(store,a,id,'quickbooks.payment.sync.failed','payment',id,'QuickBooks payment sync failed (manual)');
-      throw new RecordSyncError(502,'QuickBooks payment sync failed','QB_PAYMENT_SYNC_FAILED');
+      throw new RecordSyncError(502,reason,'QB_PAYMENT_SYNC_FAILED');
     }
     await audit(store,a,id,'quickbooks.payment.sync.succeeded','payment',id,'QuickBooks payment sync succeeded (manual)');
     return {outcome:'synced'};
