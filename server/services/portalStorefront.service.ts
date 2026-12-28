@@ -241,11 +241,12 @@ function card(product: Pick<StorefrontProduct, 'id' | 'name' | 'description' | '
   return { id: product.id, name: product.name, description: product.description.slice(0, 300), category: product.category, imageUrl: safeImageUrl(product.thumbnailUrls), pricingAvailable: hasStorefrontPricing(product), orderable: product.portalOrderable && hasStorefrontPricing(product) };
 }
 
-export async function loadVisibleProduct(req: Request, productId: string) {
+export async function loadVisibleProduct(req: Request, productId: string, tx?: Parameters<Parameters<typeof db.transaction>[0]>[0]) {
   const scope = getPortalScope(req);
   if (!scope.userId) throw new PortalAccessError(403, 'Portal customer scope is required');
   const linkedOnly = scope.customer.productVisibilityMode === 'linked-only';
-  const [row] = await db.select({
+  const store = tx ?? db;
+  const query = store.select({
     id: products.id, name: products.name, description: products.description, category: products.category,
     thumbnailUrls: products.thumbnailUrls, measurementMode: products.measurementMode,
     pricingProfileConfig: products.pricingProfileConfig, pbv2ActiveTreeVersionId: products.pbv2ActiveTreeVersionId,
@@ -260,10 +261,11 @@ export async function loadVisibleProduct(req: Request, productId: string) {
   )).where(and(
     eq(products.id, productId), eq(products.organizationId, scope.organizationId),
     eq(products.isActive, true), eq(products.storefrontVisible, true),
-    ...(linkedOnly ? [exists(db.select({ id: customerVisibleProducts.productId }).from(customerVisibleProducts).where(and(
+    ...(linkedOnly ? [exists(store.select({ id: customerVisibleProducts.productId }).from(customerVisibleProducts).where(and(
       eq(customerVisibleProducts.customerId, scope.customerId), eq(customerVisibleProducts.productId, products.id),
     )))] : []),
   )).limit(1);
+  const [row] = await (tx ? query.for('share', { of: products }) : query);
   if (!row || !mayShowStorefrontProduct(row)) return null;
   return row;
 }

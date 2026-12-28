@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
-import type { Request } from 'express';
+import express, { type Request, type RequestHandler } from 'express';
+import http from 'supertest';
 import { Pool } from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { eq, sql } from 'drizzle-orm';
@@ -431,8 +432,8 @@ databaseTest('blank Coroplast checkout persists its priced mode, flute, totals, 
     optionRates: { selectionKey: 'thickness', choices: [{ value: '4mm', rateCents: 75 }, { value: '10mm', rateCents: 125 }] },
   });
   await pool.query(`insert into products
-    (id, organization_id, name, description, is_active, storefront_visible, portal_orderable, is_taxable)
-    values ($1, $2, '4mm and 10mm Coroplast checkout QA', 'Disposable blank Product', true, true, true, true)`,
+    (id, organization_id, name, description, is_active, storefront_visible, portal_orderable, is_taxable, requires_proof_approval, artwork_policy)
+    values ($1, $2, '4mm and 10mm Coroplast checkout QA', 'Disposable blank Product', true, true, true, true, true, 'required')`,
   [blankProductId, organizationId]);
   await pool.query(`insert into pbv2_tree_versions
     (id, organization_id, product_id, status, schema_version, tree_json)
@@ -457,28 +458,143 @@ databaseTest('blank Coroplast checkout persists its priced mode, flute, totals, 
     productId: blankProductId, treeVersionId: blankTreeId, quantity: 10, widthIn: 24, heightIn: 18,
     selections: { ...selections, [thicknessKey!]: '10mm' },
   }));
-  const review = await checkout.reviewPortalStorefrontCart(buyer());
-  expect(review.subtotalCents).toBe(3825);
+  const review = await prepareOneLineCart(buyer);
+  await db.update(schema.customers).set({ alwaysRequireProof: true }).where(eq(schema.customers.id, customerId));
   const placed = await checkout.submitPortalStorefrontCart(buyer({
     reviewToken: review.reviewToken, submissionKey: randomUUID(),
-  }));
+  })).finally(() => db.update(schema.customers).set({ alwaysRequireProof: false }).where(eq(schema.customers.id, customerId)));
   expect(placed.status).toBe('placed');
   if (placed.status !== 'placed') throw new Error('Blank checkout was not placed');
-  const persisted = await pool.query(`select l.option_selections_json, l.pbv2_snapshot_json, l.requires_prepress,
+  const persisted = await pool.query(`select l.product_id, l.option_selections_json, l.pbv2_snapshot_json, l.requires_prepress,
       l.requires_proof_approval, l.production_notes, l.total_price, i.total_cents,
       (select count(*)::int from production_jobs where order_id = $1) as jobs,
       (select count(*)::int from portal_follow_up_items where related_order_id = $1 and event_type = 'ORDER_SUBMITTED') as intake
     from order_line_items l join invoices i on i.order_id = l.order_id
     where l.order_id = $1 order by l.total_price`, [placed.orderId]);
-  expect(persisted.rows).toHaveLength(2);
-  expect(persisted.rows.map((line) => Math.round(Number(line.total_price) * 100))).toEqual([75, 3750]);
-  for (const [index, line] of persisted.rows.entries()) {
+  expect(persisted.rows).toHaveLength(3);
+  expect(persisted.rows.find(line => line.product_id === productId)).toMatchObject({ requires_proof_approval: true });
+  const blankLines = persisted.rows.filter(line => line.product_id === blankProductId);
+  expect(blankLines.map(line => Math.round(Number(line.total_price) * 100))).toEqual([75, 3750]);
+  blankLines.forEach((line, index) => {
     expect(line.option_selections_json).toMatchObject({ [COROPLAST_PRINT_MODE_KEY]: 'unprinted', [COROPLAST_FLUTE_KEY]: 'vertical', thickness: index ? '10mm' : '4mm' });
     expect(line.pbv2_snapshot_json.selections[COROPLAST_PRINT_MODE_KEY].value).toBe('unprinted');
     expect(line.pbv2_snapshot_json.treeJson.meta.blankCoroplastPricing.optionRates.choices).toEqual([{ value: '4mm', rateCents: 75 }, { value: '10mm', rateCents: 125 }]);
     expect(line).toMatchObject({ requires_prepress: false, requires_proof_approval: false, jobs: 0, intake: 1 });
     expect(line.production_notes).toMatch(/Unprinted Coroplast.*do not print/i);
     expect(line.total_cents).toBe(review.totalCents);
+  });
+});
+
+databaseTest('printed storefront and native staff Orders share proof precedence and the physical release gate', async () => {
+  const app = express();
+  app.use(express.json());
+  const staffId = randomUUID();
+  createdUserIds.push(staffId);
+  await db.insert(schema.users).values({ id: staffId, accountType: 'INTERNAL_USER', role: 'admin' });
+  await db.insert(schema.userOrganizations).values({ organizationId, userId: staffId, role: 'admin' });
+  const authenticate: RequestHandler = (req, _res, next) => {
+    Object.assign(req, { organizationId, orgRole: req.get('x-fixture-role') ?? 'admin',
+      user: { id: staffId, accountType: 'INTERNAL_USER' } });
+    next();
+  };
+  const { registerOrderRoutes } = await import('../routes/orders.routes');
+  await registerOrderRoutes(app, { isAuthenticated: authenticate, tenantContext: authenticate,
+    isAdmin: authenticate, isAdminOrOwner: authenticate });
+  const { scheduleOrderLineItemsForProduction } = await import('../services/productionScheduling');
+  const { routeLineItemToProduction } = await import('../services/productionRoutingService');
+  const { resolveLineItemProofReleaseGate } = await import('../services/proofGateService');
+  const { createLineItemProofVersion, recordProofResponse } = await import('../services/proofingService');
+  const { approvePortalProof } = await import('../services/portal.service');
+  const [productType] = await db.insert(schema.productTypes).values({ organizationId, name: 'Wide Roll',
+    defaultStationKey: 'roll', requiresPrepressOverride: false }).returning();
+  const readLine = async (orderId: string) => {
+    const lines = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId, orderId));
+    expect(lines).toHaveLength(1);
+    return lines[0];
+  };
+  const jobs = (lineId: string) => db.select().from(schema.productionJobs).where(eq(schema.productionJobs.lineItemId, lineId));
+  const [originalOrganization] = await db.select().from(schema.organizations).where(eq(schema.organizations.id, organizationId));
+  const [originalCustomer] = await db.select().from(schema.customers).where(eq(schema.customers.id, customerId));
+  try {
+    await db.update(schema.customers).set({ creditLimit: '1000', creditLimitConfiguredAt: new Date() }).where(eq(schema.customers.id, customerId));
+    for (const scenario of [
+      { policy: 'automatic', product: false, customer: false, lock: false, expected: false },
+      { policy: 'automatic', product: true, customer: false, lock: false, expected: true },
+      { policy: 'manual_requested_only', product: true, customer: false, lock: true, expected: false },
+      { policy: 'manual_requested_only', product: false, customer: true, lock: true, expected: true },
+    ] as const) {
+      await db.update(schema.organizations).set({ settings: { preferences: { proofing: {
+        policy: scenario.policy, proofApprovalLockEnabled: scenario.lock,
+      } } } }).where(eq(schema.organizations.id, organizationId));
+      await db.update(schema.products).set({ productTypeId: productType.id, requiresProofApproval: scenario.product })
+        .where(eq(schema.products.id, productId));
+      await db.update(schema.customers).set({ alwaysRequireProof: scenario.customer }).where(eq(schema.customers.id, customerId));
+      const buyer = await additionalAccess();
+      const review = await prepareOneLineCart(buyer);
+      const placed = await checkout.submitPortalStorefrontCart(buyer({ reviewToken: review.reviewToken, submissionKey: randomUUID() }));
+      if (placed.status !== 'placed') throw new Error('Expected a storefront Order');
+      const storefrontLine = await readLine(placed.orderId);
+      const staffResponse = await http(app).post('/api/orders').send({ label: 'Synthetic proof comparison', customerId,
+        status: 'new', shippingMethod: 'pickup', routeAfterSave: 'save_only',
+        lineItems: [{ productId, productType: 'Wide Roll', description: 'Synthetic printed banner', width: 24, height: 18, quantity: 1,
+          unitPrice: Number(storefrontLine.unitPrice), totalPrice: Number(storefrontLine.totalPrice), requiresPrepress: false,
+          pbv2TreeVersionId: treeId, pbv2SnapshotJson: storefrontLine.pbv2SnapshotJson }],
+      });
+      expect(staffResponse.body).toMatchObject({ success: true });
+      const staffLine = await readLine(staffResponse.body.data.order.id);
+      expect([storefrontLine, staffLine].map(line => line.requiresProofApproval)).toEqual([scenario.expected, scenario.expected]);
+      if (!scenario.customer) continue;
+
+      const proofPolicyPath = `/api/orders/${placed.orderId}/proof-policy`;
+      const override = { policy: 'bypass', reason: 'Synthetic authorized exception' };
+      const gateScope = { organizationId, lineItemId: storefrontLine.id };
+      await http(app).patch(proofPolicyPath).set('x-fixture-role', 'employee').send(override).expect(404);
+      expect(await resolveLineItemProofReleaseGate(db, gateScope)).toMatchObject({ allowed: false, bypassed: false });
+      await http(app).patch(proofPolicyPath).send(override).expect(200);
+      expect(await resolveLineItemProofReleaseGate(db, gateScope)).toMatchObject({ allowed: true, bypassed: true, approved: false });
+      const audit = await db.select().from(schema.auditLogs).where(eq(schema.auditLogs.entityId, placed.orderId));
+      expect(audit).toContainEqual(expect.objectContaining({ organizationId, userId: staffId,
+        newValues: expect.objectContaining({ proofApprovalPolicyOverride: 'bypass', proofApprovalOverrideReason: override.reason }) }));
+      await http(app).patch(proofPolicyPath).send({ policy: 'inherit_default' }).expect(200);
+
+      for (const line of [staffLine, storefrontLine]) {
+        const target = { organizationId, orderId: line.orderId, lineItemId: line.id, actorUserId: staffId };
+        expect(await jobs(line.id)).toHaveLength(0);
+        await expect(routeLineItemToProduction({ ...target, stationKey: 'roll', stepKey: 'queued', trigger: 'intake' }))
+          .rejects.toMatchObject({ code: 'PROOF_APPROVAL_REQUIRED' });
+        await expect(routeLineItemToProduction({ ...target, organizationId: randomUUID(), stationKey: 'roll', stepKey: 'queued', trigger: 'intake' }))
+          .rejects.toMatchObject({ statusCode: 404 });
+        const intake = await scheduleOrderLineItemsForProduction({ ...target, lineItemIds: [line.id] });
+        expect(intake.success).toBe(true);
+        expect(await readLine(line.orderId)).toMatchObject({ workflowState: 'awaiting_proof_approval', approvedProofVersionId: null });
+        expect((await jobs(line.id)).filter(job => job.stationKey === 'roll')).toHaveLength(0);
+
+        // Seed an issued synthetic PDF artifact; the deployed acceptance exercises upload and issue.
+        const [attachment] = await db.insert(schema.orderAttachments).values({ orderId: line.orderId, orderLineItemId: line.id,
+          role: 'proof', fileName: 'synthetic-proof.pdf', fileUrl: '/objects/synthetic-proof.pdf', mimeType: 'application/pdf' }).returning();
+        const version = await db.transaction(tx => createLineItemProofVersion(tx, { ...target, proofFileId: attachment.id, createdByUserId: staffId }));
+        await db.update(schema.lineItemProofVersions).set({ status: 'awaiting_response', sentAt: new Date() })
+          .where(eq(schema.lineItemProofVersions.id, version.id));
+        if (line.id === storefrontLine.id) {
+          const viewer = await additionalAccess('VIEWER');
+          await expect(approvePortalProof(viewer(), version.id)).rejects.toMatchObject({ statusCode: 403 });
+          await setOrdering('customer', false);
+          try {
+            expect(await approvePortalProof(buyer(), version.id)).toMatchObject({ proof: { id: version.id, status: 'approved' } });
+          } finally { await setOrdering('customer', true); }
+        } else {
+          await db.transaction(tx => recordProofResponse(tx, { organizationId, proofVersionId: version.id, actorUserId: staffId, decision: 'approved' }));
+        }
+        expect(await resolveLineItemProofReleaseGate(db, target)).toMatchObject({ allowed: true, approved: true, bypassed: false });
+        expect(await readLine(line.orderId)).toMatchObject({ approvedProofVersionId: version.id, workflowState: 'ready_for_production' });
+        expect((await jobs(line.id)).filter(job => job.stationKey === 'roll' && job.status === 'queued')).toHaveLength(1);
+      }
+    }
+  } finally {
+    await db.update(schema.organizations).set({ settings: originalOrganization.settings }).where(eq(schema.organizations.id, organizationId));
+    await db.update(schema.products).set({ productTypeId: null, requiresProofApproval: false }).where(eq(schema.products.id, productId));
+    await db.update(schema.customers).set({ alwaysRequireProof: false, creditLimit: originalCustomer.creditLimit,
+      creditLimitConfiguredAt: originalCustomer.creditLimitConfiguredAt }).where(eq(schema.customers.id, customerId));
   }
 });
 

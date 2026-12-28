@@ -17,6 +17,11 @@ import { PortalAccessError, getPortalScope, parsePortalFileSubmissionPayload } f
 import { decodeSelections, hasStorefrontPricing, loadVisibleProduct, pricePortalStorefrontConfiguration } from './portalStorefront.service';
 import { priceLineItem } from './pricing/PricingService';
 import { isUnprintedCoroplast } from '@shared/blankCoroplast';
+import {
+  resolveLineItemProofApprovalRequirement,
+  resolveProofApprovalLockEnabledFromOrgPreferences,
+  resolveProofingPolicyFromOrgPreferences,
+} from '@shared/proofApprovalLock';
 import { recordPortalFollowUpItem } from './portalFollowUps';
 import { storageApplicationService } from './storage/StorageApplicationService';
 import { isCurrentCartReview } from './portalStorefrontCheckout.policy';
@@ -227,7 +232,8 @@ export async function removePortalStorefrontCartFile(req: Request, fileId: strin
   });
 }
 
-async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, executor: typeof db | Transaction = db) {
+async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, tx?: Transaction) {
+  const executor = tx ?? db;
   // Revalidate current commercial policy, even when middleware loaded an older snapshot.
   const [customer] = await executor.select().from(customers).where(and(
     eq(customers.id, scope.customerId), eq(customers.organizationId, scope.organizationId),
@@ -236,7 +242,7 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
   scope = { ...scope, customer };
   const pricingRequest: Request = Object.assign(Object.create(req), { portalCustomer: customer });
   if (cart.lines.length === 0) throw new PortalAccessError(409, 'Add at least one Product to the cart.');
-  const [organization] = await db.select().from(organizations).where(eq(organizations.id, scope.organizationId)).limit(1);
+  const [organization] = await executor.select().from(organizations).where(eq(organizations.id, scope.organizationId)).limit(1);
   const [settings] = await db.select().from(companySettings).where(eq(companySettings.organizationId, scope.organizationId)).limit(1);
   const pickup = settings?.physicalAddress;
   if (!organization || !settings || !pickup?.line1 || !pickup.city || !pickup.state || !pickup.postalCode) {
@@ -244,13 +250,16 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
   }
   const currency = String(organization.settings?.currency || 'USD').toUpperCase();
   if (currency !== 'USD') throw new PortalAccessError(409, 'Online ordering is not yet configured for this currency. Contact the shop for a Quote.');
+  const preferences = organization.settings?.preferences;
+  const proofingPolicy = resolveProofingPolicyFromOrgPreferences(preferences);
+  const proofApprovalLockEnabled = resolveProofApprovalLockEnabledFromOrgPreferences(preferences);
   const files = await db.select().from(portalStorefrontCartFiles).where(and(
     eq(portalStorefrontCartFiles.organizationId, scope.organizationId), eq(portalStorefrontCartFiles.cartId, cart.id),
     isNull(portalStorefrontCartFiles.removedAt),
   ));
   const pricedLines = [];
   for (const line of cart.lines) {
-    const product = await loadVisibleProduct(req, line.productId);
+    const product = await loadVisibleProduct(pricingRequest, line.productId, tx);
     if (!product || !product.portalOrderable || !hasStorefrontPricing(product)) {
       throw new PortalAccessError(409, 'A cart Product is no longer approved for ordering. Remove it or contact the shop.');
     }
@@ -260,6 +269,12 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
     const tree = product.treeJson as OptionTreeV2;
     const selected = decodeSelections(tree, line.selections);
     const blankCoroplast = isUnprintedCoroplast(tree, selected);
+    const requiresProofApproval = !blankCoroplast && resolveLineItemProofApprovalRequirement({
+      productRequiresProofApproval: product.requiresProofApproval,
+      customerRequiresProofApproval: customer.alwaysRequireProof === true,
+      proofApprovalLockEnabled,
+      proofingPolicy,
+    }).requiresProofApproval;
     if (product.artworkPolicy === 'required' && !blankCoroplast && !files.some(file => file.lineId === line.id)) {
       throw new PortalAccessError(409, `${product.name} requires artwork. Upload a file to this cart item before checkout.`);
     }
@@ -276,7 +291,7 @@ async function calculateReview(req: Request, cart: CartRow, scope: AccessScope, 
       .from(productTypes).where(and(eq(productTypes.id, product.productTypeId), eq(productTypes.organizationId, scope.organizationId))).limit(1) : [];
     const requiresPrepress = blankCoroplast ? false : productType?.requiresPrepressOverride ?? organization.prepressDefaultEnabled ?? true;
     pricedLines.push({ line, product, price, widthIn, heightIn, selections: selected,
-      blankCoroplast, requiresPrepress, productTypeName: productType?.name ?? 'wide_roll' });
+      blankCoroplast, requiresProofApproval, requiresPrepress, productTypeName: productType?.name ?? 'wide_roll' });
   }
   const totals = await calculateQuoteOrderTotals(pricedLines.map(({ product, price }) => ({
     productId: product.id, linePrice: price.lineTotalCents / 100, isTaxable: product.isTaxable,
@@ -365,14 +380,14 @@ export async function submitPortalStorefrontCart(req: Request) {
         shippingMethod: 'pickup', shippingCents: 0, shippingChargeDecision: 'unset',
         productionIntakePolicy: 'deferred', taxRate: priced.totals.taxRate,
         taxAmount: priced.totals.taxAmount, taxableSubtotal: priced.totals.taxableSubtotal,
-        lineItems: priced.pricedLines.map(({ line, product, price, widthIn, heightIn, selections, blankCoroplast, requiresPrepress, productTypeName }, index) => ({
+        lineItems: priced.pricedLines.map(({ line, product, price, widthIn, heightIn, selections, blankCoroplast, requiresProofApproval, requiresPrepress, productTypeName }, index) => ({
           productId: product.id, productType: productTypeName, description: product.name,
           width: widthIn ?? 0, height: heightIn ?? 0, quantity: line.quantity,
           unitPrice: price.lineTotalCents / 100 / line.quantity, totalPrice: price.lineTotalCents / 100,
           selectedOptions: price.pbv2SnapshotJson.selectedOptions ?? [], optionSelectionsJson: selections,
           pbv2TreeVersionId: price.pbv2TreeVersionId, pbv2SnapshotJson: price.pbv2SnapshotJson,
           pricedAt: new Date(), sortOrder: index, taxAmount: priced.totals.lineItemsWithTax[index]?.taxAmount ?? 0,
-          isTaxableSnapshot: product.isTaxable, requiresProofApproval: blankCoroplast ? false : product.requiresProofApproval,
+          isTaxableSnapshot: product.isTaxable, requiresProofApproval,
           requiresPrepress,
           ...(blankCoroplast ? { productionNotes: 'Unprinted Coroplast: do not print or require artwork. Review any selected cutting and finishing before releasing production.' } : {}),
         })),
