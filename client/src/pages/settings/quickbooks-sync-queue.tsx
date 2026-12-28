@@ -72,6 +72,7 @@ function PaymentMethodDisplay({ item }: { item: QueueItem }) {
   return <div className="flex max-w-xs items-center gap-2 whitespace-nowrap text-sm">
     {methods.length > 1 ? <Popover><PopoverTrigger asChild><Button type="button" variant="ghost" size="sm" className="h-7 px-1" aria-label="Multiple payment methods">Multiple</Button></PopoverTrigger><PopoverContent align="start" className="w-auto max-w-xs"><ul className="max-h-40 overflow-auto text-sm" aria-label="Recorded payment methods">{methods.map(method => <li key={method}>{formatRecordedPaymentMethod(method)}</li>)}</ul></PopoverContent></Popover> : <span>{formatRecordedPaymentMethod(methods[0])}</span>}
     {item.paymentReference ? <span className="max-w-40 truncate text-xs text-muted-foreground" title={item.paymentReference}>Ref: {item.paymentReference}</span> : null}
+    {item.receiptId ? <span className="text-xs text-muted-foreground" title={`Customer tender ${item.receiptId}`}>Tender {item.receiptId.slice(0, 8)}</span> : null}
   </div>;
 }
 
@@ -83,6 +84,7 @@ function EligibilityDisplay({ item }: { item: QueueItem }) {
   if (item.syncStatus === 'verification_pending') return <span className="text-xs font-medium text-amber-700 dark:text-amber-200">Verification pending</span>;
   if (item.eligibility === 'syncable') return <Badge className="bg-green-600">Auto syncable</Badge>;
   if (item.eligibility === 'queueable') return <Badge variant="secondary">Queueable</Badge>;
+  if (item.receiptId && item.queueState === 'failed' && item.canManualForce) return <Badge variant="secondary">Manual retry available</Badge>;
 
   const status = item.status.trim().toLowerCase();
   const conciseReason = status === 'void' ? 'Void' : ['canceled', 'cancelled'].includes(status) ? 'Canceled' : item.ineligibleReason || 'Blocked';

@@ -2155,6 +2155,15 @@ export async function voidManualPaymentCanonicalInTransaction(input: VoidManualP
     if (payment.metadata?.quickBooksReceivableTender === true || payment.metadata?.quickBooksImportedReceivable === true) {
       throw Object.assign(new Error('Review the QuickBooks payment and the original tender before reversing an imported A/R payment.'), { code: 'PAYMENT_VOID_NOT_ALLOWED', statusCode: 409 });
     }
+    if (payment.customerPaymentBatchId) {
+      const [externalEvidence] = await tx.select({ id: payments.id }).from(payments).where(and(
+        eq(payments.organizationId, input.organizationId), eq(payments.customerPaymentBatchId, payment.customerPaymentBatchId),
+        sql`(${payments.metadata} ? 'quickBooksTenderSubmission' or ${payments.externalAccountingId} is not null or ${payments.syncStatus} = 'synced')`,
+      )).limit(1);
+      if (externalEvidence) throw Object.assign(new Error('Review the QuickBooks Payment and original tender before reversing this allocation.'), {
+        code: 'PAYMENT_VOID_NOT_ALLOWED', statusCode: 409,
+      });
+    }
     const now = new Date();
     const alreadyVoided = String((payment as any).status || "").toLowerCase() === "voided";
     const [updatedPayment] = alreadyVoided ? [payment] : await tx.update(payments).set({

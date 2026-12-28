@@ -1,4 +1,4 @@
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { auditLogs, invoices, payments } from '@shared/schema';
 import { db } from '../db';
 import { StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../operations';
@@ -6,6 +6,7 @@ import { getInvoiceQuickBooksApprovalEligibility, isInvoiceApprovedForAccounting
 import * as qb from '../quickbooksService';
 import { withOperationalEventScope } from './operationalDependencyEvents';
 import { stageInvoiceTimestampChange } from './invoiceOperationalDependencies';
+import { previousGroupedPaymentError, readQuickBooksTenderBlockingReason } from './quickBooksTenderEligibility';
 
 type Actor = StaffOperationActor;
 type Store = StaffOperationTransaction | typeof db;
@@ -23,6 +24,11 @@ export async function recordTarget(a:Actor,id:string,action:RecordAction,store:S
   const [invoice]=await store.select().from(invoices).where(invoiceScope(a.organizationId,payment?.invoiceId??id)).limit(1);
   if(!invoice)throw new RecordSyncError(404,'Invoice not found');
   if(payment){
+    if (payment.customerPaymentBatchId) {
+      const reason = await readQuickBooksTenderBlockingReason(a.organizationId, payment.id, store);
+      if (reason) throw new RecordSyncError(409, reason, 'QB_TENDER_REVIEW_REQUIRED');
+      return { invoice, payment };
+    }
     const managed = payment.metadata?.quickBooksImportedReceivable === true || payment.metadata?.quickBooksReceivableTender === true;
     if(!managed && !isInvoiceApprovedForAccounting(invoice))throw new RecordSyncError(409,'Approve the invoice for accounting before syncing its payment.','INVOICE_ACCOUNTING_APPROVAL_REQUIRED');
     if(payment.status!=='succeeded')throw new RecordSyncError(400,'Only succeeded payments can be synced to QuickBooks');
@@ -43,7 +49,7 @@ export async function runRecordAction(a:Actor,id:string,action:RecordAction,stor
   const {invoice,payment}=await recordTarget(a,id,action,store);
   if(payment){
     const where=paymentScope(a.organizationId,id);
-    if(payment.externalAccountingId||payment.syncStatus==='synced'){
+    if(!payment.customerPaymentBatchId && (payment.externalAccountingId||payment.syncStatus==='synced')){
       if(payment.syncStatus!=='synced')await store.update(payments).set({syncStatus:'synced',syncError:null,syncedAt:payment.syncedAt??new Date(),updatedAt:new Date()}).where(where);
       return {outcome:'already_synced'};
     }
@@ -52,7 +58,11 @@ export async function runRecordAction(a:Actor,id:string,action:RecordAction,stor
       await store.update(payments).set({externalAccountingId:r.qbPaymentId,syncStatus:'synced',syncError:null,syncedAt:new Date(),updatedAt:new Date()}).where(where);
     }catch(error){
       const reason = error instanceof Error ? error.message : 'QuickBooks payment sync failed';
-      await store.update(payments).set({syncStatus:'failed',syncError:reason,updatedAt:new Date()}).where(and(where, isNull(payments.externalAccountingId)));
+      if ((error as { code?: string })?.code === 'QB_TENDER_BUSY') throw new RecordSyncError(409, reason, 'QB_TENDER_BUSY');
+      await store.update(payments).set({syncStatus:'failed',syncError:reason,updatedAt:new Date(),
+        ...(payment.customerPaymentBatchId ? { metadata: sql`case when ${payments.syncError} = ${previousGroupedPaymentError}
+          then ${payments.metadata} || '{"quickBooksTenderSyncChecked":true}'::jsonb else ${payments.metadata} end` } : {}),
+      }).where(and(where, isNull(payments.externalAccountingId)));
       await audit(store,a,id,'quickbooks.payment.sync.failed','payment',id,'QuickBooks payment sync failed (manual)');
       throw new RecordSyncError(502,reason,'QB_PAYMENT_SYNC_FAILED');
     }
