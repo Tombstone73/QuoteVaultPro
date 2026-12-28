@@ -188,7 +188,6 @@ export type OperatorDecisionFailure = {
 
 export interface AssistantOperatorDecisionProvider {
   decide(input: {
-    afterApprovedExecution?: boolean;
     readOnly?: boolean;
     shopInstructions?: readonly ShopInstructionPromptEntry[];
     operationCatalog?: readonly { id:string; kind:'read'|'preparation'; description:string; input:string }[];
@@ -238,7 +237,4 @@ export type AssistantOperatorRunResult = {
   };
 };
 
-export type AssistantOperatorRunInput = { shopInstructions?: readonly ShopInstructionPromptEntry[]; goal: string; taskId: string; trustedContext: AssistantOperatorTrustedContext; initialCalls?: readonly {toolName:string;arguments:Record<string,unknown>}[]; initialWorkingSummary?: string | null; conversationMessages?: readonly AiConversationMessage[]; currentImages?: readonly { mimeType: string; dataUrl: string }[]; signal?: AbortSignal;
-  approvedExecution?: { operation: string; input: Record<string, unknown> };
-  earlierApprovedExecutions?: readonly { operation: string; input: Record<string, unknown> }[];
-};
+export type AssistantOperatorRunInput = { shopInstructions?: readonly ShopInstructionPromptEntry[]; goal: string; taskId: string; trustedContext: AssistantOperatorTrustedContext; initialCalls?: readonly {toolName:string;arguments:Record<string,unknown>}[]; initialWorkingSummary?: string | null; conversationMessages?: readonly AiConversationMessage[]; currentImages?: readonly { mimeType: string; dataUrl: string }[]; signal?: AbortSignal };

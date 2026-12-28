@@ -15,12 +15,12 @@ function canResearch(context?: AssistantOperatorTrustedContext): context is Assi
   return Boolean(context?.scope.organizationId && context.scope.userId && context.scope.userId === context.actor.userId
     && context.permissions.includes('assistant.internal_staff') && !context.readOnly);
 }
-const name = z.string().min(1).max(120).regex(/^[a-zA-Z][a-zA-Z0-9_.-]*$/);
-const discover = z.object({ query: z.string().max(120).optional(), kind: z.enum(['read', 'preparation']).optional(), offset: z.number().int().min(0).max(10000).optional(), limit: z.number().int().min(1).max(30).optional(), includeSchemas: z.boolean().optional() }).strict();
+const name = z.string().min(1).max(120);
+const discover = z.object({ query: z.string().max(120).optional(), offset: z.number().int().min(0).max(10000).optional(), limit: z.number().int().min(1).max(30).optional(), includeSchemas: z.boolean().optional() }).strict();
 const inspect = z.object({ operation: name }).strict();
 const dispatch = inspect.extend({ arguments: z.record(z.unknown()) });
 const doors = [
-  { name: 'application.discover', description: 'Search authorized operations. Filter by kind for reads or protected preparations. Use nextOffset to continue the same search. If no match, try fewer terms or browse with no query. Inspect an exact operation for its full schema.', inputSchema: readInputJsonSchema(discover) },
+  { name: 'application.discover', description: 'Search authorized operations with compact inputs. Use a targeted query and nextOffset for more. Inspect one operation for its full schema and choices, or set includeSchemas when comparing several exact contracts.', inputSchema: readInputJsonSchema(discover) },
   { name: 'application.inspect', description: 'Inspect one operation by exact name for business inputs, choices and review requirements. Inspection does not run it.', inputSchema: readInputJsonSchema(inspect) },
   { name: 'application.dispatch', description: 'Call an authorized read or prepare a review by exact operation name, with business arguments matching its inspected schema. Cannot execute GO.', inputSchema: readInputJsonSchema(dispatch) },
 ];
@@ -72,19 +72,12 @@ export function createCleanCapabilityGateway(options: {
       return [...doors, ...web.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))];
     },
     async execute({ toolName, arguments: args, context }) {
-      const unavailable = { toolName, status: 'rejected' as const, failureCode: 'operation_not_available',
-        warning: 'This operation is unavailable in your current staff context. Discover authorized operations and inspect the exact name.' };
-      const invalidEnvelope = (error: z.ZodError) => {
-        const { issues } = new StaffInputValidationError(error);
-        return { toolName, status: 'rejected' as const, failureCode: 'invalid_gateway_envelope',
-          failureCategory: 'argument_validation', warning: 'Correct the gateway input fields before retrying.',
-          validationIssuePaths: issues.map(issue => issue.path), validationIssueCodes: issues.map(issue => issue.code), inputIssues: issues };
-      };
+      const rejected = { toolName, status: 'rejected' as const, warning: 'The operation is unavailable or the gateway arguments are invalid.' };
       const success = (data: Record<string, unknown>) => ({ toolName, status: 'succeeded' as const, result: { status: 'succeeded' as const, data } });
       if (!context.scope.userId || context.actor.userId !== context.scope.userId || !context.permissions.includes('assistant.internal_staff')) return { toolName, status: 'permission_denied' };
       const publicTool = publicWebTools.find(tool => tool.name === toolName);
       if (publicTool) {
-        if (!canResearch(context)) return unavailable;
+        if (!canResearch(context)) return rejected;
         if (toolName === 'web.open' && !canOpenPublicUrl(args.url, context)) {
           return { toolName, status: 'rejected', warning: 'Use a public link supplied by staff or returned by a successful search or document discovery in this turn.' };
         }
@@ -96,41 +89,31 @@ export function createCleanCapabilityGateway(options: {
       // if an older projection had the same name and would have allowed access.
       if (toolName === 'application.discover') {
         const parsed = discover.safeParse(args);
-        if (!parsed.success) return invalidEnvelope(parsed.error);
-        const { query = '', kind, offset = 0, limit = 20, includeSchemas = false } = parsed.data;
-        const nativeKind = kind === 'preparation' ? 'protected' : kind;
-        const { page, total } = await staff?.discoverPage(actor, { query, kind: nativeKind, offset, limit, compact: !includeSchemas }) ?? { page: [], total: 0 };
+        if (!parsed.success) return rejected;
+        const { query = '', offset = 0, limit = 20, includeSchemas = false } = parsed.data;
+        const { page, total } = await staff?.discoverPage(actor, { query, offset, limit, compact: !includeSchemas }) ?? { page: [], total: 0 };
         const operations = page.map(op => ({
           name: op.id, kind: op.kind === 'read' ? 'read' : 'preparation', description: op.description,
           ...('inputSchema' in op ? { inputSchema: op.inputSchema, ...guidance(op.id) } : { input: op.input }),
         }));
-        const nextOffset = offset + limit < total ? offset + limit : null;
-        const searchStatus = total === 0 ? 'no_matches' : operations.length === 0 ? 'offset_past_end' : 'matched';
-        const searchGuidance = searchStatus === 'no_matches' && (query.trim() || kind)
-          ? 'No authorized results matched these filters. Try fewer terms or remove the query or kind filter.'
-          : searchStatus === 'offset_past_end' ? 'This offset is past the end of the results. Restart at offset 0 with the same filters.' : undefined;
-        return success({ operations, total, nextOffset, searchStatus, ...(searchGuidance && { guidance: searchGuidance }) });
+        return success({ operations, total, nextOffset: offset + limit < total ? offset + limit : null });
       }
-      if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return unavailable;
-      const parsed = (toolName === 'application.inspect' ? inspect : dispatch).safeParse(args);
-      if (!parsed.success) return invalidEnvelope(parsed.error);
-      const id = parsed.data.operation;
-      if (staff && staff.kindOf(id)) {
+      if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;
+      if (staff && typeof args.operation === 'string' && staff.kindOf(args.operation)) {
+        const id = args.operation;
         let stage: "inspect" | "read" | "preview" | "review_card" = toolName === "application.inspect" ? "inspect" : "read";
         try {
           if (toolName === 'application.inspect') {
+            if (!inspect.safeParse(args).success) return rejected;
              const spec = await staff.inspect(id, actor);
               return success({...spec, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required',
                 ...guidance(id)});
           }
-          if (!('arguments' in parsed.data)) return unavailable;
-          const input = parsed.data.arguments as Record<string, unknown>;
-          if (context.readOnly && staff.kindOf(id) !== 'read') {
-            await staff.inspect(id, actor);
-            return {toolName:id,status:'rejected',failureCode:'read_only_turn',warning:'This turn is limited to reading the selected attachment.'};
-          }
+          const parsed = dispatch.safeParse(args);
+          if (!parsed.success) return rejected;
+          if (context.readOnly && staff.kindOf(id) !== 'read') return {toolName:id,status:'rejected',warning:'This turn is limited to reading the selected attachment.'};
           if (staff.kindOf(id) === 'read') {
-             const {data,record,links} = await staff.readForDispatch(id,actor,input);
+             const {data,record,links} = await staff.readForDispatch(id,actor,parsed.data.arguments);
              if (record !== undefined) {
                if (record === null) return { toolName: id, status: 'not_found', result: { status: 'not_found', data: null } };
                return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data, provenance: {
@@ -143,15 +126,15 @@ export function createCleanCapabilityGateway(options: {
             return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data } };
           }
           stage = "preview";
-          const preview = await staff.preview(id, actor, input);
+          const preview = await staff.preview(id, actor, parsed.data.arguments);
           stage = "review_card";
           const card = makeNativeOperationCard(id, preview);
           return { toolName: id, status: 'succeeded', presentation: { cards: [card] } };
          } catch (err) {
-           if (err instanceof StaffOperationUnavailable) return unavailable;
-          if (err instanceof StaffInputValidationError) return { toolName: id, status: 'rejected', warning: err.message, failureCode: 'invalid_operation_arguments', failureCategory: 'argument_validation',
+           if (err instanceof StaffOperationUnavailable) return rejected;
+          if (err instanceof StaffInputValidationError) return { toolName: id, status: 'rejected', warning: err.message, failureCategory: 'argument_validation',
             validationIssuePaths: err.issues.map(issue => issue.path), validationIssueCodes: err.issues.map(issue => issue.code), inputIssues: err.issues };
-          if (err instanceof StaffOperationError) return {toolName: id, status: err.status === 403 ? 'permission_denied' : 'rejected', warning: err.message, failureCode: err.code};
+          if (err instanceof StaffOperationError) return {toolName: id, status: err.status === 403 ? 'permission_denied' : 'rejected', warning: err.message};
           const errorCode = typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string' && /^[A-Z0-9_]{1,80}$/.test(err.code) ? err.code : null;
           const reference = /^[A-Za-z0-9_-]{1,100}$/.test(context.correlationId) ? context.correlationId : randomUUID();
           console.error('[AI_OPERATOR_NATIVE_PREVIEW_FAILED]', {operation:id, correlationId:reference, stage, errorName:err instanceof Error ? err.name : typeof err, errorCode});
@@ -159,7 +142,7 @@ export function createCleanCapabilityGateway(options: {
             warning: 'PrintersHero could not complete this operation because of a server error. Support reference: ' + reference + '.'};
         }
       }
-      return unavailable;
+      return rejected;
     },
   };
 }

@@ -26,10 +26,6 @@ export class CleanAssistantOperatorRuntime {
     const operationCatalog = await this.gateway.initialCatalog?.(trustedContext) ?? [];
     const preparations = new Set(operationCatalog.filter(op=>op.kind==='preparation').map(op=>op.id));
     const readOperationIds = new Set(operationCatalog.filter(op=>op.kind==='read').map(op=>op.id));
-    const approved = input.approvedExecution ? [input.approvedExecution, ...(input.earlierApprovedExecutions ?? [])] : [];
-    const alreadyApproved = (operation: unknown, args: unknown) =>
-      approved.some(target => target.operation === operation && isDeepStrictEqual(target.input, args));
-    let verificationReminderSent = false;
     const rejectedPreparations: {args:Record<string,unknown>; observation:Omit<AssistantOperatorObservation,'step'>}[] = [];
     const finish = (status: AssistantOperatorRunResult["status"], response: string, missingInformation: string[] = []): AssistantOperatorRunResult =>
       ({ status, response, missingInformation, observations, safeWorkingSummary, diagnostics });
@@ -60,7 +56,6 @@ export class CleanAssistantOperatorRuntime {
           conversationMessages: input.conversationMessages, currentImages: input.currentImages,
           pageContext: trustedContext.context, activeAttachmentIds: trustedContext.activeAttachmentIds,
           priorReplyUnavailable: trustedContext.priorReplyUnavailable,
-          afterApprovedExecution: Boolean(input.approvedExecution),
           readOnly: trustedContext.readOnly,
           shopInstructions: input.shopInstructions,
           trustedObservations: trustedContext.task?.trustedObservations?.slice(-12),
@@ -97,16 +92,6 @@ export class CleanAssistantOperatorRuntime {
       }
       safeWorkingSummary = decision.workingSummary ?? safeWorkingSummary;
       if (decision.kind === "complete") {
-        if (input.approvedExecution && !observations.some(item => item.gatewayToolName === "application.dispatch"
-          && readOperationIds.has(item.toolName) && ["succeeded", "not_found"].includes(item.status))) {
-          if (!finalSynthesis && readOperationIds.size > 0 && !verificationReminderSent) {
-            verificationReminderSent = true;
-            released.push({ step, toolName: "approved_execution_verification", status: "rejected",
-              warning: "Completion needs a fresh read of the relevant record. Read it now, or explain exactly why you cannot finish." });
-            continue;
-          }
-          return finish("step_limit", "The approved action result is saved. I could not verify the resulting records or confirm that your full request is complete.");
-        }
         recordFinalDecisionDuration(start);
         return finish("completed", decision.response);
       }
@@ -127,10 +112,7 @@ export class CleanAssistantOperatorRuntime {
         try {
           const preparing = call.toolName==='application.dispatch' && preparations.has(String(call.arguments.operation));
           const prior=preparing && rejectedPreparations.find(item=>isDeepStrictEqual(item.args,call.arguments));
-          if (preparing && alreadyApproved(call.arguments.operation, call.arguments.arguments)) {
-            execution = { toolName: String(call.arguments.operation), status: "rejected",
-              warning: "This exact action already has a saved result. Read the current records and prepare only a different remaining action." };
-          } else if(prior) {
+          if(prior) {
             execution={...prior.observation,warning:'Identical preparation already rejected. Correct the inputs or obtain new evidence. '+(prior.observation.warning ?? '')};
           } else {
             execution = await measureOperatorTool(() => this.gateway.execute({ ...call, context: { ...trustedContext, analysisObservations: observations.slice() } }));
@@ -140,12 +122,6 @@ export class CleanAssistantOperatorRuntime {
         } catch {
           signal?.throwIfAborted();
           execution = { toolName: call.toolName, status: "failed", warning: "The requested capability was unavailable." };
-        }
-        const proposed = execution.presentation?.cards.find(card => card.kind === "action_proposal");
-        if (proposed?.kind === "action_proposal" &&
-          alreadyApproved(proposed.plan?.operation, (proposed.plan?.snapshot as { input?: unknown } | undefined)?.input)) {
-          execution = { toolName: execution.toolName, status: "rejected",
-            warning: "This exact action already has a saved result. Verify it and propose only remaining work." };
         }
         signal?.throwIfAborted();
         const observation = { ...execution, step, diagnosticToolName: execution.toolName, gatewayToolName: call.toolName, durationMs: Math.round(performance.now() - executionStarted) };

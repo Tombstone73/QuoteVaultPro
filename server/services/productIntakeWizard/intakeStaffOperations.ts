@@ -103,7 +103,7 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
       throw error;
     }
   };
-  registry.register(defineStaffProtected({...policy, id:'product_intake.answer', description:'Answer native intake questions or propose partial structured corrections to product identity, material, workflow, options and selling rates. Inspect canonical state after GO.', transports:[{method:'PATCH',path:`${basePath}/sessions/:id/answers`}], version:'2',effects:['Update intake answers, corrected brief and readiness'],
+  registry.register(defineStaffProtected({...policy, id:'product_intake.answer', description:'Answer native intake questions or propose partial structured corrections to product identity, material, workflow, options and selling rates.', transports:[{method:'PATCH',path:`${basePath}/sessions/:id/answers`}], version:'2',effects:['Update intake answers, corrected brief and readiness'],
     input:session.extend({form:boundedStaffDocument(productIntakeAnswersPatchRequestSchema.strict())}).strict(),
     authorize:(actor,{form}) => {
       if (form.corrections?.requiresDesign !== undefined && actor.organizationRole !== 'admin' && actor.organizationRole !== 'owner') {
@@ -137,15 +137,8 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
     }), execute:(actor,{sessionId},tx) =>
       intakeErrors(() => (dependencies.productIntakeDraftCreator ?? createDbProductIntakeDraftCreator(tx)).createDraftFromSession(target(actor,sessionId))),
   }));
-  registry.register(defineStaffRead({...policy, id:'product_intake.draft_review',description:'Inspect the created draft product and PBV2 version. Use product_intake.inspect for sessions without a draft.',transports:[{method:'GET',path:`${basePath}/sessions/:id/draft-review`}],input:session,
+  registry.register(defineStaffRead({...policy, id:'product_intake.draft_review',description:'Inspect the draft product, PBV2 groups, option values, pricing and publish readiness.',transports:[{method:'GET',path:`${basePath}/sessions/:id/draft-review`}],input:session,
     read:(actor,{sessionId}) => draftReview(actor,sessionId),
-    sourceLinks:(data,{sessionId}) => {
-      const {product,pbv2Tree} = data as Awaited<ReturnType<typeof draftReview>>;
-      return [
-        {label:'Review Product Intake draft',href:`/admin/product-intake/sessions/${encodeURIComponent(sessionId)}/review`,entityId:sessionId},
-        {label:'Open editable product draft',href:`/products/${encodeURIComponent(product.id)}/edit?draftTreeVersionId=${encodeURIComponent(pbv2Tree.id)}`,entityId:product.id},
-      ];
-    },
   }));
   registry.register(defineStaffRead({...policy,id:'product_intake.draft_link',description:'Find the intake session linked to a product.',transports:[{method:'GET',path:`${basePath}/products/:productId/draft-link`}],input:z.object({productId:z.string().min(1)}).strict(),read:(actor,{productId})=>review().getDraftLinkForProduct({organizationId:actor.organizationId,productId})}));
   registry.register(defineStaffProtected({...policy,id:'product_intake.abandon',description:'Abandon an intake session.',transports:[{method:'POST',path:`${basePath}/sessions/:id/abandon`}],version:'1',input:session,effects:['Mark the selected intake session abandoned'],preview:async(actor,{sessionId},tx)=>{const before=await detail(actor,sessionId,tx);return {revision:revision(before),summary:'Abandon intake session',details:{sessionId,before:before.session.status,after:'abandoned'}};},execute:(actor,{sessionId},tx)=>store(tx).abandonSession(target(actor,sessionId))}));

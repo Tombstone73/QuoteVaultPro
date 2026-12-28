@@ -19,7 +19,7 @@ The staff wizard and Assistant operate on the same tenant-scoped intake session.
 
 Structured corrections additionally support name, description, Product Type ID, workflow intent, production job, proof and design requirements, and partial updates to identified option groups. The design requirement uses the product design configuration repository. The save and draft commands preserve source text. Existing commercial costs, inventory quantities, purchase orders, and published trees are outside the intake write. The original source can still be consulted as evidence.
 
-Draft creation writes one inactive product and one PBV2 DRAFT in the native transaction. Open `product_intake.draft_review` for the exact draft link, then use `products.preview_draft_pricing` with representative dimensions, quantities, and selections. Editing, publishing the PBV2 version, and activating the product are distinct native operations with their own validation.
+Draft creation writes one inactive product and one PBV2 DRAFT in the native transaction. Read `product_intake.draft_review` for the saved product and exact draft version, then use `products.preview_draft_pricing` with representative dimensions, quantities, and selections. Editing, publishing the PBV2 version, and activating the product are distinct native operations with their own validation.
 
 ## Roll pricing
 

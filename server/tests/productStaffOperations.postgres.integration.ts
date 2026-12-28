@@ -44,7 +44,7 @@ async function staffFixture(options:{platformDeveloper?:boolean;organizationRole
     {getCapabilities: async () => ({enabled:true,toolsEnabled:true})}, () => ({decide:options.decide!}),
     {resolveProvider: async () => ({enabled:true,provider:'openai',endpoint:'https://example.invalid',model:'fixture',apiKey:'fixture'} as any)}, registry);
   registerProductRoutes(app,middleware);
-  registerAssistantExecutionRoutes(app,middleware,{continuationService:assistant});
+  registerAssistantExecutionRoutes(app,middleware);
   registerQuoteRoutes(app,middleware);
   registerCatalogMigrationLabRoutes(app,{...middleware,assertInternalUser:()=>true});
   const actor = {organizationId,userId,organizationRole:options.organizationRole ?? 'admin',permissions:['assistant.internal_staff']};
@@ -579,7 +579,7 @@ test('pasted JSON is analyzed deterministically, then creates its wizard session
   expect(await sessions()).toEqual([expect.objectContaining({sourceType:'json_paste',sourceJson:args.request.sourceJson})]);
 });
 
-test('intake discovery recovers from a narrow search and malformed dispatch after abandonment',async()=>{
+test('ordinary capability discovery and GO can start a new intake after abandonment',async()=>{
   const {organizationId,app,actor,registry,gateway}=await staffFixture();
   const context = {scope:{organizationId,userId:actor.userId},actor:{...actor,email:null,ipAddress:null,userAgent:null},
     correlationId:randomUUID(),conversationId:randomUUID(),permissions:actor.permissions,goal:'Start another product intake',
@@ -590,18 +590,18 @@ test('intake discovery recovers from a narrow search and malformed dispatch afte
   await (await prepare('First synthetic product')).go().expect(200);
   const [first] = await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.organizationId,organizationId));
   await (await dispatchNativeGoFixture(app,gateway,actor,'product_intake.abandon',{sessionId:first.id})).go().expect(200);
-  expect(await gatewayCall('application.discover',{kind:'preparation',query:'missing narrow product workflow'}))
-    .toMatchObject({result:{data:{searchStatus:'no_matches',total:0,guidance:expect.any(String)}}});
-  expect(await gatewayCall('application.discover',{kind:'preparation',query:'product_intake',offset:999}))
-    .toMatchObject({result:{data:{searchStatus:'offset_past_end',nextOffset:null}}});
-  expect(await gatewayCall('application.discover',{kind:'preparation',query:'product_intake.start'}))
+  expect(await gatewayCall('application.discover',{query:'missing narrow product workflow'}))
+    .toMatchObject({result:{data:{operations:[],total:0,nextOffset:null}}});
+  expect(await gatewayCall('application.discover',{query:'product_intake',offset:999}))
+    .toMatchObject({result:{data:{operations:[],nextOffset:null}}});
+  expect(await gatewayCall('application.discover',{query:'product_intake.start'}))
     .toMatchObject({result:{data:{operations:[{name:'product_intake.start',kind:'preparation'}]}}});
   expect(await gatewayCall('application.inspect',{operation:'product_intake.start'}))
     .toMatchObject({result:{data:{inputSchema:{properties:{request:{properties:{description:{type:'string'}}}}}}}});
   expect(await gatewayCall('application.dispatch',{operation:'product_intake.start',input:{}}))
-    .toMatchObject({failureCode:'invalid_gateway_envelope'});
+    .toMatchObject({status:'rejected'});
   expect(await gatewayCall('application.dispatch',{operation:'product_intake.start',arguments:{request:{sourceType:'text_description'}}}))
-    .toMatchObject({failureCode:'invalid_operation_arguments',validationIssuePaths:['request.description']});
+    .toMatchObject({status:'rejected',validationIssuePaths:['request.description']});
   await (await prepare('Second synthetic product')).go().expect(200);
   const restarted = await registry.read('product_intake.list',actor,{});
   expect(restarted).toEqual(expect.arrayContaining([
@@ -639,13 +639,14 @@ test('editing a specific unpublished draft never publishes; a stale pricing chan
   expect((await db.select().from(products).where(eq(products.id,product.id)))[0].pbv2ActiveTreeVersionId).toBeNull();
 });
 
-test('GO continues an intake answer into a separately approved draft and verifies the saved product', async () => {
+test('fresh chat prepares intake corrections and creates the verified draft after a separate user turn and GO', async () => {
   let sessionId: string;
   let materialId: string;
   let productTypeId: string;
   let pricingFormulaId: string;
   let templateIds: string[];
-  const objective = 'Save the intake answer and create an editable product draft.';
+  const answerRequest = 'Save these corrections to the product intake.';
+  const draftRequest = 'Create the editable product draft from this intake.';
   const call = (operation:string,args:Record<string,unknown>) => ({toolName:'application.dispatch',arguments:{operation,arguments:args}});
   const billedArea = 'billed_linear_feet * printable_width / 12';
   const name = 'Brushed Metallic Polyester Film';
@@ -668,26 +669,10 @@ test('GO continues an intake answer into a separately approved draft and verifie
       ],
     },
   }});
-  const decide = jest.fn<AssistantOperatorDecisionProvider["decide"]>(async input => {
-    expect(input.goal).toBe(objective);
-    if (!input.afterApprovedExecution) return {kind:'call_tools',calls:[answer()]};
-    const approved = input.trustedObservations?.find(item => item.toolName === 'approved_execution')?.data;
-    if (expect.objectContaining({operation:'product_intake.answer'}).asymmetricMatch(approved)) {
-      if (input.step === 1) return {kind:'call_tools',calls:[answer(),call('product_intake.draft_review',{sessionId}),call('product_intake.inspect',{sessionId})]};
-      expect(input.observations).toEqual(expect.arrayContaining([
-        expect.objectContaining({toolName:'product_intake.answer',status:'rejected'}),
-        expect.objectContaining({toolName:'product_intake.draft_review',status:'rejected',failureCode:'INTAKE_DRAFT_NOT_CREATED'}),
-        expect.objectContaining({toolName:'product_intake.inspect',status:'succeeded'}),
-      ]));
-      return {kind:'call_tools',calls:[call('product_intake.create_draft',{sessionId})]};
-    }
-    expect(approved).toMatchObject({operation:'product_intake.create_draft',status:'succeeded'});
-    if (input.step === 1) return {kind:'call_tools',calls:[answer(),call('product_intake.draft_review',{sessionId})]};
-    expect(input.observations).toEqual(expect.arrayContaining([
-      expect.objectContaining({toolName:'product_intake.answer',status:'rejected'}),
-      expect.objectContaining({toolName:'product_intake.draft_review',status:'succeeded'}),
-    ]));
-    return {kind:'complete',response:'The editable product draft and PBV2 draft are verified.'};
+  const decide = jest.fn<AssistantOperatorDecisionProvider["decide"]>(async (input) => {
+    if (input.goal === answerRequest) return {kind:'call_tools',calls:[answer()]};
+    expect(input.goal).toBe(draftRequest);
+    return {kind:'call_tools',calls:[call('product_intake.create_draft',{sessionId})]};
   });
   const {organizationId,userId,app,actor,registry,assistant} = await staffFixture({decide});
   const [material] = await db.insert(materials).values({organizationId,name:'Synthetic metallic film',sku:'Natura_SM100',
@@ -727,19 +712,20 @@ test('GO continues an intake answer into a separately approved draft and verifie
   const owner = {...actor,email:null,ipAddress:null,userAgent:null};
   const {id:conversationId} = await repo.createConversation(scope);
   const context = assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Staff',capturedAt:new Date().toISOString(),unsavedChanges:false});
-  const first = await assistant!.createTurn(scope,conversationId,owner,{message:objective,attachmentIds:[],context});
+  const send = (message:string) => assistant!.createTurn(scope,conversationId,owner,{message,attachmentIds:[],context});
   const plansUrl = `/api/assistant/conversations/${conversationId}/plans`;
-  const go = async (turnId:string) => {
+  const reviewTurn = async (turnId:string) => {
     const prepared = (await request(app).post(plansUrl).send({turnId,context}).expect(201)).body.data;
-    await request(app).post(`/api/assistant/plans/${prepared.plan.id}/confirmations`)
-      .send({expectedPlanVersion:prepared.plan.planVersion,confirmationToken:prepared.confirmationToken,context}).expect(200);
-    return prepared.plan.id as string;
+    return (target = app) => request(target).post(`/api/assistant/plans/${prepared.plan.id}/confirmations`)
+      .send({expectedPlanVersion:prepared.plan.planVersion,confirmationToken:prepared.confirmationToken,context});
   };
-  const resume = (id:string) => request(app).post(`/api/assistant/plans/${id}/continuation`).send({});
-  const firstPlan = await go(first.turnId);
-  const other = await staffFixture();
-  await request(other.app).post(`/api/assistant/plans/${firstPlan}/continuation`).send({}).expect(404);
-  expect((await request(app).get(plansUrl).expect(200)).body.continuationPlanId).toBe(firstPlan);
+  const first = await send(answerRequest);
+  const confirmAnswers = await reviewTurn(first.turnId);
+  expect(await createDbProductIntakeSessionStore().getSessionDetail(organizationId,sessionId))
+    .toMatchObject({readiness:{canCreateDraft:false}});
+  const callsBeforeAnswers = decide.mock.calls.length;
+  await confirmAnswers().expect(200);
+  expect(decide).toHaveBeenCalledTimes(callsBeforeAnswers);
   expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
   const reopened = await createDbProductIntakeSessionStore().getSessionDetail(organizationId, sessionId);
   expect(reopened).toMatchObject({readiness:{canCreateDraft:true,unansweredRequiredCount:0},brief:{
@@ -751,14 +737,16 @@ test('GO continues an intake answer into a separately approved draft and verifie
   expect(regenerated).toMatchObject({readiness:{canCreateDraft:true},brief:{productIdentity:{category:{value:'Roll'},likelyProductName:{value:name}}}});
   const [preservedSource] = await db.select({sourceText:productIntakeSessions.sourceText}).from(productIntakeSessions).where(eq(productIntakeSessions.id,sessionId));
   expect(preservedSource.sourceText).toBe(source);
-  const next = (await resume(firstPlan).expect(200)).body.data.turnId;
-  expect((await resume(firstPlan).expect(200)).body.data.turnId).toBe(next);
-  expect((await request(app).get(plansUrl).expect(200)).body.continuationPlanId).toBeNull();
+  const next = await send(draftRequest);
+  const confirmDraft = await reviewTurn(next.turnId);
   expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
-  await request(app).post(plansUrl).send({turnId:first.turnId,context}).expect(409);
-  const draftPlan = await go(next);
-  await resume(draftPlan).expect(200);
-  expect(decide).toHaveBeenCalledTimes(5);
+  const other = await staffFixture();
+  await confirmDraft(other.app).expect(409);
+  expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
+  const callsBeforeDraft = decide.mock.calls.length;
+  await confirmDraft().expect(200);
+  await confirmDraft();
+  expect(decide).toHaveBeenCalledTimes(callsBeforeDraft);
   const rows = await db.select().from(products).where(eq(products.organizationId,organizationId));
   expect(rows).toHaveLength(1);
   expect(rows[0]).toMatchObject({name,category:'Roll',productTypeId,primaryMaterialId:materialId,pricingFormulaId,
@@ -791,9 +779,7 @@ test('GO continues an intake answer into a separately approved draft and verifie
   expect((await db.select().from(materials).where(eq(materials.id,materialId)))[0].costPerRoll).toBe('344.0000');
   expect(await registry.read('product_intake.draft_review',actor,args)).toMatchObject({product:{id:rows[0].id},pbv2Tree:{id:versions[0].id,status:'DRAFT'}});
   const loaded = (await repo.getConversation({...scope,conversationId}))!;
-  expect(loaded.messages.filter(m => m.role === 'user')).toHaveLength(1);
-  expect(loaded.messages.at(-1)).toMatchObject({role:'assistant',content:'The editable product draft and PBV2 draft are verified.',
-    structuredCards:expect.arrayContaining([expect.objectContaining({sourceLinks:expect.arrayContaining([expect.objectContaining({href:`/products/${rows[0].id}/edit?draftTreeVersionId=${versions[0].id}`})])})])});
+  expect(loaded.messages.filter(m => m.role === 'user').map(m => m.content)).toEqual([answerRequest,draftRequest]);
 });
 
 test('tested unpublished drafts share the production calculator, bind all cells, and leave the live product unchanged until publication',async()=>{
