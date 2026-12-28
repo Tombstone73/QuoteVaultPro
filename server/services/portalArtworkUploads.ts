@@ -26,9 +26,11 @@ const intakeSchema = z.object({
   note: z.string().trim().max(1000).nullish(), orderLineId: recordId.nullish(),
 }).strict();
 
-function portalArtworkLimit() {
+const DEFAULT_SUPABASE_PORTAL_ARTWORK_MAX_BYTES = 50 * 1024 * 1024;
+
+function configuredPortalArtworkLimit(): number | null {
   const configured = Number(process.env.PORTAL_ARTWORK_MAX_BYTES);
-  return Number.isSafeInteger(configured) && configured > 0 ? Math.min(configured, PORTAL_ARTWORK_DEFAULT_MAX_BYTES) : PORTAL_ARTWORK_DEFAULT_MAX_BYTES;
+  return Number.isSafeInteger(configured) && configured > 0 ? Math.min(configured, PORTAL_ARTWORK_DEFAULT_MAX_BYTES) : null;
 }
 
 function uploadError(error: unknown): never {
@@ -76,12 +78,19 @@ export async function startPortalArtworkUpload(req: Request) {
   if (!mimeType || (claimedType && claimedType !== 'application/octet-stream' && mimeType !== claimedType)) {
     throw new PortalAccessError(400, 'Use a PDF, JPG, PNG, or TIFF file with a matching file extension.');
   }
-  const max = portalArtworkLimit();
+  const configuredLimit = configuredPortalArtworkLimit();
+  const max = configuredLimit ?? PORTAL_ARTWORK_DEFAULT_MAX_BYTES;
   if (input.sizeBytes > max) throw new PortalAccessError(413, `The artwork limit is ${max.toLocaleString('en-US')} bytes per file.`);
   const target = await bindTarget(req, input.orderLineId ?? null);
   try {
     const intake = await storageApplicationService.preflightCanonicalUpload({ organizationId: actor.organizationId, fileName, fileSizeBytes: input.sizeBytes });
-    const maxUploadBytes = Math.min(max, intake.maxUploadBytes ?? max);
+    // Hosted Supabase project limits are managed separately from the bucket and
+    // cannot be inferred from a signed upload URL. Use the verified default
+    // until an operator configures capacity for the selected provider.
+    const storageLimit = intake.maxUploadBytes ?? (
+      intake.storageTarget === 'supabase' && configuredLimit === null ? DEFAULT_SUPABASE_PORTAL_ARTWORK_MAX_BYTES : max
+    );
+    const maxUploadBytes = Math.min(max, storageLimit);
     if (input.sizeBytes > maxUploadBytes) throw new PortalAccessError(413, `The shop's storage limit is ${maxUploadBytes.toLocaleString('en-US')} bytes per file.`);
     return await withPortalUploadLock('portal-artwork-reservation', async () => {
       await reservePortalUploadSpace(actor.organizationId, actor.accessId, input.sizeBytes);

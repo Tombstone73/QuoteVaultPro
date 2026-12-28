@@ -134,7 +134,7 @@ export default function PortalCartPage() {
                 <span className="truncate">{file.fileName} · Pending staff review</span>
                 <Button size="sm" variant="ghost" disabled={busy || !canOrder} onClick={() => void run(() => portalCartRequest<PortalCartDto>(`/files/${encodeURIComponent(file.id)}`, 'DELETE'))}>Remove</Button>
               </div>)}
-              <p className="mb-2 text-xs text-muted-foreground">PDF, JPG, PNG, or TIFF. Up to 500 MiB, subject to the shop’s storage limit.</p>
+              <p className="mb-2 text-xs text-muted-foreground">PDF, JPG, PNG, or TIFF.</p>
               <PortalArtworkUpload destination={{ kind: 'cart', id: line.id }} disabled={busy || !canOrder} onActivity={setArtworkBusy}
                 onComplete={async () => {
                   setReview(null);
