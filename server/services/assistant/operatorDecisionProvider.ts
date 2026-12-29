@@ -89,8 +89,7 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
     }
     let summarizeCutoff = false;
     const user = () => {
-      // After a transcript reset, discovery and inspection can be reacquired.
-      // Keep actual reads and validation results ahead of navigation metadata.
+      // Repacking after a reset must leave room for the operations already found.
       let remaining = 64_000;
       const payloads: Array<{ result: unknown } | { evidenceLocation: string }> = [];
       const newest = Array.from(observations.keys()).reverse();
@@ -98,7 +97,30 @@ export class CleanAssistantOperatorDecisionProvider implements AssistantOperator
         const name = observations[index].toolName;
         return name === "application.discover" || name === "application.inspect";
       };
-      for (const index of [...newest.filter(index => !isNavigation(index)), ...newest.filter(isNavigation)]) {
+      const navigation = newest.filter(isNavigation);
+      // Keep complete, recently inspected schemas and discovery pages within the
+      // existing budget. Leave at least 32k for reads and validation. Never copy
+      // a result already present in a function output or recover it from history.
+      if (nativeFunctions && !input.finalSynthesis && !summarizeCutoff) {
+        const seen = new Set<string>();
+        const inspections = navigation.filter(i => observations[i].toolName === "application.inspect");
+        const discoveries = navigation.filter(i => observations[i].toolName === "application.discover");
+        for (const index of [...inspections, ...discoveries]) {
+          const observation = observations[index];
+          if (observation.status !== "succeeded" || this.transportedObservations.has(observation)) continue;
+          const result = observation.result?.data;
+          if (!result || typeof result !== "object") continue;
+          const encoded = JSON.stringify(result);
+          if (encoded.length > remaining - 32_000) continue;
+          const key = observation.toolName + encoded;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          payloads[index] = { result };
+          remaining -= encoded.length;
+        }
+      }
+      for (const index of [...newest.filter(index => !isNavigation(index)), ...navigation]) {
+        if (payloads[index]) continue;
         const observation = observations[index];
         if (nativeFunctions && this.transportedObservations.has(observation)) {
           payloads[index] = { evidenceLocation: "function_call_output" };

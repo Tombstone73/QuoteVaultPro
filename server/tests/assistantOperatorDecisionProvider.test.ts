@@ -4,6 +4,44 @@ import { AiProviderResponseError } from "../services/ai/providers/AiProviderAdap
 process.env.DATABASE_URL ??= "postgresql://readonly:readonly@127.0.0.1:1/quotevault_test";
 
 describe("CleanAssistantOperatorDecisionProvider", () => {
+
+  test("retains inspected inputs and discovery across a full DeepSeek continuation reset", async () => {
+    const { CleanAssistantOperatorDecisionProvider } = await import("../services/assistant/operatorDecisionProvider");
+    const tools = ["application.inspect", "application.discover", "application.dispatch", "application.dispatch"];
+    const generateOperatorDecision = jest.fn<(request: { user: string; responseContinuation: unknown[] }) => Promise<unknown>>()
+      .mockResolvedValueOnce({
+        rawText: JSON.stringify({ kind: "call_tools", calls: tools.map(toolName => ({ toolName, arguments: {} })) }),
+        requestMetadata: {},
+        operatorContinuation: {
+          items: tools.map((name, i) => ({ type: "function_call", call_id: String(i), name, arguments: "{}" })),
+          functionCalls: tools.map((toolName, i) => ({ callId: String(i), toolName })),
+        },
+      })
+      .mockResolvedValue({ rawText: JSON.stringify({ kind: "complete", response: "Checked." }), requestMetadata: {} });
+    const provider = new CleanAssistantOperatorDecisionProvider("fixture", { generateOperatorDecision } as any,
+      { resolveProvider: async () => ({ enabled: true, provider: "openai_compatible", endpoint: "https://api.deepseek.com", apiKey: "fixture", model: "deepseek-v4-flash" }) } as any);
+    const base = { goal: "Check configuration", taskId: "retention", remainingSteps: 4,
+      toolCatalog: [...new Set(tools)].map(name => ({ name, description: name })), safeWorkingSummary: null };
+    await provider.decide({ ...base, step: 1, observations: [] });
+    const spec = { name: "fixture.preview", inputSchema: { required: ["dimensions"] } };
+    const page = { operations: [{ name: "fixture.create", kind: "preparation" }] };
+    const observation = (toolName: string, data: object) => ({
+      step: 1, toolName, status: "succeeded" as const, result: { status: "succeeded", data } as any,
+    });
+    const observations = [observation("application.inspect", spec), observation("application.discover", page),
+      ...[1, 2].map(page => ({ ...observation("fixture.list", { page, text: "b".repeat(31980) }), gatewayToolName: "application.dispatch" }))];
+    await provider.decide({ ...base, step: 2, observations });
+    const request = generateOperatorDecision.mock.calls[1][0];
+    expect(request.responseContinuation).toEqual([]);
+    const sent = JSON.parse(request.user).observations;
+    expect(sent[0].result).toEqual(spec);
+    expect(sent[1].result).toEqual(page);
+    expect(sent[2].result.evidenceOmitted).toBe(true);
+    expect(sent[3].result.page).toBe(2);
+    await provider.decide({ ...base, taskId: "other", step: 1, observations: [] });
+    expect(JSON.parse(generateOperatorDecision.mock.calls[2][0].user).observations).toEqual([]);
+  });
+
   test('initial provider request carries a sanitized native catalog before discovery', async () => {
     const { CleanAssistantOperatorDecisionProvider } = await import('../services/assistant/operatorDecisionProvider');
     const generateOperatorDecision = jest.fn(async (_request: unknown) => ({ rawText: JSON.stringify({kind:'complete',response:'Ready.'}), requestMetadata:{}, operatorContinuation:{items:[],functionCalls:[]} }));
