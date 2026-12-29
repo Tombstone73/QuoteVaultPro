@@ -9,6 +9,7 @@ import {staffOperationsFor} from '../../server/operations';
 import {createCleanCapabilityGateway} from '../../server/services/assistant/cleanCapabilityGateway';
 import {SharedRepository} from '../../server/storage/shared.repo';
 import {AccountingRepository} from '../../server/storage/accounting.repo';
+import {CustomersRepository} from '../../server/storage/customers.repo';
 import {InventoryRepository} from '../../server/storage/inventory.repo';
 import {JobsRepository} from '../../server/storage/jobs.repo';
 import {DrizzleAssistantKnowledgeRepository} from '../../server/storage/assistantKnowledge.repo';
@@ -98,7 +99,7 @@ cases.push(
   {path:'/api/customers/:customerId/contacts',url:`/api/customers/${uuid}/contacts`,id:'customers.contacts',input:{customerId:uuid},repo:storage,method:'getCustomerById',args:[org,uuid],row:customer,
     then:[{repo:storage,method:'getCustomerContacts',args:[uuid],row:m=>[customerContact(m),{id:'foreign-contact',organizationId:'staff-org-b',firstName:'Other tenant'}]}],
     expected:m=>[customerContact(m)]},
-  {path:'/api/customers',url:'/api/customers?view=summary&search=ink&pageSize=3',id:'customers.list',variant:'summary',input:{view:'summary',search:'ink',pageSize:3},repo:storage,method:'getCustomersPaged',args:[org,{view:'summary',search:'ink',page:1,pageSize:3}],row:m=>({items:[{...customer(m),currentBalance:'9999'}],page:1,pageSize:3,total:1,totalPages:1}),expected:m=>({page:1,pageSize:3,total:1,totalPages:1,customers:[{...customer(m),sourceLink:{entityType:'customer',entityId:uuid,label:m,href:`/customers/${uuid}`}}]})},
+  {path:'/api/customers',url:'/api/customers?view=summary&search=ink&pageSize=3',id:'customers.list',variant:'summary',input:{view:'summary',search:'ink',pageSize:3},repo:CustomersRepository,method:'getCustomersPaged',args:[org,{view:'summary',search:'ink',page:1,pageSize:3}],row:m=>({items:[{...customer(m),currentBalance:'9999'}],page:1,pageSize:3,total:1,totalPages:1}),expected:m=>({page:1,pageSize:3,total:1,totalPages:1,customers:[{...customer(m),sourceLink:{entityType:'customer',entityId:uuid,label:m,href:`/customers/${uuid}`}}]})},
   {path:'/api/customers/:id',url:`/api/customers/${uuid}?view=summary`,id:'customers.detail',variant:'summary',input:{customerId:uuid,view:'summary'},repo:storage,method:'getCustomerById',args:[org,uuid],row:m=>({...customer(m),website:null,currentBalance:'9999'}),then:[{repo:storage,method:'getContactsPaged',args:[org,{customerId:uuid,page:1,pageSize:10}],row:m=>({total:1,items:[{id:'contact',firstName:m,lastName:'Test',email:null,phone:null,privateNote:'never project'}]})}],expected:m=>({...customer(m),website:null,contactCount:1,contacts:[{id:'contact',firstName:m,lastName:'Test',email:null,phone:null}],sourceLink:{entityType:'customer',entityId:uuid,label:m,href:`/customers/${uuid}`}})},
 );
 
@@ -125,7 +126,21 @@ export async function httpReadParity(app:express.Express,only?:string){
   const records=[];
   try{for(const f of cases.filter(f=>!only||f.id===only)){const transportKey='GET '+f.path,url=f.url??f.path.replace(':id',uuid),record:any={transport:transportKey,id:f.id,variant:f.variant??'single',fixture:url,repositoryMethod:f.method,expectedEffects:[f,...f.then??[]].map(s=>({method:s.method,args:s.args})),nativeInput:f.input,gatewayInput:f.gatewayInput??f.input,projection:f.browserExpected?'separate browser and gateway oracles':'shared DTO oracle',checks:[],passed:false};
     const calls:any[]=[],steps=[f,...f.then??[]];let marker='';
-    const methods=steps.filter(s=>s.repo).map(s=>mock.method(s.repo.prototype??s.repo,s.method,async(...args:any[])=>{calls.push([s.method,clean(args)]);return s.row?s.row(marker):[{id:uuid,name:marker}];}));
+    const customerSearch=f.id==='customers.list'&&f.variant==='summary';
+    const transaction=customerSearch?mock.method(db,'transaction',async(callback,settings)=>{
+      assert.deepEqual(settings,{isolationLevel:'repeatable read',accessMode:'read only'});
+      return callback({} as Parameters<typeof callback>[0]);
+    }):undefined;
+    const methods=steps.filter(s=>s.repo).map(s=>mock.method(s.repo.prototype??s.repo,s.method,async(...args:any[])=>{
+      if(customerSearch) {
+        assert.equal(args.length,3);
+        assert.equal(typeof args[2],'function');
+        args[2]({customers:[uuid],links:[]});
+        args=args.slice(0,2);
+      }
+      calls.push([s.method,clean(args)]);
+      return s.row?s.row(marker):[{id:uuid,name:marker}];
+    }));
     if(f.sql){const {table,name,columns,sort}=f.sql;
       queryFixture=(fields,actual)=>{if(actual!==table)return undefined;
         if(columns){assert.deepEqual(Object.keys(fields),columns);for(const col of columns)assert.equal(fields[col],table[col]);}else assert.equal(fields,undefined);
@@ -133,7 +148,7 @@ export async function httpReadParity(app:express.Express,only?:string){
           assert.deepEqual(order.map(v=>v.name??dialect.sqlToQuery(v).sql),sort);calls.push([f.method,[org]]);return Promise.resolve(f.row!(marker));}};}};};}
     try{
       for(const requestedRole of ['owner','admin','member','manager','employee']){role=requestedRole;allowed=true;calls.length=0;
-        const r=read.mock.callCount(),g=receipt.mock.callCount();marker=f.method+':'+role;
+        const r=read.mock.callCount(),g=receipt.mock.callCount(),transactionsBefore=transaction?.mock.callCount();marker=f.method+':'+role;
         const native=await http(url),nativeCalls=read.mock.calls.slice(r),nativeEffects=calls.splice(0),ai=await dispatch(f.id,f.gatewayInput??f.input);
         assert.equal(native.path,f.path);
         if(f.ownerOnly&&role!=='owner'||f.admin&&!['owner','admin'].includes(role)){assert.equal(native.status,403);assert.ok(['permission_denied','rejected','not_found'].includes(ai.status));assert.equal(calls.length+nativeEffects.length,0);assert.equal(nativeCalls.length,0,'HTTP guard must reject before dispatch');record.checks.push(role+' denied');continue;}
@@ -142,6 +157,7 @@ export async function httpReadParity(app:express.Express,only?:string){
          if(f.id==='purchase_orders.detail')assert.deepEqual(ai.result?.provenance?.sourceLinks,[{entityId:uuid,label:marker,href:`/purchase-orders/${uuid}`}]);
          if(['purchase_orders.detail','purchase_orders.list','purchase_orders.search','purchase_orders.get'].includes(f.id))assert.doesNotMatch(JSON.stringify(ai),/paymentInstructions|futureField|PRIVATE|blind@example\.invalid|example\.invalid\/private/);
         const expectedCalls=steps.map(s=>[s.method,s.args]);assert.deepEqual(nativeEffects,expectedCalls);assert.deepEqual(calls,expectedCalls);assert.equal(nativeCalls.length,1);assert.equal(receipt.mock.calls.slice(g).length,1);
+         if(transaction&&transactionsBefore!==undefined)assert.equal(transaction.mock.callCount()-transactionsBefore,2);
         for(const [i,call] of [nativeCalls[0],receipt.mock.calls[g]].entries()){const [id,a,input]=call.arguments;assert.equal(id,f.id);assert.deepEqual([a.userId,a.organizationId,a.organizationRole,a.email,a.permissions],[userId,org,role,'staff@example.invalid',resolveOrganizationRoleAuthority(role).grants]);assert.deepEqual(clean(input),i?(f.gatewayInput??f.input):f.input);}
         record.checks.push(role+' scope/input/result/repository');
       }
@@ -152,10 +168,12 @@ export async function httpReadParity(app:express.Express,only?:string){
          assert.equal((await dispatch(f.id,{purchaseOrderId:missingId})).status,'not_found');
          record.checks.push('absent PO yields native 404 and gateway not_found');
        }
+       const transactionsBeforeDenial=transaction?.mock.callCount();
        role='owner';calls.length=0;allowed=false;assert.equal((await http(url)).status,403);allowed=true;assert.equal((await http(url,false)).status,401);
       assert.equal((await http(url,true,'other-org')).status,403);
       assert.equal((await dispatch(f.id,f.input,[])).status,'permission_denied');assert.equal((await dispatch(f.id,{...f.input,__unexpected:true})).status,'rejected');assert.equal(calls.length,0);
+      assert.equal(transaction?.mock.callCount(),transactionsBeforeDenial);
       record.checks.push('tenant membership required','foreign organization header denied by actor-scoped membership query','session required','gateway permission required','strict unexpected field rejected');record.passed=true;
-    }catch(e){record.error=String(e);}finally{allowed=true;queryFixture=undefined;for(const m of methods)m.mock.restore();}records.push(record);
+    }catch(e){record.error=String(e);}finally{allowed=true;queryFixture=undefined;transaction?.mock.restore();for(const m of methods)m.mock.restore();}records.push(record);
   }}finally{read.mock.restore();receipt.mock.restore();select.mock.restore();}return records;
 }
