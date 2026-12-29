@@ -37,6 +37,7 @@ export type PricingPreviewState = {
 
 export type RollPricingPreview = {
   piecesAcross: number;
+  panelsPerPiece?: number;
   rowsRequired: number;
   consumedLinearFeet: number;
   billedLinearFeet: number;
@@ -163,6 +164,7 @@ type PricingPreviewResponse = {
       rowsRequired: number;
       actualConsumedLinearFeet: number;
       billingLengthIn: number;
+      tiling?: { panelsPerPiece: number };
     } | null;
     sheetYield?: {
       finishedSqft: number;
@@ -935,6 +937,7 @@ export function PricingValidationPanel({ treeJson, pricingV2Override, pricingFor
     }
     onRollPricingPreviewChange({
       piecesAcross: activeRollLayout.piecesAcross,
+      panelsPerPiece: activeRollLayout.tiling?.panelsPerPiece,
       rowsRequired: activeRollLayout.rowsRequired,
       consumedLinearFeet: activeRollLayout.actualConsumedLinearFeet,
       billedLinearFeet: activeRollLayout.billingLengthIn / 12,
@@ -1357,7 +1360,8 @@ export function PricingValidationPanel({ treeJson, pricingV2Override, pricingFor
                   {activeRollLayout ? (
                     <div className="pt-2 mt-2 border-t border-slate-700 text-xs text-slate-400 space-y-1" data-testid="roll-layout-preview">
                       <div className="uppercase tracking-wide">Roll layout (calculated)</div>
-                      <div className="flex items-center justify-between"><span>Pieces across</span><span className="font-mono">{activeRollLayout.piecesAcross}</span></div>
+                      {activeRollLayout.tiling ? <div className="flex items-center justify-between"><span>Paneling required</span><span className="font-mono">{activeRollLayout.tiling.panelsPerPiece} panels per piece</span></div> : null}
+                      <div className="flex items-center justify-between"><span>{activeRollLayout.tiling ? "Panels across" : "Pieces across"}</span><span className="font-mono">{activeRollLayout.piecesAcross}</span></div>
                       <div className="flex items-center justify-between"><span>Rows required</span><span className="font-mono">{activeRollLayout.rowsRequired}</span></div>
                       <div className="flex items-center justify-between"><span>Consumed linear feet</span><span className="font-mono">{activeRollLayout.actualConsumedLinearFeet.toFixed(3)}</span></div>
                       <div className="flex items-center justify-between"><span>Billed linear feet</span><span className="font-mono">{(activeRollLayout.billingLengthIn / 12).toFixed(3)}</span></div>

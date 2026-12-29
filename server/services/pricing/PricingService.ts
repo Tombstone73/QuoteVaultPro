@@ -52,9 +52,11 @@ import {
 } from '../../../shared/pbv2/pricingAdapter';
 import { calculateSheetYield, extractFormulaVariables, parseFormulaBoolean, sheetConsumptionSqft } from '../../../shared/pbv2/formulaHelpers';
 import { assessMediaFit, type MediaFitSnapshot } from '../../../shared/mediaFit';
+import { allowsRollTiling } from '../../../shared/rollPricingConfiguration';
 import {
   calculateRollMediaLayout,
   rollNestingBillableSqft,
+  RollMediaLayoutError,
   type RollMediaLayoutResult,
 } from '../../../shared/pbv2/rollMediaLayout';
 import { getProductAllowRotation, parseProductPricingBoolean } from '../../../shared/pbv2/productPricingRotation';
@@ -989,12 +991,7 @@ export async function priceLineItem(input: PricingInput): Promise<PricingOutput>
     quantity,
     basePrice: basePriceCents / 100, // Convert cents to dollars for evaluator
     formulaVariables: formulaVariablesForPricing,
-    rollLayout: buildRollLayoutFromFormulaScope({
-      formulaScope: formulaBasePrice.formulaDebug.variables,
-      orderedWidthIn: baseDetails.orderedWidthIn,
-      orderedHeightIn: baseDetails.orderedHeightIn,
-      quantity,
-    }),
+    rollLayout: formulaBasePrice.formulaDebug.rollLayout,
   });
 
   // PBV2_DEBUG: Log evaluator return values
@@ -1278,12 +1275,7 @@ export function evaluatePricingPreviewFromTree(input: {
   const formulaToUse = formulaBasePrice.formulaToUse;
   const formulaDebug = formulaBasePrice.formulaDebug;
 
-  const previewRollLayout = buildRollLayoutFromFormulaScope({
-    formulaScope: formulaDebug.variables,
-    orderedWidthIn: baseDetails.orderedWidthIn,
-    orderedHeightIn: baseDetails.orderedHeightIn,
-    quantity,
-  });
+  const previewRollLayout = formulaDebug.rollLayout;
   const evalResult = evaluateOptionTreeV2({
     tree: blankCoroplastOptionEvaluationTree(input.treeJson as OptionTreeV2, ruleValidatedSelections.selected),
     selections: {
@@ -3646,7 +3638,7 @@ function numericRecord(value: unknown): Record<string, number> {
 
   const out: Record<string, number> = {};
   for (const [key, rawValue] of Object.entries(value as Record<string, unknown>)) {
-    const parsedBoolean = key === "allow_rotation" ? parseFormulaBoolean(rawValue) : null;
+    const parsedBoolean = key === "allow_rotation" || key === "allow_tiling" ? parseFormulaBoolean(rawValue) : null;
     const numeric = parsedBoolean === null ? Number(rawValue) : Number(parsedBoolean);
     if (key && Number.isFinite(numeric)) out[key] = numeric;
   }
@@ -3738,7 +3730,8 @@ function resolveFormulaVariablesForPricing(input: {
   }
 
   mergeFormulaVariables(resolved, input.explicitFormulaVariables, "preview.formulaVariables");
-  mergeFormulaVariables(resolved, input.selectionFormulaVariables, "pbv2.numericSelection");
+  const { allow_tiling: _allowTiling, tile_overlap: _tileOverlap, ...selectionVariables } = input.selectionFormulaVariables ?? {};
+  mergeFormulaVariables(resolved, selectionVariables, "pbv2.numericSelection");
   if ((input.pricingProfileKey ?? input.treeJson?.meta?.pricingProfileKey) === "hourly") {
     const rate = readConfiguredHourlyRate(input.pricingProfileConfig ?? input.product?.pricingProfileConfig, input.treeJson?.meta);
     delete resolved.variables.hourly_rate;
@@ -4323,6 +4316,8 @@ function calculateFormulaAwareBasePrice(input: {
     pricingMatrixVariables: formulaPricingMatrixVariables,
     unitPriceOverride: quantityOnlyUnitPrice,
     formulaOutputMeaning,
+    rollLayout: formulaDebug.rollLayout,
+    rollLayoutIssue: formulaDebug.rollLayoutIssue,
   });
 
   formulaDebug.formulaResolved = formulaEvaluation.formulaResolved;
@@ -4391,7 +4386,7 @@ function numericRecordOrUndefined(value: unknown): Record<string, number> | unde
 
   const out: Record<string, number> = {};
   for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
-    const parsedBoolean = key === "allow_rotation" ? parseFormulaBoolean(raw) : null;
+    const parsedBoolean = key === "allow_rotation" || key === "allow_tiling" ? parseFormulaBoolean(raw) : null;
     const parsed = parsedBoolean === null ? Number(raw) : Number(parsedBoolean);
     if (Number.isFinite(parsed)) out[key] = parsed;
   }
@@ -4580,12 +4575,7 @@ function buildRuntimePricingSnapshot(input: {
     formulaVariables,
     pricingMatrixVariables: input.pricingMatrixResolution.variables,
   });
-  const rollLayout = buildRollLayoutFromFormulaScope({
-    formulaScope: formulaDebug.variables,
-    orderedWidthIn,
-    orderedHeightIn,
-    quantity: input.quantity,
-  });
+  const rollLayout = formulaDebug.rollLayout;
   const mediaFit = resolveSnapshotMediaFit({
     product: input.product,
     formulaVariables: formulaDebug.variables,
@@ -4715,24 +4705,28 @@ function buildRollLayoutFromFormulaScope(input: {
   const billingLengthIncrement = getFiniteFormulaNumber(input.formulaScope, ["billing_length_increment", "billingLengthIncrement"]);
   if (printableWidth === null || billingWidthIncrement === null || billingLengthIncrement === null) return null;
 
-  try {
-    return calculateRollMediaLayout({
-      finishedWidthIn: input.orderedWidthIn,
-      finishedHeightIn: input.orderedHeightIn,
-      quantity: input.quantity,
-      physicalRollWidthIn: getFiniteFormulaNumber(input.formulaScope, ["physical_roll_width", "roll_width", "rollWidth"]),
-      printableWidthIn: printableWidth,
-      edgeWasteInPerSide: getFiniteFormulaNumber(input.formulaScope, ["edge_waste_per_side", "edgeWasteInPerSide"]),
-      productionAllowanceXIn: getFiniteFormulaNumber(input.formulaScope, ["piece_allowance_x", "production_allowance_x", "productionAllowanceX"]) ?? 0,
-      productionAllowanceYIn: getFiniteFormulaNumber(input.formulaScope, ["piece_allowance_y", "production_allowance_y", "productionAllowanceY"]) ?? 0,
-      registrationWasteIn: getFiniteFormulaNumber(input.formulaScope, ["registration_waste", "registrationWasteIn"]) ?? 0,
-      billingWidthIncrementIn: billingWidthIncrement,
-      billingLengthIncrementIn: billingLengthIncrement,
-      allowRotation: input.formulaScope.allow_rotation,
-    });
-  } catch {
-    return null;
-  }
+  return calculateRollMediaLayout({
+    finishedWidthIn: input.orderedWidthIn,
+    finishedHeightIn: input.orderedHeightIn,
+    quantity: input.quantity,
+    physicalRollWidthIn: getFiniteFormulaNumber(input.formulaScope, ["physical_roll_width", "roll_width", "rollWidth"]),
+    printableWidthIn: printableWidth,
+    edgeWasteInPerSide: getFiniteFormulaNumber(input.formulaScope, ["edge_waste_per_side", "edgeWasteInPerSide"]),
+    productionAllowanceXIn: getFiniteFormulaNumber(input.formulaScope, ["piece_allowance_x", "production_allowance_x", "productionAllowanceX"]) ?? 0,
+    productionAllowanceYIn: getFiniteFormulaNumber(input.formulaScope, ["piece_allowance_y", "production_allowance_y", "productionAllowanceY"]) ?? 0,
+    registrationWasteIn: getFiniteFormulaNumber(input.formulaScope, ["registration_waste", "registrationWasteIn"]) ?? 0,
+    billingWidthIncrementIn: billingWidthIncrement,
+    billingLengthIncrementIn: billingLengthIncrement,
+    allowRotation: input.formulaScope.allow_rotation,
+    tiling: rollTilingFromFormulaScope(input.formulaScope),
+  });
+}
+
+function rollTilingFromFormulaScope(scope: Record<string, unknown>) {
+  return {
+    allowed: allowsRollTiling(scope.allow_tiling),
+    overlapIn: getFiniteFormulaNumber(scope, ["tile_overlap"]) ?? undefined,
+  };
 }
 
 function buildFormulaVariableSourceDebug(input: {
@@ -4795,6 +4789,8 @@ function evaluatePreviewFormulaToCents(input: {
   pricingMatrixVariables?: Record<string, number>;
   unitPriceOverride?: number;
   formulaOutputMeaning?: FormulaOutputMeaning;
+  rollLayout?: RollMediaLayoutResult | null;
+  rollLayoutIssue?: PricingPreviewErrorDetail;
 }): {
   resultValue: number;
   formulaResolved?: string;
@@ -4811,36 +4807,7 @@ function evaluatePreviewFormulaToCents(input: {
   likelyMisconfiguredFormula: boolean;
   warnings: Array<{ code: string; message: string; detail?: any }>;
 } {
-  const baseScope = buildFormulaScope({
-    ...input,
-    computedSheets: input.sheetYieldMetrics?.computedSheets,
-    billedSheets: input.sheetYieldMetrics?.billedSheets,
-    sheetCount: input.sheetYieldMetrics?.sheetCount,
-    sheetSqft: input.sheetYieldMetrics?.sheetSqft,
-    billedSheetSqft: input.sheetYieldMetrics?.billedSheetSqft,
-    piecesPerSheet: input.sheetYieldMetrics?.piecesPerSheet,
-    fullSheets: input.sheetYieldMetrics?.fullSheets,
-    partialSheetPieceCount: input.sheetYieldMetrics?.partialSheetPieceCount,
-    partialSheetFinishedSqft: input.sheetYieldMetrics?.partialSheetFinishedSqft,
-    partialSheetBillableSqft: input.sheetYieldMetrics?.partialSheetBillableSqft,
-    totalSheetCount: input.sheetYieldMetrics?.totalSheetCount,
-    allowRotation: input.sheetYieldMetrics?.allowRotation,
-  });
-  // Formula variables provide roll configuration, but never the resulting
-  // consumption values. Resolve configuration first, then inject the single
-  // canonical layout result into the protected runtime scope.
-  const rollConfigurationScope = buildFormulaEvaluationScope({
-    scope: baseScope,
-    formulaVariables: input.formulaVariables,
-    pricingMatrixVariables: input.pricingMatrixVariables,
-    unitPriceOverride: input.unitPriceOverride,
-  });
-  const rollLayout = buildRollLayoutFromFormulaScope({
-    formulaScope: rollConfigurationScope,
-    orderedWidthIn: input.orderedWidthIn,
-    orderedHeightIn: input.orderedHeightIn,
-    quantity: input.quantity,
-  });
+  const { rollLayout } = input;
   const scope = buildFormulaScope({
     ...input,
     computedSheets: input.sheetYieldMetrics?.computedSheets,
@@ -4927,6 +4894,8 @@ function evaluatePreviewFormulaToCents(input: {
         Number(billing_width_increment),
         Number(billing_length_increment),
         (allow_rotation ?? formulaScope.allow_rotation) as string | number | boolean | null | undefined,
+        rollTilingFromFormulaScope(formulaScope),
+        getFiniteFormulaNumber(formulaScope, ["registration_waste", "registrationWasteIn"]) ?? 0,
       ),
   };
   const formulaResolved = resolveFormulaAliases(input.formula);
@@ -4959,12 +4928,14 @@ function evaluatePreviewFormulaToCents(input: {
   }
 
   const requiredRollVariable = findRollConsumptionVariableReference(input.formula);
-  if (requiredRollVariable && !rollLayout) {
-    const message = `Pricing formula references ${requiredRollVariable}, but canonical roll layout is unavailable. Configure a positive printable roll width plus billing_width_increment and billing_length_increment; no dimensional fallback is used.`;
+  if (input.rollLayoutIssue?.code.startsWith('ROLL_TILING_') || (requiredRollVariable && !rollLayout)) {
+    const message = input.rollLayoutIssue?.message
+      ?? `Pricing formula references ${requiredRollVariable}, but canonical roll layout is unavailable. Configure a positive printable roll width plus billing_width_increment and billing_length_increment; no dimensional fallback is used.`;
+    const code = input.rollLayoutIssue?.code ?? 'PBV2_ROLL_LAYOUT_REQUIRED';
     const formulaError = new Error(`Formula error: ${message}`) as PricingPreviewFormulaError;
     formulaError.code = 'PBV2_FORMULA_ERROR';
     formulaError.details = [{
-      code: 'PBV2_ROLL_LAYOUT_REQUIRED',
+      code,
       message,
       path: 'pricingFormula',
       missingSymbol: requiredRollVariable,
@@ -4977,7 +4948,7 @@ function evaluatePreviewFormulaToCents(input: {
       variableSources,
       appliedAs: inferFormulaApplication(input.formula),
       steps,
-      errors: [{ code: 'PBV2_ROLL_LAYOUT_REQUIRED', message, detail: { missingSymbol: requiredRollVariable } }],
+      errors: [{ code, message, detail: { missingSymbol: requiredRollVariable } }],
       lastCeilInput: null,
       lastCeilResult: null,
       baseRateUsed: resolvedBaseRate,
@@ -5078,7 +5049,7 @@ function evaluatePreviewFormulaToCents(input: {
   } catch (error: any) {
     const message = typeof error?.message === 'string' ? error.message : 'Invalid formula';
     const location = extractMathErrorLocation(message);
-    const errorCode = inferFormulaErrorCode(message);
+    const errorCode = error instanceof RollMediaLayoutError ? error.code : inferFormulaErrorCode(message);
     const missingSymbol = extractUndefinedFormulaSymbol(message);
     const friendlyMessage = missingSymbol
       ? `Pricing formula references missing symbol "${missingSymbol}". Configure that formula variable before using this product in order entry.`
@@ -5130,7 +5101,7 @@ function buildBaseFormulaDebugContext(input: {
   formulaVariableSources?: Record<string, string>;
   pricingMatrixVariables?: Record<string, number>;
   unitPriceOverride?: number;
-}): NonNullable<PricingPreviewEvaluationResult['debug']> {
+}): NonNullable<PricingPreviewEvaluationResult['debug']> & { rollLayoutIssue?: PricingPreviewErrorDetail } {
   const baseScope = buildFormulaScope({
     formula: input.formulaRaw,
     orderedWidthIn: input.orderedWidthIn,
@@ -5166,12 +5137,19 @@ function buildBaseFormulaDebugContext(input: {
     pricingMatrixVariables: input.pricingMatrixVariables,
     unitPriceOverride: input.unitPriceOverride,
   });
-  const rollLayout = buildRollLayoutFromFormulaScope({
-    formulaScope: rollConfigurationScope,
-    orderedWidthIn: input.orderedWidthIn,
-    orderedHeightIn: input.orderedHeightIn,
-    quantity: input.quantity,
-  });
+  let rollLayout: RollMediaLayoutResult | null = null;
+  let rollLayoutIssue: PricingPreviewErrorDetail | undefined;
+  try {
+    rollLayout = buildRollLayoutFromFormulaScope({
+      formulaScope: rollConfigurationScope,
+      orderedWidthIn: input.orderedWidthIn,
+      orderedHeightIn: input.orderedHeightIn,
+      quantity: input.quantity,
+    });
+  } catch (error) {
+    if (!(error instanceof RollMediaLayoutError)) throw error;
+    rollLayoutIssue = { code: error.code, message: error.message };
+  }
   const scope = buildFormulaScope({
     formula: input.formulaRaw,
     orderedWidthIn: input.orderedWidthIn,
@@ -5221,6 +5199,8 @@ function buildBaseFormulaDebugContext(input: {
   return {
     pricingSystem: "pbv2",
     formulaRaw: input.formulaRaw,
+    rollLayout,
+    rollLayoutIssue,
     formulaResolved: input.formulaRaw ? resolveFormulaAliases(input.formulaRaw) : undefined,
     variables,
     variableSources,

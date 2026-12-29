@@ -164,6 +164,50 @@ describe("PricingService formula evaluation", () => {
     }
   });
 
+  describe("configured roll pricing with one finishing choice", () => {
+    const widthConfig = { printable_width: 48, billing_width_increment: 48, billing_length_increment: 1,
+      allow_rotation: 1, minimum_billable_linear_feet: 1, linear_foot_rate: 20 };
+    const tree = {
+      ...makeTree(undefined, { formulaVariables: widthConfig }),
+      rootNodeIds: ["layers", "finish"],
+      nodes: {
+        layers: { id: "layers", kind: "question", label: "Print layers", input: { type: "select", selectionKey: "layers" },
+          choices: [{ value: "single", label: "Single Layer" }, { value: "double", label: "Double Layer" }] },
+        finish: { id: "finish", kind: "question", label: "Finishing", input: { type: "select", selectionKey: "finish" },
+          choices: [{ value: "none", label: "None" },
+            { value: "underlaminate", label: "Underlaminate", pricingImpact: [{ mode: "addPercent", percent: 10, basis: "base" }] },
+            { value: "mount", label: "Mounting", pricingImpact: [{ mode: "addPercent", percent: 20, basis: "base" }] }] },
+      },
+      pricingMatrix: { dimensions: ["layers"], rows: [
+        { id: "single-rate", when: { layers: "single" }, variables: { linear_foot_rate: 20, allow_tiling: 1 } },
+        { id: "double-rate", when: { layers: "double" }, variables: { linear_foot_rate: 25 } },
+      ] },
+    };
+    const price = (widthIn: number, heightIn: number, layers: string, finish: string | string[] = "none", formulaVariables?: Record<string, number>) =>
+      evaluatePricingPreviewFromTree({ treeJson: tree, widthIn, heightIn, quantity: 1, formulaVariables,
+        pricingFormulaOverride: "max(minimum_billable_linear_feet, billed_linear_feet) * linear_foot_rate",
+        pbv2ExplicitSelections: { layers: { value: layers }, finish: { value: finish } }, debug: true });
+
+    test.each([{ layers: "single", minimum: 20, tiledPrice: 186.67 }, { layers: "double", minimum: 25, tiledPrice: 233.33 }])("$layers uses the selected rate and one-foot minimum", ({ layers, minimum, tiledPrice }) => {
+      expect(price(4, 4, layers).totalPrice).toBe(minimum);
+      const tiled = price(56, 96, layers);
+      expect(tiled.totalPrice).toBe(tiledPrice);
+      expect(tiled.debug?.rollLayout).toMatchObject({ finishedWidthIn: 56, finishedHeightIn: 96, orientation: "rotated",
+        billingLengthIn: 112, tiling: { panelsPerPiece: 2, quantity: 1 } });
+    });
+
+    test("percent finishes use the selected print base and cannot be applied together", () => {
+      expect(price(4, 4, "single", "underlaminate").totalPrice).toBe(22);
+      expect(price(4, 4, "double", "underlaminate").totalPrice).toBe(27.5);
+      expect(price(4, 4, "double", "mount").totalPrice).toBe(30);
+      expect(price(4, 4, "double", ["underlaminate", "mount"]).breakdown.optionsPrice).toBe(0);
+    });
+
+    test("a product prohibition wins over a pricing matrix row", () => {
+      expect(() => price(56, 96, "single", "none", { allow_tiling: 0 })).toThrow("Tiling is disabled for this product.");
+    });
+  });
+
   test("Math.ceil produces helpful unsupported-function error", () => {
     const err = runFormulaExpectError("Math.ceil(sqft * q) * p");
     expect(err).not.toBeNull();

@@ -63,6 +63,8 @@ export const FORMULA_VARIABLE_PROTECTED_KEYS = new Set([
  * set base_price for formula evaluation.
  */
 export const MATRIX_VARIABLE_PROTECTED_KEYS = new Set([
+  "allow_tiling",
+  "tile_overlap",
   "width",
   "w",
   "ordered_width",

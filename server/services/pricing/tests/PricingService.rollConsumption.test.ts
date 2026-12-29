@@ -41,17 +41,23 @@ describe('680CR canonical roll integration', () => {
     expect(visibility.visibleNodeIds).not.toContain('opt_weed_tape');
   });
 
-  test('the production line-pricing path uses the same canonical roll option charges', async () => {
+  test.each([{ widthIn: 10, heightIn: 10, quantity: 100, billedFeet: 21, tiled: false },
+    { widthIn: 56, heightIn: 96, quantity: 1, billedFeet: 10, tiled: true }])('the production line-pricing path matches preview for $widthIn × $heightIn', async ({ widthIn, heightIn, quantity, billedFeet, tiled }) => {
     const product = { ...document().products[0], id: 'product-1', organizationId: 'org', pbv2ActiveTreeVersionId: 'tree-1' };
     const source = tree(); source.status = 'ACTIVE';
     const rows = [[product], [{ id: 'tree-1', productId: 'product-1', organizationId: 'org', status: 'ACTIVE', schemaVersion: 2, treeJson: source }]];
     const select = jest.spyOn(db, 'select').mockImplementation((() => ({ from: () => ({ where: () => ({ limit: async () => rows.shift() ?? [] }) }) })) as any);
     try {
-      const result = await priceLineItem({ organizationId: 'org', productId: 'product-1', widthIn: 10, heightIn: 10, quantity: 100,
-        pbv2ExplicitSelections: { printing: 'printed', lamination: 'laminated', contour_cutting: 'yes', weed_tape: 'yes' },
-      });
-      expect(result.breakdown).toMatchObject({ baseCents: 73500, optionsCents: 52500, totalCents: 126000 });
-      expect(result.lineTotalCents).toBe(126000);
+      const selected = { printing: 'printed', lamination: 'laminated', contour_cutting: 'yes', weed_tape: 'yes' };
+      const result = await priceLineItem({ organizationId: 'org', productId: 'product-1', widthIn, heightIn, quantity, pbv2ExplicitSelections: selected });
+      expect(result.breakdown).toMatchObject({ baseCents: 3500 * billedFeet, optionsCents: 2500 * billedFeet, totalCents: 6000 * billedFeet });
+      expect(result.lineTotalCents).toBe(price(selected, source, widthIn, heightIn, quantity).totalPrice * 100);
+      if (tiled) {
+        expect(result.pbv2SnapshotJson.pbv2PricingSnapshot).toMatchObject({
+          mediaFit: { status: 'paneling_required', finishedWidthIn: widthIn, finishedHeightIn: heightIn },
+          rollLayout: { actualConsumedLengthIn: 112, billingLengthIn: 120, tiling: { panelsPerPiece: 2, quantity } },
+        });
+      }
       expect(rows).toHaveLength(0);
     } finally { select.mockRestore(); }
   });
