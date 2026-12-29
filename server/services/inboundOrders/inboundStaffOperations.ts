@@ -114,8 +114,8 @@ export function registerInboundStaffOperations(app:Express, deps:{service:typeof
       if(!row)throw new StaffOperationError(404,'Receipt unavailable');
     }
   }};
-  function read<S extends z.AnyZodObject>(id:string, path:string, description:string, input:S, run:(org:string,input:z.output<S>)=>Promise<unknown>) {
-    registry.register(defineStaffRead({...policy,id:`inbound.${id}`,description,input,transports:[{method:'GET',path:prefix+path}],read:(a,i)=>run(a.organizationId,i)}));
+  function read<S extends z.AnyZodObject>(id:string, path:string, description:string, input:S, run:(org:string,input:z.output<S>)=>Promise<unknown>, mcpRead?:true) {
+    registry.register(defineStaffRead({...policy,id:`inbound.${id}`,description,input,mcpRead,transports:[{method:'GET',path:prefix+path}],read:(a,i)=>run(a.organizationId,i)}));
   }
   read('imports','/email-imports','List recorded import jobs without reconciling or fetching mail.',z.object({history:z.boolean().default(false)}).strict(),async (org, i) => {
     const rows = await deps.imports.listRecorded(org, i.history);
@@ -128,11 +128,11 @@ export function registerInboundStaffOperations(app:Express, deps:{service:typeof
   read('mailboxes','/email/mailboxes','List redacted mailbox preferences and pull status.',empty,async org=>({mailboxes:(await deps.mailboxes.listMailboxes(org)).map(m=>inboundEmailMailboxViewSchema.parse(m))}));
   read('ignore_rules','/email/ignore-rules','List sender ignore rules.',empty,org=>deps.service.listEmailIgnoreRules({organizationId:org}));
   read('trust_rules','/email/trust-rules','List sender trust rules.',empty,org=>deps.service.listEmailTrustRules({organizationId:org}));
-  read('customer_search','/customer-search','Find customers for an inbound record.',inboundStaffSearch,(organizationId,i)=>deps.service.searchCustomers({organizationId,...i}));
+  read('customer_search','/customer-search','Find customers for an inbound record.',inboundStaffSearch,(organizationId,i)=>deps.service.searchCustomers({organizationId,...i}),true);
   read('contact_search','/contact-search','Find contacts for an inbound record.',inboundContactSearch,(organizationId,i)=>deps.service.searchCustomerContacts({organizationId,...i,customerId:i.customerId??null,search:i.search??null}));
-  read('product_search','/product-search','Find active products for inbound matching.',inboundStaffSearch,(organizationId,i)=>deps.service.searchProducts({organizationId,...i}));
+  read('product_search','/product-search','Find active products for inbound matching.',inboundStaffSearch,(organizationId,i)=>deps.service.searchProducts({organizationId,...i}),true);
   const attempt=(p:InboundOrderParseAttempt)=>({id:p.id,status:p.status,confidence:p.confidence,createdAt:p.createdAt,warningCount:p.warnings.length,errorCount:p.errors.length});
-  read('parse_attempts','/:id/parse-attempts','List stored parsing attempts without starting a parse.',record,async(organizationId,i)=>(await deps.parsing.listParseAttempts({organizationId,...i})).map(attempt));
+  read('parse_attempts','/:id/parse-attempts','List stored parsing attempts without starting a parse.',record,async(organizationId,i)=>(await deps.parsing.listParseAttempts({organizationId,...i})).map(attempt),true);
   read('draft_preview','/:id/draft-preview','Read the stored parsed draft without processing evidence.',record,async(organizationId,i)=>{const p=await deps.parsing.getDraftPreview({organizationId,...i});return {draft:p.draft,latestAttempt:p.latestAttempt?attempt(p.latestAttempt):null};});
   const toggle=z.boolean().optional();
   const filters=inboundOrderListQuerySchema.extend({hasWarnings:toggle,hasDecisionFlags:toggle,converted:toggle}).strict();
@@ -140,7 +140,7 @@ export function registerInboundStaffOperations(app:Express, deps:{service:typeof
   read('list','','List recorded inbox state, without initializing evidence or starting processing.',filters,async(organizationId,filters)=>{
     const result=await deps.service.listInboundOrders({organizationId,filters});
     return {records:result.records.map(summary),summary:result.summary,limit:filters.limit,offset:filters.offset};
-  });
+  },true);
   read('inspect','/:id','Inspect recorded review state and attachment metadata; never fetch protected file contents.',record,async(organizationId,i)=>{
     const d=await deps.service.getInboundOrder({organizationId,...i});
     if(!d) throw new StaffOperationError(404,'Inbound order not found');

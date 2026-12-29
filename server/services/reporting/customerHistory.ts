@@ -14,7 +14,7 @@ const input = z.object({ customer: z.string().trim().min(1).max(240), from: day,
 }).strict().refine(v => v.from <= v.to, 'From must be on or before To');
 
 export function customerHistoryReport(repo = new CustomerReportingRepository()) {
-  return defineStaffRead({ id: 'reports.customer_history', description: 'Customer or linked-contact history for a tenant-calendar range. Posted native invoice-line sales and uninvoiced order value are separate views; matching totals precede the row limit. Ambiguous customer names return choices, not financial data.',
+  return defineStaffRead({ id: 'reports.customer_history', mcpRead: true, description: 'Customer or linked-contact history for a tenant-calendar range. Posted native invoice-line sales and uninvoiced order value are separate views; matching totals precede the row limit. Ambiguous customer names return choices, not financial data.',
     input, available: (actor: StaffOperationActor) => canReadWorkValue(actor.organizationRole), authorize: () => {},
     transports: [{ method: 'POST', path: '/api/reports/customer-history' }],
     async read({ organizationId }, query) {

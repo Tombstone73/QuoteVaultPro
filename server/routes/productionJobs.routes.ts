@@ -1558,7 +1558,7 @@ export function registerProductionJobsRoutes(
     legacyRecoveryAction: z.enum(['reopen_combined_run','reopen_production','unavailable']).nullable(),
     productionRunId: z.string().nullable(), productionRunDisplayNumber: z.string().nullable(), productionRunStatus: z.string().nullable(),
   });
-  const history = defineStaffRead({id:'production.jobs.completedHistory', description:'Recently completed jobs on the production board, by station, customer, search and rolling time range. The normal view excludes restored jobs and active prepress ownership. Search applies within the newest 500 matching candidates; not an all-time count.',
+  const history = defineStaffRead({id:'production.jobs.completedHistory', mcpRead: true, description:'Recently completed jobs on the production board, by station, customer, search and rolling time range. The normal view excludes restored jobs and active prepress ownership. Search applies within the newest 500 matching candidates; not an all-time count.',
     transports:[{method:'GET',path:historyPath}],input:historyQuery,available:()=>true,authorize:()=>{},read:readCompletedHistory,
     projectForDispatch(_actor,value){ const {data,range}=value as Awaited<ReturnType<typeof readCompletedHistory>>;
       return {range,matchingWithinBoard:data.length,truncated:data.length>20,jobs:data.slice(0,20).map(job=>{
@@ -1584,7 +1584,7 @@ export function registerProductionJobsRoutes(
 
   // Extra (needed for detail UI): GET /api/production/jobs/:jobId
   const jobTarget=z.object({jobId:z.string().trim().min(1).max(160)}).strict();
-  operations.register(defineStaffRead({id:'production.jobs.location',description:'Locate the current station, workflow owner and combined run of a ticket.',transports:[{method:'GET',path:'/api/production/jobs/:jobId/location'}],available:()=>true,authorize:()=>{},input:jobTarget,read:(a,i)=>resolveProductionItemLocation(db,a.organizationId,i.jobId)}));
+  operations.register(defineStaffRead({id:'production.jobs.location', mcpRead: true,description:'Locate the current station, workflow owner and combined run of a ticket.',transports:[{method:'GET',path:'/api/production/jobs/:jobId/location'}],available:()=>true,authorize:()=>{},input:jobTarget,read:(a,i)=>resolveProductionItemLocation(db,a.organizationId,i.jobId)}));
   app.get("/api/production/jobs/:jobId/location", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
       if (!assertInternalUser(req, res)) return;
@@ -1597,7 +1597,7 @@ export function registerProductionJobsRoutes(
   });
 
   const detailDisplay=recoveryDisplay.extend({id:z.string(),orderId:z.string(),orderNumber:z.string(),customerName:z.string(),stationKey:z.string(),stepKey:z.string(),status:z.string(),qty:z.number().nullish(),jobDescription:z.string().nullish(),assignedPrinterName:z.string().nullish(),reprintCount:z.number(),totalSeconds:z.number()});
-  operations.register(defineStaffRead({id:'production.jobs.detail',description:'View production ticket, station, quantities, machine and elapsed time.',transports:[{method:'GET',path:'/api/production/jobs/:jobId'}],input:jobTarget,available:()=>true,authorize:()=>{},read:(a,i)=>readDetail(a.organizationId,i.jobId),projectForDispatch:(_a,data)=>detailDisplay.parse(data),sourceLinks:data=>{const j=detailDisplay.parse(data);return [{label:`Job for order ${j.orderNumber}`,entityId:j.id,href:`/production/jobs/${encodeURIComponent(j.id)}`}];}}));
+  operations.register(defineStaffRead({id:'production.jobs.detail', mcpRead: true,description:'View production ticket, station, quantities, machine and elapsed time.',transports:[{method:'GET',path:'/api/production/jobs/:jobId'}],input:jobTarget,available:()=>true,authorize:()=>{},read:(a,i)=>readDetail(a.organizationId,i.jobId),projectForDispatch:(_a,data)=>detailDisplay.parse(data),sourceLinks:data=>{const j=detailDisplay.parse(data);return [{label:`Job for order ${j.orderNumber}`,entityId:j.id,href:`/production/jobs/${encodeURIComponent(j.id)}`}];}}));
   async function readDetail(organizationId:string,jobId:string){
 
       // Fetch production job ONLY (org-scoped). Related entities are fetched separately to avoid brittle joins.
@@ -3193,7 +3193,7 @@ export function registerProductionJobsRoutes(
     }
   });
 
-  operations.register(defineStaffRead({id:'production.ink.options',description:'List available machines, eligible inks, balances and issue units at a print station.',available:()=>true,authorize:()=>{},input:z.object({station:inkIssueStationSchema}).strict(),transports:[{method:'GET',path:'/api/production/ink-issue-options'}],read:(a,i)=>listProductionInkOptions(a.organizationId,i.station)}));
+  operations.register(defineStaffRead({id:'production.ink.options', mcpRead: true,description:'List available machines, eligible inks, balances and issue units at a print station.',available:()=>true,authorize:()=>{},input:z.object({station:inkIssueStationSchema}).strict(),transports:[{method:'GET',path:'/api/production/ink-issue-options'}],read:(a,i)=>listProductionInkOptions(a.organizationId,i.station)}));
   operations.register(defineStaffProtected({id:'production.ink.issue',description:'Issue ink inventory to a configured production machine.',version:'1',effects:['Decrease unreserved stock, record inventory movement and create an idempotent audit receipt. No machine command is sent.'],available:()=>true,authorize:()=>{},input:productionInkIssueSchema.strict(),transports:[{method:'POST',path:'/api/production/ink-issues'}],preview:(a,i,tx)=>reviewProductionInkIssue(a.organizationId,a.userId,i,tx),execute:(a,i,tx)=>recordProductionInkIssueInTransaction(tx,a.organizationId,a.userId,i)}));
   app.get("/api/production/ink-issue-options", isAuthenticated, tenantContext, async (req, res) => {
     if (!assertInternalUser(req, res)) return;

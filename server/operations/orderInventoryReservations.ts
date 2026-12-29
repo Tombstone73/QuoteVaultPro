@@ -44,7 +44,7 @@ export async function requireReservationOrder(
 }
 
 export const manualReservations = defineStaffRead({
-  id: 'inventory.manualReservations',
+  id: 'inventory.manualReservations', mcpRead: true,
   description: 'List manual reservations for an order',
   transports: [{ method: 'GET', path: '/api/orders/:orderId/manual-reservations' }],
   input: reservationOrderInput,

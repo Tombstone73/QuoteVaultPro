@@ -18,7 +18,7 @@ const policy={available:()=>true,authorize:()=>{},choices:async(a:{organizationI
 const selection=boundedStaffDocument(z.record(z.unknown()));
 const form=target.extend({width:z.coerce.number().finite().optional(),height:z.coerce.number().finite().optional(),quantity:z.coerce.number().positive(),variantId:z.string().nullish(),customerId:z.string().nullish(),optionSelectionsJson:selection.optional(),pbv2TreeVersionIdOverride:z.string().nullish(),expectedTreeVersionId:z.string().optional(),overridePriceCents:z.coerce.number().finite().optional()});
 
-export const productSummary=defineStaffRead({...policy,id:'products.get_summary',description:'Inspect the selected staff catalog product, its production requirements and available PBV2 choice keys.',transports:[{method:'GET',path:'/api/products/:id'}],input:target,
+export const productSummary=defineStaffRead({...policy,id:'products.get_summary', mcpRead: true,description:'Inspect the selected staff catalog product, its production requirements and available PBV2 choice keys.',transports:[{method:'GET',path:'/api/products/:id'}],input:target,
   read:async(a,{productId})=>{
     const p=await storage.getProductById(a.organizationId,productId);if(!p)throw new StaffOperationError(404,'Product not found');
     const cfg=readPbv2OverrideConfig(p.pricingProfileConfig);const id=cfg.enabled?cfg.treeVersionId:p.pbv2ActiveTreeVersionId;
@@ -48,7 +48,7 @@ async function calculate(organizationId:string,i:z.infer<typeof form>){
   const {baseCents,optionsCents,pricingMethod}=result.breakdown,total=result.lineTotalCents;
   return {success:true,linePrice:total/100,priceBreakdown:{basePriceCents:baseCents,optionsPriceCents:optionsCents,lineTotalCents:total,basePrice:baseCents/100,optionsPrice:optionsCents/100,total:total/100,pricingMethod},pbv2TreeVersionId:result.pbv2TreeVersionId,pbv2SnapshotJson:result.pbv2SnapshotJson,product:{id:p.id,name:p.name,pbv2ActiveTreeVersionId:p.pbv2ActiveTreeVersionId,measurementMode:p.measurementMode,pricingProfileKey:p.pricingProfileKey},variant:null};
 }
-export const calculatedProductPrice=defineStaffRead({...policy,id:'products.get_pricing',description:'Calculate the native quote-line selling price and sheet layout. Use product summary choice keys and expectedTreeVersionId to pin the selected configuration.',transports:[{method:'POST',path:'/api/quotes/calculate'}],input:form,read:(a,i)=>calculate(a.organizationId,i),projectForDispatch:(_a,row)=>{
+export const calculatedProductPrice=defineStaffRead({...policy,id:'products.get_pricing', mcpRead: true,description:'Calculate the native quote-line selling price and sheet layout. Use product summary choice keys and expectedTreeVersionId to pin the selected configuration.',transports:[{method:'POST',path:'/api/quotes/calculate'}],input:form,read:(a,i)=>calculate(a.organizationId,i),projectForDispatch:(_a,row)=>{
   const r=row as Awaited<ReturnType<typeof calculate>>,s=r.pbv2SnapshotJson,p=s.pbv2PricingSnapshot,layout=p?.sheetYield;
   const physical = r.product.measurementMode==='quantity_only' || r.product.pricingProfileKey==='fee'
     ? {widthIn:0,heightIn:0} : {widthIn:s.dimensions?.widthIn??0,heightIn:s.dimensions?.heightIn??0};

@@ -16,6 +16,21 @@ function cells(value: unknown, names: readonly string[]) {
 }
 const rows = (value: unknown) => Array.isArray(value) ? value : [];
 
+export function invoiceListForMcp(value: unknown) {
+  const page = object(value);
+  return {
+    pagination: cells(page.pagination, ['page', 'pageSize', 'totalCount', 'totalPages']),
+    data: rows(page.data).map(row => cells(row, [
+      'id', 'invoiceNumber', 'displayNumber', 'orderId', 'customerId', 'customerName', 'jobName',
+      'status', 'displayStatus', 'issueDate', 'dueDate', 'currency', 'totalCents', 'displayPaidCents',
+      'displayRemainingCents', 'balanceDue', 'emailDeliveryStatus', 'reminderStatus',
+    ])),
+    ...(Array.isArray(page.totalsByCurrency) && {
+      totalsByCurrency: page.totalsByCurrency.map(row => cells(row, ['currency', 'count', 'totalCents'])),
+    }),
+  };
+}
+
 export function invoiceDetailForDispatch(value: unknown) {
   const d = object(value);
   return {

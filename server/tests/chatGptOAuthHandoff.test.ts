@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@jest/globals";
-import { CHATGPT_OAUTH_ROOT, isOryChallenge, MAX_ORY_CHALLENGE_LENGTH, parseChatGptOAuthContinuation } from "@shared/chatGptOAuthHandoff";
+import { CHATGPT_OAUTH_ROOT, CHATGPT_V3_PILOT_ROOT, isOryChallenge, MAX_ORY_CHALLENGE_LENGTH, parseChatGptOAuthContinuation } from "@shared/chatGptOAuthHandoff";
 
 const api = "https://api-dev.printershero.com";
 const longChallenge = `${"Ab9_-".repeat(320)}==`;
@@ -32,5 +32,15 @@ describe("Ory OAuth handoff validation", () => {
       `//evil.example${CHATGPT_OAUTH_ROOT}/login?login_challenge=abcdefgh`,
       `${api}${CHATGPT_OAUTH_ROOT}/login?login_challenge=abcdefgh#fragment`,
     ]) expect(parseChatGptOAuthContinuation(value, api)).toBeNull();
+  });
+
+  it('keeps the DEV V3 pilot handoff out of MAIN and rejects PROD-to-DEV returns', () => {
+    const main = 'https://api.printershero.com';
+    const pilot = `${CHATGPT_V3_PILOT_ROOT}/oauth/consent?consent_challenge=abcdefgh`;
+    expect(parseChatGptOAuthContinuation(pilot, api)?.href).toBe(api + pilot);
+    expect(parseChatGptOAuthContinuation(pilot, main)).toBeNull();
+    const production = `${main}${CHATGPT_OAUTH_ROOT}/login?login_challenge=abcdefgh`;
+    expect(parseChatGptOAuthContinuation(production, main)?.operation).toBe('login');
+    expect(parseChatGptOAuthContinuation(production, api)).toBeNull();
   });
 });

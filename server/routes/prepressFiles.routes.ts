@@ -129,7 +129,7 @@ export function registerPrepressFileRoutes(
     return {thumbnailUrl:access.url,thumbnailAvailabilityStatus:status,thumbnailStatus:toPreviewUiStatus(status),processingStartedAt:repair.startedAt?.toISOString()??null,
       repairAvailable:prepressFileService.shouldQueueLineItemFilePreviewRepair({canRepair,derivativeStatus:status,repairInFlight:repair.inFlight})};
   }
-  ops.register(defineStaffRead({...readDefaults,id:'prepress.thumbnailAvailability',description:'Check native thumbnail availability without scheduling repair or exposing provider URLs.',input:fileId,transports:[{method:'GET',path:'/api/prepress/files/:fileId/thumbnail'}],async read(a,i){const projection=await thumbnailProjection(a.organizationId,i.fileId);return {fileId:i.fileId,status:projection.thumbnailAvailabilityStatus,repairAvailable:projection.repairAvailable,authenticatedUrl:`/api/prepress/files/${encodeURIComponent(i.fileId)}/thumbnail`};}}));
+  ops.register(defineStaffRead({...readDefaults,id:'prepress.thumbnailAvailability', mcpRead: true,description:'Check native thumbnail availability without scheduling repair or exposing provider URLs.',input:fileId,transports:[{method:'GET',path:'/api/prepress/files/:fileId/thumbnail'}],async read(a,i){const projection=await thumbnailProjection(a.organizationId,i.fileId);return {fileId:i.fileId,status:projection.thumbnailAvailabilityStatus,repairAvailable:projection.repairAvailable,authenticatedUrl:`/api/prepress/files/${encodeURIComponent(i.fileId)}/thumbnail`};}}));
   app.get('/api/prepress/line-item/:lineItemId/file-handles', isAuthenticated, tenantContext, async (req: any, res) => {
     if (!assertInternalUser(req, res)) return;
     try { return res.json({ success: true, data: await ops.read(listFiles.id, staffActorFromRequest(req), { lineItemId: req.params.lineItemId }) }); }
@@ -143,7 +143,7 @@ export function registerPrepressFileRoutes(
         return res.status(201).json({ success: true, data });
       } catch (error) { return res.status(error instanceof StaffOperationError ? error.status : 422).json({ error: 'Could not stage the prepress original' }); }
     });
-  ops.register(defineStaffRead({ id: 'prepress.fileNamingPolicy', description: 'Read this organization’s prepress upload naming policy.',
+  ops.register(defineStaffRead({ id: 'prepress.fileNamingPolicy', mcpRead: true, description: 'Read this organization’s prepress upload naming policy.',
     transports: [{ method: 'GET', path: '/api/prepress/file-naming-policy' }], input: z.object({}).strict(), available: () => true, authorize: () => {},
     read: actor => prepressFileService.getFileUploadNamingPolicy(actor.organizationId) }));
   const downloadLineItemFile = middleware.downloadLineItemFile ?? prepressFileService.downloadLineItemFile;

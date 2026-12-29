@@ -83,6 +83,7 @@ export function orderListContract(read: (organizationId: string, input: z.infer<
   },data=>({view:ranked?4:2,rows:z.object({items:z.array(z.record(z.unknown())).max(20)}).parse(data).items}),true);
   const summaryEvidence=evidenceForSummary(false), rankedEvidence=evidenceForSummary(true);
   return defineStaffRead({ ...staff, id: 'orders.list', description: 'List staff orders with native filters and pagination. Full rows include statusPillValue (shop order status) and productionSummary (production state, counts, and assigned station); summary view omits productionSummary. Use statusPillId for shop status, not lifecycle state. For stored order total (not billable Work Value), use view summary, sortBy total, sortDir desc and pageSize; the summary then includes the stored total.',
+    mcpRead: { input: orderListInput.extend({ view: z.literal('summary').default('summary') }) },
     inputGuidance:{state:'Lifecycle bucket; use open for the native Open Orders queue. Shop status is a separate filter.',pageSize:'Maximum rows per page; the summary view caps this at 20.'},
     evidence:{version:1,capture(data,input){const args=orderListInput.parse(input);return (args.view==='summary'?(args.sortBy==='total'?rankedEvidence:summaryEvidence):fullEvidence).capture(data,input);},
       reauthorize:(actor,receipt)=>(receipt.view===4?rankedEvidence:receipt.view===2?summaryEvidence:fullEvidence).reauthorize(actor,receipt)},
@@ -98,6 +99,7 @@ import {buildOrderReadinessLights,orderActionNeededLines} from '@shared/orderRea
 export { projectStaffOrder };
 
 export const orderDetail = defineStaffRead({ ...staff, id: 'orders.detail', description: 'Read order detail, current billing eligibility, credit holds and shipment tracking.',
+  mcpRead: { input: target.extend({ view: z.enum(['summary','readiness']).default('summary') }) },
   pureReadFields:{orderId:'uuid',view:['summary','readiness']},
   transports: [{ method: 'GET', path: '/api/orders/:id' }], input: target.extend({view:z.enum(['summary','readiness']).optional()}),
   async read(actor, { orderId,view }) {
@@ -147,13 +149,13 @@ export function registerCurrentOrderStatus(ops: StaffOperationRegistry) {
   });
 }
 
-export const orderDeadline = defineStaffRead({ ...staff, id: 'orders.deadlineContext', description: 'Read the organization timezone for order deadlines.',
+export const orderDeadline = defineStaffRead({ ...staff, id: 'orders.deadlineContext', mcpRead: true, description: 'Read the organization timezone for order deadlines.',
   pureReadFields:{},
   transports: [{ method: 'GET', path: '/api/orders/deadline-context' }], input: z.object({}).strict(),
   async read({ organizationId }) { return { timezone: await getOrganizationTimezone(organizationId) }; },
 });
 
-export const orderUpsPayer = defineStaffRead({ ...staff, id: 'orders.upsPayer', description: 'Read the masked UPS transportation payer for this order.',
+export const orderUpsPayer = defineStaffRead({ ...staff, id: 'orders.upsPayer', mcpRead: true, description: 'Read the masked UPS transportation payer for this order.',
   transports: [{ method: 'GET', path: '/api/orders/:id/ups-payer' }], input: target,
   read: ({ organizationId }, { orderId }) => getOrderUpsPayerView(organizationId, orderId),
 });
@@ -168,13 +170,13 @@ export const orderDiagnostic = defineStaffRead({ ...staff, id: 'orders.reconcili
   read: ({ organizationId }, input) => getOrderReconciliationDiagnostic({ organizationId, ...input }),
 });
 
-export const orderCancellationEligibility = defineStaffRead({ ...staff, id: 'orders.cancellationEligibility', description: 'Check order cancellation eligibility without canceling the order.',
+export const orderCancellationEligibility = defineStaffRead({ ...staff, id: 'orders.cancellationEligibility', mcpRead: true, description: 'Check order cancellation eligibility without canceling the order.',
   pureReadFields:{orderId:'uuid'},
   transports: [{ method: 'GET', path: '/api/orders/:id/cancellation-eligibility' }], input: target,
   read: ({ organizationId }, { orderId }) => assessOrderCancellationEligibility({ organizationId, orderId }),
 });
 
-export const orderDesignBilling = defineStaffRead({ ...staff, id: 'orders.designBillingVisibility', description: 'Inspect design billing for this order.',
+export const orderDesignBilling = defineStaffRead({ ...staff, id: 'orders.designBillingVisibility', mcpRead: true, description: 'Inspect design billing for this order.',
   pureReadFields:{orderId:'uuid'},
   transports: [{ method: 'GET', path: '/api/orders/:id/design-billing-visibility' }], input: target,
   read: ({ organizationId }, { orderId }) => listOrderDesignBillingVisibility({ organizationId, orderId }),
@@ -185,7 +187,7 @@ async function listNote(organizationId: string, orderId: string, runner: typeof 
     .where(and(eq(orderListNotes.organizationId, organizationId), eq(orderListNotes.orderId, orderId))).limit(1);
   return note;
 }
-export const orderListNote = defineStaffRead({ ...staff, id: 'orders.listNote', description: 'Read the order list label.',
+export const orderListNote = defineStaffRead({ ...staff, id: 'orders.listNote', mcpRead: true, description: 'Read the order list label.',
   transports: [{ method: 'GET', path: '/api/orders/:id/list-note' }], input: target,
   async read({ organizationId }, { orderId }) { return { listLabel: (await listNote(organizationId, orderId))?.listLabel || null }; },
 });

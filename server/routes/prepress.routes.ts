@@ -1863,7 +1863,7 @@ export function registerPrepressQueueRoutes(
         ...(payload.message ? { message: payload.message } : {}),
       };
   }
-  const plannedMaterialsRead=defineStaffRead({id:'prepress.materialsPlanned',description:'Read the current native planned materials for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-planned'}],available:()=>true,authorize:()=>{},read:(a,i)=>plannedMaterials(a.organizationId,i.lineItemId)});
+  const plannedMaterialsRead=defineStaffRead({id:'prepress.materialsPlanned', mcpRead: true,description:'Read the current native planned materials for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-planned'}],available:()=>true,authorize:()=>{},read:(a,i)=>plannedMaterials(a.organizationId,i.lineItemId)});
   staffOperationsFor(app).register(plannedMaterialsRead);
   app.get("/api/prepress/line-items/:lineItemId/materials-planned", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
@@ -1912,7 +1912,7 @@ export function registerPrepressQueueRoutes(
         ...(payload.message ? { message: payload.message } : {}),
       };
   }
-  const effectiveMaterialsRead=defineStaffRead({id:'prepress.materialsEffective',description:'Read the current native effective materials for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-effective'}],available:()=>true,authorize:()=>{},read:(a,i)=>effectiveMaterials(a.organizationId,i.lineItemId)});
+  const effectiveMaterialsRead=defineStaffRead({id:'prepress.materialsEffective', mcpRead: true,description:'Read the current native effective materials for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-effective'}],available:()=>true,authorize:()=>{},read:(a,i)=>effectiveMaterials(a.organizationId,i.lineItemId)});
   staffOperationsFor(app).register(effectiveMaterialsRead);
   app.get("/api/prepress/line-items/:lineItemId/materials-effective", isAuthenticated, tenantContext, async (req: any, res) => {
     try {
@@ -1978,7 +1978,7 @@ export function registerPrepressQueueRoutes(
         },
       };
   }
-  const materialAvailabilityRead=defineStaffRead({id:'prepress.materialsAvailability',description:'Read the current native material availability for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-availability'}],available:()=>true,authorize:()=>{},read:(a,i)=>materialAvailability(a.organizationId,i.lineItemId)});
+  const materialAvailabilityRead=defineStaffRead({id:'prepress.materialsAvailability', mcpRead: true,description:'Read the current native material availability for the selected line.',input:z.object({lineItemId:z.string().min(1)}).strict(),transports:[{method:'GET',path:'/api/prepress/line-items/:lineItemId/materials-availability'}],available:()=>true,authorize:()=>{},read:(a,i)=>materialAvailability(a.organizationId,i.lineItemId)});
   staffOperationsFor(app).register(materialAvailabilityRead);
   app.get("/api/prepress/line-items/:lineItemId/materials-availability", isAuthenticated, tenantContext, async (req: any, res) => {
     try {

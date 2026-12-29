@@ -84,15 +84,15 @@ export function registerInventoryOperations(registry: StaffOperationRegistry) {
         .where('materialId' in target ? eq(orderMaterialUsage.materialId, target.materialId) : eq(orderMaterialUsage.orderId, target.orderId)).orderBy(orderMaterialUsage.createdAt);
       return rows.map(r => r.usage);
   }
-  registry.register(defineStaffRead({ id: 'inventory.materialUsage', description: 'Read material usage on organization orders', transports: [{ method: 'GET', path: '/api/materials/:id/usage' }],
+  registry.register(defineStaffRead({ id: 'inventory.materialUsage', mcpRead: true, description: 'Read material usage on organization orders', transports: [{ method: 'GET', path: '/api/materials/:id/usage' }],
     input: materialTarget, available: () => true, authorize: () => {}, read: (a, i) => usage(a.organizationId, i) }));
-  registry.register(defineStaffRead({ id: 'inventory.orderUsage', description: 'Read materials used on an organization order', transports: [{ method: 'GET', path: '/api/orders/:id/material-usage' }],
+  registry.register(defineStaffRead({ id: 'inventory.orderUsage', mcpRead: true, description: 'Read materials used on an organization order', transports: [{ method: 'GET', path: '/api/orders/:id/material-usage' }],
     input: z.object({ orderId: id }).strict(), available: () => true, authorize: () => {}, read: (a, i) => usage(a.organizationId, i) }));
-  registry.register(defineStaffRead({ id: 'inventory.lowStock', description: 'List low-stock material alerts', transports: [{ method: 'GET', path: '/api/materials/low-stock' }],
+  registry.register(defineStaffRead({ id: 'inventory.lowStock', mcpRead: true, description: 'List low-stock material alerts', transports: [{ method: 'GET', path: '/api/materials/low-stock' }],
     input: z.object({}).strict(), available: () => true, authorize: () => {}, read: async actor => (await inventory.getMaterialLowStockAlerts(actor.organizationId)).map(toPublicMaterial) }));
-  registry.register(defineStaffRead({ id: 'inventory.reorders', description: 'List material reorder requests', transports: [{ method: 'GET', path: '/api/material-reorder-requests' }],
+  registry.register(defineStaffRead({ id: 'inventory.reorders', mcpRead: true, description: 'List material reorder requests', transports: [{ method: 'GET', path: '/api/material-reorder-requests' }],
     input: z.object({}).strict(), available: () => true, authorize: () => {}, read: actor => inventory.listMaterialReorderRequests(actor.organizationId) }));
-  registry.register(defineStaffRead({ id: 'inventory.adjustments', description: 'Read the movement history for a material', transports: [{ method: 'GET', path: '/api/materials/:id/adjustments' }],
+  registry.register(defineStaffRead({ id: 'inventory.adjustments', mcpRead: true, description: 'Read the movement history for a material', transports: [{ method: 'GET', path: '/api/materials/:id/adjustments' }],
     input: materialTarget, available: () => true, authorize: () => {}, read: (actor, i) => inventory.getInventoryAdjustments(actor.organizationId, i.materialId) }));
   registry.register(defineStaffProtected({ id: 'inventory.adjust', description: 'Adjust the on-hand quantity of a material', transports: [{ method: 'POST', path: '/api/materials/:id/adjust' }],
     version: '1', effects: ['Update material stock quantity', 'Record inventory movement with actor and reason'], input: adjustment, available: canAdministerInventory,

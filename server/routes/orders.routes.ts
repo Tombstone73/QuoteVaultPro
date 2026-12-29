@@ -1534,7 +1534,7 @@ export async function registerOrderRoutes(
     };
 
     const inspectOrderWorkflow = defineStaffRead({
-        id: 'orders.inspectWorkflow', description: 'Inspect the active order workflow, statuses and transitions for the staff organization.',
+        id: 'orders.inspectWorkflow', mcpRead: true, description: 'Inspect the active order workflow, statuses and transitions for the staff organization.',
         input: z.object({}).strict(), pureReadFields: {}, transports: [{ method: 'GET', path: '/api/workflow/order' }],
         available: () => true, authorize: () => {}, async read({ organizationId }) {
             const [version] = await db.select().from(orderWorkflowVersions).where(and(eq(orderWorkflowVersions.organizationId, organizationId), eq(orderWorkflowVersions.isActive, true))).orderBy(desc(orderWorkflowVersions.createdAt)).limit(1);
@@ -2010,7 +2010,7 @@ export async function registerOrderRoutes(
 
     // The Orders tab needs only this count, not every operational badge.
     const openOrderCount = defineStaffRead({
-        id: 'orders.openCount', description: 'Count orders in the open order bucket of the authenticated organization.',
+        id: 'orders.openCount', mcpRead: true, description: 'Count orders in the open order bucket of the authenticated organization.',
         input: z.object({}).strict(), pureReadFields: {}, transports: [{ method: 'GET', path: '/api/orders/open-count' }],
         available: () => true, authorize: () => {}, async read({ organizationId }) {
             const [result] = await db.select({ count: sql<number>`count(*)::int` }).from(orders)
@@ -4221,7 +4221,7 @@ export async function registerOrderRoutes(
         });
     };
     const historicalRecoveryPreview = defineStaffRead({
-        id: 'orders.historicalRecoveryPreview', description: 'Inspect outstanding production and fulfillment obligations on an organization order.',
+        id: 'orders.historicalRecoveryPreview', mcpRead: true, description: 'Inspect outstanding production and fulfillment obligations on an organization order.',
         input: recoveryTarget, pureReadFields: { orderId: 'uuid' }, available: recoveryAdmin, authorize: () => {},
         transports: [{ method: 'GET', path: '/api/orders/:orderId/historical-fulfillment-reconciliation' }],
         read: (actor, { orderId }) => inspectRecovery(actor.organizationId, orderId),
@@ -4432,7 +4432,7 @@ export async function registerOrderRoutes(
     });
 
     const workflowPillMappings = defineStaffRead({
-        id: 'orders.workflowPillMappings', description: 'Inspect organization workflow status mappings.',
+        id: 'orders.workflowPillMappings', mcpRead: true, description: 'Inspect organization workflow status mappings.',
         input: z.object({}).strict(), pureReadFields: {}, transports: [{ method: 'GET', path: '/api/settings/workflow-status-pill-mappings' }],
         available: actor => hasAdminOrOwnerOperationalRole(actor.organizationRole), authorize: () => {},
         async read({ organizationId }) {
@@ -6645,7 +6645,7 @@ export async function registerOrderRoutes(
         }
     });
 
-    const orderLineDetail=defineStaffRead({...orderLineReadScope,id:'orders.lineItem',description:'Inspect a saved order line: dimensions, quantity, saved option values and price override. Continue at nextOptionOffset. To copy this configuration, call orders.createLine with copy.sourceLineItemId.',input:z.object({lineItemId:z.string().min(1),optionOffset:z.number().int().nonnegative().optional()}).strict(),transports:[{method:'GET',path:'/api/order-line-items/:id'}],
+    const orderLineDetail=defineStaffRead({...orderLineReadScope,id:'orders.lineItem', mcpRead: true,description:'Inspect a saved order line: dimensions, quantity, saved option values and price override. Continue at nextOptionOffset. To copy this configuration, call orders.createLine with copy.sourceLineItemId.',input:z.object({lineItemId:z.string().min(1),optionOffset:z.number().int().nonnegative().optional()}).strict(),transports:[{method:'GET',path:'/api/order-line-items/:id'}],
         projectForDispatch:(_actor,data,{optionOffset=0})=>projectOrderLineConfiguration(data as typeof orderLineItems.$inferSelect,optionOffset),
         sourceLinks:(data)=>{const {orderId}=data as {orderId:string};return [{entityId:orderId,label:'Order line configuration',href:'/orders/'+encodeURIComponent(orderId)}];},
         async read({organizationId},{lineItemId}){
@@ -9536,7 +9536,7 @@ export async function registerOrderRoutes(
     });
 
     // PBV2: Orders-only production rollup (materials from current-valid snapshots + accepted components)
-    const pbv2OrderRollup = defineStaffRead({ id:'orders.pbv2Rollup', description:'Read the order material rollup from valid saved pricing snapshots and accepted components.', input:workflowTarget, pureReadFields:{orderId:'uuid'}, available:()=>true, authorize:()=>{}, transports:[{method:'GET',path:'/api/orders/:orderId/pbv2/rollup'}],
+    const pbv2OrderRollup = defineStaffRead({ id:'orders.pbv2Rollup', mcpRead: true, description:'Read the order material rollup from valid saved pricing snapshots and accepted components.', input:workflowTarget, pureReadFields:{orderId:'uuid'}, available:()=>true, authorize:()=>{}, transports:[{method:'GET',path:'/api/orders/:orderId/pbv2/rollup'}],
         async read({organizationId},{orderId}) {
 
             // Ensure order exists in this org.
@@ -9596,7 +9596,7 @@ export async function registerOrderRoutes(
     });
 
     // Inventory reservations (derived from PBV2 rollups)
-    inventoryOps.register(defineStaffRead({ id: 'inventory.orderReservations', description: 'Read reserved and released inventory rollups for an order', transports: [{ method: 'GET', path: '/api/orders/:orderId/inventory' }, { method: 'GET', path: '/api/orders/:orderId/inventory/reservations' }],
+    inventoryOps.register(defineStaffRead({ id: 'inventory.orderReservations', mcpRead: true, description: 'Read reserved and released inventory rollups for an order', transports: [{ method: 'GET', path: '/api/orders/:orderId/inventory' }, { method: 'GET', path: '/api/orders/:orderId/inventory/reservations' }],
         input: reservationOrderInput, available: reservationEnabled, authorize: requireReservationOrder, async read({ organizationId }, { orderId }) {
             const rows = await db
                 .select({

@@ -153,7 +153,7 @@ export function registerPurchaseOrderOperations(app: Express) {
   const registry = staffOperationsFor(app);
   const repo = new AccountingRepository();
   function read<S extends z.ZodType<Record<string,unknown>,z.ZodTypeDef,any>,R>(id:string, path:string,description:string,input:S,
-    run:(actor:Actor,input:z.output<S>)=>Promise<R>, adminOnly=false, replay?:{evidence:ReadEvidencePolicy;retainProjection?:boolean}|{pureReadFields:PureReadFields}, project?:(row:R)=>unknown) {
+    run:(actor:Actor,input:z.output<S>)=>Promise<R>, adminOnly=false, replay?:{evidence:ReadEvidencePolicy;retainProjection?:boolean;mcpRead?:true}|{pureReadFields:PureReadFields}, project?:(row:R)=>unknown) {
     registry.register(defineStaffRead({id,description,input,...replay,transports:[{method:'GET',path}],
       available:a=>!adminOnly || hasAdminOrOwnerOperationalRole(a.organizationRole),
       authorize:()=>{}, // Each native read scopes its query to the actor's organization.
@@ -175,12 +175,12 @@ export function registerPurchaseOrderOperations(app: Express) {
     const rows=await repo.getVendors(a.organizationId,{...filters,page,pageSize:limit,lookahead:true});
     const reduced=rows.map(vendorSummary);
     return remembered(vendorSearchResultSchema.parse({page,nextPage:rows.length>limit?page+1:null,vendors:reduced.slice(0,limit)}),reduced);
-  },false,snapshot(async(a,ids)=>(await repo.getVendors(a.organizationId,{pageSize:ids.length},ids)).map(vendorSummary)));
+  },false,{...snapshot(async(a,ids)=>(await repo.getVendors(a.organizationId,{pageSize:ids.length},ids)).map(vendorSummary)),mcpRead:true});
   read('purchase_orders.search','/api/purchase-orders','Search a bounded purchase order page by vendor, status, PO number, notes or issue dates. The summary excludes payment instructions.',purchaseOrderSearchInputSchema,async(a,{limit,page,...filters})=>{
     const rows=await repo.getPurchaseOrders(a.organizationId,{...filters,page,pageSize:limit,lookahead:true});
     const reduced=rows.map(poSummary);
     return remembered(purchaseOrderSearchResultSchema.parse({page,nextPage:rows.length>limit?page+1:null,purchaseOrders:reduced.slice(0,limit)}),reduced);
-  },false,snapshot(async(a,ids)=>(await repo.getPurchaseOrders(a.organizationId,undefined,ids)).map(poSummary)));
+  },false,{...snapshot(async(a,ids)=>(await repo.getPurchaseOrders(a.organizationId,undefined,ids)).map(poSummary)),mcpRead:true});
   read('purchase_orders.list','/api/purchase-orders','List purchase orders with staff filters. Open the authorized purchase order detail to view private payment instructions.',z.object({vendorId:id.optional(),status:z.string().optional(),search:z.string().optional(),startDate:z.string().optional(),endDate:z.string().optional()}).strict(),(a,i)=>repo.getPurchaseOrders(a.organizationId,i),false,undefined,rows=>rows.map(poHeader));
   read('purchase_orders.related_orders','/api/purchase-orders/related-orders/search','Find eligible related jobs and orders.',z.object({query:z.string().optional(),limit:z.number().optional(),recent:z.boolean().optional()}).strict(),(a,i)=>repo.searchPurchaseOrderRelatedOrders(a.organizationId,i));
   const optionFields={id:materials.id,name:materials.name,sku:materials.sku,vendorSku:materials.vendorSku,color:materials.color,preferredVendorId:materials.preferredVendorId,purchaseUnit:materials.vendorCostUnit,inventoryUnit:materials.inventoryUnit,conversion:materials.inventoryUnitsPerPurchaseUnit,minimum:materials.minimumPurchaseQuantity};
@@ -189,8 +189,8 @@ export function registerPurchaseOrderOperations(app: Express) {
     const rows=await db.select(optionFields).from(materials)
       .where(and(eq(materials.organizationId,a.organizationId),eq(materials.isActive,true),search?or(ilike(materials.name,pattern),ilike(materials.sku,pattern),ilike(materials.vendorSku,pattern),ilike(materials.color,pattern)):undefined)).orderBy(materials.name,materials.id).offset((page-1)*limit).limit(limit+1);
     return remembered({materials:rows.slice(0,limit),nextPage:rows.length>limit?page+1:null},rows);
-  },false,snapshot((a,ids)=>db.select(optionFields).from(materials).where(and(eq(materials.organizationId,a.organizationId),eq(materials.isActive,true),inArray(materials.id,ids)))));
-  registry.register(defineStaffRead({id:'purchase_orders.detail',description:'Read a purchase order, its lines, revisions and timeline. Use the authenticated detail link for private payment instructions and raw audit snapshots.',input:target,transports:[{method:'GET',path:'/api/purchase-orders/:id'}],available:()=>true,authorize:()=>{},
+  },false,{...snapshot((a,ids)=>db.select(optionFields).from(materials).where(and(eq(materials.organizationId,a.organizationId),eq(materials.isActive,true),inArray(materials.id,ids)))),mcpRead:true});
+  registry.register(defineStaffRead({id:'purchase_orders.detail', mcpRead: true,description:'Read a purchase order, its lines, revisions and timeline. Use the authenticated detail link for private payment instructions and raw audit snapshots.',input:target,transports:[{method:'GET',path:'/api/purchase-orders/:id'}],available:()=>true,authorize:()=>{},
     read:(a,i)=>repo.getPurchaseOrderWithLines(a.organizationId,i.purchaseOrderId),recordLink:data=>{const {id,poNumber}=data as {id:string;poNumber:string};return purchaseOrderLink(id,poNumber);},
     projectForDispatch:(_,data)=>{
     return data ? detailView(data as PoDetail) : null;

@@ -17,7 +17,7 @@ export function registerPaymentHistoryRoutes(app: Express, deps: {
   const { isAuthenticated, tenantContext, getRequestOrganizationId } = deps;
   const operations = staffOperationsFor(app);
   operations.register(defineStaffRead({
-    id: 'payments.listReceipts', description: 'List organization payment receipts with collection totals and pagination.',
+    id: 'payments.listReceipts', mcpRead: true, description: 'List organization payment receipts with collection totals and pagination.',
     transports: [{ method: 'GET', path: '/api/payments' }],
     input: z.object({ datePreset: z.enum(['today','this-week','this-month','custom','all']).optional(),
       dateFrom: z.string().optional(), dateTo: z.string().optional(), customerId: z.string().optional(),
@@ -98,7 +98,7 @@ export function registerPaymentHistoryRoutes(app: Express, deps: {
   // Payments list (invoice-scoped, tenant-scoped)
   // ------------------------------------------------------------
   operations.register(defineStaffRead({
-    id: 'payments.invoiceHistory', description: 'Read the posted financial payment history and receipt links for an invoice.',
+    id: 'payments.invoiceHistory', mcpRead: true, description: 'Read the posted financial payment history and receipt links for an invoice.',
     transports: [{ method: 'GET', path: '/api/invoices/:id/payments' }],
     input: z.object({ invoiceId: z.string().min(1).max(128) }).strict(), available: () => true, authorize: () => {},
     async read({ organizationId }, { invoiceId }) {

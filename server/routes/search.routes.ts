@@ -153,7 +153,7 @@ export function registerSearchRoutes(
       };
 
   }
-  operations.register(defineStaffRead({ id: 'search.global', description: 'Search the native header across customers, contacts, orders, quotes, invoices and order job numbers. Up to five links per group; a link is not detail access or membership in the ordinary list.',
+  operations.register(defineStaffRead({ id: 'search.global', mcpRead: true, description: 'Search the native header across customers, contacts, orders, quotes, invoices and order job numbers. Up to five links per group; a link is not detail access or membership in the ordinary list.',
     input, transports:[{method:'GET',path:'/api/search'}], available:()=>true, authorize:()=>{}, read,
     // Mixed results include linked labels and rank. Recheck the exact native projection.
     evidence:sealedReadEvidence('search.global',input,read),

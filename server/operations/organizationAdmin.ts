@@ -18,7 +18,7 @@ async function tax(a: StaffOperationActor, tx?: StaffOperationTransaction) {
   if (!row) throw new StaffOperationError(404, 'Organization not found');
   return project(row);
 }
-export const readTax = defineStaffRead({ ...policy, id: 'organization.salesTax', description: 'Read the organization sales tax settings.',
+export const readTax = defineStaffRead({ ...policy, id: 'organization.salesTax', mcpRead: true, description: 'Read the organization sales tax settings.',
   transports: [{ method: 'GET', path: taxPath }], input: z.object({}).strict(), read: a => tax(a) });
 export const updateTax = defineStaffProtected({ ...policy, id: 'organization.updateSalesTax', description: 'Set the current organization sales tax policy using a decimal rate.',
   transports: [{ method: 'PATCH', path: taxPath }], version: '1', effects: ['Update organization sales tax defaults and record the change in the audit log'],

@@ -27,6 +27,7 @@ import { registerMeRoutes } from "./routes/me";
 import { registerBugReportRoutes } from "./routes/bugReports";
 import { registerMcpBugReportRoutes } from "./routes/mcpBugReports.routes";
 import { registerChatGptConnectionRoutes } from "./routes/chatGptConnection.routes";
+import { getLiveReadConfig } from "./services/mcp/liveReadConfig";
 import { registerAiReviewRoutes } from "./routes/aiReviews.routes";
 import { registerAiTriageBriefRoutes } from "./routes/aiTriageBriefs.routes";
 import { registerWrapNestingRoutes } from "./operations/wrapNesting";
@@ -293,6 +294,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
   await setupAuth(app);
   registerMcpBugReportRoutes(app, tenantContext);
   registerChatGptConnectionRoutes(app, tenantContext);
+  const liveReads = getLiveReadConfig();
+  if (liveReads) {
+    registerMcpBugReportRoutes(app, tenantContext, liveReads);
+    registerChatGptConnectionRoutes(app, tenantContext, liveReads);
+  }
 
   // Dev-only debug: verify status pills exist per org/state
   if (nodeEnv === 'development') {

@@ -1,5 +1,6 @@
 import { Configuration, OAuth2Api, type OAuth2Client, type OAuth2ConsentRequest, type OAuth2LoginRequest } from "@ory/client";
 import type { OryDevConfig } from "./oryDevConfig";
+import { LIVE_OAUTH_SCOPES, LIVE_SCOPE, OFFLINE_SCOPE } from './liveReadConfig';
 
 const ALLOWED_SCOPES = new Set(["bug_reports:read", "business:read", "offline_access", "openid", "email", "profile"]);
 
@@ -8,12 +9,16 @@ export function oryDevApi(config: OryDevConfig): OAuth2Api {
 }
 
 export function trustedChatGptClient(client: OAuth2Client | undefined, config: OryDevConfig): boolean {
+  const live = config.tokenEndpointAuthMethod === 'client_secret_basic';
   return client?.client_id === config.clientId && client.skip_consent !== true &&
     client.redirect_uris?.length === 1 && client.redirect_uris[0] === config.redirectUri &&
     (client.audience ?? []).every((audience) => audience === config.resource) &&
     client.grant_types?.includes("authorization_code") === true &&
     client.grant_types?.includes("refresh_token") === true &&
-    client.token_endpoint_auth_method === "none";
+    client.token_endpoint_auth_method === (config.tokenEndpointAuthMethod ?? 'none') &&
+    (!live || (client.audience?.length === 1 &&
+       client.grant_types.length === 2 && client.response_types?.length === 1 &&
+       client.response_types[0] === 'code'));
 }
 
 /** Validate Ory's authoritative challenge before PH accepts login or consent. */
@@ -39,6 +44,9 @@ export function validChatGptRequest(
         (consent && resources?.[0] !== config.resource) ||
         !scopes.some((scope) => scope === "bug_reports:read" || scope === "business:read") ||
         scopes.some((scope) => !ALLOWED_SCOPES.has(scope))) return null;
+    if (config.tokenEndpointAuthMethod &&
+        (!scopes.includes(LIVE_SCOPE) || !scopes.includes(OFFLINE_SCOPE) ||
+         scopes.some(scope => !(LIVE_OAUTH_SCOPES as readonly string[]).includes(scope)))) return null;
     return { clientId: challenge.client!.client_id!, scopes };
   } catch { return null; }
 }

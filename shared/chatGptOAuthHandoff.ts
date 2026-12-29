@@ -1,6 +1,7 @@
 /** Ory challenges are opaque IDs. Ory's admin API validates their authenticity. */
 export const MAX_ORY_CHALLENGE_LENGTH = 4096;
 export const CHATGPT_OAUTH_ROOT = "/api/ai/connections/chatgpt/oauth";
+export const CHATGPT_V3_PILOT_ROOT = "/api/ai/connections/chatgpt-v3";
 
 export type ChatGptOAuthOperation = "login" | "consent";
 
@@ -24,8 +25,10 @@ export function parseChatGptOAuthContinuation(
     // Accept an older relative handoff only for these exact API paths, then send it to the canonical API origin.
     const url = new URL(value, origin);
     if (url.origin !== origin.origin || url.username || url.password || url.hash) return null;
-    const operation = url.pathname === `${CHATGPT_OAUTH_ROOT}/login` ? "login"
-      : url.pathname === `${CHATGPT_OAUTH_ROOT}/consent` ? "consent" : null;
+    const paths = apiOrigin === 'https://api-dev.printershero.com'
+      ? [CHATGPT_OAUTH_ROOT, `${CHATGPT_V3_PILOT_ROOT}/oauth`] : [CHATGPT_OAUTH_ROOT];
+    const operation = paths.some(root => url.pathname === `${root}/login`) ? "login"
+      : paths.some(root => url.pathname === `${root}/consent`) ? "consent" : null;
     if (!operation) return null;
     const key = operation === "login" ? "login_challenge" : "consent_challenge";
     if (Array.from(url.searchParams).length !== 1) return null;

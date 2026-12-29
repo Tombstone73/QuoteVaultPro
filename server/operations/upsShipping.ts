@@ -39,7 +39,7 @@ export const connection = defineStaffRead({ ...admin, id: 'ups.connectionStatus'
   transports: get('/api/integrations/ups/status'), input: empty, read: a => upsConnectionStatus(a.organizationId),
   projectForDispatch: (_a, data) => { const { configured, connected, verified, mode } = data as Awaited<ReturnType<typeof upsConnectionStatus>>;
     return { configured, connected, verified, mode, settingsHref: '/settings/shipping' }; } });
-export const charges = defineStaffRead({ ...staff, id: 'ups.customerCharges', description: 'Inspect recorded order and invoice shipping charges without quoting or changing them.',
+export const charges = defineStaffRead({ ...staff, id: 'ups.customerCharges', mcpRead: true, description: 'Inspect recorded order and invoice shipping charges without quoting or changing them.',
   transports: get(`${base}/ups-customer-charges`), input: shipment, read: (a, i) => getUpsCustomerCharges(a.organizationId, i.shipmentId) });
 export const manualCharge = defineStaffProtected({ ...staff, id: 'ups.billManualShipping', version: '1',
   description: 'Bill an explicitly selected manual USD shipping amount or save a free-shipping decision. Does not purchase labels or send an invoice.',
@@ -61,7 +61,7 @@ export const manualCharge = defineStaffProtected({ ...staff, id: 'ups.billManual
       details: { shipmentId: i.shipmentId, orderId: rows[0].orderId, invoices: linked.map(({ id, status }) => ({ id, status })), previousShippingCents: rows[0].shippingCents, shippingCents: i.shippingCents } };
   }, execute: (a, i, tx) => billShipmentCustomerCharge({ organizationId: a.organizationId, actorUserId: a.userId, shipmentId: i.shipmentId,
     expectedOrderUpdatedAt: i.expectedOrderUpdatedAt, charge: manualCustomerShippingCharge(i.shippingCents) }, tx) });
-export const payer = defineStaffRead({ ...staff, id: 'ups.payer', description: 'Identify the shipment transportation payer mode. Account details belong in the attended shipment page.',
+export const payer = defineStaffRead({ ...staff, id: 'ups.payer', mcpRead: true, description: 'Identify the shipment transportation payer mode. Account details belong in the attended shipment page.',
   transports: get(`${base}/ups-payer`), input: shipment, read: (a, i) => getShipmentUpsPayerView(a.organizationId, i.shipmentId),
   projectForDispatch: (_a, data) => ({ mode: (data as Awaited<ReturnType<typeof getShipmentUpsPayerView>>).mode }) });
 export const history = defineStaffRead({ ...staff, id: 'ups.labelHistory', description: 'Inspect recorded label attempts and whether recovery evidence is available. Does not retry a purchase.',
@@ -70,12 +70,12 @@ export const history = defineStaffRead({ ...staff, id: 'ups.labelHistory', descr
     return (await getUpsLabelHistory(a.organizationId, i.shipmentId)).map(row => ({ ...row, canRecoverRecordedPurchase }));
   }, projectForDispatch: (_a, data) => (data as Array<{id:string;status:string;savedPurchaseResponseAvailable:boolean;canRecoverRecordedPurchase:boolean}>)
     .map(({ id, status, savedPurchaseResponseAvailable, canRecoverRecordedPurchase }) => ({ id, status, savedPurchaseResponseAvailable, canRecoverRecordedPurchase })) });
-export const profitability = defineStaffRead({ ...admin, id: 'ups.profitability', description: 'Read native UPS profitability for an inclusive UTC date range; carrier costs stay grouped by currency.',
+export const profitability = defineStaffRead({ ...admin, id: 'ups.profitability', mcpRead: true, description: 'Read native UPS profitability for an inclusive UTC date range; carrier costs stay grouped by currency.',
   transports: get('/api/reports/ups-shipping-profitability'), input: z.object({ from: z.string().date(), to: z.string().date() }).strict(),
   read: (a, i) => getUpsProfitabilityReport(a.organizationId, new Date(i.from), new Date(Date.parse(i.to) + 86_400_000)),
   projectForDispatch: (_a, data) => { const { rows, totals } = data as Awaited<ReturnType<typeof getUpsProfitabilityReport>>;
     return { purchaseCount: rows.length, totals, reportHref: '/reports/ups-shipping-profitability' }; } });
-export const orderShipments = defineStaffRead({ ...staff, id: 'fulfillment.orderShipments', description: 'List native shipments for an order.',
+export const orderShipments = defineStaffRead({ ...staff, id: 'fulfillment.orderShipments', mcpRead: true, description: 'List native shipments for an order.',
   transports: get('/api/orders/:id/shipments'), input: z.object({ orderId: z.string().min(1).max(200) }).strict(),
   read: (a, i) => storage.getShipmentsByOrder(a.organizationId, i.orderId),
   projectForDispatch: (_a, data) => (data as Awaited<ReturnType<typeof storage.getShipmentsByOrder>>).map(({ id, status }) => ({ id, status, href: fulfillmentShipmentDetailHref(id) })) });

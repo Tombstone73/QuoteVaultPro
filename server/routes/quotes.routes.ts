@@ -1098,6 +1098,7 @@ export function registerQuoteRoutes(
   operations.register(quoteListOperation);
   for(const op of [adminQuotes,adminQuoteCsv,quoteCsv,quotePdf])operations.register(op);
   const quoteDetail=defineStaffRead({id:'quotes.detail',description:'Read quote details and configured lines; view summary returns up to 10 lines and verified related customer/order links. Non-internal users can read only their own quote.',transports:[{method:'GET',path:'/api/quotes/:id'}],input:quoteTarget.extend({view:z.literal('summary').optional()}),available:()=>true,authorize:()=>{},
+    mcpRead: { input: quoteTarget.extend({ view: z.literal('summary').default('summary') }) },
     async read(a,{quoteId,view}){const creator=internalQuoteRole(a.organizationRole)?undefined:a.userId;
       const quote=await storage.getQuoteById(a.organizationId,quoteId,creator);
       if(!quote)throw new StaffOperationError(404,'Quote not found');
@@ -1125,11 +1126,11 @@ export function registerQuoteRoutes(
     input: z.object({}).strict(), available: (actor: { organizationRole: string | null }) => canListPendingApprovals(actor.organizationRole),
     authorize: () => {}, // lookup rechecks availability before every read.
   };
-  const approvalCount = defineStaffRead({ ...approvalPolicy, id: 'quotes.pending_approvals_count',
+  const approvalCount = defineStaffRead({ ...approvalPolicy, id: 'quotes.pending_approvals_count', mcpRead: true,
     transports: [{ method: 'GET', path: '/api/quotes/pending-approvals/count' }], description: 'Count quotes in the tenant-wide approval queue.',
     read: async ({ organizationId }) => ({ success: true, count: await countPendingApprovalQuotes(organizationId) }),
   });
-  const approvalList = defineStaffRead({ ...approvalPolicy, id: 'quotes.pending_approvals',
+  const approvalList = defineStaffRead({ ...approvalPolicy, id: 'quotes.pending_approvals', mcpRead: true,
     transports: [{ method: 'GET', path: '/api/quotes/pending-approvals' }], description: 'List the tenant-wide approval queue with requester details.',
     async read({ organizationId }) {
       // Query quotes with status='pending_approval' for this organization
