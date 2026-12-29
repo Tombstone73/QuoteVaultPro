@@ -19,6 +19,7 @@ import {
   productIntakeCorrectionsSchema,
   productIntakeQuestionKey as normalizeKey,
   isProductIntakeOptionQuestion,
+  isRemovedProductIntakeOptionQuestion,
   isRetiredProductIntakeQuestion,
   productIntakeQuestionSchema,
   productIntakeReadinessSchema,
@@ -37,7 +38,7 @@ import {
 } from "@shared/productIntakeWizardSchemas";
 import type { CatalogMigrationLabAnalyzerResult } from "@shared/catalogMigrationLabSchemas";
 import { db as defaultDb } from "../../db";
-import { choicePricingExample, normalizeChoicePricingAnswer, stripDefaultChoiceAnnotation } from "./productIntakeOptionHelpers";
+import { choicePricingExample, normalizeChoicePricingAnswer, resolveIntakeChoice, stripDefaultChoiceAnnotation } from "./productIntakeOptionHelpers";
 import { findIntakeSellingRate, intakePieceRates, intakeSqftRates } from "./productIntakeSellingRates";
 import { FORMULA_VARIABLE_PROTECTED_KEYS } from "@shared/pbv2/formulaScope";
 
@@ -660,7 +661,8 @@ export function applyProductIntakeAnswersToBrief(
     const requestedDefault = typeof defaultAnswer === "string" && defaultAnswer.trim()
       ? canonicalChoiceLabel(defaultAnswer)
       : optionGroup.defaultChoice ? canonicalChoiceLabel(optionGroup.defaultChoice) : null;
-    const boundDefault = requestedDefault ? choiceLabels.find((choice) => normalizeKey(choice) === normalizeKey(requestedDefault)) ?? null : null;
+    const availableChoices = choices.length ? choices : optionGroup.choices ?? choiceLabels.map((label) => ({ value: label, label }));
+    const boundDefault = resolveIntakeChoice(availableChoices, requestedDefault)?.label ?? null;
     return {
       ...optionGroup,
       ...(typeof requiredAnswer === "boolean" ? { required: requiredAnswer } : {}),
@@ -713,9 +715,7 @@ export function applyProductIntakeCorrections(brief: ProductIntakeBrief, patch: 
     const prior = groups.get(key);
     const choices = group.choices ?? prior?.choices;
     const requestedDefault = group.defaultChoice === undefined ? prior?.defaultChoice : group.defaultChoice;
-    const defaultChoice = requestedDefault && choices?.find((choice) =>
-      [choice.label, choice.value].some((value) => normalizeKey(value) === normalizeKey(requestedDefault)),
-    )?.value;
+    const defaultChoice = choices && resolveIntakeChoice(choices, requestedDefault)?.value;
     groups.set(key, {
       ...prior,
       ...group,
@@ -731,6 +731,7 @@ export function applyProductIntakeCorrections(brief: ProductIntakeBrief, patch: 
       confidence: 100,
     });
   }
+  for (const key of values.removedOptionKeys ?? []) groups.delete(normalizeKey(key));
   const confirmedBehavior = (behavior: string, prior: ProductIntakeBrief["sizeBehavior"]) =>
     ({ behavior, confidence: 100, evidence: prior.evidence });
   return {
@@ -762,20 +763,31 @@ export function projectProductIntakeAnswerUpdate(
   if (new Set(keys).size !== keys.length) {
     throw new ProductIntakeSessionError(422, "optionGroups.normalizedGroup: Use a distinct key for each group.", "INVALID_CORRECTION");
   }
+  const removals = new Set(patch.removedOptionKeys?.map(normalizeKey));
+  if (keys.some((key) => removals.has(key))) {
+    throw new ProductIntakeSessionError(422, "A correction cannot remove and update the same option group.", "INVALID_CORRECTION");
+  }
   const newAnswers = resolved.map(({ question, answer }) => ({ questionKey: question.questionKey, answer }));
   const prospective = new Map(detail.answers.map(({ questionKey, answer }) => [questionKey, { questionKey, answer }]));
   for (const answer of newAnswers) prospective.set(answer.questionKey, answer);
   const canonical = applyProductIntakeAnswersToBrief(detail.brief, Array.from(prospective.values()));
   const groups = new Map((canonical.corrections?.optionGroups ?? []).map((group) => [normalizeKey(group.normalizedGroup), group]));
+  const removedKeys = new Set([...(canonical.corrections?.removedOptionKeys ?? []), ...Array.from(removals)]);
   for (const group of patch.optionGroups ?? []) {
     const key = normalizeKey(group.normalizedGroup);
+    removedKeys.delete(key);
     groups.set(key, { ...groups.get(key), ...group });
   }
+  if (removedKeys.size > 30) {
+    throw new ProductIntakeSessionError(422, "At most 30 option groups can be marked removed.", "INVALID_CORRECTION");
+  }
+  removedKeys.forEach((key) => groups.delete(key));
   const corrections = {
     ...canonical.corrections,
     ...correctionsFromAnswers(newAnswers),
     ...patch,
-    ...(groups.size ? { optionGroups: Array.from(groups.values()) } : {}),
+    ...(canonical.corrections?.optionGroups || patch.optionGroups ? { optionGroups: Array.from(groups.values()) } : {}),
+    ...(canonical.corrections?.removedOptionKeys || patch.removedOptionKeys ? { removedOptionKeys: Array.from(removedKeys) } : {}),
   };
   if (patch.formulaTemplate) {
     corrections.pricingModel = "formula";
@@ -784,6 +796,9 @@ export function projectProductIntakeAnswerUpdate(
   const brief = applyProductIntakeCorrections(canonical, corrections);
   for (const { question } of resolved) {
     const key = question.questionKey;
+    if (isRemovedProductIntakeOptionQuestion(brief, key)) {
+      throw new ProductIntakeSessionError(422, `The option group for "${question.label}" was removed.`, "INVALID_CORRECTION");
+    }
     if (Array.from(groups.keys()).some((group) => isProductIntakeOptionQuestion(key, group))) {
       throw new ProductIntakeSessionError(422, `Update the structured group instead of answering "${question.label}".`, "QUESTION_REQUIRES_CORRECTION");
     }
@@ -1067,6 +1082,8 @@ export function buildCorrectedStateContract(
 ): CorrectedStateContract {
   const prior = correctedStateContractFromConfidence(previous);
   const removed = new Set(prior?.removedOptionKeys ?? []);
+  for (const group of brief.corrections?.optionGroups ?? []) removed.delete(normalizeKey(group.normalizedGroup));
+  for (const key of brief.corrections?.removedOptionKeys ?? []) removed.add(normalizeKey(key));
   if (sourceText && /\bremove\s+(?:the\s+)?size\s+option\b/i.test(sourceText)) removed.add("size");
   const pricing = correctedPricingContract(brief, sourceText, prior);
   return {
@@ -1133,16 +1150,17 @@ export function correctedStateBlockers(brief: ProductIntakeBrief, contractValue:
       blockers.push(`Required corrected option ${expected.label} is missing from the current intake revision.`);
       continue;
     }
-    const choices = option.choices?.map((choice) => choice.label).filter(Boolean) ?? option.sampleValues;
+    const choices = option.choices ?? option.sampleValues.map((label) => ({ value: label, label }));
     if (expected.required && !option.required) blockers.push(`Required state for ${expected.label} was not preserved.`);
     if (option.selectionMode !== expected.selectionMode) blockers.push(`Selection mode for ${expected.label} was not preserved.`);
-    if (expected.choices.some((choice) => !choices.some((candidate) => normalizeKey(candidate) === normalizeKey(choice)))) {
+    if (expected.choices.some((choice) => !choices.some((candidate) => normalizeKey(candidate.label) === normalizeKey(choice)))) {
       blockers.push(`Choices for ${expected.label} were not preserved.`);
     }
     const expectedDefault = expected.defaultChoice;
-    if (expectedDefault && !choices.some((choice) => normalizeKey(choice) === normalizeKey(expectedDefault))) {
+    const expectedChoice = resolveIntakeChoice(choices, expectedDefault);
+    if (expectedDefault && !expectedChoice) {
       blockers.push(`Default ${expectedDefault} for ${expected.label} is not a valid choice.`);
-    } else if (expectedDefault && normalizeKey(option.defaultChoice ?? "") !== normalizeKey(expectedDefault)) {
+    } else if (expectedChoice && resolveIntakeChoice(choices, option.defaultChoice)?.value !== expectedChoice.value) {
       blockers.push(`Default ${expectedDefault} for ${expected.label} was not preserved.`);
     }
   }
@@ -1175,15 +1193,26 @@ export function computeProductIntakeReadiness(args: {
       const group = [...brief.requiredOptions, ...brief.optionalOptions].find((group) =>
         key === `custom-option-${normalizeKey(group.normalizedGroup || group.label)}-default-choice`,
       );
-      return Boolean(group?.defaultChoice);
+      const choices = group?.choices ?? group?.sampleValues.map((label) => ({ value: label, label })) ?? [];
+      return Boolean(resolveIntakeChoice(choices, group?.defaultChoice));
     }
-    if (confirmed?.optionGroups?.some((group) => isProductIntakeOptionQuestion(key, group.normalizedGroup))) return true;
+    const correctedGroup = confirmed?.optionGroups?.find((group) => isProductIntakeOptionQuestion(key, group.normalizedGroup));
+    if (correctedGroup) {
+      if (key.endsWith("-choices")) {
+        const group = [...brief.requiredOptions, ...brief.optionalOptions].find((group) =>
+          normalizeKey(group.normalizedGroup) === normalizeKey(correctedGroup.normalizedGroup),
+        );
+        return Boolean(group?.reuseTemplateId || group?.choices?.length || group?.sampleValues.length);
+      }
+      return true;
+    }
     return hasAnswerValue(question, answerByKey.get(key)?.answer);
   };
-  const unansweredRequiredCount = args.questions.filter((question) =>
-    question.required && !completed(question),
-  ).length;
-  const answeredCount = args.questions.filter(completed).length;
+  const activeQuestions = args.questions.filter(({ questionKey }) => !isRemovedProductIntakeOptionQuestion(brief, questionKey));
+  const unansweredRequiredQuestions = activeQuestions.filter((question) => question.required && !completed(question))
+    .map(({ questionKey, label }) => ({ questionKey, label }));
+  const unansweredRequiredCount = unansweredRequiredQuestions.length;
+  const answeredCount = activeQuestions.filter(completed).length;
   const status = args.session.status === "abandoned" || args.session.status === "draft_created"
     ? args.session.status
     : unansweredRequiredCount > 0
@@ -1257,6 +1286,7 @@ export function computeProductIntakeReadiness(args: {
 
   return productIntakeReadinessSchema.parse({
     unansweredRequiredCount,
+    unansweredRequiredQuestions,
     answeredCount,
     canCreateDraft,
     status: resolvedStatus,
@@ -1441,8 +1471,9 @@ export function createDbProductIntakeSessionStore(database: any = defaultDb): Pr
       .where(and(eq(productIntakeAnswers.sessionId, sessionId), eq(productIntakeAnswers.organizationId, organizationId)));
 
     const session = mapSession(sessionRow);
-    const questions = questionRows.map(mapQuestion);
-    const answers = answerRows.map(mapAnswer);
+    const isActive = ({ questionKey }: { questionKey: string }) => !isRemovedProductIntakeOptionQuestion(session.brief, questionKey);
+    const questions = questionRows.map(mapQuestion).filter(isActive);
+    const answers = answerRows.map(mapAnswer).filter(isActive);
     const readiness = computeProductIntakeReadiness({ session, questions, answers });
     return { session, brief: session.brief, questions, answers, readiness };
   };
@@ -1603,7 +1634,7 @@ export function createDbProductIntakeSessionStore(database: any = defaultDb): Pr
         const existing = detail.answers.find((candidate) => candidate.questionKey === question.questionKey);
         return JSON.stringify(existing?.answer) !== JSON.stringify(answer);
       });
-      if (!briefChanged && !answerChanged) return detail;
+      if (!briefChanged && !answerChanged && detail.session.status === detail.readiness.status) return detail;
 
       for (const { question, answer } of resolvedAnswers) {
         await database.insert(productIntakeAnswers).values({

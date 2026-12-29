@@ -1,3 +1,5 @@
+import { productIntakeQuestionKey } from "@shared/productIntakeWizardSchemas";
+
 export type NormalizedChoiceLabel = {
   label: string;
   isDefault: boolean;
@@ -11,6 +13,16 @@ export function stripDefaultChoiceAnnotation(value: unknown): NormalizedChoiceLa
   const isDefault = DEFAULT_ANNOTATION.test(original);
   const label = original.replace(DEFAULT_ANNOTATION, "").trim();
   return { label: label || original, isDefault };
+}
+
+export function resolveIntakeChoice<Choice extends { value: string; label: string }>(choices: readonly Choice[], input: unknown): Choice | undefined {
+  const { label } = stripDefaultChoiceAnnotation(input);
+  if (!label) return undefined;
+  const normalized = label.toLowerCase();
+  return choices.find(choice => choice.value === label) ??
+    choices.find(choice => choice.value.toLowerCase() === normalized) ??
+    choices.find(choice => choice.label.toLowerCase() === normalized) ??
+    choices.find(choice => productIntakeQuestionKey(choice.label) === productIntakeQuestionKey(label));
 }
 
 export function normalizeChoiceLabels(values: unknown[]): { labels: string[]; defaultChoice: string | null } {
