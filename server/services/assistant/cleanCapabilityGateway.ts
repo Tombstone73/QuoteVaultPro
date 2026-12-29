@@ -20,9 +20,9 @@ const discover = z.object({ query: z.string().max(120).optional(), offset: z.num
 const inspect = z.object({ operation: name }).strict();
 const dispatch = inspect.extend({ arguments: z.record(z.unknown()) });
 const doors = [
-  { name: 'application.discover', description: 'Search authorized operations with compact inputs. Use a targeted query and nextOffset for more. Inspect one operation for its full schema and choices, or set includeSchemas when comparing several exact contracts.', inputSchema: readInputJsonSchema(discover) },
-  { name: 'application.inspect', description: 'Inspect one operation by exact name for business inputs, choices and review requirements. Inspection does not run it.', inputSchema: readInputJsonSchema(inspect) },
-  { name: 'application.dispatch', description: 'Run an authorized read or isolated workspace operation, or prepare a review for a protected business action. Use the exact operation and its business input schema. Cannot execute GO.', inputSchema: readInputJsonSchema(dispatch) },
+  { name: 'application.discover', description: 'Search authorized reads, isolated workspace operations and protected actions with compact inputs. Use a targeted query and nextOffset for more. Inspect one operation for its full schema and choices, or set includeSchemas when comparing several exact contracts.', inputSchema: readInputJsonSchema(discover) },
+  { name: 'application.inspect', description: 'Inspect one operation by exact name for business inputs, choices and when GO is required. Inspection does not run it.', inputSchema: readInputJsonSchema(inspect) },
+  { name: 'application.dispatch', description: 'Use the exact operation and its business input schema to run an authorized read or isolated workspace operation, or prepare a protected action for review without GO. The user confirms GO to execute the reviewed commitment.', inputSchema: readInputJsonSchema(dispatch) },
 ];
 
 type AuthorizedOperations = {
