@@ -90,6 +90,19 @@ const sourceJson = {
 };
 
 describe("Product Intake Wizard schemas", () => {
+  test("an unpriced tier in a priced list becomes a targeted pricing blocker", async () => {
+    const result = await generateProductIntakeBrief({
+      orgId: "org-quantity-tier",
+      request: { sourceType: "text_description", description: "Create a quantity-only product called Test Stickers. 1-24, 25-49 at $2.50, 50+ at $2" },
+      analyzer: null, templates: [], materials: [], provider: null,
+    });
+    expect(result.missingDecisions).toContainEqual(expect.objectContaining({
+      id: "complete-quantity-tier-pricing",
+      question: "What price should apply to quantities 1 through 24?",
+      severity: "blocker",
+    }));
+  });
+
   test("SM100 dimensions, costs, SKUs and selling rates do not become quantity tiers", async () => {
     const result = await generateProductIntakeBrief({
       orgId: "sm100",
