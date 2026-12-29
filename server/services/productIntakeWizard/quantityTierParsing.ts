@@ -64,23 +64,32 @@ export function parseNaturalLanguageQuantityTiers(text: string): QuantityTierPar
   const rangePattern = /(?<![\w.$-])(?:(\d{1,6})\s*(?:through|to|-)\s*(\d{1,6})|(\d{1,6})\s*(?:or\s+more|and\s+(?:above|up)|\+)|up\s+to\s*(\d{1,6}))(?=\s|$|[,;:=]|\.(?!\d))/gi;
   const tiers: Array<ParsedQuantityTier & { offset: number }> = [];
   const missingRateQuestions: string[] = [];
+  const listEntries: Array<{ start: number; end: number; question?: string }> = [];
   let match: RegExpExecArray | null;
   while ((match = rangePattern.exec(normalized))) {
     const range = rangeFromMatch(match);
     const label = range.maxQty === null ? `${range.minQty}+` : `${range.minQty}-${range.maxQty}`;
     const after = normalized.slice(rangePattern.lastIndex, rangePattern.lastIndex + 56);
     const before = normalized.slice(Math.max(0, match.index - 80), match.index);
-    const following = after.match(/^\s*(?:(?:pieces?|units?|items?|pcs?|signs?|stickers?)\s+)?(?:at|=|:|for|are|cost)?\s*(\$?)\s*(-?\d+(?:\.\d{1,2})?)(?![\d.])\s*(each|per\s+(?:piece|unit|item))?/i);
-    const precedingRate = before.match(/\$?\s*(-?\d+(?:\.\d{1,2})?)\s*(?:each|per\s+piece)\s*(?:for\s*)?(?:quantities?\s*)?$/i)?.[1];
+    const following = after.split("\n", 1)[0]!.match(/^\s*(?:(?:pieces?|units?|items?|pcs?|signs?|stickers?)\s+)?(?:at|=|:|for|are|cost)?\s*(\$?)\s*(-?\d+(?:\.\d{1,2})?)(?![\d.+-])\s*(each|per\s+(?:piece|unit|item))?/i);
+    const precedingRate = before.split("\n").at(-1)?.match(/\$?\s*(-?\d+(?:\.\d{1,2})?)\s*(?:each|per\s+piece)\s*(?:for\s*)?(?:quantities?\s*)?$/i)?.[1];
     const explicitQuantity = /\b(?:quantities|quantity(?:\s+(?:tiers?|breaks?))?|qty|price breaks?)\s*[:=]?\s*$/i.test(before) ||
       /^\s*(?:pieces?|units?|items?|pcs?|signs?|stickers?)\b/i.test(after);
     const context = before.split(/[.;\n]/).at(-1) ?? "";
     if (!explicitQuantity && (/\b(?:cost|width|height|dimensions?|sku|part number)\b/i.test(context) ||
       /^\s*(?:inches|in\b|feet|ft\b|mm\b|cm\b|mil\b|")/i.test(after))) continue;
-    if (!explicitQuantity && !precedingRate && !following?.[3] && !(following?.[1] && /^\s*(?:at|=|:)/i.test(after))) continue;
+    const question = `What price should apply to quantities ${range.maxQty === null ? `${range.minQty} and above` : `${range.minQty} through ${range.maxQty}`}?`;
+    if (!explicitQuantity && !precedingRate && !following?.[3] && !(following?.[1] && /^\s*(?:at|=|:)/i.test(after))) {
+      // A bare range is provisional until a priced tier is found in the same list.
+      if (/(?:^|[,;\n])[ \t]*(?:and[ \t]+)?$/i.test(before) &&
+          /^(?:[ \t]*(?:[,;.\n]|$)|[ \t]+and\b)/i.test(after)) {
+        listEntries.push({ start: match.index, end: rangePattern.lastIndex, question });
+      }
+      continue;
+    }
     const rate = following?.[2] ?? precedingRate;
     if (!rate) {
-      missingRateQuestions.push(`What price should apply to quantities ${range.maxQty === null ? `${range.minQty} and above` : `${range.minQty} through ${range.maxQty}`}?`);
+      missingRateQuestions.push(question);
       continue;
     }
     const perPieceCents = cents(rate);
@@ -89,6 +98,19 @@ export function parseNaturalLanguageQuantityTiers(text: string): QuantityTierPar
       continue;
     }
     tiers.push({ ...range, perPieceCents, label, offset: match.index });
+    listEntries.push({ start: match.index, end: rangePattern.lastIndex + (following?.[0].trimEnd().length ?? 0) });
+  }
+
+  let listStart = 0;
+  for (let index = 0; index < listEntries.length; index++) {
+    const entry = listEntries[index]!;
+    const next = listEntries[index + 1];
+    if (next && /^\s*(?:[,;]\s*(?:and\s+)?|and\s+|\n\s*)$/i.test(normalized.slice(entry.end, next.start))) continue;
+    const list = listEntries.slice(listStart, index + 1);
+    if (list.some(item => !item.question)) {
+      missingRateQuestions.push(...list.flatMap(item => item.question ? [item.question] : []));
+    }
+    listStart = index + 1;
   }
 
   const errors: string[] = [];
