@@ -529,17 +529,16 @@ function buildApp(
   return app;
 }
 
-test('staff wizard start reviews native questions without creating a session or calling a provider', async () => {
+test('staff wizard workspace start saves native questions without calling a provider', async () => {
   const sessions = makeMemoryProductIntakeSessionStore();
   const registry = staffOperationsFor(buildApp({}, sessions));
   const actor = {organizationId:'org_1',userId:'user_1',organizationRole:'admin',permissions:[]};
   const input = {request:{sourceType:'text_description',description:'13oz banner with corner grommets and hems. Charge $4 per square foot.'}};
-  const first = await registry.preview('product_intake.start',actor,input);
-  expect(first).toEqual(await registry.preview('product_intake.start',actor,input));
-  expect(first.preview.details.brief).toMatchObject({source:'rule_based_fallback'});
-  expect(first.preview.details.questions).toEqual(expect.any(Array));
-  expect(await sessions.listSessions('org_1')).toEqual([]);
-  await expect(registry.preview('product_intake.start',{...actor,organizationRole:'member'},input)).rejects.toThrow();
+  const tx = {} as import('../operations').StaffOperationTransaction;
+  const first = await registry.runWorkspace('product_intake.start',actor,input,tx);
+  expect(first).toMatchObject({brief:{source:'rule_based_fallback'},questions:expect.any(Array)});
+  expect(await sessions.listSessions('org_1')).toHaveLength(1);
+  await expect(registry.runWorkspace('product_intake.start',{...actor,organizationRole:'member'},input,tx)).rejects.toThrow();
 });
 
 describe("Catalog Migration Lab routes", () => {
