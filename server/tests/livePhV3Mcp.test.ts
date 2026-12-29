@@ -24,21 +24,11 @@ const mainEnv = {
   ORY_MAIN_CHATGPT_REDIRECT_URI: 'https://chatgpt.com/connector/oauth/fixture-main',
   ORY_MAIN_API_KEY: 'fixture-main',
 };
-const pilotEnv = {
-  MCP_V3_DEV_ENABLED: 'true', RAILWAY_ENVIRONMENT_NAME: 'Development',
-  RAILWAY_ENVIRONMENT_ID: 'fd7aa163-90bc-49f2-ba9b-5b62bbe0283f', RAILWAY_SERVICE_ID: '31b4da75-c583-4f1b-bcb9-39c130cd716e',
-  APP_ENV: 'development', APP_PUBLIC_WEB_ORIGIN: 'https://dev.printershero.com',
-  ORY_V3_DEV_ISSUER: 'https://test-pilot.projects.oryapis.com',
-  ORY_V3_DEV_CHATGPT_CLIENT_ID: 'fixture-pilot-client',
-  ORY_V3_DEV_CHATGPT_REDIRECT_URI: 'https://chatgpt.com/connector/oauth/fixture-pilot',
-  ORY_V3_DEV_API_KEY: 'fixture-pilot',
-};
 const main = getLiveReadConfig(mainEnv)!;
-const pilot = getLiveReadConfig(pilotEnv)!;
 const originalFetch = globalThis.fetch;
 const now = () => Math.floor(Date.now() / 1000);
 const tokenScope = 'business:read offline_access';
-const profiles = [main, pilot];
+const profiles = [main];
 const app = express();
 let keys: Awaited<ReturnType<typeof generateKeyPair>>[];
 const tokens = new Map<string, Record<string, unknown>>();
@@ -117,13 +107,12 @@ function call(profile: LiveReadConfig, token: string, name = 'ph_read', args = {
   return req.send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
 }
 
-describe('Live PH V3 production and pilot profiles', () => {
+describe('Live PH V3 production', () => {
   it('is disabled by default and rejects swapped identities, incomplete config and a copied legacy issuer', () => {
     expect(main.resource).toBe('https://api.printershero.com/mcp');
-    expect(pilot.resource).toBe('https://api-dev.printershero.com/mcp-v3');
     for (const env of [{ ...mainEnv, MCP_MAIN_ENABLED: 'false' }, { ...mainEnv, ORY_MAIN_API_KEY: undefined },
       { ...mainEnv, APP_ENV: 'development' },
-      { ...mainEnv, RAILWAY_SERVICE_ID: pilotEnv.RAILWAY_SERVICE_ID }, { ...mainEnv, ORY_V3_DEV_ISSUER: mainEnv.ORY_MAIN_ISSUER },
+      { ...mainEnv, RAILWAY_SERVICE_ID: "other-service" }, { ...mainEnv, RAILWAY_ENVIRONMENT_NAME: "development" },
       { ...mainEnv, ORY_MAIN_ISSUER: 'https://eloquent-hamilton-ecxski62qx.projects.oryapis.com' }]) {
       expect(getLiveReadConfig(env)).toBeNull();
     }
@@ -139,7 +128,7 @@ describe('Live PH V3 production and pilot profiles', () => {
     expect(validChatGptRequest(challenge as Parameters<typeof validChatGptRequest>[0], main, true)?.scopes).toEqual(['business:read', 'offline_access']);
     expect(validChatGptRequest({ ...challenge, requested_scope: ['business:read'] } as Parameters<typeof validChatGptRequest>[0], main, true)).toBeNull();
     expect(trustedChatGptClient({ ...client, token_endpoint_auth_method: 'none' }, main)).toBe(false);
-    expect(trustedChatGptClient({ ...client, audience: [pilot.resource] }, main)).toBe(false);
+    expect(trustedChatGptClient({ ...client, audience: ["https://api-dev.printershero.com/mcp"] }, main)).toBe(false);
   });
 
   it('discovers and reads only authorized reviewed registry contracts, with bounded external inputs and outputs', async () => {
@@ -163,10 +152,8 @@ describe('Live PH V3 production and pilot profiles', () => {
 
   it('fails closed on wrong environment, client, scope, tenant, revoked tokens or unavailable Ory', async () => {
     const token = await bearer(main);
-    await call(pilot, token).expect(401);
-    await call(main, await bearer(pilot)).expect(401);
-    await call(main, await bearer(main, { audience: [main.resource, pilot.resource] })).expect(401);
-    await call(main, await bearer(main, { clientId: pilot.clientId })).expect(401);
+    await call(main, await bearer(main, { audience: [main.resource, "https://api-dev.printershero.com/mcp"] })).expect(401);
+    await call(main, await bearer(main, { clientId: "wrong-client" })).expect(401);
     const denied = await call(main, await bearer(main, { scope: 'openid' })).expect(403);
     expect(denied.headers['www-authenticate']).toContain('insufficient_scope');
     member = false;
@@ -181,23 +168,23 @@ describe('Live PH V3 production and pilot profiles', () => {
   });
 
   it('returns a refreshable HTTP challenge at access expiry and accepts successive renewed access tokens', async () => {
-    const expired = await call(pilot, await bearer(pilot, { expires: now() - 1 })).expect(401);
-    expect(expired.headers['www-authenticate']).toContain('oauth-protected-resource/mcp-v3');
+    const expired = await call(main, await bearer(main, { expires: now() - 1 })).expect(401);
+    expect(expired.headers['www-authenticate']).toContain('oauth-protected-resource/mcp');
     expect(expired.headers['www-authenticate']).toContain('error="invalid_token"');
-    const renewed = await bearer(pilot);
-    expect((await call(pilot, renewed)).text).toContain('Sample order');
+    const renewed = await bearer(main);
+    expect((await call(main, renewed)).text).toContain('Sample order');
     tokens.delete(renewed);
-    await call(pilot, renewed).expect(401);
-    expect((await call(pilot, await bearer(pilot, { expires: now() + 600 }))).text).toContain('Sample order');
+    await call(main, renewed).expect(401);
+    expect((await call(main, await bearer(main, { expires: now() + 600 }))).text).toContain('Sample order');
   });
 
   it('only advertises and accepts the summary view of native product configurations', async () => {
-    const token = await bearer(pilot);
-    const inspect = await call(pilot, token, 'ph_inspect_read', {name:'products.live_configuration'}).expect(200);
+    const token = await bearer(main);
+    const inspect = await call(main, token, 'ph_inspect_read', {name:'products.live_configuration'}).expect(200);
     expect(inspect.text).toContain('products.live_configuration');
     expect(inspect.text).toContain('const');
     expect(inspect.text).toContain('summary');
-    const read = await call(pilot, token, 'ph_read', {name:'products.live_configuration',arguments:{productId:'fixture',view:'tree'}}).expect(200);
+    const read = await call(main, token, 'ph_read', {name:'products.live_configuration',arguments:{productId:'fixture',view:'tree'}}).expect(200);
     expect(read.text).toContain('invalid_arguments');
   });
 

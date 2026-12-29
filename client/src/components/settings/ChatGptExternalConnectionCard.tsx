@@ -7,7 +7,6 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useToast } from "@/hooks/use-toast";
 import { apiFetch, apiRequest } from "@/lib/queryClient";
-import { CHATGPT_V3_PILOT_ROOT } from "@shared/chatGptOAuthHandoff";
 import { expectedApiOriginForWebHost, PRODUCTION_API_ORIGIN } from "@shared/deploymentOrigins";
 
 const ROOT = "/api/ai/connections/chatgpt";
@@ -23,9 +22,6 @@ async function readJson<T>(response: Response): Promise<T> {
 
 export function ChatGptExternalConnectionCard() {
   const [params, setParams] = useSearchParams();
-  const pilotChallenge = params.get("chatgpt_v3_consent");
-  const challenge = pilotChallenge ?? params.get("chatgpt_consent");
-  const consentRoot = pilotChallenge ? CHATGPT_V3_PILOT_ROOT : ROOT;
   const isMain = expectedApiOriginForWebHost(window.location.hostname) === PRODUCTION_API_ORIGIN;
   const providerLabel = isMain ? 'production OAuth provider' : 'DEV OAuth provider';
   const { toast } = useToast();
@@ -35,11 +31,11 @@ export function ChatGptExternalConnectionCard() {
     if (response.status === 404) return { providerConfigured: false, authorizationGranted: false, pluginInstallation: "unknown" };
     return readJson<Status>(response);
   } });
-  const consent = useQuery({ queryKey: [consentRoot, "consent", challenge], enabled: !!challenge,
-    queryFn: async (): Promise<Consent> => readJson<Consent>(await apiFetch(`${consentRoot}/oauth/consent?consent_challenge=${encodeURIComponent(challenge!)}`,
+  const consent = useQuery({ queryKey: [ROOT, "consent", challenge], enabled: !!challenge,
+    queryFn: async (): Promise<Consent> => readJson<Consent>(await apiFetch(`${ROOT}/oauth/consent?consent_challenge=${encodeURIComponent(challenge!)}`,
       { headers: { Accept: "application/json" } })) });
   const decide = useMutation({ mutationFn: async (approve: boolean) => {
-    const response = await apiRequest("POST", `${consentRoot}/oauth/consent`, { consentChallenge: challenge, approve },
+    const response = await apiRequest("POST", `${ROOT}/oauth/consent`, { consentChallenge: challenge, approve },
       { headers: { "X-Chatgpt-Consent-Csrf": consent.data!.csrfToken } });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error((body as { error?: string }).error ?? "Consent could not be completed");
@@ -53,7 +49,7 @@ export function ChatGptExternalConnectionCard() {
     toast({ title: "ChatGPT authorization revoked" }); },
   onError: (error: Error) => toast({ title: "Revocation failed", description: error.message, variant: "destructive" }) });
 
-  const clearConsent = () => { params.delete(pilotChallenge ? "chatgpt_v3_consent" : "chatgpt_consent"); setParams(params, { replace: true }); };
+  const clearConsent = () => { params.delete("chatgpt_consent"); setParams(params, { replace: true }); };
   return <div className="space-y-4">
     {challenge ? <Card>
       <CardHeader><CardTitle className="text-base">Approve ChatGPT access</CardTitle></CardHeader>

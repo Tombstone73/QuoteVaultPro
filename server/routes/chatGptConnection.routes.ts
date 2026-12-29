@@ -8,7 +8,7 @@ import { completedChatGptRevoke, latestChatGptRevoke, submitChatGptRevoke } from
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor } from '../operations';
 import { DEVELOPMENT_API_ORIGIN } from "@shared/deploymentOrigins";
-import { CHATGPT_V3_PILOT_ROOT, isOryChallenge, parseChatGptOAuthContinuation } from "@shared/chatGptOAuthHandoff";
+import { isOryChallenge, parseChatGptOAuthContinuation } from "@shared/chatGptOAuthHandoff";
 import { existingTenantContext, getRequestOrganizationId, getUserOrganizations } from "../tenantContext";
 import { mayReadBugReports } from "../services/bugReports/readSharedBugReport";
 import { getOryDevConfig, type OryDevConfig } from "../services/mcp/oryDevConfig";
@@ -17,7 +17,7 @@ import type { LiveReadConfig } from '../services/mcp/liveReadConfig';
 
 const ROOT = "/api/ai/connections/chatgpt";
 type ConsentSession = { challenge: string; token: string; userId?: string | null; organizationId?: string };
-type PhSession = Request["session"] & { chatgptConsent?: ConsentSession; chatgptV3Consent?: ConsentSession };
+type PhSession = Request["session"] & { chatgptConsent?: ConsentSession };
 
 function session(req: Request): PhSession { return req.session as PhSession; }
 function token(): string { return randomBytes(24).toString("base64url"); }
@@ -57,17 +57,14 @@ function loginRedirect(handoffHref: string, config: OryDevConfig): string {
 export function registerChatGptConnectionRoutes(app: Express, tenantContext: RequestHandler, live?: LiveReadConfig): void {
   const config = live ?? getOryDevConfig();
   if (!config) return;
-  const root = live?.connectionRoot ?? ROOT;
-  const pilot = root === CHATGPT_V3_PILOT_ROOT;
   const apiOrigin = live?.apiOrigin ?? DEVELOPMENT_API_ORIGIN;
-  const consentParameter = pilot ? 'chatgpt_v3_consent' : 'chatgpt_consent';
   const activeConfig: OryDevConfig = config;
   const ory = oryDevApi(config);
   const member: RequestHandler = (req, res, next) => {
     if (live && req.get('host')?.toLowerCase() !== new URL(apiOrigin).host) return res.sendStatus(404);
     if (req.headers["x-organization-id"]) return res.status(400).json({ error: "organization_header_not_allowed" });
     if (!req.isAuthenticated()) {
-      if (req.method === "GET" && (req.path === `${root}/oauth/login` || req.path === `${root}/oauth/consent`)) {
+      if (req.method === "GET" && (req.path === `${ROOT}/oauth/login` || req.path === `${ROOT}/oauth/consent`)) {
         const handoff = requestHandoff(req, apiOrigin);
         if (!handoff) return res.status(400).json({ error: "invalid_oauth_challenge" });
         return res.redirect(303, loginRedirect(handoff.href, config));
@@ -81,7 +78,7 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
     next();
   };
 
-  app.get(`${root}/oauth/login`, member, tenantContext, ownerAdmin, async (req, res) => {
+  app.get(`${ROOT}/oauth/login`, member, tenantContext, ownerAdmin, async (req, res) => {
     const handoff = requestHandoff(req, apiOrigin);
     const challenge = handoff?.operation === "login" ? handoff.challenge : null;
     if (!challenge) return res.status(400).json({ error: "invalid_login_challenge" });
@@ -101,7 +98,7 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
     }
   });
 
-  app.get(`${root}/oauth/consent`, member, tenantContext, ownerAdmin, async (req, res) => {
+  app.get(`${ROOT}/oauth/consent`, member, tenantContext, ownerAdmin, async (req, res) => {
     const handoff = requestHandoff(req, apiOrigin);
     const challenge = handoff?.operation === "consent" ? handoff.challenge : null;
     if (!challenge) return res.status(400).json({ error: "invalid_consent_challenge" });
@@ -110,13 +107,12 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
       const valid = validChatGptRequest(data, config, true);
       if (!valid || data.skip === true || data.subject !== actorId(req)) return res.status(403).json({ error: "untrusted_oauth_request" });
       if (req.get("accept")?.includes("text/html")) {
-        return res.redirect(303, `${config.webOrigin}/settings/ai?${consentParameter}=${encodeURIComponent(challenge)}`);
+        return res.redirect(303, `${config.webOrigin}/settings/ai?chatgpt_consent=${encodeURIComponent(challenge)}`);
       }
       const csrfToken = token();
       const organizationId = getRequestOrganizationId(req);
       const pending = { challenge, token: csrfToken, ...(live && { userId: actorId(req), organizationId }) };
-      if (pilot) session(req).chatgptV3Consent = pending;
-      else session(req).chatgptConsent = pending;
+      session(req).chatgptConsent = pending;
       const organization = (await getUserOrganizations(actorId(req)!)).find((item) => item.organizationId === organizationId);
       res.set("Cache-Control", "private, no-store");
       return res.json({ success: true, data: {
@@ -128,16 +124,15 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
     }
   });
 
-  app.post(`${root}/oauth/consent`, member, tenantContext, ownerAdmin, async (req, res) => {
+  app.post(`${ROOT}/oauth/consent`, member, tenantContext, ownerAdmin, async (req, res) => {
     const challenge = isOryChallenge(req.body?.consentChallenge) ? req.body.consentChallenge as string : null;
-    const pending = pilot ? session(req).chatgptV3Consent : session(req).chatgptConsent;
+    const pending = session(req).chatgptConsent;
     if (!sameOrigin(req, config) || !challenge || pending?.challenge !== challenge ||
         (live && (pending.userId !== actorId(req) || pending.organizationId !== getRequestOrganizationId(req))) ||
         !matchingToken(req.get("x-chatgpt-consent-csrf"), pending?.token) || typeof req.body?.approve !== "boolean") {
       return res.status(403).json({ error: "invalid_consent_submission" });
     }
-    if (pilot) delete session(req).chatgptV3Consent;
-    else delete session(req).chatgptConsent;
+    delete session(req).chatgptConsent;
     try {
       const { data } = await ory.getOAuth2ConsentRequest({ consentChallenge: challenge });
       const valid = validChatGptRequest(data, config, true);
@@ -160,9 +155,6 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
     }
   });
 
-  // The isolated DEV pilot grants are managed in its Ory project. Leave the
-  // original DEV settings and native revoke operation bound to its own provider.
-  if (pilot) return;
 
   async function currentGrants(userId: string, orgId: string) {
     const { data: sessions } = await ory.listOAuth2ConsentSessions({ subject: userId, pageSize: 250 })

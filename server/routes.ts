@@ -292,13 +292,9 @@ function getUserId(user: any): string | undefined {
 export async function registerRoutes(app: Express): Promise<Server> {
   staffOperationsFor(app).useMembershipCheck(hasCurrentStaffMembership);
   await setupAuth(app);
-  registerMcpBugReportRoutes(app, tenantContext);
-  registerChatGptConnectionRoutes(app, tenantContext);
-  const liveReads = getLiveReadConfig();
-  if (liveReads) {
-    registerMcpBugReportRoutes(app, tenantContext, liveReads);
-    registerChatGptConnectionRoutes(app, tenantContext, liveReads);
-  }
+  const liveReads = getLiveReadConfig() ?? undefined;
+  registerMcpBugReportRoutes(app, tenantContext, liveReads);
+  registerChatGptConnectionRoutes(app, tenantContext, liveReads);
 
   // Dev-only debug: verify status pills exist per org/state
   if (nodeEnv === 'development') {
