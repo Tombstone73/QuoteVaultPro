@@ -7,10 +7,10 @@ import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
 import { analyzeCatalogMigrationSource, CATALOG_MIGRATION_LAB_MAX_SOURCE_BYTES } from '../catalogMigrationLab/analyzer';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { formulaTemplates, productIntakeSessions, productIntakeQuestions, productIntakeAnswers, productIntakeAiDiagnostics, users } from '@shared/schema';
-import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffInputValidationError, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
+import { defineStaffProtected, defineStaffRead, defineStaffWorkspace, staffOperationsFor, staffActorFromRequest, StaffInputValidationError, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
 import { createDbProductIntakeDraftCreator, prepareIntakeDraft } from './productIntakeDraftService';
 import { createDbProductIntakeDraftReviewService } from './productIntakeDraftReviewService';
-import { createDbProductIntakeSessionStore, generateProductIntakeQuestions, projectProductIntakeAnswerUpdate, validateProductIntakeCorrectionReferences, ProductIntakeSessionError } from './productIntakeSessionService';
+import { createDbProductIntakeSessionStore, ProductIntakeSessionError } from './productIntakeSessionService';
 import { generateProductIntakeBrief, type ProductIntakeBriefInput } from './productIntakeBriefService';
 import { catalogMigrationLabAnalyzerRequestSchema } from '@shared/catalogMigrationLabSchemas';
 
@@ -70,6 +70,7 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
     return result;
   };
   const source = z.object({request:boundedStaffDocument(productIntakeWizardAnalyzeRequestFields.strict()),useConfiguredAnalysis:z.boolean().default(false)}).strict();
+  const localSource = source.extend({useConfiguredAnalysis:z.literal(false).default(false)});
   const analyze = async (actor: StaffOperationActor, input:z.infer<typeof source>, tx?: StaffOperationTransaction) => {
     const parsed=productIntakeWizardAnalyzeRequestSchema.safeParse(input.request);
     if (!parsed.success) throw new StaffInputValidationError(new z.ZodError(
@@ -81,17 +82,15 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
     const analyzer = request.sourceType==='text_description' ? null : analyzeCatalogMigrationSource(request.analyzerRequest ?? catalogMigrationLabAnalyzerRequestSchema.parse({adapter:'infoflo-json',fileName:request.fileName,jsonText:request.jsonText,sourceJson:request.sourceJson}), {materials:refs.materials});
     return {orgId:actor.organizationId, request, analyzer, templates:refs.templates ?? [], materials:refs.materials,createdByUserId:actor.userId};
   };
-  registry.register(defineStaffProtected({...policy, id:'product_intake.start', version:'1', effects:['Create intake session and its review questions; no catalog product'],
-    transports:[{method:'POST', path:`${basePath}/analyze`}], description:'Analyze text or pasted catalog JSON with native deterministic analysis. Uploaded sources and external AI analysis use the native wizard.',
-    input:source,
-    preview:async (actor, input, tx) => {
-      const params=await analyze(actor,input,tx),brief=await generateProductIntakeBrief({...params,provider:null});
-      return {revision:revision([brief,input]), summary:`Start intake for ${brief.productIdentity.likelyProductName.value}`, details:{brief, questions:generateProductIntakeQuestions(brief),source:{kind:input.request.sourceType,fingerprint:revision(input.request)},configuredAnalysis:input.useConfiguredAnalysis?'On GO the configured provider may receive the source and generate different questions; no product is created.':false}};
-    }, execute:async (actor, input, tx) => {
+  registry.register(defineStaffWorkspace({...policy, id:'product_intake.start',
+    transports:[{method:'POST', path:`${basePath}/analyze`}], description:'Analyze text or pasted catalog JSON locally and save an intake session without creating a catalog product.',
+    input:source, inputForActor:actor => actor.sourceContext ? localSource : source,
+    execute:async (actor, input, tx) => {
       const params=await analyze(actor,input,tx);
       const run=input.useConfiguredAnalysis && dependencies.runAnalysis ? await dependencies.runAnalysis(params) : {brief:await generateProductIntakeBrief({...params,provider:null}),aiRun:null};
-      const detail=await store(tx).createFromAnalysis({organizationId:actor.organizationId,userId:actor.userId,request:params.request,analyzer:params.analyzer,brief:run.brief});
-      return {...detail,...run,analyzer:params.analyzer};
+      const detail=await store(tx).createFromAnalysis({organizationId:actor.organizationId,userId:actor.userId,request:params.request,analyzer:params.analyzer,brief:run.brief,reuseExisting:!!actor.sourceContext});
+      if (actor.sourceContext) return detail;
+      return {...detail,aiRun:run.aiRun,analyzer:params.analyzer};
     },
   }));
   registry.register(defineStaffRead({...policy, id:'product_intake.list', description:'Find wizard sessions in the current organization.', transports:[{method:'GET',path:`${basePath}/sessions`}], input:productIntakeSessionListQuerySchema.strict(), read:(actor, filters) => store().listSessions(actor.organizationId, filters)}));
@@ -103,7 +102,7 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
       throw error;
     }
   };
-  registry.register(defineStaffProtected({...policy, id:'product_intake.answer', description:'Answer native intake questions or propose partial structured corrections to product identity, material, workflow, options and selling rates.', transports:[{method:'PATCH',path:`${basePath}/sessions/:id/answers`}], version:'2',effects:['Update intake answers, corrected brief and readiness'],
+  registry.register(defineStaffWorkspace({...policy, id:'product_intake.answer', description:'Save native intake answers or structured corrections and return the current readiness without editing a catalog product.', transports:[{method:'PATCH',path:`${basePath}/sessions/:id/answers`}],
     input:session.extend({form:boundedStaffDocument(productIntakeAnswersPatchRequestSchema.strict())}).strict(),
     choices: async actor => ({
       formulaTemplates: ['owner', 'admin'].includes(actor.organizationRole ?? '') ? await db.select({
@@ -118,19 +117,11 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
         throw new StaffOperationError(403,'Organization administrators can select formula templates.');
       }
     },
-    preview:(actor,{sessionId,form:{answers,corrections}},tx) => intakeErrors(async () => {
-      if (tx && !dependencies.productIntakeSessionStore) await tx.select({id:productIntakeSessions.id}).from(productIntakeSessions)
-        .where(and(eq(productIntakeSessions.organizationId,actor.organizationId),eq(productIntakeSessions.id,sessionId))).for('update');
-      const current = await detail(actor,sessionId,tx);
-      if (['abandoned','draft_created'].includes(current.session.status)) throw new StaffOperationError(409,'This session is no longer taking answers');
-      const {resolved,brief} = projectProductIntakeAnswerUpdate(current,answers,corrections);
-      await validateProductIntakeCorrectionReferences(tx ?? db,actor.organizationId,brief);
-      return {revision:revision(current), summary:'Update product intake configuration', details:{
-        sessionId, answers:resolved.map(({question,answer}) => ({question:question.label, answer})),
-        ...(corrections && {corrections}),
-      }};
-    }), execute:(actor,{sessionId,form:{answers,corrections}},tx) =>
-      intakeErrors(() => store(tx).upsertAnswers({...target(actor,sessionId), answers, corrections})),
+    execute:(actor,{sessionId,form:{answers,corrections}},tx) => intakeErrors(async () => {
+      const updated = await store(tx).upsertAnswers({...target(actor,sessionId), answers, corrections});
+      if (!updated) throw new StaffOperationError(404,'Product Intake session not found.','SESSION_NOT_FOUND');
+      return updated;
+    }),
   }));
   registry.register(defineStaffProtected({...policy, id:'product_intake.create_draft',description:'Create the inactive product and its PBV2 DRAFT from the ready wizard session.',transports:[{method:'POST',path:`${basePath}/sessions/:id/create-draft`}], version:'1',effects:['Create inactive product','Create PBV2 draft','Link intake session and record audit'],input:session,
     preview:(actor,{sessionId},tx) => intakeErrors(async () => {

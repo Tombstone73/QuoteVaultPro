@@ -188,6 +188,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
   const operations=staffOperationsFor(app);
   const transaction=middleware.transaction ?? (<T>(work:(tx:StaffOperationTransaction)=>Promise<T>)=>db.transaction(work,{isolationLevel:'serializable'}));
   const write=(req:Request,id:string,input:unknown)=>transaction(tx=>operations.execute(id,intakeActorFromRequest(req),input,tx));
+  const prepare=(req:Request,id:string,input:unknown)=>transaction(tx=>operations.runWorkspace(id,intakeActorFromRequest(req),input,tx));
   const read=(req:Request,id:string,input:unknown)=>operations.read(id,intakeActorFromRequest(req),input);
   const getReferenceData = middleware.getReferenceData ?? loadReferenceData;
   const intakeSessionStore = middleware.productIntakeSessionStore ?? createDbProductIntakeSessionStore();
@@ -290,7 +291,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           });
         }
 
-        const intakeSession = await write(req,'product_intake.start',{request:parsed,useConfiguredAnalysis:true}) as Awaited<ReturnType<ProductIntakeSessionStore['createFromAnalysis']>> & Awaited<ReturnType<typeof generateProductIntakeBriefWithRun>> & {analyzer:ReturnType<typeof analyzeCatalogMigrationSource>|null};
+        const intakeSession = await prepare(req,'product_intake.start',{request:parsed,useConfiguredAnalysis:true}) as Awaited<ReturnType<ProductIntakeSessionStore['createFromAnalysis']>> & Awaited<ReturnType<typeof generateProductIntakeBriefWithRun>> & {analyzer:ReturnType<typeof analyzeCatalogMigrationSource>|null};
         const {analyzer,brief,aiRun}=intakeSession;
         const sourceFingerprint=fingerprintProductIntakeRequest(parsed,analyzer);
         try {
@@ -427,8 +428,7 @@ export function registerCatalogMigrationLabRoutes(app: Express, middleware: Rout
           return res.status(400).json({ success: false, message: "Missing organization context.", errorCode: "UNKNOWN_SOURCE_SHAPE" });
         }
 
-        const detail = await write(req,'product_intake.answer',{sessionId:req.params.id,form:req.body ?? {}});
-        if (!detail) return res.status(404).json({ success: false, message: "Product Intake session not found.", errorCode: "SESSION_NOT_FOUND" });
+        const detail = await prepare(req,'product_intake.answer',{sessionId:req.params.id,form:req.body ?? {}});
         return res.json({ success: true, data: detail });
       } catch (error: any) {
         const handled = handleProductIntakeRouteError(error, res, "Invalid Product Intake answers.");

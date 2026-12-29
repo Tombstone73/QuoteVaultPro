@@ -2,11 +2,11 @@ import { calculatedProductPrice } from '../operations/productInspection';
 import { loadPbv2AccountPricingSettings } from '../services/pricing/pbv2AccountPricing';
 import { OrderDeadlineValidationError } from "../services/orderDeadlineService";
 import { orderDeadlineStateSchema } from "@shared/orderDeadline";
-import { prepareLineCreateRequest, readLineCreateResult, runLineCreateRequest } from "../services/lineCreateRequests";
+import { LINE_CREATE_RETENTION_MS, prepareLineCreateRequest, readLineCreateResult, runLineCreateInTransaction, runLineCreateRequest } from "../services/lineCreateRequests";
 import { QuotesRepository } from "../storage/quotes.repo";
 import { countPendingApprovalQuotes } from "../services/approvalBadgeCount";
 import { canListPendingApprovals } from "../storage/quoteSearch";
-import { defineStaffRead, defineStaffProtected, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from "../operations";
+import { defineStaffRead, defineStaffProtected, defineStaffWorkspace, staffActorFromRequest, staffOperationsFor, StaffOperationError, type StaffOperationTransaction } from "../operations";
 import { boundedStaffDocument } from '../operations/boundedStaffDocument';
 import { buildOrderCreationFingerprint } from './helpers/orderCreationIdempotency.helpers';
 import { createHash } from 'node:crypto';
@@ -2310,14 +2310,34 @@ export function registerQuoteRoutes(
 
       return validatedLineItem;
   }
-  const pinnedTemp=new WeakMap<StaffOperationTransaction,Awaited<ReturnType<typeof priceTemporary>>>();
-  const tempLine=defineStaffProtected({id:'quotes.temporary_line',version:'1',input:tempInput,description:'Create a priced temporary quote line owned by the current user for draft artwork.',effects:['Create one temporary line; no quote is created or finalized'],transports:[{method:'POST',path:'/api/line-items/temp'}],available:()=>true,authorize:()=>{},
-    async preview(a,i,tx){const priced=await priceTemporary(a.organizationId,i);if(tx)pinnedTemp.set(tx,priced);const {pricedAt,pbv2SnapshotJson,...details}=priced;return {revision:createHash('sha256').update(buildOrderCreationFingerprint(details)).digest('hex'),summary:`Add temporary ${priced.productName} line`,details:projectQuoteRow(details)};},
-    async execute(a,i,tx){const priced=pinnedTemp.get(tx)??await priceTemporary(a.organizationId,i);pinnedTemp.delete(tx);return projectQuoteRow(await new QuotesRepository(tx).createTemporaryLineItem(a.organizationId,a.userId,priced as any));},
+  const tempLine=defineStaffWorkspace({id:'quotes.temporary_line',input:tempInput,description:'Create a priced temporary quote line owned by the current user for draft artwork, without creating a Quote.',transports:[{method:'POST',path:'/api/line-items/temp'}],available:()=>true,authorize:()=>{},
+    async execute(a,i,tx) {
+      const create = async () => {
+        const priced = await priceTemporary(a.organizationId,i);
+        return new QuotesRepository(tx).createTemporaryLineItem(a.organizationId,a.userId,priced as any);
+      };
+      if (!a.sourceContext) return projectQuoteRow(await create());
+      const requestHash = createHash('sha256').update(buildOrderCreationFingerprint(i)).digest('hex');
+      try {
+        const { line } = await runLineCreateInTransaction({
+          organizationId:a.organizationId, actorUserId:a.userId, documentType:'quote_draft', documentId:a.userId,
+          requestKey:`assistant:${a.sourceContext.conversationId}:${requestHash}`,
+          requestHash, expiresAt:new Date(Date.now() + LINE_CREATE_RETENTION_MS),
+        }, create, tx);
+        return projectQuoteRow(enrichLineItemWithEffectivePricing(line));
+      } catch (error) {
+        const failure = error as {statusCode?:number;code?:string;message:string};
+        if (failure.statusCode) throw new StaffOperationError(failure.statusCode,failure.message,failure.code);
+        if (failure.code === 'PRODUCT_PRICE_NOT_CONFIGURED' || failure.code === 'PBV2_FORMULA_ERROR') {
+          throw new StaffOperationError(422,'The selected product could not be priced. Check its published pricing and selected options.',failure.code);
+        }
+        throw error;
+      }
+    },
   });operations.register(tempLine);
   app.post('/api/line-items/temp',isAuthenticated,tenantContext,async(req:any,res)=>{
     try{const a=quoteRequestActor(req),input=tempInput.strip().parse(req.body);const scope=prepareLineCreateRequest({organizationId:a.organizationId,actorUserId:a.userId,documentType:'quote_draft',documentId:a.userId},req.header('Idempotency-Key'),req.body);
-      const result=await runLineCreateRequest(scope,async tx=>(a.organizationRole?await operations.execute(tempLine.id,a,input,tx):await tempLine.execute(a,input,tx)) as {id:string});
+      const result=await runLineCreateRequest(scope,async tx=>(a.organizationRole?await operations.runWorkspace(tempLine.id,a,input,tx):await tempLine.execute(a,input,tx)) as {id:string});
       res.json({success:true,data:projectQuoteRow(enrichLineItemWithEffectivePricing(result.line as any))});
     } catch (error) {
       if(error instanceof StaffOperationError || error instanceof z.ZodError)return res.status(error instanceof StaffOperationError?error.status:400).json({message:error.message});

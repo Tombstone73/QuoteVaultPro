@@ -74,22 +74,21 @@ export async function readLineCreateResult(scope: LineCreateScope, executor: Exe
 }
 
 export async function runLineCreateRequest<T extends { id: string }>(scope: LineCreateScope, create: (tx: Executor) => Promise<T>, database = db) {
-  return database.transaction(async (tx) => {
-    const lockScope = JSON.stringify([scope.organizationId, "line_create", scope.documentType, scope.documentId]);
-    // Serialize creates on the document so different legitimate requests also
-    // see each other's committed rows when calculating financial/bundle totals.
-    // This PostgreSQL lock spans workers and releases on rollback. The unique
-    // request index is the durable second line of defense.
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockScope}, 0))`);
-    if (scope.expiresAt.getTime() <= Date.now()) {
-      throw failure("This add request has expired. Refresh the document.", "LINE_CREATE_KEY_EXPIRED");
-    }
-    const existing = await readLineCreateResult(scope, tx);
-    if (existing) return { line: existing as unknown as T, replayed: true };
-    const line = await create(tx);
-    await tx.insert(lineCreateRequests).values({ ...scope, operationType: "line_create", resultLineId: line.id });
-    return { line, replayed: false };
-  });
+  return database.transaction(tx => runLineCreateInTransaction(scope, create, tx));
+}
+
+export async function runLineCreateInTransaction<T extends { id: string }>(scope: LineCreateScope, create: (tx: Executor) => Promise<T>, tx: Executor) {
+  const lockScope = JSON.stringify([scope.organizationId, "line_create", scope.documentType, scope.documentId]);
+  // This lock serializes the document's creates across workers and releases on rollback.
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockScope}, 0))`);
+  if (scope.expiresAt.getTime() <= Date.now()) {
+    throw failure("This add request has expired. Refresh the document.", "LINE_CREATE_KEY_EXPIRED");
+  }
+  const existing = await readLineCreateResult(scope, tx);
+  if (existing) return { line: existing as unknown as T, replayed: true };
+  const line = await create(tx);
+  await tx.insert(lineCreateRequests).values({ ...scope, operationType: "line_create", resultLineId: line.id });
+  return { line, replayed: false };
 }
 
 export async function cleanupLineCreateRequests(database = db) {

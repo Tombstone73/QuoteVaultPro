@@ -507,7 +507,7 @@ export function registerBugReportRoutes(
             const {storageApplicationService}=await import('../services/storage/StorageApplicationService');
             const stored=await storageApplicationService.finalizeUpload({organizationId:actor.organizationId,createdByUserId:actor.userId,
               resource:{organizationId:actor.organizationId,resourceType:'organization',resourceId:actor.organizationId},source:{kind:'buffer',buffer,originalFilename,mimeType},
-              persistLink:async(tx,{fileRecord})=>operations.execute('bugReports.stageScreenshot',browserOriginalActor(actor,{fileRecordId:fileRecord.id,filename:fileRecord.originalFilename,mimeType,size:buffer.length,sha256:digest,conversationId:null,attachmentId:null}),{sourceId:fileRecord.id},tx) as Promise<{sourceId:string}>});
+              persistLink:async(tx,{fileRecord})=>operations.runWorkspace('bugReports.stageScreenshot',browserOriginalActor(actor,{fileRecordId:fileRecord.id,filename:fileRecord.originalFilename,mimeType,size:buffer.length,sha256:digest,conversationId:null,attachmentId:null}),{sourceId:fileRecord.id},tx) as Promise<{sourceId:string}>});
             // Browser keeps using its existing upload DTO, but this field is now an opaque receipt.
             const storagePath=stored.linkedRecord.sourceId;
             uploadedAttachments.push({

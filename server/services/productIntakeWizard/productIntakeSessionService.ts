@@ -49,6 +49,7 @@ export type CreateProductIntakeSessionInput = {
   request: ProductIntakeWizardAnalyzeRequest;
   analyzer: CatalogMigrationLabAnalyzerResult | null;
   brief: ProductIntakeBrief;
+  reuseExisting?: boolean;
 };
 
 export type ProductIntakeSessionListFilters = {
@@ -1476,6 +1477,22 @@ export function createDbProductIntakeSessionStore(database: any = defaultDb): Pr
       return row ? { sourceText: row.sourceText ?? null, sourceJson: row.sourceJson ?? null } : null;
     },
     async createFromAnalysis(input) {
+      if (database === defaultDb && input.reuseExisting) {
+        return defaultDb.transaction(tx => createDbProductIntakeSessionStore(tx).createFromAnalysis(input));
+      }
+      const sourceFingerprint = fingerprintProductIntakeRequest(input.request, input.analyzer);
+      if (input.reuseExisting && input.userId && sourceFingerprint) {
+        const key = JSON.stringify(['product_intake', input.organizationId, input.userId, sourceFingerprint]);
+        await database.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+        const [existing] = await database.select({id:productIntakeSessions.id}).from(productIntakeSessions).where(and(
+          eq(productIntakeSessions.organizationId,input.organizationId), eq(productIntakeSessions.createdByUserId,input.userId),
+          eq(productIntakeSessions.sourceFingerprint,sourceFingerprint), sql`${productIntakeSessions.status} <> 'abandoned'`,
+        )).orderBy(desc(productIntakeSessions.updatedAt)).limit(1);
+        if (existing) {
+          const saved = await getDetail(input.organizationId,existing.id);
+          if (saved) return saved;
+        }
+      }
       // Analyzer output is evidence. Only an authorized correction can confirm
       // configuration or attach tenant references.
       if (input.brief.corrections) {
@@ -1489,7 +1506,7 @@ export function createDbProductIntakeSessionStore(database: any = defaultDb): Pr
         sourceType: sourceTypeForRequest(input.request),
         sourceJson: parseSourceJson(input.request) as any,
         sourceText: sourceTextForRequest(input.request),
-        sourceFingerprint: fingerprintProductIntakeRequest(input.request, input.analyzer),
+        sourceFingerprint,
         aiBriefJson: input.brief as any,
         confidenceJson: {
           originalConfidence: input.brief.overallConfidence,

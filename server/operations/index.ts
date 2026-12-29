@@ -138,7 +138,12 @@ type Protected<S extends Schema> = Policy<S> & {
 };
 export function defineStaffRead<S extends Schema>(definition: Read<S>) { return { ...definition, kind: 'read' as const }; }
 export function defineStaffProtected<S extends Schema>(definition: Protected<S>) { return { ...definition, kind: 'protected' as const }; }
-type Operation = ReturnType<typeof defineStaffRead> | ReturnType<typeof defineStaffProtected>;
+type Workspace<S extends Schema> = Policy<S> & Pick<Protected<S>, 'inputForActor' | 'execute'>;
+/** Internal preparation that only writes isolated working state. Never commits a business record. */
+export function defineStaffWorkspace<S extends Schema>(definition: Workspace<S>) { return { ...definition, kind: 'workspace' as const }; }
+type Operation = ReturnType<typeof defineStaffRead> | ReturnType<typeof defineStaffProtected> | ReturnType<typeof defineStaffWorkspace>;
+export function staffDispatchKind(kind: Operation['kind']) { return kind === 'protected' ? 'preparation' as const : kind; }
+export type StaffDispatchKind = ReturnType<typeof staffDispatchKind>;
 export type StaffOperationPreview = { version: string; revision: string; effects: string[]; input: Record<string, unknown>; preview: Preview; humanChallenge?: NativeHumanChallenge };
 
 function resolveHumanChallenge(op: Extract<Operation,{kind:'protected'}>, input:Record<string,unknown>) {
@@ -315,7 +320,7 @@ export class StaffOperationRegistry {
     const visible = await this.authorizedCatalog(actor);
     return visible.map(entry => {
       const op = this.operations.get(entry.id)!;
-      return { id: entry.id, kind: entry.kind === 'read' ? 'read' as const : 'preparation' as const,
+      return { id: entry.id, kind: staffDispatchKind(entry.kind),
         description: entry.description.replace(/\s+/g,' ').trim().slice(0,160), input: compactInput(operationInputSchema(op,actor) as Record<string, unknown>) };
     });
   }
@@ -409,7 +414,7 @@ export class StaffOperationRegistry {
   private async authorizedInput(op: Operation, actor: StaffOperationActor, raw: unknown, tx?: StaffOperationTransaction) {
     const parsed = await op.input.safeParseAsync(raw);
     if (!parsed.success) throw new StaffInputValidationError(parsed.error);
-    if (op.kind === 'protected' && op.inputForActor && !(await op.inputForActor(actor).safeParseAsync(raw)).success) {
+    if (op.kind !== 'read' && op.inputForActor && !(await op.inputForActor(actor).safeParseAsync(raw)).success) {
       throw new StaffOperationError(403, 'One or more submitted fields are not available to this staff role.');
     }
     await op.authorize(actor, parsed.data, tx);
@@ -420,6 +425,13 @@ export class StaffOperationRegistry {
     const op = await this.lookup(id, actor);
     if (op.kind !== 'read') throw new StaffOperationError(400, 'Operation is not a read');
     return op.read(actor, await this.authorizedInput(op, actor, raw));
+  }
+
+  async runWorkspace(id: string, actor: StaffOperationActor, raw: unknown, tx: StaffOperationTransaction) {
+    if (!tx) throw new Error('Workspace operation requires a transaction');
+    const op = await this.lookup(id, actor, tx);
+    if (op.kind !== 'workspace') throw new StaffOperationError(400, 'Operation does not write working state');
+    return op.execute(actor, await this.authorizedInput(op, actor, raw, tx), tx);
   }
 
   async readForDispatch(id:string, actor:StaffOperationActor, raw:unknown) {

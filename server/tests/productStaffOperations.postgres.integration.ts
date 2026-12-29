@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import path from 'node:path';
 import {assistantContextEnvelopeSchema} from '@shared/assistantContracts';
-import {productIntakeBriefSchema} from '@shared/productIntakeWizardSchemas';
 import {aiMessageAttachments,fileRecords,storagePlacements,storageProviderConfigs} from '@shared/schema';
 import {DrizzleAssistantRepository} from '../storage/assistant.repo';
 import express from 'express';
@@ -567,27 +566,36 @@ test('storefront batch rejects a target swap even when summary counts match',asy
   expect((await db.select().from(products).where(eq(products.id,b.id)))[0].storefrontVisible).toBe(true);
 });
 
-test('pasted JSON is analyzed deterministically, then creates its wizard session only on GO',async()=>{
-  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+test('pasted JSON prepares and reuses a wizard session without GO or configured external analysis',async()=>{
+  const {organizationId,actor,registry,gateway}=await staffFixture();
   const args={request:{sourceType:'pasted_json',sourceJson:{Products:[{Name:'Rigid catalog sign',Category:'Signs'}]}}};
-  expect(await registry.preview('product_intake.start',actor,args)).toEqual(await registry.preview('product_intake.start',actor,args));
-  await expect(registry.preview('product_intake.start',actor,{sourceJson:{Products:[{organizationId:'foreign'}]}})).rejects.toThrow();
-  const staged=await dispatchNativeGoFixture(app,gateway,actor,'product_intake.start',args);
+  const context = {scope:{organizationId,userId:actor.userId},actor:{...actor,email:null,ipAddress:null,userAgent:null},
+    correlationId:randomUUID(),conversationId:randomUUID(),permissions:actor.permissions,goal:'Prepare this product from JSON',
+    context:assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Staff',capturedAt:new Date().toISOString(),unsavedChanges:false})};
+  const run = (arguments_:unknown, readOnly = false) => gateway.execute({toolName:'application.dispatch',
+    arguments:{operation:'product_intake.start',arguments:arguments_},context:{...context,readOnly}});
   const sessions=()=>db.select().from(productIntakeSessions).where(eq(productIntakeSessions.organizationId,organizationId));
+  expect(registry.mcpReadDisposition('product_intake.start')).not.toBe('available');
+  await expect(registry.preview('product_intake.start',actor,args)).rejects.toThrow('not protected');
+  expect(await run({...args,useConfiguredAnalysis:true})).toMatchObject({status:'permission_denied'});
+  expect(await run(args,true)).toMatchObject({status:'rejected'});
   expect(await sessions()).toEqual([]);
-  await staged.go().expect(200);
+  const [first, retry] = await Promise.all([run(args),run(args)]);
+  expect(first).toMatchObject({status:'succeeded',result:{data:{session:{sourceType:'json_paste'}}}});
+  expect(first.presentation).toBeUndefined();
+  expect(retry.result?.data).toEqual(first.result?.data);
   expect(await sessions()).toEqual([expect.objectContaining({sourceType:'json_paste',sourceJson:args.request.sourceJson})]);
 });
 
-test('ordinary capability discovery and GO can start a new intake after abandonment',async()=>{
+test('ordinary capability discovery can restart an abandoned intake without GO',async()=>{
   const {organizationId,app,actor,registry,gateway}=await staffFixture();
   const context = {scope:{organizationId,userId:actor.userId},actor:{...actor,email:null,ipAddress:null,userAgent:null},
     correlationId:randomUUID(),conversationId:randomUUID(),permissions:actor.permissions,goal:'Start another product intake',
     context:assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Staff',capturedAt:new Date().toISOString(),unsavedChanges:false})};
   const gatewayCall = (toolName:string, args:Record<string,unknown>) => gateway.execute({toolName,arguments:args,context});
-  const prepare = (description:string) => dispatchNativeGoFixture(app,gateway,actor,'product_intake.start',
-    {request:{sourceType:'text_description',description}});
-  await (await prepare('First synthetic product')).go().expect(200);
+  const prepare = (description:string) => gatewayCall('application.dispatch',{operation:'product_intake.start',
+    arguments:{request:{sourceType:'text_description',description}}});
+  expect(await prepare('Synthetic product')).toMatchObject({status:'succeeded'});
   const [first] = await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.organizationId,organizationId));
   await (await dispatchNativeGoFixture(app,gateway,actor,'product_intake.abandon',{sessionId:first.id})).go().expect(200);
   expect(await gatewayCall('application.discover',{query:'missing narrow product workflow'}))
@@ -595,14 +603,14 @@ test('ordinary capability discovery and GO can start a new intake after abandonm
   expect(await gatewayCall('application.discover',{query:'product_intake',offset:999}))
     .toMatchObject({result:{data:{operations:[],nextOffset:null}}});
   expect(await gatewayCall('application.discover',{query:'product_intake.start'}))
-    .toMatchObject({result:{data:{operations:[{name:'product_intake.start',kind:'preparation'}]}}});
+    .toMatchObject({result:{data:{operations:[{name:'product_intake.start',kind:'workspace'}]}}});
   expect(await gatewayCall('application.inspect',{operation:'product_intake.start'}))
     .toMatchObject({result:{data:{inputSchema:{properties:{request:{properties:{description:{type:'string'}}}}}}}});
   expect(await gatewayCall('application.dispatch',{operation:'product_intake.start',input:{}}))
     .toMatchObject({status:'rejected'});
   expect(await gatewayCall('application.dispatch',{operation:'product_intake.start',arguments:{request:{sourceType:'text_description'}}}))
     .toMatchObject({status:'rejected',validationIssuePaths:['request.description']});
-  await (await prepare('Second synthetic product')).go().expect(200);
+  expect(await prepare('Synthetic product')).toMatchObject({status:'succeeded'});
   const restarted = await registry.read('product_intake.list',actor,{});
   expect(restarted).toEqual(expect.arrayContaining([
     expect.objectContaining({id:first.id,status:'abandoned'}),
@@ -612,8 +620,7 @@ test('ordinary capability discovery and GO can start a new intake after abandonm
 
 test('bulk intake cleanup identifies children and leaves catalog products alone',async()=>{
   const {organizationId,app,actor,registry,gateway}=await staffFixture();
-  const start=await dispatchNativeGoFixture(app,gateway,actor,'product_intake.start',{request:{sourceType:'text_description',description:'Printed banner on vinyl'}});
-  await start.go().expect(200);
+  await db.transaction(tx=>registry.runWorkspace('product_intake.start',actor,{request:{sourceType:'text_description',description:'Printed banner on vinyl'}},tx));
   const [session]=await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.organizationId,organizationId));
   const input={filter:{mode:'selected',sessionIds:[session.id]}};
   const review=await registry.preview('product_intake.cleanup',actor,input);
@@ -639,15 +646,14 @@ test('editing a specific unpublished draft never publishes; a stale pricing chan
   expect((await db.select().from(products).where(eq(products.id,product.id)))[0].pbv2ActiveTreeVersionId).toBeNull();
 });
 
-test.each(['linked formula', 'formula template'])('SM100 intake with a %s creates and prices a draft after separate GO reviews', async (sourceKind) => {
+test.each(['linked formula', 'formula template'])('SM100 intake with a %s prepares on the original turn and uses one GO to create the product', async (sourceKind) => {
   let sessionId: string;
   let materialId: string;
   let productTypeId: string;
   let pricingFormulaId: string;
   let formulaTemplateId: string | undefined;
   let templateIds: string[];
-  const answerRequest = 'Save these corrections to the product intake.';
-  const draftRequest = 'Create the editable product draft from this intake.';
+  const draftRequest = 'Create the editable SM100 product draft using the supplied material, prices and options.';
   const call = (operation:string,args:Record<string,unknown>) => ({toolName:'application.dispatch',arguments:{operation,arguments:args}});
   const billedArea = 'billed_linear_feet * printable_width / 12';
   const name = 'SM100 Brushed Metallic Polyester Film';
@@ -675,8 +681,12 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s create
     },
   }});
   const decide = jest.fn<AssistantOperatorDecisionProvider["decide"]>(async (input) => {
-    if (input.goal === answerRequest) return {kind:'call_tools',calls:[answer()]};
     expect(input.goal).toBe(draftRequest);
+    if (input.step === 1) return {kind:'call_tools',calls:[answer()]};
+    expect(input.observations).toEqual(expect.arrayContaining([expect.objectContaining({
+      toolName:'product_intake.answer', status:'succeeded',
+      result:{status:'succeeded',data:expect.objectContaining({readiness:expect.objectContaining({canCreateDraft:true})})},
+    })]));
     return {kind:'call_tools',calls:[call('product_intake.create_draft',{sessionId})]};
   });
   const {organizationId,userId,app,actor,registry,assistant} = await staffFixture({decide});
@@ -731,30 +741,23 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s create
   };
   if (usingTemplate) {
     const input = (answer().arguments.arguments as { sessionId: string; form: { corrections: { formulaTemplate?: { id: string; variables: typeof variables } } } });
-    await expect(registry.preview('product_intake.answer',actor,{...input,form:{corrections:{...input.form.corrections,
-      formulaTemplate:{id:randomUUID(),variables}}}})).rejects.toThrow('Select an active formula template');
-    await expect(registry.preview('product_intake.answer',actor,input)).resolves.toMatchObject({preview:{summary:'Update product intake configuration'}});
+    await expect(db.transaction(tx=>registry.runWorkspace('product_intake.answer',actor,{...input,form:{corrections:{...input.form.corrections,
+      formulaTemplate:{id:randomUUID(),variables}}}},tx))).rejects.toThrow('Select an active formula template');
   }
-  const first = await send(answerRequest);
-  const confirmAnswers = await reviewTurn(first.turnId);
   expect(await createDbProductIntakeSessionStore().getSessionDetail(organizationId,sessionId))
     .toMatchObject({readiness:{canCreateDraft:false}});
-  const callsBeforeAnswers = decide.mock.calls.length;
-  await confirmAnswers().expect(200);
-  expect(decide).toHaveBeenCalledTimes(callsBeforeAnswers);
+  await expect(registry.preview('product_intake.create_draft',actor,args)).rejects.toThrow();
+  const next = await send(draftRequest);
+  expect(decide).toHaveBeenCalledTimes(2);
   expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
   const reopened = await createDbProductIntakeSessionStore().getSessionDetail(organizationId, sessionId);
   expect(reopened).toMatchObject({readiness:{canCreateDraft:true,unansweredRequiredCount:0},brief:{
     productIdentity:{likelyProductName:{value:name},category:{value:'Roll'}},
     corrections:{primaryMaterialId:materialId,perSqftCents:500},
   }});
-  const regenerated = await createDbProductIntakeSessionStore().replaceBrief({organizationId,sessionId,userId,
-    sourceText:'Later derived analysis',brief:productIntakeBriefSchema.parse(session.aiBriefJson)});
-  expect(regenerated).toMatchObject({readiness:{canCreateDraft:true},brief:{productIdentity:{category:{value:'Roll'},likelyProductName:{value:name}}}});
   const [preservedSource] = await db.select({sourceText:productIntakeSessions.sourceText}).from(productIntakeSessions).where(eq(productIntakeSessions.id,sessionId));
   expect(preservedSource.sourceText).toBe(source);
   if (usingTemplate) await registry.preview('product_intake.create_draft',actor,args);
-  const next = await send(draftRequest);
   const confirmDraft = await reviewTurn(next.turnId);
   expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
   const other = await staffFixture();
@@ -802,7 +805,7 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s create
   expect((await db.select().from(materials).where(eq(materials.id,materialId)))[0].costPerRoll).toBe('344.0000');
   expect(await registry.read('product_intake.draft_review',actor,args)).toMatchObject({product:{id:rows[0].id},pbv2Tree:{id:versions[0].id,status:'DRAFT'}});
   const loaded = (await repo.getConversation({...scope,conversationId}))!;
-  expect(loaded.messages.filter(m => m.role === 'user').map(m => m.content)).toEqual([answerRequest,draftRequest]);
+  expect(loaded.messages.filter(m => m.role === 'user').map(m => m.content)).toEqual([draftRequest]);
 });
 
 test('tested unpublished drafts share the production calculator, bind all cells, and leave the live product unchanged until publication',async()=>{

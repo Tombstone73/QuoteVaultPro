@@ -10,7 +10,7 @@ import { assertArtworkHeaderNotExecutable } from '../services/artworkUploadValid
 import { storageApplicationService } from '../services/storage/StorageApplicationService';
 import { lockWorkflowLines } from '../services/workflowMutationLock';
 import { afterOperationalCommit } from '../services/operationalDependencyEvents';
-import { defineStaffProtected, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from './index';
+import { defineStaffProtected, defineStaffWorkspace, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from './index';
 
 const id = z.string().regex(/^[\w-]{1,200}$/);
 const sourceId = z.string().uuid();
@@ -35,15 +35,20 @@ function validateOriginal(bytes: Buffer, filename: string, mimeType: string) {
 }
 type StageSource = {fileRecordId:string; digest:string; filename:string; sizeBytes:number; attachmentId?:string; conversationId?:string};
 
-async function currentSlot(actor: StaffOperationActor,lineId:string,tx?:StaffOperationTransaction) {
-  if(tx) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${slot(actor,lineId)}))`);
-  const [row]=await (tx??db).select({id:auditLogs.id}).from(auditLogs).where(and(eq(auditLogs.organizationId,actor.organizationId),eq(auditLogs.userId,actor.userId),eq(auditLogs.entityId,lineId),eq(auditLogs.entityType,stageType),sql`${auditLogs.newValues}->>'current' = 'true'`)).limit(1);
-  return row?.id??null;
+async function currentSlot(actor: StaffOperationActor,lineId:string,tx:StaffOperationTransaction) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${slot(actor,lineId)}))`);
+  const [row]=await tx.select({id:auditLogs.id,data:auditLogs.newValues}).from(auditLogs).where(and(eq(auditLogs.organizationId,actor.organizationId),eq(auditLogs.userId,actor.userId),eq(auditLogs.entityId,lineId),eq(auditLogs.entityType,stageType),sql`${auditLogs.newValues}->>'current' = 'true'`)).limit(1);
+  return row;
 }
 async function persistPrepressStage(tx:StaffOperationTransaction,actor:StaffOperationActor,lineId:string,source:StageSource) {
   await line(actor.organizationId,lineId,tx);
   const previous=await currentSlot(actor,lineId,tx);
-  if(previous)await tx.update(auditLogs).set({newValues:sql`${auditLogs.newValues} || '{"current":false}'::jsonb`}).where(eq(auditLogs.id,previous));
+  const staged = previous?.data as (Partial<StageSource> & {expiresAt?:string}) | undefined;
+  if (previous && staged?.expiresAt && Date.parse(staged.expiresAt) > Date.now() &&
+      (Object.keys(source) as (keyof StageSource)[]).every(key => staged[key] === source[key])) {
+    return {sourceId:previous.id,filename:source.filename,sizeBytes:source.sizeBytes};
+  }
+  if(previous)await tx.update(auditLogs).set({newValues:sql`${auditLogs.newValues} || '{"current":false}'::jsonb`}).where(eq(auditLogs.id,previous.id));
   const [receipt]=await tx.insert(auditLogs).values({organizationId:actor.organizationId,userId:actor.userId,entityType:stageType,entityId:lineId,actionType:'CREATE',description:'Staged a prepress original',newValues:{...source,current:true,expiresAt:new Date(Date.now()+3600_000).toISOString()}}).returning({sourceId:auditLogs.id});
   return {sourceId:receipt.sourceId,filename:source.filename,sizeBytes:source.sizeBytes};
 }
@@ -56,27 +61,21 @@ export async function stagePrepressOriginal(actor: StaffOperationActor, lineId: 
   return stored.linkedRecord;
 }
 
-async function selectedOriginal(actor:StaffOperationActor,attachmentId:string,tx?:StaffOperationTransaction) {
+async function selectedOriginal(actor:StaffOperationActor,attachmentId:string,tx?:StaffOperationTransaction,allowPendingSelection=false) {
   if(!actor.sourceContext?.activeAttachmentIds.includes(attachmentId)) throw unavailable();
-  const raw=await readCurrentDocumentOriginal(actor,attachmentId,tx).catch(()=>{throw unavailable();});
+  const raw=await readCurrentDocumentOriginal(actor,attachmentId,tx,{allowPendingSelection}).catch(()=>{throw unavailable();});
   if(!('fileRecordId' in raw)||typeof raw.fileRecordId!=='string') throw unavailable();
   const digest=validateOriginal(raw.bytes,raw.fileName,raw.mimeType);
   if(digest!==raw.sha256) throw unavailable();
   return {fileRecordId:raw.fileRecordId,filename:raw.fileName,sizeBytes:raw.bytes.length,digest,attachmentId,conversationId:actor.sourceContext.conversationId};
 }
-const reviewedStage = new WeakMap<StaffOperationTransaction,{key:string;source:StageSource}>();
-const reviewKey=(actor:StaffOperationActor,lineId:string,attachmentId:string)=>JSON.stringify([actor.organizationId,actor.userId,lineId,actor.sourceContext?.conversationId,attachmentId]);
-export const stageOriginalOperation=defineStaffProtected({id:'prepress.stageOriginal',version:'1',description:'Stage the exact selected conversation original for a prepress line without attaching it or replacing production artwork.',
+export const stageOriginalOperation=defineStaffWorkspace({id:'prepress.stageOriginal',description:'Stage the exact selected conversation original for a prepress line without attaching it or replacing production artwork.',
   transports:[{method:'POST',path:'/api/prepress/line-item/:lineItemId/staged-original'}],input:z.object({lineItemId:id,attachmentId:sourceId}).strict(),available:()=>true,authorize:()=>{},
-  effects:['Rotate the staff member\'s staged original for the line and issue a one-hour handle.'],
-  async authorizeReceipt(actor,input,tx){await line(actor.organizationId,input.lineItemId,tx);},
-  async preview(actor,input,tx){const target=await line(actor.organizationId,input.lineItemId,tx);const source=await selectedOriginal(actor,input.attachmentId,tx);const previous=await currentSlot(actor,input.lineItemId,tx);
-    if(tx) reviewedStage.set(tx,{key:reviewKey(actor,input.lineItemId,input.attachmentId),source});
-    const details={lineItemId:target.lineItemId,orderId:target.orderId,filename:source.filename,sizeBytes:source.sizeBytes,attachmentId:input.attachmentId,replacesPriorStage:previous!==null};
-    return {details,summary:`Stage ${source.filename} for line ${input.lineItemId}`,revision:createHash('sha256').update(JSON.stringify([details,source,previous])).digest('hex')};},
-  async execute(actor,input,tx){const checked=reviewedStage.get(tx);reviewedStage.delete(tx);
-    if(!checked||checked.key!==reviewKey(actor,input.lineItemId,input.attachmentId)||!actor.sourceContext?.activeAttachmentIds.includes(input.attachmentId))throw unavailable();
-    return persistPrepressStage(tx,actor,input.lineItemId,checked.source);}
+  async execute(actor,input,tx) {
+    await line(actor.organizationId,input.lineItemId,tx);
+    const source=await selectedOriginal(actor,input.attachmentId,tx,true);
+    return persistPrepressStage(tx,actor,input.lineItemId,source);
+  },
 });
 
 async function original(actor: StaffOperationActor, sourceId: string, lineId: string, tx?: StaffOperationTransaction) {

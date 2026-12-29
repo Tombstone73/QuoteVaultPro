@@ -1,6 +1,6 @@
 # Product Intake configuration and validation
 
-The staff wizard and Assistant operate on the same tenant-scoped intake session. The session stores the original source and fingerprint, inferred brief, confirmed configuration, questions, attributed answers, revision, and readiness. The browser writes through the native staff route. In chat, `application.inspect` describes `product_intake.start` and `product_intake.answer`. The Assistant can also read `products.list_catalog`, `catalog.product_types`, `materials.list`, and `pricing.list_formulas` before preparing a change. Each Assistant write uses its own GO review.
+The staff wizard and Assistant use the same tenant-scoped intake session. It stores the original source and fingerprint, inferred brief, confirmed configuration, questions, attributed answers, revision, and readiness. The Assistant can save or correct intake data through `product_intake.start` and `product_intake.answer` without GO. These operations only write intake workspace records. In chat, start uses local analysis. The browser wizard still supports explicitly requested configured analysis. Catalog product creation, publishing, and activation remain separately protected.
 
 `products.category` is text, as in the Product Editor. `products.productTypeId` is a tenant Product Type reference and carries the native production routing defaults. A label such as Roll does not automatically select a Product Type. Staff can correct the name and category directly in the wizard, or use the Product Editor after draft creation.
 

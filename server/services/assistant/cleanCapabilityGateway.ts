@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { AssistantToolExecutionAudit } from './orchestration';
 import type { AssistantOperatorToolExecutor, AssistantOperatorTrustedContext } from './operatorRuntime';
 import { readInputJsonSchema } from './readToolDescriptor';
-import { StaffInputValidationError, StaffOperationError, StaffOperationUnavailable, type StaffOperationActor, type StaffOperationRegistry } from '../../operations';
+import { staffDispatchKind, StaffInputValidationError, StaffOperationError, StaffOperationUnavailable, type StaffDispatchKind, type StaffOperationActor, type StaffOperationRegistry } from '../../operations';
 import { makeNativeOperationCard } from './execution/nativeOperationReview';
 import { releasedObservation } from './operatorAnalysisWorkspace';
 import { documentImages, type WithDocumentImages } from '../ai/documentImages';
@@ -22,18 +22,18 @@ const dispatch = inspect.extend({ arguments: z.record(z.unknown()) });
 const doors = [
   { name: 'application.discover', description: 'Search authorized operations with compact inputs. Use a targeted query and nextOffset for more. Inspect one operation for its full schema and choices, or set includeSchemas when comparing several exact contracts.', inputSchema: readInputJsonSchema(discover) },
   { name: 'application.inspect', description: 'Inspect one operation by exact name for business inputs, choices and review requirements. Inspection does not run it.', inputSchema: readInputJsonSchema(inspect) },
-  { name: 'application.dispatch', description: 'Call an authorized read or prepare a review by exact operation name, with business arguments matching its inspected schema. Cannot execute GO.', inputSchema: readInputJsonSchema(dispatch) },
+  { name: 'application.dispatch', description: 'Run an authorized read or isolated workspace operation, or prepare a review for a protected business action. Use the exact operation and its business input schema. Cannot execute GO.', inputSchema: readInputJsonSchema(dispatch) },
 ];
 
 type AuthorizedOperations = {
   discovered: Awaited<ReturnType<StaffOperationRegistry['discover']>>;
-  entries: { name: string; kind: 'preparation' | 'read'; description: string }[];
+  entries: { name: string; kind: StaffDispatchKind; description: string }[];
 };
 
 /** Shared by the capability report and every discovery page, against the same app instance. */
 export async function listAuthorizedStaffOperations(actor: StaffOperationActor, staff?: StaffOperationRegistry, query = ''): Promise<AuthorizedOperations> {
   const discovered = actor.permissions.includes('assistant.internal_staff') && staff ? await staff.discover(actor, undefined, query) : [];
-  return { discovered, entries: discovered.map(op => ({ name: op.id, kind: op.kind === 'protected' ? 'preparation' : 'read', description: op.description })) };
+  return { discovered, entries: discovered.map(op => ({ name: op.id, kind: staffDispatchKind(op.kind), description: op.description })) };
 }
 
 function staffActor(context: AssistantOperatorTrustedContext): StaffOperationActor {
@@ -93,26 +93,33 @@ export function createCleanCapabilityGateway(options: {
         const { query = '', offset = 0, limit = 20, includeSchemas = false } = parsed.data;
         const { page, total } = await staff?.discoverPage(actor, { query, offset, limit, compact: !includeSchemas }) ?? { page: [], total: 0 };
         const operations = page.map(op => ({
-          name: op.id, kind: op.kind === 'read' ? 'read' : 'preparation', description: op.description,
+          name: op.id, kind: staffDispatchKind(op.kind), description: op.description,
           ...('inputSchema' in op ? { inputSchema: op.inputSchema, ...guidance(op.id) } : { input: op.input }),
         }));
         return success({ operations, total, nextOffset: offset + limit < total ? offset + limit : null });
       }
       if (toolName !== 'application.inspect' && toolName !== 'application.dispatch') return rejected;
-      if (staff && typeof args.operation === 'string' && staff.kindOf(args.operation)) {
+      const kind = staff && typeof args.operation === 'string' ? staff.kindOf(args.operation) : undefined;
+      if (staff && typeof args.operation === 'string' && kind) {
         const id = args.operation;
-        let stage: "inspect" | "read" | "preview" | "review_card" = toolName === "application.inspect" ? "inspect" : "read";
+        let stage: "inspect" | "read" | "workspace" | "preview" | "review_card" = toolName === "application.inspect" ? "inspect" : "read";
         try {
           if (toolName === 'application.inspect') {
             if (!inspect.safeParse(args).success) return rejected;
              const spec = await staff.inspect(id, actor);
-              return success({...spec, name: id, kind: spec.kind === 'protected' ? 'preparation' : 'read', confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required',
+              return success({...spec, name: id, kind: staffDispatchKind(spec.kind), confirmation: spec.kind === 'protected' ? 'GO after review' : 'not_required',
                 ...guidance(id)});
           }
           const parsed = dispatch.safeParse(args);
           if (!parsed.success) return rejected;
-          if (context.readOnly && staff.kindOf(id) !== 'read') return {toolName:id,status:'rejected',warning:'This turn is limited to reading the selected attachment.'};
-          if (staff.kindOf(id) === 'read') {
+          if (context.readOnly && kind !== 'read') return {toolName:id,status:'rejected',warning:'This turn is limited to reading the selected attachment.'};
+          if (kind === 'workspace') {
+            stage = 'workspace';
+            const { db } = await import('../../db');
+            const data = await db.transaction(tx => staff.runWorkspace(id, actor, parsed.data.arguments, tx));
+            return { toolName: id, status: 'succeeded', result: { status: 'succeeded', data } };
+          }
+          if (kind === 'read') {
              const {data,record,links} = await staff.readForDispatch(id,actor,parsed.data.arguments);
              if (record !== undefined) {
                if (record === null) return { toolName: id, status: 'not_found', result: { status: 'not_found', data: null } };

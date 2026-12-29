@@ -328,8 +328,30 @@ describe("Quote customer snapshot contracts", () => {
       expect(confirmed.plan.preview).toMatchObject({title:op,summary:review.snapshot.preview.summary,nativeReview:{operation:op,input:review.snapshot.input,details:review.snapshot.preview.details},sideEffects:review.snapshot.effects,affectedRecords:[]});
       return async()=>{try{return await runNativeReview(ops,actor,conversationId,turn.turnId,review,context,{planId:confirmed.plan.id,expectedVersion:confirmed.plan.version,token:confirmed.token});}catch(error){throw Error(`${op}: ${String(error)}`);}};
     }
-    return {f,customer,ops,actor,prepare,pass};
+    return {f,customer,ops,actor,prepare,pass,gw};
   }
+
+  test('temporary Quote line preparation matches native pricing and replays without GO',async()=>{
+    const {f,actor,gw}=await lifecycleFixture();
+    const temporary={productId:f.product.id,quantity:1,width:1,height:1,description:'Temp comparison'};
+    const ownTemporary=and(eq(quoteLineItems.createdByUserId,actor.userId),eq(quoteLineItems.isTemporary,true));
+    try {
+      const tmpHttp=await request(f.app).post('/api/line-items/temp').set('Idempotency-Key',`${Date.now()}:${randomUUID()}`).send(temporary).expect(200);
+      const workspaceContext:AssistantOperatorTrustedContext={scope:actor,actor:{...actor,email:null},
+        conversationId:randomUUID(),correlationId:randomUUID(),permissions:actor.permissions,goal:'Prepare the artwork line',
+        context:assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/quotes',pageTitle:'Quotes',capturedAt:new Date().toISOString(),unsavedChanges:false})};
+      const temp=()=>gw.execute({toolName:'application.dispatch',arguments:{operation:'quotes.temporary_line',arguments:temporary},context:workspaceContext});
+      const [line,retry]=await Promise.all([temp(),temp()]);
+      expect(line).toMatchObject({status:'succeeded',result:{data:{quoteId:null,isTemporary:true}}});
+      expect(line.presentation).toBeUndefined();
+      expect(retry.result?.data).toEqual(line.result?.data);
+      const rows=await db.select().from(quoteLineItems).where(ownTemporary);
+      expect(rows).toHaveLength(2);
+      expect(rows.map(row=>Number(row.linePrice))).toEqual([Number(tmpHttp.body.data.linePrice),Number(tmpHttp.body.data.linePrice)]);
+    } finally {
+      await db.delete(quoteLineItems).where(ownTemporary);
+    }
+  });
 
   test('remaining quote lifecycle: native HTTP and persisted GO bind revision, list flags, copy state and rollback',async()=>{
     const {f,customer,ops,actor,prepare}=await lifecycleFixture();
@@ -353,12 +375,6 @@ describe("Quote customer snapshot contracts", () => {
     const put=await prepare('quotes.set_list_note',{quoteId:chat.id,listLabel:'Parity'});await put();
     const note=await request(f.app).put(`/api/quotes/${native.id}/list-note`).send({listLabel:'Parity'}).expect(200);
     expect(await ops.read('quotes.list_note',actor,{quoteId:chat.id})).toEqual({listLabel:note.body.listLabel});
-    const temporary={productId:f.product.id,quantity:1,width:1,height:1,description:'Temp comparison'};
-    const tmp=await prepare('quotes.temporary_line',temporary);
-    const tmpHttp=await request(f.app).post('/api/line-items/temp').set('Idempotency-Key',`${Date.now()}:${randomUUID()}`).send(temporary).expect(200);
-    await tmp();await tmp();const temporaryRows=await db.select().from(quoteLineItems).where(and(eq(quoteLineItems.createdByUserId,actor.userId),eq(quoteLineItems.isTemporary,true)));
-    expect(temporaryRows).toHaveLength(2);expect(temporaryRows.map(l=>Number(l.linePrice))).toEqual([Number(tmpHttp.body.data.linePrice),Number(tmpHttp.body.data.linePrice)]);
-    await db.delete(quoteLineItems).where(and(eq(quoteLineItems.createdByUserId,actor.userId),eq(quoteLineItems.isTemporary,true)));
     const copies=async()=>db.select().from(quotes).where(and(eq(quotes.organizationId,actor.organizationId),eq(quotes.customerId,customer.id)));
     for(const action of ['duplicate','revise']){
       if(action==='revise'){

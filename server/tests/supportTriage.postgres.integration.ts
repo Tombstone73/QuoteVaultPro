@@ -56,7 +56,18 @@ test('multipart and selected original enter the same stage; native and GO create
     for(const operation of ['bugReports.stageScreenshot','bugReports.create']){
       const conversationId=(await repo.createConversation(scope)).id,sourceId=randomUUID(),correlationId=randomUUID();await db.insert(aiMessageAttachments).values({id:sourceId,orgId:org,conversationId,uploadedByUserId:user,fileRecordId:fileId,originalFilename:filename,mimeType,sizeBytes:png.length});
       const args=operation==='bugReports.create'?{...base,sourceIds:[sourceId]}:{sourceId};const context=assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Staff',capturedAt:new Date().toISOString(),unsavedChanges:false});
-      const review=await gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope,actor:staff,context,correlationId,conversationId,activeAttachmentIds:[sourceId],permissions:staff.permissions,goal:operation}});expect(review.status).toBe('succeeded');
+      const dispatch=()=>gateway.execute({toolName:'application.dispatch',arguments:{operation,arguments:args},context:{scope,actor:staff,context,correlationId,conversationId,activeAttachmentIds:[sourceId],permissions:staff.permissions,goal:operation}});
+      if(operation==='bugReports.stageScreenshot'){
+        await writeFile(path.join(root,filename),Buffer.concat([png.subarray(0,-1),Buffer.from([2])]));
+        expect((await dispatch()).status).not.toBe('succeeded');
+        await writeFile(path.join(root,filename),png);
+        const staged=await dispatch();
+        expect(staged).toMatchObject({status:'succeeded',result:{data:{filename}}});
+        expect(staged.presentation).toBeUndefined();
+        expect((await dispatch()).result?.data).toEqual(staged.result?.data);
+        continue;
+      }
+      const review=await dispatch();expect(review.status).toBe('succeeded');
       const turn=await repo.createFoundationTurn({...scope,actor:staff,conversationId,context,correlationId,message:operation,response:'Prepared',attachmentIds:[sourceId],structuredCards:review.presentation!.cards});
       const prepared=await request(app).post(`/api/assistant/conversations/${conversationId}/plans`).send({turnId:turn!.turnId,context}).expect(201);const {plan,confirmationToken}=prepared.body.data;
       const go=()=>request(app).post(`/api/assistant/plans/${plan.id}/confirmations`).send({expectedPlanVersion:plan.planVersion,confirmationToken,context});

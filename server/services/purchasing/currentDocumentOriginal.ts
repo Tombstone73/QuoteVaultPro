@@ -7,8 +7,9 @@ import { readArtworkFileForOrganization } from '../artwork/ArtworkFileAccessServ
 import { readProcurementOriginal } from './vendorDocumentStage';
 
 type SourceContext={conversationId:string;activeAttachmentIds:readonly string[]};
+type SelectionOptions={allowPendingSelection?:boolean};
 const stale=()=>new StaffOperationError(409,'The selected original is no longer current or available.');
-export async function currentDocumentMetadata(actor:StaffOperationActor & {sourceContext?:SourceContext},id:string,tx?:StaffOperationTransaction) {
+export async function currentDocumentMetadata(actor:StaffOperationActor & {sourceContext?:SourceContext},id:string,tx?:StaffOperationTransaction,options:SelectionOptions={}) {
   const ctx=actor.sourceContext;
   // A turn with an explicit selected document cannot substitute a different staged original.
    if(!ctx?.activeAttachmentIds.length) throw stale();
@@ -24,15 +25,15 @@ export async function currentDocumentMetadata(actor:StaffOperationActor & {sourc
   if(!row||row.file.mimeType!==row.attachment.mimeType||row.file.sizeBytes!==row.attachment.sizeBytes||row.file.originalFilename!==row.attachment.originalFilename||row.file.sizeBytes>10485760) throw stale();
   // On a new turn the attachment is still pending; on GO it must already be bound
   // to the latest upload-bearing user message. Removal must not uncover an older file.
-  if(tx || row.attachment.messageId){
+  if((tx && !options.allowPendingSelection) || row.attachment.messageId){
     const [latest]=await q.select({id:aiMessages.id}).from(uploads).innerJoin(aiMessages,eq(aiMessages.id,uploads.messageId)).where(and(where,eq(aiMessages.orgId,actor.organizationId),eq(aiMessages.conversationId,ctx.conversationId),eq(aiMessages.role,'user'))).orderBy(desc(aiMessages.sequence)).limit(1);
     if(!latest || row.attachment.messageId!==latest.id) throw stale();
   }
    return row;
 }
-export async function readCurrentDocumentOriginal(actor:StaffOperationActor & {sourceContext?:SourceContext},id:string,tx?:StaffOperationTransaction) {
+export async function readCurrentDocumentOriginal(actor:StaffOperationActor & {sourceContext?:SourceContext},id:string,tx?:StaffOperationTransaction,options?:SelectionOptions) {
    if(!actor.sourceContext?.activeAttachmentIds.length) return readProcurementOriginal(actor,id,tx);
-   const row=await currentDocumentMetadata(actor,id,tx);
+   const row=await currentDocumentMetadata(actor,id,tx,options);
    const raw=await readArtworkFileForOrganization({organizationId:actor.organizationId,fileRecordId:row.file.id,variant:'original'});
   if(!raw || raw.mimeType!==row.file.mimeType || raw.filename!==row.file.originalFilename || raw.buffer.length!==row.file.sizeBytes) throw stale();
   const sha256=createHash('sha256').update(raw.buffer).digest('hex');
