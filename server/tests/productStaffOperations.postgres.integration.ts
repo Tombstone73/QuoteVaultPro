@@ -9,7 +9,7 @@ import express from 'express';
 import { eq,sql } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import request from 'supertest';
-import { organizations, organizationAiSettings, orderLineItems, orders, pbv2OptionGroupTemplates, pbv2TreeVersions, pricingFormulas, formulaTemplates, productIntakeQuestions, productIntakeSessions, products, productTypes, productVariants, mediaAssets, materials, customers, quoteLineItems, quotes, users, userOrganizations } from '@shared/schema';
+import { organizations, organizationAiSettings, orderLineItems, orders, pbv2OptionGroupTemplates, pbv2TreeVersions, pricingFormulas, formulaTemplates, productIntakeAnswers, productIntakeQuestions, productIntakeSessions, products, productTypes, productVariants, mediaAssets, materials, customers, quoteLineItems, quotes, users, userOrganizations } from '@shared/schema';
 import { presentNativeReview } from '@shared/nativeReviewPresentation';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
@@ -20,7 +20,8 @@ import { registerCatalogMigrationLabRoutes } from '../routes/catalogMigrationLab
 import { registerAssistantExecutionRoutes } from '../routes/assistantExecution.routes';
 import { createCleanCapabilityGateway } from '../services/assistant/cleanCapabilityGateway';
 import { AssistantService } from '../services/assistant/assistantService';
-import { createDbProductIntakeSessionStore } from '../services/productIntakeWizard/productIntakeSessionService';
+import { buildCorrectedStateContract, createDbProductIntakeSessionStore } from '../services/productIntakeWizard/productIntakeSessionService';
+import type { ProductIntakeBrief } from '@shared/productIntakeWizardSchemas';
 import type { AssistantOperatorDecisionProvider } from '../services/assistant/operatorRuntime';
 import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
 import { originalFormula, originalVinylConfiguration, vinylChange, allMatrixChecks } from './helpers/productPricingCandidateFixture';
@@ -736,6 +737,56 @@ test('pasted JSON prepares and reuses a wizard session without GO or configured 
   expect(await sessions()).toEqual([expect.objectContaining({sourceType:'json_paste',sourceJson:args.request.sourceJson})]);
 });
 
+test('New Chat starts a local intake, asks for its missing category and only requests GO for the ready product', async () => {
+  let sessionId: string;
+  const name = 'Synthetic document retrieval';
+  const requestText = `Create ${name}, a quantity-only service at $12 per piece with no production job.`;
+  const question = 'What category should I use for this product?';
+  const call = (operation: string, args: Record<string, unknown>) => ({
+    kind:'call_tools' as const,calls:[{toolName:'application.dispatch',arguments:{operation,arguments:args}}],
+  });
+  const decide = jest.fn<AssistantOperatorDecisionProvider['decide']>(async ({step,goal,observations}) => {
+    if (goal === requestText) {
+      if (step === 1) return call('product_intake.start',{request:{sourceType:'text_description',description:requestText}});
+      const result = observations.find(({toolName}) => toolName === 'product_intake.start')?.result?.data as any;
+      expect(result).toMatchObject({session:{id:expect.any(String)},readiness:{canCreateDraft:false}});
+      expect(result.readiness.penalties).toContainEqual(expect.objectContaining({label:'Product category is required before creating a draft.'}));
+      sessionId = result.session.id;
+      return {kind:'ask_user',question,missingInformation:['Product category']};
+    }
+    if (step === 1) return call('product_intake.answer',{sessionId,form:{corrections:{name,category:'Services',
+      sizeBehavior:'none',quantityBehavior:'per_piece',pricingModel:'flat',perPieceCents:1200,workflowIntent:'service_fee',
+      requiresProductionJob:false,requiresProofApproval:false,primaryMaterialId:null}}});
+    expect(observations.find(({toolName}) => toolName === 'product_intake.answer')?.result?.data)
+      .toMatchObject({readiness:{canCreateDraft:true,unansweredRequiredQuestions:[]}});
+    return call('product_intake.create_draft',{sessionId});
+  });
+  const {organizationId,userId,actor,app,assistant,registry} = await staffFixture({decide});
+  const scope = {organizationId,userId};
+  const {id:conversationId} = await new DrizzleAssistantRepository().createConversation(scope);
+  const operator = {...actor,email:null,ipAddress:null,userAgent:null};
+  const context = assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Staff',capturedAt:new Date().toISOString(),unsavedChanges:false});
+  const send = (message: string) => assistant!.createTurn(scope,conversationId,operator,{message,attachmentIds:[],context});
+  const catalog = () => db.select().from(products).where(eq(products.organizationId,organizationId));
+  const first = await send(requestText);
+  expect(first.assistantMessage.content).toContain(question);
+  expect(first.assistantMessage.structuredCards ?? []).not.toEqual(expect.arrayContaining([expect.objectContaining({kind:'action_proposal'})]));
+  expect(await catalog()).toHaveLength(0);
+  expect(await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.organizationId,organizationId)))
+    .toEqual([expect.objectContaining({status:'needs_answers',createdProductId:null})]);
+  await expect(registry.preview('product_intake.create_draft',actor,{sessionId:sessionId!})).rejects.toThrow();
+
+  const next = await send('Use Services as the category.');
+  const {plan,confirmationToken} = (await request(app).post(`/api/assistant/conversations/${conversationId}/plans`)
+    .send({turnId:next.turnId,context}).expect(201)).body.data;
+  expect(await catalog()).toHaveLength(0);
+  await request(app).post(`/api/assistant/plans/${plan.id}/confirmations`)
+    .send({expectedPlanVersion:plan.planVersion,confirmationToken,context}).expect(200);
+  expect(await catalog()).toEqual([expect.objectContaining({name,category:'Services',isActive:false})]);
+  expect(await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.organizationId,organizationId)))
+    .toEqual([expect.objectContaining({status:'DRAFT'})]);
+});
+
 test('ordinary capability discovery can restart an abandoned intake without GO',async()=>{
   const {organizationId,app,actor,registry,gateway}=await staffFixture();
   const context = {scope:{organizationId,userId:actor.userId},actor:{...actor,email:null,ipAddress:null,userAgent:null},
@@ -815,8 +866,9 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s prepar
       sizeBehavior:'custom_size',quantityBehavior:'per_piece',pricingModel:'formula',
       ...(usingTemplate ? {formulaTemplate:{id:formulaTemplateId,variables}} : {pricingFormulaId}),perSqftCents:500,
       requiresProductionJob:true,requiresProofApproval:true,requiresDesign:false,
+      removedOptionKeys:['laminate','contour-cut'],
       optionGroups:[
-        {label:'Print Layer',normalizedGroup:'print_layer',required:true,selectionMode:'single',choices:[
+        {label:'Print Layers',normalizedGroup:'print_layer',required:true,selectionMode:'single',defaultChoice:'single',choices:[
           {label:'Single Layer',value:'single',pricing:usingTemplate ? {mode:'none'} : {mode:'set_per_sqft',amount:5}},
           {label:'Double Layer',value:'double',...(usingTemplate ? {pricingImpact:[{mode:'addFormula',formula:'billed_linear_feet * 5'}]} : {pricing:{mode:'set_per_sqft',amount:6.25}})},
         ]},
@@ -865,17 +917,30 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s prepar
   templateIds = templates.map(({id})=>id);
   const fact = (value:string) => ({value,confidence:95,evidence:[]});
   const source = 'A long description instead of a product name. Estimating cost $366 per roll. Ink cost $0.25 per square foot per layer. Selling price $5.00 per square foot. Width 12-48 inches. SKU Natura_SM100-250. Do not use quantity tiers.';
-  const [session] = await db.insert(productIntakeSessions).values({organizationId,sourceType:'text_description',status:'needs_answers',sourceText:source,createdByUserId:userId,updatedByUserId:userId,aiBriefJson:{
+  const optionsBase = {source:'product_specific' as const,required:true,selectionMode:'single' as const,confidence:100,sourcePaths:[],evidence:[],templateMatches:[]};
+  const oldBrief = {
     workflowState:'REVIEW_READY', source:'live_ai', fallbackReason:null, overallConfidence:95,
     productIdentity:{likelyProductName:fact('A long description instead of a product name'),category:{value:null,confidence:0,evidence:[]},productType:fact('Unknown')},
     materialAnalysis:{detectedMaterialReferences:[],likelyMaterialMatches:[],confidence:90,evidence:[]},
     sizeBehavior:{behavior:'custom_dimensions',confidence:90,evidence:[]}, quantityBehavior:{behavior:'quantity_based',confidence:90,evidence:[]},pricingAnalysis:{behavior:'area_based',confidence:90,evidence:[]},
-    requiredOptions:[],optionalOptions:[],
+    requiredOptions:[
+      {...optionsBase, label:'Print Layers', normalizedGroup:'print_layer', defaultChoice:'single', sampleValues:['Single Layer','Double Layer'],
+        choices:[{value:'single',label:'Single Layer'},{value:'double',label:'Double Layer'}]},
+      {...optionsBase, label:'Laminate', normalizedGroup:'laminate', sampleValues:[]},
+      {...optionsBase, label:'Contour Cut', normalizedGroup:'contour-cut', sampleValues:[]},
+    ],optionalOptions:[],
     templateMatches:[],redundantFields:[],sourceEvidence:[],draftWarnings:[],missingDecisions:[],
-  }}).returning();
+  } satisfies ProductIntakeBrief;
+  const [session] = await db.insert(productIntakeSessions).values({organizationId,sourceType:'text_description',status:'needs_answers',sourceText:source,
+    createdByUserId:userId,updatedByUserId:userId,aiBriefJson:oldBrief,confidenceJson:{correctedStateContract:buildCorrectedStateContract(oldBrief,null)}}).returning();
   sessionId = session.id;
   const args = {sessionId:session.id};
-  await db.insert(productIntakeQuestions).values({organizationId,sessionId,questionKey:'confirm-category',questionType:'text',label:'Product category',required:true});
+  const obsolete = ['custom-option-laminate-choices','custom-option-contour-cut-choices'];
+  const questions = await db.insert(productIntakeQuestions).values(['confirm-category',...obsolete,'custom-option-laminate-required']
+    .map((questionKey): typeof productIntakeQuestions.$inferInsert => ({organizationId,sessionId,questionKey,questionType:questionKey.endsWith('-required') ? 'boolean' : 'text',
+      label:questionKey,required:!questionKey.endsWith('-required')}))).returning();
+  await db.insert(productIntakeAnswers).values({organizationId,sessionId,questionId:questions[3].id,
+    questionKey:questions[3].questionKey,answerJson:true,answeredByUserId:userId});
   const repo = new DrizzleAssistantRepository();
   const scope = {organizationId,userId};
   const owner = {...actor,email:null,ipAddress:null,userAgent:null};
@@ -888,13 +953,18 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s prepar
     return (target = app) => request(target).post(`/api/assistant/plans/${prepared.plan.id}/confirmations`)
       .send({expectedPlanVersion:prepared.plan.planVersion,confirmationToken:prepared.confirmationToken,context});
   };
+  const other = await staffFixture();
+  await expect(db.transaction(tx=>other.registry.runWorkspace('product_intake.answer',other.actor,{
+    sessionId,form:{corrections:{removedOptionKeys:['laminate']}},
+  },tx))).rejects.toThrow('Product Intake session not found.');
   if (usingTemplate) {
     const input = (answer().arguments.arguments as { sessionId: string; form: { corrections: { formulaTemplate?: { id: string; variables: typeof variables } } } });
     await expect(db.transaction(tx=>registry.runWorkspace('product_intake.answer',actor,{...input,form:{corrections:{...input.form.corrections,
       formulaTemplate:{id:randomUUID(),variables}}}},tx))).rejects.toThrow('Select an active formula template');
   }
   expect(await createDbProductIntakeSessionStore().getSessionDetail(organizationId,sessionId))
-    .toMatchObject({readiness:{canCreateDraft:false}});
+    .toMatchObject({readiness:{canCreateDraft:false,unansweredRequiredCount:3,unansweredRequiredQuestions:expect.arrayContaining(
+      ['confirm-category',...obsolete].map(questionKey => expect.objectContaining({questionKey})))}});
   await expect(registry.preview('product_intake.create_draft',actor,args)).rejects.toThrow();
   const next = await send(draftRequest);
   expect(decide).toHaveBeenCalledTimes(2);
@@ -904,12 +974,15 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s prepar
     productIdentity:{likelyProductName:{value:name},category:{value:'Roll'}},
     corrections:{primaryMaterialId:materialId,perSqftCents:500},
   }});
+  expect(reopened?.questions.map(({questionKey}) => questionKey)).toEqual(['confirm-category']);
+  expect(reopened?.answers.map(({questionKey}) => questionKey)).toEqual(['confirm-category']);
+  expect(await db.select().from(productIntakeQuestions).where(eq(productIntakeQuestions.sessionId,sessionId))).toHaveLength(4);
+  expect(await db.select().from(productIntakeAnswers).where(eq(productIntakeAnswers.sessionId,sessionId))).toHaveLength(2);
   const [preservedSource] = await db.select({sourceText:productIntakeSessions.sourceText}).from(productIntakeSessions).where(eq(productIntakeSessions.id,sessionId));
   expect(preservedSource.sourceText).toBe(source);
   if (usingTemplate) await registry.preview('product_intake.create_draft',actor,args);
   const confirmDraft = await reviewTurn(next.turnId);
   expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
-  const other = await staffFixture();
   await confirmDraft(other.app).expect(409);
   expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
   const callsBeforeDraft = decide.mock.calls.length;
@@ -932,6 +1005,7 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s prepar
   }
   expect(JSON.stringify(versions[0].treeJson.nodes)).toContain('Mount to Substance 2755');
   const options = Object.values(versions[0].treeJson.nodes) as Array<{label?:string;input?:{type:string;selectionKey:string}}>;
+  expect(options.find(({label})=>label==='Print Layers')?.input).toMatchObject({defaultValue:'single'});
   const optionKey = (label:string) => options.find((option)=>option.label===label && option.input?.selectionKey)!.input!.selectionKey;
   expect(options.find((option)=>option.input?.selectionKey==='finishing')?.input?.type).toBe('select');
   const cases = [

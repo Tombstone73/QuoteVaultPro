@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Express, Request } from 'express';
 import { z } from 'zod';
 import { productIntakeAnswersPatchRequestSchema, productIntakeDraftPricingPatchRequestSchema, productIntakeSessionListQuerySchema, productIntakeWizardAnalyzeRequestFields, productIntakeWizardAnalyzeRequestSchema } from '@shared/productIntakeWizardSchemas';
+import type { ProductIntakeSessionDetail } from '@shared/productIntakeWizardSchemas';
 import { db } from '../../db';
 import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
 import { analyzeCatalogMigrationSource, CATALOG_MIGRATION_LAB_MAX_SOURCE_BYTES } from '../catalogMigrationLab/analyzer';
@@ -40,6 +41,17 @@ export const intakeCleanupFilter = z.discriminatedUnion('mode',[
 const target = (actor: StaffOperationActor, sessionId: string) => ({organizationId: actor.organizationId, userId: actor.userId, sessionId});
 const revision = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k,v[k]])) : v)).digest('hex');
 type References = Partial<Pick<ProductIntakeBriefInput, 'templates' | 'materials'>>;
+
+function intakeDispatchDetail({ session, brief, questions, answers, readiness }: ProductIntakeSessionDetail) {
+  const { id, status, sourceType, createdProductId, createdPbv2TreeVersionId } = session;
+  return {
+    session: { id, status, sourceType, createdProductId, createdPbv2TreeVersionId },
+    readiness,
+    optionGroups: [...brief.requiredOptions, ...brief.optionalOptions].map(({ normalizedGroup, label, required, defaultChoice, choices }) =>
+      ({ normalizedGroup, label, required, defaultChoice, choices })),
+    questions, answers, brief,
+  };
+}
 
 export function registerIntakeStaffOperations(app: Express, references: (org: string, database?: Pick<typeof db,'select'>) => Promise<References>, dependencies:{productIntakeSessionStore?:ReturnType<typeof createDbProductIntakeSessionStore>;productIntakeDraftReviewService?:ReturnType<typeof createDbProductIntakeDraftReviewService>;productIntakeDraftCreator?:ReturnType<typeof createDbProductIntakeDraftCreator>;runAnalysis?:(input:ProductIntakeBriefInput)=>Promise<Awaited<ReturnType<typeof import('./productIntakeBriefService').generateProductIntakeBriefWithRun>>>} = {}) {
   const registry = staffOperationsFor(app);
@@ -89,12 +101,14 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
       const params=await analyze(actor,input,tx);
       const run=input.useConfiguredAnalysis && dependencies.runAnalysis ? await dependencies.runAnalysis(params) : {brief:await generateProductIntakeBrief({...params,provider:null}),aiRun:null};
       const detail=await store(tx).createFromAnalysis({organizationId:actor.organizationId,userId:actor.userId,request:params.request,analyzer:params.analyzer,brief:run.brief,reuseExisting:!!actor.sourceContext});
-      if (actor.sourceContext) return detail;
+      if (actor.sourceContext) return intakeDispatchDetail(detail);
       return {...detail,aiRun:run.aiRun,analyzer:params.analyzer};
     },
   }));
   registry.register(defineStaffRead({...policy, id:'product_intake.list', description:'Find wizard sessions in the current organization.', transports:[{method:'GET',path:`${basePath}/sessions`}], input:productIntakeSessionListQuerySchema.strict(), read:(actor, filters) => store().listSessions(actor.organizationId, filters)}));
-  registry.register(defineStaffRead({...policy, id:'product_intake.inspect', description:'Read the current brief, readiness, questions, configured choices and answers.', transports:[{method:'GET',path:`${basePath}/sessions/:id`}], input:session, read:(actor,{sessionId}) => detail(actor,sessionId)}));
+  registry.register(defineStaffRead({...policy, id:'product_intake.inspect', description:'Read the current brief, readiness, questions, configured choices and answers.', transports:[{method:'GET',path:`${basePath}/sessions/:id`}], input:session,
+    read:(actor,{sessionId}) => detail(actor,sessionId), projectForDispatch:(_actor, result) => intakeDispatchDetail(result as ProductIntakeSessionDetail),
+  }));
   const intakeErrors = async <T>(work: () => Promise<T>) => {
     try { return await work(); }
     catch (error) {
@@ -120,7 +134,7 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
     execute:(actor,{sessionId,form:{answers,corrections}},tx) => intakeErrors(async () => {
       const updated = await store(tx).upsertAnswers({...target(actor,sessionId), answers, corrections});
       if (!updated) throw new StaffOperationError(404,'Product Intake session not found.','SESSION_NOT_FOUND');
-      return updated;
+      return actor.sourceContext ? intakeDispatchDetail(updated) : updated;
     }),
   }));
   registry.register(defineStaffProtected({...policy, id:'product_intake.create_draft',description:'Create the inactive product and its PBV2 DRAFT from the ready wizard session.',transports:[{method:'POST',path:`${basePath}/sessions/:id/create-draft`}], version:'1',effects:['Create inactive product','Create PBV2 draft','Link intake session and record audit'],input:session,

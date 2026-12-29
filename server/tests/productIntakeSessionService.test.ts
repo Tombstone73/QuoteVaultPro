@@ -170,6 +170,46 @@ describe("Product Intake pending option answers", () => {
 });
 
 describe("Product Intake corrected-state readiness", () => {
+  test("compares a saved default by choice identity while rejecting unknown or different selections", () => {
+    const layers: ProductIntakeBrief["requiredOptions"][number] = {
+      label:"Print Layers",normalizedGroup:"print-layers",source:"product_specific",required:true,confidence:100,
+      selectionMode:"single",sourcePaths:[],templateMatches:[],evidence:[],sampleValues:["Single Layer","Double Layer"],
+      choices:[{value:"single",label:"Single Layer"},{value:"double",label:"Double Layer"}],defaultChoice:"single",
+    };
+    const configured = brief({requiredOptions:[layers]});
+    const contract = buildCorrectedStateContract(configured,null);
+    expect(correctedStateBlockers(configured,contract)).toEqual([]);
+    expect(correctedStateBlockers(brief({requiredOptions:[{...layers,defaultChoice:"Single Layer"}]}),contract)).toEqual([]);
+    expect(correctedStateBlockers(brief({requiredOptions:[{...layers,defaultChoice:"double"}]}),contract))
+      .toContain("Default single for Print Layers was not preserved.");
+    const invalid = brief({requiredOptions:[{...layers,defaultChoice:"triple"}]});
+    expect(correctedStateBlockers(invalid,buildCorrectedStateContract(invalid,null)))
+      .toContain("Default triple for Print Layers is not a valid choice.");
+  });
+
+  test("removes only explicitly superseded groups and leaves real required questions open", () => {
+    const obsolete = {label:"Laminate",normalizedGroup:"laminate",required:true,choices:[]};
+    const pending = {label:"Contour Cut",normalizedGroup:"contour-cut",required:true,choices:[]};
+    const inferred = brief();
+    const questions = [obsolete,pending].map(({normalizedGroup,label},index) => productIntakeQuestionSchema.parse({
+      ...generateProductIntakeQuestions(inferred)[0],id:`question_${index}`,organizationId:"org_1",sessionId:"sess_1",createdAt:session().createdAt,
+      questionKey:`custom-option-${normalizedGroup}-choices`,questionType:"text",label,required:true,
+    }));
+    const detail = {session:session(),brief:inferred,questions,answers:[],readiness:computeProductIntakeReadiness({session:session(),questions,answers:[]})};
+    const previous = projectProductIntakeAnswerUpdate(detail,[],{optionGroups:[obsolete,pending]}).brief;
+    const changed = projectProductIntakeAnswerUpdate({...detail,brief:previous},[],{removedOptionKeys:["laminate","contour-cut"]}).brief;
+    expect(changed.corrections?.optionGroups).toEqual([]);
+    expect(applyProductIntakeAnswersToBrief({...previous,corrections:changed.corrections},[]).requiredOptions).toEqual([]);
+    const oneRemoved = projectProductIntakeAnswerUpdate({...detail,brief:previous},[],{removedOptionKeys:["laminate"]}).brief;
+    const contract = buildCorrectedStateContract(oneRemoved,null,buildCorrectedStateContract(previous,null));
+    expect(contract.removedOptionKeys).toEqual(["laminate"]);
+    expect(correctedStateBlockers(oneRemoved,contract)).toEqual([]);
+    expect(computeProductIntakeReadiness({session:{...session(),brief:oneRemoved},questions,answers:[]}))
+      .toMatchObject({unansweredRequiredQuestions:[{questionKey:"custom-option-contour-cut-choices"}],canCreateDraft:false});
+    expect(() => projectProductIntakeAnswerUpdate({...detail,brief:previous},[],{optionGroups:[obsolete],removedOptionKeys:["laminate"]}))
+      .toThrow("cannot remove and update the same option group");
+  });
+
   test("category answers and partial corrections share one brief and survive later updates", () => {
     const inferred = brief();
     inferred.productIdentity.category.value = null;

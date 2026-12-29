@@ -14,6 +14,7 @@ import {
 import {
   productIntakeBriefSchema,
   productIntakeSessionSchema,
+  isRemovedProductIntakeOptionQuestion,
   type ProductIntakeBrief,
   type ProductIntakeDraftQuality,
   type ProductIntakeMatrixDraft,
@@ -37,7 +38,7 @@ import { buildProductIntakeQuantityMetadata, type ProductIntakeQuantityPricingBe
 import { isProductIntakeOptionQuestion } from "@shared/productIntakeWizardSchemas";
 import { db as defaultDb } from "../../db";
 import { productDesignConfigRepository } from "../../storage/productDesignConfig.repo";
-import { normalizeChoicePricingAnswer, stripDefaultChoiceAnnotation } from "./productIntakeOptionHelpers";
+import { normalizeChoicePricingAnswer, resolveIntakeChoice, stripDefaultChoiceAnnotation } from "./productIntakeOptionHelpers";
 import { correctedStateBlockers, ProductIntakeSessionError, validateProductIntakeCorrectionReferences } from "./productIntakeSessionService";
 import { findIntakeSellingRate, intakePieceRates, intakeSqftRates } from "./productIntakeSellingRates";
 import { explicitQuantityBreaks, hasQuantityTierLanguage, parseNaturalLanguageQuantityTiers, quantityTierTableLines } from "./quantityTierParsing";
@@ -774,11 +775,7 @@ function defaultChoiceValue(option: ProductIntakeOption, answers: ProductIntakeA
   const answerByKey = new Map(answers.map((answer) => [answer.questionKey, answer.answer]));
   const prefix = customOptionPrefix(option);
   const raw = answerByKey.get(`${prefix}-default-choice`) ?? option.defaultChoice;
-  const parsed = stripDefaultChoiceAnnotation(raw);
-  if (!parsed.label) return null;
-  return choices.find((choice) =>
-    choice.label.toLowerCase() === parsed.label.toLowerCase() || choice.value.toLowerCase() === parsed.label.toLowerCase(),
-  )?.value ?? null;
+  return resolveIntakeChoice(choices, raw)?.value ?? null;
 }
 
 export function validateProductIntakeCustomOptions(
@@ -2230,9 +2227,10 @@ export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, u
             eq(productIntakeAnswers.organizationId, organizationId),
             eq(productIntakeAnswers.sessionId, sessionId),
           ));
-        const answerRows = storedAnswers.filter(({ questionKey }) => !brief.corrections?.optionGroups?.some((group) =>
-          isProductIntakeOptionQuestion(questionKey, group.normalizedGroup),
-        ));
+        const answerRows = storedAnswers.filter(({ questionKey }) =>
+          !isRemovedProductIntakeOptionQuestion(brief, questionKey) &&
+          !brief.corrections?.optionGroups?.some((group) => isProductIntakeOptionQuestion(questionKey, group.normalizedGroup)),
+        );
         const customOptionErrors = validateProductIntakeCustomOptions(brief, answerRows);
         if (customOptionErrors.length > 0) {
           throw new ProductIntakeSessionError(

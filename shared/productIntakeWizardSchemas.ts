@@ -235,6 +235,7 @@ export const productIntakeCorrectionsSchema = z.object({
   perSqftCents: sellingCents.nullable().optional(),
   perPieceCents: sellingCents.nullable().optional(),
   minimumChargeCents: sellingCents.nullable().optional(),
+  removedOptionKeys: z.array(intakeReference).max(30).optional().describe("Exact normalizedGroup keys of obsolete option groups to remove from this intake."),
   optionGroups: z.array(productIntakeOptionSchema.pick({
     label: true, normalizedGroup: true, required: true, selectionMode: true,
     defaultChoice: true, choices: true, reuseTemplateId: true,
@@ -344,6 +345,7 @@ export const productIntakeSessionSchema = z.object({
 
 export const productIntakeReadinessSchema = z.object({
   unansweredRequiredCount: z.number().int().min(0),
+  unansweredRequiredQuestions: z.array(z.object({ questionKey: z.string(), label: z.string() })).optional(),
   answeredCount: z.number().int().min(0),
   canCreateDraft: z.boolean(),
   status: z.enum(productIntakeSessionStatusValues),
@@ -717,6 +719,10 @@ export function isProductIntakeOptionQuestion(questionKey: string, normalizedGro
   return questionKey === `confirm-option-required-${key}` ||
     ["required", "selection-mode", "choices", "pricing-model", "pricing-values", "default-choice", "weight", "routing", "proof"]
       .some((suffix) => questionKey === `custom-option-${key}-${suffix}`);
+}
+
+export function isRemovedProductIntakeOptionQuestion(brief: ProductIntakeBrief, questionKey: string): boolean {
+  return brief.corrections?.removedOptionKeys?.some((group) => isProductIntakeOptionQuestion(questionKey, group)) ?? false;
 }
 
 export function isRetiredProductIntakeQuestion(question: Pick<ProductIntakeQuestion, "questionKey" | "questionType">): boolean {
