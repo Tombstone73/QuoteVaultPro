@@ -22,6 +22,7 @@ async function readJson<T>(response: Response): Promise<T> {
 
 export function ChatGptExternalConnectionCard() {
   const [params, setParams] = useSearchParams();
+  const challenge = params.get("chatgpt_consent");
   const isMain = expectedApiOriginForWebHost(window.location.hostname) === PRODUCTION_API_ORIGIN;
   const providerLabel = isMain ? 'production OAuth provider' : 'DEV OAuth provider';
   const { toast } = useToast();
