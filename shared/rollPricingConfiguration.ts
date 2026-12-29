@@ -4,6 +4,8 @@
  * These functions deliberately do not calculate a layout. The pricing service
  * remains the sole authority for canonical roll layout and formula evaluation.
  */
+export const DEFAULT_ROLL_TILE_OVERLAP_IN = 0.5;
+
 export const ROLL_LAYOUT_FORMULA_VARIABLE_KEYS = [
   "printable_width",
   "piece_allowance_x",
@@ -14,6 +16,7 @@ export const ROLL_LAYOUT_FORMULA_VARIABLE_KEYS = [
   "allow_rotation",
   "allow_tiling",
   "tile_overlap",
+  "tile_direction",
 ] as const;
 
 export type RollLayoutFormulaVariableKey = typeof ROLL_LAYOUT_FORMULA_VARIABLE_KEYS[number];
@@ -23,7 +26,7 @@ export type RollLayoutFormulaVariableKey = typeof ROLL_LAYOUT_FORMULA_VARIABLE_K
 const ROLL_LAYOUT_DETECTION_KEYS = ROLL_LAYOUT_FORMULA_VARIABLE_KEYS.filter((key) => key !== "allow_rotation");
 
 export type RollPricingValidationError = Partial<Record<
-  "printable_width" | "billing_width_increment" | "billing_length_increment" | "linear_foot_rate" | "piece_allowance_x" | "piece_allowance_y" | "registration_waste" | "tile_overlap",
+  "printable_width" | "billing_width_increment" | "billing_length_increment" | "linear_foot_rate" | "piece_allowance_x" | "piece_allowance_y" | "registration_waste" | "tile_overlap" | "tile_direction",
   string
 >>;
 
@@ -97,6 +100,10 @@ export function allowsRollTiling(value: unknown): boolean {
   return value !== false && !["false", "0", "no", "n", "off"].includes(String(value ?? "").trim().toLowerCase());
 }
 
+export function getRollTileDirection(value: unknown): "vertical" | "horizontal" {
+  return numericValue(value) === 1 ? "horizontal" : "vertical";
+}
+
 export function shouldShowRollPricingConfiguration(input: {
   formula: unknown;
   formulaVariables: unknown;
@@ -140,10 +147,14 @@ export function validateRollPricingConfiguration(input: {
     }
   }
   const width = numericValue(input.formulaVariables.printable_width);
-  const overlap = numericValue(input.formulaVariables.tile_overlap);
+  const overlap = numericValue(input.formulaVariables.tile_overlap) ?? DEFAULT_ROLL_TILE_OVERLAP_IN;
   const widthAllowance = numericValue(input.formulaVariables.piece_allowance_x) ?? 0;
-  if (allowsRollTiling(input.formulaVariables.allow_tiling) && width !== null && overlap !== null && overlap >= width - widthAllowance) {
+  if (allowsRollTiling(input.formulaVariables.allow_tiling) && width !== null && overlap >= width - widthAllowance) {
     errors.tile_overlap = "Seam overlap must leave printable width after the width allowance.";
+  }
+  const direction = numericValue(input.formulaVariables.tile_direction);
+  if (input.formulaVariables.tile_direction != null && direction !== 0 && direction !== 1) {
+    errors.tile_direction = "Choose vertical or horizontal paneling.";
   }
 
   return errors;

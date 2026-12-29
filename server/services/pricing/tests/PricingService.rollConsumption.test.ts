@@ -42,7 +42,7 @@ describe('680CR canonical roll integration', () => {
   });
 
   test.each([{ widthIn: 10, heightIn: 10, quantity: 100, billedFeet: 21, tiled: false },
-    { widthIn: 56, heightIn: 96, quantity: 1, billedFeet: 10, tiled: true }])('the production line-pricing path matches preview for $widthIn × $heightIn', async ({ widthIn, heightIn, quantity, billedFeet, tiled }) => {
+    { widthIn: 56, heightIn: 96, quantity: 1, billedFeet: 16, tiled: true }])('the production line-pricing path matches preview for $widthIn × $heightIn', async ({ widthIn, heightIn, quantity, billedFeet, tiled }) => {
     const product = { ...document().products[0], id: 'product-1', organizationId: 'org', pbv2ActiveTreeVersionId: 'tree-1' };
     const source = tree(); source.status = 'ACTIVE';
     const rows = [[product], [{ id: 'tree-1', productId: 'product-1', organizationId: 'org', status: 'ACTIVE', schemaVersion: 2, treeJson: source }]];
@@ -55,7 +55,7 @@ describe('680CR canonical roll integration', () => {
       if (tiled) {
         expect(result.pbv2SnapshotJson.pbv2PricingSnapshot).toMatchObject({
           mediaFit: { status: 'paneling_required', finishedWidthIn: widthIn, finishedHeightIn: heightIn },
-          rollLayout: { actualConsumedLengthIn: 112, billingLengthIn: 120, tiling: { panelsPerPiece: 2, quantity } },
+          rollLayout: { actualConsumedLengthIn: 192, billingLengthIn: 192, tiling: { panelsPerPiece: 2, quantity, direction: 'vertical' } },
         });
       }
       expect(rows).toHaveLength(0);

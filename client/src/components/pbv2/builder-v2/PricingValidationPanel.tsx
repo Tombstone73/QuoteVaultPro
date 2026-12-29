@@ -26,6 +26,7 @@ import { resolveRuntimeVisibility } from "@shared/optionTreeV2Runtime";
 import { filterPbv2ChoicesForRuntime } from "@shared/pbv2OrderEntryRuntime";
 import { getPbv2FixedDimensions } from "@shared/pbv2/fixedDimensions";
 import { presentPbv2FindingForOperator } from "@shared/pbv2/validationPresentation";
+import type { RollMediaLayoutResult } from "@shared/pbv2/rollMediaLayout";
 
 export type PricingPreviewState = {
   width: number;
@@ -164,7 +165,7 @@ type PricingPreviewResponse = {
       rowsRequired: number;
       actualConsumedLinearFeet: number;
       billingLengthIn: number;
-      tiling?: { panelsPerPiece: number };
+      tiling?: RollMediaLayoutResult["tiling"];
     } | null;
     sheetYield?: {
       finishedSqft: number;
@@ -1361,6 +1362,12 @@ export function PricingValidationPanel({ treeJson, pricingV2Override, pricingFor
                     <div className="pt-2 mt-2 border-t border-slate-700 text-xs text-slate-400 space-y-1" data-testid="roll-layout-preview">
                       <div className="uppercase tracking-wide">Roll layout (calculated)</div>
                       {activeRollLayout.tiling ? <div className="flex items-center justify-between"><span>Paneling required</span><span className="font-mono">{activeRollLayout.tiling.panelsPerPiece} panels per piece</span></div> : null}
+                      {activeRollLayout.tiling?.printedPanels?.length ? (
+                        <div className="flex flex-wrap items-start justify-between gap-x-2">
+                          <span className="capitalize">{activeRollLayout.tiling.direction} panels</span>
+                          <span className="font-mono">{activeRollLayout.tiling.printedPanels.map(panel => `${panel.widthIn} × ${panel.lengthIn} in`).join(", ")}</span>
+                        </div>
+                      ) : null}
                       <div className="flex items-center justify-between"><span>{activeRollLayout.tiling ? "Panels across" : "Pieces across"}</span><span className="font-mono">{activeRollLayout.piecesAcross}</span></div>
                       <div className="flex items-center justify-between"><span>Rows required</span><span className="font-mono">{activeRollLayout.rowsRequired}</span></div>
                       <div className="flex items-center justify-between"><span>Consumed linear feet</span><span className="font-mono">{activeRollLayout.actualConsumedLinearFeet.toFixed(3)}</span></div>

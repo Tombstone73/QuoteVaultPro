@@ -52,7 +52,7 @@ import {
 } from '../../../shared/pbv2/pricingAdapter';
 import { calculateSheetYield, extractFormulaVariables, parseFormulaBoolean, sheetConsumptionSqft } from '../../../shared/pbv2/formulaHelpers';
 import { assessMediaFit, type MediaFitSnapshot } from '../../../shared/mediaFit';
-import { allowsRollTiling } from '../../../shared/rollPricingConfiguration';
+import { allowsRollTiling, getRollTileDirection } from '../../../shared/rollPricingConfiguration';
 import {
   calculateRollMediaLayout,
   rollNestingBillableSqft,
@@ -3730,7 +3730,7 @@ function resolveFormulaVariablesForPricing(input: {
   }
 
   mergeFormulaVariables(resolved, input.explicitFormulaVariables, "preview.formulaVariables");
-  const { allow_tiling: _allowTiling, tile_overlap: _tileOverlap, ...selectionVariables } = input.selectionFormulaVariables ?? {};
+  const { allow_tiling: _allowTiling, tile_overlap: _tileOverlap, tile_direction: _tileDirection, ...selectionVariables } = input.selectionFormulaVariables ?? {};
   mergeFormulaVariables(resolved, selectionVariables, "pbv2.numericSelection");
   if ((input.pricingProfileKey ?? input.treeJson?.meta?.pricingProfileKey) === "hourly") {
     const rate = readConfiguredHourlyRate(input.pricingProfileConfig ?? input.product?.pricingProfileConfig, input.treeJson?.meta);
@@ -4726,6 +4726,7 @@ function rollTilingFromFormulaScope(scope: Record<string, unknown>) {
   return {
     allowed: allowsRollTiling(scope.allow_tiling),
     overlapIn: getFiniteFormulaNumber(scope, ["tile_overlap"]) ?? undefined,
+    direction: getRollTileDirection(scope.tile_direction),
   };
 }
 

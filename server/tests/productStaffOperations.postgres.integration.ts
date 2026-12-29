@@ -731,17 +731,23 @@ test.each(['SM100 reusable roll pricing','substantial changes to a catalog confi
     if(scenario==='SM100 reusable roll pricing'){
       const [template]=await db.insert(formulaTemplates).values({organizationId,name:'Roll media',formula:'billed_linear_feet * linear_foot_rate'}).returning();
       const tree=singleOptionTree(selectOption('layers',[{value:'single',label:'Single'},{value:'double',label:'Double'}]),500);
+      const mounting=selectOption('mounting',[{value:'none',label:'None'},
+        {value:'roll',label:'Roll mounting',pricingImpact:[{mode:'addPerUnit',unit:'perBilledRollFoot',centsPerUnit:400}]}]);
       const vars={physical_roll_width:50,printable_width:48,billing_width_increment:48,billing_length_increment:1,
         piece_allowance_x:0,piece_allowance_y:0,registration_waste:0,allow_rotation:true,linear_foot_rate:20};
       const pricingMatrix={dimensions:['layers'],rows:[{id:'one',when:{layers:'single'},variables:{linear_foot_rate:20}},
         {id:'two',when:{layers:'double'},variables:{linear_foot_rate:25}}]};
       expected=[2000,2500,2167,2708,3000,3750,4000,5000,10000,12500];
       const prices=[[4,4],[48,13],[48,18],[48,24],[60,10]].flatMap(([width,height],i)=>['single','double'].map((layers,j)=>({
-        label:`${width} x ${height} ${layers}`,width,height,quantity:1,selections:{layers},expectedTotalCents:expected[i*2+j],
+        label:`${width} x ${height} ${layers}`,width,height,quantity:1,selections:{layers,mounting:'none'},expectedTotalCents:expected[i*2+j],
       })));
+      expected.push(46400);
+      prices.push({label:'Tiled double layer with roll mounting',width:56,height:95.2,quantity:1,
+        selections:{layers:'double',mounting:'roll'},expectedTotalCents:46400});
       creation={form:{...form,pricingEngine:'pricingFormula',pricingFormula:`max(1, billed_linear_feet) * linear_foot_rate`,
         pricingProfileConfig:{allowRotation:true,formulaOutputMeaning:'final_price',formulaVariables:vars}},
-        initialDraft:{treeJson:{...tree,pricingMatrix,meta:{...tree.meta,formulaOutputMeaning:'final_price',formulaVariables:vars}},
+        initialDraft:{treeJson:{...tree,rootNodeIds:[...tree.rootNodeIds,mounting.id],nodes:{...tree.nodes,mounting},
+          pricingMatrix,meta:{...tree.meta,formulaOutputMeaning:'final_price',formulaVariables:vars}},
           pricingChecks:prices}};
       expect(template.formula).toBe('billed_linear_feet * linear_foot_rate');
     } else if (scenario==='substantial changes to a catalog configuration'){
@@ -1204,10 +1210,11 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s prepar
   const price = {productId:rows[0].id,treeVersionId:versions[0].id,cases};
   expect((await registry.readForDispatch('products.preview_draft_pricing',actor,price)).data)
     .toMatchObject({cases:cases.map(({label,expectedTotalCents})=>({label,totalCents:expectedTotalCents,matches:true}))});
+  // The full-width vertical panel and the remainder need separate 60-inch rows.
   const tiled = await registry.readForDispatch('products.preview_draft_pricing',actor,{
-    ...price,cases:[{...cases[0],label:'Oversized artwork uses automatic tiling',width:60,height:60,expectedTotalCents:22000}],
+    ...price,cases:[{...cases[0],label:'Oversized artwork uses automatic tiling',width:60,height:60,expectedTotalCents:24000}],
   });
-  expect(tiled.data).toMatchObject({cases:[{totalCents:22000,matches:true}]});
+  expect(tiled.data).toMatchObject({cases:[{totalCents:24000,matches:true}]});
   expect((await db.select().from(materials).where(eq(materials.id,materialId)))[0].costPerRoll).toBe('344.0000');
   expect(await registry.read('product_intake.draft_review',actor,args)).toMatchObject({product:{id:rows[0].id},pbv2Tree:{id:versions[0].id,status:'DRAFT'}});
   const loaded = (await repo.getConversation({...scope,conversationId}))!;

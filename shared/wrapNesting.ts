@@ -102,7 +102,7 @@ export function wrapLineFit(line: WrapLine, assumptions: SizedAssumptions) {
   return { kind: "tile", orientations: lengthFits } as const;
 }
 
-export function wrapTileGeometry(line: WrapLine, assumptions: SizedAssumptions, plan: WrapTilePlan) {
+export function wrapTileGeometry(line: WrapLine, assumptions: SizedAssumptions, plan: WrapTilePlan, overlapOnLeadingEdge = false) {
   const fit = wrapLineFit(line, assumptions);
   if (fit.kind === "length") return { error: "This graphic exceeds the maximum panel length after allowances in every allowed orientation." };
   if (fit.kind === "intact") return { error: "This graphic fits without tiling under the current assumptions." };
@@ -119,12 +119,12 @@ export function wrapTileGeometry(line: WrapLine, assumptions: SizedAssumptions, 
   }
   // The last tile has no extra image beyond the outer edge. The preceding
   // tile's overlap must fit inside the remaining artwork.
-  if (remainder + EPS < overlapIn) return { error: "The last tile must be at least as wide as the seam overlap." };
+  if (!overlapOnLeadingEdge && remainder + EPS < overlapIn) return { error: "The last tile must be at least as wide as the seam overlap." };
 
   const widths = [...finishedWidthsIn, remainder];
   const tiles = widths.map((finishedWidthIn, i) => ({
     index: i + 1, count: widths.length, finishedWidthIn,
-    w: finishedWidthIn + (i < widths.length - 1 ? overlapIn : 0),
+    w: finishedWidthIn + ((overlapOnLeadingEdge ? i > 0 : i < widths.length - 1) ? overlapIn : 0),
     h: size.h, rotated: size.rotated,
   }));
   const oversized = tiles.find(tile => tile.w > assumptions.usableWidthIn + EPS);
@@ -284,75 +284,61 @@ function bestPack(pieces: Piece[], width: number, maxLength: number, gap: number
   return best!.panels;
 }
 
-/** Compare bounded seam layouts using the same packer as the staff Wrap Nesting preview. */
+/** Pack full-width panels and their remainder using the staff Wrap Nesting packer. */
 export function optimizeWrapTileRoll(line: WrapLine, input: {
   printableWidthIn: number;
   overlapIn: number;
   productionAllowanceXIn: number;
   productionAllowanceYIn: number;
-  allowRotation: boolean;
+  direction: "vertical" | "horizontal";
 }) {
   const usableWidthIn = input.printableWidthIn - input.productionAllowanceXIn;
-  const assumptions = { usableWidthIn, allowRotation: input.allowRotation };
-  const fit = wrapLineFit(line, assumptions);
+  const rotated = input.direction === "horizontal";
+  const orientedLine = rotated ? { ...line, widthIn: line.heightIn, heightIn: line.widthIn } : line;
   const step = usableWidthIn - input.overlapIn;
-  if (fit.kind !== "tile" || step <= EPS) return null;
+  const count = 1 + Math.ceil((orientedLine.widthIn - usableWidthIn - EPS) / step);
+  if (step <= EPS || count < 2 || count > MAX_TILES_PER_COPY) return null;
 
-  type Candidate = {
-    plan: WrapTilePlan;
-    tileCount: number;
-    tileLengthIn: number;
-    maxTileWidthIn: number;
-    rows: number;
-    piecesAcross: number;
-    occupiedWidthIn: number;
-    occupiedLengthIn: number;
+  const plan: WrapTilePlan = {
+    lineId: line.id,
+    rotated: false,
+    overlapIn: input.overlapIn,
+    finishedWidthsIn: [usableWidthIn, ...Array<number>(count - 2).fill(step)],
   };
-  let best: Candidate | null = null;
-  for (const size of fit.orientations) {
-    const minimum = 1 + Math.ceil((size.w - usableWidthIn - EPS) / step);
-    for (const count of [minimum, minimum + 1]) {
-      if (count > MAX_TILES_PER_COPY) continue;
-      // A second seam arrangement can let more tiles share each row for multi-copy jobs.
-      const width = (size.w - input.overlapIn) / count;
-      const plan = { lineId: line.id, rotated: size.rotated, overlapIn: input.overlapIn,
-        finishedWidthsIn: Array<number>(count - 1).fill(width) };
-      const { tiles } = wrapTileGeometry(line, assumptions, plan);
-      if (!tiles) continue;
-      const productionTiles = tiles.map(tile => ({ ...tile,
-        w: tile.w + input.productionAllowanceXIn, h: tile.h + input.productionAllowanceYIn }));
-      const tileLengthIn = productionTiles[0].h;
-      // Reuse one packing run for repeated batches above the interactive preview limits.
-      const batchSize = Math.min(line.quantity, MAX_WRAP_COPIES, Math.floor(MAX_PRINT_PIECES / count));
-      const packCopies = (copies: number) => bestPack(
-        Array.from({ length: copies }, (_, copy) => productionTiles.map(tile => ({ line, copy: copy + 1, tile }))).flat(),
-        input.printableWidthIn, copies * count * tileLengthIn, 0, false, 0,
-      );
-      const batches = Math.floor(line.quantity / batchSize);
-      const remainder = line.quantity % batchSize;
-      const fullPanels = packCopies(batchSize);
-      const partialPanels = remainder ? packCopies(remainder) : [];
-      const occupiedLengthIn = sum(fullPanels.map(panel => panel.occupiedIn)) * batches
-        + sum(partialPanels.map(panel => panel.occupiedIn));
-      const rowCounts = [...fullPanels, ...partialPanels].flatMap(panel => {
-        const rows = new Map<number, number>();
-        for (const tile of panel.placements) {
-          const row = Math.round(tile.y / tileLengthIn);
-          rows.set(row, (rows.get(row) ?? 0) + 1);
-        }
-        return Array.from(rows.values());
-      });
-      const candidate: Candidate = {
-        plan, tileCount: count, tileLengthIn, occupiedLengthIn,
-        rows: Math.round(occupiedLengthIn / tileLengthIn),
-        piecesAcross: Math.max(...rowCounts),
-        maxTileWidthIn: Math.max(...productionTiles.map(tile => tile.w)),
-        occupiedWidthIn: Math.max(...[...fullPanels, ...partialPanels].flatMap(panel => panel.placements.map(tile => tile.x + tile.w))),
-      };
-      if (!best || lexLess([candidate.occupiedLengthIn, count], [best.occupiedLengthIn, best.tileCount])) best = candidate;
+  const { tiles } = wrapTileGeometry(orientedLine, { usableWidthIn, allowRotation: false }, plan, true);
+  if (!tiles) return null;
+  const productionTiles = tiles.map(tile => ({
+    ...tile, rotated, w: tile.w + input.productionAllowanceXIn, h: tile.h + input.productionAllowanceYIn,
+  }));
+  const tileLengthIn = productionTiles[0].h;
+  // Reuse one packing run for repeated batches above the interactive preview limits.
+  const batchSize = Math.min(line.quantity, MAX_WRAP_COPIES, Math.floor(MAX_PRINT_PIECES / count));
+  const packCopies = (copies: number) => bestPack(
+    Array.from({ length: copies }, (_, copy) => productionTiles.map(tile => ({ line, copy: copy + 1, tile }))).flat(),
+    input.printableWidthIn, copies * count * tileLengthIn, 0, false, 0,
+  );
+  const batches = Math.floor(line.quantity / batchSize);
+  const remainder = line.quantity % batchSize;
+  const fullPanels = packCopies(batchSize);
+  const partialPanels = remainder ? packCopies(remainder) : [];
+  const occupiedLengthIn = sum(fullPanels.map(panel => panel.occupiedIn)) * batches
+    + sum(partialPanels.map(panel => panel.occupiedIn));
+  const panels = [...fullPanels, ...partialPanels];
+  const rowCounts = panels.flatMap(panel => {
+    const rows = new Map<number, number>();
+    for (const tile of panel.placements) {
+      const row = Math.round(tile.y / tileLengthIn);
+      rows.set(row, (rows.get(row) ?? 0) + 1);
     }
-  }
-  return best;
+    return Array.from(rows.values());
+  });
+  return {
+    rotated, tiles, tileLengthIn, occupiedLengthIn,
+    rows: Math.round(occupiedLengthIn / tileLengthIn),
+    piecesAcross: Math.max(...rowCounts),
+    maxTileWidthIn: Math.max(...productionTiles.map(tile => tile.w)),
+    occupiedWidthIn: Math.max(...panels.flatMap(panel => panel.placements.map(tile => tile.x + tile.w))),
+  };
 }
 
 export function calculateWrapNest(lines: WrapLine[], assumptions: SizedAssumptions, tilePlans: WrapTilePlan[] = []) {

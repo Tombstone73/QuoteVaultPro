@@ -145,15 +145,38 @@ describe("roll media nesting layout", () => {
   });
 
   test("bills the nested roll footprint of a tiled item", () => {
-    expect(rollNestingBillableSqft(60, 24, 1, 50, 0, 0, 12, 12)).toBe(12);
+    expect(rollNestingBillableSqft(60, 24, 1, 50, 0, 0, 12, 12)).toBe(20);
   });
 
-  test("tiles 56 by 96 on 48-inch media with two rotated 48-inch panels", () => {
-    const layout = calculateRollMediaLayout({ ...baseRoll, printableWidthIn: 48, finishedWidthIn: 56, finishedHeightIn: 96,
+  const wideArtwork = { ...baseRoll, printableWidthIn: 48, finishedWidthIn: 56, finishedHeightIn: 95.2,
       quantity: 1, allowRotation: true, tiling: {}, productionAllowanceXIn: 0, productionAllowanceYIn: 0,
-      registrationWasteIn: 0, billingWidthIncrementIn: 48, billingLengthIncrementIn: 1 });
-    expect(layout).toMatchObject({ orientation: "rotated", finishedWidthIn: 56, finishedHeightIn: 96,
-      actualConsumedLengthIn: 112, billingLengthIn: 112, tiling: { panelsPerPiece: 2, quantity: 1, overlapIn: 0, finishedPanelWidthsIn: [48, 48] } });
+      registrationWasteIn: 0, billingWidthIncrementIn: 48, billingLengthIncrementIn: 1 };
+
+  test("defaults to vertical seams with a full-width first panel and bills each printed row", () => {
+    const layout = calculateRollMediaLayout(wideArtwork);
+    expect(layout).toMatchObject({ orientation: "normal", finishedWidthIn: 56, finishedHeightIn: 95.2,
+      actualConsumedLengthIn: 190.4, billingLengthIn: 192, materialBilledLengthIn: 192,
+      tiling: { direction: "vertical", panelsPerPiece: 2, quantity: 1, overlapIn: 0.5, finishedPanelWidthsIn: [48, 8],
+        printedPanels: [{ widthIn: 48, lengthIn: 95.2 }, { widthIn: 8.5, lengthIn: 95.2 }] } });
+  });
+
+  test("honors horizontal seams even if ordinary nesting rotation is disabled", () => {
+    const layout = calculateRollMediaLayout({ ...wideArtwork, allowRotation: false,
+      tiling: { direction: "horizontal", overlapIn: 0 } });
+    expect(layout).toMatchObject({ orientation: "rotated", allowRotation: false, billingLengthIn: 112,
+      tiling: { direction: "horizontal", overlapIn: 0,
+        printedPanels: [{ widthIn: 48, lengthIn: 56 }, { widthIn: 47.2, lengthIn: 56 }] } });
+    const intact = calculateRollMediaLayout({ ...wideArtwork, finishedHeightIn: 40 });
+    expect(intact).toMatchObject({ orientation: "rotated", billingLengthIn: 56 });
+    expect(intact.tiling).toBeUndefined();
+  });
+
+  test("uses full-width panels before the remainder on three-panel jobs", () => {
+    const layout = calculateRollMediaLayout({ ...wideArtwork, finishedWidthIn: 100 });
+    expect(layout).toMatchObject({ rowsRequired: 3, billingLengthIn: 288, tiling: {
+      finishedPanelWidthsIn: [48, 47.5, 4.5],
+      printedPanels: [{ widthIn: 48, lengthIn: 95.2 }, { widthIn: 48, lengthIn: 95.2 }, { widthIn: 5, lengthIn: 95.2 }],
+    } });
   });
 
   test("applies configured allowances, overlap, and registration waste without rotating locked work", () => {
@@ -161,8 +184,9 @@ describe("roll media nesting layout", () => {
       quantity: 2, tiling: { overlapIn: 1 }, productionAllowanceXIn: 1, productionAllowanceYIn: 2,
       billingWidthIncrementIn: 48, billingLengthIncrementIn: 12 });
     expect(layout).toMatchObject({ orientation: "normal", productionLengthIn: 98,
-      rowsRequired: 3, actualConsumedLengthIn: 298, billingLengthIn: 300,
-      tiling: { panelsPerPiece: 3, quantity: 2, overlapIn: 1 } });
+      rowsRequired: 3, actualConsumedLengthIn: 298, billingLengthIn: 324,
+      tiling: { panelsPerPiece: 2, quantity: 2, overlapIn: 1,
+        printedPanels: [{ widthIn: 47, lengthIn: 96 }, { widthIn: 10, lengthIn: 96 }] } });
     expect(layout.tiling!.finishedPanelWidthsIn.reduce((sum, width) => sum + width, 0)).toBeCloseTo(56, 5);
   });
 
@@ -170,7 +194,8 @@ describe("roll media nesting layout", () => {
     const layout = calculateRollMediaLayout({ ...baseRoll, printableWidthIn: 48, finishedWidthIn: 56, finishedHeightIn: 96,
       quantity: 550, allowRotation: true, tiling: {}, productionAllowanceXIn: 0, productionAllowanceYIn: 0,
       registrationWasteIn: 0, billingWidthIncrementIn: 48, billingLengthIncrementIn: 1 });
-    expect(layout).toMatchObject({ actualConsumedLengthIn: 550 * 112, tiling: { panelsPerPiece: 2, quantity: 550 } });
+    expect(layout).toMatchObject({ piecesAcross: 5, rowsRequired: 660,
+      actualConsumedLengthIn: 660 * 96, tiling: { panelsPerPiece: 2, quantity: 550 } });
   });
 
   test("reports an explicit tiling prohibition after both intact orientations fail", () => {

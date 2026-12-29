@@ -518,6 +518,15 @@ export function evaluateOptionTreeV2(input: OptionTreeV2EvaluateInput): OptionTr
                   unitAmount = sqftPerItem * quantity;
                 } else if (unit === "perLinearFoot") {
                   unitAmount = linearFootPerItem * quantity;
+                } else if (unit === "perBilledRollFoot") {
+                  if (!input.rollLayout) {
+                    const message = `Configure printable width and billing increments to price "${choice.label}" per billed roll foot.`;
+                    throw Object.assign(new Error(message), {
+                      code: "PBV2_FORMULA_ERROR",
+                      details: [{ code: "PBV2_ROLL_LAYOUT_REQUIRED", message, nodeId }],
+                    });
+                  }
+                  unitAmount = input.rollLayout.materialBilledLengthIn / 12;
                 } else if (unit === "perInch") {
                   unitAmount = inchesPerItem * quantity;
                 }
