@@ -1477,7 +1477,7 @@ export class OrdersRepository {
         return enrichedOrders;
     }
 
-    async searchActiveOrdersForInboundAttachment(organizationId: string, search: string | null, limit = 20): Promise<Array<{
+    async searchActiveOrdersForInboundAttachment(organizationId: string, search: string | null, limit = 20, businessFieldsOnly = false): Promise<Array<{
         id: string;
         orderNumber: string | null;
         customerId: string | null;
@@ -1500,11 +1500,13 @@ export class OrdersRepository {
                 ilike(orders.orderNumber, pattern),
                 ilike(orders.poNumber, pattern),
                 ilike(orders.label, pattern),
-                ilike(orders.notesInternal, pattern),
-                ilike(customers.companyName, pattern),
-                ilike(customerContacts.email, pattern),
-                ilike(customerContacts.firstName, pattern),
-                ilike(customerContacts.lastName, pattern),
+                ...(businessFieldsOnly ? [] : [
+                    ilike(orders.notesInternal, pattern),
+                    ilike(customers.companyName, pattern),
+                    ilike(customerContacts.email, pattern),
+                    ilike(customerContacts.firstName, pattern),
+                    ilike(customerContacts.lastName, pattern),
+                ]),
             ) as any);
         }
         return await this.dbInstance

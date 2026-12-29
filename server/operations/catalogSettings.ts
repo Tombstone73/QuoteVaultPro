@@ -29,7 +29,7 @@ async function priorProduct(a: StaffOperationActor, id: string, tx?: StaffOperat
 
 const productPath = '/api/product-types';
 export const productTypeOperations = {
-  list: defineStaffRead({ ...read, id: 'catalog.product_types', description: 'List tenant product types and production routing defaults.', transports: [{ method: 'GET', path: productPath }], input: empty,
+  list: defineStaffRead({ ...read, id: 'catalog.product_types', mcpRead: true, description: 'List tenant product types and production routing defaults.', transports: [{ method: 'GET', path: productPath }], input: empty,
     evidence:tenantProjectionEvidence(),
     read: a => db.select(productColumns).from(productTypes).where(eq(productTypes.organizationId, a.organizationId)).orderBy(productTypes.sortOrder, productTypes.name, productTypes.id) }),
   create: defineStaffProtected({ ...manage, id: 'catalog.create_product_type', description: 'Create a product type.', transports: [{ method: 'POST', path: productPath }], input: product, effects: ['Create a catalog product type'],
@@ -84,7 +84,7 @@ async function proposedValue(org: string, name: string, input: number | string, 
   return v;
 }
 export const numberingOperations = {
-  list: defineStaffRead({ ...read, id: 'catalog.numbering_variables', description: 'List defined document numbering variables. Custom configuration values are private.', transports: [{ method: 'GET', path: variablePath }], input: empty,
+  list: defineStaffRead({ ...read, id: 'catalog.numbering_variables', mcpRead: true, description: 'List defined document numbering variables. Custom configuration values are private.', transports: [{ method: 'GET', path: variablePath }], input: empty,
     read: async a => {
       const rows = await storage.getAllGlobalVariables(a.organizationId);
       const visible = rows.filter(r => isNumberingName(r.name)).sort((x, y) => x.name.localeCompare(y.name) || x.id.localeCompare(y.id)).map(numberingProjection);

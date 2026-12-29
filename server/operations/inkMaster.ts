@@ -15,7 +15,7 @@ export function inkMasterOperations(service = store) {
   const printers = defineStaffRead({ id: 'inkMaster.printers', description: 'List Ink Master calculator printers, including inactive ones.', input: empty,
     evidence: listReadEvidence((a, ids) => service.listInkMasterPrinters(a.organizationId, undefined, ids)),
     available, authorize: () => {}, transports: transport('GET', '/printers'), read: a => service.listInkMasterPrinters(a.organizationId) });
-  const specs = defineStaffRead({ id: 'inkMaster.specs', description: 'List saved ink usage specifications.', input: empty,
+  const specs = defineStaffRead({ id: 'inkMaster.specs', mcpRead: true, description: 'List saved ink usage specifications.', input: empty,
     evidence: listReadEvidence((a, ids) => service.listInkMasterSpecs(a.organizationId, undefined, ids)),
     available, authorize: () => {}, transports: transport('GET', '/specs'), read: a => service.listInkMasterSpecs(a.organizationId) });
 

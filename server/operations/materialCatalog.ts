@@ -10,7 +10,7 @@ import { toPublicMaterial } from './inventory';
 const inventory = new InventoryRepository();
 
 export const materialList = defineStaffRead({
-  id: 'materials.list',
+  id: 'materials.list', mcpRead: true,
   description: 'Search this organization’s material catalog by product name, internal SKU or vendor SKU. Returns stored catalog fields, including width (inches) and rollLengthFt (feet) when populated. Include inactive records when checking for an existing material.',
   transports: [{ method: 'GET', path: '/api/materials' }],
   input: z.object({
@@ -111,7 +111,7 @@ export const materialList = defineStaffRead({
 });
 
 export const materialDetail = defineStaffRead({
-  id: 'materials.get',
+  id: 'materials.get', mcpRead: true,
   description: 'Read a material and linked product IDs. Stored width is in inches and rollLengthFt is in feet when populated.',
   transports: [{ method: 'GET', path: '/api/materials/:id' }],
   input: z.object({ materialId: z.string().min(1) }).strict(),
@@ -127,7 +127,7 @@ export const materialDetail = defineStaffRead({
 
 // Families organize concrete variants. Inventory selectors still use Material IDs.
 export const materialFamilyList = defineStaffRead({
-  id: 'materialFamilies.list',
+  id: 'materialFamilies.list', mcpRead: true,
   description: 'List material families, dimensions and concrete variants',
   transports: [{ method: 'GET', path: '/api/material-families' }],
   input: z.object({}).strict(),
@@ -154,7 +154,7 @@ export const materialFamilyList = defineStaffRead({
 });
 
 export const materialFamilyDetail = defineStaffRead({
-  id: 'materialFamilies.get',
+  id: 'materialFamilies.get', mcpRead: true,
   description: 'Read a material family, dimensions and concrete variants',
   transports: [{ method: 'GET', path: '/api/material-families/:id' }],
   input: z.object({ familyId: z.string().min(1) }).strict(),

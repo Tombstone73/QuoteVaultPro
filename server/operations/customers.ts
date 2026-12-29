@@ -79,12 +79,14 @@ export function projectCustomerForList(customer: Record<string, unknown>, commer
   return permitted;
 }
 
+const customerListInput = z.object({ view:z.literal('summary').optional(), search: text.optional(), status: text.optional(), customerType: text.optional(), assignedTo: text.optional(),
+    terms: z.enum(CUSTOMER_TERMS_FILTERS).optional(), creditLimit: z.enum(CUSTOMER_CREDIT_LIMIT_FILTERS).optional(),
+    page: z.number().int().optional(), pageSize: z.number().int().max(200).optional(), sortBy: text.optional(), sortDir: text.optional() }).strict();
 export const customerList = defineStaffRead({
   transports: [{ method: 'GET', path: '/api/customers' }],
   id: 'customers.list', description: 'List or search customers using the staff customer list filters and field visibility.',
-  input: z.object({ view:z.literal('summary').optional(), search: text.optional(), status: text.optional(), customerType: text.optional(), assignedTo: text.optional(),
-    terms: z.enum(CUSTOMER_TERMS_FILTERS).optional(), creditLimit: z.enum(CUSTOMER_CREDIT_LIMIT_FILTERS).optional(),
-    page: z.number().int().optional(), pageSize: z.number().int().max(200).optional(), sortBy: text.optional(), sortDir: text.optional() }).strict(),
+  input: customerListInput,
+  mcpRead: { input: customerListInput.extend({ view: z.literal('summary').default('summary') }) },
   available: staff,
   evidence:customerListEvidence,
   authorize(actor, input) {
@@ -114,6 +116,7 @@ export const customerList = defineStaffRead({
 
 const customerDetailInput=target.extend({view:z.literal('summary').optional()});
 export const customerDetail = defineStaffRead({ id: 'customers.detail', description: 'Open a customer detail including credit exposure, or use view summary for the company profile and linked contacts without account balances.', input: customerDetailInput,
+  mcpRead: { input: customerDetailInput.extend({ view: z.literal('summary').default('summary') }) },
   transports: [{ method: 'GET', path: '/api/customers/:id' }],
   evidence: customerDetailEvidence(),
   available: staff, authorize: scoped, async read(actor, { customerId,view }) {
@@ -140,7 +143,7 @@ function customerDetailEvidence():ReadEvidencePolicy {
   }};
 }
 
-export const customerContactsList = defineStaffRead({ id: 'customers.contacts', description: 'Read contacts linked to one customer.', input: target,
+export const customerContactsList = defineStaffRead({ id: 'customers.contacts', mcpRead: true, description: 'Read contacts linked to one customer.', input: target,
   transports: [{ method: 'GET', path: '/api/customers/:customerId/contacts' }],
   evidence:customerParent(contactRefs,async (a,id)=>contactRefs(await linkedContacts(a,id))),
   available: staff, authorize: scoped, async read(actor, { customerId }) {
@@ -210,7 +213,7 @@ export const customerNoteDelete = defineStaffProtected({ id: 'customers.delete_n
     return { message: 'Customer note deleted successfully' };
   } });
 
-export const contactsDirectory = defineStaffRead({ id: 'contacts.list', description: 'Search the staff contact directory and linked companies.',
+export const contactsDirectory = defineStaffRead({ id: 'contacts.list', mcpRead: true, description: 'Search the staff contact directory and linked companies.',
   transports: [{ method: 'GET', path: '/api/contacts' }], available: staff, authorize: scoped,
   input: z.object({ customerId: id.optional(), search: text.optional(), page: z.number().int().optional(), pageSize: z.number().int().max(200).optional(),
     sortBy: text.optional(), sortDir: text.optional(), filter: text.optional() }).strict(),
@@ -220,7 +223,7 @@ export const contactsDirectory = defineStaffRead({ id: 'contacts.list', descript
   } });
 
 // This is the native contact detail's recent activity, not the ordinary Quote list or approval queue.
-export const contactDetail = defineStaffRead({ id: 'contacts.detail', description: 'Open a contact with linked customer and recent activity.',
+export const contactDetail = defineStaffRead({ id: 'contacts.detail', mcpRead: true, description: 'Open a contact with linked customer and recent activity.',
   transports: [{ method: 'GET', path: '/api/contacts/:id' }], available: staff, authorize: scoped, input: z.object({ contactId: id }).strict(),
   async read(actor, { contactId }) {
     const row = await storage.getContactWithRelations(contactId, actor.organizationId);

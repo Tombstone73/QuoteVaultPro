@@ -16,7 +16,7 @@ async function resolve(org:string, i:z.output<typeof input>) {
   const [material,family] = await Promise.all([i.materialName && materialMutationService.findByExactName(org,i.materialName),i.familyName && materialFamilyCreationService.findFamilyByExactName(org,i.familyName)]);
   return {material:material ? materialDto(material) : null, family:family ? await familyDto(org,family.id) : null};
 }
-export const materialLookup = defineStaffRead({id:'materials.lookup', description:'Resolve exact material and family names to current dimensions and concrete variants.',
+export const materialLookup = defineStaffRead({id:'materials.lookup', mcpRead: true, description:'Resolve exact material and family names to current dimensions and concrete variants.',
   input,transports:[{method:'GET',path:'/api/materials'}],available:()=>true,authorize:()=>{},read:(actor,i)=>resolve(actor.organizationId,i),
   evidence:{version:1,capture(data){const {material,family}=data as Awaited<ReturnType<typeof resolve>>;
     return {view:(material?1:0)+(family?2:0),rows:[material,family].flatMap(row=>row?[{ref:row.id,fingerprint:fingerprint(row)}]:[])};

@@ -21,7 +21,7 @@ async function load(organizationId: string, quoteId: string, tx?: StaffOperation
   return { quote, current: current ?? null };
 }
 
-export const quoteWorkflowRead = defineStaffRead({ id: 'quotes.workflow', input: target, description: 'Read a quote staff workflow decision.',
+export const quoteWorkflowRead = defineStaffRead({ id: 'quotes.workflow', mcpRead: true, input: target, description: 'Read a quote staff workflow decision.',
   transports: [{ method: 'GET', path: '/api/quotes/:id/workflow' }], available: () => true, authorize: () => {},
   read: async (actor, input) => ({ success: true, data: (await load(actor.organizationId, input.quoteId)).current }),
 });

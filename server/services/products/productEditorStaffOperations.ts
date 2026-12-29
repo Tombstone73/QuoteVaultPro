@@ -86,6 +86,12 @@ async function current(actor: StaffOperationActor, productId: string, tx?: Staff
 }
 
 const configurationView=z.enum(['summary','tree']);
+const configurationInput = target.extend({
+  draftTreeVersionId:z.string().min(1).max(160).optional(),
+  view:configurationView.optional(),
+  inputKey:z.string().min(1).max(160).optional(),
+  choiceOffset:z.number().int().min(0).max(10000).optional(),
+});
 type TreeReadInput={productId:string;draftTreeVersionId?:string;view?:z.infer<typeof configurationView>;inputKey?:string;choiceOffset?:number};
 type EditorTree = {id:string;configuration:Record<string,any>};
 function summarizeConfiguration(version:EditorTree|null,input:TreeReadInput) {
@@ -108,6 +114,77 @@ function summarizeConfiguration(version:EditorTree|null,input:TreeReadInput) {
   };
 }
 type TreePair={draft:typeof pbv2TreeVersions.$inferSelect|null;active:typeof pbv2TreeVersions.$inferSelect|null};
+type ConfigurationSummary = Exclude<ReturnType<typeof summarizeConfiguration>, EditorTree | null>;
+
+function pricingText(value: unknown, max = 160) {
+  return typeof value === 'string' && value.length <= max ? value : null;
+}
+
+function finiteNumber(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function selectionValue(value: unknown) {
+  if (typeof value === 'boolean') return value;
+  return pricingText(value) ?? finiteNumber(value);
+}
+
+function mcpConfigurationSummary(summary: ConfigurationSummary | null, args: Record<string, unknown>) {
+  if (!summary) return null;
+  const choiceLimit = args.inputKey ? 24 : 4;
+  const offset = Number(args.choiceOffset ?? 0);
+  const { base, matrix } = summary;
+  return {
+    id: summary.id,
+    formula: pricingText(summary.formula, 4000),
+    formulaOutputMeaning: pricingText(summary.formulaOutputMeaning),
+    base: base ? {
+      perSqftCents: finiteNumber(base.perSqftCents),
+      perPieceCents: finiteNumber(base.perPieceCents),
+      minimumChargeCents: finiteNumber(base.minimumChargeCents),
+    } : null,
+    matrix: matrix ? {
+      axes: matrix.axes.slice(0, 16).map(axis => pricingText(axis)),
+      axisCount: matrix.axes.length,
+      rows: matrix.rows,
+      unit: pricingText(matrix.unit),
+    } : null,
+    groups: summary.groups.map(group => ({ id: pricingText(group.id), key: pricingText(group.key), label: pricingText(group.label) })),
+    inputCount: summary.inputCount,
+    inputs: summary.inputs.map(input => {
+      const choices = input.choices?.slice(0, choiceLimit) ?? [];
+      return {
+        id: pricingText(input.id), selectionKey: pricingText(input.selectionKey), type: pricingText(input.type),
+        label: pricingText(input.label), status: pricingText(input.status), required: input.required,
+        defaultValue: Array.isArray(input.defaultValue) ? input.defaultValue.slice(0, 8).map(selectionValue) : selectionValue(input.defaultValue),
+        choiceCount: input.choiceCount,
+        nextChoiceOffset: offset + choices.length < input.choiceCount ? offset + choices.length : null,
+        choices: choices.map((choice: { value: unknown; label: unknown; priced: boolean }) => ({
+          value: selectionValue(choice.value), label: pricingText(choice.label), priced: choice.priced,
+        })),
+      };
+    }),
+  };
+}
+
+export function projectMcpProductConfiguration(data: unknown, args: Record<string, unknown>) {
+  const summary = data as {
+    productId: string; name: string; active: ConfigurationSummary | null; draft: ConfigurationSummary | null;
+    pricingSource: { engine: unknown; profileKey: unknown; formulaId: unknown; manualFormula: unknown; measurementMode: unknown };
+  };
+  const { engine, profileKey, formulaId, manualFormula, measurementMode } = summary.pricingSource;
+  return {
+    productId: summary.productId,
+    name: summary.name,
+    pricingSource: {
+      engine: pricingText(engine), profileKey: pricingText(profileKey), formulaId: pricingText(formulaId),
+      manualFormula: pricingText(manualFormula, 4000), measurementMode: pricingText(measurementMode),
+    },
+    active: mcpConfigurationSummary(summary.active, args),
+    draft: mcpConfigurationSummary(summary.draft, args),
+  };
+}
+
 const treeDelivery=new WeakMap<object,TreePair>();
 export function nativeTreeResponse(result:unknown) {const data=treeDelivery.get(result as object);if(!data)throw new Error('Missing native editor response');return data;}
 export function registerProductEditorStaffOperations(app: Express) {
@@ -191,7 +268,10 @@ export function registerProductEditorStaffOperations(app: Express) {
   }));
   registry.register(defineStaffRead({...policy,available:() => true,id:'products.live_configuration',description:'Read native active and draft configuration IDs, option keys and choice values, defaults, matrix axes, and pricing source. Request the full tree only if necessary.',
     inputGuidance:{view:'Summary is the default. Use inputKey and choiceOffset for additional choices. Use tree only if you need the complete native configuration.'},
-    transports:[{method:'GET',path:'/api/products/:productId/pbv2/tree'}], input:target.extend({draftTreeVersionId:z.string().min(1).optional(),view:configurationView.optional(),inputKey:z.string().min(1).max(160).optional(),choiceOffset:z.number().int().min(0).max(10000).optional()}),read:async (actor,{productId,draftTreeVersionId}:TreeReadInput) => {
+    transports:[{method:'GET',path:'/api/products/:productId/pbv2/tree'}],
+    input:configurationInput.extend({draftTreeVersionId:z.string().min(1).optional()}),
+    mcpRead:{input:configurationInput.extend({view:z.literal('summary').optional()}),project:projectMcpProductConfiguration},
+    read:async (actor,{productId,draftTreeVersionId}:TreeReadInput) => {
     const {db}=await import('../../db');
     const [product]=await db.select().from(products).where(and(eq(products.id,productId),eq(products.organizationId,actor.organizationId))).limit(1);
     if(!product)throw new StaffOperationError(404,'Product not found');

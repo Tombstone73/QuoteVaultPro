@@ -27,14 +27,14 @@ const kpiEvidence: ReadEvidencePolicy = {
 };
 
 export const dashboardSummary = defineStaffRead({
-  ...staff, id: 'reports.dashboard.summary', description: 'Read dashboard KPI cards with role-appropriate financial metrics.',
+  ...staff, id: 'reports.dashboard.summary', mcpRead: true, description: 'Read dashboard KPI cards with role-appropriate financial metrics.',
   transports: [{ method: 'GET', path: '/api/dashboard/summary' }], input: empty,
   evidence: kpiEvidence,
   read: actor => getDashboardSummary(actor.organizationId, new Date(), { canReadFinance: canReadWorkValue(actor.organizationRole) }),
 });
 
 export const lowInventory = defineStaffRead({
-  ...staff, id: 'reports.dashboard.low_inventory', description: 'List low inventory dashboard items ordered by stock deficit.',
+  ...staff, id: 'reports.dashboard.low_inventory', mcpRead: true, description: 'List low inventory dashboard items ordered by stock deficit.',
   transports: [{ method: 'GET', path: '/api/dashboard/low-inventory' }], input: z.object({ limit: z.number().default(25) }).strict(),
   read: async (actor, { limit }) => ({ items: await getLowInventoryDashboardItems(actor.organizationId, limit) }),
 });
@@ -76,7 +76,7 @@ export const workValue = defineStaffRead({
 });
 
 export const operationalSummary = defineStaffRead({
-  ...staff, id: 'reports.operations.summary', description: 'Read sidebar badge counts. Use view attention for queue-level design, proof, prepress, production and fulfillment counts. These are not a list of matching job IDs.',
+  ...staff, id: 'reports.operations.summary', mcpRead: true, description: 'Read sidebar badge counts. Use view attention for queue-level design, proof, prepress, production and fulfillment counts. These are not a list of matching job IDs.',
   transports: [{ method: 'GET', path: '/api/operational-summary' }], input:z.object({view:z.literal('attention').optional()}).strict(),
   evidence: {version:1,capture:()=>({view:0,rows:[]}),reauthorize:async (_actor,r)=>r.view===0&&r.rows.length===0},
   async read(actor,{view}) {

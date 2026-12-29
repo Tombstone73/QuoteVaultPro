@@ -55,13 +55,14 @@ export const internalQuoteRole=(role:string|null)=>['owner','admin','manager','e
 export const quoteTarget=z.object({quoteId:z.string().min(1)}).strict();
 const adminFilters=z.object({searchUser:text,searchCustomer:text,searchProduct:text,startDate:text,endDate:text,minQuantity:text,maxQuantity:text}).strict();
 const admin=(a:{organizationRole:string|null})=>hasAdminOrOwnerOperationalRole(a.organizationRole);
-export const adminQuotes=defineStaffRead({id:'quotes.admin_list',description:'List active quotes using native administrator filters.',transports:[{method:'GET',path:'/api/admin/quotes'}],input:adminFilters,available:admin,authorize:()=>{},read:async(a,i)=>(await storage.getAllQuotes(a.organizationId,i)).map(projectQuoteRow)});
+export const adminQuotes=defineStaffRead({id:'quotes.admin_list', mcpRead: true,description:'List active quotes using native administrator filters.',transports:[{method:'GET',path:'/api/admin/quotes'}],input:adminFilters,available:admin,authorize:()=>{},read:async(a,i)=>(await storage.getAllQuotes(a.organizationId,i)).map(projectQuoteRow)});
 export const adminQuoteCsv=defineStaffRead({id:'quotes.admin_export',description:'Download the administrator active-quote line CSV.',transports:[{method:'GET',path:'/api/admin/quotes/export'}],input:z.object({}).strict(),available:admin,authorize:()=>{},read:()=>({authenticatedUrl:'/api/admin/quotes/export'})});
 export const quoteCsv=defineStaffRead({id:'quotes.export',description:'Download all matching ordinary quote list rows as CSV with the selected columns.',transports:[{method:'GET',path:'/api/quotes/export.csv'}],input:z.object({...fields,sortDir:text,columns:text,includeHeaders:text}).strict(),available:()=>true,authorize:()=>{},read:(_a,i)=>({authenticatedUrl:'/api/quotes/export.csv?'+new URLSearchParams(Object.entries(i).filter((p):p is [string,string]=>p[1]!==undefined)).toString()})});
 export const quotePdf=defineStaffRead({id:'quotes.pdf',description:'Open an authenticated staff quote PDF preview or download.',transports:[{method:'GET',path:'/api/quotes/:id/pdf'}],input:quoteTarget.extend({disposition:z.enum(['inline','download']).optional()}),available:a=>internalQuoteRole(a.organizationRole),authorize:async(a,i)=>{if(!await storage.getQuoteById(a.organizationId,i.quoteId))throw new StaffOperationError(404,'Quote not found');},read:(_a,i)=>({authenticatedUrl:`/api/quotes/${encodeURIComponent(i.quoteId)}/pdf?disposition=${i.disposition??'inline'}`})});
 
 export const quoteListOperation = defineStaffRead({
   id: 'quotes.list', description: 'Search the staff quote list. Use view summary for a bounded page of quote links, customer names, totals and effective workflow states. Sort by date or total; sent dates are not stored. Pending status is not the tenant-wide approval queue.',
+  mcpRead: { input: listInput.omit({ includeThumbnails: true }).extend({ view: z.literal('summary').default('summary') }) },
   evidence:listReadEvidence(async (actor,onlyIds,view)=>{
     const filters={onlyIds,userRole:actor.organizationRole ?? undefined};
     if (view===1) {

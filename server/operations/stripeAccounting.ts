@@ -14,13 +14,13 @@ const invoice = z.object({invoiceId:id}).strict();
 const recovery = invoice.extend({paymentId:id,refundRequestId:id});
 const transport = (method:'GET'|'POST',path:string) => [{method,path}];
 
-export const orderPaymentResolution = defineStaffRead({id:'orders.paymentResolution',description:'Inspect payable invoices and the next native staff action. Card collection and confirmation require attended checkout.',
+export const orderPaymentResolution = defineStaffRead({id:'orders.paymentResolution', mcpRead: true,description:'Inspect payable invoices and the next native staff action. Card collection and confirmation require attended checkout.',
   transports:transport('GET','/api/orders/:orderId/payment-resolution'),input:z.object({orderId:id}).strict(),available:()=>true,authorize:()=>{},
   async read(a,i){const result=await resolveOrderPayment({organizationId:a.organizationId,...i});if(!result)throw new StaffOperationError(404,'Order not found');return result;},
   projectForDispatch(_a,data){const r=data as NonNullable<Awaited<ReturnType<typeof resolveOrderPayment>>>;return {orderId:r.orderId,resolutionStatus:r.resolutionStatus,payable:r.payable,blockedReason:r.blockedReason,amountDueCents:r.amountDueCents,selectedInvoiceId:r.selectedInvoice?.id??null,invoiceCandidates:r.invoiceCandidates.map(({id,displayNumber,status,remainingBalanceCents,payable,blockedReason})=>({id,displayNumber,status,remainingBalanceCents,payable,blockedReason})),availablePaymentMethods:r.availablePaymentMethods,recommendedAction:r.recommendedAction};},
 });
 
-export const listRefundRequests = defineStaffRead({id:'invoices.stripeRefundRequests',description:'List durable Stripe refund requests, amounts and reconciliation status on one invoice.',
+export const listRefundRequests = defineStaffRead({id:'invoices.stripeRefundRequests', mcpRead: true,description:'List durable Stripe refund requests, amounts and reconciliation status on one invoice.',
   transports:transport('GET','/api/invoices/:invoiceId/stripe/refund-requests'),input:invoice,available:stripeAdmin,
   async authorize(a,i){const [row]=await db.select({id:invoices.id}).from(invoices).where(and(eq(invoices.organizationId,a.organizationId),eq(invoices.id,i.invoiceId))).limit(1);if(!row)throw new StaffOperationError(404,'Invoice not found');},
   read:(a,i)=>db.select({id:stripeRefundRequests.id,paymentId:stripeRefundRequests.paymentId,status:stripeRefundRequests.status,amountCents:stripeRefundRequests.amountCents,createdAt:stripeRefundRequests.createdAt,updatedAt:stripeRefundRequests.updatedAt}).from(stripeRefundRequests).where(and(eq(stripeRefundRequests.organizationId,a.organizationId),eq(stripeRefundRequests.invoiceId,i.invoiceId))).orderBy(desc(stripeRefundRequests.createdAt)),

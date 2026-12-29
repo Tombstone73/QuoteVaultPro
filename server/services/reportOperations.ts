@@ -31,7 +31,7 @@ export async function filteredReceivables(organizationId: string, input: z.infer
       jobStatus: text(input.jobStatus) as AccountsReceivableFilters['jobStatus'], overdueOnly: String(input.overdue).toLowerCase() === 'true' } });
 }
 
-export const arReport = defineStaffRead({ ...scoped, id: 'reports.accounts_receivable', description: 'Outstanding invoices, filtered totals, and one page of matching rows.', input: arQuery,
+export const arReport = defineStaffRead({ ...scoped, id: 'reports.accounts_receivable', mcpRead: true, description: 'Outstanding invoices, filtered totals, and one page of matching rows.', input: arQuery,
   transports: [{ method: 'GET', path: '/api/reports/accounts-receivable' }],
   async read(actor, input) {
     const { rows, ...report } = await filteredReceivables(actor.organizationId, input);
@@ -50,7 +50,7 @@ export const arExport = defineStaffRead({ ...scoped, id: 'reports.accounts_recei
       contentType: format === 'csv' ? 'text/csv; charset=utf-8' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' };
   } });
 
-export const productionReport = defineStaffRead({ ...scoped, id: 'reports.daily_production', description: 'Daily Production List for this organization.', input: z.object({}).strict(),
+export const productionReport = defineStaffRead({ ...scoped, id: 'reports.daily_production', mcpRead: true, description: 'Daily Production List for this organization.', input: z.object({}).strict(),
   transports: [{ method: 'GET', path: '/api/reports/daily-production' }],
   async read(actor) { const { getDailyProductionReport } = await import('./dailyProductionReport'); return getDailyProductionReport(actor.organizationId); } });
 export const productionPdf = defineStaffRead({ ...scoped, id: 'reports.daily_production_pdf', description: 'Authenticated PDF download for a Daily Production List view.', input: z.object({ view: dailyView }).strict(),

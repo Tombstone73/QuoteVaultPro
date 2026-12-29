@@ -1,7 +1,7 @@
 import {invoiceBrowserValidate} from '../operations/stripeCheckoutValidation';
 import {invoiceBrowserStart,invoiceBrowserConfirm} from '../operations/singleCardCheckout';
 import { registerPaymentHistoryRoutes } from "./paymentHistory.routes";
-import { invoiceDetailForDispatch, invoiceQueueForDispatch } from '../operations/invoiceReadProjection';
+import { invoiceDetailForDispatch, invoiceListForMcp, invoiceQueueForDispatch } from '../operations/invoiceReadProjection';
 import { orderPaymentResolution,listRefundRequests,reconcileEvent,reconcileRefund } from '../operations/stripeAccounting';
 import { requestStripeRefund,submitReservedStripeRefund } from '../operations/stripeRefundRequest';
 import { cancelInvoiceQueue, resolveInvoiceQueue, reviewStatusQueue } from '../operations/invoiceQueue';
@@ -252,20 +252,20 @@ export async function registerMvpInvoicingRoutes(
     execute: (actor, input, tx) => upsertInvoiceReminderSettingsForOrg(actor.organizationId, input, tx),
   }));
   operations.register(defineStaffRead({
-    id: 'invoices.emailQueue', description: 'Inspect the organization invoice email queue without processing delivery jobs.',
+    id: 'invoices.emailQueue', mcpRead: true, description: 'Inspect the organization invoice email queue without processing delivery jobs.',
     transports: [{ method: 'GET', path: '/api/invoices/email-queue' }], available: ownerAdmin, authorize: () => {},
     input: z.object({ view: z.enum(['active','failed','sent','canceled','superseded','all']).default('active'), page: z.number().int().positive().default(1), pageSize: z.number().int().min(1).max(100).default(25) }).strict(),
     read: (actor, input) => listInvoiceEmailDeliveryJobs({ ...input, organizationId: actor.organizationId }),
     projectForDispatch: (_actor, data) => invoiceQueueForDispatch(data),
   }));
   operations.register(defineStaffRead({
-    id: 'invoices.inspectQueueReconciliation', description: 'Inspect invoice email queue supersession without resolving or retrying delivery.',
+    id: 'invoices.inspectQueueReconciliation', mcpRead: true, description: 'Inspect invoice email queue supersession without resolving or retrying delivery.',
     transports: [{ method: 'GET', path: '/api/invoices/email-queue/reconciliation' }], available: ownerAdmin, authorize: () => {},
     input: z.object({ invoiceId: z.string().min(1).max(128) }).strict(),
     read: (actor, { invoiceId }) => inspectInvoiceQueueSupersession(actor.organizationId, invoiceId),
   }));
   operations.register(defineStaffRead({
-    id: 'invoices.reminderSettings', description: 'Read organization invoice reminder settings.',
+    id: 'invoices.reminderSettings', mcpRead: true, description: 'Read organization invoice reminder settings.',
     transports: [{ method: 'GET', path: '/api/invoices/reminder-settings' }], available: ownerAdmin, authorize: () => {}, input: z.object({}).strict(),
     read: actor => getInvoiceReminderSettingsForOrg(actor.organizationId),
   }));
@@ -1405,6 +1405,14 @@ export async function registerMvpInvoicingRoutes(
     sendStatus: values, lastSent: text, totalMin: text, totalMax: text, paidMin: text, paidMax: text, balanceMin: text,
     balanceMax: text, jobStatus: values, excludeCustomerId: text, excludeCustomerIds: values }).strict();
   operations.register(defineStaffRead({ id: 'invoices.list', description: 'Invoice list with date, status, customer and selection filters. totalsByCurrency covers every filtered invoice before pagination, not balance or tenant-wide dashboard metrics.',
+    mcpRead: {
+      input: listQuery.omit({ limit: true, includeSummary: true }).extend({
+        pageSize: z.string().regex(/^(?:[1-9]|[1-4][0-9]|50)$/).default('20'),
+        page: z.string().regex(/^[1-9][0-9]{0,4}$/).optional(),
+        offset: z.string().regex(/^[0-9]{1,5}$/).optional(),
+      }),
+      project: invoiceListForMcp,
+    },
     transports: [{ method: 'GET', path: '/api/invoices' }], input: listQuery, available: () => true, authorize: () => {},
     async read({ organizationId, permissions }, query) {
       const statusValues = invoiceListQueryValues(query.status, ['draft', 'finalized', 'sent', 'unpaid', 'partially_paid', 'credit', 'paid', 'paid_historical', 'overdue', 'billed', 'void'], 'status');
@@ -1565,7 +1573,7 @@ export async function registerMvpInvoicingRoutes(
     },
   }));
   const matchingPaymentInvoices = defineStaffRead({
-    id: 'invoices.customerPaymentSelection',
+    id: 'invoices.customerPaymentSelection', mcpRead: true,
     description: 'Read the exact payable invoice identifiers and balances in a single customer invoice filter.',
     transports: [{ method: 'GET', path: '/api/invoices/customer-payment/matching' }],
     input: z.object({ customerId: z.string().trim().min(1).max(128), filter: z.enum(customerInvoiceFilters), search: z.string().optional() }).strict(),
@@ -1728,7 +1736,7 @@ export async function registerMvpInvoicingRoutes(
         importedInvoiceDiscovery,
       };
   }
-  operations.register(defineStaffRead({ id: 'invoices.detail', description: 'Read the staff invoice detail, payment rollup and imported line presentation.',
+  operations.register(defineStaffRead({ id: 'invoices.detail', mcpRead: true, description: 'Read the staff invoice detail, payment rollup and imported line presentation.',
     transports: [{ method: 'GET', path: '/api/invoices/:id' }], input: z.object({ invoiceId: z.string().min(1).max(128) }).strict(), available: () => true, authorize: () => {},
     read: readInvoiceDetail, projectForDispatch: (_actor, data) => invoiceDetailForDispatch(data),
   }));
@@ -2507,7 +2515,7 @@ export async function registerMvpInvoicingRoutes(
   // GET /api/invoices/:id/reminder-history
   // Returns all reminder log entries for an invoice (sent + failed), newest first.
   // ---------------------------------------------------------------------------
-  operations.register(defineStaffRead({ ...staffInvoiceRead, id:'invoices.reminderHistory', description:'Read the last 50 reminder delivery attempts for this invoice.',
+  operations.register(defineStaffRead({ ...staffInvoiceRead, id:'invoices.reminderHistory', mcpRead: true, description:'Read the last 50 reminder delivery attempts for this invoice.',
     transports:[{method:'GET',path:'/api/invoices/:id/reminder-history'}], async read({organizationId},{invoiceId}) {
 
       // Verify the invoice belongs to this org

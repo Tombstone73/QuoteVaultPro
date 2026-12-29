@@ -251,7 +251,7 @@ export function registerProductionRunRoutes(app: Express, deps: { isAuthenticate
     },
     execute: (actor, input, tx) => transitionProductionRunInTransaction(tx, { organizationId: actor.organizationId, actorUserId: actor.userId, ...input, action }),
   }));
-  operations.register(defineStaffRead({ id: 'production.runs.list', description: 'List production runs with their member quantities and station board state.', transports: [{ method: 'GET', path: '/api/production/runs' }], input: z.object({ orderId: z.string().optional(), station: z.string().optional(), status: z.enum(['queued', 'in_progress', 'done']).optional() }).strict(), available: () => true, authorize: () => {}, read: async ({organizationId}, query) => {
+  operations.register(defineStaffRead({ id: 'production.runs.list', mcpRead: true, description: 'List production runs with their member quantities and station board state.', transports: [{ method: 'GET', path: '/api/production/runs' }], input: z.object({ orderId: z.string().optional(), station: z.string().optional(), status: z.enum(['queued', 'in_progress', 'done']).optional() }).strict(), available: () => true, authorize: () => {}, read: async ({organizationId}, query) => {
       const station = normalizeProductionStationKey(query.station);
       // History and order queries retain their existing contract. Canonical
       // identities prevent legacy station aliases from losing containers.

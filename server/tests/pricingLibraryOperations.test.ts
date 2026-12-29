@@ -6,6 +6,7 @@ import { staffOperationsFor } from '../operations';
 const stored = {id:'formula',name:'Flat goods',expression:'unitCost * sheets',config:{unitCost:12.345},isActive:true};
 const product = {id:'linked',name:'Poster',costPerUnit:'12.345'};
 const template = {id:'template',name:'Shop template',formula:stored.expression,isActive:true};
+const secondTemplate = {id:'second-template',name:'Z fold template',formula:'1'.repeat(8001),isActive:true};
 const audit:unknown[]=[];
 const writes:unknown[]=[];
 const tx = {insert:()=>({values:async(v:unknown)=>{audit.push(v);}})};
@@ -13,7 +14,8 @@ jest.unstable_mockModule('../db',()=>({db:{transaction:(run:(t:typeof tx)=>unkno
 jest.unstable_mockModule('../storage/shared.repo',()=>({SharedRepository:class {
   async getPricingFormulaById(org:string,id:string){return org==='shop'&&id===stored.id?stored:undefined;}
   async getPricingFormulaWithProducts(org:string,id:string){return await this.getPricingFormulaById(org,id)?{formula:stored,products:[product]}:null;}
-  async getFormulaTemplateById(org:string,id:string){return org==='shop'&&id===template.id?template:undefined;}
+  async getFormulaTemplateById(org:string,id:string){return org==='shop'?[template,secondTemplate].find(row=>row.id===id):undefined;}
+  async getAllFormulaTemplates(org:string){return org==='shop'?[template,secondTemplate]:[];}
   async getProductsByFormulaTemplate(){return [product];}
   async getPricingFormulas(){return [stored];}
   async updatePricingFormula(org:string,id:string,patch:unknown){writes.push({org,id,patch});return {...stored,...(patch as object)};}
@@ -61,4 +63,21 @@ test('gateway dispatch reads and prepares concrete reviews but cannot write, eva
   expect((await call('pricing.inspect_template',{id:'template'},'employee')).status).toBe('rejected');
   expect((await call('pricing.delete_formula',{id:'formula'},'admin','other')).status).toBe('rejected');
   expect([audit.length,writes.length]).toEqual(start);
+});
+
+test('V3 pages authorized template metadata and returns a bounded expression only on detail',async()=>{
+  const operations = staffOperationsFor(app);
+  const owner = {userId:'staff',organizationId:'shop',organizationRole:'owner',permissions:['assistant.internal_staff']};
+  const first = await operations.readForMcp('pricing.list_templates',owner,{limit:1});
+  expect(first.data).toEqual({items:[{id:template.id,name:template.name,isActive:true}],total:2,nextOffset:1});
+  expect((await operations.readForMcp('pricing.list_templates',owner,{offset:1,limit:1})).data)
+    .toEqual({items:[{id:secondTemplate.id,name:secondTemplate.name,isActive:true}],total:2,nextOffset:null});
+  expect((await operations.readForMcp('pricing.inspect_template',owner,{id:template.id})).data)
+    .toMatchObject({formula:template.formula,formulaOmittedForLength:false});
+  expect((await operations.readForMcp('pricing.inspect_template',owner,{id:secondTemplate.id})).data)
+    .toMatchObject({formula:null,formulaOmittedForLength:true});
+  await expect(operations.readForMcp('pricing.list_templates',owner,{limit:26})).rejects.toThrow();
+  await expect(operations.readForMcp('pricing.inspect_template',{...owner,organizationRole:'employee'},{id:template.id})).rejects.toThrow();
+  await expect(operations.readForMcp('pricing.inspect_template',{...owner,organizationId:'other'},{id:template.id})).rejects.toThrow();
+  expect(await operations.read('pricing.list_templates',owner,{})).toEqual([template,secondTemplate]);
 });

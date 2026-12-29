@@ -58,7 +58,7 @@ export const firstProofDraft = defineStaffProtected({ ...staff, id: 'proofing.cr
     return { proofVersionId: version.id, status: version.status, authenticatedUrl: `/api/proofing/versions/${encodeURIComponent(version.id)}/file/content` };
   },
 });
-export const proofQueue = defineStaffRead({ ...staff, id: 'proofing.queue', description: 'Read the current staff proofing queue.',
+export const proofQueue = defineStaffRead({ ...staff, id: 'proofing.queue', mcpRead: true, description: 'Read the current staff proofing queue.',
   transports: [{ method: 'GET', path: '/api/proofing/queue' }], input: z.object({ slice: proofQueueSliceSchema.default('all') }).strict(),
   read: ({ organizationId }, { slice }) => listProofingQueue(db, { organizationId, slice }),
 });

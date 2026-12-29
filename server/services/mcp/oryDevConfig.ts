@@ -9,6 +9,7 @@ export type OryDevConfig = {
   resource: string;
   issuer: string;
   webOrigin: string;
+  tokenEndpointAuthMethod?: 'client_secret_basic';
 };
 
 /** The PH consent bridge is absent until the DEV resource server and Ory are fully configured. */

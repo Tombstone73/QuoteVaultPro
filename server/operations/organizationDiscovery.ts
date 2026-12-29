@@ -41,7 +41,7 @@ export const orgSelection = defineStaffRead({ ...policy, id: 'organization.mySel
 export const orgMemberships = defineStaffRead({ ...policy, id: 'organization.myMemberships',
   description: 'List your own organization memberships, including their roles and default flags. Changing your default does not switch this conversation.',
   transports: [{ method: 'GET', path: '/api/organizations' }], read: a => getUserOrganizations(a.userId) });
-export const currentOrg = defineStaffRead({ ...policy, id: 'organization.current', description: 'Identify the organization for this conversation.',
+export const currentOrg = defineStaffRead({ ...policy, id: 'organization.current', mcpRead: true, description: 'Identify the organization for this conversation.',
   transports: [{ method: 'GET', path: '/api/organization/current' }], read: a => readCurrentOrg(a.organizationId),
   projectForDispatch: (_actor, data) => {
     const org = data as Awaited<ReturnType<typeof readCurrentOrg>>;

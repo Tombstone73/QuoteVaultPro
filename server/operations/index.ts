@@ -95,6 +95,12 @@ type Policy<S extends Schema> = {
   choices?(actor: StaffOperationActor): Result<Record<string, unknown>>;
 };
 type Read<S extends Schema> = Policy<S> & {
+  /** Set only after reviewing the dispatch schema, effects and returned fields for an external tenant read. */
+  mcpRead?: true | {
+    input?: Schema;
+    nativeInput?(args: Record<string, unknown>): Record<string, unknown>;
+    project?(data: unknown, args: Record<string, unknown>): unknown;
+  };
   /** Optional narrower advertised input for this transport. Runtime input stays authoritative. */
   dispatchInput?(actor: StaffOperationActor): Schema;
   /** Optional narrower projection for release outside the native UI (e.g. raw audit payloads). */
@@ -108,7 +114,7 @@ type Read<S extends Schema> = Policy<S> & {
   /** Single-record result with a canonical staff link; null means the record was not visible. */
   recordLink?(data: unknown): { label: string; href: string; entityId: string };
   sourceLinks?(data: unknown, input: z.output<S>): { label: string; href: string; entityId: string }[];
-  read(actor: StaffOperationActor, input: z.output<S>): Result<unknown>;
+  read(actor: StaffOperationActor, input: z.output<S>, transport?: 'mcp'): Result<unknown>;
 };
 type Preview = { summary: string; details: Record<string, unknown> };
 type Protected<S extends Schema> = Policy<S> & {
@@ -237,6 +243,7 @@ export class StaffOperationRegistry {
     if (!/^[a-z][a-zA-Z0-9_.-]*$/.test(op.id) || !op.description.trim()) throw new Error('Invalid staff operation metadata');
     if (this.operations.has(op.id)) throw new Error(`Duplicate staff operation: ${op.id}`);
     checkSchema(op.input, true);
+    if (op.kind === 'read' && typeof op.mcpRead === 'object' && op.mcpRead.input) checkSchema(op.mcpRead.input, true);
     if ((!composed && !op.transports?.length) || op.transports.some(t => !t.path.startsWith('/api/') || !['GET', 'POST', 'PATCH', 'DELETE', 'PUT'].includes(t.method))) {
       throw new Error(`Staff operation ${op.id} must identify its native transport`);
     }
@@ -290,6 +297,15 @@ export class StaffOperationRegistry {
     return Array.from(this.operations.values(), op => ({ id: op.id, transports: op.transports.filter(t=>t.kind!=='attended-payment'||this.attendedPosts.get(t.path)===op.id).map(t=>({...t})) }));
   }
 
+  mcpReadDisposition(id: string) {
+    const op = this.operations.get(id);
+    if (!op) return 'unregistered';
+    if (op.kind !== 'read') return 'protected';
+    if (op.requiresHistory || op.evidence?.requireReceipt) return 'requires_ph_history';
+    if (op.transports.some(transport => transport.kind)) return 'requires_native_transport';
+    return op.mcpRead ? 'available' : 'external_projection_unreviewed';
+  }
+
   async discover(actor: StaffOperationActor, ids?: readonly string[], query = '') {
     return this.authorizedCatalog(actor, ids, query);
   }
@@ -304,12 +320,16 @@ export class StaffOperationRegistry {
     });
   }
 
-  async discoverPage(actor: StaffOperationActor, options: { query?: string; ids?: readonly string[]; offset?: number; limit?: number; compact?: boolean }) {
-    const visible = await this.authorizedCatalog(actor, options.ids, options.query);
+  async discoverPage(actor: StaffOperationActor, options: { query?: string; ids?: readonly string[]; offset?: number; limit?: number; compact?: boolean; mcp?: boolean }) {
+    const ids = options.mcp ? (options.ids ?? Array.from(this.operations.keys()))
+      .filter(id => this.mcpReadDisposition(id) === 'available') : options.ids;
+    const visible = await this.authorizedCatalog(actor, ids, options.query);
     const offset = options.offset ?? 0;
     const page = visible.slice(offset, options.limit === undefined ? undefined : offset + options.limit);
     return { total: visible.length, page: page.map(entry => {
-      const schema = operationInputSchema(this.operations.get(entry.id)!, actor);
+      const op = this.operations.get(entry.id)!;
+      const external = options.mcp && op.kind === 'read' && typeof op.mcpRead === 'object' ? op.mcpRead.input : undefined;
+      const schema = external ? zodToJsonSchema(external, { $refStrategy: 'none' }) : operationInputSchema(op, actor);
       return options.compact ? { ...entry, input: compactInput(schema as Record<string, unknown>) }
         : { ...entry, inputSchema: schema };
     }) };
@@ -406,20 +426,40 @@ export class StaffOperationRegistry {
     return this.readWithReceipt(id,actor,raw,false);
   }
 
+  async readForMcp(id: string, actor: StaffOperationActor, raw: unknown) {
+    if (this.mcpReadDisposition(id) !== 'available') throw new StaffOperationUnavailable();
+    const op = await this.lookup(id, actor);
+    if (op.kind !== 'read') throw new StaffOperationUnavailable();
+    const external = typeof op.mcpRead === 'object' ? op.mcpRead : undefined;
+    let args: Record<string, unknown> = {};
+    if (external?.input) {
+      const parsed = await external.input.safeParseAsync(raw);
+      if (!parsed.success) throw new StaffInputValidationError(parsed.error);
+      args = parsed.data;
+      raw = external.nativeInput?.(args) ?? args;
+    }
+    const result = await this.dispatchRead(op, actor, raw, false, 'mcp');
+    return external?.project ? { ...result, data: external.project(result.data, args) } : result;
+  }
+
   async readWithReceipt(id:string, actor:StaffOperationActor, raw:unknown, captureReceipt=true) {
     const op=await this.lookup(id,actor);
     if(op.kind!=='read') throw new StaffOperationError(400,'Operation is not a read');
+    return this.dispatchRead(op, actor, raw, captureReceipt);
+  }
+
+  private async dispatchRead(op: Extract<Operation, {kind:'read'}>, actor: StaffOperationActor, raw: unknown, captureReceipt: boolean, transport?: 'mcp') {
     if(op.dispatchInput){
       const validated=await op.dispatchInput(actor).safeParseAsync(raw);
       if(!validated.success) throw new StaffInputValidationError(validated.error);
     }
     const input=await this.authorizedInput(op,actor,raw);
-    const native=await op.read(actor,input);
+    const native=await (transport ? op.read(actor,input,transport) : op.read(actor,input));
     const data=op.projectForDispatch ? op.projectForDispatch(actor,native,input) : native;
     let receipt:ReadReceipt|null=null;
     if (captureReceipt && op?.kind==='read' && op.evidence) try {
       const projection=readProjectionSchema.parse(op.evidence.capture(data,input,actor)), version=op.evidence.version;
-      receipt=readReceiptSchema.parse({version,projection,binding:fingerprint([actor.organizationId,actor.userId,id,version,projection])});
+      receipt=readReceiptSchema.parse({version,projection,binding:fingerprint([actor.organizationId,actor.userId,op.id,version,projection])});
     } catch {
       if (op.evidence.requireReceipt || op.requiresHistory) throw new StaffOperationError(422,'This projection cannot be verified for conversation history. Use the browser view.');
     }

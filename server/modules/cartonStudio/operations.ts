@@ -170,6 +170,10 @@ export function cartonOperations(database: Database) {
       authorize: () => {},
       read: (a, i) => work(ctx(a), i),
       projectForDispatch: (_a, result) => compact(result),
+      ...(name === "calculate" && { mcpRead: { project: (data: unknown) => ({
+        ...(data as ReturnType<typeof summary>),
+        units: { length: "inches", time: "seconds", remnantArea: "square inches", cost: "same currency as the supplied costs" },
+      }) } }),
       evidence: ["calculate", "preview"].includes(name)
         ? tenantProjectionEvidence()
         : nativeReplayEvidence(op, recheck),

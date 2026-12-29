@@ -25,7 +25,7 @@ async function note(a:Actor,id:string,tx?:Tx){
   const query=(tx??db).select().from(quoteListNotes).where(and(eq(quoteListNotes.organizationId,a.organizationId),eq(quoteListNotes.quoteId,id)));
   return (await(tx?query.for('update'):query))[0]??null;
 }
-export const getListNote=defineStaffRead({id:'quotes.list_note',input:quoteTarget,description:'Read the tenant-scoped quote list annotation.',transports:[{method:'GET',path:'/api/quotes/:id/list-note'}],available:()=>true,authorize:()=>{},read:async(a,i)=>({listLabel:(await note(a,i.quoteId))?.listLabel||null})});
+export const getListNote=defineStaffRead({id:'quotes.list_note', mcpRead: true,input:quoteTarget,description:'Read the tenant-scoped quote list annotation.',transports:[{method:'GET',path:'/api/quotes/:id/list-note'}],available:()=>true,authorize:()=>{},read:async(a,i)=>({listLabel:(await note(a,i.quoteId))?.listLabel||null})});
 export const setListNote=defineStaffProtected({id:'quotes.set_list_note',version:'1',input:quoteTarget.extend({listLabel:z.string().nullable().optional()}),description:'Set or clear list flags, including on a locked quote.',effects:['Replace the quote list annotation and record its editor'],transports:[{method:'PUT',path:'/api/quotes/:id/list-note'}],available:()=>true,
   authorize:async(a,i,tx)=>{await lifecycleQuote(a,i.quoteId,tx,true);},
   async preview(a,i,tx){const q=await lifecycleQuote(a,i.quoteId,tx,true),before=await note(a,i.quoteId,tx);return {revision:digest([q.revision,before]),summary:`Update flags on quote ${q.quoteNumber}`,details:{quoteId:q.id,before:before?.listLabel??null,after:i.listLabel||null}};},

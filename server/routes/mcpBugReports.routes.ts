@@ -1,5 +1,5 @@
-/** DEV-only MCP resource server. No employee session or cookie is accepted here. */
-import type { Express, Request, RequestHandler } from "express";
+/** MCP resource server. No employee session or cookie is accepted here. */
+import type { Express, Request, RequestHandler, Response } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -9,6 +9,8 @@ import { getRequestOrganizationId } from "../tenantContext";
 import { mayReadBugReports, readSharedBugReport } from "../services/bugReports/readSharedBugReport";
 import { redactReportText } from "../lib/bugReportSharing";
 import { staffOperationsFor } from '../operations';
+import { LIVE_OAUTH_SCOPES, LIVE_SCOPE, type LiveReadConfig } from '../services/mcp/liveReadConfig';
+import { registerNativeReadTools } from '../services/mcp/nativeReadTools';
 type AssistantReadBridge = ReturnType<typeof import("../services/mcp/assistantReadBridge").createMcpAssistantReadBridge>;
 
 const BUG_REPORT_SCOPE = "bug_reports:read";
@@ -81,25 +83,35 @@ function authUnavailable(res: import("express").Response, stage: string, status?
   return res.status(503).json({ error: "authorization_service_unavailable" });
 }
 
-export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestHandler): void {
-  const config = getMcpDevConfig();
-  // Route is absent until a DEV OAuth issuer, audience, JWKS and revocation check are configured.
+export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestHandler, live?: LiveReadConfig): void {
+  const config = live ?? getMcpDevConfig();
   if (!config) return;
+  const path = live?.path ?? '/mcp';
+  const metadataPath = `/.well-known/oauth-protected-resource${path}`;
+  const allowedTokenScopes = live ? new Set<string>(LIVE_OAUTH_SCOPES) : ALLOWED_TOKEN_SCOPES;
   const keySet = createRemoteJWKSet(new URL(config.jwks));
   let readBridgePromise: Promise<AssistantReadBridge> | undefined;
   const readBridge = () => readBridgePromise ??= import("../services/mcp/assistantReadBridge")
     .then((module) => module.createMcpAssistantReadBridge(undefined, staffOperationsFor(app)))
     .catch((error) => { readBridgePromise = undefined; throw error; });
-  app.get(["/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource"], (_req, res) => {
+  const correctHost = (req: Request) => !live || req.get('host')?.toLowerCase() === new URL(live.apiOrigin).host;
+  const denyBearer = (req: Request, res: import('express').Response, error = 'invalid_token') => {
+    if (!live) return unauthorized(req, res, config.resource, error);
+    const insufficient = error === 'insufficient_scope';
+    res.set('WWW-Authenticate', `Bearer resource_metadata="${live.apiOrigin + metadataPath}", scope="${LIVE_SCOPE}", error="${error}"`);
+    return res.status(insufficient ? 403 : 401).json({ error });
+  };
+  app.get(live ? metadataPath : [metadataPath, "/.well-known/oauth-protected-resource"], (req, res) => {
+    if (!correctHost(req)) return res.sendStatus(404);
     res.set("Cache-Control", "no-store").json({ resource: config.resource,
-      authorization_servers: [config.issuer], scopes_supported: CONNECTOR_SCOPES, bearer_methods_supported: ["header"] });
+      authorization_servers: [config.issuer], scopes_supported: live ? [LIVE_SCOPE] : CONNECTOR_SCOPES, bearer_methods_supported: ["header"] });
   });
 
   const bearerAuth: RequestHandler = async (req, res, next) => {
     res.set("Cache-Control", "private, no-store");
-    if (req.headers.cookie || req.headers["x-organization-id"]) return unauthorized(req, res, config.resource);
+    if (req.headers.cookie || req.headers["x-organization-id"]) return denyBearer(req, res);
     const match = /^Bearer ([A-Za-z0-9._~+\/-]+={0,2})$/.exec(req.get("authorization") ?? "");
-    if (!match) return unauthorized(req, res, config.resource);
+    if (!match) return denyBearer(req, res);
     let stage = "jwks";
     try {
       const { payload } = await jwtVerify(match[1], keySet, { issuer: config.issuer, audience: config.resource, algorithms: ["RS256", "ES256"] });
@@ -113,10 +125,10 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
           typeof userId !== "string" || !userId || typeof orgId !== "string" || !orgId ||
           (payload.ph_user_id !== undefined && signedExtra?.ph_user_id !== undefined && payload.ph_user_id !== signedExtra.ph_user_id) ||
           (payload.ph_org_id !== undefined && signedExtra?.ph_org_id !== undefined && payload.ph_org_id !== signedExtra.ph_org_id) ||
-          !scopes.some((scope) => scope === BUG_REPORT_SCOPE || scope === BUSINESS_READ_SCOPE) ||
-          scopes.some((scope) => !ALLOWED_TOKEN_SCOPES.has(scope)) ||
+          (!live && !scopes.some((scope) => scope === BUG_REPORT_SCOPE || scope === BUSINESS_READ_SCOPE)) ||
+          scopes.some((scope) => !allowedTokenScopes.has(scope)) ||
           signedAudiences.length !== 1 || signedAudiences[0] !== config.resource) {
-        return unauthorized(req, res, config.resource, "insufficient_scope");
+        return denyBearer(req, res, live ? "invalid_token" : "insufficient_scope");
       }
       // Ory Network's admin introspection uses a project API key, not public-client Basic auth.
       // Check every call so provider revocation takes effect without a local token cache.
@@ -139,7 +151,8 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
           payload.client_id !== config.clientId || active.client_id !== config.clientId ||
           active.exp !== payload.exp || active.exp <= Date.now() / 1000 ||
           activeScopes.length !== scopes.length || activeScopes.some((scope) => !scopes.includes(scope)) ||
-          !activeScopes.some((scope) => scope === BUG_REPORT_SCOPE || scope === BUSINESS_READ_SCOPE)) return unauthorized(req, res, config.resource);
+          (!live && !activeScopes.some((scope) => scope === BUG_REPORT_SCOPE || scope === BUSINESS_READ_SCOPE))) return denyBearer(req, res);
+      if (live && !activeScopes.includes(LIVE_SCOPE)) return denyBearer(req, res, 'insufficient_scope');
       stage = "staff_lookup";
       const user = await storage.getUser(userId);
       if (!user || user.accountType === "PORTAL_CUSTOMER" || user.mustSetPassword) {
@@ -155,7 +168,7 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
       const code = error instanceof Error && "code" in error ? error.code : undefined;
       if (stage === "jwks" && typeof code === "string" && bearerValidationErrors.has(code)) {
         if (code === "ERR_JWT_EXPIRED") console.info("[MCP auth] access_expired");
-        return unauthorized(req, res, config.resource);
+        return denyBearer(req, res);
       }
       return authUnavailable(res, stage);
     }
@@ -164,15 +177,14 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
   const discoveryMethods = new Set(["initialize", "notifications/initialized", "tools/list", "ping"]);
   const isDiscovery = (req: Request) => req.method === "POST" && discoveryMethods.has(req.body?.method);
   const authIfTool: RequestHandler = (req, res, next) => {
+    if (!correctHost(req)) return res.sendStatus(404);
     if (req.method !== "POST") return res.status(405).set("Allow", "POST").json({ error: "method_not_allowed" });
     if (isDiscovery(req)) return next();
     return bearerAuth(req, res, next);
   };
   const tenantIfTool: RequestHandler = (req, res, next) => isDiscovery(req) ? next() : tenantContext(req, res, next);
 
-  app.all("/mcp", authIfTool, tenantIfTool, async (req: Request, res) => {
-    if (!isDiscovery(req) && !mayReadBugReports(req.orgRole)) return res.status(403).json({ error: "forbidden" });
-    const server = new McpServer({ name: "TitanOS DEV", version: "1.0.0" });
+  const registerDevTools = (server: McpServer, req: Request, res: Response) => {
     server.registerTool("titanos_get_bug_report", {
       title: "Get TitanOS bug report", description: "Read one bug report by reference number in your authorized organization. Screenshots are omitted.",
       inputSchema: { reference: z.string().regex(/^[A-Z]-\d{4,8}$/).max(16) },
@@ -244,6 +256,12 @@ export function registerMcpBugReportRoutes(app: Express, tenantContext: RequestH
         return { isError: true, content: [{ type: "text" as const, text: "Read could not be completed." }] };
       }
     });
+  };
+  app.all(path, authIfTool, tenantIfTool, async (req: Request, res) => {
+    if (!isDiscovery(req) && !mayReadBugReports(req.orgRole)) return res.status(403).json({ error: "forbidden" });
+    const server = new McpServer({ name: live?.name ?? "TitanOS DEV", version: "1.0.0" });
+    if (live) registerNativeReadTools(server, staffOperationsFor(app), req, live);
+    else registerDevTools(server, req, res);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     try {
       await server.connect(transport);

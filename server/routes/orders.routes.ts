@@ -158,6 +158,7 @@ import {
 import { getClientBooleanOverride } from "../lib/clientBooleanOverride";
 import { getOrderTravelerSource } from "../services/orderTravelerSourceService";
 import { registerOrderDocumentReads } from '../operations/orderDocuments';
+import { mcpPage } from '../services/mcp/readPage';
 import {
     mergePricingIntoSpecsJson,
     resolvePersistedLineItemPricing,
@@ -1534,7 +1535,7 @@ export async function registerOrderRoutes(
     };
 
     const inspectOrderWorkflow = defineStaffRead({
-        id: 'orders.inspectWorkflow', description: 'Inspect the active order workflow, statuses and transitions for the staff organization.',
+        id: 'orders.inspectWorkflow', mcpRead: true, description: 'Inspect the active order workflow, statuses and transitions for the staff organization.',
         input: z.object({}).strict(), pureReadFields: {}, transports: [{ method: 'GET', path: '/api/workflow/order' }],
         available: () => true, authorize: () => {}, async read({ organizationId }) {
             const [version] = await db.select().from(orderWorkflowVersions).where(and(eq(orderWorkflowVersions.organizationId, organizationId), eq(orderWorkflowVersions.isActive, true))).orderBy(desc(orderWorkflowVersions.createdAt)).limit(1);
@@ -2010,7 +2011,7 @@ export async function registerOrderRoutes(
 
     // The Orders tab needs only this count, not every operational badge.
     const openOrderCount = defineStaffRead({
-        id: 'orders.openCount', description: 'Count orders in the open order bucket of the authenticated organization.',
+        id: 'orders.openCount', mcpRead: true, description: 'Count orders in the open order bucket of the authenticated organization.',
         input: z.object({}).strict(), pureReadFields: {}, transports: [{ method: 'GET', path: '/api/orders/open-count' }],
         available: () => true, authorize: () => {}, async read({ organizationId }) {
             const [result] = await db.select({ count: sql<number>`count(*)::int` }).from(orders)
@@ -4221,7 +4222,7 @@ export async function registerOrderRoutes(
         });
     };
     const historicalRecoveryPreview = defineStaffRead({
-        id: 'orders.historicalRecoveryPreview', description: 'Inspect outstanding production and fulfillment obligations on an organization order.',
+        id: 'orders.historicalRecoveryPreview', mcpRead: true, description: 'Inspect outstanding production and fulfillment obligations on an organization order.',
         input: recoveryTarget, pureReadFields: { orderId: 'uuid' }, available: recoveryAdmin, authorize: () => {},
         transports: [{ method: 'GET', path: '/api/orders/:orderId/historical-fulfillment-reconciliation' }],
         read: (actor, { orderId }) => inspectRecovery(actor.organizationId, orderId),
@@ -4432,7 +4433,7 @@ export async function registerOrderRoutes(
     });
 
     const workflowPillMappings = defineStaffRead({
-        id: 'orders.workflowPillMappings', description: 'Inspect organization workflow status mappings.',
+        id: 'orders.workflowPillMappings', mcpRead: true, description: 'Inspect organization workflow status mappings.',
         input: z.object({}).strict(), pureReadFields: {}, transports: [{ method: 'GET', path: '/api/settings/workflow-status-pill-mappings' }],
         available: actor => hasAdminOrOwnerOperationalRole(actor.organizationRole), authorize: () => {},
         async read({ organizationId }) {
@@ -4583,8 +4584,18 @@ export async function registerOrderRoutes(
     });
 
     // Order Attachments
+    const orderFileInput = z.object({ orderId: z.string().uuid() }).strict();
+    const orderAttachmentsInput = orderFileInput.extend({ view: z.enum(['order','all']).default('order') });
+    const projectedOrderFiles = (data: unknown) => {
+        const { files, assets } = data as { files: { id: string }[]; assets: { id: string }[] };
+        return [
+            ...files.map(file => ({ ...file, kind: 'attachment' })),
+            ...assets.map(file => ({ ...file, kind: 'asset' })),
+        ].sort((a, b) => a.id.localeCompare(b.id) || a.kind.localeCompare(b.kind));
+    };
     const orderAttachmentsView = defineStaffRead({ id: 'documents.orderAttachmentsView', description: 'List order attachments, optionally including line-item files and their scoped identifiers.',
-        input: z.object({ orderId: z.string().uuid(), view: z.enum(['order','all']).default('order') }).strict(),
+        input: orderAttachmentsInput,
+        mcpRead: mcpPage(orderAttachmentsInput, projectedOrderFiles),
         transports: [{ method: 'GET', path: '/api/orders/:orderId/attachments' }],
         available: actor => actor.permissions.includes('assistant.internal_staff'), authorize: () => {}, pureReadFields: { orderId: 'uuid', view: ['order','all'] },
         projectForDispatch(_actor, result) {
@@ -4592,7 +4603,7 @@ export async function registerOrderRoutes(
             const file = (f: any) => ({ id: f.id, fileRecordId: f.fileRecordId, lineItemId: f.orderLineItemId, name: f.displayFilename || f.fileName, role: f.role, side: f.side, status: f.customerUploadReviewStatus, promotion: f.customerUploadPromotionType, source: f.source });
             return { files: data.data.map(file), assets: data.assets?.map(file) ?? [] };
         },
-        async read({ organizationId }, { orderId, view }) {
+        async read({ organizationId }, { orderId, view }, transport) {
             const order = await storage.getOrderById(organizationId, orderId);
             if (!order) throw new StaffOperationError(404, 'Order not found');
             const whereConditions: any[] = [eq(orderAttachments.orderId, orderId)];
@@ -4603,7 +4614,7 @@ export async function registerOrderRoutes(
             const namingPolicy = await getFileUploadNamingPolicy(organizationId);
             const orderNumber = (order as any).orderNumber ?? null;
 
-            if (files.length > 0 && process.env.DEBUG_THUMBNAILS) {
+            if (transport !== 'mcp' && files.length > 0 && process.env.DEBUG_THUMBNAILS) {
                 console.log('[OrderAttachments:GET] 📊 Raw DB record (before enrichment):');
                 console.log('  - attachmentId:', files[0].id);
                 console.log('  - fileUrl:', files[0].fileUrl);
@@ -4614,9 +4625,10 @@ export async function registerOrderRoutes(
             }
 
             const logOnce = createRequestLogOnce();
-            const attachmentItems = await Promise.all(files.map((file) =>
-                enrichAttachmentWithUrls(withOrderOriginalArtworkDisplayFilename(file, { orderNumber, namingPolicy }), { logOnce })
-            ));
+            const attachmentItems = await Promise.all(files.map(file => {
+                const display = withOrderOriginalArtworkDisplayFilename(file, { orderNumber, namingPolicy });
+                return transport === 'mcp' ? display : enrichAttachmentWithUrls(display, { logOnce });
+            }));
             let lineItemAssetItems: any[] = [];
 
             if (view === 'all') {
@@ -4682,6 +4694,15 @@ export async function registerOrderRoutes(
                             .map(async (link) => {
                                 const asset = assetsById.get(String(link.assetId));
                                 if (!asset) return null;
+                                if (transport === 'mcp') {
+                                    return {
+                                        ...withOrderOriginalArtworkDisplayFilename(asset, { orderNumber, namingPolicy }),
+                                        createdAt: link.createdAt ?? asset.createdAt,
+                                        orderLineItemId: String(link.lineItemId),
+                                        role: String(link.role ?? 'other'),
+                                        source: 'line_item' as const,
+                                    };
+                                }
                                 const enriched = await enrichAssetPreviewUrls(asset);
                                 const originalAccess = await resolveOriginalFileAccess(asset, { logOnce });
                                 const displayAsset = withOrderOriginalArtworkDisplayFilename(enriched as any, { orderNumber, namingPolicy });
@@ -6431,7 +6452,8 @@ export async function registerOrderRoutes(
     app.post('/api/orders/:id/audit', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.orderAuditAppend));
 
     const orderFilesView = defineStaffRead({ id: 'documents.orderFilesView', description: 'List order files and linked order assets and their scoped identifiers.',
-        input: z.object({ orderId: z.string().uuid() }).strict(),
+        input: orderFileInput,
+        mcpRead: mcpPage(orderFileInput, projectedOrderFiles),
         transports: [{ method: 'GET', path: '/api/orders/:id/files' }],
         available: actor => actor.permissions.includes('assistant.internal_staff'), authorize: () => {}, pureReadFields: { orderId: 'uuid' },
         projectForDispatch(_actor, result) {
@@ -6439,7 +6461,7 @@ export async function registerOrderRoutes(
             const file = (f: any) => ({ id: f.id, fileRecordId: f.fileRecordId, lineItemId: f.orderLineItemId, name: f.displayFilename || f.fileName, role: f.role, side: f.side, status: f.customerUploadReviewStatus, promotion: f.customerUploadPromotionType, source: f.source });
             return { files: data.data.map(file), assets: data.assets?.map(file) ?? [] };
         },
-        async read({ organizationId }, { orderId }) {
+        async read({ organizationId }, { orderId }, transport) {
             if (!await storage.getOrderById(organizationId, orderId)) throw new StaffOperationError(404, 'Order not found');
             const files = await storage.listOrderFiles(orderId);
             const logOnce = createRequestLogOnce();
@@ -6451,14 +6473,12 @@ export async function registerOrderRoutes(
                     .limit(1)
                 : [];
             const namingPolicy = organizationId ? await getFileUploadNamingPolicy(organizationId) : null;
-            const enrichedFiles = await Promise.all(files.map((f) =>
-                enrichAttachmentWithUrls(
-                    namingPolicy
-                        ? withOrderOriginalArtworkDisplayFilename(f, { orderNumber: orderRow?.orderNumber ?? null, namingPolicy })
-                        : f,
-                    { logOnce }
-                )
-            ));
+            const enrichedFiles = await Promise.all(files.map(file => {
+                const display = namingPolicy
+                    ? withOrderOriginalArtworkDisplayFilename(file, { orderNumber: orderRow?.orderNumber ?? null, namingPolicy })
+                    : file;
+                return transport === 'mcp' ? display : enrichAttachmentWithUrls(display, { logOnce });
+            }));
 
             // PHASE 2: Include linked assets for order-level attachments
             let enrichedAssets: any[] = [];
@@ -6467,7 +6487,7 @@ export async function registerOrderRoutes(
                     const { assetRepository } = await import('../services/assets/AssetRepository');
                     const { enrichAssetsWithRoles } = await import('../services/assets/enrichAssetWithUrls');
                     const linkedAssets = await assetRepository.listAssetsForParent(organizationId, 'order', orderId);
-                    const assetsWithUrls = await enrichAssetsWithRoles(linkedAssets);
+                    const assetsWithUrls = transport === 'mcp' ? linkedAssets : await enrichAssetsWithRoles(linkedAssets);
                     enrichedAssets = namingPolicy
                         ? assetsWithUrls.map((asset: any) => withOrderOriginalArtworkDisplayFilename(asset, {
                             orderNumber: orderRow?.orderNumber ?? null,
@@ -6645,7 +6665,7 @@ export async function registerOrderRoutes(
         }
     });
 
-    const orderLineDetail=defineStaffRead({...orderLineReadScope,id:'orders.lineItem',description:'Inspect a saved order line: dimensions, quantity, saved option values and price override. Continue at nextOptionOffset. To copy this configuration, call orders.createLine with copy.sourceLineItemId.',input:z.object({lineItemId:z.string().min(1),optionOffset:z.number().int().nonnegative().optional()}).strict(),transports:[{method:'GET',path:'/api/order-line-items/:id'}],
+    const orderLineDetail=defineStaffRead({...orderLineReadScope,id:'orders.lineItem', mcpRead: true,description:'Inspect a saved order line: dimensions, quantity, saved option values and price override. Continue at nextOptionOffset. To copy this configuration, call orders.createLine with copy.sourceLineItemId.',input:z.object({lineItemId:z.string().min(1),optionOffset:z.number().int().nonnegative().optional()}).strict(),transports:[{method:'GET',path:'/api/order-line-items/:id'}],
         projectForDispatch:(_actor,data,{optionOffset=0})=>projectOrderLineConfiguration(data as typeof orderLineItems.$inferSelect,optionOffset),
         sourceLinks:(data)=>{const {orderId}=data as {orderId:string};return [{entityId:orderId,label:'Order line configuration',href:'/orders/'+encodeURIComponent(orderId)}];},
         async read({organizationId},{lineItemId}){
@@ -9536,7 +9556,7 @@ export async function registerOrderRoutes(
     });
 
     // PBV2: Orders-only production rollup (materials from current-valid snapshots + accepted components)
-    const pbv2OrderRollup = defineStaffRead({ id:'orders.pbv2Rollup', description:'Read the order material rollup from valid saved pricing snapshots and accepted components.', input:workflowTarget, pureReadFields:{orderId:'uuid'}, available:()=>true, authorize:()=>{}, transports:[{method:'GET',path:'/api/orders/:orderId/pbv2/rollup'}],
+    const pbv2OrderRollup = defineStaffRead({ id:'orders.pbv2Rollup', mcpRead: true, description:'Read the order material rollup from valid saved pricing snapshots and accepted components.', input:workflowTarget, pureReadFields:{orderId:'uuid'}, available:()=>true, authorize:()=>{}, transports:[{method:'GET',path:'/api/orders/:orderId/pbv2/rollup'}],
         async read({organizationId},{orderId}) {
 
             // Ensure order exists in this org.
@@ -9596,7 +9616,7 @@ export async function registerOrderRoutes(
     });
 
     // Inventory reservations (derived from PBV2 rollups)
-    inventoryOps.register(defineStaffRead({ id: 'inventory.orderReservations', description: 'Read reserved and released inventory rollups for an order', transports: [{ method: 'GET', path: '/api/orders/:orderId/inventory' }, { method: 'GET', path: '/api/orders/:orderId/inventory/reservations' }],
+    inventoryOps.register(defineStaffRead({ id: 'inventory.orderReservations', mcpRead: true, description: 'Read reserved and released inventory rollups for an order', transports: [{ method: 'GET', path: '/api/orders/:orderId/inventory' }, { method: 'GET', path: '/api/orders/:orderId/inventory/reservations' }],
         input: reservationOrderInput, available: reservationEnabled, authorize: requireReservationOrder, async read({ organizationId }, { orderId }) {
             const rows = await db
                 .select({

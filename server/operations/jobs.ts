@@ -150,7 +150,7 @@ async function jobRow(org: string, id: string, tx?: StaffOperationTransaction) {
 }
 const list = defineStaffRead({
   ...staff,
-  id: "jobs.list",
+  id: "jobs.list", mcpRead: true,
   description: "List internal job records by order, assignee or configured status.",
   input: z.object({ statusKey: id.optional(), assignedToUserId: id.optional(), orderId: id.optional() }).strict(),
   transports: [{ method: "GET", path: "/api/jobs" }],
@@ -169,7 +169,7 @@ const list = defineStaffRead({
 });
 const detail = defineStaffRead({
   ...staff,
-  id: "jobs.detail",
+  id: "jobs.detail", mcpRead: true,
   description: "Inspect the selected job with its notes and status timeline.",
   input: byId,
   transports: [{ method: "GET", path: "/api/jobs/:id" }],

@@ -78,7 +78,7 @@ export function registerCatalogMaintenanceOperations(app:Express) {
     const result=dryRun ? await buildImportPlan(ctx,request) : await applyImport(ctx,request);
     await tx.insert(auditLogs).values({organizationId:actor.organizationId,userId:actor.userId,actionType:dryRun?'VALIDATE':'IMPORT',entityType:'product',description:`${dryRun?'Validated':'Imported'} catalog of ${result.counts.total} products`,newValues:result.counts});return result;
   }}));
-  registry.register(defineStaffRead({...policy,available:()=>true,id:'products.variants',description:'List current product variants and configured rates.',transports:[{method:'GET',path:'/api/products/:id/variants'}],input:target,read:async (actor,{productId})=>(await scoped(actor,productId)).repo.getProductVariants(productId)}));
+  registry.register(defineStaffRead({...policy,available:()=>true,id:'products.variants', mcpRead: true,description:'List current product variants and configured rates.',transports:[{method:'GET',path:'/api/products/:id/variants'}],input:target,read:async (actor,{productId})=>(await scoped(actor,productId)).repo.getProductVariants(productId)}));
 
   async function variant(actor:StaffOperationActor, productId:string, change:z.infer<typeof action>,tx?:StaffOperationTransaction) {
     const {repo,product} = await scoped(actor,productId,tx);

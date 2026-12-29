@@ -77,7 +77,7 @@ async function reviewState(organizationId: string, invoiceId: string, tx?: Staff
 }
 
 export const invoiceOwnershipReview = defineStaffRead({
-  id: 'accounting.invoiceOwnershipReview', description: 'Read the current accounting ownership hold for an invoice.',
+  id: 'accounting.invoiceOwnershipReview', mcpRead: true, description: 'Read the current accounting ownership hold for an invoice.',
   transports: [{ method: 'GET', path: '/api/invoices/:id/billing-ownership-review' }], input: invoiceTarget,
   available: () => true, authorize: () => {},
   read: async (actor, { invoiceId }) => ({ hold: (await reviewState(actor.organizationId, invoiceId)).hold }),

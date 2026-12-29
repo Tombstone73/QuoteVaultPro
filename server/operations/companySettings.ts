@@ -105,7 +105,7 @@ export const companyOperations = {
       const [saved]=row?await tx.update(companySettings).set(values).where(and(eq(companySettings.organizationId,a.organizationId),eq(companySettings.id,row.id))).returning():await tx.insert(companySettings).values({...values,organizationId:a.organizationId,companyName:'Company'}).returning();
       const result={logoConfigured:true,assetId:source.assetId}; staffView.set(result,saved);return result;
     } }),
-  get: defineStaffRead({ ...policy, id: 'company.branding', description: 'Inspect company identity and public invoice branding. Private billing fields and logo locations are not exposed.', transports: [{ method: 'GET', path }], input: z.object({}).strict(), read: async a => {
+  get: defineStaffRead({ ...policy, id: 'company.branding', mcpRead: true, description: 'Inspect company identity and public invoice branding. Private billing fields and logo locations are not exposed.', transports: [{ method: 'GET', path }], input: z.object({}).strict(), read: async a => {
     const row = await load(a);
     const projected = companyProjection(row);
     staffView.set(projected, row);

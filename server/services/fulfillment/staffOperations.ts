@@ -32,7 +32,7 @@ const id = z.string().min(1);
 const shipment = z.object({ shipmentId: id }).strict();
 const revision = (state: unknown) => createHash('sha256').update(JSON.stringify(state)).digest('hex');
 
-export const detail = defineStaffRead({ ...scoped, id: 'fulfillment.order_detail', description: 'Inspect line readiness, shipments, pickup history, and tracking for an order.',
+export const detail = defineStaffRead({ ...scoped, id: 'fulfillment.order_detail', mcpRead: true, description: 'Inspect line readiness, shipments, pickup history, and tracking for an order.',
   transports: [{ method: 'GET', path: '/api/fulfillment/orders/:orderId' }], input: z.object({ orderId: fulfillmentOrderIdSchema }).strict(),
   async read(actor, { orderId }) {
     const data = await fulfillment.getOrderDetail(actor.organizationId, orderId, actor.organizationRole);
@@ -40,7 +40,7 @@ export const detail = defineStaffRead({ ...scoped, id: 'fulfillment.order_detail
     return { ...data, shipmentTracking: tracking.get(orderId) ?? null };
   } });
 
-export const shipmentDetail = defineStaffRead({ ...scoped, id: 'fulfillment.shipment_detail', description: 'Inspect saved shipment packages, allocations, and tracking. This cannot see pending browser edits.', input: shipment,
+export const shipmentDetail = defineStaffRead({ ...scoped, id: 'fulfillment.shipment_detail', mcpRead: true, description: 'Inspect saved shipment packages, allocations, and tracking. This cannot see pending browser edits.', input: shipment,
   projectForDispatch: (_actor, result) => ({ ...(result as NonNullable<Awaited<ReturnType<typeof fulfillment.getShipment>>>),
     dataSource: 'Saved shipment. This read cannot see pending browser edits.' }),
   transports: [{ method: 'GET', path: '/api/fulfillment/shipments/:shipmentId' }], async read(actor, { shipmentId }) {
@@ -49,7 +49,7 @@ export const shipmentDetail = defineStaffRead({ ...scoped, id: 'fulfillment.ship
     return result;
   } });
 
-export const destination = defineStaffRead({ ...scoped, id: 'fulfillment.current_destination', description: 'Inspect the current order destination for a single-order draft shipment.', input: shipment,
+export const destination = defineStaffRead({ ...scoped, id: 'fulfillment.current_destination', mcpRead: true, description: 'Inspect the current order destination for a single-order draft shipment.', input: shipment,
   transports: [{ method: 'GET', path: '/api/fulfillment/shipments/:shipmentId/current-order-destination' }],
   read: (actor, { shipmentId }) => fulfillment.getCurrentOrderDestination(actor.organizationId, shipmentId) });
 
@@ -130,7 +130,7 @@ export function registerFulfillmentOperations(registry: StaffOperationRegistry) 
   for (const operation of [reopen, voidDraft, repackAvailability, addBox, packing, handoff, reverseShipment, reverseHandoff, delivery, completedArchive, readiness, checklist, tracking, dispatch, queue, archivePickup, detail, shipmentDetail, destination, documentSource, orderNote, pickupNote, pickupTicket, removePackage, createDraft]) registry.register(operation);
 }
 
-export const queue = defineStaffRead({ ...scoped, id: 'fulfillment.queue', description: 'Inspect the shipping and pickup work queue without recording retention events.',
+export const queue = defineStaffRead({ ...scoped, id: 'fulfillment.queue', mcpRead: true, description: 'Inspect the shipping and pickup work queue without recording retention events.',
   transports: [{ method: 'GET', path: '/api/fulfillment/queue' }],
   input: listQueueQuerySchema.extend({ showArchived: z.boolean().default(false), overdueOnly: z.boolean().default(false) }).strict(),
   async read(actor, filters) { const { rows, total } = await fulfillment.listQueue(actor.organizationId, filters); return { rows, total }; } });
@@ -178,7 +178,7 @@ export const voidDraft = defineStaffProtected({ ...scoped,id:'fulfillment.void_d
   input:shipment,effects:['void_draft','release_reservations','append_void_event'],transports:[{method:'POST',path:'/api/fulfillment/shipments/:shipmentId/void'}],
   async preview(a,{shipmentId},tx) { const details=await (tx ? fulfillment.inTransaction(tx) : fulfillment).previewVoidDraft(a.organizationId,shipmentId);return {details,revision:revision(details),summary:'Void the draft and release reserved quantities'}; },
   execute:(a,{shipmentId},tx)=>fulfillment.inTransaction(tx).voidShipment(a.organizationId,shipmentId,a.userId) });
-export const repackAvailability = defineStaffRead({ ...scoped,available:a=>['owner','admin'].includes(a.organizationRole ?? ''),id:'fulfillment.inspect_repack',description:'Inspect local eligibility and blockers for a replacement shipment without contacting a carrier.',input:shipment,
+export const repackAvailability = defineStaffRead({ ...scoped,available:a=>['owner','admin'].includes(a.organizationRole ?? ''),id:'fulfillment.inspect_repack', mcpRead: true,description:'Inspect local eligibility and blockers for a replacement shipment without contacting a carrier.',input:shipment,
   transports:[{method:'GET',path:'/api/fulfillment/shipments/:shipmentId/reopen-for-shipping'}],read:(a,{shipmentId})=>fulfillment.getShipmentRepackAvailability(a.organizationId,shipmentId) });
 
 const dims = patchShipmentSchema.shape.dims.unwrap().strict().optional();

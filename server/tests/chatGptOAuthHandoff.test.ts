@@ -33,4 +33,11 @@ describe("Ory OAuth handoff validation", () => {
       `${api}${CHATGPT_OAUTH_ROOT}/login?login_challenge=abcdefgh#fragment`,
     ]) expect(parseChatGptOAuthContinuation(value, api)).toBeNull();
   });
+
+  it('rejects PROD-to-DEV returns', () => {
+    const main = 'https://api.printershero.com';
+    const production = `${main}${CHATGPT_OAUTH_ROOT}/login?login_challenge=abcdefgh`;
+    expect(parseChatGptOAuthContinuation(production, main)?.operation).toBe('login');
+    expect(parseChatGptOAuthContinuation(production, api)).toBeNull();
+  });
 });

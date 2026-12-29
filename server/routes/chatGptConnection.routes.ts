@@ -8,14 +8,15 @@ import { completedChatGptRevoke, latestChatGptRevoke, submitChatGptRevoke } from
 import { withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor } from '../operations';
 import { DEVELOPMENT_API_ORIGIN } from "@shared/deploymentOrigins";
-import { CHATGPT_OAUTH_ROOT, isOryChallenge, parseChatGptOAuthContinuation } from "@shared/chatGptOAuthHandoff";
+import { isOryChallenge, parseChatGptOAuthContinuation } from "@shared/chatGptOAuthHandoff";
 import { existingTenantContext, getRequestOrganizationId, getUserOrganizations } from "../tenantContext";
 import { mayReadBugReports } from "../services/bugReports/readSharedBugReport";
 import { getOryDevConfig, type OryDevConfig } from "../services/mcp/oryDevConfig";
 import { oryDevApi, safeOryRedirect, trustedChatGptClient, validChatGptRequest } from "../services/mcp/oryDevOAuth";
+import type { LiveReadConfig } from '../services/mcp/liveReadConfig';
 
 const ROOT = "/api/ai/connections/chatgpt";
-type ConsentSession = { challenge: string; token: string };
+type ConsentSession = { challenge: string; token: string; userId?: string | null; organizationId?: string };
 type PhSession = Request["session"] & { chatgptConsent?: ConsentSession };
 
 function session(req: Request): PhSession { return req.session as PhSession; }
@@ -41,9 +42,9 @@ function actorId(req: Request): string | null {
   return user?.id && user.accountType !== "PORTAL_CUSTOMER" && !user.mustSetPassword ? user.id : null;
 }
 function allowedActor(req: Request): boolean { return !!actorId(req) && mayReadBugReports(req.orgRole); }
-function requestHandoff(req: Request) {
+function requestHandoff(req: Request, origin: string) {
   try {
-    return parseChatGptOAuthContinuation(new URL(req.originalUrl, DEVELOPMENT_API_ORIGIN).href, DEVELOPMENT_API_ORIGIN);
+    return parseChatGptOAuthContinuation(new URL(req.originalUrl, origin).href, origin);
   } catch { return null; }
 }
 function sameOrigin(req: Request, config: OryDevConfig): boolean {
@@ -53,16 +54,18 @@ function loginRedirect(handoffHref: string, config: OryDevConfig): string {
   return `${config.webOrigin}/login?returnTo=${encodeURIComponent(handoffHref)}`;
 }
 
-export function registerChatGptConnectionRoutes(app: Express, tenantContext: RequestHandler): void {
-  const config = getOryDevConfig();
+export function registerChatGptConnectionRoutes(app: Express, tenantContext: RequestHandler, live?: LiveReadConfig): void {
+  const config = live ?? getOryDevConfig();
   if (!config) return;
+  const apiOrigin = live?.apiOrigin ?? DEVELOPMENT_API_ORIGIN;
   const activeConfig: OryDevConfig = config;
   const ory = oryDevApi(config);
   const member: RequestHandler = (req, res, next) => {
+    if (live && req.get('host')?.toLowerCase() !== new URL(apiOrigin).host) return res.sendStatus(404);
     if (req.headers["x-organization-id"]) return res.status(400).json({ error: "organization_header_not_allowed" });
     if (!req.isAuthenticated()) {
-      if (req.method === "GET" && (req.path === `${CHATGPT_OAUTH_ROOT}/login` || req.path === `${CHATGPT_OAUTH_ROOT}/consent`)) {
-        const handoff = requestHandoff(req);
+      if (req.method === "GET" && (req.path === `${ROOT}/oauth/login` || req.path === `${ROOT}/oauth/consent`)) {
+        const handoff = requestHandoff(req, apiOrigin);
         if (!handoff) return res.status(400).json({ error: "invalid_oauth_challenge" });
         return res.redirect(303, loginRedirect(handoff.href, config));
       }
@@ -76,7 +79,7 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
   };
 
   app.get(`${ROOT}/oauth/login`, member, tenantContext, ownerAdmin, async (req, res) => {
-    const handoff = requestHandoff(req);
+    const handoff = requestHandoff(req, apiOrigin);
     const challenge = handoff?.operation === "login" ? handoff.challenge : null;
     if (!challenge) return res.status(400).json({ error: "invalid_login_challenge" });
     try {
@@ -96,7 +99,7 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
   });
 
   app.get(`${ROOT}/oauth/consent`, member, tenantContext, ownerAdmin, async (req, res) => {
-    const handoff = requestHandoff(req);
+    const handoff = requestHandoff(req, apiOrigin);
     const challenge = handoff?.operation === "consent" ? handoff.challenge : null;
     if (!challenge) return res.status(400).json({ error: "invalid_consent_challenge" });
     try {
@@ -107,12 +110,13 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
         return res.redirect(303, `${config.webOrigin}/settings/ai?chatgpt_consent=${encodeURIComponent(challenge)}`);
       }
       const csrfToken = token();
-      session(req).chatgptConsent = { challenge, token: csrfToken };
       const organizationId = getRequestOrganizationId(req);
+      const pending = { challenge, token: csrfToken, ...(live && { userId: actorId(req), organizationId }) };
+      session(req).chatgptConsent = pending;
       const organization = (await getUserOrganizations(actorId(req)!)).find((item) => item.organizationId === organizationId);
       res.set("Cache-Control", "private, no-store");
       return res.json({ success: true, data: {
-        clientName: "ChatGPT", organizationName: organization?.name ?? "Current organization",
+        clientName: live?.name ?? "ChatGPT", organizationName: organization?.name ?? "Current organization",
         scopes: valid.scopes, resource: config.resource, csrfToken,
       } });
     } catch {
@@ -124,6 +128,7 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
     const challenge = isOryChallenge(req.body?.consentChallenge) ? req.body.consentChallenge as string : null;
     const pending = session(req).chatgptConsent;
     if (!sameOrigin(req, config) || !challenge || pending?.challenge !== challenge ||
+        (live && (pending.userId !== actorId(req) || pending.organizationId !== getRequestOrganizationId(req))) ||
         !matchingToken(req.get("x-chatgpt-consent-csrf"), pending?.token) || typeof req.body?.approve !== "boolean") {
       return res.status(403).json({ error: "invalid_consent_submission" });
     }
@@ -149,6 +154,7 @@ export function registerChatGptConnectionRoutes(app: Express, tenantContext: Req
       return res.status(503).json({ error: "oauth_provider_unavailable" });
     }
   });
+
 
   async function currentGrants(userId: string, orgId: string) {
     const { data: sessions } = await ory.listOAuth2ConsentSessions({ subject: userId, pageSize: 250 })

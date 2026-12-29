@@ -182,6 +182,10 @@ export function registerBugReportRoutes(
   const byId = z.object({ id: z.string().min(1) }).strict();
   const transport = (method: 'GET'|'POST'|'PATCH', suffix: string) => [{ method, path: '/api/bug-reports' + suffix }];
   operations.register(defineStaffRead({ ...policy, id: 'bugReports.list', description: 'List organization bug reports and feature requests.', transports: transport('GET',''), input: listBugReportsQuerySchema.strict(),
+    mcpRead: { project: data => z.object({ rows: z.array(z.object({
+      id: z.string(), referenceNumber: z.string(), type: z.string(), title: z.string(),
+      severity: z.string(), status: z.string(), createdAt: z.date().nullable(),
+    })), nextCursor: z.string().nullable() }).parse(data) },
     choices: () => ({status: STATUS_VALUES, severity: SEVERITY_VALUES, type: ['all', ...BUG_REPORT_TYPE_VALUES]}),
     async read({organizationId: orgId}, {status, severity, type, search, sort, limit, cursor}) {
       const conditions = [eq(bugReports.orgId, orgId)];
@@ -310,7 +314,7 @@ export function registerBugReportRoutes(
       return {...row,screenshotAttachments:screenshots,screenshotUrls:screenshots.map(s=>s.url),screenshotUrl:screenshots[0]?.url??null};
     }
   }));
-  operations.register(defineStaffRead({ ...policy, id:'bugReports.shareText', description:'Read formatted share text for an organization bug report.', transports:transport('GET','/:id/share-text'), input:byId,
+  operations.register(defineStaffRead({ ...policy, id:'bugReports.shareText', mcpRead:true, description:'Read formatted share text for an organization bug report.', transports:transport('GET','/:id/share-text'), input:byId,
     async read(actor,{id}) { const shared=await readSharedBugReport(actor.organizationId,{id}); if (!shared) throw new StaffOperationError(404,'Bug report not found.'); return shared.text; }
   }));
   async function report(actor:StaffOperationActor,id:string,tx?:StaffOperationTransaction) {

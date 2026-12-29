@@ -3143,10 +3143,13 @@ export class InboundOrderService {
     organizationId: string;
     search: string | null;
     limit?: number;
+    businessFieldsOnly?: boolean;
   }) {
     const searchOrders = (this.orderRepository as any).searchActiveOrdersForInboundAttachment;
     if (typeof searchOrders !== "function") return [];
-    return searchOrders.call(this.orderRepository, args.organizationId, args.search, args.limit ?? 20);
+    return args.businessFieldsOnly
+      ? searchOrders.call(this.orderRepository, args.organizationId, args.search, args.limit ?? 20, true)
+      : searchOrders.call(this.orderRepository, args.organizationId, args.search, args.limit ?? 20);
   }
 
   async saveReviewSnapshot(args: SaveInboundOrderReviewSnapshotInput): Promise<InboundOrderDetail> {

@@ -16,11 +16,11 @@ const fields=z.object({name:z.string(),stateScope:state,color:z.string().optiona
 const target=z.object({pillId:z.string().min(1)}).strict();
 const admin=(a:StaffOperationActor)=>['admin','owner'].includes(a.organizationRole??'');
 const authorize=()=>{};
-const catalog=defineStaffRead({id:'orders.status_pills.catalog',description:'List active order status labels available to staff.',input:z.object({stateScope:state.optional()}).strict(),available:()=>true,authorize,
+const catalog=defineStaffRead({id:'orders.status_pills.catalog', mcpRead: true,description:'List active order status labels available to staff.',input:z.object({stateScope:state.optional()}).strict(),available:()=>true,authorize,
   evidence:tenantProjectionEvidence(),
   transports:[{method:'GET',path:'/api/order-status-pills'},{method:'GET',path}],choices:()=>({stateScope:state.options}),
   read:async(a,{stateScope})=>(await listStatusPills(a.organizationId,stateScope,true)).map(({notificationRules,...pill})=>pill)});
-const settings=defineStaffRead({id:'orders.status_pills.settings',description:'Inspect all status pills, including inactive pills and notification configuration.',available:admin,authorize,input:z.object({}).strict(),transports:[{method:'GET',path:settingsPath}],
+const settings=defineStaffRead({id:'orders.status_pills.settings', mcpRead: true,description:'Inspect all status pills, including inactive pills and notification configuration.',available:admin,authorize,input:z.object({}).strict(),transports:[{method:'GET',path:settingsPath}],
   read:a=>listStatusPills(a.organizationId,undefined,false)});
 const common={available:admin,authorize,version:'1',choices:async(a:StaffOperationActor)=>({stateScope:state.options,pills:(await listStatusPills(a.organizationId,undefined,false)).map(({id,name,stateScope,isActive,isDefault})=>({id,name,stateScope,isActive,isDefault}))})};
 async function review(a:StaffOperationActor,verb:string,input:{pillId?:string;fields?:object},tx?:StaffOperationTransaction){

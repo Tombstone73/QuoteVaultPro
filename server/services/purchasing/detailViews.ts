@@ -39,12 +39,12 @@ function evidence(ref: (data: unknown) => string, load: (repo: Repo, org: string
 }
 
 const staff = { available: () => true, authorize: () => {}, retainProjection: true };
-export const vendorProfile = defineStaffRead({ ...staff, id: 'vendors.get', description: 'Read the vendor profile, purchasing terms and contacts.',
+export const vendorProfile = defineStaffRead({ ...staff, id: 'vendors.get', mcpRead: true, description: 'Read the vendor profile, purchasing terms and contacts.',
   input: vendorGetInputSchema, transports: [{ method: 'GET', path: '/api/vendors/:id' }],
   recordLink: data => { const {vendor} = vendorGetResultSchema.parse(data); return {...vendor.sourceLink, entityId:vendor.id, entityType:'vendor' as const}; },
   evidence: evidence(data => vendorGetResultSchema.parse(data).vendor.id, readVendorProfile),
   read: async (actor: StaffOperationActor, { id }) => readVendorProfile((await import('../../storage')).storage, actor.organizationId, id) });
-export const purchaseOrderProfile = defineStaffRead({ ...staff, id: 'purchase_orders.get', description: 'Read purchase order charges, lines and received quantities without payment instructions or supplier document bytes.',
+export const purchaseOrderProfile = defineStaffRead({ ...staff, id: 'purchase_orders.get', mcpRead: true, description: 'Read purchase order charges, lines and received quantities without payment instructions or supplier document bytes.',
   input: purchaseOrderGetInputSchema, transports: [{ method: 'GET', path: '/api/purchase-orders/:id' }],
   recordLink: data => { const {purchaseOrder} = purchaseOrderGetResultSchema.parse(data); return {...purchaseOrder.sourceLink, entityId:purchaseOrder.id, entityType:'purchase_order' as const}; },
   evidence: evidence(data => purchaseOrderGetResultSchema.parse(data).purchaseOrder.id, readPurchaseOrderProfile),

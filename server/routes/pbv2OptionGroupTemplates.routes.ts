@@ -185,7 +185,7 @@ export function registerPbv2OptionGroupTemplateRoutes(app: Express, { isAuthenti
 
       return {templates};
   }
-  const list=defineStaffRead({...staff,id:'pbv2.option_templates.list',description:'Find active reusable option group templates by scope, category or search.',transports:[{method:'GET',path}],
+  const list=defineStaffRead({...staff,id:'pbv2.option_templates.list', mcpRead: true,description:'Find active reusable option group templates by scope, category or search.',transports:[{method:'GET',path}],
     input:filters,read:listTemplates,choices:()=>({scope:['all','system','organization']})
   });
 
@@ -195,7 +195,7 @@ export function registerPbv2OptionGroupTemplateRoutes(app: Express, { isAuthenti
     if(!template || template.state!=='active') throw new StaffOperationError(404,'Template not found.');
     return {template};
   }
-  const detail=defineStaffRead({...staff,id:'pbv2.option_templates.get',description:'Inspect an active system or organization option group template.',input:target,choices,transports:[{method:'GET',path:path+'/:id'}],read:activeTemplate});
+  const detail=defineStaffRead({...staff,id:'pbv2.option_templates.get', mcpRead: true,description:'Inspect an active system or organization option group template.',input:target,choices,transports:[{method:'GET',path:path+'/:id'}],read:activeTemplate});
   const admin={available:(a:StaffOperationActor)=>['admin','owner'].includes(a.organizationRole??''),authorize:()=>{},version:'1',choices:async(a:StaffOperationActor)=>({templates:(await choices(a)).templates.filter(t=>!t.isSystemTemplate)})};
   async function mutable(a:StaffOperationActor,id:string,archive:boolean,tx?:StaffOperationTransaction){
     const template=await getAccessibleTemplate(id,a.organizationId,tx);
