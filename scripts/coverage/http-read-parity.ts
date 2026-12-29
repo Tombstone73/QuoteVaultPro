@@ -127,10 +127,11 @@ export async function httpReadParity(app:express.Express,only?:string){
   try{for(const f of cases.filter(f=>!only||f.id===only)){const transportKey='GET '+f.path,url=f.url??f.path.replace(':id',uuid),record:any={transport:transportKey,id:f.id,variant:f.variant??'single',fixture:url,repositoryMethod:f.method,expectedEffects:[f,...f.then??[]].map(s=>({method:s.method,args:s.args})),nativeInput:f.input,gatewayInput:f.gatewayInput??f.input,projection:f.browserExpected?'separate browser and gateway oracles':'shared DTO oracle',checks:[],passed:false};
     const calls:any[]=[],steps=[f,...f.then??[]];let marker='';
     const customerSearch=f.id==='customers.list'&&f.variant==='summary';
-    const transaction=customerSearch?mock.method(db,'transaction',async(callback,settings)=>{
+    const runSearchTransaction:typeof db.transaction=async(callback,settings)=>{
       assert.deepEqual(settings,{isolationLevel:'repeatable read',accessMode:'read only'});
       return callback({} as Parameters<typeof callback>[0]);
-    }):undefined;
+    };
+    const transaction=customerSearch?mock.method(db,'transaction',runSearchTransaction):undefined;
     const methods=steps.filter(s=>s.repo).map(s=>mock.method(s.repo.prototype??s.repo,s.method,async(...args:any[])=>{
       if(customerSearch) {
         assert.equal(args.length,3);
