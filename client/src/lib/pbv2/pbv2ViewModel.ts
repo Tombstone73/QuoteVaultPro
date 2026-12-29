@@ -14,6 +14,7 @@
 
 import { isEnabledRuntimeOptionNodeV2, type ChoiceMaterialOverride, type ChoicePricingOverride, type OptionNodeV2, type PricingImpact, type VisibilityRule } from '@shared/optionTreeV2';
 import { synchronizeChoiceInventoryConsumptionMaterial } from '@shared/pbv2/materialAuthority';
+import { defaultPbv2EditorOptionGroup } from '@shared/pbv2/editorOptionGrouping';
 import { removeLegacyOptionlessBaseEntry } from './hydrationRepairs';
 import { normalizeLegacyPricingImpact } from './pricing/pricingImpact';
 
@@ -264,50 +265,10 @@ export function normalizeTreeJson(treeJson: any): any {
   // Some imported/published runtime trees have valid INPUT roots but no
   // structural GROUP layer. The runtime can price those, but the Product
   // Builder sidebar and preview need a TEMP draft group to expose the options.
-  const liveGroups = normalizedNodes.filter((n: any) => {
-    const status = (n?.status || 'ENABLED').toUpperCase();
-    return status !== 'DELETED' && (n?.type || '').toUpperCase() === 'GROUP';
-  });
-  const enabledRuntimeInputNodes = normalizedNodes.filter((n: any) => {
-    const status = (n?.status || 'ENABLED').toUpperCase();
-    const type = (n?.type || '').toUpperCase();
-    const kind = (n?.kind || '').toUpperCase();
-    return status === 'ENABLED' && (type === 'INPUT' || type === 'OPTION' || kind === 'QUESTION');
-  });
-  if (liveGroups.length === 0 && enabledRuntimeInputNodes.length > 0) {
-    const existingIds = new Set<string>([
-      ...normalizedNodes.map((n: any) => String(n?.id || '')).filter(Boolean),
-      ...normalizedEdges.map((e: any) => String(e?.id || '')).filter(Boolean),
-    ]);
-    let groupId = 'group_options';
-    let suffix = 1;
-    while (existingIds.has(groupId)) groupId = `group_options_${suffix++}`;
-
-    normalizedNodes = [
-      {
-        id: groupId,
-        kind: 'group',
-        type: 'GROUP',
-        status: 'ENABLED',
-        key: groupId,
-        label: 'Options',
-        displayOrder: 0,
-        ui: { sortOrder: 0 },
-      },
-      ...normalizedNodes,
-    ];
-
-    normalizedEdges = [
-      ...normalizedEdges,
-      ...enabledRuntimeInputNodes.map((node: any, index: number) => ({
-        id: existingIds.has(`edge_${groupId}_${node.id}`) ? `edge_${groupId}_${node.id}_${index}` : `edge_${groupId}_${node.id}`,
-        status: 'DISABLED',
-        fromNodeId: groupId,
-        toNodeId: node.id,
-        priority: index,
-        condition: TRUE_CONDITION,
-      })),
-    ];
+  const defaultGroup = defaultPbv2EditorOptionGroup(normalizedNodes, normalizedEdges);
+  if (defaultGroup) {
+    normalizedNodes = [defaultGroup.group, ...normalizedNodes];
+    normalizedEdges = [...normalizedEdges, ...defaultGroup.containment];
   }
 
   // Reconstruct tree with normalized data
