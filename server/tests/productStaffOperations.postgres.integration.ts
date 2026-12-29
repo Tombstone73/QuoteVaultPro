@@ -531,9 +531,7 @@ const singleOptionTree = (option:ReturnType<typeof selectOption>, perSqftCents:n
   meta:{pricingV2:{base:{perSqftCents}}},
 });
 const originalQuantityTree = {
-  schemaVersion:2,status:'DRAFT',rootNodeIds:['quantity'],edges:[],
-  nodes:{quantity:{id:'quantity',key:'quantity',label:'Quantity pricing',kind:'computed',type:'COMPUTE',status:'ENABLED',
-    compute:{outputs:{value:{type:'NUMBER'}},expression:{op:'literal',value:0}}}},
+  schemaVersion:2,status:'DRAFT',rootNodeIds:[],edges:[],nodes:{},
   meta:{pricingV2:{base:{perPieceCents:250}},formulaOutputMeaning:'final_price'},
 };
 
@@ -589,7 +587,7 @@ test.each(['SM100 reusable roll pricing','substantial changes to a catalog confi
       await db.update(products).set({pbv2ActiveTreeVersionId:version.id}).where(eq(products.id,record.id));
       const option=selectOption('finish',[{value:'satin',label:'Satin'},
         {value:'reinforced',label:'Reinforced',pricingImpact:[{mode:'addPerSqft',amountCents:150}]}]);
-      const changed={...source,nodes:{...source.nodes,finish:option},meta:{pricingV2:{base:{perSqftCents:600,minimumChargeCents:1000}}}};
+      const changed={...source,nodes:{finish:option},edges:[],meta:{pricingV2:{base:{perSqftCents:600,minimumChargeCents:1000}}}};
       expected=[2400,3000];
       creation={form:{...form,category:'Rigid displays',requiresProofApproval:true},initialDraft:{treeJson:changed,
         pricingChecks:option.choices.map((choice,i)=>({label:choice.label,width:24,height:24,quantity:1,selections:{finish:choice.value},expectedTotalCents:expected[i]}))}};
@@ -628,6 +626,8 @@ test.each(['SM100 reusable roll pricing','substantial changes to a catalog confi
     const prices=await registry.readForDispatch('products.preview_draft_pricing',actor,{productId:product.id,treeVersionId:trees[0].id,cases:initial.pricingChecks});
     expect(prices.data).toMatchObject({cases:expected.map(totalCents=>({totalCents,matches:true}))});
     if(sourceId && sourceTreeId){
+      expect(trees[0].treeJson).toMatchObject({rootNodeIds:['finish'],nodes:{group_options:{type:'GROUP'}},
+        edges:[{fromNodeId:'group_options',toNodeId:'finish',status:'DISABLED'}]});
       expect(saved.find(record=>record.id===sourceId)).toMatchObject({isActive:true,pbv2ActiveTreeVersionId:sourceTreeId});
       const [sourceVersion]=await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.id,sourceTreeId));
       expect(sourceVersion.treeJson.nodes.finish.choices.map((choice:{value:string})=>choice.value)).toEqual(['matte','gloss']);

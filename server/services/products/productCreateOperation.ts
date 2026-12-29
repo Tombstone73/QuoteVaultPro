@@ -3,6 +3,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { auditLogs, materials, productTypes, pricingFormulas, insertProductSchema, type InsertProduct } from '@shared/schema';
 import { sanitizeLegacyPriceBreaksForPbv2 } from '@shared/pbv2/legacyPriceBreaks';
+import { defaultPbv2EditorOptionGroup } from '@shared/pbv2/editorOptionGrouping';
 import { mergeRollPricingFormulaVariables } from '@shared/rollPricingConfiguration';
 import { db } from '../../db';
 import { defineStaffProtected, defineStaffRead, staffOperationsFor, StaffInputValidationError, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
@@ -55,7 +56,7 @@ type ConfiguredInput = z.output<typeof configuredInput>;
 
 const guidance = {
   form:'Native Product fields. Manual formula pricing uses pricingEngine=pricingFormula and pricingFormula. Include pricingProfileConfig.formulaVariables for product-specific numeric inputs. Configured products start inactive.',
-  'initialDraft.treeJson':'PBV2 schemaVersion 2, rootNodeIds, nodes keyed by id, edges and meta. PBV2 rates are in meta.pricingV2.base (integer cents). Select nodes use kind=question, type=INPUT, input.type=select, input.selectionKey and top-level choices with value and label. Group membership uses ui.groupKey and disabled structural edges. Matrix axes use selection keys and rows use when with stored values. A labeled COMPUTE node with kind=computed can be the root when there are no options.',
+  'initialDraft.treeJson':'PBV2 schemaVersion 2, rootNodeIds, nodes keyed by id, edges and meta. PBV2 rates are in meta.pricingV2.base (integer cents). Select nodes use kind=question, type=INPUT, input.type=select, input.selectionKey and top-level choices with value and label. Group membership uses disabled structural edges. Matrix axes use selection keys and rows use when with stored values. A priced tree with no options can use empty rootNodeIds, nodes and edges.',
   'initialDraft.pricingChecks':'Optional native calculator cases with a label, finished dimensions in inches, quantity and selections keyed by selectionKey. expectedTotalCents compares the result to an intended price.',
 };
 
@@ -106,7 +107,9 @@ async function prepareConfiguredProduct(actor:StaffOperationActor, input:Configu
       path:`initialDraft.treeJson.${f.path ?? 'nodes'}`,code:f.code ?? error.code,reason:f.message,
     })) : [{path:'initialDraft.treeJson',code:error.code,reason:error.message}],error.message);
   }
-  const tree = checked.tree;
+  const editorGrouping = defaultPbv2EditorOptionGroup(Object.values(checked.tree.nodes), checked.tree.edges);
+  const tree = editorGrouping ? {...checked.tree,nodes:{...checked.tree.nodes,[editorGrouping.group.id]:editorGrouping.group},
+    edges:[...checked.tree.edges,...editorGrouping.containment]} : checked.tree;
 
   const materialIds = collectPbv2MaterialValidationIds({treeJson:tree,productPrimaryMaterialId:values.primaryMaterialId});
   const materialQuery = materialIds.length ? database.select({id:materials.id,revision:sql<string>`${materials.updatedAt}::text`})
