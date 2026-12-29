@@ -1,3 +1,4 @@
+import { normalizePbv2TreeLayout } from "@shared/pbv2/editorOptionGrouping";
 import { and, eq, sql } from "drizzle-orm";
 import { aiConfigurableProductProposals, pbv2TreeVersions, products } from "@shared/schema";
 import {
@@ -164,7 +165,7 @@ export class DrizzleCloneInactiveProductDraftStore implements CloneInactiveProdu
       const now = new Date();
       const [product] = await tx.insert(products).values({ ...copy, organizationId: input.organizationId, name: proposal.preview.result.product.name, description: proposal.preview.result.product.description, category: proposal.preview.result.product.category, isActive: false, pbv2ActiveTreeVersionId: null, updatedAt: now }).returning();
       if (!product) throw new CloneInactiveProductDraftError("CLONE_PRODUCT_CREATE_FAILED", "Could not create the inactive clone.");
-      const [tree] = await tx.insert(pbv2TreeVersions).values({ organizationId: input.organizationId, productId: product.id, status: "DRAFT", schemaVersion: 2, treeJson: input.preview.result.pbv2Tree.treeJson, createdByUserId: input.actorUserId, updatedByUserId: input.actorUserId, createdAt: now, updatedAt: now }).returning();
+      const [tree] = await tx.insert(pbv2TreeVersions).values({ organizationId: input.organizationId, productId: product.id, status: "DRAFT", schemaVersion: 2, treeJson: normalizePbv2TreeLayout(input.preview.result.pbv2Tree.treeJson), createdByUserId: input.actorUserId, updatedByUserId: input.actorUserId, createdAt: now, updatedAt: now }).returning();
       if (!tree) throw new CloneInactiveProductDraftError("CLONE_TREE_CREATE_FAILED", "Could not create the clone PBV2 DRAFT.");
       await tx.update(aiConfigurableProductProposals).set({ status: "succeeded", createdProductId: product.id, createdPbv2TreeVersionId: tree.id, idempotencyKey: input.idempotencyKey, updatedAt: now }).where(and(eq(aiConfigurableProductProposals.orgId, input.organizationId), eq(aiConfigurableProductProposals.id, proposal.id)));
       return { productId: product.id, productName: product.name, pbv2TreeVersionId: tree.id, inactive: true, pbv2Status: "DRAFT", reused: false };

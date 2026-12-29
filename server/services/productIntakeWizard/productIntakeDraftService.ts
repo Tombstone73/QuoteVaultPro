@@ -33,7 +33,7 @@ import {
 import type { Pbv2FixedDimensions } from "@shared/pbv2/fixedDimensions";
 import type { ProductOptionPricingMatrix } from "@shared/productOptionPricingMatrix";
 import type { ProductOptionRule } from "@shared/productOptionRules";
-import { ensurePbv2RuntimeRoots, normalizePbv2EditorGroupOrder } from "@shared/pbv2/editorOptionGrouping";
+import { normalizePbv2TreeLayout } from "@shared/pbv2/editorOptionGrouping";
 import { cloneTemplateIntoTree } from "@shared/pbv2/optionGroupTemplates";
 import { buildProductIntakeQuantityMetadata, type ProductIntakeQuantityPricingBehavior } from "@shared/productIntakeQuantityMetadata";
 import { isProductIntakeOptionQuestion } from "@shared/productIntakeWizardSchemas";
@@ -1607,9 +1607,7 @@ function normalizeProductIntakeDraftLayout(tree: OptionTreeV2): OptionTreeV2 {
       ? { ...edge, status: "DISABLED" as const }
       : edge;
   });
-  const orderedNodes = normalizePbv2EditorGroupOrder(Object.values(tree.nodes));
-  const nodes = Object.fromEntries(orderedNodes.map(node => [node.id, node]));
-  return ensurePbv2RuntimeRoots({ ...tree, nodes, edges });
+  return normalizePbv2TreeLayout({ ...tree, edges });
 }
 
 function collectTreeConcepts(tree: OptionTreeV2): Set<string> {

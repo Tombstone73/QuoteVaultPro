@@ -23,6 +23,7 @@ import { summarizeProductExportItem } from "@shared/importExportSchemas";
 import type { db as DbType } from "../db";
 import { products, pbv2TreeVersions, productTypes, materials, pricingFormulas, users } from "@shared/schema";
 import { sanitizeLegacyPriceBreaksForPbv2 } from "@shared/pbv2/legacyPriceBreaks";
+import { normalizePbv2TreeLayout } from "@shared/pbv2/editorOptionGrouping";
 import { eq, and, inArray } from "drizzle-orm";
 import { randomUUID } from "crypto";
 import { validateCanonicalProductPublishTarget } from "./products/canonicalProductPublishOperations";
@@ -644,7 +645,7 @@ function getActiveTreeForImport(item: ProductExportV2Item, resolved: ResolvedRef
   }
   if (item.optionTreeJson && typeof item.optionTreeJson === "object") {
     return {
-      schemaVersion: 1,
+      schemaVersion: (item.optionTreeJson as Record<string, unknown>).schemaVersion === 2 ? 2 : 1,
       treeJson: stripImportedProductIntakeReferences(remapPbv2TreeMaterialIds(item.optionTreeJson, resolved.treeMaterialIdMap)) as Record<string, any>,
       publishedAt: null,
     };
@@ -678,8 +679,14 @@ async function replacePbv2TreesForProduct(
   resolved: ResolvedReferences,
   treeUserId: string | null,
 ): Promise<ProductImportExportSummary> {
-  const activeTree = getActiveTreeForImport(item, resolved);
-  const draftTree = getDraftTreeForImport(item, activeTree, resolved);
+  const importedActive = getActiveTreeForImport(item, resolved);
+  const importedDraft = getDraftTreeForImport(item, importedActive, resolved);
+  const activeTree = importedActive?.schemaVersion === 2
+    ? { ...importedActive, treeJson: normalizePbv2TreeLayout({ ...importedActive.treeJson, status: "ACTIVE" }) }
+    : importedActive;
+  const draftTree = importedDraft?.schemaVersion === 2
+    ? { ...importedDraft, treeJson: normalizePbv2TreeLayout({ ...importedDraft.treeJson, status: "DRAFT" }) }
+    : importedDraft;
   const activeTreeJson = activeTree?.treeJson ?? null;
   const sourceSummary = summarizeProductExportItem(item);
   const importedSummary = summarizeProductExportItem({

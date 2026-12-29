@@ -110,6 +110,14 @@ describe("PBV2 draft tree hydration guard", () => {
     expect(choosePbv2BuilderTreeSource({ draft, active, preferExistingDraft: true }).source).toBe(draft);
   });
 
+  test("an authored optionless draft is not a fallback repair", () => {
+    const draft = { id: "empty-valid", treeJson: { schemaVersion: 2, status: "DRAFT", nodes: {}, edges: [], rootNodeIds: [] } };
+    const active = { id: "active", treeJson: { nodes: { setup: { id: "setup", type: "INPUT" } } } };
+    expect(choosePbv2BuilderTreeSource({ draft, active, preferExistingDraft: true })).toMatchObject({
+      source: draft, sourceKind: "DRAFT", repairedFromActive: false,
+    });
+  });
+
   test("Stickers normal edit retains the ACTIVE $1 Weed impact instead of the unpublished percent", () => {
     const weedNode = "opt_dfa265fa-f1fc-4fdd-afde-a12274db2aec";
     const active = { id: "9868ce72-ad9a-4353-80de-e0d02e75f064", treeJson: {

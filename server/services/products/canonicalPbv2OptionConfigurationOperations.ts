@@ -7,6 +7,7 @@ import { basePercentageImpact, choicePercentageRoundingModes, readRoundedUnitPer
 import { sanitizePbv2PricingMatrix } from "@shared/pbv2/pricingMatrixSanitizer";
 import { DEFAULT_VALIDATE_OPTS, validateTreeForPublish } from "@shared/pbv2/validator";
 import { normalizePbv2ChoiceConsumptionMaterialAuthority } from "@shared/pbv2/materialAuthority";
+import { normalizePbv2TreeLayout } from "@shared/pbv2/editorOptionGrouping";
 import { normalizeCanonicalProductPricingTree } from "./canonicalProductPricingOperations";
 
 const referenceSchema = z.string().trim().min(1).max(160);
@@ -422,7 +423,7 @@ export class CanonicalPbv2OptionConfigurationOperations {
     if (pricingFindings.length) throw new CanonicalPbv2OptionConfigurationError("PBV2_CONFIGURATION_INVALID", "PBV2 pricing matrix still has invalid references after cleanup.", pricingFindings);
     const findings = validateOptionConfiguration(sanitized.tree, false); if (findings.length) throw new CanonicalPbv2OptionConfigurationError("PBV2_CONFIGURATION_INVALID", "The PBV2 DRAFT option structure is invalid.", findings);
     const pricing = normalizeCanonicalProductPricingTree(sanitized.tree, { allowIncompleteMatrix: true });
-    return {tree:pricing.tree, sanitizerChanges: [...materialAuthority.changes, ...sanitized.changes, ...pricing.sanitizerChanges]};
+    return {tree:normalizePbv2TreeLayout(pricing.tree), submittedTree:pricing.tree, sanitizerChanges: [...materialAuthority.changes, ...sanitized.changes, ...pricing.sanitizerChanges]};
   }
   async saveEditorDraft(input: { organizationId: string; actorUserId: string; productId: string; treeJson: unknown; draftId?: string; createDraft?: boolean; transaction?:DraftTransaction }): Promise<{ draft: TreeRow; sanitizerChanges: readonly unknown[] }> {
     if (!input.actorUserId) throw new CanonicalPbv2OptionConfigurationError("ACTOR_REQUIRED", "An authenticated actor is required.");
@@ -443,7 +444,7 @@ export class CanonicalPbv2OptionConfigurationOperations {
     if (current.tree.id !== input.expectedTreeId || new Date(current.tree.updatedAt).toISOString() !== input.expectedTreeUpdatedAt) throw new CanonicalPbv2OptionConfigurationError("PBV2_DRAFT_STALE", "The PBV2 DRAFT changed before this update could be applied. Review it again.");
     const applied = applyPbv2OptionConfigurationMutations(current.tree.treeJson, input.mutations); const findings = validateOptionConfiguration(applied.tree, true);
     if (findings.length) throw new CanonicalPbv2OptionConfigurationError("PBV2_CONFIGURATION_INVALID", "The PBV2 option configuration is invalid.", findings);
-    const updated = await this.repository.saveOptionMutation({ organizationId: input.organizationId, productId: input.productId, actorUserId: input.actorUserId, source: current.tree, treeJson: applied.tree });
+    const updated = await this.repository.saveOptionMutation({ organizationId: input.organizationId, productId: input.productId, actorUserId: input.actorUserId, source: current.tree, treeJson: normalizePbv2TreeLayout(applied.tree) });
     if (!updated) throw new CanonicalPbv2OptionConfigurationError("PBV2_DRAFT_STALE", "The PBV2 DRAFT changed before this update could be applied. Review it again.");
     return { draft: updated, appliedChanges: applied.changes, resultingVersion: new Date(updated.updatedAt).toISOString(), operationReference: "products.update_option_configuration.v1", auditReference: input.auditContext?.reference ?? `assistant_go:${updated.id}:${new Date(updated.updatedAt).toISOString()}` };
   }

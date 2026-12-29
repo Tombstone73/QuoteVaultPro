@@ -13,6 +13,7 @@ import { normalizeCanonicalProductPricingTree, productPricingMetadataChangesSche
 import { productConfigurationChangesSchema } from "./canonicalProductConfigurationOperations";
 import { validateCanonicalPbv2OptionConfigurationTree } from "./canonicalPbv2OptionConfigurationOperations";
 import { validateCanonicalProductPublishTarget } from "./canonicalProductPublishOperations";
+import { normalizePbv2TreeLayout } from "@shared/pbv2/editorOptionGrouping";
 
 export const saveRequestSchema = z.object({
   expectedProductUpdatedAt: z.string().datetime(),
@@ -208,7 +209,7 @@ async function prepareEditorSave(tx: Pick<typeof ProductDatabase, 'select'>, inp
     if (validation.warnings.length && request.confirmWarnings !== true) throw new CanonicalProductEditorSaveError(
       "PRODUCT_SAVE_WARNINGS_CONFIRM_REQUIRED", "Review and confirm PBV2 warnings before saving.", validation.warnings,
     );
-    const nextTreeJson = { ...candidate, status: "ACTIVE" };
+    const nextTreeJson = normalizePbv2TreeLayout({ ...candidate, status: "ACTIVE" });
     const oldTreeJson = { ...active.treeJson, status: "ACTIVE" };
     const metadataChanged = Object.entries(metadata).some(([key, value]) => stable(value) !== stable((current as any)[key]));
     return { current, revisionTimestamp, active, nextTreeJson, oldTreeJson, metadata, metadataChanged, warnings: validation.warnings };

@@ -1,3 +1,4 @@
+import { normalizePbv2TreeLayout } from "@shared/pbv2/editorOptionGrouping";
 import { createHash } from "node:crypto";
 import type { ProductOptionPricingMatrix } from "@shared/productOptionPricingMatrix";
 
@@ -161,5 +162,5 @@ export function buildCanonicalComplexProductTree(spec: ComplexProductSpecificati
     ...(hasSheet ? { sheet: { widthIn: spec.sheet!.widthIn, heightIn: spec.sheet!.heightIn, materialForm: spec.materialForm ?? "sheet", allowRotation: spec.sheet!.allowRotation ?? false } } : {}),
     complexProductReview: spec.review,
   };
-  return { schemaVersion: 2, status: "DRAFT", rootNodeIds, nodes, edges, pricingMatrix: matrix, meta: { pricingProfileKey: perPiece ? "qty_only" : "default", pricingV2: { unitSystem: "imperial", tierBasis: "line_item_quantity", base: { perSqftCents: null, perPieceCents: null, ...(spec.minimumChargeCents === undefined ? {} : { minimumChargeCents: spec.minimumChargeCents }) }, optionMatrixPricingUnit: pricingUnit }, requiresDimensions: measurementModeForComplexProductSpecification(spec) === "dimensions_required", productIntake } };
+  return normalizePbv2TreeLayout({ schemaVersion: 2, status: "DRAFT", rootNodeIds, nodes, edges, pricingMatrix: matrix, meta: { pricingProfileKey: perPiece ? "qty_only" : "default", pricingV2: { unitSystem: "imperial", tierBasis: "line_item_quantity", base: { perSqftCents: null, perPieceCents: null, ...(spec.minimumChargeCents === undefined ? {} : { minimumChargeCents: spec.minimumChargeCents }) }, optionMatrixPricingUnit: pricingUnit }, requiresDimensions: measurementModeForComplexProductSpecification(spec) === "dimensions_required", productIntake } });
 }

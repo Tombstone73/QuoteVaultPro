@@ -5,6 +5,7 @@ import { sanitizePbv2PricingMatrix } from "@shared/pbv2/pricingMatrixSanitizer";
 import { DEFAULT_VALIDATE_OPTS, validateTreeForPublish } from "@shared/pbv2/validator";
 import { validateTreeHasBasePrice } from "@shared/pbv2/validator/validateBasePrice";
 import { auditLogs, materials, pbv2TreeVersions, pricingFormulas, products } from "@shared/schema";
+import { normalizePbv2TreeLayout } from "@shared/pbv2/editorOptionGrouping";
 import type { db as ProductDatabase } from "../../db";
 import { collectPbv2MaterialValidationIds, validatePbv2MaterialReferences } from "../pbv2MaterialValidation";
 
@@ -69,7 +70,7 @@ function publishRepository(transaction?: PublishTransaction): PublishRepository 
       if (input.product.pbv2ActiveTreeVersionId && input.product.pbv2ActiveTreeVersionId !== input.tree.id) {
         await tx.update(pbv2TreeVersions).set({ status: "DEPRECATED", updatedAt: now, updatedByUserId: input.actorUserId }).where(and(eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.id, input.product.pbv2ActiveTreeVersionId), eq(pbv2TreeVersions.status, "ACTIVE")));
       }
-      const nextTreeJson: Record<string,unknown> = { ...input.treeJson, schemaVersion: 2, status: "ACTIVE" };
+      const nextTreeJson: Record<string,unknown> = normalizePbv2TreeLayout({ ...input.treeJson, schemaVersion: 2, status: "ACTIVE" });
       const meta=nextTreeJson.meta as Record<string,unknown>|undefined;
       const manualFormula=meta?.applyManualFormulaOnPublish===true && typeof meta.pricingFormula==='string' ? meta.pricingFormula : undefined;
       if (manualFormula !== undefined && meta) {

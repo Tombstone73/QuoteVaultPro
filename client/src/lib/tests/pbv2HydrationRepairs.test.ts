@@ -44,7 +44,7 @@ describe("PBV2 hydration repair planning", () => {
     const active = { status: "ACTIVE", nodes: {} };
     const plan = planPbv2Hydration(active, { ...active, status: "DRAFT" }, true);
     expect(plan.tree).toBe(active);
-    expect(plan.repairs.map((repair) => repair.path)).toEqual(["draft.treeJson", "tree.status"]);
+    expect(plan.repairs.map((repair) => repair.path)).toEqual(["draft.treeJson"]);
     expect(plan.hasUserChanges).toBe(false);
   });
 

@@ -802,8 +802,13 @@ describe("PBV2 import/export legacy priceBreaks cleanup", () => {
     expect(db.treeInserts).toHaveLength(2);
     expect(db.treeInserts.map((row: any) => row.status).sort()).toEqual(["ACTIVE", "DRAFT"]);
     expect(db.treeInserts.every((row: any) => row.productId === db.productInserts[0].id)).toBe(true);
-    expect(db.productUpdates.at(-1)).toMatchObject({
-      optionTreeJson: canonicalInstallationServicePricingTree,
+    const active = db.treeInserts.find((row: any) => row.status === "ACTIVE");
+    expect(db.productUpdates.at(-1)).toMatchObject({ optionTreeJson: active.treeJson });
+    expect(active.treeJson).toMatchObject({
+      rootNodeIds: canonicalInstallationServicePricingTree.rootNodeIds,
+      meta: canonicalInstallationServicePricingTree.meta,
+      nodes: [expect.objectContaining({ type: "GROUP", displayOrder: 0 }), ...canonicalInstallationServicePricingTree.nodes],
+      edges: [expect.objectContaining({ fromNodeId: "group_options", toNodeId: "installation-root", status: "DISABLED" })],
     });
   });
 });
