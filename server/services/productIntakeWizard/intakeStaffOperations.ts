@@ -6,7 +6,7 @@ import { db } from '../../db';
 import { boundedStaffDocument } from '../../operations/boundedStaffDocument';
 import { analyzeCatalogMigrationSource, CATALOG_MIGRATION_LAB_MAX_SOURCE_BYTES } from '../catalogMigrationLab/analyzer';
 import { and, eq, inArray, sql } from 'drizzle-orm';
-import { productIntakeSessions, productIntakeQuestions, productIntakeAnswers, productIntakeAiDiagnostics, users } from '@shared/schema';
+import { formulaTemplates, productIntakeSessions, productIntakeQuestions, productIntakeAnswers, productIntakeAiDiagnostics, users } from '@shared/schema';
 import { defineStaffProtected, defineStaffRead, staffOperationsFor, staffActorFromRequest, StaffInputValidationError, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
 import { createDbProductIntakeDraftCreator, prepareIntakeDraft } from './productIntakeDraftService';
 import { createDbProductIntakeDraftReviewService } from './productIntakeDraftReviewService';
@@ -105,9 +105,17 @@ export function registerIntakeStaffOperations(app: Express, references: (org: st
   };
   registry.register(defineStaffProtected({...policy, id:'product_intake.answer', description:'Answer native intake questions or propose partial structured corrections to product identity, material, workflow, options and selling rates.', transports:[{method:'PATCH',path:`${basePath}/sessions/:id/answers`}], version:'2',effects:['Update intake answers, corrected brief and readiness'],
     input:session.extend({form:boundedStaffDocument(productIntakeAnswersPatchRequestSchema.strict())}).strict(),
+    choices: async actor => ({
+      formulaTemplates: ['owner', 'admin'].includes(actor.organizationRole ?? '') ? await db.select({
+        id: formulaTemplates.id, name: formulaTemplates.name, description: formulaTemplates.description,
+      }).from(formulaTemplates).where(and(eq(formulaTemplates.organizationId, actor.organizationId), eq(formulaTemplates.isActive, true))).orderBy(formulaTemplates.name) : [],
+    }),
     authorize:(actor,{form}) => {
       if (form.corrections?.requiresDesign !== undefined && actor.organizationRole !== 'admin' && actor.organizationRole !== 'owner') {
         throw new StaffOperationError(403,'Organization administrators can change the design requirement.');
+      }
+      if (form.corrections?.formulaTemplate !== undefined && actor.organizationRole !== 'admin' && actor.organizationRole !== 'owner') {
+        throw new StaffOperationError(403,'Organization administrators can select formula templates.');
       }
     },
     preview:(actor,{sessionId,form:{answers,corrections}},tx) => intakeErrors(async () => {

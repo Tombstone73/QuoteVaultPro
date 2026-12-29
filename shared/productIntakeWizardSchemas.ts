@@ -227,6 +227,11 @@ export const productIntakeCorrectionsSchema = z.object({
   requiresDesign: z.boolean().optional(),
   pricingModel: z.enum(["square_foot", "flat", "quantity_tiers", "matrix_or_tiered", "formula", "manual_quote"]).optional(),
   pricingFormulaId: intakeReference.nullable().optional(),
+  formulaTemplate: z.object({
+    id: intakeReference,
+    variables: z.record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/), z.union([z.number().finite(), z.boolean()]))
+      .refine(variables => Object.keys(variables).length <= 40, "Use at most 40 formula variables."),
+  }).strict().nullable().optional(),
   perSqftCents: sellingCents.nullable().optional(),
   perPieceCents: sellingCents.nullable().optional(),
   minimumChargeCents: sellingCents.nullable().optional(),

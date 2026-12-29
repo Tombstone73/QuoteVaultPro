@@ -28,10 +28,40 @@ function rangeFromMatch(match: RegExpExecArray): { minQty: number; maxQty: numbe
       : { minQty: 1, maxQty: upToMax! };
 }
 
+function positiveTierClauses(text: string): string[] {
+  return text.split(/\r?\n|(?<=[.!?])\s+/).filter(clause =>
+    !/\b(?:no|without|do not|don['’]t|never|not)\b[^.!?;]{0,55}\b(?:quantity|qty)\s*[- ]?\s*(?:based|tiers?|breaks?|pricing)\b/i.test(clause));
+}
+
+export function hasQuantityTierLanguage(text: string): boolean {
+  return positiveTierClauses(text).some(clause =>
+    /\b(?:quantity|qty)[\s-]*(?:based|tiers?|breaks?|pricing)\b|\bprice breaks?\b/i.test(clause));
+}
+
+// A range in a SKU, dimension, or cost description is not a quantity range.
+// Bare ranges are supported in explicitly labeled lists and priced table rows.
+export function explicitQuantityBreaks(text: string): number[] {
+  const values: number[] = [];
+  for (const clause of positiveTierClauses(text)) {
+    const list = clause.match(/\b(?:qty|quantity|quantities)(?:\s+(?:tiers?|breaks?))?\s*[:=]?\s*(\d+(?:\s*-\s*\d+|\+)?(?:\s*(?:,|;|\band\b)\s*\d+(?:\s*-\s*\d+|\+)?)+)(?![\w.]|\s*(?:inches|mm|ft)\b)/i)?.[1];
+    if (list) {
+      for (const entry of Array.from(list.matchAll(/\d+(?:\s*-\s*\d+|\+)?/g))) values.push(parseInt(entry[0], 10));
+    }
+  }
+  return Array.from(new Set([...values, ...parseNaturalLanguageQuantityTiers(text).tiers.map(tier => tier.minQty)]));
+}
+
+export function quantityTierTableLines(text: string): string {
+  return positiveTierClauses(text).filter(line =>
+    /\b(?:qty|quantities|quantity\s*(?:tiers?|breaks?)?)\s*[:=]\s*\d/i.test(line) ||
+    /^\s*(?:[-*]\s*)?\d{1,6}\s*(?:-\s*\d{1,6}|\+)\s*(?:(?:pieces?|units?|items?|pcs?|signs?)\s*)?(?:=|:|at)\s*\$?\s*\d/i.test(line),
+  ).join("\n");
+}
+
 /** Parses explicit per-piece tier wording without inventing bounds or rates. */
 export function parseNaturalLanguageQuantityTiers(text: string): QuantityTierParseResult {
-  const normalized = text.replace(/[–—]/g, "-");
-  const rangePattern = /\b(?:(\d{1,6})\s*(?:through|to|-)\s*(\d{1,6})|(\d{1,6})\s*(?:or\s+more|and\s+(?:above|up)|\+)|up\s+to\s*(\d{1,6}))(?=\s|$|[.,;:])/gi;
+  const normalized = positiveTierClauses(text).join("\n").replace(/[–—]/g, "-");
+  const rangePattern = /(?<![\w.$-])(?:(\d{1,6})\s*(?:through|to|-)\s*(\d{1,6})|(\d{1,6})\s*(?:or\s+more|and\s+(?:above|up)|\+)|up\s+to\s*(\d{1,6}))(?=\s|$|[,;:=]|\.(?!\d))/gi;
   const tiers: Array<ParsedQuantityTier & { offset: number }> = [];
   const missingRateQuestions: string[] = [];
   let match: RegExpExecArray | null;
@@ -40,9 +70,15 @@ export function parseNaturalLanguageQuantityTiers(text: string): QuantityTierPar
     const label = range.maxQty === null ? `${range.minQty}+` : `${range.minQty}-${range.maxQty}`;
     const after = normalized.slice(rangePattern.lastIndex, rangePattern.lastIndex + 56);
     const before = normalized.slice(Math.max(0, match.index - 80), match.index);
-    const followingRate = after.match(/^\s*(?:at|=|:|for)?\s*\$?\s*(-?\d+(?:\.\d{1,2})?)\s*(?:each|per\s+piece)?\b/i)?.[1];
+    const following = after.match(/^\s*(?:(?:pieces?|units?|items?|pcs?|signs?|stickers?)\s+)?(?:at|=|:|for|are|cost)?\s*(\$?)\s*(-?\d+(?:\.\d{1,2})?)(?![\d.])\s*(each|per\s+(?:piece|unit|item))?/i);
     const precedingRate = before.match(/\$?\s*(-?\d+(?:\.\d{1,2})?)\s*(?:each|per\s+piece)\s*(?:for\s*)?(?:quantities?\s*)?$/i)?.[1];
-    const rate = followingRate ?? precedingRate;
+    const explicitQuantity = /\b(?:quantities|quantity(?:\s+(?:tiers?|breaks?))?|qty|price breaks?)\s*[:=]?\s*$/i.test(before) ||
+      /^\s*(?:pieces?|units?|items?|pcs?|signs?|stickers?)\b/i.test(after);
+    const context = before.split(/[.;\n]/).at(-1) ?? "";
+    if (!explicitQuantity && (/\b(?:cost|width|height|dimensions?|sku|part number)\b/i.test(context) ||
+      /^\s*(?:inches|in\b|feet|ft\b|mm\b|cm\b|mil\b|")/i.test(after))) continue;
+    if (!explicitQuantity && !precedingRate && !following?.[3] && !(following?.[1] && /^\s*(?:at|=|:)/i.test(after))) continue;
+    const rate = following?.[2] ?? precedingRate;
     if (!rate) {
       missingRateQuestions.push(`What price should apply to quantities ${range.maxQty === null ? `${range.minQty} and above` : `${range.minQty} through ${range.maxQty}`}?`);
       continue;
@@ -57,7 +93,7 @@ export function parseNaturalLanguageQuantityTiers(text: string): QuantityTierPar
 
   const errors: string[] = [];
   const ordered = tiers.sort((a, b) => a.offset - b.offset);
-  if (/\$\s*-\d/.test(normalized) || ordered.some((tier) => tier.perPieceCents < 0)) errors.push("Quantity-tier prices cannot be negative.");
+  if (ordered.some((tier) => tier.perPieceCents < 0)) errors.push("Quantity-tier prices cannot be negative.");
   for (const tier of ordered) {
     if (!Number.isInteger(tier.minQty) || tier.minQty < 1 || (tier.maxQty !== null && (!Number.isInteger(tier.maxQty) || tier.maxQty < tier.minQty))) {
       errors.push(`Quantity tier ${tier.label} has an invalid range.`);

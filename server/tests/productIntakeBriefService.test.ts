@@ -90,6 +90,18 @@ const sourceJson = {
 };
 
 describe("Product Intake Wizard schemas", () => {
+  test("SM100 dimensions, costs, SKUs and selling rates do not become quantity tiers", async () => {
+    const result = await generateProductIntakeBrief({
+      orgId: "sm100",
+      request: { sourceType: "text_description", description: "Create a product draft named SM100 Brushed Film. Width and height required. Width 12-48 inches. Cost range 2-4 USD. Material SKU VINYL-100-250. Ink cost $0.30 per square foot. Selling price $6.25 per square foot. Do not use quantity tiers." },
+      analyzer: null, templates: [], materials: [], provider: null,
+    });
+    expect(result.quantityBehavior.behavior).toBe("per_piece");
+    expect(result.pricingAnalysis).toMatchObject({behavior: "square_foot", evidence: [expect.objectContaining({value:"$6.25 per square foot"})]});
+    expect(result.matrixReadiness?.detectedQuantityBreaks).toEqual([]);
+    expect(result.missingDecisions.map(decision => decision.question).join(" ")).not.toMatch(/through \d|quantity tier/i);
+  });
+
   test("normalizes an explicit quantity-only service fee before readiness is calculated", async () => {
     const brief = await generateProductIntakeBrief({
       orgId: "org-service-fee",

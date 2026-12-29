@@ -19,7 +19,7 @@ import { createConfiguredAiProvider } from "../ai/providers/configuredProvider";
 import { AiProviderTimeoutError, AiProviderUnavailableError, type AiProviderAdapter } from "../ai/providers/AiProviderAdapter";
 import type { ProductIntakeAiDiagnosticsStore } from "./productIntakeDiagnosticsService";
 import { normalizeChoiceLabels, stripDefaultChoiceAnnotation } from "./productIntakeOptionHelpers";
-import { hasCompleteNaturalLanguageQuantityTiers, parseNaturalLanguageQuantityTiers } from "./quantityTierParsing";
+import { explicitQuantityBreaks, hasCompleteNaturalLanguageQuantityTiers, hasQuantityTierLanguage, parseNaturalLanguageQuantityTiers } from "./quantityTierParsing";
 import { findIntakeSellingRate, intakePieceRates, intakeSqftRates } from "./productIntakeSellingRates";
 
 export type ProductIntakeTemplateReference = {
@@ -189,7 +189,7 @@ function extractTextDescriptionSignals(description: string): TextDescriptionSign
   const explicitProductName = description.match(/\b(?:product\s+draft|product)\s+named\s+["“]?(.+?)["”]?(?=(?:[.!?]\s*(?:sell|use|allow|route|with|add)\b)|$)/i)?.[1]?.trim() ?? null;
   const materialReferences: string[] = [];
   const customSize = hasDimensionsRequiredInstruction(description);
-  const quantityBasedPricing = /quantity[\s-]*(?:based|tier|break|pricing)|qty[\s-]*(?:based|tier|break|pricing)/i.test(description) || hasCompleteNaturalLanguageQuantityTiers(description);
+  const quantityBasedPricing = hasQuantityTierLanguage(description) || hasCompleteNaturalLanguageQuantityTiers(description);
   const perPiecePricing = Boolean(findIntakeSellingRate(description, intakePieceRates));
   const quantityOnly = /\bquantity[-\s]?only\b/i.test(description);
   const serviceFee = /\b(?:service\s+(?:product|fee)|service[-\s]?fee)\b/i.test(description);
@@ -684,13 +684,12 @@ function fallbackMatrixReadiness(args: {
       .filter((option) => /size|dimension|width|height/i.test(`${option.label} ${option.normalizedGroup}`))
       .flatMap((option) => option.sampleValues),
   ]).slice(0, 30);
-  const quantityBreaks = unique((text.match(/\b\d+\b/g) ?? []).filter((value) => {
-    const number = Number(value);
-    return Number.isInteger(number) && number > 0 && number <= 100000;
-  })).map(Number).slice(0, 30);
+  const quantityBreaks = explicitQuantityBreaks(args.text).filter(value => value > 0 && value <= 100000).slice(0, 30);
+  const hasQuantityTiers = Boolean(args.textSignals?.quantityBasedPricing) ||
+    args.behaviors.quantityBehavior.behavior === "quantity_tiers" || quantityBreaks.length > 1;
 
   if (sizes.length > 0 || /fixed|size|dimension|width|height/.test(lower)) dimensions.add("size");
-  if (/quantity|quantities|qty|tier|break/.test(lower)) dimensions.add("quantity");
+  if (hasQuantityTiers) dimensions.add("quantity");
   const stockMatrixSignal = /\b(stock|paper|substrate)\s*x|x\s*(stock|paper|substrate)|business\s*cards?|postcards?/i.test(text);
   const coatingMatrixSignal = /\b(coating|coat|laminate|lamination)\s*x|x\s*(coating|coat|laminate|lamination)|business\s*cards?/i.test(text);
   const materialMatrixSignal = /\b(material|substrate)\s*x|x\s*(material|substrate)|size\s*x\s*material|material\s*x\s*size/i.test(text);
@@ -699,7 +698,7 @@ function fallbackMatrixReadiness(args: {
   if (materialMatrixSignal && /material|substrate/.test(optionText)) dimensions.add("material");
 
   if (sizes.length > 1) reasoning.push("Multiple fixed sizes were detected.");
-  if (/quantity|qty|tier|break/.test(lower)) {
+  if (hasQuantityTiers) {
     reasoning.push("Quantity-tier or quantity-break pricing was detected.");
     pricingSignals.push("Quantity tier pricing present.");
   }
