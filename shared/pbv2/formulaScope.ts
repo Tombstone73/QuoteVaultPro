@@ -65,6 +65,7 @@ export const FORMULA_VARIABLE_PROTECTED_KEYS = new Set([
 export const MATRIX_VARIABLE_PROTECTED_KEYS = new Set([
   "allow_tiling",
   "tile_overlap",
+  "tile_direction",
   "width",
   "w",
   "ordered_width",

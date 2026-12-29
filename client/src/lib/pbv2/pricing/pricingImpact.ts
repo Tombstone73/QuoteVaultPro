@@ -21,6 +21,7 @@ export type PerUnitPricingImpactUnit =
   | "perQty"
   | "perSqft"
   | "perLinearFoot"
+  | "perBilledRollFoot"
   | "perInch";
 
 export type NormalizePricingImpactOptions = {
@@ -39,6 +40,7 @@ const PER_UNIT_UNITS = new Set<PerUnitPricingImpactUnit>([
   "perQty",
   "perSqft",
   "perLinearFoot",
+  "perBilledRollFoot",
   "perInch",
 ]);
 

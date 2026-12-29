@@ -34,6 +34,8 @@ import {
 } from "@/lib/productPricingRotation";
 import {
   allowsRollTiling,
+  DEFAULT_ROLL_TILE_OVERLAP_IN,
+  getRollTileDirection,
   formulaReferencesLinearFootRate,
   applyRollPricingFormulaVariable,
   mergeRollPricingFormulaVariables,
@@ -1727,7 +1729,7 @@ function RollPricingConfigurationPanel({
       required: true,
     },
     { key: "registration_waste", label: "Registration waste", placeholder: "0" },
-    { key: "tile_overlap", label: "Panel seam overlap", placeholder: "0", helper: "Leave blank for a butt seam." },
+    { key: "tile_overlap", label: "Panel seam overlap", placeholder: String(DEFAULT_ROLL_TILE_OVERLAP_IN), helper: "Defaults to 0.5 in. Enter 0 for a butt seam." },
   ];
 
   return (
@@ -1789,6 +1791,23 @@ function RollPricingConfigurationPanel({
             checked={allowsRollTiling(formulaVariables.allow_tiling)}
             onCheckedChange={(checked) => onUpdateVariable("allow_tiling", checked ? 1 : 0)}
           />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="roll-pricing-tile-direction" className="text-xs text-slate-400">Panel direction</Label>
+          <Select
+            value={getRollTileDirection(formulaVariables.tile_direction)}
+            onValueChange={(value) => onUpdateVariable("tile_direction", value === "horizontal" ? 1 : 0)}
+            disabled={!allowsRollTiling(formulaVariables.allow_tiling)}
+          >
+            <SelectTrigger id="roll-pricing-tile-direction" aria-invalid={Boolean(errors.tile_direction)} className="h-8 bg-slate-950/60 border-slate-700/50 text-sm">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="vertical">Vertical</SelectItem>
+              <SelectItem value="horizontal">Horizontal</SelectItem>
+            </SelectContent>
+          </Select>
+          {errors.tile_direction ? <p className="text-[11px] text-destructive">{errors.tile_direction}</p> : null}
         </div>
       </div>
 

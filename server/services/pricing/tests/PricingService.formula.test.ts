@@ -176,10 +176,12 @@ describe("PricingService formula evaluation", () => {
         finish: { id: "finish", kind: "question", label: "Finishing", input: { type: "select", selectionKey: "finish" },
           choices: [{ value: "none", label: "None" },
             { value: "underlaminate", label: "Underlaminate", pricingImpact: [{ mode: "addPercent", percent: 10, basis: "base" }] },
-            { value: "mount", label: "Mounting", pricingImpact: [{ mode: "addPercent", percent: 20, basis: "base" }] }] },
+            { value: "mount", label: "Mounting", pricingImpact: [{ mode: "addPercent", percent: 20, basis: "base" }] },
+            { value: "mount_roll", label: "Roll Mounting", pricingImpact: [{ mode: "addPerUnit", centsPerUnit: 400, unit: "perBilledRollFoot" }] },
+            { value: "mount_area", label: "Finished Area Mounting", pricingImpact: [{ mode: "addPerSqft", amountCents: 100 }] }] },
       },
       pricingMatrix: { dimensions: ["layers"], rows: [
-        { id: "single-rate", when: { layers: "single" }, variables: { linear_foot_rate: 20, allow_tiling: 1 } },
+        { id: "single-rate", when: { layers: "single" }, variables: { linear_foot_rate: 20, allow_tiling: 1, tile_direction: 1 } },
         { id: "double-rate", when: { layers: "double" }, variables: { linear_foot_rate: 25 } },
       ] },
     };
@@ -188,12 +190,29 @@ describe("PricingService formula evaluation", () => {
         pricingFormulaOverride: "max(minimum_billable_linear_feet, billed_linear_feet) * linear_foot_rate",
         pbv2ExplicitSelections: { layers: { value: layers }, finish: { value: finish } }, debug: true });
 
-    test.each([{ layers: "single", minimum: 20, tiledPrice: 186.67 }, { layers: "double", minimum: 25, tiledPrice: 233.33 }])("$layers uses the selected rate and one-foot minimum", ({ layers, minimum, tiledPrice }) => {
+    test.each([{ layers: "single", minimum: 20, tiledPrice: 320 }, { layers: "double", minimum: 25, tiledPrice: 400 }])("$layers uses the selected rate and one-foot minimum", ({ layers, minimum, tiledPrice }) => {
       expect(price(4, 4, layers).totalPrice).toBe(minimum);
-      const tiled = price(56, 96, layers);
+      const tiled = price(56, 95.2, layers);
       expect(tiled.totalPrice).toBe(tiledPrice);
-      expect(tiled.debug?.rollLayout).toMatchObject({ finishedWidthIn: 56, finishedHeightIn: 96, orientation: "rotated",
-        billingLengthIn: 112, tiling: { panelsPerPiece: 2, quantity: 1 } });
+      expect(tiled.debug?.rollLayout).toMatchObject({ finishedWidthIn: 56, finishedHeightIn: 95.2, orientation: "normal",
+        billingLengthIn: 192, tiling: { panelsPerPiece: 2, quantity: 1, direction: "vertical" } });
+    });
+
+    test("prices mounting by billed roll footage and preserves explicitly configured finished-area charges", () => {
+      const tiled = price(56, 95.2, "double", "mount_roll");
+      expect(tiled.breakdown).toMatchObject({ basePrice: 400, optionsPrice: 64 });
+      expect(tiled.totalPrice).toBe(464);
+      expect(price(56, 95.2, "double", "mount_area").breakdown.optionsPrice).toBe(37.02);
+
+      const intact = price(48, 12, "double", "mount_roll", { registration_waste: 1 });
+      expect(intact.debug?.rollLayout).toMatchObject({ billingLengthIn: 12, materialBilledLengthIn: 13 });
+      expect(intact.breakdown).toMatchObject({ basePrice: 25, optionsPrice: 4.33 });
+    });
+
+    test("uses the product's explicit seam direction and overlap", () => {
+      const tiled = price(56, 95.2, "double", "none", { tile_direction: 1, tile_overlap: 0 });
+      expect(tiled.debug?.rollLayout).toMatchObject({ billingLengthIn: 112,
+        tiling: { direction: "horizontal", overlapIn: 0 } });
     });
 
     test("percent finishes use the selected print base and cannot be applied together", () => {

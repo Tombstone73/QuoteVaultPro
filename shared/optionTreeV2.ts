@@ -40,7 +40,7 @@ export type PricingImpact =
   // New modes (v2.1: choice-level pricing)
   | { mode: "addCents"; cents: number; applyWhen?: ConditionExpr; label?: string }
   | { mode: "addPercent"; percent: number; basis?: "base" | "lineSubtotal" | "optionsSubtotal"; applyWhen?: ConditionExpr; label?: string }
-  | { mode: "addPerUnit"; centsPerUnit: number; unit: "perPiece" | "perQty" | "perSqft" | "perLinearFoot" | "perInch"; applyWhen?: ConditionExpr; label?: string }
+  | { mode: "addPerUnit"; centsPerUnit: number; unit: "perPiece" | "perQty" | "perSqft" | "perLinearFoot" | "perBilledRollFoot" | "perInch"; applyWhen?: ConditionExpr; label?: string }
   | { mode: "addFormula"; formula: string; applyWhen?: ConditionExpr; label?: string };
 
 export type WeightImpact =
@@ -542,7 +542,7 @@ export const pricingImpactSchema: z.ZodType<PricingImpact> = z.discriminatedUnio
   // New modes (v2.1)
   z.object({ mode: z.literal("addCents"), cents: z.number(), applyWhen: conditionExprSchema.optional(), label: z.string().optional() }),
   z.object({ mode: z.literal("addPercent"), percent: z.number(), basis: z.enum(["base", "lineSubtotal", "optionsSubtotal"]).optional(), applyWhen: conditionExprSchema.optional(), label: z.string().optional() }),
-  z.object({ mode: z.literal("addPerUnit"), centsPerUnit: z.number(), unit: z.enum(["perPiece", "perQty", "perSqft", "perLinearFoot", "perInch"]), applyWhen: conditionExprSchema.optional(), label: z.string().optional() }),
+  z.object({ mode: z.literal("addPerUnit"), centsPerUnit: z.number(), unit: z.enum(["perPiece", "perQty", "perSqft", "perLinearFoot", "perBilledRollFoot", "perInch"]), applyWhen: conditionExprSchema.optional(), label: z.string().optional() }),
   z.object({ mode: z.literal("addFormula"), formula: z.string().min(1), applyWhen: conditionExprSchema.optional(), label: z.string().optional() }),
 ]);
 

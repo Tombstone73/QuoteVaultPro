@@ -867,6 +867,7 @@ export function OptionDetailsEditor({
                                                     <SelectItem value="perQty">Per Qty (alias)</SelectItem>
                                                     <SelectItem value="perSqft">Per Sqft</SelectItem>
                                                     <SelectItem value="perLinearFoot">Per Linear Foot</SelectItem>
+                                                    <SelectItem value="perBilledRollFoot">Per Billed Roll Foot</SelectItem>
                                                     <SelectItem value="perInch">Per Inch</SelectItem>
                                                   </SelectContent>
                                                 </Select>

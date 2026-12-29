@@ -1,7 +1,8 @@
 import { optimizeWrapTileRoll } from "../wrapNesting";
+import { DEFAULT_ROLL_TILE_OVERLAP_IN } from "../rollPricingConfiguration";
 
 export type RollMediaOrientation = "normal" | "rotated";
-export type RollMediaTiling = { allowed?: boolean; overlapIn?: number };
+export type RollMediaTiling = { allowed?: boolean; overlapIn?: number; direction?: "vertical" | "horizontal" };
 
 export type RollMediaLayoutInput = {
   finishedWidthIn: number;
@@ -41,10 +42,18 @@ export type RollMediaLayoutResult = {
   registrationWasteIn: number;
   actualConsumedLengthIn: number;
   actualConsumedLinearFeet: number;
+  materialBilledLengthIn: number;
   allowRotation: boolean;
   materialId: string | null;
   materialName: string | null;
-  tiling?: { panelsPerPiece: number; quantity: number; overlapIn: number; finishedPanelWidthsIn: number[] };
+  tiling?: {
+    panelsPerPiece: number;
+    quantity: number;
+    overlapIn: number;
+    direction: NonNullable<RollMediaTiling["direction"]>;
+    finishedPanelWidthsIn: number[];
+    printedPanels: { widthIn: number; lengthIn: number }[];
+  };
 };
 
 export type RollMediaLayoutFailureCode =
@@ -79,6 +88,9 @@ const finiteNonNegative = (value: unknown, fallback = 0): number => {
 
 const round6 = (value: number): number =>
   Number.isFinite(value) ? Math.round(value * 1_000_000) / 1_000_000 : value;
+
+const billLength = (length: number, increment: number): number =>
+  Math.ceil(length / increment - 1e-9) * increment;
 
 const parseRollLayoutBoolean = (value: unknown): boolean | null => {
   if (typeof value === "boolean") return value;
@@ -192,6 +204,7 @@ function calculateOrientation(input: RollMediaLayoutInput, orientation: RollMedi
     registrationWasteIn: round6(registrationWaste),
     actualConsumedLengthIn: round6(actualConsumedLengthIn),
     actualConsumedLinearFeet: round6(actualConsumedLengthIn / 12),
+    materialBilledLengthIn: round6(Math.max(billingLengthIn, billLength(actualConsumedLengthIn, billingLengthIncrement))),
     allowRotation: parseRollLayoutBoolean(input.allowRotation) ?? false,
     materialId: typeof input.materialId === "string" && input.materialId.trim() ? input.materialId.trim() : null,
     materialName: typeof input.materialName === "string" && input.materialName.trim() ? input.materialName.trim() : null,
@@ -239,7 +252,8 @@ function calculateTiledRoll(input: RollMediaLayoutInput, intactError: unknown): 
   }
   const productionAllowanceXIn = finiteNonNegative(input.productionAllowanceXIn);
   const productionAllowanceYIn = finiteNonNegative(input.productionAllowanceYIn);
-  const overlapIn = input.tiling.overlapIn ?? 0;
+  const overlapIn = input.tiling.overlapIn ?? DEFAULT_ROLL_TILE_OVERLAP_IN;
+  const direction = input.tiling.direction ?? "vertical";
   if (!Number.isFinite(overlapIn) || overlapIn < 0 || overlapIn >= printableWidthIn - productionAllowanceXIn) {
     throw new RollMediaLayoutError("ROLL_TILING_INVALID", "The seam overlap must be nonnegative and leave printable width after the width allowance.");
   }
@@ -248,18 +262,18 @@ function calculateTiledRoll(input: RollMediaLayoutInput, intactError: unknown): 
   const tiled = optimizeWrapTileRoll({
     id: "roll-pricing", label: "Roll artwork", number: 1, widthIn: input.finishedWidthIn, heightIn: input.finishedHeightIn,
     quantity, film: null, laminate: null, rotationLocked: false,
-  }, { printableWidthIn, overlapIn, productionAllowanceXIn, productionAllowanceYIn, allowRotation });
-  if (!tiled) throw new RollMediaLayoutError("ROLL_TILING_INVALID", `The finished size cannot be tiled on this ${printableWidthIn}-inch printable roll. Check the width, allowances, and overlap.`);
+  }, { printableWidthIn, overlapIn, productionAllowanceXIn, productionAllowanceYIn, direction });
+  if (!tiled) throw new RollMediaLayoutError("ROLL_TILING_INVALID", `The finished size cannot be tiled ${direction}ly on this ${printableWidthIn}-inch printable roll. Check the seam direction, width, allowances, and overlap.`);
 
   const registrationWasteIn = finiteNonNegative(input.registrationWasteIn);
   const actualConsumedLengthIn = tiled.occupiedLengthIn + registrationWasteIn;
-  const billingLengthIn = Math.ceil((actualConsumedLengthIn - 1e-7) / input.billingLengthIncrementIn) * input.billingLengthIncrementIn;
+  const increment = input.billingLengthIncrementIn;
+  // Tiles sharing a printed row consume the same footage. Registration waste occurs once per run.
+  const billingLengthIn = (tiled.rows - 1) * billLength(tiled.tileLengthIn, increment)
+    + billLength(tiled.tileLengthIn + registrationWasteIn, increment);
   const billingPanelWidthIn = Math.ceil((tiled.occupiedWidthIn - 1e-7) / input.billingWidthIncrementIn) * input.billingWidthIncrementIn;
-  const crossRollFinishedIn = tiled.plan.rotated ? input.finishedHeightIn : input.finishedWidthIn;
-  const finishedWidths = tiled.plan.finishedWidthsIn;
-  const lastPanelIn = crossRollFinishedIn - finishedWidths.reduce((sum, width) => sum + width, 0);
   return {
-    orientation: tiled.plan.rotated ? "rotated" : "normal",
+    orientation: tiled.rotated ? "rotated" : "normal",
     finishedWidthIn: input.finishedWidthIn,
     finishedHeightIn: input.finishedHeightIn,
     productionWidthIn: round6(tiled.maxTileWidthIn),
@@ -278,10 +292,18 @@ function calculateTiledRoll(input: RollMediaLayoutInput, intactError: unknown): 
     registrationWasteIn: round6(registrationWasteIn),
     actualConsumedLengthIn: round6(actualConsumedLengthIn),
     actualConsumedLinearFeet: round6(actualConsumedLengthIn / 12),
+    materialBilledLengthIn: round6(billingLengthIn),
     allowRotation,
     materialId: input.materialId?.trim() || null,
     materialName: input.materialName?.trim() || null,
-    tiling: { panelsPerPiece: tiled.tileCount, quantity, overlapIn, finishedPanelWidthsIn: [...finishedWidths, lastPanelIn].map(round6) },
+    tiling: {
+      panelsPerPiece: tiled.tiles.length,
+      quantity,
+      overlapIn,
+      direction,
+      finishedPanelWidthsIn: tiled.tiles.map(tile => round6(tile.finishedWidthIn)),
+      printedPanels: tiled.tiles.map(tile => ({ widthIn: round6(tile.w), lengthIn: round6(tile.h) })),
+    },
   };
 }
 
