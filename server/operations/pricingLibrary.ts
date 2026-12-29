@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { auditLogs, type UpdatePricingFormula, type FormulaTemplate } from '@shared/schema';
 import { SharedRepository } from '../storage/shared.repo';
+import { mcpPage } from '../services/mcp/readPage';
 import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from './index';
 
 const admin = (actor: StaffOperationActor) => ['owner', 'admin'].includes(actor.organizationRole ?? '');
@@ -16,13 +17,26 @@ function found<T>(row:T | undefined | null, kind:string): T {
   return row;
 }
 
+function templateMetadata({ id, name, category, isActive }: FormulaTemplate) {
+  return { id, name, category, isActive };
+}
+
 export const pricingReads = [
   defineStaffRead({id:'pricing.list_formulas', description:'List active pricing formulas with their current calculator configurations.',transports:get(formulas),available:staff,authorize,input:empty,read:a=>new SharedRepository().getPricingFormulas(a.organizationId)}),
   defineStaffRead({id:'pricing.inspect_formula',description:'Inspect a stored pricing formula without evaluating it.',transports:get(`${formulas}/:id`),available:staff,authorize,input:target,read:async(a,v)=>found(await new SharedRepository().getPricingFormulaById(a.organizationId,v.id),'Pricing formula')}),
   defineStaffRead({id:'pricing.formula_products', mcpRead: true,description:'Inspect the pricing formula and products linked by formula ID.',transports:get(`${formulas}/:id/products`),available:staff,authorize,input:target,read:async(a,v)=>found(await new SharedRepository().getPricingFormulaWithProducts(a.organizationId,v.id),'Pricing formula')}),
   defineStaffRead({id:'pricing.list_rules', mcpRead: true,description:'List the current organization pricing rules and stored values.',transports:get('/api/pricing-rules'),available:staff,authorize,input:empty,read:a=>new SharedRepository().getAllPricingRules(a.organizationId)}),
-  defineStaffRead({id:'pricing.list_templates',description:'List active formula templates.',transports:get(templates),available:admin,authorize,input:empty,read:a=>new SharedRepository().getAllFormulaTemplates(a.organizationId)}),
-  defineStaffRead({id:'pricing.inspect_template',description:'Inspect a stored formula template.',transports:get(`${templates}/:id`),available:admin,authorize,input:target,read:async(a,v)=>found(await new SharedRepository().getFormulaTemplateById(a.organizationId,v.id),'Formula template')}),
+  defineStaffRead({id:'pricing.list_templates',description:'List active formula templates.',transports:get(templates),available:admin,authorize,input:empty,read:a=>new SharedRepository().getAllFormulaTemplates(a.organizationId),
+    mcpRead:mcpPage(empty,data=>(data as FormulaTemplate[]).map(templateMetadata).sort((a,b)=>
+      (a.category ?? '').localeCompare(b.category ?? '') || a.name.localeCompare(b.name) || a.id.localeCompare(b.id))),
+  }),
+  defineStaffRead({id:'pricing.inspect_template',description:'Inspect a stored formula template.',transports:get(`${templates}/:id`),available:admin,authorize,input:target,read:async(a,v)=>found(await new SharedRepository().getFormulaTemplateById(a.organizationId,v.id),'Formula template'),
+    mcpRead:{project(data) {
+      const template = data as FormulaTemplate;
+      const formula = template.formula.length <= 8000 ? template.formula : null;
+      return { ...templateMetadata(template), formula, formulaOmittedForLength: formula === null };
+    }},
+  }),
   defineStaffRead({id:'pricing.template_products', mcpRead: true,description:'List active products using the same expression as this template.',transports:get(`${templates}/:id/products`),available:admin,authorize,input:target,read:(a,v)=>new SharedRepository().getProductsByFormulaTemplate(a.organizationId,v.id)}),
 ];
 

@@ -158,6 +158,7 @@ import {
 import { getClientBooleanOverride } from "../lib/clientBooleanOverride";
 import { getOrderTravelerSource } from "../services/orderTravelerSourceService";
 import { registerOrderDocumentReads } from '../operations/orderDocuments';
+import { mcpPage } from '../services/mcp/readPage';
 import {
     mergePricingIntoSpecsJson,
     resolvePersistedLineItemPricing,
@@ -4583,8 +4584,18 @@ export async function registerOrderRoutes(
     });
 
     // Order Attachments
+    const orderFileInput = z.object({ orderId: z.string().uuid() }).strict();
+    const orderAttachmentsInput = orderFileInput.extend({ view: z.enum(['order','all']).default('order') });
+    const projectedOrderFiles = (data: unknown) => {
+        const { files, assets } = data as { files: { id: string }[]; assets: { id: string }[] };
+        return [
+            ...files.map(file => ({ ...file, kind: 'attachment' })),
+            ...assets.map(file => ({ ...file, kind: 'asset' })),
+        ].sort((a, b) => a.id.localeCompare(b.id) || a.kind.localeCompare(b.kind));
+    };
     const orderAttachmentsView = defineStaffRead({ id: 'documents.orderAttachmentsView', description: 'List order attachments, optionally including line-item files and their scoped identifiers.',
-        input: z.object({ orderId: z.string().uuid(), view: z.enum(['order','all']).default('order') }).strict(),
+        input: orderAttachmentsInput,
+        mcpRead: mcpPage(orderAttachmentsInput, projectedOrderFiles),
         transports: [{ method: 'GET', path: '/api/orders/:orderId/attachments' }],
         available: actor => actor.permissions.includes('assistant.internal_staff'), authorize: () => {}, pureReadFields: { orderId: 'uuid', view: ['order','all'] },
         projectForDispatch(_actor, result) {
@@ -4592,7 +4603,7 @@ export async function registerOrderRoutes(
             const file = (f: any) => ({ id: f.id, fileRecordId: f.fileRecordId, lineItemId: f.orderLineItemId, name: f.displayFilename || f.fileName, role: f.role, side: f.side, status: f.customerUploadReviewStatus, promotion: f.customerUploadPromotionType, source: f.source });
             return { files: data.data.map(file), assets: data.assets?.map(file) ?? [] };
         },
-        async read({ organizationId }, { orderId, view }) {
+        async read({ organizationId }, { orderId, view }, transport) {
             const order = await storage.getOrderById(organizationId, orderId);
             if (!order) throw new StaffOperationError(404, 'Order not found');
             const whereConditions: any[] = [eq(orderAttachments.orderId, orderId)];
@@ -4603,7 +4614,7 @@ export async function registerOrderRoutes(
             const namingPolicy = await getFileUploadNamingPolicy(organizationId);
             const orderNumber = (order as any).orderNumber ?? null;
 
-            if (files.length > 0 && process.env.DEBUG_THUMBNAILS) {
+            if (transport !== 'mcp' && files.length > 0 && process.env.DEBUG_THUMBNAILS) {
                 console.log('[OrderAttachments:GET] 📊 Raw DB record (before enrichment):');
                 console.log('  - attachmentId:', files[0].id);
                 console.log('  - fileUrl:', files[0].fileUrl);
@@ -4614,9 +4625,10 @@ export async function registerOrderRoutes(
             }
 
             const logOnce = createRequestLogOnce();
-            const attachmentItems = await Promise.all(files.map((file) =>
-                enrichAttachmentWithUrls(withOrderOriginalArtworkDisplayFilename(file, { orderNumber, namingPolicy }), { logOnce })
-            ));
+            const attachmentItems = await Promise.all(files.map(file => {
+                const display = withOrderOriginalArtworkDisplayFilename(file, { orderNumber, namingPolicy });
+                return transport === 'mcp' ? display : enrichAttachmentWithUrls(display, { logOnce });
+            }));
             let lineItemAssetItems: any[] = [];
 
             if (view === 'all') {
@@ -4682,6 +4694,15 @@ export async function registerOrderRoutes(
                             .map(async (link) => {
                                 const asset = assetsById.get(String(link.assetId));
                                 if (!asset) return null;
+                                if (transport === 'mcp') {
+                                    return {
+                                        ...withOrderOriginalArtworkDisplayFilename(asset, { orderNumber, namingPolicy }),
+                                        createdAt: link.createdAt ?? asset.createdAt,
+                                        orderLineItemId: String(link.lineItemId),
+                                        role: String(link.role ?? 'other'),
+                                        source: 'line_item' as const,
+                                    };
+                                }
                                 const enriched = await enrichAssetPreviewUrls(asset);
                                 const originalAccess = await resolveOriginalFileAccess(asset, { logOnce });
                                 const displayAsset = withOrderOriginalArtworkDisplayFilename(enriched as any, { orderNumber, namingPolicy });
@@ -6431,7 +6452,8 @@ export async function registerOrderRoutes(
     app.post('/api/orders/:id/audit', isAuthenticated, tenantContext, orderNoteHandler(orderNotes.orderAuditAppend));
 
     const orderFilesView = defineStaffRead({ id: 'documents.orderFilesView', description: 'List order files and linked order assets and their scoped identifiers.',
-        input: z.object({ orderId: z.string().uuid() }).strict(),
+        input: orderFileInput,
+        mcpRead: mcpPage(orderFileInput, projectedOrderFiles),
         transports: [{ method: 'GET', path: '/api/orders/:id/files' }],
         available: actor => actor.permissions.includes('assistant.internal_staff'), authorize: () => {}, pureReadFields: { orderId: 'uuid' },
         projectForDispatch(_actor, result) {
@@ -6439,7 +6461,7 @@ export async function registerOrderRoutes(
             const file = (f: any) => ({ id: f.id, fileRecordId: f.fileRecordId, lineItemId: f.orderLineItemId, name: f.displayFilename || f.fileName, role: f.role, side: f.side, status: f.customerUploadReviewStatus, promotion: f.customerUploadPromotionType, source: f.source });
             return { files: data.data.map(file), assets: data.assets?.map(file) ?? [] };
         },
-        async read({ organizationId }, { orderId }) {
+        async read({ organizationId }, { orderId }, transport) {
             if (!await storage.getOrderById(organizationId, orderId)) throw new StaffOperationError(404, 'Order not found');
             const files = await storage.listOrderFiles(orderId);
             const logOnce = createRequestLogOnce();
@@ -6451,14 +6473,12 @@ export async function registerOrderRoutes(
                     .limit(1)
                 : [];
             const namingPolicy = organizationId ? await getFileUploadNamingPolicy(organizationId) : null;
-            const enrichedFiles = await Promise.all(files.map((f) =>
-                enrichAttachmentWithUrls(
-                    namingPolicy
-                        ? withOrderOriginalArtworkDisplayFilename(f, { orderNumber: orderRow?.orderNumber ?? null, namingPolicy })
-                        : f,
-                    { logOnce }
-                )
-            ));
+            const enrichedFiles = await Promise.all(files.map(file => {
+                const display = namingPolicy
+                    ? withOrderOriginalArtworkDisplayFilename(file, { orderNumber: orderRow?.orderNumber ?? null, namingPolicy })
+                    : file;
+                return transport === 'mcp' ? display : enrichAttachmentWithUrls(display, { logOnce });
+            }));
 
             // PHASE 2: Include linked assets for order-level attachments
             let enrichedAssets: any[] = [];
@@ -6467,7 +6487,7 @@ export async function registerOrderRoutes(
                     const { assetRepository } = await import('../services/assets/AssetRepository');
                     const { enrichAssetsWithRoles } = await import('../services/assets/enrichAssetWithUrls');
                     const linkedAssets = await assetRepository.listAssetsForParent(organizationId, 'order', orderId);
-                    const assetsWithUrls = await enrichAssetsWithRoles(linkedAssets);
+                    const assetsWithUrls = transport === 'mcp' ? linkedAssets : await enrichAssetsWithRoles(linkedAssets);
                     enrichedAssets = namingPolicy
                         ? assetsWithUrls.map((asset: any) => withOrderOriginalArtworkDisplayFilename(asset, {
                             orderNumber: orderRow?.orderNumber ?? null,

@@ -144,6 +144,26 @@ async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Pro
 
 export const wrapNestingOperation = defineStaffRead({
   id: opId,
+  mcpRead: { project(raw) {
+    const data = raw as WrapPreview;
+    const { lines, result } = data;
+    return {
+      label: data.label,
+      assumptions: data.assumptions,
+      lines: lines.slice(0, 100),
+      lineCount: lines.length,
+      result: result ? {
+        requestedCopies: result.requestedCopies, placedCopies: result.placedCopies, placedTiles: result.placedTiles,
+        finishedAreaSqFt: result.finishedAreaSqFt, occupiedIn: result.occupiedIn, knownAllowanceIn: result.knownAllowanceIn,
+        productionIn: result.productionIn, billableIn: result.billableIn, runCount: result.runs.length,
+        runs: result.runs.slice(0, 50).map(run => ({
+          lineIds: run.lineIds, film: run.film, laminate: run.laminate, panelCount: run.panels.length,
+          unplacedCopies: run.unplaced.length, occupiedIn: run.occupiedIn, knownAllowanceIn: run.knownAllowanceIn,
+          productionIn: run.productionIn, billableIn: run.billableIn,
+        })),
+      } : null,
+    };
+  } },
   description: "Preview shared roll nesting and footage for saved sized quote or order lines. First omit lineIds to see eligible lines and saved assumptions. Use the stated preview width, spacing, rotation, panel limits and allowances. Optional rotationOverrides let selected line IDs allow rotation or keep the entered orientation for this preview. Optional tilePlans split oversized lines into finished widths before nesting, with seam overlap added to all but the last tile. If spacing is omitted the geometry uses zero; missing lead/trail or billing policy leaves those totals unknown. Read-only; never applies pricing.",
   transports: [{ method: "POST", path: wrapPreviewPath }],
   input: wrapPreviewInput, available: () => true, authorize: () => {},

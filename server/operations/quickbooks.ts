@@ -125,7 +125,7 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
   const targetId=z.object({id:key}).strict();
   registry.register(defineStaffProtected({...tenantStaff,id:'quickbooks.invoice_queue',description:'Queue one approved invoice for accounting sync without contacting QuickBooks.',transports:[{method:'POST',path:'/api/invoices/:id/qb/queue'}],version:'1',input:targetId,
     effects:['Mark the approved invoice pending and record an audit entry'],preview:async(a,i,tx)=>{const {invoice}=await recordTarget(a,i.id,'invoice_queue',tx);return {summary:'Queue approved invoice',details:i,revision:fingerprint([invoice.id,invoice.invoiceVersion,invoice.updatedAt])};},execute:(a,i,tx)=>runRecordAction(a,i.id,'invoice_queue',tx)}));
-  registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.queue',description:'Count local QuickBooks queue records.',input:empty,transports:route('GET','/queue'),
+  registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.queue',mcpRead:true,description:'Count local QuickBooks queue records.',input:empty,transports:route('GET','/queue'),
     read:a=>queue.getQuickBooksSyncQueueCountsForOrg({organizationId:a.organizationId,stabilityWindowMs:queue.getQuickBooksSyncStabilityWindowMs()})}));
   registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.queue_items',description:'List local accounting queue eligibility and identifiers.',transports:route('GET','/queue/items'),
     input:z.object({page:z.number().int().min(1).default(1),pageSize:z.number().int().min(1).max(100).default(25),search:z.string().max(200).optional(),
@@ -136,7 +136,7 @@ export function registerQuickBooksControls(registry:StaffOperationRegistry, sync
       const r=await queue.listQuickBooksSyncQueueItemsForOrg({organizationId:a.organizationId,page,pageSize,view,search,filters});
       return {page:r.page,pageSize:r.pageSize,totalPages:r.totalPages,totalCount:r.totalCount,items:r.items.map(({id,resourceType,queueState,eligibility,canTransmit,canManualForce})=>({id,resourceType,queueState,eligibility,canTransmit,canManualForce}))};
     }}));
-  registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.jobs',description:'List tenant sync job states, without provider payloads or errors.',transports:route('GET','/jobs'),
+  registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.jobs',mcpRead:true,description:'List tenant sync job states, without provider payloads or errors.',transports:route('GET','/jobs'),
     input:z.object({status:z.enum(['pending','processing','synced','error','skipped']).optional(),limit:z.number().int().min(1).max(100).default(50)}).strict(),read:(a,i)=>listJobs(a.organizationId,i.status,i.limit)}));
   registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.job',description:'Inspect a tenant sync job state.',transports:route('GET','/jobs/:id'),input:z.object({id:key}).strict(),read:(a,i)=>jobDetail(a.organizationId,i.id)}));
   registry.register(defineStaffRead({...qbAdmin,id:'quickbooks.worker_status',description:'Inspect worker scheduling state, without triggering work.',transports:route('GET','/worker/status'),input:empty,read:()=>worker.getWorkerStatus()}));

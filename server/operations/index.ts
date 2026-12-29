@@ -96,7 +96,11 @@ type Policy<S extends Schema> = {
 };
 type Read<S extends Schema> = Policy<S> & {
   /** Set only after reviewing the dispatch schema, effects and returned fields for an external tenant read. */
-  mcpRead?: true | { input?: Schema; project?(data: unknown): unknown };
+  mcpRead?: true | {
+    input?: Schema;
+    nativeInput?(args: Record<string, unknown>): Record<string, unknown>;
+    project?(data: unknown, args: Record<string, unknown>): unknown;
+  };
   /** Optional narrower advertised input for this transport. Runtime input stays authoritative. */
   dispatchInput?(actor: StaffOperationActor): Schema;
   /** Optional narrower projection for release outside the native UI (e.g. raw audit payloads). */
@@ -110,7 +114,7 @@ type Read<S extends Schema> = Policy<S> & {
   /** Single-record result with a canonical staff link; null means the record was not visible. */
   recordLink?(data: unknown): { label: string; href: string; entityId: string };
   sourceLinks?(data: unknown, input: z.output<S>): { label: string; href: string; entityId: string }[];
-  read(actor: StaffOperationActor, input: z.output<S>): Result<unknown>;
+  read(actor: StaffOperationActor, input: z.output<S>, transport?: 'mcp'): Result<unknown>;
 };
 type Preview = { summary: string; details: Record<string, unknown> };
 type Protected<S extends Schema> = Policy<S> & {
@@ -427,13 +431,15 @@ export class StaffOperationRegistry {
     const op = await this.lookup(id, actor);
     if (op.kind !== 'read') throw new StaffOperationUnavailable();
     const external = typeof op.mcpRead === 'object' ? op.mcpRead : undefined;
+    let args: Record<string, unknown> = {};
     if (external?.input) {
       const parsed = await external.input.safeParseAsync(raw);
       if (!parsed.success) throw new StaffInputValidationError(parsed.error);
-      raw = parsed.data;
+      args = parsed.data;
+      raw = external.nativeInput?.(args) ?? args;
     }
-    const result = await this.dispatchRead(op, actor, raw, false);
-    return external?.project ? { ...result, data: external.project(result.data) } : result;
+    const result = await this.dispatchRead(op, actor, raw, false, 'mcp');
+    return external?.project ? { ...result, data: external.project(result.data, args) } : result;
   }
 
   async readWithReceipt(id:string, actor:StaffOperationActor, raw:unknown, captureReceipt=true) {
@@ -442,13 +448,13 @@ export class StaffOperationRegistry {
     return this.dispatchRead(op, actor, raw, captureReceipt);
   }
 
-  private async dispatchRead(op: Extract<Operation, {kind:'read'}>, actor: StaffOperationActor, raw: unknown, captureReceipt: boolean) {
+  private async dispatchRead(op: Extract<Operation, {kind:'read'}>, actor: StaffOperationActor, raw: unknown, captureReceipt: boolean, transport?: 'mcp') {
     if(op.dispatchInput){
       const validated=await op.dispatchInput(actor).safeParseAsync(raw);
       if(!validated.success) throw new StaffInputValidationError(validated.error);
     }
     const input=await this.authorizedInput(op,actor,raw);
-    const native=await op.read(actor,input);
+    const native=await (transport ? op.read(actor,input,transport) : op.read(actor,input));
     const data=op.projectForDispatch ? op.projectForDispatch(actor,native,input) : native;
     let receipt:ReadReceipt|null=null;
     if (captureReceipt && op?.kind==='read' && op.evidence) try {

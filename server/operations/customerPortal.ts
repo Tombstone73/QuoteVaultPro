@@ -78,7 +78,7 @@ async function auditOrderingChange(tx: StaffOperationTransaction, a: StaffOperat
 }
 
 export function registerCustomerPortalOperations(ops: StaffOperationRegistry) {
-  ops.register(defineStaffRead({ id: 'portal.ordering_settings', description: 'Read organization online ordering availability.', available,
+  ops.register(defineStaffRead({ id: 'portal.ordering_settings', mcpRead: true, description: 'Read organization online ordering availability.', available,
     transports: [{ method: 'GET', path: organizationOrderingPath }], input: z.object({}).strict(), authorize: () => {},
     read: a => organizationOrdering(a) }));
   ops.register(defineStaffProtected({ id: 'portal.set_organization_ordering', description: 'Enable or pause storefront ordering for this organization.',

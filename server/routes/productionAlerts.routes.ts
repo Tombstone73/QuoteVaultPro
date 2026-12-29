@@ -2,6 +2,7 @@ import type { Express } from "express";
 import { and, asc, desc, eq, or } from "drizzle-orm";
 import { z } from "zod";
 import { fingerprint } from "../operations/readEvidence";
+import { mcpPage } from "../services/mcp/readPage";
 import { boundedStaffDocument } from "../operations/boundedStaffDocument";
 import { defineStaffRead, defineStaffProtected, staffOperationsFor, staffActorFromRequest, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction, type StaffOperationTransport } from "../operations";
 
@@ -71,6 +72,7 @@ const listProductionAlertQuerySchema = z.object({
   station: alertStationSchema.optional(),
   status: alertStatusSchema.optional(),
 }).strict();
+const alertPresetListInput = z.object({includeInactive:z.boolean().optional()}).strict();
 
 function getUserName(user: any): string | null {
   const name = [user?.firstName, user?.lastName].filter(Boolean).join(" ").trim();
@@ -341,8 +343,8 @@ export function registerProductionAlertRoutes(
   const policy = {available: () => true, authorize: () => {}};
   const presetPath = '/api/production-alert-presets', alertPath = '/api/production-alerts';
   type Schema = z.ZodType<Record<string, unknown>, z.ZodTypeDef, any>;
-  function read<S extends Schema>(id: string, path: string, description: string, input: S, run: (actor: Actor, input: z.output<S>) => Promise<unknown>) {
-    operations.register(defineStaffRead({...policy,id,description,input,transports:[{method:'GET',path}],read:run}));
+  function read<S extends Schema>(id: string, path: string, description: string, input: S, run: (actor: Actor, input: z.output<S>) => Promise<unknown>, mcpRead?: ReturnType<typeof mcpPage>) {
+    operations.register(defineStaffRead({...policy,id,description,input,mcpRead,transports:[{method:'GET',path}],read:run}));
   }
   function write<S extends Schema>(id: string, method: StaffOperationTransport['method'], path: string, description: string, input:S,
     inspect:(db:Executor, actor:Actor, input:z.output<S>)=>Promise<unknown>, run:(tx:StaffOperationTransaction,actor:Actor,input:z.output<S>)=>Promise<unknown>) {
@@ -369,7 +371,7 @@ export function registerProductionAlertRoutes(
     const [row]=await db.select().from(productionAlerts).where(and(eq(productionAlerts.organizationId,actor.organizationId),eq(productionAlerts.id,input.id))).limit(1);
     if (!row) throw new StaffOperationError(404,'Production alert not found'); return row;
   };
-  read('production.alert_presets.list',presetPath,'List production alert presets',z.object({includeInactive:z.boolean().optional()}).strict(),async({organizationId},{includeInactive})=>{
+  read('production.alert_presets.list',presetPath,'List production alert presets',alertPresetListInput,async({organizationId},{includeInactive})=>{
       const rows = await db
         .select()
         .from(productionAlertPresets)
@@ -382,7 +384,8 @@ export function registerProductionAlertRoutes(
       if(!missing.length) return presets;
       return presets.concat(missing.map(p=>serializePreset(virtualPreset(organizationId,p))))
         .sort((a,b)=>a.sortOrder-b.sortOrder || a.name.localeCompare(b.name));
-  });
+  },mcpPage(alertPresetListInput,data=>(data as ReturnType<typeof serializePreset>[])
+    .map(({id,name,alertType,severity,isActive,sortOrder})=>({id,name,alertType,severity,isActive,sortOrder}))));
   write('production.alert_presets.seed','POST',presetPath+'/seed','Insert missing starter alert presets without overwriting existing presets',z.object({}).strict(),
     async(db,{organizationId})=>{const existing=await db.select({name:productionAlertPresets.name}).from(productionAlertPresets).where(eq(productionAlertPresets.organizationId,organizationId));
       return {missing:STARTER_ALERT_PRESETS.filter(p=>!existing.some(r=>r.name===p.name))};},
@@ -519,7 +522,10 @@ export function registerProductionAlertRoutes(
         .map((row) => serializeAlert(row));
 
       return alerts;
-  });
+      },mcpPage(listProductionAlertQuerySchema,data=>(data as ReturnType<typeof serializeAlert>[])
+        .map(({id,orderId,orderLineItemId,productionJobId,alertType,severity,status,createdAt,updatedAt,acknowledgedAt,resolvedAt})=>
+          ({id,orderId,orderLineItemId,productionJobId,alertType,severity,status,createdAt,updatedAt,acknowledgedAt,resolvedAt}))
+        .sort((a,b)=>(b.createdAt ?? '').localeCompare(a.createdAt ?? '') || a.id.localeCompare(b.id))));
 
   const createTarget=async(db:Executor,{organizationId}:Actor,payload:z.output<typeof createProductionAlertSchema>)=>{
       const scope = await resolveAlertScope(db,{

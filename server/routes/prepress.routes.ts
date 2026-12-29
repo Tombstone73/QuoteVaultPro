@@ -19,6 +19,7 @@ import crypto from "crypto";
 import { prepressNote, noteBody, updatePrepressNote } from '../operations/prepress';
 import { staffOperationsFor, staffActorFromRequest, defineStaffRead, defineStaffProtected, StaffOperationError, type StaffOperationTransaction } from '../operations';
 import { prepressDestination } from '../operations/prepressDestination';
+import { mcpPage } from '../services/mcp/readPage';
 import type { Express } from "express";
 import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -1822,6 +1823,7 @@ export function registerPrepressQueueRoutes(
       };
   }
   const queueRead = defineStaffRead({ id: 'prepress.queue', description: 'Read the native prepress queue using its current filters and ordering.', input: queueInput,
+    mcpRead: mcpPage(queueInput, data => data as unknown[]),
     transports: [{ method: 'GET', path: '/api/prepress/queue' }], available: () => true, authorize: () => {}, read: (actor, query) => readQueue(actor.organizationId, query),
     projectForDispatch: (_actor, data) => (data as Awaited<ReturnType<typeof readQueue>>).data.map(row => ({ lineItemId: row.lineItemId, orderId: row.orderId, jobNumber: row.jobNumber, workflowState: row.workflowState, productName: row.productName, sessionId: row.sessionId, dueDate: row.dueDate })) });
   staffOperationsFor(app).register(queueRead);

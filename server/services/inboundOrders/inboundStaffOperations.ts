@@ -9,7 +9,7 @@ import { db } from '../../db';
 import { defineStaffRead, defineStaffProtected, staffOperationsFor, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
 import { InboundEmailImportRepository } from '../../storage/inboundEmailImport.repo';
 import { isInboundImportRecoveryEnabled } from '../../storage/inboundEmailImport.repo';
-import type { inboundOrderService } from './InboundOrderService';
+import type { inboundOrderService, InboundOrderDetail } from './InboundOrderService';
 import type { inboundOrderParsingService } from './InboundOrderParsingService';
 import type { inboundEmailIntakeSettingsService } from '../inboundEmailIntakeSettingsService';
 import type { inboundEmailMailboxSettingsService } from '../inboundEmailMailboxSettingsService';
@@ -114,8 +114,8 @@ export function registerInboundStaffOperations(app:Express, deps:{service:typeof
       if(!row)throw new StaffOperationError(404,'Receipt unavailable');
     }
   }};
-  function read<S extends z.AnyZodObject>(id:string, path:string, description:string, input:S, run:(org:string,input:z.output<S>)=>Promise<unknown>, mcpRead?:true) {
-    registry.register(defineStaffRead({...policy,id:`inbound.${id}`,description,input,mcpRead,transports:[{method:'GET',path:prefix+path}],read:(a,i)=>run(a.organizationId,i)}));
+  function read<S extends z.AnyZodObject>(id:string, path:string, description:string, input:S, run:(org:string,input:z.output<S>,transport?:'mcp')=>Promise<unknown>, mcpRead?:true | {project(data:unknown):unknown}) {
+    registry.register(defineStaffRead({...policy,id:`inbound.${id}`,description,input,mcpRead,transports:[{method:'GET',path:prefix+path}],read:(a,i,transport)=>run(a.organizationId,i,transport)}));
   }
   read('imports','/email-imports','List recorded import jobs without reconciling or fetching mail.',z.object({history:z.boolean().default(false)}).strict(),async (org, i) => {
     const rows = await deps.imports.listRecorded(org, i.history);
@@ -147,8 +147,38 @@ export function registerInboundStaffOperations(app:Express, deps:{service:typeof
     return {record:summary(d.record),evidenceFingerprint:d.record.sourceType==='email'?fingerprintInboundEmailEvidence(d.record,d.files):null,linkedOrder:d.linkedOrder,linkedQuote:d.linkedQuote,quoteActivity:d.quoteActivity,
       files:d.files.map(f=>({id:f.id,filename:f.sourceFilename,mimeType:f.mimeType,sizeBytes:f.sizeBytes,role:f.role,status:f.status,stored:Boolean(f.fileRecordId)})),
       warnings:d.warnings.map(w=>({id:w.id,severity:w.severity,status:w.status,message:w.message})),decisionFlags:d.decisionFlags.map(f=>({id:f.id,status:f.status}))};
-  });
-  read('order_search','/order-search','Find active orders for an inbound attachment.',z.object({search:z.string().max(255).optional()}).strict(),(organizationId,i)=>deps.service.searchActiveOrdersForInboundAttachment({organizationId,search:i.search??null,limit:20}));
+  }, { project(data) {
+    const detail = data as {
+      record: ReturnType<typeof summary>;
+      linkedOrder: InboundOrderDetail['linkedOrder'];
+      linkedQuote: InboundOrderDetail['linkedQuote'];
+      quoteActivity: InboundOrderDetail['quoteActivity'];
+      files: unknown[];
+      warnings: { id: string; severity: string; status: string }[];
+      decisionFlags: unknown[];
+    };
+    const { id, status, sourceType, receivedAt, externalReference, reviewOutcome, senderTrustStatus, attachmentDownloadPolicy } = detail.record;
+    const order = detail.linkedOrder;
+    const quote = detail.linkedQuote;
+    return {
+      record: { id, status, sourceType, receivedAt, externalReference, reviewOutcome, senderTrustStatus, attachmentDownloadPolicy },
+      linkedOrder: order ? { id: order.id, orderNumber: order.orderNumber, prepressLineItemId: order.prepressLineItemId } : null,
+      linkedQuote: quote ? { id: quote.id, quoteNumber: quote.quoteNumber, status: quote.status } : null,
+      quoteSyncStatus: detail.quoteActivity.syncStatus,
+      fileCount: detail.files.length,
+      files: detail.files.slice(0, 40),
+      warningCount: detail.warnings.length,
+      warnings: detail.warnings.slice(0, 40).map(({ id, severity, status }) => ({ id, severity, status })),
+      decisionFlagCount: detail.decisionFlags.length,
+      decisionFlags: detail.decisionFlags.slice(0, 40),
+    };
+  } });
+  read('order_search','/order-search','Find active orders for an inbound attachment.',z.object({search:z.string().max(255).optional()}).strict(),
+    (organizationId,i,transport)=>deps.service.searchActiveOrdersForInboundAttachment({organizationId,search:i.search??null,limit:20,businessFieldsOnly:transport==='mcp'}),
+    { project(data) {
+      const rows = data as Awaited<ReturnType<OrdersRepository['searchActiveOrdersForInboundAttachment']>>;
+      return rows.map(({ id, orderNumber, label, poNumber, status }) => ({ id, orderNumber, label, poNumber, status }));
+    } });
   const savedLine=record.extend({snapshotId:z.string().min(1).max(160),lineIndex:z.number().int().min(0).max(249)});
   const loadLine=async(org:string,i:z.infer<typeof savedLine>)=>{
     const draft=await deps.service.getRecordedReviewDraft(org,i.inboundRecordId);

@@ -5,6 +5,7 @@ import { db } from '../db';
 import { storage } from '../storage';
 import { defineStaffProtected, defineStaffRead, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from './index';
 import { fingerprint } from './readEvidence';
+import { mcpPage } from '../services/mcp/readPage';
 
 const id = z.string().uuid();
 const orderInput = z.object({ orderId: id }).strict();
@@ -16,6 +17,10 @@ async function orderScope(actor: StaffOperationActor, { orderId }: { orderId: st
 }
 
 export const artworkSummary = defineStaffRead({ id: 'documents.orderArtworkSummary', description: 'Inspect primary front and back artwork and other order artwork.',
+  mcpRead: { project(result) {
+    const { front, back, other } = result as { front: unknown; back: unknown; other: unknown[] };
+    return { front, back, other: other.slice(0, 50), otherCount: other.length };
+  } },
   transports: [{ method: 'GET', path: '/api/orders/:id/artwork-summary' }], input: orderInput, available, authorize: orderScope, pureReadFields: { orderId: 'uuid' },
   read: (_actor, i) => storage.getOrderArtworkSummary(i.orderId),
   projectForDispatch(_actor, result) {
@@ -53,6 +58,7 @@ async function jobScope(actor: StaffOperationActor, { jobId }: { jobId: string }
   return row.orderId;
 }
 export const jobFileList = defineStaffRead({ id: 'documents.jobFiles', description: 'List order files attached to a job, including their attachment and link identifiers.',
+  mcpRead: mcpPage(jobInput, result => result as unknown[]),
   transports: [{ method: 'GET', path: '/api/jobs/:id/files' }], input: jobInput, available, authorize: () => {}, pureReadFields: { jobId: 'uuid' },
   async read(actor, i) {
     const orderId = await jobScope(actor, i);

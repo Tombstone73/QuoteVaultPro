@@ -8,6 +8,7 @@ import { trustedChatGptClient, validChatGptRequest } from '../services/mcp/oryDe
 import { defineStaffProtected, defineStaffRead, staffOperationsFor } from '../operations';
 
 const getUser = jest.fn(async () => ({ id: 'employee', accountType: 'INTERNAL_USER' }));
+jest.unstable_mockModule('../db', () => ({ db: { select: () => { throw Error('Unexpected database read'); } } }));
 jest.unstable_mockModule('../storage', () => ({ storage: { getUser } }));
 jest.unstable_mockModule('../tenantContext', () => ({ getRequestOrganizationId: (req: { organizationId: string }) => req.organizationId }));
 jest.unstable_mockModule('../services/bugReports/readSharedBugReport', () => ({
@@ -66,6 +67,8 @@ beforeAll(async () => {
   app.use(express.json());
   const registry = staffOperationsFor(app);
   registry.useMembershipCheck(async () => registryMembership);
+  const { registerProductEditorStaffOperations } = await import('../services/products/productEditorStaffOperations');
+  registerProductEditorStaffOperations(app);
   registry.register(defineStaffRead({
     id: 'orders.v3_fixture', description: 'Fixture read.', transports: [{ method: 'GET', path: '/api/fixture' }],
     input: z.object({ view: z.string().optional() }).strict(),
@@ -148,7 +151,7 @@ describe('Live PH V3 production and pilot profiles', () => {
     const result = await call(main, token);
     expect(result.text).toContain('Sample order');
     expect(result.text).not.toMatch(/storageKey|refresh_token|Amz-Signature/);
-    expect(run).toHaveBeenCalledWith(expect.objectContaining({ organizationId: 'org_1', userId: 'employee' }), { view: 'summary' });
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ organizationId: 'org_1', userId: 'employee' }), { view: 'summary' }, 'mcp');
     expect((await call(main, token, 'ph_read', { name: 'orders.v3_fixture', arguments: { view: 'full' } })).text).toContain('invalid_arguments');
     expect((await call(main, token, 'ph_read', { name: 'orders.v3_mutation' })).text).toContain('unavailable');
     expect(execute).not.toHaveBeenCalled();
@@ -186,5 +189,38 @@ describe('Live PH V3 production and pilot profiles', () => {
     tokens.delete(renewed);
     await call(pilot, renewed).expect(401);
     expect((await call(pilot, await bearer(pilot, { expires: now() + 600 }))).text).toContain('Sample order');
+  });
+
+  it('only advertises and accepts the summary view of native product configurations', async () => {
+    const token = await bearer(pilot);
+    const inspect = await call(pilot, token, 'ph_inspect_read', {name:'products.live_configuration'}).expect(200);
+    expect(inspect.text).toContain('products.live_configuration');
+    expect(inspect.text).toContain('const');
+    expect(inspect.text).toContain('summary');
+    const read = await call(pilot, token, 'ph_read', {name:'products.live_configuration',arguments:{productId:'fixture',view:'tree'}}).expect(200);
+    expect(read.text).toContain('invalid_arguments');
+  });
+
+  it('releases only bounded product pricing and option summary fields', async () => {
+    const { projectMcpProductConfiguration } = await import('../services/products/productEditorStaffOperations');
+    const choices = Array.from({length: 8}, (_, value) => ({ value, label: 'Size ' + value, priced: true, privateValue: 'omit' }));
+    const data = {
+      productId: 'product', name: 'Product',
+      pricingSource: { engine: 'pricingFormula', formulaId: 'formula-id', manualFormula: 'w * h', privateConfig: 'omit' },
+      active: {
+        id: 'active', formula: 'w * h', base: { perPieceCents: 250, privateValue: 'omit' },
+        matrix: { axes: ['size'], rows: 8, unit: 'per_piece', values: ['omit'] },
+        groups: [], inputCount: 1, inputs: [{id:'size',selectionKey:'size',choiceCount:8,choices,defaultValue:{privateValue:'omit'}}],
+        treeJson: { privateValue: 'omit' },
+      },
+      draft: null,
+    };
+    const summary = projectMcpProductConfiguration(data,{});
+    expect(JSON.stringify(summary)).not.toContain('omit');
+    expect(summary.active).toMatchObject({
+      base: {perPieceCents:250}, matrix: {axes:['size'],rows:8}, inputs: [{choiceCount:8,nextChoiceOffset:4,defaultValue:null}],
+    });
+    expect(summary.active?.inputs[0].choices).toHaveLength(4);
+    expect(projectMcpProductConfiguration(data,{inputKey:'size'}).active?.inputs[0].choices).toHaveLength(8);
   });
 });

@@ -4,6 +4,22 @@ Phase 1 provides organization-scoped reads. The connector lists the operations t
 
 Complete the DEV pilot first. MAIN promotion and production activation require the owner's approval. Use independent Ory projects and clients for the pilot and production. Keep **PrintersHero Dev V2** on its existing connector, Ory project, grant, Railway variables, and resource.
 
+## First-wave DEV acceptance targets
+
+The registration census includes 133 eligible reads across the two V3 profiles. Actual discovery is filtered by the connected user's current permissions and each native operation's availability. The 21 additions are listed below.
+
+| Area | Added reads |
+|---|---|
+| Product Builder | `products.live_configuration`, `products.options`, `products.override` |
+| Pricing | `pricing.list_templates`, `pricing.inspect_template`, `pricing.preview_reference`, `pricing.preview_variables` |
+| Artwork and job documents | `documents.jobFiles`, `documents.orderArtworkSummary`, `documents.orderAttachmentsView`, `documents.orderFilesView` |
+| Inbound and storefront | `inbound.inspect`, `inbound.order_search`, `portal.ordering_settings` |
+| Prepress and production | `prepress.queue`, `production.alert_presets.list`, `production.alerts.list` |
+| Accounting | `quickbooks.jobs`, `quickbooks.queue` |
+| Estimators | `cartonStudio.calculate`, `wrap_nesting.preview` |
+
+Use `ph_inspect_read` to get the input schema, then pass the operation name and its arguments to `ph_read`. For a paged response, pass `nextOffset` as the next `offset`, keeping the same filters. Product configuration has a separate `inputKey` and `choiceOffset` for more choices on a specific option.
+
 ## Environment reference
 
 | Setting | PH V3 DEV Pilot | Live PH V3 |
@@ -47,14 +63,16 @@ PH pins the resource and the Railway environment and service IDs in code. Verify
 ## 4. Accept the DEV pilot
 
 1. Run `ph_discover_reads` for orders, customers, invoices, inventory, production, and fulfillment. Inspect one operation and read a known DEV fixture. Check that the result is the expected DEV record. Exercise filters and pagination. Check that a protected operation and an inaccessible or foreign-tenant record are unavailable. Verify Dev V2 still discovers and reads as before.
-2. In Railway DEV, confirm the consent event has `offlineAccess: true`. In the pilot Ory project confirm authorization-code issuance followed by a refresh-token-issued event for the pilot client. After one hour, use the same ChatGPT connection to read again and confirm Ory records a `refresh_token` exchange and PH accepts the new bearer without new consent. Repeat after the next expiration to verify the rotated token was retained. Record event times and outcomes only.
-3. Use the dedicated **pilot Ory project** to revoke only the test grant. Confirm access and refresh fail afterward. Reconnect the pilot once if another DEV test needs it. Avoid creating test business records in MAIN. Record the DEV acceptance result for the owner before the promotion decision.
+2. As an owner or admin, read `pricing.list_templates` with `limit: 1` and use the returned offset for another page when available. Read one template by ID with `pricing.inspect_template`. Confirm the list has metadata and the detail shows the saved expression as text. Compare `products.live_configuration` against a known DEV product in Product Builder. Check active and draft version IDs, base rates, matrix axes, option defaults and choice paging. Verify that `view: "tree"` and a draft version belonging to a different product are rejected. A non-admin account cannot authorize this connector.
+3. Confirm only metadata is returned for a known order or job file. Spot-check an inbound record, a production alert page and the local QuickBooks queue using existing DEV records. Exercise the estimators where available and compare units and totals with PH. Restrict the checks to reads.
+4. In Railway DEV, confirm the consent event has `offlineAccess: true`. In the pilot Ory project confirm authorization-code issuance followed by a refresh-token-issued event for the pilot client. After one hour, use the same ChatGPT connection to read again and confirm Ory records a `refresh_token` exchange and PH accepts the new bearer without new consent. Repeat after the next expiration to verify the rotated token was retained. Record event times and outcomes only.
+5. Use the dedicated **pilot Ory project** to revoke only the test grant. Confirm access and refresh fail afterward. Reconnect the pilot once if another DEV test needs it. Avoid creating test business records in MAIN. Record the DEV acceptance result for the owner before the promotion decision.
 
 ## 5. Stage MAIN after owner approval
 
 1. Repeat sections 1 and 2 with the **Live PH V3** row of every setting. Use a fresh **production Ory project**, client, client secret, project API key, and the exact callback shown for the new Live PH V3 draft. Its audience is exclusively the production MCP resource.
 2. In **PrintersHero-PRODUCTION → production → Variables**, add only the production variables from the table. Keep `MCP_MAIN_ENABLED=false` while reviewing the configuration. Leave the existing MAIN web/API and database bindings in place. Use the production Ory project and the production PH endpoints throughout the handoff.
-3. After explicit authorization to promote and activate, enable `MCP_MAIN_ENABLED` and finish the separate Live PH V3 connector. Verify its metadata, approve a production read grant, and start with one known read-only production lookup. Repeat the two-expiry renewal checks with that connection. Validate revocation with an approved test grant, leaving the owner's working grant intact.
+3. After explicit authorization, promote the validated commit to MAIN with `MCP_MAIN_ENABLED=false`. Once Railway has deployed the approved build and the production OAuth values are verified, enable `MCP_MAIN_ENABLED` and finish the separate Live PH V3 connector. Verify its metadata, approve a production read grant, and start with one known read-only production lookup. Repeat the two-expiry renewal checks with that connection. Validate revocation with an approved test grant, leaving the owner's working grant intact.
 
 Rollback is to set the affected V3 flag to `false` and apply it in that Railway environment. If grant revocation is also needed, revoke it in the matching Ory project. On MAIN, PH **Settings → AI → External Connections → ChatGPT** also provides the existing organization-scoped revoke flow when V3 is active.
 
