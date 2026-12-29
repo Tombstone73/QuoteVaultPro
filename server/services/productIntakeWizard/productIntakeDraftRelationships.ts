@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ensurePbv2RuntimeRoots } from "@shared/pbv2/editorOptionGrouping";
 
 const namedReferenceSchema = z.object({
   id: z.string().trim().min(1).max(128).optional(),
@@ -82,9 +83,5 @@ export function removeTemplateImport(treeJson: any, importInstanceId: string): a
     ? tree.edges.filter((edge: any) => !removed.has(String(edge?.fromNodeId)) && !removed.has(String(edge?.toNodeId)) && !String(edge?.id ?? "").includes(importInstanceId))
     : [];
   tree.rules = Array.isArray(tree.rules) ? tree.rules.filter((rule: any) => !String(rule?.id ?? "").includes(importInstanceId)) : [];
-  const incoming = new Set(tree.edges.map((edge: any) => edge?.toNodeId).filter(Boolean));
-  tree.rootNodeIds = Object.values(nodes)
-    .filter((node: any) => node?.id && String(node?.type ?? "").toUpperCase() !== "GROUP" && !incoming.has(node.id))
-    .map((node: any) => node.id);
-  return tree;
+  return ensurePbv2RuntimeRoots(tree, true);
 }

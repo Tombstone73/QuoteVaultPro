@@ -12,9 +12,9 @@
  * - Keep all edits local until "Save Draft" is called
  */
 
-import { type ChoiceMaterialOverride, type ChoicePricingOverride, type OptionNodeV2, type PricingImpact, type VisibilityRule } from '@shared/optionTreeV2';
+import { isEnabledRuntimeOptionNodeV2, type ChoiceMaterialOverride, type ChoicePricingOverride, type OptionNodeV2, type PricingImpact, type VisibilityRule } from '@shared/optionTreeV2';
 import { synchronizeChoiceInventoryConsumptionMaterial } from '@shared/pbv2/materialAuthority';
-import { defaultPbv2EditorOptionGroup, ensurePbv2RuntimeRoots, normalizePbv2EditorGroupOrder } from '@shared/pbv2/editorOptionGrouping';
+import { comparePbv2EditorGroupOrder, ensurePbv2RuntimeRoots, normalizePbv2TreeLayout, PBV2_UNCONDITIONAL_EDGE } from '@shared/pbv2/editorOptionGrouping';
 import { removeLegacyOptionlessBaseEntry } from './hydrationRepairs';
 import { normalizeLegacyPricingImpact } from './pricing/pricingImpact';
 
@@ -48,7 +48,7 @@ import { normalizeLegacyPricingImpact } from './pricing/pricingImpact';
  * Used as default for ENABLED edges that don't have a condition.
  * Follows PBV2 ConditionRule schema from shared/pbv2/expressionSpec.ts
  */
-export const TRUE_CONDITION = { op: "EXISTS", value: { op: "literal", value: true } } as const;
+export const TRUE_CONDITION = PBV2_UNCONDITIONAL_EDGE;
 
 /**
  * Check if a value is a valid condition AST object.
@@ -175,16 +175,15 @@ export function normalizeTreeJson(treeJson: any): any {
   });
 
   // Normalize nodes: ensure OPTION nodes have required fields
-  let normalizedNodes = nodes.map((node: any) => {
+  const normalizedNodes = nodes.map((node: any) => {
     if (!node || !node.id) return node;
 
     const type = (node.type || '').toUpperCase();
     if (type === 'OPTION' || (node.kind || '').toUpperCase() === 'QUESTION') {
       // Ensure input.selectionKey exists
       const normalized = { ...node };
-      normalized.input = normalized.input || {};
-      if (!normalized.input.selectionKey || typeof normalized.input.selectionKey !== 'string') {
-        normalized.input.selectionKey = `opt_${node.id}`;
+      if (!node.input?.selectionKey || typeof node.input.selectionKey !== 'string') {
+        normalized.input = { ...node.input, selectionKey: `opt_${node.id}` };
       }
       return normalized;
     }
@@ -192,48 +191,12 @@ export function normalizeTreeJson(treeJson: any): any {
     return node;
   });
 
-  normalizedNodes = normalizePbv2EditorGroupOrder(normalizedNodes);
-
-  // Some imported/published runtime trees have valid INPUT roots but no
-  // structural GROUP layer. The runtime can price those, but the Product
-  // Builder sidebar and preview need a TEMP draft group to expose the options.
-  const defaultGroup = defaultPbv2EditorOptionGroup(normalizedNodes, normalizedEdges);
-  if (defaultGroup) {
-    normalizedNodes = [defaultGroup.group, ...normalizedNodes];
-    normalizedEdges = [...normalizedEdges, ...defaultGroup.containment];
-  }
-
-  // Reconstruct tree with normalized data
-  let normalizedTree: any;
-  if (Array.isArray(nodesRaw)) {
-    normalizedTree = {
-      ...treeJson,
-      nodes: normalizedNodes,
-      edges: normalizedEdges,
-    };
-  } else {
-    // Convert back to Record format
-    const nodesRecord: Record<string, any> = {};
-    normalizedNodes.forEach((n: any) => {
-      if (n && n.id) nodesRecord[n.id] = n;
-    });
-    normalizedTree = {
-      ...treeJson,
-      nodes: nodesRecord,
-      edges: normalizedEdges,
-    };
-  }
-
-  // Force status to DRAFT: the builder always operates on a draft. When the
-  // initialization effect loads from an ACTIVE tree (no draft exists after
-  // auto_on_save), the treeJson content carries status:'ACTIVE'. If that leaks
-  // into the saved payload, validateTreeForPublish fails with
-  // PBV2_E_TREE_STATUS_INVALID and blocks both auto-activation and manual
-  // publish — silently leaving the old active tree in place.
-  normalizedTree = { ...normalizedTree, status: 'DRAFT' };
-
-  // Rule C: Recompute rootNodeIds using runtime-only logic
-  return ensureRootNodeIds(normalizedTree);
+  return normalizePbv2TreeLayout({
+    ...treeJson,
+    nodes: Array.isArray(nodesRaw) ? normalizedNodes : Object.fromEntries(normalizedNodes.filter(node => node?.id).map(node => [node.id, node])),
+    edges: normalizedEdges,
+    status: 'DRAFT',
+  });
 }
 
 export type EditorOptionGroup = {
@@ -397,11 +360,7 @@ export function pbv2TreeToEditorModel(treeJson: unknown): EditorModel {
   // Do NOT filter by rootNodeIds or edges - groups are structural metadata
   const groupNodes = nodes
     .filter(n => n.type?.toUpperCase() === 'GROUP')
-    .sort((a, b) => {
-      const aOrder = typeof (a as any).displayOrder === 'number' ? (a as any).displayOrder : Infinity;
-      const bOrder = typeof (b as any).displayOrder === 'number' ? (b as any).displayOrder : Infinity;
-      return aOrder - bOrder;
-    });
+    .sort(comparePbv2EditorGroupOrder);
 
   // Build groups
   const groups: EditorOptionGroup[] = groupNodes.map((node, index) => {
@@ -1308,6 +1267,12 @@ export function applyPatchToTree(treeJson: unknown, patch: { nodes?: PBV2Node[];
   if (patch.rules !== undefined) tree.rules = patch.rules;
   if (patch.optionRules !== undefined) tree.optionRules = patch.optionRules;
 
+  if (patch.nodes !== undefined) {
+    const previousRuntimeIds = new Set(normalizeArrays(treeJson).nodes.filter(isEnabledRuntimeOptionNodeV2).map(node => node.id));
+    const runtimeRoots: string[] = ensurePbv2RuntimeRoots(tree).rootNodeIds;
+    const newRoots = runtimeRoots.filter(id => !previousRuntimeIds.has(id));
+    if (newRoots.length) tree.rootNodeIds = [...(Array.isArray(tree.rootNodeIds) ? tree.rootNodeIds : []), ...newRoots];
+  }
   return tree;
 }
 
@@ -1380,7 +1345,7 @@ export function ensureTreeInvariants(treeJson: unknown): any {
     
     // Check if valueType is missing or not in valid set
     let currentValueType = (input as any).valueType;
-    const validValueTypes = ['NUMBER', 'BOOLEAN', 'TEXT', 'JSON', 'NULL'];
+    const validValueTypes = ['NUMBER', 'BOOLEAN', 'TEXT', 'ENUM', 'JSON', 'NULL'];
     const isValid = currentValueType && typeof currentValueType === 'string' && 
                     validValueTypes.includes(currentValueType.toUpperCase());
     

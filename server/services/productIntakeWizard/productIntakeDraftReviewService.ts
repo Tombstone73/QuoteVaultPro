@@ -1,3 +1,4 @@
+import { normalizePbv2TreeLayout } from "@shared/pbv2/editorOptionGrouping";
 import { and, desc, eq, isNull, or } from "drizzle-orm";
 import {
   auditLogs,
@@ -845,7 +846,7 @@ export function createDbProductIntakeDraftReviewService(database: any = defaultD
         nextTree.meta = { ...meta, productIntake: intake, updatedAt: new Date().toISOString(), updatedByUserId: userId ?? undefined };
         const after = relationshipsFromTree(nextTree, product);
         if (JSON.stringify(before) === JSON.stringify(after)) return;
-        const updated = await tx.update(pbv2TreeVersions).set({ treeJson: nextTree, updatedByUserId: userId, updatedAt: new Date() })
+        const updated = await tx.update(pbv2TreeVersions).set({ treeJson: patch.options ? normalizePbv2TreeLayout(nextTree) : nextTree, updatedByUserId: userId, updatedAt: new Date() })
           .where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.id, tree.id), eq(pbv2TreeVersions.status, "DRAFT"), ...(expectedDraftUpdatedAt ? [eq(pbv2TreeVersions.updatedAt, new Date(expectedDraftUpdatedAt))] : []))).returning({ id: pbv2TreeVersions.id });
         if (updated.length !== 1) throw new ProductIntakeSessionError(409, "The PBV2 draft changed; reload before applying this update.", "DRAFT_STALE");
         await tx.insert(auditLogs).values({ organizationId, userId, actionType: "product_intake_draft_relationships_updated", entityType: "product_intake_session", entityId: sessionId, entityName: product.name, description: `Product Intake draft relationships updated for ${product.name}.`, newValues: { productId: product.id, productName: product.name, patch, before, after, statusBefore: { productActive: false, pbv2Tree: "DRAFT" }, statusAfter: { productActive: false, pbv2Tree: "DRAFT" }, assistant: assistantAudit ? { ...assistantAudit, confirmationConsumed: true } : undefined, result: "succeeded" } });

@@ -1,5 +1,6 @@
 import type { ProductOptionPricingMatrix, ProductOptionPricingMatrixRow } from "../productOptionPricingMatrix";
 import type { ProductOptionRule } from "../productOptionRules";
+import { ensurePbv2RuntimeRoots } from "./editorOptionGrouping";
 
 export type OptionGroupTemplateValidationError = {
   code: string;
@@ -549,6 +550,8 @@ export function cloneTemplateIntoTree(
   }
 
   const maps = { nodeIds: nodeIdMap, selectionKeys: selectionKeyMap };
+  const usedNodeKeys = new Set(Object.values(currentNodes).map(node => node?.key).filter((key): key is string => typeof key === "string"));
+  for (const key of Array.from(selectionKeyMap.values())) usedNodeKeys.add(key);
   const clonedNodes: Record<string, any> = {};
   for (const [oldId, node] of Object.entries(template.nodes)) {
     const rewritten = rewriteDeep(node, maps) as any;
@@ -585,6 +588,10 @@ export function cloneTemplateIntoTree(
       rewritten.input = { ...rewritten.input, selectionKey: selectionKeyMap.get(node.input.selectionKey) };
     }
     if (selectionKeyMap.has(node?.key)) rewritten.key = selectionKeyMap.get(node.key);
+    if (isGroupNode(node) && typeof rewritten.key === "string") {
+      const key = usedNodeKeys.has(rewritten.key) ? `${rewritten.key}__${importId}` : rewritten.key;
+      rewritten.key = uniqueValue(key, usedNodeKeys);
+    }
     rewritten.meta = {
       ...(isRecord(rewritten.meta) ? rewritten.meta : {}),
       templateSource: {
@@ -632,18 +639,12 @@ export function cloneTemplateIntoTree(
     nodes: { ...currentNodes, ...clonedNodes },
     edges: [...currentEdges, ...clonedEdges],
     rules: [...getRules(current), ...clonedRules],
+    rootNodeIds: [
+      ...ensurePbv2RuntimeRoots(current as Record<string, unknown>, true).rootNodeIds,
+      ...ensurePbv2RuntimeRoots({nodes:clonedNodes, edges:clonedEdges,
+        rootNodeIds:(template.rootNodeIds ?? []).map(id => nodeIdMap.get(id))}).rootNodeIds,
+    ],
   };
-
-  const incomingRuntimeNodeIds = new Set(
-    mergedTree.edges
-      .filter((edge: any) => String(edge?.status ?? "ENABLED").toUpperCase() === "ENABLED")
-      .map((edge: any) => edge?.toNodeId)
-      .filter(Boolean),
-  );
-  mergedTree.rootNodeIds = Object.values(mergedTree.nodes)
-    .filter((node: any) => node?.id && !isGroupNode(node) && String(node?.status ?? "ENABLED").toUpperCase() === "ENABLED")
-    .map((node: any) => node.id)
-    .filter((id: string) => !incomingRuntimeNodeIds.has(id));
 
   if (matrixMerge.pricingMatrix) {
     mergedTree.pricingMatrix = matrixMerge.pricingMatrix;
@@ -663,7 +664,7 @@ export function cloneTemplateIntoTree(
 
   return {
     ok: true,
-    tree: mergedTree,
+    tree: ensurePbv2RuntimeRoots(mergedTree, true),
     importedGroupId: nodeIdMap.get(template.rootGroupId)!,
     idMap: Object.fromEntries(nodeIdMap),
     selectionKeyMap: Object.fromEntries(selectionKeyMap),

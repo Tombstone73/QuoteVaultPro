@@ -1,10 +1,8 @@
 import type { Express } from 'express';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import type { OptionNodeV2 } from '@shared/optionTreeV2';
 import { auditLogs, materials, productTypes, pricingFormulas, insertProductSchema, type InsertProduct } from '@shared/schema';
 import { sanitizeLegacyPriceBreaksForPbv2 } from '@shared/pbv2/legacyPriceBreaks';
-import { defaultPbv2EditorOptionGroup, ensurePbv2RuntimeRoots, normalizePbv2EditorGroupOrder } from '@shared/pbv2/editorOptionGrouping';
 import { mergeRollPricingFormulaVariables } from '@shared/rollPricingConfiguration';
 import { db } from '../../db';
 import { defineStaffProtected, defineStaffRead, staffOperationsFor, StaffInputValidationError, StaffOperationError, type StaffOperationActor, type StaffOperationTransaction } from '../../operations';
@@ -108,11 +106,9 @@ async function prepareConfiguredProduct(actor:StaffOperationActor, input:Configu
       path:`initialDraft.treeJson.${f.path ?? 'nodes'}`,code:f.code ?? error.code,reason:f.message,
     })) : [{path:'initialDraft.treeJson',code:error.code,reason:error.message}],error.message);
   }
-  const editorGrouping = defaultPbv2EditorOptionGroup(Object.values(checked.tree.nodes), checked.tree.edges);
-  const validatedTree = editorGrouping ? {...checked.tree,nodes:{...checked.tree.nodes,[editorGrouping.group.id]:editorGrouping.group},
-    edges:[...checked.tree.edges,...editorGrouping.containment]} : checked.tree;
+  const tree = checked.tree;
 
-  const materialIds = collectPbv2MaterialValidationIds({treeJson:validatedTree,productPrimaryMaterialId:values.primaryMaterialId});
+  const materialIds = collectPbv2MaterialValidationIds({treeJson:tree,productPrimaryMaterialId:values.primaryMaterialId});
   const materialQuery = materialIds.length ? database.select({id:materials.id,revision:sql<string>`${materials.updatedAt}::text`})
     .from(materials).where(and(eq(materials.organizationId,actor.organizationId),inArray(materials.id,materialIds))).orderBy(materials.id) : null;
   const formulaQuery = values.pricingFormulaId ? database.select({id:pricingFormulas.id,revision:sql<string>`${pricingFormulas.updatedAt}::text`})
@@ -128,7 +124,7 @@ async function prepareConfiguredProduct(actor:StaffOperationActor, input:Configu
   const product = {...values,id:'new',organizationId:actor.organizationId,isActive:false,pbv2ActiveTreeVersionId:null,
     pricingEngine:engine.data,primaryMaterialId:values.primaryMaterialId ?? null,
     pricingFormulaId:values.pricingFormulaId ?? null,updatedAt:new Date(0)};
-  const references = await loadProductPublishReferences(database,product,validatedTree);
+  const references = await loadProductPublishReferences(database,product,tree);
   if (product.primaryMaterialId && !references.materials.find(material => material.id === product.primaryMaterialId)?.isActive) {
     throw invalid('form.primaryMaterialId','reference_unavailable','Select an active Primary Material in the current organization.');
   }
@@ -137,15 +133,13 @@ async function prepareConfiguredProduct(actor:StaffOperationActor, input:Configu
   }
   const validation = validateCanonicalProductPublishTarget({
     product,tree:{id:'new',productId:product.id,organizationId:actor.organizationId,status:'DRAFT',
-      schemaVersion:validatedTree.schemaVersion,treeJson:validatedTree,updatedAt:product.updatedAt,publishedAt:null},
+      schemaVersion:tree.schemaVersion,treeJson:checked.submittedTree,updatedAt:product.updatedAt,publishedAt:null},
     ...references,
   });
   if (validation.errors.length) {
     throw new StaffInputValidationError(validation.errors.map(f => ({path:f.path ?? 'initialDraft.treeJson',code:f.code,reason:f.message})),
       'The initial PBV2 draft has invalid configuration.');
   }
-  const orderedNodes = normalizePbv2EditorGroupOrder(Object.values<OptionNodeV2>(validatedTree.nodes));
-  const tree = ensurePbv2RuntimeRoots({...validatedTree,nodes:Object.fromEntries(orderedNodes.map(node => [node.id,node]))});
   const prices = pricingChecks ? await runSavedProductPricingCases(product,tree,pricingChecks,database,'initialDraft.pricingChecks') : [];
   if (prices.some(price=>!Number.isSafeInteger(price.totalCents) || price.totalCents<0)) {
     throw invalid('initialDraft.pricingChecks','invalid_price','The calculator did not return a valid selling price.');

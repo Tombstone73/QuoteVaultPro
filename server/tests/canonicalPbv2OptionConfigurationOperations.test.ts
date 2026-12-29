@@ -186,7 +186,8 @@ describe("CanonicalPbv2OptionConfigurationOperations", () => {
   });
 
   it("keeps Product Editor persistence delegated and the Phase 6 report generated", async () => {
-    await expect(readFile(path.resolve(process.cwd(), "server/routes/products.routes.ts"), "utf8")).resolves.toContain("canonicalPbv2OptionConfigurationOperations.saveEditorDraft");
+    await expect(readFile(path.resolve(process.cwd(), "server/routes/products.routes.ts"), "utf8")).resolves.toContain("writeProduct(req,'products.edit_draft_configuration'");
+    await expect(readFile(path.resolve(process.cwd(), "server/services/products/productEditorStaffOperations.ts"), "utf8")).resolves.toContain("canonicalPbv2OptionConfigurationOperations.saveEditorDraft");
     await expect(readFile(path.resolve(process.cwd(), "docs/architecture/canonical-pbv2-option-migration.md"), "utf8").then((content) => content.replace(/\r\n/g, "\n"))).resolves.toBe(renderCanonicalPbv2OptionMigrationMarkdown());
   });
 });

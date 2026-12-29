@@ -1,3 +1,5 @@
+import { isCanonicalEmptyOptionTreeV2 } from '../optionTreeV2';
+
 export function normalizePbv2ProductIdentity(productId?: string | null): string | null {
   return typeof productId === "string" && productId.trim().length > 0 ? productId : null;
 }
@@ -84,7 +86,7 @@ export function countPbv2RuntimeInputs(treeJson: unknown): number {
 }
 
 export function hasUsablePbv2BuilderTree(treeJson: unknown): boolean {
-  return countPbv2BuilderGroups(treeJson) > 0 || countPbv2RuntimeInputs(treeJson) > 0;
+  return isCanonicalEmptyOptionTreeV2(treeJson) || countPbv2BuilderGroups(treeJson) > 0 || countPbv2RuntimeInputs(treeJson) > 0;
 }
 
 export function choosePbv2BuilderTreeSource(input: {

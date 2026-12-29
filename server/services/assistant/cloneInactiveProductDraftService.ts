@@ -1,3 +1,4 @@
+import { normalizePbv2TreeLayout } from "@shared/pbv2/editorOptionGrouping";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
@@ -191,7 +192,7 @@ function buildPreview(source: CloneInactiveProductSourceSnapshot, changes: Clone
     pbv2Tree: {
       status: "DRAFT" as const,
       schemaVersion: 2 as const,
-      treeJson: { ...pricing.treeJson, status: "DRAFT" },
+      treeJson: normalizePbv2TreeLayout({ ...pricing.treeJson, status: "DRAFT" }),
     },
   };
   return cloneInactiveProductPreviewSchema.parse({

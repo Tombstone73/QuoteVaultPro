@@ -1,3 +1,4 @@
+import { normalizePbv2TreeLayout } from "@shared/pbv2/editorOptionGrouping";
 import { createHash } from "node:crypto";
 import { parseProductDraftIntent, productDraftIntentFingerprint, type ProductDraftIntent } from "@shared/productDraftIntent";
 import type { ProductOptionPricingMatrix } from "@shared/productOptionPricingMatrix";
@@ -95,7 +96,7 @@ function buildOptions(intent: ProductDraftIntent) {
         } : {}),
       })) } : {}),
     };
-    edges.push({ id: `${groupId}_edge`, fromNodeId: groupId, toNodeId: nodeId, status: "DISABLED" });
+    edges.push({ id: `${groupId}_edge_${nodeId}`, fromNodeId: groupId, toNodeId: nodeId, status: "DISABLED" });
   });
   return { nodes, rootNodeIds, edges, groups };
 }
@@ -214,7 +215,7 @@ export function projectProductDraftIntentToProductBuilderDraft(rawIntent: unknow
   const fixedDimensions = intent.measurement.mode === "fixed_size" ? { ...intent.measurement.dimensions, unit: "in" as const, label: `${intent.measurement.dimensions.widthIn}\" x ${intent.measurement.dimensions.heightIn}\"` } : null;
   const fingerprint = productDraftIntentFingerprint(intent);
   const quantityMetadata = quantityMetadataForIntent(intent);
-  const treeJson: Record<string, unknown> = {
+  const treeJson: Record<string, unknown> = normalizePbv2TreeLayout({
     schemaVersion: 2, status: "DRAFT", rootNodeIds: optionTree.rootNodeIds, nodes: optionTree.nodes, edges: optionTree.edges,
     ...(matrix ? { pricingMatrix: matrix } : {}),
     meta: {
@@ -227,7 +228,7 @@ export function projectProductDraftIntentToProductBuilderDraft(rawIntent: unknow
         quantity: quantityMetadata, material: intent.material, production: intent.production, workflow: intent.workflow, fieldMetadata: intent.fieldMetadata,
       },
     },
-  };
+  });
   // Validate both configurable graphs and the canonical zero-option tree.
   const graph = validateOptionTreeV2(treeJson);
   assert(graph.ok, "PBV2_TREE_INVALID", graph.ok ? "" : graph.errors.join(" "), "treeJson");

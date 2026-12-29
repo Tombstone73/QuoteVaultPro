@@ -147,7 +147,7 @@ export function normalizeLegacyPricingImpact(
       return {
         ...common,
         mode,
-        centsPerUnit: safeRoundedCents(source.centsPerUnit ?? amount),
+        centsPerUnit: safeNumber(source.centsPerUnit ?? amount),
         unit: safePerUnitUnit(source.unit),
       };
     case "addFormula":
@@ -162,7 +162,7 @@ export function normalizeLegacyPricingImpact(
         ...common,
         mode,
         percent: safeNumber(source.percent),
-        basis: typeof source.basis === "string" && source.basis.trim() !== "" ? source.basis : "base",
+        ...(source.basis !== undefined && { basis: typeof source.basis === "string" && source.basis.trim() !== "" ? source.basis : "base" }),
       };
     case "percentOfBase":
       return { ...common, mode, percent: safeNumber(source.percent) };

@@ -54,6 +54,7 @@ import {
 import { eq, and, sql, desc, inArray } from "drizzle-orm";
 import { validatePbv2MaterialReferences, collectPbv2MaterialValidationIds } from "../services/pbv2MaterialValidation";
 import { normalizePbv2ChoiceConsumptionMaterialAuthority } from "@shared/pbv2/materialAuthority";
+import { normalizePbv2TreeLayout } from "@shared/pbv2/editorOptionGrouping";
 
 function cloneJson<T>(value: T): T {
     const sc = (globalThis as any).structuredClone as ((v: any) => any) | undefined;
@@ -473,7 +474,7 @@ export class SharedRepository {
                 .limit(1);
 
             if (originalDraft) {
-                const draftTreeJson = {
+                const draftTree = {
                     ...(normalizePbv2ChoiceConsumptionMaterialAuthority(originalDraft.treeJson as any).tree as any),
                     status: 'DRAFT',
                 };
@@ -482,7 +483,7 @@ export class SharedRepository {
                     productId: newProduct.id,
                     status: 'DRAFT',
                     schemaVersion: originalDraft.schemaVersion,
-                    treeJson: draftTreeJson,
+                    treeJson: originalDraft.schemaVersion === 2 ? normalizePbv2TreeLayout(draftTree) : draftTree,
                     publishedAt: null,
                     createdByUserId: userId,
                     updatedByUserId: userId,
@@ -548,7 +549,7 @@ export class SharedRepository {
                             productId: newProduct.id,
                             status: 'DRAFT',
                             schemaVersion: originalActive.schemaVersion,
-                            treeJson: draftCandidateTree,
+                            treeJson: normalizePbv2TreeLayout(draftCandidateTree),
                             publishedAt: null,
                             createdByUserId: userId,
                             updatedByUserId: userId,

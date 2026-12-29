@@ -3,10 +3,10 @@ import { spawn } from 'node:child_process';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import path from 'node:path';
 import {assistantContextEnvelopeSchema} from '@shared/assistantContracts';
-import {aiMessageAttachments,fileRecords,storagePlacements,storageProviderConfigs} from '@shared/schema';
+import {aiConfigurableProductProposals,aiMessageAttachments,fileRecords,storagePlacements,storageProviderConfigs} from '@shared/schema';
 import {DrizzleAssistantRepository} from '../storage/assistant.repo';
 import express from 'express';
-import { eq,sql } from 'drizzle-orm';
+import { and,eq,sql } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import request from 'supertest';
 import { organizations, organizationAiSettings, orderLineItems, orders, pbv2OptionGroupTemplates, pbv2TreeVersions, pricingFormulas, formulaTemplates, productIntakeAnswers, productIntakeQuestions, productIntakeSessions, products, productTypes, productVariants, mediaAssets, materials, customers, quoteLineItems, quotes, users, userOrganizations } from '@shared/schema';
@@ -30,6 +30,13 @@ import type { AssistantOperatorDecisionProvider } from '../services/assistant/op
 import { dispatchNativeGoFixture } from './helpers/nativeGoFixture';
 import { originalFormula, originalVinylConfiguration, vinylChange, allMatrixChecks } from './helpers/productPricingCandidateFixture';
 import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
+import { createComplexProductDraft } from '../services/assistant/complexProductDraftPersistence';
+import { complexProductMatrixCellKey, type ComplexProductSpecification } from '../services/assistant/complexProductSpecification';
+import { CloneInactiveProductDraftService } from '../services/assistant/cloneInactiveProductDraftService';
+import { createDrizzleCloneInactiveProductDraftStore } from '../services/assistant/cloneInactiveProductDraftPersistence';
+import { createCanonicalProductDraftExecutionWriter } from '../services/productIntentCompiler/productIntentDraftExecution';
+import { parseProductDraftIntent } from '@shared/productDraftIntent';
+import { cloneTemplateIntoTree } from '@shared/pbv2/optionGroupTemplates';
 
 const url = safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
 if (!url || url !== process.env.DATABASE_URL || !['127.0.0.1','localhost','[::1]'].includes(new URL(url).hostname)) throw new Error('Disposable loopback PostgreSQL required');
@@ -37,6 +44,45 @@ if (!url || url !== process.env.DATABASE_URL || !['127.0.0.1','localhost','[::1]
 function expectDraftOpensWithoutRepairs(persisted: unknown) {
   const editable = normalizeTreePricingImpacts(sanitizePbv2PricingMatrix(normalizeTreeJson(persisted), {allowIncompleteMatrix:true}).tree).tree;
   expect(planPbv2Hydration(persisted, editable).repairs).toEqual([]);
+  return editable;
+}
+
+async function expectConfigurationRoundTrips(app: express.Express, productId: string) {
+  const endpoint = `/api/products/${productId}`;
+  const read = async () => (await request(app).get(`${endpoint}/pbv2/tree`).expect(200)).body.data;
+  const {draft} = await read();
+  expect(draft).toBeTruthy();
+  const draftTree = expectDraftOpensWithoutRepairs(draft.treeJson);
+  expect(draftTree).toEqual(draft.treeJson);
+  for (let save = 0; save < 2; save++) {
+    const current = (await read()).draft;
+    const result = await request(app).put(`${endpoint}/pbv2/draft`).send({
+      draftId: current.id, expectedDraftUpdatedAt: current.updatedAt, treeJson: draftTree, skipAutoActivation: true,
+    });
+    expect([result.status, result.body.message]).toEqual([200, undefined]);
+    const reloaded = (await read()).draft;
+    expect(reloaded.treeJson).toEqual(draftTree);
+    expectDraftOpensWithoutRepairs(reloaded.treeJson);
+  }
+  const published = await request(app).post(`/api/pbv2/tree-versions/${draft.id}/publish?confirmWarnings=true`).send({activateProduct:true});
+  expect([published.status, published.body.message]).toEqual([200, undefined]);
+  const revision = (await read()).active;
+  expect(revision.id).toBe(draft.id);
+  expect(revision.treeJson).toEqual({...draftTree,status:'ACTIVE'});
+  const activeEditorTree = expectDraftOpensWithoutRepairs(revision.treeJson);
+  expect(activeEditorTree).toEqual(draftTree);
+  for (let save = 0; save < 2; save++) {
+    const product = (await request(app).get(endpoint).expect(200)).body;
+    const result = await request(app).post(`${endpoint}/save-live-configuration`).send({
+      expectedProductUpdatedAt: product.updatedAt, expectedActiveTreeVersionId: revision.id,
+      product: {}, treeJson: activeEditorTree, confirmWarnings:true,
+    });
+    expect([result.status, result.body.message]).toEqual([200, undefined]);
+    const reloaded = (await read()).active;
+    expect(reloaded.id).toBe(revision.id);
+    expect(reloaded.treeJson).toEqual(revision.treeJson);
+    expectDraftOpensWithoutRepairs(reloaded.treeJson);
+  }
 }
 
 async function staffFixture(options:{platformDeveloper?:boolean;organizationRole?:string;decide?:AssistantOperatorDecisionProvider["decide"]}={}) {
@@ -363,6 +409,12 @@ test('legacy CSV template and export are native delivery; staged GO rolls back l
   expect(JSON.stringify(await registry.readWithReceipt('products.export_csv',actor,{}))).not.toContain('Lamination');
   const bad='Type,Product Name,Measurement Mode\nPRODUCT,First,quantity_only\nPRODUCT,Second,bad';
   await request(app).post('/api/products/import').send({csvData:bad}).expect(400);expect(await load()).toHaveLength(2);
+  const [csvProduct]=await load();
+  const endpoint=`/api/products/${csvProduct.id}/pbv2`;
+  expect((await request(app).get(`${endpoint}/tree`).expect(200)).body.data).toMatchObject({draft:null,active:null});
+  const treeJson={schemaVersion:2,status:'DRAFT',nodes:{},edges:[],rootNodeIds:[],meta:{pricingV2:{base:{perPieceCents:250}}}};
+  await request(app).put(`${endpoint}/draft`).send({treeJson,skipAutoActivation:true}).expect(200);
+  await expectConfigurationRoundTrips(app,csvProduct.id);
 });
 
 test('product manifest stage is independently discoverable and executable through native HTTP and selected-original GO',async()=>{
@@ -545,6 +597,109 @@ const originalQuantityTree = {
   meta:{pricingV2:{base:{perPieceCents:250}},formulaOutputMeaning:'final_price'},
 };
 
+function portableLayoutFixture() {
+  const base = singleOptionTree(selectOption('z_setup',[{value:'standard',label:'Standard'}]),200);
+  const {displayOrder:_displayOrder, ...setup} = base.nodes.options;
+  const finish = selectOption('a_finish',[{value:'none',label:'None'},{value:'yes',label:'Yes',pricingImpact:[
+    {mode:'addPerUnit',unit:'perPiece',centsPerUnit:62.5}, {mode:'addPercent',percent:10},
+  ]}]);
+  return {...base,rootNodeIds:['z_setup','a_finish'],nodes:{...base.nodes,
+    options:{...setup,ui:{sortOrder:20}},
+    finishing:{...setup,id:'finishing',key:'finishing',label:'Finishing',ui:{sortOrder:30}},
+    a_finish:{...finish,ui:{groupKey:'finishing',sortOrder:0},visibility:{rules:[{type:'equals',selectionKey:'z_setup',value:'standard'}]}},
+  },edges:[...base.edges,{...base.edges[0],id:'finishing_edge',fromNodeId:'finishing',toNodeId:'a_finish'}]};
+}
+
+test.each(['manual', 'duplicate draft', 'duplicate active', 'catalog import', 'legacy clone approval'] as const)(
+  'PBV2 %s creation opens cleanly and survives save, publish and repeated saves', async (origin) => {
+    const fixture=await staffFixture();
+    const tree=portableLayoutFixture();
+    const created=await request(fixture.app).post('/api/products').send({name:'Portable layout',description:'Synthetic',isActive:false}).expect(200);
+    const sourceId=created.body.id;
+    let app=fixture.app, productId=sourceId;
+    if (origin==='manual') {
+      await request(app).put(`/api/products/${sourceId}/pbv2/draft`).send({treeJson:tree,skipAutoActivation:true}).expect(200);
+    } else {
+      // A historical source can lack the editor ranks even though its option and pricing rules are valid.
+      const status=origin==='duplicate draft'?'DRAFT':'ACTIVE';
+      const [source]=await db.insert(pbv2TreeVersions).values({organizationId:fixture.organizationId,productId:sourceId,
+        status,schemaVersion:2,treeJson:{...tree,status},createdByUserId:fixture.userId}).returning();
+      if (status==='ACTIVE') await db.update(products).set({pbv2ActiveTreeVersionId:source.id,optionTreeJson:source.treeJson}).where(eq(products.id,sourceId));
+      if (origin==='catalog import') {
+        const exported=await request(app).get(`/api/admin/products/export?productIds=${sourceId}`).expect(200);
+        const destination=await staffFixture();
+        app=destination.app;
+        const applied=await request(app).post('/api/admin/products/import').send(exported.body).expect(200);
+        expect(applied.body.counts.created).toBe(1);
+        const [imported]=await db.select().from(products).where(eq(products.organizationId,destination.organizationId));
+        productId=imported.id;
+        const current=(await request(app).get(`/api/products/${productId}/pbv2/tree`).expect(200)).body.data;
+        expectDraftOpensWithoutRepairs(current.active.treeJson);
+      } else if (origin==='legacy clone approval') {
+        const clone = new CloneInactiveProductDraftService(createDrizzleCloneInactiveProductDraftStore());
+        const actor={organizationId:fixture.organizationId,actorUserId:fixture.userId};
+        const plan=await clone.prepareProposal({...actor,sourceProductId:sourceId,requestedChanges:{newName:'Approved legacy clone'}});
+        const result=await clone.execute({...actor,proposalId:plan.id,proposalFingerprint:plan.fingerprint,idempotencyKey:randomUUID()});
+        productId=result.productId;
+      } else {
+        const duplicate=await request(app).post(`/api/products/${sourceId}/duplicate`).send({}).expect(200);
+        const [copy]=await db.select().from(products).where(and(eq(products.organizationId,fixture.organizationId),eq(products.name,'Portable layout (Copy)')));
+        expect(duplicate.body).toBeTruthy();
+        productId=copy.id;
+      }
+      const [original]=await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.id,source.id));
+      expect(original.treeJson).toEqual(source.treeJson);
+    }
+    const {draft}= (await request(app).get(`/api/products/${productId}/pbv2/tree`).expect(200)).body.data;
+    expect(draft.treeJson).toMatchObject({rootNodeIds:tree.rootNodeIds,nodes:{
+      options:{displayOrder:0},finishing:{displayOrder:1},a_finish:tree.nodes.a_finish,
+    }});
+    await expectConfigurationRoundTrips(app,productId);
+  },
+);
+
+test('PBV2 legacy configured approval creates an editable tree and round-trips', async () => {
+  const {app,organizationId,userId}=await staffFixture();
+  const option = (proposalKey:string) => ({proposalKey,name:proposalKey,required:true as const,selectionMode:'single' as const,
+    values:[{value:'standard',label:'Standard'}]});
+  const specification:ComplexProductSpecification = {kind:'configurable_product',name:'Legacy configured fixture',description:'Synthetic',category:'Print',taxable:true,
+    measurementMode:'quantity_only',minimumChargeCents:200,optionGroups:[option('z_size'),option('a_finish')],
+    pricing:{kind:'two_dimensional_per_piece',rowKey:'z_size',columnKey:'a_finish',rowValues:['standard'],columnValues:['standard'],
+      cells:{[complexProductMatrixCellKey('standard','standard')]:200}},
+    review:{assumptions:[],warnings:[],blockers:[],unsupportedRelationships:[]}};
+  const fingerprint=createHash('sha256').update(JSON.stringify(specification)).digest('hex');
+  const [proposal]=await db.insert(aiConfigurableProductProposals).values({orgId:organizationId,actorUserId:userId,specification,fingerprint,status:'proposed'}).returning();
+  const result=await createComplexProductDraft({organizationId,proposalId:proposal.id,fingerprint,actorUserId:userId,idempotencyKey:randomUUID()});
+  await expectConfigurationRoundTrips(app,result.productId);
+});
+
+test('PBV2 Product Intent approval creates an editable tree and round-trips', async () => {
+  const {app,organizationId,userId}=await staffFixture();
+  const intent=parseProductDraftIntent({contractVersion:1,intentId:randomUUID(),organizationId,revision:1,state:'ready_for_review',operation:'new_product',
+    identity:{name:'Approved Product Intent fixture',description:'Synthetic',category:{state:'resolved',id:'print',label:'Print'}},
+    lifecycle:{productStatus:'inactive',published:false},measurement:{mode:'dimensions_required'},quantity:{behavior:'customer_entered',minimum:1},
+    pricing:{model:'scalar',unit:'per_square_foot',priceCents:200},material:{state:'explicitly_unset'},
+    optionGroups:[{key:'finish',label:'Finish',required:true,selectionMode:'single',values:[{key:'standard',label:'Standard',isDefault:true}]}],
+    workflow:{kind:'standard_production',requiresProofApproval:false,requiresProductionJob:false},
+    production:{route:{state:'explicitly_unset'},configuration:{}},visibility:{catalogVisible:false},unresolvedFields:[],fieldMetadata:{},revisionMetadata:{parentRevision:0},operationContext:{}});
+  const result=await createCanonicalProductDraftExecutionWriter().execute({intent,organizationId,actorUserId:userId,idempotencyKey:randomUUID()});
+  await expectConfigurationRoundTrips(app,result.productId);
+});
+
+test('PBV2 option group template import preserves existing runtime ordering through save and publish', async () => {
+  const {app}=await staffFixture();
+  const {body:product}=await request(app).post('/api/products').send({name:'Template layout',description:'Synthetic',isActive:false}).expect(200);
+  const base=portableLayoutFixture();
+  const template=singleOptionTree(selectOption('trim',[{value:'none',label:'None'}]),200);
+  const imported=cloneTemplateIntoTree(base,{...template,rootGroupId:'options'},{importInstanceId:'test_layout'});
+  if (!imported.ok) throw new Error(JSON.stringify(imported));
+  expect(imported.tree.rootNodeIds.slice(0,2)).toEqual(base.rootNodeIds);
+  expect(imported.tree.nodes[imported.importedGroupId].key).not.toBe(base.nodes.options.key);
+  const saved=await request(app).put(`/api/products/${product.id}/pbv2/draft`).send({treeJson:imported.tree,skipAutoActivation:true});
+  expect([saved.status,saved.body.findings]).toEqual([200,undefined]);
+  await expectConfigurationRoundTrips(app,product.id);
+});
+
 test.each(['SM100 reusable roll pricing','substantial changes to a catalog configuration','original formula without a template'])(
   'ordinary configured Product creation uses one GO for %s',async scenario=>{
     const operations:string[]=[];
@@ -644,6 +799,7 @@ test.each(['SM100 reusable roll pricing','substantial changes to a catalog confi
       const [sourceVersion]=await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.id,sourceTreeId));
       expect(sourceVersion.treeJson.nodes.finish.choices.map((choice:{value:string})=>choice.value)).toEqual(['matte','gloss']);
     }
+    await expectConfigurationRoundTrips(app,product.id);
   },
 );
 
@@ -1056,6 +1212,7 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s prepar
   expect(await registry.read('product_intake.draft_review',actor,args)).toMatchObject({product:{id:rows[0].id},pbv2Tree:{id:versions[0].id,status:'DRAFT'}});
   const loaded = (await repo.getConversation({...scope,conversationId}))!;
   expect(loaded.messages.filter(m => m.role === 'user').map(m => m.content)).toEqual([draftRequest]);
+  await expectConfigurationRoundTrips(app,rows[0].id);
 });
 
 test('tested unpublished drafts share the production calculator, bind all cells, and leave the live product unchanged until publication',async()=>{

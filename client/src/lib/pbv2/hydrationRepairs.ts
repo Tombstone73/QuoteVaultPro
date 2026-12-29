@@ -48,10 +48,6 @@ export function describeHydrationRepairs(before: unknown, after: unknown): Hydra
   const repairs: HydrationRepair[] = [];
   const visit = (left: unknown, right: unknown, path: string) => {
     if (sameValue(left, right)) return;
-    // The evaluator uses "base" when an addPercent impact has no basis.
-    // Writing that default explicitly is formatting, not a pricing repair.
-    if (path.includes("pricingImpact[") && path.endsWith(".basis") &&
-        (left === undefined || left === null || left === "") && right === "base") return;
     // An ACTIVE published tree is copied into a DRAFT editing view. This is
     // lifecycle presentation, not a repair to the persisted product.
     if (path === "tree.status" && left === "ACTIVE" && right === "DRAFT") return;

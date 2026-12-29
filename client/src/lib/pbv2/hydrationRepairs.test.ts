@@ -35,6 +35,10 @@ test("keeps authored root order across node key reordering and repairs missing g
   expect(repaired.edges).toEqual([dependency]);
   const reopened = { ...repaired, nodes: Object.fromEntries(Object.entries(repaired.nodes).reverse()) };
   expect(planPbv2Hydration(reopened, normalizeTreeJson(reopened)).repairs).toEqual([]);
+
+  const explicitRoots = { ...reopened, rootNodeIds: ["dependent", "setup"] };
+  expect(normalizeTreeJson(explicitRoots).rootNodeIds).toEqual(explicitRoots.rootNodeIds);
+  expect(planPbv2Hydration(explicitRoots, normalizeTreeJson(explicitRoots)).repairs).toEqual([]);
 });
 
 test("the legacy optionless seed opens without a compatibility repair or an orphan node", () => {
