@@ -12,6 +12,8 @@ export const ROLL_LAYOUT_FORMULA_VARIABLE_KEYS = [
   "billing_length_increment",
   "registration_waste",
   "allow_rotation",
+  "allow_tiling",
+  "tile_overlap",
 ] as const;
 
 export type RollLayoutFormulaVariableKey = typeof ROLL_LAYOUT_FORMULA_VARIABLE_KEYS[number];
@@ -21,7 +23,7 @@ export type RollLayoutFormulaVariableKey = typeof ROLL_LAYOUT_FORMULA_VARIABLE_K
 const ROLL_LAYOUT_DETECTION_KEYS = ROLL_LAYOUT_FORMULA_VARIABLE_KEYS.filter((key) => key !== "allow_rotation");
 
 export type RollPricingValidationError = Partial<Record<
-  "printable_width" | "billing_width_increment" | "billing_length_increment" | "linear_foot_rate" | "piece_allowance_x" | "piece_allowance_y" | "registration_waste",
+  "printable_width" | "billing_width_increment" | "billing_length_increment" | "linear_foot_rate" | "piece_allowance_x" | "piece_allowance_y" | "registration_waste" | "tile_overlap",
   string
 >>;
 
@@ -91,11 +93,17 @@ export function hasRollLayoutFormulaVariables(variables: unknown): boolean {
   return ROLL_LAYOUT_DETECTION_KEYS.some((key) => Object.prototype.hasOwnProperty.call(variables, key));
 }
 
+export function allowsRollTiling(value: unknown): boolean {
+  return value !== false && !["false", "0", "no", "n", "off"].includes(String(value ?? "").trim().toLowerCase());
+}
+
 export function shouldShowRollPricingConfiguration(input: {
   formula: unknown;
   formulaVariables: unknown;
 }): boolean {
-  return formulaReferencesRollLinearFeet(input.formula) || hasRollLayoutFormulaVariables(input.formulaVariables);
+  return formulaReferencesRollLinearFeet(input.formula)
+    || /\broll_nesting_billable_sqft\s*\(/i.test(String(input.formula ?? ""))
+    || hasRollLayoutFormulaVariables(input.formulaVariables);
 }
 
 /**
@@ -125,11 +133,17 @@ export function validateRollPricingConfiguration(input: {
     }
   }
 
-  for (const key of ["piece_allowance_x", "piece_allowance_y", "registration_waste"] as const) {
+  for (const key of ["piece_allowance_x", "piece_allowance_y", "registration_waste", "tile_overlap"] as const) {
     const value = numericValue(input.formulaVariables[key]);
     if (input.formulaVariables[key] != null && (value === null || value < 0)) {
       errors[key] = "Must be 0 or greater.";
     }
+  }
+  const width = numericValue(input.formulaVariables.printable_width);
+  const overlap = numericValue(input.formulaVariables.tile_overlap);
+  const widthAllowance = numericValue(input.formulaVariables.piece_allowance_x) ?? 0;
+  if (allowsRollTiling(input.formulaVariables.allow_tiling) && width !== null && overlap !== null && overlap >= width - widthAllowance) {
+    errors.tile_overlap = "Seam overlap must leave printable width after the width allowance.";
   }
 
   return errors;

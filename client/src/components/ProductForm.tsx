@@ -17,6 +17,7 @@ import React, { useState, useEffect, useCallback, useRef } from "react";
 import { CreateMaterialDialog } from "@/features/materials/CreateMaterialDialog";
 import { useToast } from "@/hooks/use-toast";
 import { BasePricingEditor } from "@/components/pbv2/builder-v2/BasePricingEditor";
+import type { RollPricingPreview } from "@/components/pbv2/builder-v2/PricingValidationPanel";
 import { PricingVariableHelper } from "@/components/pbv2/builder-v2/PricingVariableHelper";
 import { FormulaReferenceModal } from "@/components/pbv2/builder-v2/FormulaReferenceModal";
 import { CircleHelp } from "lucide-react";
@@ -32,6 +33,7 @@ import {
   shouldShowPricingEngineRotationControl,
 } from "@/lib/productPricingRotation";
 import {
+  allowsRollTiling,
   formulaReferencesLinearFootRate,
   applyRollPricingFormulaVariable,
   mergeRollPricingFormulaVariables,
@@ -136,14 +138,7 @@ export const ProductForm = ({
   onPbv2PricingModeChange?: (mode: "basic" | "advanced") => void;
   onGenerateAiParsingDescription?: () => void;
   isGeneratingAiParsingDescription?: boolean;
-  rollPricingPreview?: {
-    piecesAcross: number;
-    rowsRequired: number;
-    consumedLinearFeet: number;
-    billedLinearFeet: number;
-    billingLengthIncrementIn: number | null;
-    formulaResult: number;
-  } | null;
+  rollPricingPreview?: RollPricingPreview | null;
 }) => {
   const { toast } = useToast();
   const addPricingProfileKey = form.watch("pricingProfileKey");
@@ -924,14 +919,7 @@ function PricingEngineRadioSection({
   trimAllowanceX?: number;
   trimAllowanceY?: number;
   onUpdateAllowRotation?: (allowRotation: boolean) => void;
-  rollPricingPreview?: {
-    piecesAcross: number;
-    rowsRequired: number;
-    consumedLinearFeet: number;
-    billedLinearFeet: number;
-    billingLengthIncrementIn: number | null;
-    formulaResult: number;
-  } | null;
+  rollPricingPreview?: RollPricingPreview | null;
 }) {
   type PricingEngineMode = "formulaLibrary" | "pricingProfile" | "pricingFormula";
   const LEGACY_SQFT_BASIC_FORMULA = "ceil(total_sqft) * base_price";
@@ -1693,14 +1681,7 @@ function RollPricingConfigurationPanel({
   formulaVariables: Record<string, unknown>;
   errors: RollPricingValidationError;
   onUpdateVariable: (key: string, value: number | boolean | null, shouldDirty?: boolean) => void;
-  preview?: {
-    piecesAcross: number;
-    rowsRequired: number;
-    consumedLinearFeet: number;
-    billedLinearFeet: number;
-    billingLengthIncrementIn: number | null;
-    formulaResult: number;
-  } | null;
+  preview?: RollPricingPreview | null;
 }) {
   const requiresLinearFootRate = formulaReferencesLinearFootRate(formula);
   const inputValue = (key: string) => {
@@ -1720,7 +1701,7 @@ function RollPricingConfigurationPanel({
     || String(formulaVariables.allow_rotation ?? "").trim().toLowerCase() === "true";
 
   const fields: Array<{
-    key: "linear_foot_rate" | "printable_width" | "piece_allowance_x" | "piece_allowance_y" | "billing_width_increment" | "billing_length_increment" | "registration_waste";
+    key: keyof RollPricingValidationError;
     label: string;
     placeholder: string;
     helper?: string;
@@ -1746,6 +1727,7 @@ function RollPricingConfigurationPanel({
       required: true,
     },
     { key: "registration_waste", label: "Registration waste", placeholder: "0" },
+    { key: "tile_overlap", label: "Panel seam overlap", placeholder: "0", helper: "Leave blank for a butt seam." },
   ];
 
   return (
@@ -1768,7 +1750,7 @@ function RollPricingConfigurationPanel({
                 <Input
                   id={`roll-pricing-${field.key}`}
                   type="number"
-                  min={field.key === "linear_foot_rate" || field.key === "piece_allowance_x" || field.key === "piece_allowance_y" || field.key === "registration_waste" ? 0 : 0.01}
+                  min={field.key === "printable_width" || field.key === "billing_width_increment" || field.key === "billing_length_increment" ? 0.01 : 0}
                   step="0.01"
                   inputMode="decimal"
                   value={inputValue(field.key)}
@@ -1797,13 +1779,25 @@ function RollPricingConfigurationPanel({
             aria-label="Allow rotation for roll layout"
           />
         </div>
+        <div className="flex items-center justify-between gap-3 rounded border border-slate-700/70 bg-slate-950/30 px-2.5 py-2 sm:col-span-2 xl:col-span-1">
+          <div className="min-w-0">
+            <Label htmlFor="roll-pricing-allow-tiling" className="text-xs text-slate-300">Allow tiling</Label>
+            <p className="mt-0.5 text-[11px] leading-snug text-slate-500">Panel artwork that cannot fit across the printable width.</p>
+          </div>
+          <Switch
+            id="roll-pricing-allow-tiling"
+            checked={allowsRollTiling(formulaVariables.allow_tiling)}
+            onCheckedChange={(checked) => onUpdateVariable("allow_tiling", checked ? 1 : 0)}
+          />
+        </div>
       </div>
 
       <div className="border-t border-slate-700/70 pt-2" data-testid="roll-pricing-preview">
         <div className="mb-1.5 text-xs font-medium text-slate-300">Roll Pricing Preview</div>
         {preview ? (
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-slate-400 sm:grid-cols-3">
-            <PreviewValue label="Pieces across" value={String(preview.piecesAcross)} />
+            {preview.panelsPerPiece ? <PreviewValue label="Paneling required" value={`${preview.panelsPerPiece} panels per piece`} /> : null}
+            <PreviewValue label={preview.panelsPerPiece ? "Panels across" : "Pieces across"} value={String(preview.piecesAcross)} />
             <PreviewValue label="Rows required" value={String(preview.rowsRequired)} />
             <PreviewValue label="Consumed linear feet" value={preview.consumedLinearFeet.toFixed(3)} />
             <PreviewValue label="Billed linear feet" value={preview.billedLinearFeet.toFixed(3)} />

@@ -1,4 +1,7 @@
+import { optimizeWrapTileRoll } from "../wrapNesting";
+
 export type RollMediaOrientation = "normal" | "rotated";
+export type RollMediaTiling = { allowed?: boolean; overlapIn?: number };
 
 export type RollMediaLayoutInput = {
   finishedWidthIn: number;
@@ -13,6 +16,7 @@ export type RollMediaLayoutInput = {
   billingWidthIncrementIn: number;
   billingLengthIncrementIn: number;
   allowRotation?: boolean | string | number | null;
+  tiling?: RollMediaTiling;
   materialId?: string | null;
   materialName?: string | null;
 };
@@ -40,6 +44,7 @@ export type RollMediaLayoutResult = {
   allowRotation: boolean;
   materialId: string | null;
   materialName: string | null;
+  tiling?: { panelsPerPiece: number; quantity: number; overlapIn: number; finishedPanelWidthsIn: number[] };
 };
 
 export type RollMediaLayoutFailureCode =
@@ -48,6 +53,8 @@ export type RollMediaLayoutFailureCode =
   | "PRINTABLE_WIDTH_MISSING"
   | "INVALID_BILLING_INCREMENT"
   | "NO_USABLE_PRINTABLE_WIDTH"
+  | "ROLL_TILING_PROHIBITED"
+  | "ROLL_TILING_INVALID"
   | "PRODUCTION_WIDTH_EXCEEDS_PRINTABLE_WIDTH";
 
 export class RollMediaLayoutError extends Error {
@@ -201,7 +208,7 @@ export function calculateRollMediaLayout(input: RollMediaLayoutInput): RollMedia
   }
   if (!(parseRollLayoutBoolean(input.allowRotation) ?? false)) {
     if (normal) return normal;
-    throw normalError;
+    return calculateTiledRoll(input, normalError);
   }
 
   let rotated: RollMediaLayoutResult | null = null;
@@ -213,13 +220,69 @@ export function calculateRollMediaLayout(input: RollMediaLayoutInput): RollMedia
 
   if (!normal) {
     if (rotated) return rotated;
-    throw normalError;
+    return calculateTiledRoll(input, normalError);
   }
   if (!rotated) return normal;
   if (rotated.actualConsumedLengthIn < normal.actualConsumedLengthIn) return rotated;
   if (rotated.actualConsumedLengthIn > normal.actualConsumedLengthIn) return normal;
   if (rotated.billableSqft < normal.billableSqft) return rotated;
   return normal;
+}
+
+function calculateTiledRoll(input: RollMediaLayoutInput, intactError: unknown): RollMediaLayoutResult {
+  if (!input.tiling || !(intactError instanceof RollMediaLayoutError)
+    || intactError.code !== "PRODUCTION_WIDTH_EXCEEDS_PRINTABLE_WIDTH") throw intactError;
+
+  const printableWidthIn = deriveRollPrintableWidth(input)!;
+  if (input.tiling.allowed === false) {
+    throw new RollMediaLayoutError("ROLL_TILING_PROHIBITED", `The finished size requires panels on this ${printableWidthIn}-inch printable roll. Tiling is disabled for this product.`);
+  }
+  const productionAllowanceXIn = finiteNonNegative(input.productionAllowanceXIn);
+  const productionAllowanceYIn = finiteNonNegative(input.productionAllowanceYIn);
+  const overlapIn = input.tiling.overlapIn ?? 0;
+  if (!Number.isFinite(overlapIn) || overlapIn < 0 || overlapIn >= printableWidthIn - productionAllowanceXIn) {
+    throw new RollMediaLayoutError("ROLL_TILING_INVALID", "The seam overlap must be nonnegative and leave printable width after the width allowance.");
+  }
+  const quantity = Math.ceil(input.quantity);
+  const allowRotation = parseRollLayoutBoolean(input.allowRotation) ?? false;
+  const tiled = optimizeWrapTileRoll({
+    id: "roll-pricing", label: "Roll artwork", number: 1, widthIn: input.finishedWidthIn, heightIn: input.finishedHeightIn,
+    quantity, film: null, laminate: null, rotationLocked: false,
+  }, { printableWidthIn, overlapIn, productionAllowanceXIn, productionAllowanceYIn, allowRotation });
+  if (!tiled) throw new RollMediaLayoutError("ROLL_TILING_INVALID", `The finished size cannot be tiled on this ${printableWidthIn}-inch printable roll. Check the width, allowances, and overlap.`);
+
+  const registrationWasteIn = finiteNonNegative(input.registrationWasteIn);
+  const actualConsumedLengthIn = tiled.occupiedLengthIn + registrationWasteIn;
+  const billingLengthIn = Math.ceil((actualConsumedLengthIn - 1e-7) / input.billingLengthIncrementIn) * input.billingLengthIncrementIn;
+  const billingPanelWidthIn = Math.ceil((tiled.occupiedWidthIn - 1e-7) / input.billingWidthIncrementIn) * input.billingWidthIncrementIn;
+  const crossRollFinishedIn = tiled.plan.rotated ? input.finishedHeightIn : input.finishedWidthIn;
+  const finishedWidths = tiled.plan.finishedWidthsIn;
+  const lastPanelIn = crossRollFinishedIn - finishedWidths.reduce((sum, width) => sum + width, 0);
+  return {
+    orientation: tiled.plan.rotated ? "rotated" : "normal",
+    finishedWidthIn: input.finishedWidthIn,
+    finishedHeightIn: input.finishedHeightIn,
+    productionWidthIn: round6(tiled.maxTileWidthIn),
+    productionLengthIn: round6(tiled.tileLengthIn),
+    physicalRollWidthIn: finitePositive(input.physicalRollWidthIn),
+    printableWidthIn: round6(printableWidthIn),
+    edgeWasteInPerSide: input.edgeWasteInPerSide == null ? null : finiteNonNegative(input.edgeWasteInPerSide),
+    piecesAcross: tiled.piecesAcross,
+    rowsRequired: tiled.rows,
+    occupiedProductionWidthIn: round6(tiled.occupiedWidthIn),
+    unusedPrintableWidthIn: round6(printableWidthIn - tiled.occupiedWidthIn),
+    rawBillingLengthIn: round6(actualConsumedLengthIn),
+    billingPanelWidthIn: round6(billingPanelWidthIn),
+    billingLengthIn: round6(billingLengthIn),
+    billableSqft: round6(billingPanelWidthIn * billingLengthIn / 144),
+    registrationWasteIn: round6(registrationWasteIn),
+    actualConsumedLengthIn: round6(actualConsumedLengthIn),
+    actualConsumedLinearFeet: round6(actualConsumedLengthIn / 12),
+    allowRotation,
+    materialId: input.materialId?.trim() || null,
+    materialName: input.materialName?.trim() || null,
+    tiling: { panelsPerPiece: tiled.tileCount, quantity, overlapIn, finishedPanelWidthsIn: [...finishedWidths, lastPanelIn].map(round6) },
+  };
 }
 
 export function rollNestingBillableSqft(
@@ -232,27 +295,20 @@ export function rollNestingBillableSqft(
   billingWidthIncrementIn: number,
   billingLengthIncrementIn: number,
   allowRotation?: boolean | string | number | null,
+  tiling: RollMediaTiling = {},
+  registrationWasteIn = 0,
 ): number {
-  try {
-    return calculateRollMediaLayout({
-      finishedWidthIn,
-      finishedHeightIn,
-      quantity,
-      printableWidthIn,
-      productionAllowanceXIn,
-      productionAllowanceYIn,
-      registrationWasteIn: 0,
-      billingWidthIncrementIn,
-      billingLengthIncrementIn,
-      allowRotation,
-    }).billableSqft;
-  } catch (error) {
-    if (!(error instanceof RollMediaLayoutError) || error.code !== "PRODUCTION_WIDTH_EXCEEDS_PRINTABLE_WIDTH") {
-      throw error;
-    }
-    // A panel layout is not calculated here. Keep the existing area-rate
-    // formula usable for the valid finished size and let the order snapshot
-    // carry the explicit operational panel/seam warning.
-    return (finishedWidthIn * finishedHeightIn * Math.ceil(quantity)) / 144;
-  }
+  return calculateRollMediaLayout({
+    finishedWidthIn,
+    finishedHeightIn,
+    quantity,
+    printableWidthIn,
+    productionAllowanceXIn,
+    productionAllowanceYIn,
+    registrationWasteIn,
+    billingWidthIncrementIn,
+    billingLengthIncrementIn,
+    allowRotation,
+    tiling,
+  }).billableSqft;
 }

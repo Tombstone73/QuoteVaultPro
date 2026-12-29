@@ -144,8 +144,38 @@ describe("roll media nesting layout", () => {
     expect(layout.orientation).toBe("rotated");
   });
 
-  test("keeps an oversized roll item priceable without inventing a roll length", () => {
-    expect(rollNestingBillableSqft(60, 24, 1, 50, 0, 0, 12, 12)).toBe(10);
+  test("bills the nested roll footprint of a tiled item", () => {
+    expect(rollNestingBillableSqft(60, 24, 1, 50, 0, 0, 12, 12)).toBe(12);
+  });
+
+  test("tiles 56 by 96 on 48-inch media with two rotated 48-inch panels", () => {
+    const layout = calculateRollMediaLayout({ ...baseRoll, printableWidthIn: 48, finishedWidthIn: 56, finishedHeightIn: 96,
+      quantity: 1, allowRotation: true, tiling: {}, productionAllowanceXIn: 0, productionAllowanceYIn: 0,
+      registrationWasteIn: 0, billingWidthIncrementIn: 48, billingLengthIncrementIn: 1 });
+    expect(layout).toMatchObject({ orientation: "rotated", finishedWidthIn: 56, finishedHeightIn: 96,
+      actualConsumedLengthIn: 112, billingLengthIn: 112, tiling: { panelsPerPiece: 2, quantity: 1, overlapIn: 0, finishedPanelWidthsIn: [48, 48] } });
+  });
+
+  test("applies configured allowances, overlap, and registration waste without rotating locked work", () => {
+    const layout = calculateRollMediaLayout({ ...baseRoll, printableWidthIn: 48, finishedWidthIn: 56, finishedHeightIn: 96,
+      quantity: 2, tiling: { overlapIn: 1 }, productionAllowanceXIn: 1, productionAllowanceYIn: 2,
+      billingWidthIncrementIn: 48, billingLengthIncrementIn: 12 });
+    expect(layout).toMatchObject({ orientation: "normal", productionLengthIn: 98,
+      rowsRequired: 3, actualConsumedLengthIn: 298, billingLengthIn: 300,
+      tiling: { panelsPerPiece: 3, quantity: 2, overlapIn: 1 } });
+    expect(layout.tiling!.finishedPanelWidthsIn.reduce((sum, width) => sum + width, 0)).toBeCloseTo(56, 5);
+  });
+
+  test("quotes quantities beyond the preview pack limit with the original copy count", () => {
+    const layout = calculateRollMediaLayout({ ...baseRoll, printableWidthIn: 48, finishedWidthIn: 56, finishedHeightIn: 96,
+      quantity: 550, allowRotation: true, tiling: {}, productionAllowanceXIn: 0, productionAllowanceYIn: 0,
+      registrationWasteIn: 0, billingWidthIncrementIn: 48, billingLengthIncrementIn: 1 });
+    expect(layout).toMatchObject({ actualConsumedLengthIn: 550 * 112, tiling: { panelsPerPiece: 2, quantity: 550 } });
+  });
+
+  test("reports an explicit tiling prohibition after both intact orientations fail", () => {
+    expect(() => calculateRollMediaLayout({ ...baseRoll, printableWidthIn: 48, finishedWidthIn: 56, finishedHeightIn: 96,
+      quantity: 1, allowRotation: true, tiling: { allowed: false } })).toThrow("Tiling is disabled for this product.");
   });
 
   test("formula helper uses the same calculator for billable square footage", () => {
