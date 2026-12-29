@@ -411,6 +411,7 @@ export type OptionTreeV2 = {
         confidence: number;
         source: string;
         pricingFormulaId?: string | null;
+        formulaTemplateId?: string;
       };
       generatedBehaviors?: {
         optionRules: string[];
@@ -909,6 +910,7 @@ export const optionTreeV2Schema: z.ZodType<OptionTreeV2> = z.object({
           confidence: z.number().min(0).max(100),
           source: z.string(),
           pricingFormulaId: z.string().nullable().optional(),
+          formulaTemplateId: z.string().optional(),
         }).optional(),
         generatedBehaviors: z.object({
           optionRules: z.array(z.string()),

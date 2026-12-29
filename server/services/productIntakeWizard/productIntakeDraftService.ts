@@ -40,7 +40,7 @@ import { productDesignConfigRepository } from "../../storage/productDesignConfig
 import { normalizeChoicePricingAnswer, stripDefaultChoiceAnnotation } from "./productIntakeOptionHelpers";
 import { correctedStateBlockers, ProductIntakeSessionError, validateProductIntakeCorrectionReferences } from "./productIntakeSessionService";
 import { findIntakeSellingRate, intakePieceRates, intakeSqftRates } from "./productIntakeSellingRates";
-import { parseNaturalLanguageQuantityTiers } from "./quantityTierParsing";
+import { explicitQuantityBreaks, hasQuantityTierLanguage, parseNaturalLanguageQuantityTiers, quantityTierTableLines } from "./quantityTierParsing";
 import { canonicalProductMaterialProposalFromTrustedId, validateCanonicalProductMaterialSelection } from "../products/canonicalProductMaterialOperations";
 
 export type ProductIntakeDraftTemplateRow = {
@@ -101,6 +101,7 @@ type ProductIntakeFormulaAssignment = {
   expression: string;
   config: Record<string, unknown>;
   pricingFormulaId?: string | null;
+  formulaTemplateId?: string;
 };
 
 const STICKER_ADJUSTED_ROUNDED_SQFT_FORMULA: ProductIntakeFormulaAssignment = {
@@ -320,14 +321,7 @@ function extractQuantityBreaks(brief: ProductIntakeBrief, text: string): number[
     option.sampleValues.forEach(pushNumber);
   }
 
-  const quantityPhrases = text.match(/(?:qty|quantity|quantities|breaks?|tiers?|price\s*breaks?)\s*[:=-]?\s*((?:\d+[\s,;:/-]*(?:and\s*)?){2,})/gi) ?? [];
-  for (const phrase of quantityPhrases) {
-    const numbers = phrase.match(/\b\d+\b/g) ?? [];
-    numbers.forEach(pushNumber);
-  }
-  for (const match of Array.from(text.matchAll(/\b(\d{1,6})\s*(?:-\s*\d{1,6}|\+)\b/g))) {
-    pushNumber(match[1]);
-  }
+  explicitQuantityBreaks(text).forEach(pushNumber);
 
   return Array.from(values).sort((a, b) => a - b).slice(0, 30);
 }
@@ -479,8 +473,7 @@ function detectMatrixPricing(brief: ProductIntakeBrief, text: string): Pick<Inta
   const addSignal = (value: string) => {
     if (value && !pricingSignals.includes(value)) pricingSignals.push(value);
   };
-  const hasQuantity = /\b(qty|quantity|quantities|breaks?|tiers?|price\s*breaks?)\b/.test(lower) ||
-    /quantity|tier|matrix/i.test(`${brief.quantityBehavior.behavior} ${brief.quantityBehavior.notes ?? ""}`);
+  const hasQuantity = hasQuantityTierLanguage(text) || /tier/i.test(brief.quantityBehavior.behavior);
   const hasMatrixLanguage = /\b(matrix|rate\s*table|price\s*grid|pricing\s*grid|price\s*table|multiple\s+price\s+tables?|breakpoint\s+pricing|size\s*x\s*quantity|quantity\s*x\s*size|stock\s*x|coating\s*x)\b/i.test(text) ||
     /matrix|tier/i.test(`${brief.pricingAnalysis.behavior} ${brief.pricingAnalysis.notes ?? ""}`);
   const optionText = optionTextForMatrix(brief);
@@ -855,7 +848,7 @@ function normalizeMatrixText(value: string): string {
 }
 
 function parseQuantityTierDefinitions(text: string, readiness: ProductIntakeMatrixReadiness): MatrixTierCandidate[] {
-  const normalized = normalizeMatrixText(text);
+  const normalized = quantityTierTableLines(normalizeMatrixText(text));
   const tiers: MatrixTierCandidate[] = [];
   const seen = new Set<string>();
   const pushTier = (label: string, minQty: number, maxQty: number | null) => {
@@ -875,12 +868,7 @@ function parseQuantityTierDefinitions(text: string, readiness: ProductIntakeMatr
   }
   if (tiers.length > 0) return tiers.slice(0, 20);
 
-  const quantityLine = normalized.split("\n")
-    .map((line) => line.trim())
-    .find((line) => /^(?:quantity|quantities|qty|quantity tiers?|tiers?|price breaks?)\b/i.test(line));
-  const detectedBreaks = quantityLine
-    ? Array.from(quantityLine.matchAll(/\b\d{1,6}\b/g)).map((match) => Number(match[0]))
-    : readiness.detectedQuantityBreaks;
+  const detectedBreaks = readiness.detectedQuantityBreaks;
   for (const value of detectedBreaks) {
     pushTier(String(value), value, null);
   }
@@ -1440,6 +1428,9 @@ function applyFormulaProductBehaviors(tree: OptionTreeV2, sourceText: string, fo
     ...(tree.meta ?? {}),
     pricingProfileKey: formulaAssignment.pricingProfileKey,
     pricingFormula: formulaAssignment.expression,
+    ...(formulaAssignment.formulaTemplateId && {
+      formulaVariables: formulaAssignment.config.formulaVariables as Record<string, number | boolean>,
+    }),
     // Linked formulas retain the library's variables and output meaning via
     // the canonical product/preview formula resolver.
     ...(formulaAssignment.pricingFormulaId ? {} : { formulaOutputMeaning: "final_price", outputMeaning: "final_price" }),
@@ -1460,6 +1451,7 @@ function applyFormulaProductBehaviors(tree: OptionTreeV2, sourceText: string, fo
         confidence: 92,
         source: "product_intake",
         pricingFormulaId: formulaAssignment.pricingFormulaId ?? null,
+        ...(formulaAssignment.formulaTemplateId && { formulaTemplateId: formulaAssignment.formulaTemplateId }),
       },
       generatedBehaviors: {
         optionRules: applyDependency ? ["rule_contour_cutting_weed_and_tape"] : [],
@@ -1864,7 +1856,7 @@ export function buildProductIntakeDraftTree(args: {
   }
   // A quantity-only product is priced by line-item quantity and its selected
   // tier. Never carry a category-derived square-foot formula into that tree.
-  const formulaAssignment = quantityOnly
+  const formulaAssignment = quantityOnly && !args.formulaAssignment?.formulaTemplateId
     ? null
     : args.formulaAssignment ?? formulaAssignmentForBrief(args.brief, sourceText, args.answers);
   let tree: OptionTreeV2 = {
@@ -2051,7 +2043,8 @@ export function buildProductIntakeDraftTree(args: {
     answers: args.answers,
     readiness: pricingReadiness.matrixReadiness,
   });
-  const generatedMatrix = formulaAssignment ? null : buildGeneratedMatrixDraft({
+  const correctedPricingModel = args.brief.corrections?.pricingModel;
+  const generatedMatrix = formulaAssignment || (correctedPricingModel && !["quantity_tiers", "matrix_or_tiered"].includes(correctedPricingModel)) ? null : buildGeneratedMatrixDraft({
       tree,
       sessionId: args.sessionId,
       sourceText: matrixSourceText,
@@ -2153,10 +2146,12 @@ export function buildProductIntakeProductValues(args: {
   const proofRequired = args.brief.requiresProofApproval ?? /\b(?:proof\s+(?:required|needed|mandatory)|requires?\s+proof)\b/i.test(sourceText);
   // The tree and product record must agree: quantity-only pricing uses the
   // canonical PBV2 quantity profile and cannot retain an area formula.
-  const formulaAssignment = quantityOnly ? null : args.formulaAssignment;
+  const formulaAssignment = quantityOnly && !args.formulaAssignment?.formulaTemplateId ? null : args.formulaAssignment;
   const formulaConfig = formulaAssignment?.config ?? {};
+  const templateRotation = args.brief.corrections?.formulaTemplate?.variables.allow_rotation;
   const pricingProfileConfig = Object.keys({ ...formulaConfig, ...sheetOrRollConfig }).length > 0 || allowRotation !== null
-    ? { ...formulaConfig, ...sheetOrRollConfig, ...(allowRotation === null ? {} : { allowRotation }) }
+    ? { ...sheetOrRollConfig, ...(allowRotation === null ? {} : { allowRotation }), ...formulaConfig,
+      ...(templateRotation === undefined ? {} : { allowRotation: Boolean(templateRotation) }) }
     : null;
 
   return {
@@ -2166,14 +2161,15 @@ export function buildProductIntakeProductValues(args: {
     description: args.brief.corrections?.description ?? (summaryEvidence || `Inactive product draft generated from Product Intake for ${productName}.`),
     productTypeId: args.productTypeId,
     category: args.brief.productIdentity.category.value,
-    pricingMode: pricingModeForBrief(args.brief),
+    pricingMode: formulaAssignment?.pricingProfileKey === "fee" ? "flat" :
+      formulaAssignment?.formulaTemplateId && quantityOnly ? "quantity" : pricingModeForBrief(args.brief),
     pricingEngine: formulaAssignment
       ? (formulaAssignment.pricingFormulaId ? "formulaLibrary" as const : "pricingFormula" as const)
       : "pricingProfile" as const,
     pricingFormulaId: formulaAssignment?.pricingFormulaId ?? null,
     pricingFormula: formulaAssignment?.expression ?? null,
-    pricingProfileKey: quantityOnly ? "qty_only" : formulaAssignment?.pricingProfileKey ?? "default",
-    pricingProfileConfig: serviceFee ? null : pricingProfileConfig,
+    pricingProfileKey: formulaAssignment?.pricingProfileKey ?? (quantityOnly ? "qty_only" : "default"),
+    pricingProfileConfig: serviceFee && !formulaAssignment?.formulaTemplateId ? null : pricingProfileConfig,
     primaryMaterialId: serviceFee ? null : confirmedMaterialId(args.brief, args.answers),
     measurementMode: quantityOnly ? "quantity_only" as const : "dimensions_required" as const,
     workflowIntent: serviceFee ? "service_fee" as const : args.brief.workflowIntent ?? "standard_production" as const,
@@ -2214,7 +2210,7 @@ export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, u
         }
 
         const brief = productIntakeBriefSchema.parse(sessionRow.aiBriefJson);
-        await validateProductIntakeCorrectionReferences(tx, organizationId, brief);
+        const formulaTemplate = await validateProductIntakeCorrectionReferences(tx, organizationId, brief);
         const correctedStateErrors = correctedStateBlockers(brief, sessionRow.confidenceJson?.correctedStateContract);
         if (correctedStateErrors.length > 0) {
           throw new ProductIntakeSessionError(
@@ -2268,7 +2264,17 @@ export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, u
         let formulaAssignment = isQuantityOnlyIntake(brief, formulaSourceText)
           ? null
           : formulaAssignmentForBrief(brief, formulaSourceText, answerRows);
-        if (formulaAssignment || brief.corrections?.pricingFormulaId) {
+        if (formulaTemplate && brief.corrections?.formulaTemplate) {
+          const { variables } = brief.corrections.formulaTemplate;
+          formulaAssignment = {
+            code: formulaTemplate.id, name: formulaTemplate.name, expression: formulaTemplate.formula,
+            pricingProfileKey: isQuantityOnlyIntake(brief, formulaSourceText)
+              ? (variables.hourly_rate !== undefined ? "hourly" : variables.flatFee !== undefined ? "fee" : "qty_only")
+              : "default",
+            config: { formulaVariables: variables, formulaOutputMeaning: "final_price" },
+            formulaTemplateId: formulaTemplate.id,
+          };
+        } else if (formulaAssignment || brief.corrections?.pricingFormulaId) {
           const requestedFormulaAssignment = formulaAssignment;
           const formulaRows = await tx
             .select({
@@ -2334,6 +2340,27 @@ export async function prepareIntakeDraft(tx: any, { organizationId, sessionId, u
           formulaAssignment,
           now,
         });
+        if (formulaTemplate) {
+          const { evaluatePricingPreviewFromTree } = await import("../pricing/PricingService");
+          // Exercise the formula with valid sample choices. Keep the actual draft's defaults untouched.
+          const pbv2ExplicitSelections = Object.fromEntries(Object.values(treeJson.nodes).flatMap(({ input, choices }) => {
+            if (!input?.required || input.defaultValue != null || !choices?.length) return [];
+            return [[input.selectionKey, input.type === "multiselect" ? [choices[0].value] : choices[0].value]];
+          }));
+          try {
+            const result = evaluatePricingPreviewFromTree({
+              treeJson, widthIn: 1, heightIn: 1, quantity: 1, measurementMode: productValues.measurementMode,
+              pbv2ExplicitSelections,
+              formulaSourceMode: "pricingFormula", pricingFormulaOverride: formulaTemplate.formula,
+              pricingProfileKey: productValues.pricingProfileKey, pricingProfileConfig: productValues.pricingProfileConfig, debug: true,
+            });
+            const failure = result.debug?.errors?.[0];
+            if (failure) throw new Error(failure.message);
+            if (!(Number(result.debug?.resultValue) > 0)) throw new Error("Set a positive selling rate for the template.");
+          } catch (error) {
+            throw new ProductIntakeSessionError(422, error instanceof Error ? error.message : "The native calculator rejected the template.", "INTAKE_FORMULA_TEMPLATE_INVALID");
+          }
+        }
         const draftQuality = treeJson.meta?.productIntake?.draftQuality;
         if (!draftQuality) {
           throw new ProductIntakeSessionError(500, "Generated PBV2 draft tree is missing draft quality metadata.", "PBV2_DRAFT_INVALID");

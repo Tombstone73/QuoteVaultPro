@@ -9,6 +9,7 @@ import {
   productTypes,
   pbv2OptionGroupTemplates,
   pricingFormulas,
+  formulaTemplates,
   type ProductIntakeAnswerRow,
   type ProductIntakeQuestionRow,
   type ProductIntakeSessionRow,
@@ -38,6 +39,7 @@ import type { CatalogMigrationLabAnalyzerResult } from "@shared/catalogMigration
 import { db as defaultDb } from "../../db";
 import { choicePricingExample, normalizeChoicePricingAnswer, stripDefaultChoiceAnnotation } from "./productIntakeOptionHelpers";
 import { findIntakeSellingRate, intakePieceRates, intakeSqftRates } from "./productIntakeSellingRates";
+import { FORMULA_VARIABLE_PROTECTED_KEYS } from "@shared/pbv2/formulaScope";
 
 type NewQuestion = Omit<ProductIntakeQuestion, "id" | "organizationId" | "sessionId" | "createdAt">;
 
@@ -774,6 +776,10 @@ export function projectProductIntakeAnswerUpdate(
     ...patch,
     ...(groups.size ? { optionGroups: Array.from(groups.values()) } : {}),
   };
+  if (patch.formulaTemplate) {
+    corrections.pricingModel = "formula";
+    if (patch.pricingFormulaId === undefined) corrections.pricingFormulaId = null;
+  }
   const brief = applyProductIntakeCorrections(canonical, corrections);
   for (const { question } of resolved) {
     const key = question.questionKey;
@@ -795,6 +801,21 @@ export async function validateProductIntakeCorrectionReferences(database: Pick<t
   const reject = (field: string, message: string) => {
     throw new ProductIntakeSessionError(422, `${field}: ${message}`, "INVALID_CORRECTION");
   };
+  const selection = values.formulaTemplate;
+  let activeTemplate: { id: string; name: string; formula: string } | undefined;
+  if (selection) {
+    if (values.pricingFormulaId || values.pricingModel !== "formula") reject("formulaTemplate", "Choose the template as the only formula source.");
+    if (Object.keys(selection.variables).some(key => (key !== "allow_rotation" && FORMULA_VARIABLE_PROTECTED_KEYS.has(key)) || Object.hasOwn(Object.prototype, key))) {
+      reject("formulaTemplate.variables", "Use the product pricing fields for base rates and leave calculator-owned variables unchanged.");
+    }
+    const rotation = selection.variables.allow_rotation;
+    if (rotation !== undefined && typeof rotation !== "boolean" && rotation !== 0 && rotation !== 1) {
+      reject("formulaTemplate.variables.allow_rotation", "Use true or false for rotation.");
+    }
+    [activeTemplate] = await database.select({ id: formulaTemplates.id, name: formulaTemplates.name, formula: formulaTemplates.formula })
+      .from(formulaTemplates).where(and(eq(formulaTemplates.organizationId, organizationId), eq(formulaTemplates.id, selection.id), eq(formulaTemplates.isActive, true))).limit(1);
+    if (!activeTemplate?.formula.trim()) reject("formulaTemplate.id", "Select an active formula template in your organization.");
+  }
   if (values.primaryMaterialId) {
     const [material] = await database.select({ id: materials.id }).from(materials).where(and(
       eq(materials.organizationId, organizationId), eq(materials.id, values.primaryMaterialId), eq(materials.isActive, true),
@@ -854,6 +875,7 @@ export async function validateProductIntakeCorrectionReferences(database: Pick<t
     ));
     if (found.length !== templateIds.size) reject("optionGroups.reuseTemplateId", "Select active templates available to your organization.");
   }
+  return activeTemplate;
 }
 
 function validateAnswerValue(question: ProductIntakeQuestion, value: unknown) {
@@ -1145,6 +1167,7 @@ export function computeProductIntakeReadiness(args: {
     if (key === "confirm-size-behavior" && confirmed?.sizeBehavior) return true;
     if (key === "confirm-quantity-behavior" && confirmed?.quantityBehavior) return true;
     if (key === "choose-pricing-model" && confirmed?.pricingModel) return true;
+    if (confirmed?.formulaTemplate && (key === "choose-pricing-formula" || key.startsWith("confirm-matrix-") || key.startsWith("matrix-price-") || key === "confirm-quantity-tiers")) return true;
     if (key === "select-material") return confirmed?.primaryMaterialId !== undefined ||
       brief.materialAnalysis.likelyMaterialMatches.some((match) => match.materialId && match.materialId === answerByKey.get(key)?.answer);
     if (key.endsWith("-default-choice")) {

@@ -1591,6 +1591,9 @@ export default function CatalogMigrationLab() {
   const [answerDrafts, setAnswerDrafts] = useState<Record<string, unknown>>({});
   const [intakeName, setIntakeName] = useState("");
   const [intakeCategory, setIntakeCategory] = useState("");
+  const [intakeFormula, setIntakeFormula] = useState({
+    id: "", variables: "{}", perSqftCents: "", perPieceCents: "", minimumChargeCents: "",
+  });
   const [intakeRunState, setIntakeRunState] = useState<ProductIntakeRunState>(() => initialProductIntakeRunState());
   const [intakeRunNow, setIntakeRunNow] = useState(() => Date.now());
   const intakeAbortControllerRef = useRef<AbortController | null>(null);
@@ -1684,11 +1687,79 @@ export default function CatalogMigrationLab() {
       return json.data.diagnostics as ProductIntakeAiDiagnostic[];
     },
   });
+  const formulaTemplatesQuery = useQuery({
+    queryKey: ["/api/formula-templates"],
+    enabled: Boolean(intakeSessionDetail && !["abandoned", "draft_created"].includes(intakeSessionDetail.session.status)),
+    retry: false,
+    queryFn: async () => {
+      const response = await apiRequest("GET", "/api/formula-templates");
+      return await response.json() as Array<{ id: string; name: string; description: string | null; formula: string }>;
+    },
+  });
+
+  const savedPricing = intakeSessionDetail?.brief.corrections;
+  const savedTemplate = savedPricing?.formulaTemplate;
+  const formulaChanged = intakeFormula.id !== (savedTemplate?.id ?? "") || Boolean(intakeFormula.id && (
+    intakeFormula.variables !== JSON.stringify(savedTemplate?.variables ?? {}, null, 2) ||
+    intakeFormula.perSqftCents !== String(savedPricing?.perSqftCents ?? "") ||
+    intakeFormula.perPieceCents !== String(savedPricing?.perPieceCents ?? "") ||
+    intakeFormula.minimumChargeCents !== String(savedPricing?.minimumChargeCents ?? "")
+  ));
+  const availableTemplates = formulaTemplatesQuery.data ?? [];
+  const activeIntakeTemplate = availableTemplates.find(template => template.id === intakeFormula.id);
+  const intakeTemplateFields = intakeSessionDetail && !["abandoned", "draft_created"].includes(intakeSessionDetail.session.status)
+    && (availableTemplates.length > 0 || savedTemplate) ? (
+      <Card>
+        <CardHeader><CardTitle className="text-base">Pricing formula template</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          <label className="block space-y-1">
+            <span>Formula template</span>
+            <select className="w-full rounded border bg-background p-2" value={intakeFormula.id}
+              onChange={event => setIntakeFormula(current => ({ ...current, id: event.target.value }))}>
+              <option value="">Use intake pricing</option>
+              {savedTemplate && !availableTemplates.some(template => template.id === savedTemplate.id) && (
+                <option value={savedTemplate.id}>Saved template unavailable</option>
+              )}
+              {availableTemplates.map(template => <option key={template.id} value={template.id}>{template.name}</option>)}
+            </select>
+          </label>
+          {intakeFormula.id && <>
+            {activeIntakeTemplate && <>
+              <p className="text-sm text-muted-foreground">{activeIntakeTemplate.description}</p>
+              <code className="block break-all text-sm">{activeIntakeTemplate.formula}</code>
+            </>}
+            <label className="block space-y-1">
+              <span>Product formula variables (JSON)</span>
+              <Textarea value={intakeFormula.variables}
+                onChange={event => setIntakeFormula(current => ({ ...current, variables: event.target.value }))} />
+            </label>
+            <div className="grid gap-3 sm:grid-cols-3">
+              {(["perSqftCents", "perPieceCents", "minimumChargeCents"] as const).map((key, index) => (
+                <label key={key} className="block space-y-1">
+                  <span>{["Rate per square foot (¢)", "Rate per piece (¢)", "Minimum charge (¢)"][index]}</span>
+                  <Input type="number" min={0} step={1} value={intakeFormula[key]}
+                    onChange={event => setIntakeFormula(current => ({ ...current, [key]: event.target.value }))} />
+                </label>
+              ))}
+            </div>
+          </>}
+          {formulaChanged && <p role="status" className="text-sm">Save answers to apply these pricing changes before creating the draft.</p>}
+        </CardContent>
+      </Card>
+    ) : null;
 
   useEffect(() => {
     setAnswerDrafts(answerDraftsFromDetail(intakeSessionDetail));
     setIntakeName(intakeSessionDetail?.brief.productIdentity.likelyProductName.value ?? "");
     setIntakeCategory(intakeSessionDetail?.brief.productIdentity.category.value ?? "");
+    const corrections = intakeSessionDetail?.brief.corrections;
+    setIntakeFormula({
+      id: corrections?.formulaTemplate?.id ?? "",
+      variables: JSON.stringify(corrections?.formulaTemplate?.variables ?? {}, null, 2),
+      perSqftCents: String(corrections?.perSqftCents ?? ""),
+      perPieceCents: String(corrections?.perPieceCents ?? ""),
+      minimumChargeCents: String(corrections?.minimumChargeCents ?? ""),
+    });
   }, [intakeSessionDetail]);
 
   useEffect(() => {
@@ -1872,9 +1943,23 @@ export default function CatalogMigrationLab() {
     mutationFn: async () => {
       if (!intakeSessionDetail) throw new Error("No intake session is selected.");
       const identity = intakeSessionDetail.brief.productIdentity;
+      let variables: unknown;
+      if (formulaChanged && intakeFormula.id) {
+        try { variables = JSON.parse(intakeFormula.variables); }
+        catch { throw new Error("Formula variables must be a JSON object of numbers or booleans."); }
+      }
+      const rate = (key: "perSqftCents" | "perPieceCents" | "minimumChargeCents") => {
+        const value = intakeFormula[key].trim();
+        if (value === String(savedPricing?.[key] ?? "")) return {};
+        return { [key]: value === "" ? null : Number(value) };
+      };
       const corrections = {
         ...(intakeName.trim() && intakeName.trim() !== identity.likelyProductName.value ? { name: intakeName.trim() } : {}),
         ...(intakeCategory.trim() && intakeCategory.trim() !== identity.category.value ? { category: intakeCategory.trim() } : {}),
+        ...(formulaChanged && (intakeFormula.id ? {
+          formulaTemplate: { id: intakeFormula.id, variables },
+          ...rate("perSqftCents"), ...rate("perPieceCents"), ...rate("minimumChargeCents"),
+        } : { formulaTemplate: null })),
       };
       const response = await apiRequest("PATCH", `/api/admin/product-intake-wizard/sessions/${intakeSessionDetail.session.id}/answers`, {
         answers: buildProductIntakeAnswerPatchPayload(
@@ -2298,11 +2383,12 @@ export default function CatalogMigrationLab() {
           {intakeSessionDetail && (
             <>
               <ProductIntakeSessionSummary session={intakeSessionDetail.session} readiness={intakeSessionDetail.readiness} diagnosticsCount={diagnosticsQuery.data?.length ?? 0} />
+              {intakeTemplateFields}
               <ProductIntakeQuestionsWizard
                 session={intakeSessionDetail.session}
                 questions={editableIntakeQuestions(intakeSessionDetail)}
                 answers={intakeSessionDetail.answers}
-                readiness={intakeSessionDetail.readiness}
+                readiness={formulaChanged ? { ...intakeSessionDetail.readiness, canCreateDraft: false } : intakeSessionDetail.readiness}
                 answerDrafts={answerDrafts}
                 identity={{ name: intakeName, category: intakeCategory, onNameChange: setIntakeName, onCategoryChange: setIntakeCategory }}
                 onAnswerChange={(questionKey, value) => setAnswerDrafts((current) => ({ ...current, [questionKey]: value }))}
@@ -2586,11 +2672,12 @@ export default function CatalogMigrationLab() {
                 {intakeSessionDetail && (
                   <>
                     <ProductIntakeSessionSummary session={intakeSessionDetail.session} readiness={intakeSessionDetail.readiness} diagnosticsCount={diagnosticsQuery.data?.length ?? 0} />
+                    {intakeTemplateFields}
                     <ProductIntakeQuestionsWizard
                       session={intakeSessionDetail.session}
                       questions={editableIntakeQuestions(intakeSessionDetail)}
                       answers={intakeSessionDetail.answers}
-                      readiness={intakeSessionDetail.readiness}
+                      readiness={formulaChanged ? { ...intakeSessionDetail.readiness, canCreateDraft: false } : intakeSessionDetail.readiness}
                       answerDrafts={answerDrafts}
                       identity={{ name: intakeName, category: intakeCategory, onNameChange: setIntakeName, onCategoryChange: setIntakeCategory }}
                       onAnswerChange={(questionKey, value) => setAnswerDrafts((current) => ({ ...current, [questionKey]: value }))}

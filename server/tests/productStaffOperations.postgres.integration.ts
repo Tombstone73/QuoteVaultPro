@@ -10,7 +10,7 @@ import express from 'express';
 import { eq,sql } from 'drizzle-orm';
 import { expect, jest, test } from '@jest/globals';
 import request from 'supertest';
-import { organizations, organizationAiSettings, orderLineItems, orders, pbv2OptionGroupTemplates, pbv2TreeVersions, pricingFormulas, productIntakeQuestions, productIntakeSessions, products, productTypes, productVariants, mediaAssets, materials, customers, quoteLineItems, quotes, users, userOrganizations } from '@shared/schema';
+import { organizations, organizationAiSettings, orderLineItems, orders, pbv2OptionGroupTemplates, pbv2TreeVersions, pricingFormulas, formulaTemplates, productIntakeQuestions, productIntakeSessions, products, productTypes, productVariants, mediaAssets, materials, customers, quoteLineItems, quotes, users, userOrganizations } from '@shared/schema';
 import { presentNativeReview } from '@shared/nativeReviewPresentation';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
@@ -639,26 +639,31 @@ test('editing a specific unpublished draft never publishes; a stale pricing chan
   expect((await db.select().from(products).where(eq(products.id,product.id)))[0].pbv2ActiveTreeVersionId).toBeNull();
 });
 
-test('fresh chat prepares intake corrections and creates the verified draft after a separate user turn and GO', async () => {
+test.each(['linked formula', 'formula template'])('SM100 intake with a %s creates and prices a draft after separate GO reviews', async (sourceKind) => {
   let sessionId: string;
   let materialId: string;
   let productTypeId: string;
   let pricingFormulaId: string;
+  let formulaTemplateId: string | undefined;
   let templateIds: string[];
   const answerRequest = 'Save these corrections to the product intake.';
   const draftRequest = 'Create the editable product draft from this intake.';
   const call = (operation:string,args:Record<string,unknown>) => ({toolName:'application.dispatch',arguments:{operation,arguments:args}});
   const billedArea = 'billed_linear_feet * printable_width / 12';
-  const name = 'Brushed Metallic Polyester Film';
+  const name = 'SM100 Brushed Metallic Polyester Film';
+  const usingTemplate = sourceKind === 'formula template';
+  const variables = { physical_roll_width:50, printable_width:48, billing_width_increment:48, billing_length_increment:12,
+    piece_allowance_x:0.25, piece_allowance_y:0.25, registration_waste:0, allow_rotation:true, linear_foot_rate:20 };
   const answer = () => call('product_intake.answer',{sessionId,form:{
     answers:[{questionKey:'confirm-category',answer:'Roll'}],
     corrections:{name,description:'Synthetic printed polyester film',primaryMaterialId:materialId,productTypeId,
-      sizeBehavior:'custom_size',quantityBehavior:'per_piece',pricingModel:'formula',pricingFormulaId,perSqftCents:500,
+      sizeBehavior:'custom_size',quantityBehavior:'per_piece',pricingModel:'formula',
+      ...(usingTemplate ? {formulaTemplate:{id:formulaTemplateId,variables}} : {pricingFormulaId}),perSqftCents:500,
       requiresProductionJob:true,requiresProofApproval:true,requiresDesign:false,
       optionGroups:[
         {label:'Print Layer',normalizedGroup:'print_layer',required:true,selectionMode:'single',choices:[
-          {label:'Single Layer',value:'single',pricing:{mode:'set_per_sqft',amount:5}},
-          {label:'Double Layer',value:'double',pricing:{mode:'set_per_sqft',amount:6.25}},
+          {label:'Single Layer',value:'single',pricing:usingTemplate ? {mode:'none'} : {mode:'set_per_sqft',amount:5}},
+          {label:'Double Layer',value:'double',...(usingTemplate ? {pricingImpact:[{mode:'addFormula',formula:'billed_linear_feet * 5'}]} : {pricing:{mode:'set_per_sqft',amount:6.25}})},
         ]},
         {label:'Finishing',normalizedGroup:'finishing',required:true,defaultChoice:'none',selectionMode:'single',choices:[
           {label:'None',value:'none',pricing:{mode:'none'}},
@@ -685,6 +690,11 @@ test('fresh chat prepares intake corrections and creates the verified draft afte
     expression:billedArea,config:{formulaOutputMeaning:'billable',variables:{printable_width:48,billing_width_increment:48,
       billing_length_increment:12,piece_allowance_x:0.25,piece_allowance_y:0.25,allow_rotation:1}}}).returning();
   pricingFormulaId = formula.id;
+  if (usingTemplate) {
+    const [template] = await db.insert(formulaTemplates).values({organizationId,name:'Roll media – billed linear feet',
+      formula:'billed_linear_feet * linear_foot_rate',category:'Roll'}).returning();
+    formulaTemplateId = template.id;
+  }
   const templates = await db.insert(pbv2OptionGroupTemplates).values([
     {label:'Contour Cutting',key:'contour_cutting',amount:200},{label:'Weed and Tape',key:'weed_and_tape',amount:300},
   ].map(({label,key,amount})=>({organizationId,category:'finishing',name:label,slug:key,templateTree:{
@@ -695,7 +705,7 @@ test('fresh chat prepares intake corrections and creates the verified draft afte
   }}))).returning();
   templateIds = templates.map(({id})=>id);
   const fact = (value:string) => ({value,confidence:95,evidence:[]});
-  const source = 'A long description instead of a product name. Estimating cost $366 per roll. Ink cost $0.25 per square foot per layer. Selling price $5.00 per square foot.';
+  const source = 'A long description instead of a product name. Estimating cost $366 per roll. Ink cost $0.25 per square foot per layer. Selling price $5.00 per square foot. Width 12-48 inches. SKU Natura_SM100-250. Do not use quantity tiers.';
   const [session] = await db.insert(productIntakeSessions).values({organizationId,sourceType:'text_description',status:'needs_answers',sourceText:source,createdByUserId:userId,updatedByUserId:userId,aiBriefJson:{
     workflowState:'REVIEW_READY', source:'live_ai', fallbackReason:null, overallConfidence:95,
     productIdentity:{likelyProductName:fact('A long description instead of a product name'),category:{value:null,confidence:0,evidence:[]},productType:fact('Unknown')},
@@ -719,6 +729,12 @@ test('fresh chat prepares intake corrections and creates the verified draft afte
     return (target = app) => request(target).post(`/api/assistant/plans/${prepared.plan.id}/confirmations`)
       .send({expectedPlanVersion:prepared.plan.planVersion,confirmationToken:prepared.confirmationToken,context});
   };
+  if (usingTemplate) {
+    const input = (answer().arguments.arguments as { sessionId: string; form: { corrections: { formulaTemplate?: { id: string; variables: typeof variables } } } });
+    await expect(registry.preview('product_intake.answer',actor,{...input,form:{corrections:{...input.form.corrections,
+      formulaTemplate:{id:randomUUID(),variables}}}})).rejects.toThrow('Select an active formula template');
+    await expect(registry.preview('product_intake.answer',actor,input)).resolves.toMatchObject({preview:{summary:'Update product intake configuration'}});
+  }
   const first = await send(answerRequest);
   const confirmAnswers = await reviewTurn(first.turnId);
   expect(await createDbProductIntakeSessionStore().getSessionDetail(organizationId,sessionId))
@@ -737,6 +753,7 @@ test('fresh chat prepares intake corrections and creates the verified draft afte
   expect(regenerated).toMatchObject({readiness:{canCreateDraft:true},brief:{productIdentity:{category:{value:'Roll'},likelyProductName:{value:name}}}});
   const [preservedSource] = await db.select({sourceText:productIntakeSessions.sourceText}).from(productIntakeSessions).where(eq(productIntakeSessions.id,sessionId));
   expect(preservedSource.sourceText).toBe(source);
+  if (usingTemplate) await registry.preview('product_intake.create_draft',actor,args);
   const next = await send(draftRequest);
   const confirmDraft = await reviewTurn(next.turnId);
   expect(await db.select().from(products).where(eq(products.organizationId,organizationId))).toHaveLength(0);
@@ -749,12 +766,18 @@ test('fresh chat prepares intake corrections and creates the verified draft afte
   expect(decide).toHaveBeenCalledTimes(callsBeforeDraft);
   const rows = await db.select().from(products).where(eq(products.organizationId,organizationId));
   expect(rows).toHaveLength(1);
-  expect(rows[0]).toMatchObject({name,category:'Roll',productTypeId,primaryMaterialId:materialId,pricingFormulaId,
+  expect(rows[0]).toMatchObject({name,category:'Roll',productTypeId,primaryMaterialId:materialId,pricingFormulaId:usingTemplate ? null : pricingFormulaId,
     requiresProductionJob:true,requiresProofApproval:true,isActive:false,pbv2ActiveTreeVersionId:null});
   expect(await registry.read('products.design_config',actor,{productId:rows[0].id})).toMatchObject({requiresDesign:false});
   const versions = await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,rows[0].id));
   expect(versions).toHaveLength(1);
   expect(versions[0].status).toBe('DRAFT');
+  if (usingTemplate) {
+    expect(rows[0]).toMatchObject({pricingEngine:'pricingFormula',pricingFormula:'billed_linear_feet * linear_foot_rate',
+      pricingProfileConfig:{formulaVariables:variables,allowRotation:true}});
+    expect(versions[0].treeJson.meta).toMatchObject({productIntake:{formulaAssignment:{formulaTemplateId}}});
+    expect(versions[0].treeJson.meta?.pricingV2?.qtyTiers ?? []).toHaveLength(0);
+  }
   expect(JSON.stringify(versions[0].treeJson.nodes)).toContain('Mount to Substance 2755');
   const options = Object.values(versions[0].treeJson.nodes) as Array<{label?:string;input?:{type:string;selectionKey:string}}>;
   const optionKey = (label:string) => options.find((option)=>option.label===label && option.input?.selectionKey)!.input!.selectionKey;
