@@ -517,6 +517,155 @@ test('combined product form previews effective service defaults and rejects unkn
   expect(await load()).toEqual([expect.objectContaining({shopName:'Service desk',measurementMode:'quantity_only',requiresProductionJob:false,requiresProofApproval:false,storefrontVisible:false})]);
 });
 
+const selectOption = (key:string, choices:Array<{value:string;label:string;pricingImpact?:unknown[]}>) => ({
+  id:key, key, label:key, kind:'question', type:'INPUT', status:'ENABLED', displayOrder:0,
+  ui:{groupKey:'options',sortOrder:0},
+  input:{type:'select',valueType:'ENUM',selectionKey:key,defaultValue:choices[0].value},choices,
+});
+const singleOptionTree = (option:ReturnType<typeof selectOption>, perSqftCents:number) => ({
+  schemaVersion:2,status:'DRAFT',rootNodeIds:[option.id],
+  nodes:{ options:{id:'options',key:'options',label:'Options',type:'GROUP',kind:'group',status:'ENABLED',displayOrder:0,ui:{sortOrder:0}},
+    [option.id]:option },
+  edges:[{id:'options_'+option.id,fromNodeId:'options',toNodeId:option.id,status:'DISABLED',priority:0,
+    condition:{op:'EXISTS',value:{op:'literal',value:true}}}],
+  meta:{pricingV2:{base:{perSqftCents}}},
+});
+const originalQuantityTree = {
+  schemaVersion:2,status:'DRAFT',rootNodeIds:['quantity'],edges:[],
+  nodes:{quantity:{id:'quantity',key:'quantity',label:'Quantity pricing',kind:'computed',type:'COMPUTE',status:'ENABLED',
+    compute:{outputs:{value:{type:'NUMBER'}},expression:{op:'literal',value:0}}}},
+  meta:{pricingV2:{base:{perPieceCents:250}},formulaOutputMeaning:'final_price'},
+};
+
+test.each(['SM100 reusable roll pricing','substantial changes to a catalog configuration','original formula without a template'])(
+  'ordinary configured Product creation uses one GO for %s',async scenario=>{
+    const operations:string[]=[];
+    let creation:Record<string,unknown>;
+    let sourceId:string|undefined;
+    let sourceTreeId:string|undefined;
+    let expected:number[];
+    const call=(operation:string,input:Record<string,unknown>)=>({toolName:'application.dispatch',arguments:{operation,arguments:input}});
+    const decide:AssistantOperatorDecisionProvider['decide']=async input=>{
+      if (sourceId && input.step===1) {
+        operations.push('products.live_configuration');
+        return {kind:'call_tools',calls:[call('products.live_configuration',{productId:sourceId,view:'tree'})]};
+      }
+      if (sourceId && input.step===2) {
+        expect(input.observations.at(-1)?.result?.data).toMatchObject({active:{id:sourceTreeId}});
+      }
+      if (input.step===(sourceId?2:1)) {
+        operations.push('products.preview_create');
+        return {kind:'call_tools',calls:[call('products.preview_create',creation)]};
+      }
+      expect(input.observations.at(-1)?.result?.data).toMatchObject({
+        pricingChecks:expected.map(totalCents=>({totalCents,matches:true})),
+      });
+      operations.push('products.create');
+      return {kind:'call_tools',calls:[call('products.create',creation)]};
+    };
+    const {organizationId,userId,app,actor,registry,assistant}=await staffFixture({decide});
+    const form={name:scenario,description:'Synthetic configured Product'};
+    if(scenario==='SM100 reusable roll pricing'){
+      const [template]=await db.insert(formulaTemplates).values({organizationId,name:'Roll media',formula:'billed_linear_feet * linear_foot_rate'}).returning();
+      const tree=singleOptionTree(selectOption('layers',[{value:'single',label:'Single'},{value:'double',label:'Double'}]),500);
+      const vars={physical_roll_width:50,printable_width:48,billing_width_increment:48,billing_length_increment:1,
+        piece_allowance_x:0,piece_allowance_y:0,registration_waste:0,allow_rotation:true,linear_foot_rate:20};
+      const pricingMatrix={dimensions:['layers'],rows:[{id:'one',when:{layers:'single'},variables:{linear_foot_rate:20}},
+        {id:'two',when:{layers:'double'},variables:{linear_foot_rate:25}}]};
+      expected=[2000,2500,2167,2708,3000,3750,4000,5000,10000,12500];
+      const prices=[[4,4],[48,13],[48,18],[48,24],[60,10]].flatMap(([width,height],i)=>['single','double'].map((layers,j)=>({
+        label:`${width} x ${height} ${layers}`,width,height,quantity:1,selections:{layers},expectedTotalCents:expected[i*2+j],
+      })));
+      creation={form:{...form,pricingEngine:'pricingFormula',pricingFormula:`max(1, billed_linear_feet) * linear_foot_rate`,
+        pricingProfileConfig:{allowRotation:true,formulaOutputMeaning:'final_price',formulaVariables:vars}},
+        initialDraft:{treeJson:{...tree,pricingMatrix,meta:{...tree.meta,formulaOutputMeaning:'final_price',formulaVariables:vars}},
+          pricingChecks:prices}};
+      expect(template.formula).toBe('billed_linear_feet * linear_foot_rate');
+    } else if (scenario==='substantial changes to a catalog configuration'){
+      const source=singleOptionTree(selectOption('finish',[{value:'matte',label:'Matte'},{value:'gloss',label:'Gloss'}]),300);
+      const [record]=await db.insert(products).values({organizationId,name:'Original display',description:'Synthetic source',isActive:true}).returning();
+      const [version]=await db.insert(pbv2TreeVersions).values({organizationId,productId:record.id,treeJson:{...source,status:'ACTIVE'},status:'ACTIVE',schemaVersion:2}).returning();
+      sourceId=record.id;sourceTreeId=version.id;
+      await db.update(products).set({pbv2ActiveTreeVersionId:version.id}).where(eq(products.id,record.id));
+      const option=selectOption('finish',[{value:'satin',label:'Satin'},
+        {value:'reinforced',label:'Reinforced',pricingImpact:[{mode:'addPerSqft',amountCents:150}]}]);
+      const changed={...source,nodes:{...source.nodes,finish:option},meta:{pricingV2:{base:{perSqftCents:600,minimumChargeCents:1000}}}};
+      expected=[2400,3000];
+      creation={form:{...form,category:'Rigid displays',requiresProofApproval:true},initialDraft:{treeJson:changed,
+        pricingChecks:option.choices.map((choice,i)=>({label:choice.label,width:24,height:24,quantity:1,selections:{finish:choice.value},expectedTotalCents:expected[i]}))}};
+    } else {
+      expected=[700,3800];
+      const tree={...originalQuantityTree,meta:{...originalQuantityTree.meta,pricingV2:{base:{perSqftCents:200}}}};
+      creation={form:{...form,pricingProfileKey:'default',pricingEngine:'pricingFormula',
+        pricingFormula:'total_finished_sqft * base_price + ceil(q / 7) * 3'},
+        initialDraft:{treeJson:tree,pricingChecks:[{label:'Single unit',width:24,height:12,quantity:1,expectedTotalCents:700},
+          {label:'Two packaging groups',width:24,height:12,quantity:8,expectedTotalCents:3800}]}};
+    }
+    const preflight=await request(app).post('/api/products/create-preview').send(creation);
+    expect(preflight.body).toMatchObject({pricingChecks:expected.map(totalCents=>({totalCents,matches:true}))});
+    const scope={organizationId,userId};
+    const repo=new DrizzleAssistantRepository();
+    const {id:conversationId}=await repo.createConversation(scope);
+    const context=assistantContextEnvelopeSchema.parse({contextVersion:'v1',route:'/',pageTitle:'Staff',capturedAt:new Date().toISOString(),unsavedChanges:false});
+    const turn=await assistant!.createTurn(scope,conversationId,{...actor,email:null,ipAddress:null,userAgent:null},
+      {message:`Create ${scenario} from the supplied configuration.`,attachmentIds:[],context});
+    expect(operations).toEqual([...(sourceId?['products.live_configuration']:[]),'products.preview_create','products.create']);
+    expect(await db.select().from(productIntakeSessions).where(eq(productIntakeSessions.organizationId,organizationId))).toEqual([]);
+    const load=()=>db.select().from(products).where(eq(products.organizationId,organizationId));
+    expect(await load()).toHaveLength(sourceId?1:0);
+    const {plan,confirmationToken}=(await request(app).post(`/api/assistant/conversations/${conversationId}/plans`).send({turnId:turn.turnId,context}).expect(201)).body.data;
+    const go=()=>request(app).post(`/api/assistant/plans/${plan.id}/confirmations`).send({expectedPlanVersion:plan.planVersion,confirmationToken,context});
+    await go().expect(200);
+    await go().expect(200);
+    const saved=await load();
+    expect(saved).toHaveLength(sourceId?2:1);
+    const product=saved.find(value=>value.name===scenario)!;
+    expect(product).toMatchObject({isActive:false,pbv2ActiveTreeVersionId:null});
+    const trees=await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,product.id));
+    expect(trees).toHaveLength(1);
+    expect(trees[0].status).toBe('DRAFT');
+    const initial=(creation.initialDraft as {pricingChecks:unknown[]});
+    const prices=await registry.readForDispatch('products.preview_draft_pricing',actor,{productId:product.id,treeVersionId:trees[0].id,cases:initial.pricingChecks});
+    expect(prices.data).toMatchObject({cases:expected.map(totalCents=>({totalCents,matches:true}))});
+    if(sourceId && sourceTreeId){
+      expect(saved.find(record=>record.id===sourceId)).toMatchObject({isActive:true,pbv2ActiveTreeVersionId:sourceTreeId});
+      const [sourceVersion]=await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.id,sourceTreeId));
+      expect(sourceVersion.treeJson.nodes.finish.choices.map((choice:{value:string})=>choice.value)).toEqual(['matte','gloss']);
+    }
+  },
+);
+
+test('configured Product preview is read-only, rejects invalid references and prices, and the native write rolls back both records',async()=>{
+  const {organizationId,app,actor,registry,gateway}=await staffFixture();
+  const [type]=await db.insert(productTypes).values({organizationId,name:'Synthetic type'}).returning();
+  const form={name:'Native configured draft',description:'Synthetic',productTypeId:type.id,
+    measurementMode:'quantity_only',pricingProfileKey:'qty_only',pricingEngine:'pricingFormula',pricingFormula:'q * unitPrice'};
+  const initialDraft={treeJson:originalQuantityTree,pricingChecks:[{label:'Two items',quantity:2,expectedTotalCents:500}]};
+  const input={form,initialDraft};
+  const counts=async()=>[(await db.select().from(products).where(eq(products.organizationId,organizationId))).length,
+    (await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.organizationId,organizationId))).length];
+  const preview=await request(app).post('/api/products/create-preview').send(input).expect(200);
+  expect(preview.body.pricingChecks).toMatchObject([{totalCents:500,matches:true}]);
+  const other=await staffFixture();
+  const [foreign]=await db.insert(materials).values({organizationId:other.organizationId,name:'Foreign roll',sku:'FOREIGN',type:'roll',costPerUnit:'0'}).returning();
+  await expect(registry.preview('products.create',actor,{...input,form:{...form,primaryMaterialId:foreign.id}})).rejects.toThrow();
+  await expect(registry.preview('products.create',actor,{...input,initialDraft:{...initialDraft,pricingChecks:[{label:'Wrong expected price',quantity:2,expectedTotalCents:100}]}}))
+    .rejects.toThrow('calculator totals');
+  expect(await counts()).toEqual([0,0]);
+  await expect(db.transaction(async tx=>{
+    await registry.execute('products.create',actor,input,tx);
+    throw Error('rollback probe');
+  })).rejects.toThrow('rollback probe');
+  expect(await counts()).toEqual([0,0]);
+  const stale=await dispatchNativeGoFixture(app,gateway,actor,'products.create',input);
+  await db.update(productTypes).set({updatedAt:new Date(Date.now()+1000)}).where(eq(productTypes.id,type.id));
+  expect((await stale.go()).status).not.toBe(200);
+  expect(await counts()).toEqual([0,0]);
+  const saved=await request(app).post('/api/products').send(input).expect(200);
+  expect(saved.body).toMatchObject({isActive:false,draftTreeVersionId:expect.any(String)});
+  expect(await counts()).toEqual([1,1]);
+});
+
 test('variant create, stale update, and unused delete have independent review boundaries',async()=>{
   const {organizationId,app,actor,registry,gateway}=await staffFixture();
   const [product]=await db.insert(products).values({organizationId,name:'Variant catalog',description:''}).returning();

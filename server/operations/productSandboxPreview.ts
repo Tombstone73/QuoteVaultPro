@@ -218,7 +218,10 @@ function rejectedPricing(error: unknown, prefix = ""): StaffInputValidationError
   throw error;
 }
 
-export async function runSavedProductPricingCases(product: typeof products.$inferSelect, tree: Record<string, any>,
+type ProductPricingConfiguration = Pick<typeof products.$inferSelect, 'organizationId'> & Partial<Pick<typeof products.$inferSelect,
+  'pricingFormula' | 'pricingEngine' | 'pricingFormulaId' | 'measurementMode' | 'pricingProfileKey' | 'pricingProfileConfig' | 'primaryMaterialId'>>;
+
+export async function runSavedProductPricingCases(product: ProductPricingConfiguration, tree: Record<string, any>,
   cases: z.infer<typeof productPricingCases>, store: Store = db, path = 'cases') {
   const results = [];
   const formula = tree.meta?.applyManualFormulaOnPublish === true ? tree.meta.pricingFormula : product.pricingFormula;
