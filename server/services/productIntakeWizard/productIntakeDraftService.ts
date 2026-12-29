@@ -33,6 +33,7 @@ import {
 import type { Pbv2FixedDimensions } from "@shared/pbv2/fixedDimensions";
 import type { ProductOptionPricingMatrix } from "@shared/productOptionPricingMatrix";
 import type { ProductOptionRule } from "@shared/productOptionRules";
+import { ensurePbv2RuntimeRoots, normalizePbv2EditorGroupOrder } from "@shared/pbv2/editorOptionGrouping";
 import { cloneTemplateIntoTree } from "@shared/pbv2/optionGroupTemplates";
 import { buildProductIntakeQuantityMetadata, type ProductIntakeQuantityPricingBehavior } from "@shared/productIntakeQuantityMetadata";
 import { isProductIntakeOptionQuestion } from "@shared/productIntakeWizardSchemas";
@@ -1598,37 +1599,17 @@ function conceptKeyFromText(value: string): string {
   return key;
 }
 
-function normalizeProductIntakeRuntimeRoots(tree: OptionTreeV2): OptionTreeV2 {
-  const nodes = tree.nodes ?? {};
-  const edges = tree.edges ?? [];
-  const roots = new Set<string>();
-
-  tree.edges = edges.map((edge) => {
-    const from = nodes[edge.fromNodeId];
-    const to = nodes[edge.toNodeId];
-    if (String(from?.type ?? "").toUpperCase() !== "GROUP" && String(to?.type ?? "").toUpperCase() !== "GROUP") {
-      return edge;
-    }
-    if (to && String(to.type ?? "").toUpperCase() !== "GROUP" && String(to.status ?? "ENABLED").toUpperCase() !== "DELETED") {
-      roots.add(to.id);
-    }
-    return { ...edge, status: "DISABLED" as const };
+function normalizeProductIntakeDraftLayout(tree: OptionTreeV2): OptionTreeV2 {
+  const edges = (tree.edges ?? []).map((edge) => {
+    const from = tree.nodes[edge.fromNodeId];
+    const to = tree.nodes[edge.toNodeId];
+    return String(from?.type ?? "").toUpperCase() === "GROUP" || String(to?.type ?? "").toUpperCase() === "GROUP"
+      ? { ...edge, status: "DISABLED" as const }
+      : edge;
   });
-
-  for (const rootId of tree.rootNodeIds ?? []) {
-    const node = nodes[rootId];
-    if (!node || String(node.type ?? "").toUpperCase() === "GROUP" || String(node.status ?? "ENABLED").toUpperCase() === "DELETED") continue;
-    roots.add(rootId);
-  }
-
-  for (const node of Object.values(nodes)) {
-    if (String(node.type ?? "").toUpperCase() !== "INPUT") continue;
-    if (String(node.status ?? "ENABLED").toUpperCase() === "DELETED") continue;
-    roots.add(node.id);
-  }
-
-  tree.rootNodeIds = Array.from(roots);
-  return tree;
+  const orderedNodes = normalizePbv2EditorGroupOrder(Object.values(tree.nodes));
+  const nodes = Object.fromEntries(orderedNodes.map(node => [node.id, node]));
+  return ensurePbv2RuntimeRoots({ ...tree, nodes, edges });
 }
 
 function collectTreeConcepts(tree: OptionTreeV2): Set<string> {
@@ -2085,7 +2066,7 @@ export function buildProductIntakeDraftTree(args: {
     };
   }
 
-  tree = normalizeProductIntakeRuntimeRoots(tree);
+  tree = normalizeProductIntakeDraftLayout(tree);
 
   const draftQuality = assessDraftQuality({
     brief: args.brief,

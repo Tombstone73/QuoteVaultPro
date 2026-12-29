@@ -12,9 +12,9 @@
  * - Keep all edits local until "Save Draft" is called
  */
 
-import { isEnabledRuntimeOptionNodeV2, type ChoiceMaterialOverride, type ChoicePricingOverride, type OptionNodeV2, type PricingImpact, type VisibilityRule } from '@shared/optionTreeV2';
+import { type ChoiceMaterialOverride, type ChoicePricingOverride, type OptionNodeV2, type PricingImpact, type VisibilityRule } from '@shared/optionTreeV2';
 import { synchronizeChoiceInventoryConsumptionMaterial } from '@shared/pbv2/materialAuthority';
-import { defaultPbv2EditorOptionGroup } from '@shared/pbv2/editorOptionGrouping';
+import { defaultPbv2EditorOptionGroup, ensurePbv2RuntimeRoots, normalizePbv2EditorGroupOrder } from '@shared/pbv2/editorOptionGrouping';
 import { removeLegacyOptionlessBaseEntry } from './hydrationRepairs';
 import { normalizeLegacyPricingImpact } from './pricing/pricingImpact';
 
@@ -72,49 +72,7 @@ function isValidConditionAst(value: unknown): boolean {
  * @returns Updated tree with rootNodeIds set (immutable)
  */
 export function ensureRootNodeIds(treeJson: any): any {
-  if (!treeJson || typeof treeJson !== 'object') return treeJson;
-  
-  const nodesRaw = treeJson.nodes || {};
-  const nodes = Array.isArray(nodesRaw) ? nodesRaw : Object.values(nodesRaw);
-  const nodeIds = nodes.map((n: any) => n?.id).filter(Boolean);
-  
-  // If no nodes, preserve the canonical optionless representation.
-  if (nodeIds.length === 0) return { ...treeJson, rootNodeIds: [] };
-
-  const runtimeNodes = nodes.filter((node: any) => isEnabledRuntimeOptionNodeV2(node));
-  const runtimeNodeIds = new Set(runtimeNodes.map((node: any) => node.id));
-  
-  // Build runtime graph: ENABLED edges only
-  const edges = Array.isArray(treeJson.edges) ? treeJson.edges : [];
-  const runtimeEdges = edges.filter((e: any) =>
-    e
-    && (e.status || 'ENABLED').toUpperCase() === 'ENABLED'
-    && runtimeNodeIds.has(e.fromNodeId)
-    && runtimeNodeIds.has(e.toNodeId)
-  );
-  
-  // Nodes pointed to by ENABLED edges
-  const runtimeToIds = new Set(
-    runtimeEdges.map((e: any) => e?.toNodeId).filter(Boolean)
-  );
-  
-  // Runtime roots: ENABLED non-GROUP nodes with no incoming ENABLED edges
-  const runtimeRoots = runtimeNodes
-    .filter((n: any) => !runtimeToIds.has(n.id))
-    .map((n: any) => n.id);
-  
-  // If no runtime roots found, fall back to any ENABLED non-GROUP node
-  let finalRoots = runtimeRoots;
-  if (finalRoots.length === 0) {
-    finalRoots = runtimeNodes
-      .map((n: any) => n.id);
-  }
-  
-  // Return updated tree with rootNodeIds set (immutable)
-  return {
-    ...treeJson,
-    rootNodeIds: finalRoots,
-  };
+  return treeJson && typeof treeJson === 'object' ? ensurePbv2RuntimeRoots(treeJson) : treeJson;
 }
 
 /**
@@ -234,33 +192,7 @@ export function normalizeTreeJson(treeJson: any): any {
     return node;
   });
 
-  // Auto-repair GROUP displayOrder: groups lacking displayOrder get sequential values appended
-  // after the max existing value. Without this, sortPbv2NodeIdsByBuilderOrder falls back to
-  // a JSONB-iteration-order-dependent value that is non-deterministic after DB round-trips.
-  {
-    const groupsWithOrder = normalizedNodes.filter(
-      (n: any) => n && (n.type || '').toUpperCase() === 'GROUP' && typeof n.displayOrder === 'number'
-    );
-    const groupsWithoutOrder = normalizedNodes.filter(
-      (n: any) => n && (n.type || '').toUpperCase() === 'GROUP' && typeof n.displayOrder !== 'number'
-    );
-    if (groupsWithoutOrder.length > 0) {
-      const maxExisting = groupsWithOrder.reduce(
-        (max: number, n: any) => Math.max(max, n.displayOrder as number),
-        -1
-      );
-      let next = maxExisting + 1;
-      const orderUpdates = new Map<string, number>(
-        groupsWithoutOrder.map((n: any) => [n.id, next++])
-      );
-      normalizedNodes = normalizedNodes.map((n: any) => {
-        if (!n?.id || (n.type || '').toUpperCase() !== 'GROUP') return n;
-        const newOrder = orderUpdates.get(n.id);
-        if (newOrder === undefined) return n;
-        return { ...n, displayOrder: newOrder, ui: { ...(n.ui || {}), sortOrder: newOrder } };
-      });
-    }
-  }
+  normalizedNodes = normalizePbv2EditorGroupOrder(normalizedNodes);
 
   // Some imported/published runtime trees have valid INPUT roots but no
   // structural GROUP layer. The runtime can price those, but the Product
@@ -289,14 +221,6 @@ export function normalizeTreeJson(treeJson: any): any {
       ...treeJson,
       nodes: nodesRecord,
       edges: normalizedEdges,
-    };
-  }
-
-  // Clean dangling rootNodeIds before recomputing
-  if (Array.isArray(normalizedTree.rootNodeIds)) {
-    normalizedTree = {
-      ...normalizedTree,
-      rootNodeIds: normalizedTree.rootNodeIds.filter((id: string) => validNodeIds.has(id)),
     };
   }
 

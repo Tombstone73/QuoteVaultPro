@@ -11,6 +11,10 @@ import { expect, jest, test } from '@jest/globals';
 import request from 'supertest';
 import { organizations, organizationAiSettings, orderLineItems, orders, pbv2OptionGroupTemplates, pbv2TreeVersions, pricingFormulas, formulaTemplates, productIntakeAnswers, productIntakeQuestions, productIntakeSessions, products, productTypes, productVariants, mediaAssets, materials, customers, quoteLineItems, quotes, users, userOrganizations } from '@shared/schema';
 import { presentNativeReview } from '@shared/nativeReviewPresentation';
+import { sanitizePbv2PricingMatrix } from '@shared/pbv2/pricingMatrixSanitizer';
+import { planPbv2Hydration } from '../../client/src/lib/pbv2/hydrationRepairs';
+import { normalizeTreeJson } from '../../client/src/lib/pbv2/pbv2ViewModel';
+import { normalizeTreePricingImpacts } from '../../client/src/lib/pbv2/pricing/pricingImpact';
 import { db } from '../db';
 import { staffOperationsFor } from '../operations';
 import { registerProductRoutes } from '../routes/products.routes';
@@ -29,6 +33,11 @@ import { safeTestDatabaseUrl } from './helpers/safeTestDatabase';
 
 const url = safeTestDatabaseUrl({TEST_DATABASE_URL:process.env.TEST_DATABASE_URL});
 if (!url || url !== process.env.DATABASE_URL || !['127.0.0.1','localhost','[::1]'].includes(new URL(url).hostname)) throw new Error('Disposable loopback PostgreSQL required');
+
+function expectDraftOpensWithoutRepairs(persisted: unknown) {
+  const editable = normalizeTreePricingImpacts(sanitizePbv2PricingMatrix(normalizeTreeJson(persisted), {allowIncompleteMatrix:true}).tree).tree;
+  expect(planPbv2Hydration(persisted, editable).repairs).toEqual([]);
+}
 
 async function staffFixture(options:{platformDeveloper?:boolean;organizationRole?:string;decide?:AssistantOperatorDecisionProvider["decide"]}={}) {
   const organizationId = randomUUID(), userId = randomUUID();
@@ -623,6 +632,8 @@ test.each(['SM100 reusable roll pricing','substantial changes to a catalog confi
     const trees=await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,product.id));
     expect(trees).toHaveLength(1);
     expect(trees[0].status).toBe('DRAFT');
+    const loadedTree = (await request(app).get(`/api/products/${product.id}/pbv2/tree`).expect(200)).body.data.draft.treeJson;
+    expectDraftOpensWithoutRepairs(loadedTree);
     const initial=(creation.initialDraft as {pricingChecks:unknown[]});
     const prices=await registry.readForDispatch('products.preview_draft_pricing',actor,{productId:product.id,treeVersionId:trees[0].id,cases:initial.pricingChecks});
     expect(prices.data).toMatchObject({cases:expected.map(totalCents=>({totalCents,matches:true}))});
@@ -662,9 +673,22 @@ test('configured Product preview is read-only, rejects invalid references and pr
   await db.update(productTypes).set({updatedAt:new Date(Date.now()+1000)}).where(eq(productTypes.id,type.id));
   expect((await stale.go()).status).not.toBe(200);
   expect(await counts()).toEqual([0,0]);
-  const saved=await request(app).post('/api/products').send(input).expect(200);
+  const base=singleOptionTree(selectOption('packaging',[{value:'standard',label:'Standard'}]),200);
+  const {displayOrder:_displayOrder, ...setup}=base.nodes.options;
+  const treeJson={...base,rootNodeIds:['packaging','finish'],nodes:{...base.nodes,
+    options:{...setup,ui:{sortOrder:20}},
+    finishing:{...setup,id:'finishing',key:'finishing',label:'Finishing',ui:{sortOrder:30}},
+    finish:{...selectOption('finish',[{value:'none',label:'None'}]),ui:{groupKey:'finishing',sortOrder:0}}},
+    edges:[...base.edges,{...base.edges[0],id:'finishing_edge',fromNodeId:'finishing',toNodeId:'finish'}],
+    meta:originalQuantityTree.meta};
+  const saved=await request(app).post('/api/products').send({...input,initialDraft:{...initialDraft,treeJson}}).expect(200);
   expect(saved.body).toMatchObject({isActive:false,draftTreeVersionId:expect.any(String)});
   expect(await counts()).toEqual([1,1]);
+  const {treeJson:loadedTree}=(await request(app).get(`/api/products/${saved.body.id}/pbv2/tree`).expect(200)).body.data.draft;
+  expect(loadedTree).toMatchObject({rootNodeIds:['packaging','finish'],nodes:{
+    options:{displayOrder:0,ui:{sortOrder:0}},finishing:{displayOrder:1,ui:{sortOrder:1}},
+  }});
+  expectDraftOpensWithoutRepairs(loadedTree);
 });
 
 test('variant create, stale update, and unused delete have independent review boundaries',async()=>{
@@ -997,6 +1021,8 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s prepar
   const versions = await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,rows[0].id));
   expect(versions).toHaveLength(1);
   expect(versions[0].status).toBe('DRAFT');
+  const loadedTree = (await request(app).get(`/api/products/${rows[0].id}/pbv2/tree`).expect(200)).body.data.draft.treeJson;
+  expectDraftOpensWithoutRepairs(loadedTree);
   if (usingTemplate) {
     expect(rows[0]).toMatchObject({pricingEngine:'pricingFormula',pricingFormula:'billed_linear_feet * linear_foot_rate',
       pricingProfileConfig:{formulaVariables:variables,allowRotation:true}});
@@ -1022,9 +1048,10 @@ test.each(['linked formula', 'formula template'])('SM100 intake with a %s prepar
   const price = {productId:rows[0].id,treeVersionId:versions[0].id,cases};
   expect((await registry.readForDispatch('products.preview_draft_pricing',actor,price)).data)
     .toMatchObject({cases:cases.map(({label,expectedTotalCents})=>({label,totalCents:expectedTotalCents,matches:true}))});
-  await expect(registry.readForDispatch('products.preview_draft_pricing',actor,{
-    ...price,cases:[{...cases[0],label:'No orientation fits',width:60,height:60}],
-  })).rejects.toThrow();
+  const tiled = await registry.readForDispatch('products.preview_draft_pricing',actor,{
+    ...price,cases:[{...cases[0],label:'Oversized artwork uses automatic tiling',width:60,height:60,expectedTotalCents:22000}],
+  });
+  expect(tiled.data).toMatchObject({cases:[{totalCents:22000,matches:true}]});
   expect((await db.select().from(materials).where(eq(materials.id,materialId)))[0].costPerRoll).toBe('344.0000');
   expect(await registry.read('product_intake.draft_review',actor,args)).toMatchObject({product:{id:rows[0].id},pbv2Tree:{id:versions[0].id,status:'DRAFT'}});
   const loaded = (await repo.getConversation({...scope,conversationId}))!;
