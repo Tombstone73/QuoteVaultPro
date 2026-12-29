@@ -254,7 +254,7 @@ function getUserId(user: any): string | undefined {
 import { nativeTreeResponse, registerProductEditorStaffOperations } from '../services/products/productEditorStaffOperations';
 import { registerProductCloneOperations } from '../services/products/productCloneStaffOperations';
 import { nativeCatalogExport, nativeImageInput, registerCatalogMaintenanceOperations } from '../services/products/catalogMaintenanceOperations';
-import { staffActorFromRequest, staffOperationsFor, StaffOperationError } from '../operations';
+import { staffActorFromRequest, staffOperationsFor, StaffInputValidationError, StaffOperationError } from '../operations';
 
 export function registerProductRoutes(
   app: Express,
@@ -828,18 +828,34 @@ export function registerProductRoutes(
     }
   });
 
+  app.post("/api/products/create-preview", isAuthenticated, tenantContext, isAdmin, async (req, res) => {
+    try {
+      const data = await nativeProducts.read('products.preview_create',staffActorFromRequest(req),req.body);
+      return res.json(data);
+    } catch (error) {
+      if (error instanceof StaffInputValidationError) return res.status(error.status).json({message:error.message,issues:error.issues});
+      if (error instanceof StaffOperationError || error instanceof CanonicalProductMaterialError) {
+        return res.status(error instanceof StaffOperationError ? error.status : 400).json({message:error.message});
+      }
+      console.error('[POST /api/products/create-preview] Product preview failed',error);
+      return res.status(500).json({message:'Could not preview this Product configuration.'});
+    }
+  });
+
   app.post("/api/products", isAuthenticated, tenantContext, isAdmin, async (req: any, res) => {
     try {
       const organizationId = getRequestOrganizationId(req);
       if (!organizationId) return res.status(500).json({ message: "Missing organization context" });
 
-      const product = await writeProduct(req,'products.create',{form:req.body});
+      const input = Object.hasOwn(req.body ?? {},'initialDraft') ? req.body : {form:req.body};
+      const product = await writeProduct(req,'products.create',input);
       res.json(product);
     } catch (error) {
       if (error instanceof CanonicalProductMaterialError) {
         const status = error.code === "MATERIAL_NOT_FOUND" ? 404 : 400;
         return res.status(status).json({ success: false, code: error.code, message: error.message });
       }
+      if(error instanceof StaffInputValidationError) return res.status(error.status).json({message:error.message,issues:error.issues});
       if(error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       if (error instanceof z.ZodError) {
         console.error("[POST /api/products] Zod validation error:", error.errors);
