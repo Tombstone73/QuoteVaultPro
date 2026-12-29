@@ -65,15 +65,18 @@ test('targeted discovery checks only text matches, reauthorizing them before cou
   }
   const gateway=createCleanCapabilityGateway({vision:false,staffOperations:registry});
   const staffContext={...context,actor:{...context.actor,organizationRole:'admin'}};
-  const page=async () => (await gateway.execute({toolName:'application.discover',context:staffContext,arguments:{query:'DEMO/Receipts',limit:1}})).result?.data;
-  await expect(page()).resolves.toMatchObject({total:2,nextOffset:1,operations:[{name:'demo.alpha',inputSchema:{type:'object',additionalProperties:false}}]});
+  const page=async (options:{includeSchemas?:boolean}={}) => (await gateway.execute({toolName:'application.discover',context:staffContext,arguments:{query:'DEMO/Receipts',limit:1,...options}})).result?.data;
+  const compact = await page();
+  expect(compact).toMatchObject({total:2,nextOffset:1,operations:[{name:'demo.alpha'}]});
+  expect(compact).not.toMatchObject({operations:[{inputSchema:expect.anything()}]});
+  await expect(page({includeSchemas:true})).resolves.toMatchObject({total:2,nextOffset:1,operations:[{name:'demo.alpha',inputSchema:{type:'object',additionalProperties:false}}]});
   visible=false;
-  await expect(page()).resolves.toEqual({total:0,nextOffset:null,operations:[]});
+  await expect(page({includeSchemas:true})).resolves.toEqual({total:0,nextOffset:null,operations:[]});
   member=false;
   await expect(page()).resolves.toEqual({total:0,nextOffset:null,operations:[]});
-  expect(membership).toHaveBeenCalledTimes(3);
-  expect(matching).toHaveBeenCalledTimes(2);
-  expect(denied).toHaveBeenCalledTimes(2);
+  expect(membership).toHaveBeenCalledTimes(4);
+  expect(matching).toHaveBeenCalledTimes(3);
+  expect(denied).toHaveBeenCalledTimes(3);
   expect(unrelated).not.toHaveBeenCalled();
 });
 

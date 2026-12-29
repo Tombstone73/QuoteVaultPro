@@ -31,6 +31,9 @@ jobs:
   architecture:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      DATABASE_URL: postgresql://unused:unused@127.0.0.1:1/census
+      NODE_OPTIONS: --max-old-space-size=8192 --experimental-vm-modules
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -38,25 +41,27 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+        id: install
       - name: Staff inventory fixtures (no application boot or database)
         run: node --test scripts/coverage/semantic-inventory.test.mjs scripts/coverage/payment-capture-mounts.test.mjs scripts/coverage/transfer-review.test.mjs scripts/coverage/ui-event-analysis.test.mjs scripts/coverage/direct-path-controls.test.mjs scripts/coverage/wrapper-edges.test.mjs
       - name: Real mounts, registered bypass, proxy dispatch and platform authority
         run: node --import tsx --test scripts/coverage/attachment-stack.test.ts scripts/coverage/staff-surface.test.ts
         env:
           NODE_ENV: test
-          DATABASE_URL: postgresql://unused:unused@127.0.0.1:1/census
       - name: Native business intent baseline (unresolved debt remains visible)
         run: node scripts/coverage/semantic-inventory.mjs --check-drift
       - name: Normal registration versus independent staff transport baseline
         run: node scripts/coverage/check-staff-surface.mjs --check-drift
       - run: npm run build
-      - run: npx jest --runInBand --runTestsByPath server/tests/canonicalCapabilityRegistry.test.ts server/tests/assistantCapabilityInventory.test.ts server/tests/finalMigrationInventory.test.ts server/tests/assistantCommandRegistry.test.ts server/tests/operatorIndex.test.ts server/tests/assistantActorAuthorityResolver.test.ts server/tests/canonicalOperationalChain.contract.test.ts server/tests/canonicalFinancialCrmOperations.contract.test.ts
-      - run: npx jest --runInBand --runTestsByPath server/tests/assistantDiscoveryExecution.integration.test.ts server/tests/cleanOperatorRuntime.test.ts server/tests/cleanCapabilityGateway.test.ts
+      - name: Canonical capability and operation contracts
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npx jest --runInBand --runTestsByPath server/tests/canonicalCapabilityRegistry.test.ts server/tests/assistantCapabilityInventory.test.ts server/tests/finalMigrationInventory.test.ts server/tests/assistantCommandRegistry.test.ts server/tests/operatorIndex.test.ts server/tests/assistantActorAuthorityResolver.test.ts server/tests/canonicalOperationalChain.contract.test.ts server/tests/canonicalFinancialCrmOperations.contract.test.ts
+      - name: Discovery, authorization and execution regressions
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npx jest --runInBand --runTestsByPath server/tests/assistantDiscoveryExecution.integration.test.ts server/tests/cleanOperatorRuntime.test.ts server/tests/cleanCapabilityGateway.test.ts
       - name: Conversation continuity regressions
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npx jest --runInBand --runTestsByPath server/tests/assistantConversationHistoryRepository.test.ts server/tests/assistantNativeQuoteEdit.test.ts server/tests/assistantOperatorDecisionProvider.test.ts server/tests/aiConfiguredProvider.test.ts
-        env:
-          NODE_OPTIONS: --max-old-space-size=8192 --experimental-vm-modules
-          DATABASE_URL: postgresql://readonly:readonly@127.0.0.1:1/quotevault_test
       - run: npm run knowledge:validate
       - run: npx tsx scripts/generate-ai-operator-canonical-capability-registry.ts
       - run: npx tsx scripts/generate-ai-operator-capability-inventory.ts

@@ -38,19 +38,28 @@ export function loopMounts(scope,receiver,source){
     if(ts.isArrayLiteralExpression(n))return n.elements.flatMap(e=>ts.isSpreadElement(e)?val(e.expression,env):[val(e,env)]);
     if(ts.isObjectLiteralExpression(n)){const obj=Object.create(null);for(const p of n.properties){if(ts.isSpreadAssignment(p))unsupported(p);if(!p.name||ts.isComputedPropertyName(p.name))unsupported(p);Object.defineProperty(obj,p.name.text,{enumerable:true,get:lazy(()=>val(p.initializer??p.name,env))});}return obj;}
     if(ts.isConditionalExpression(n))return val(val(n.condition,env)?n.whenTrue:n.whenFalse,env);
-    if(ts.isBinaryExpression(n)){const a=val(n.left,env),b=val(n.right,env);if(n.operatorToken.kind===ts.SyntaxKind.PlusToken)return a+b;if(n.operatorToken.kind===ts.SyntaxKind.EqualsEqualsEqualsToken)return a===b;}
+    if(ts.isBinaryExpression(n)){const a=val(n.left,env);if(n.operatorToken.kind===ts.SyntaxKind.AmpersandAmpersandToken)return a&&val(n.right,env);const b=val(n.right,env);if(n.operatorToken.kind===ts.SyntaxKind.PlusToken)return a+b;if(n.operatorToken.kind===ts.SyntaxKind.EqualsEqualsEqualsToken)return a===b;}
     if(ts.isElementAccessExpression(n))return prop(val(n.expression,env),val(n.argumentExpression,env));
     if(ts.isPropertyAccessExpression(n))return prop(val(n.expression,env),n.name.text);
     if(ts.isCallExpression(n)){const f=n.expression,args=n.arguments.map(a=>lazy(()=>val(a,env)));
       if(f.getText()==='Object.values')return Object.values(args[0]());
       if(ts.isPropertyAccessExpression(f)){const base=val(f.expression,env);if(f.name.text==='map'&&Array.isArray(base))return base.map(v=>invoke(args[0](),[()=>v]));if(f.name.text==='toLowerCase'&&typeof base==='string')return base.toLowerCase();if(f.name.text==='startsWith'&&typeof base==='string')return base.startsWith(args[0]());}
       const callee=val(f,env);if(callee?.constructorName){const obj=n.arguments[0];if(!ts.isObjectLiteralExpression(obj))unsupported(n);
-        const last=obj.properties.findLast(p=>ts.isSpreadAssignment(p)||ts.isComputedPropertyName(p.name??{})||p.name?.text==='transports');if(!last||last.name?.text!=='transports')unsupported(obj);
         const kind=callee.constructorName==='defineStaffRead'?'read':'protected';
         const effect=obj.properties.findLast(p=>p.name?.getText()===(kind==='read'?'read':'execute'));
         const names=new Set();function gather(b,depth=0){if(depth>2)return;const visit=p=>{if(ts.isCallExpression(p)){const f=p.expression.getText();if(/^[\w.()]+$/.test(f)&&f.length<80)names.add(f);if(ts.isIdentifier(p.expression)&&env.has(f))try{const fn=env.get(f)();if(fn?.fn)gather(fn.fn.body,depth+1);}catch{/* unsupported captured effect remains opaque */}}ts.forEachChild(p,visit);};visit(b);}
         if(effect){const body=effect.body??effect.initializer??effect;gather(body);if(ts.isIdentifier(body))names.add(body.text);}
-        return {kind,effectAt:effect&&loc(effect),effects:[...names].sort(),get transports(){return val(last.initializer??last.name,env);}};}
+        return {kind,effectAt:effect&&loc(effect),effects:[...names].sort(),get transports(){
+          // Only skip statically known metadata that leaves the operation and its handler intact.
+          for(const property of [...obj.properties].reverse()) {
+            if(ts.isSpreadAssignment(property)) {
+              const spread=val(property.expression,env);
+              if(spread!=null&&['transports','read','execute','id','kind'].some(key=>Object.hasOwn(spread,key)))unsupported(property);
+            } else if(ts.isComputedPropertyName(property.name??{}))unsupported(property);
+            else if(property.name?.text==='transports')return val(property.initializer??property.name,env);
+          }
+          unsupported(obj);
+        }};}
       return invoke(callee,args);
     }unsupported(n);
   }

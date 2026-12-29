@@ -820,10 +820,12 @@ describe("AI modernization transport boundaries", () => {
     global.fetch = mocked as unknown as typeof fetch;
     const images = [{ mimeType: "image/png", dataUrl: "data:image/png;base64,cGFnZQ==" }];
     const adapter = new OpenAiCompatibleBugReviewProvider();
-    await expect(adapter.generateJson(baseRequest({ currentImages: images }))).rejects.toThrow("no validated image-reading");
+    await expect(adapter.generateJson(baseRequest({ currentImages: images, providerConfig: managedConfig({ model: "deepseek-v4-pro" }) }))).rejects.toThrow("no validated image-reading");
     expect(mocked).not.toHaveBeenCalled();
-    await adapter.generateJson(baseRequest({ currentImages: images, providerConfig: managedConfig({ model: "deepseek-flash" }) }));
-    expect(JSON.parse(String(mocked.mock.calls[0]?.[1]?.body)).messages[1].content).toContainEqual({ type: "image_url", image_url: { url: images[0].dataUrl, detail: "high" } });
+    for (const model of ["deepseek-flash", "deepseek-v4-flash"]) {
+      await adapter.generateJson(baseRequest({ currentImages: images, providerConfig: managedConfig({ model }) }));
+      expect(JSON.parse(String(mocked.mock.lastCall?.[1]?.body)).messages[1].content).toContainEqual({ type: "image_url", image_url: { url: images[0].dataUrl, detail: "high" } });
+    }
   });
   test("Pro Responses uses existing canonical functions with native research disabled", async () => {
     const mocked = jest.fn(async (_url: unknown, _init?: RequestInit) => jsonResponse({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: 'Ready' }] }] }));

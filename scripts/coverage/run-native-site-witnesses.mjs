@@ -1,6 +1,6 @@
 // No supplied connection strings. Provision an empty, short-lived loopback PG cluster.
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir,devNull} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -9,6 +9,7 @@ import {nativeSiteSourceDigest} from './native-site-source.mjs';
 
 const cwd=fileURLToPath(new URL('../../',import.meta.url));
 const scratch=mkdtempSync(path.join(tmpdir(),'ph-native-site-')),data=path.join(scratch,'data');
+const pgLog=path.join(scratch,'pg.log');
 const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(path|systemroot|comspec|temp|tmp|home|userprofile|lang|appdata|localappdata)$/i.test(k)));
 Object.assign(env,{DOTENV_CONFIG_PATH:devNull,NODE_ENV:'test',NODE_OPTIONS:'--max-old-space-size=8192 --experimental-vm-modules',PH_NATIVE_SITE_OUTPUT:path.join(scratch,'rows.json')});
 const run=(bin,args)=>{const p=spawnSync(bin,args,{env,cwd,encoding:'utf8',stdio:bin==='pg_ctl'?'ignore':['ignore','pipe','pipe'],timeout:180000});if(p.error||p.status!==0)throw Error(`${bin} failed: ${p.error??p.status}\n${p.stdout??''}\n${p.stderr??''}`);};
@@ -18,7 +19,14 @@ try {
   const probe=net.createServer();await new Promise((r,j)=>probe.once('error',j).listen(0,'127.0.0.1',r));
   const port=probe.address().port;await new Promise(r=>probe.close(r));
   run('initdb',['-D',data,'-U','witness','-A','trust','--encoding=UTF8','--locale=C']);
-  run('pg_ctl',['-D',data,'-l',path.join(scratch,'pg.log'),'-o',`-h 127.0.0.1 -p ${port}`,'-w','start']);started=true;
+  try {
+    // All clients use loopback TCP. Avoid creating a socket in the runner's system directory.
+    run('pg_ctl',['-D',data,'-l',pgLog,'-o',`-h 127.0.0.1 -p ${port} -c unix_socket_directories=`,'-w','start']);
+    started=true;
+  } catch (error) {
+    if (!existsSync(pgLog)) throw error;
+    throw new Error(`${error.message}\n${readFileSync(pgLog,'utf8')}`,{cause:error});
+  }
   run('createdb',['-h','127.0.0.1','-p',String(port),'-U','witness','ph_native_site_test']);
   const url=`postgresql://witness@127.0.0.1:${port}/ph_native_site_test`;
   env.DATABASE_URL=url;

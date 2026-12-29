@@ -15,7 +15,14 @@ export function compositionSource(content){
   if(table&&ts.isObjectLiteralExpression(table))for(const p of table.properties){const tuple=p.initializer;if(!tuple||!ts.isArrayLiteralExpression(tuple)||tuple.elements.slice(0,2).some(n=>!ts.isStringLiteralLike(n)))errors.push('unresolved investigation selector table');else selectors.push(tuple.elements.slice(0,2).map(n=>n.text));}
   const edges={};
   for(const site of registrations){const obj=site.arguments[0]?.arguments?.[0]??site.arguments[0];if(!obj||!ts.isObjectLiteralExpression(obj)){errors.push('unresolved composed registration');continue;}
-    const reader=obj.properties.find(p=>p.name?.getText()==='read'),id=obj.properties.find(p=>p.name?.getText()==='id')?.initializer?.text,body=reader?.body??reader?.initializer?.body;
+    const reader=obj.properties.find(p=>p.name?.getText()==='read'),id=obj.properties.find(p=>p.name?.getText()==='id')?.initializer?.text;
+    let body=reader?.body??reader?.initializer?.body;
+    if(!body&&reader?.initializer&&ts.isIdentifier(reader.initializer)) {
+      let enclosing=site.parent;
+      while(enclosing&&!ts.isBlock(enclosing)&&!ts.isSourceFile(enclosing))enclosing=enclosing.parent;
+      const declarations=enclosing?.statements.filter(s=>ts.isFunctionDeclaration(s)&&s.name?.text===reader.initializer.text)??[];
+      if(declarations.length===1)body=declarations[0].body;
+    }
     if(!id||!body){errors.push('unresolved composition body');continue;}
     const leaves=new Set(),visited=new Set();function scan(b){if(visited.has(b))return;visited.add(b);walk(b,n=>{
       if(!ts.isCallExpression(n))return;const fn=n.expression.getText();if(functions.has(fn))scan(functions.get(fn));

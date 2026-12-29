@@ -57,12 +57,9 @@ orders.files GET:list,POST:upload /orders/:id/files
 orders.files PATCH:edit,DELETE:remove /orders/:orderId/files/:fileId
 quotes.order_conversion POST:convert /quotes/:id/convert-to-order
 quotes.order_conversion POST:legacy_with_identity_resolution /orders/from-quote/:quoteId
-inventory.materials GET:list,POST:create /materials
-inventory.materials GET:detail,PATCH:edit,DELETE:remove /materials/:id
+inventory.materials POST:create /materials
+inventory.materials PATCH:edit,DELETE:remove /materials/:id
 inventory.materials POST:duplicate /materials/:id/duplicate
-inventory.material_csv GET:template /materials/csv-template
-inventory.material_csv GET:export /materials/export
-inventory.material_csv POST:import /materials/import
 inventory.stock GET:low_stock /materials/low-stock
 inventory.stock POST:adjust /materials/:id/adjust
 inventory.stock GET:adjustments /materials/:id/adjustments
@@ -74,16 +71,27 @@ inventory.reorder_requests POST:create /materials/:id/reorder-requests
 inventory.reorder_requests POST:mark_ordered /material-reorder-requests/:id/mark-ordered
 inventory.reorder_requests POST:cancel /material-reorder-requests/:id/cancel
 inventory.reorder_requests POST:receive /material-reorder-requests/:id/receive
+inventory.reservations GET:read /orders/:orderId/inventory
+inventory.reservations GET:read /orders/:orderId/inventory/reservations
+inventory.reservations POST:reserve /orders/:orderId/inventory/reserve
+inventory.reservations POST:release /orders/:orderId/inventory/release
+`);
+group('materialCatalog','/api',`
+inventory.materials GET:list /materials
+inventory.materials GET:detail /materials/:id
 inventory.families GET:list,POST:create /material-families
 inventory.families GET:detail,PATCH:edit /material-families/:id
 inventory.dimensions POST:add /material-families/:id/dimensions
 inventory.dimensions PATCH:edit,DELETE:remove /material-families/:familyId/dimensions/:dimensionId
 inventory.families PUT:assign_material /materials/:id/family
 inventory.families POST:create_variant /material-families/:id/variants
-inventory.reservations GET:read /orders/:orderId/inventory
-inventory.reservations GET:read /orders/:orderId/inventory/reservations
-inventory.reservations POST:reserve /orders/:orderId/inventory/reserve
-inventory.reservations POST:release /orders/:orderId/inventory/release
+`);
+group('materialsImportExport','/api',`
+inventory.material_csv GET:template /materials/csv-template
+inventory.material_csv GET:export /materials/export
+inventory.material_csv POST:import /materials/import
+`);
+group('orderInventoryReservations','/api',`
 inventory.manual_reservations GET:list,POST:create /orders/:orderId/manual-reservations
 inventory.manual_reservations DELETE:remove /orders/:orderId/manual-reservations/:reservationId
 `);

@@ -4,12 +4,27 @@ import {nativeProxyTracer} from './native-proxy.mjs';
 import {loopMounts} from './loop-mounts.mjs';
 import {semanticDispatchCoverage} from './check-staff-surface.mjs';
 import {compositionFailures,nativeBranchMatches} from './check-staff-surface.mjs';
+import {compositionSource} from './composition-source.mjs';
 import {reviewedHandler} from './reviewed-handlers.mjs';
 test('inspection failure cleanup is not the explicit impersonation-end action',()=>{
   const file='server/routes/developerPortalImpersonation.routes.ts';const row=(method,selector)=>({method,path:'/api/portal/impersonation/session',guards:[],handlerEvidence:{calls:['ops.read','endDeveloperPortalImpersonation'],literalCalls:['ops.read:platform.portal_diagnostics.'+selector]}});
   assert.equal(reviewedHandler(file,row('GET','inspect')).definition.variant,'inspect');
   assert.ok(!reviewedHandler(file,row('GET','end')).definition);
   assert.equal(reviewedHandler(file,{...row('POST','end'),path:'/api/portal/impersonation/end'}).definition.variant,'end');
+});
+test('QuickBooks queue pull and push do not inherit the standalone jobs trigger intent',()=>{
+  const file='server/routes/quickbooks.routes.ts';
+  const row=(path,calls,literalCalls=[])=>({method:'POST',path,guards:['isAuthenticated','tenantContext','isAdminOrOwner'],handlerEvidence:{calls,literalCalls}});
+  const worker='syncWorker.triggerJobProcessing';
+  for(const action of ['pull','push']) {
+    const endpoint=`/api/integrations/quickbooks/sync/${action}`;
+    const handler=reviewedHandler(file,row(endpoint,['operations.execute',worker],[`operations.execute:quickbooks.queue_${action}`]));
+    assert.equal(handler.definition.id,'accounting.quickbooks');
+    assert.equal(handler.definition.variant,action);
+    assert.equal(reviewedHandler(file,row(endpoint,[worker])).definition,undefined);
+  }
+  const trigger=reviewedHandler(file,row('/api/integrations/quickbooks/jobs/trigger',[worker,'resolveQuickBooksPreferencesFromOrgPreferences','runQuickBooksSyncWorkerForOrg']));
+  assert.equal(trigger.definition.variant,'trigger_job');
 });
 test('platform authority cannot be inferred from registration, wrong role, selector or absent step-up',()=>{
   const key='PATCH /api/platform/orgs/:orgId',id='platform.organizations.update',row={at:'server/routes/platform.ts:1',method:'PATCH',path:key.slice(6),guards:['requirePlatformOperatorOr404','requireStepUp'],handlerEvidence:{calls:['editPlatformOrganization']}};
@@ -46,6 +61,15 @@ test('compositions require source edges, installed read leaves and independent s
   assert.ok(compositionFailures({...source,routes:[{...source.routes[0],guards:[]}]},mounted,expected).length);
 });
 
+test('composition source follows a same-scope named reader and fails closed on an unresolved reader',()=>{
+  const source=`function register(ops) {
+    async function named(actor, input) { return ops.readWithReceipt('native.leaf', actor, input); }
+    ops.registerComposedRead(defineStaffRead({id:'example.project',read:named}));
+  }`;
+  assert.deepEqual(compositionSource(source),{edges:{'example.project':['native.leaf']},errors:[]});
+  assert.deepEqual(compositionSource(source.replace('read:named','read:unknownReader')),{edges:{},errors:['unresolved composition body']});
+});
+
 test('loop mounts follow handler attachment, not declared paths, verbs or unselected entries',()=>{
   const fixture=`import {defineStaffRead} from '../operations';
     const a=defineStaffRead({transports:[{method:'GET',path:'/active'},{method:'POST',path:'/metadata-only'}]});
@@ -60,6 +84,24 @@ test('loop mounts follow handler attachment, not declared paths, verbs or unsele
   assert.deepEqual(scan(fixture.replace('app.route(t.path)','app.route("/different")')).sites.map(s=>s.path),['/different']);
   assert.match(scan(fixture.replace('read(req)','different(req)')).sites[0].handler.getText(),/different\(req\)/);
   assert.ok(scan(fixture.replace('async(req,res)=>res.json(read(req))','missingHandler')).issues.length);
+});
+
+test('conditional operation metadata cannot hide a changed or untraceable mount',()=>{
+  const fixture=`import {defineStaffRead} from '../operations';
+    function operation(name){return defineStaffRead({transports:[{method:'GET',path:'/native'}],
+      ...(name==='public' && {mcpRead:{project:v=>v}})});}
+    function mount(app){for(const op of [operation('public')]){
+      const {method,path}=op.transports[0];const route=app.route(path);
+      route[method.toLowerCase()](auth,(req,res)=>res.json(read(req)));}}`;
+  const scan=source=>loopMounts(ts.createSourceFile('server/routes/fixture.ts',source,ts.ScriptTarget.Latest,true).statements.at(-1),'app',()=>assert.fail('unexpected import'));
+  const original=scan(fixture);
+  assert.deepEqual(original.issues,[]);
+  assert.deepEqual(original.sites.map(s=>[s.method,s.path]),[['GET','/native']]);
+  for(const replacement of ["{transports:[{method:'POST',path:'/different'}]}",'{read:otherRead}','unknownMetadata(name)']) {
+    const unresolved=scan(fixture.replace('{mcpRead:{project:v=>v}}',replacement));
+    assert.equal(unresolved.issues.length,1);
+    assert.deepEqual(unresolved.sites,[]);
+  }
 });
 
 test('constant operation/guard tuples preserve exact role gates and require a trailing handler',()=>{

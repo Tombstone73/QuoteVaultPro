@@ -52,7 +52,11 @@ describe("provider discovery to policy-enforced V1 execution", () => {
   beforeEach(() => jest.clearAllMocks());
 
   it("passes trusted actor grants into discovery on every iterative runtime decision", async () => {
-    const catalog = jest.fn((trusted: any) => service.catalog(trusted));
+    const catalogInputs: unknown[] = [];
+    const catalog = jest.fn((trusted: any) => {
+      catalogInputs.push({ ...trusted, analysisObservations: [...trusted.analysisObservations] });
+      return service.catalog(trusted);
+    });
     const runtime = new CleanAssistantOperatorRuntime({
       decide: async ({ toolCatalog, observations }) => {
         expect(toolCatalog.map(tool => tool.name)).not.toContain("products.get_pricing");
@@ -68,7 +72,10 @@ describe("provider discovery to policy-enforced V1 execution", () => {
     expect(result.status).toBe("completed");
     expect(result.observations).toEqual([expect.objectContaining({ toolName: "orders.get_summary", status: "succeeded" })]);
     expect(catalog).toHaveBeenCalledTimes(2);
-    expect(catalog).toHaveBeenCalledWith(context);
+    expect(catalogInputs).toEqual([
+      { ...context, analysisObservations: [] },
+      { ...context, analysisObservations: result.observations },
+    ]);
   });
 
   it("discovers a customer by name then reads only the resolved tenant customer", async () => {
