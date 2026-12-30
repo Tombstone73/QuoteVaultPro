@@ -4,10 +4,11 @@ import { expect, test } from '@jest/globals';
 
 const source = fs.readFileSync(path.join(process.cwd(), 'client/src/components/orders/CloseJobOverrideDialog.tsx'), 'utf8');
 
-test('Close Job Override uses the canonical preview before deciding whether production must run', () => {
-  expect(source).toContain('if (!previewQuery.data?.productionComplete)');
+test('the full close uses the reviewed administrative action and production-only retains its own operation', () => {
+  expect(source).toContain('if (productionOnly) {');
   expect(source).toContain('/complete-production');
   expect(source).toContain('/reconcile-historical-fulfillment');
+  expect(source).toContain('expectedPreviewToken: previewQuery.data?.previewToken');
 });
 
 test('Close Job Override actions render only from the backend canonical eligibility projection', () => {
@@ -18,7 +19,7 @@ test('Close Job Override actions render only from the backend canonical eligibil
   expect(source).toContain('label?: string');
 });
 
-test('Close Job Override requires a live bootstrap acknowledgement when any remaining line has no owner', () => {
+test('production-only completion retains a live bootstrap acknowledgement', () => {
   expect(source).toContain('productionStarted: boolean');
   expect(source).toContain('activeProductionJobCount: number');
   expect(source).toContain('requiresProductionBootstrap: boolean');
@@ -37,8 +38,8 @@ test('Close Job Override turns structured backend failures into an operator-safe
   expect(source).toContain('overrideErrorDescription(error)');
 });
 
-test('a production conflict offers an explicit resolution and blocks ordinary close submission', () => {
-  expect(source).toContain('if (hasProductionBypassConflict(previewQuery.data)) return;');
+test('production-only conflicts still offer a separate explicit reconciliation', () => {
+  expect(source).toContain('productionOnly && hasProductionBypassConflict(previewQuery.data)');
   expect(source).toContain('Production was completed');
   expect(source).toContain('Production was not required');
   expect(source).toContain('/production-bypass-conflict/reconcile');

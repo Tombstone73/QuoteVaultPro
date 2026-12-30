@@ -21,6 +21,8 @@ import { canonicalOrderOperations } from '../orders/canonicalOrderOperations';
 import { projectCanonicalProductionObligations } from '../orderProductionCompletionPolicy';
 import { listProductionExecutionConflicts } from '../productionBypassConflictService';
 import { canCloseJobOverrideFromCanonicalObligations } from './closeJobOverrideEligibility';
+import { readAdministrativeCloseDependencies } from './administrativeJobClose';
+import type { StaffOperationTransaction } from '../../operations';
 import { operationalCompletionOrderPatch, OPERATIONALLY_COMPLETE_STATUS } from '@shared/orderOperationalStatus';
 import { lockOrderProductionOverrideLines } from '../orderProductionOverrideBoundary';
 import { createHash } from 'node:crypto';
@@ -150,7 +152,7 @@ export class FulfillmentService {
   }
 
   /** Read-only preview used by the Close Job Override confirmation. */
-  async getHistoricalFulfillmentReconciliationPreview(orgId: string, orderId: string) {
+  async getHistoricalFulfillmentReconciliationPreview(orgId: string, orderId: string, administrativeClose = false) {
     const [order] = await this.dbInstance
       .select({
         id: orders.id,
@@ -211,7 +213,8 @@ export class FulfillmentService {
       activeOwnerCountByLineItemId.set(job.lineItemId, (activeOwnerCountByLineItemId.get(job.lineItemId) ?? 0) + 1);
     }
     const productionObligations = projectCanonicalProductionObligations({ lines: productionLines, activeOwnerCountByLineItemId });
-    const bypassedPhysicalLineIds = productionLines.filter((line) => line.productionBypassed === true && line.lineItemRole !== 'parent'
+    const bypassedPhysicalLineIds = productionLines.filter((line) => line.lineItemRole !== 'parent'
+      && (line.productionBypassed === true || administrativeClose && activeOwnerCountByLineItemId.has(line.id))
       && productionObligations.some((obligation) => obligation.lineItemId === line.id && obligation.state === 'not_production_required'))
       .map((line) => line.id);
     const productionConflicts = await listProductionExecutionConflicts(this.dbInstance, orgId, orderId, bypassedPhysicalLineIds);
@@ -226,13 +229,18 @@ export class FulfillmentService {
     });
     // Bind confirmation to authoritative mutation inputs, not React labels or
     // read timestamps. Execution recomputes this under the workflow locks.
+    const closeDependencies = administrativeClose
+      ? await readAdministrativeCloseDependencies(this.dbInstance as unknown as StaffOperationTransaction, { organizationId: orgId, orderId })
+      : null;
     const previewToken = createHash('sha256').update(JSON.stringify({ order,
       lines: [...productionLines].sort((a,b) => a.id.localeCompare(b.id)),
       jobs: [...productionJobRows].sort((a,b) => a.id.localeCompare(b.id)),
       quantities: [...physicalLines].sort((a,b) => a.id.localeCompare(b.id)),
+      ...(closeDependencies ? { closeDependencies } : {}),
     })).digest('hex');
 
-    const productionComplete = remainingProductionQuantity === 0;
+    const productionComplete = remainingProductionQuantity === 0 && (!administrativeClose ||
+      (activeProductionJobCount === 0 && productionConflicts.length === 0 && !closeDependencies?.runs.length));
     const alreadyOperationallyComplete = remainingFulfillmentQuantity === 0;
     const activeRepack = remainingFulfillmentQuantity > 0 && await hasActiveRepackDraft(this.dbInstance, orgId, orderId);
 
@@ -260,7 +268,10 @@ export class FulfillmentService {
       // This is the sole eligibility projection for Close Job Override. It
       // deliberately uses the same canonical line quantities as the mutation,
       // rather than parent status badges that may contradict those quantities.
-      canCloseJobOverride: !activeRepack && canCloseJobOverrideFromCanonicalObligations({
+      closeJobOverrideBlocker: closeDependencies?.blocker ?? null,
+      canCloseJobOverride: administrativeClose
+        ? !isCanceledOrder(order) && order.state !== 'closed' && !closeDependencies?.blocker
+        : !activeRepack && canCloseJobOverrideFromCanonicalObligations({
         canceled: isCanceledOrder(order),
         remainingProductionQuantity,
         remainingFulfillmentQuantity,

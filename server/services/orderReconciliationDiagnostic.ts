@@ -128,7 +128,7 @@ export async function getOrderReconciliationDiagnostic(input: {
     const repository = new FulfillmentDashboardRepo(reader);
     const quantities = await repository.listLineEligibility(input.organizationId, { orderIds: [order.id] });
     const canonicalPreview = await new FulfillmentService({ dbInstance: reader, dashboardRepo: repository })
-      .getHistoricalFulfillmentReconciliationPreview(input.organizationId, order.id);
+      .getHistoricalFulfillmentReconciliationPreview(input.organizationId, order.id, true);
     const resolvedOwners = lineIds.length ? await resolveActiveProductionOwners(tx, { organizationId: input.organizationId, lineItemIds: lineIds }) : new Map();
     const activeJobs = jobs.filter(job => !isTerminalStatus(job.status) && job.stationKey.toLowerCase() !== 'fulfillment');
     const counts = new Map<string, number>();
