@@ -894,6 +894,9 @@ export function registerProductRoutes(
       if (error instanceof CanonicalProductPricingError) {
         return res.status(400).json({ success: false, code: error.code, message: error.message, findings: error.findings });
       }
+      if (error instanceof StaffOperationError) {
+        return res.status(error.status).json({ success: false, message: error.message });
+      }
       console.error("[PRODUCT_EDITOR_SAVE] Transaction failed", error);
       return res.status(500).json({ success: false, message: "Product Save failed; no changes were committed. Retry or contact support." });
     }

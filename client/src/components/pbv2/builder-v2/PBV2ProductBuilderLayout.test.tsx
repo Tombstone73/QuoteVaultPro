@@ -67,8 +67,6 @@ describe("PBV2ProductBuilderLayout", () => {
         onUpdateOptionRules={jest.fn()}
         onUpdatePricingMatrix={jest.fn()}
         onRepairPricingMatrix={jest.fn()}
-        onSave={jest.fn()}
-        onPublish={jest.fn()}
         onExportJson={jest.fn()}
         onImportJson={jest.fn()}
       />;

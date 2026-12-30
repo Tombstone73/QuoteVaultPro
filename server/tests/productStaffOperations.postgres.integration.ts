@@ -413,7 +413,7 @@ test('legacy CSV template and export are native delivery; staged GO rolls back l
   const endpoint=`/api/products/${csvProduct.id}/pbv2`;
   expect((await request(app).get(`${endpoint}/tree`).expect(200)).body.data).toMatchObject({draft:null,active:null});
   const treeJson={schemaVersion:2,status:'DRAFT',nodes:{},edges:[],rootNodeIds:[],meta:{pricingV2:{base:{perPieceCents:250}}}};
-  await request(app).put(`${endpoint}/draft`).send({treeJson,skipAutoActivation:true}).expect(200);
+  await request(app).put(`${endpoint}/draft`).send({treeJson,createDraft:true,skipAutoActivation:true}).expect(200);
   await expectConfigurationRoundTrips(app,csvProduct.id);
 });
 
@@ -500,15 +500,23 @@ test('large CSV stages complete independent groups and diagnostics dispatch has 
   const dispatch=await registry.readWithReceipt('product_intake.readiness',actor,{});expect(dispatch.data).toEqual({enabled:native.body.data.enabled,featureReviewEnabled:native.body.data.featureReviewEnabled,canAttemptLiveAi:native.body.data.canAttemptLiveAi});
 });
 
-test('native auto-on-save and GO follow the same activation policy; overrides survive disabling and only native reads return the JSON',async()=>{
+test('active products require an explicit draft, and overrides stay independent of configuration saves',async()=>{
   const {organizationId,app,actor,gateway,registry}=await staffFixture();
   await db.update(organizations).set({pbv2ActivationMode:'auto_on_save'}).where(eq(organizations.id,organizationId));
   const [p]=await db.insert(products).values({organizationId,name:'Auto',description:''}).returning();
   const treeJson={schemaVersion:2,status:'DRAFT',nodes:{},edges:[],rootNodeIds:[],meta:{pricingV2:{base:{perPieceCents:250}}}};
-  const base=`/api/products/${p.id}/pbv2`;const saved=await request(app).put(`${base}/draft`).send({treeJson}).expect(200);
-  expect(saved.body.activationResult).toMatchObject({activated:true});
-  const reviewed=await dispatchNativeGoFixture(app,gateway,actor,'products.edit_draft_configuration',{productId:p.id,treeJson});await reviewed.go().expect(200);
-  expect((await db.select().from(products).where(eq(products.id,p.id)))[0].pbv2ActiveTreeVersionId).not.toBe(saved.body.data.id);
+  const base=`/api/products/${p.id}/pbv2`;
+  await request(app).put(`${base}/draft`).send({treeJson}).expect(409);
+  expect(await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.productId,p.id))).toHaveLength(0);
+  const saved=await request(app).post(`/api/products/${p.id}/save-live-configuration`).send({
+    expectedProductUpdatedAt:p.updatedAt.toISOString(),expectedActiveTreeVersionId:null,product:{},treeJson,confirmWarnings:true,
+  }).expect(200);
+  const activeId=saved.body.data.activeTreeVersionId;
+  expect(activeId).toEqual(expect.any(String));
+  const reviewed=await dispatchNativeGoFixture(app,gateway,actor,'products.edit_draft_configuration',{
+    productId:p.id,treeJson,createDraft:true,
+  });await reviewed.go().expect(200);
+  expect((await db.select().from(products).where(eq(products.id,p.id)))[0].pbv2ActiveTreeVersionId).toBe(activeId);
   const v=await request(app).post(`${base}/override/save`).send({treeJsonText:JSON.stringify(treeJson),enable:true}).expect(200);
   expect(v.body.data.enabled).toBe(true);
   await (await dispatchNativeGoFixture(app,gateway,actor,'products.edit_override',{productId:p.id,change:{kind:'disable'}})).go().expect(200);
@@ -1241,7 +1249,7 @@ test('tested unpublished drafts share the production calculator, bind all cells,
     {formJson:JSON.stringify({...browserForm,treeJson:{...tree,schemaVersion:'bad'}})}).catch(error=>error);
   expect(invalid).toMatchObject({status:400,issues:expect.any(Array)});
 
-  const input=vinylChange(product.id,version.id);
+  const input={...vinylChange(product.id,version.id),createDraft:true};
   await expect(registry.preview('products.edit_draft_configuration',{...actor,organizationRole:'member'},input)).rejects.toMatchObject({status:404});
   const wrong={...input,pricingChecks:[{...input.pricingChecks[0],expectedTotalCents:999}]};
   await expect(registry.preview('products.edit_draft_configuration',actor,wrong)).rejects.toMatchObject({
@@ -1322,6 +1330,7 @@ test('choice base percentage checks dynamic unit ceiling, preserves other choice
   const operation = 'products.edit_draft_configuration';
   const input = {
     productId: product.id, sourceTreeVersionId: source.id,
+    createDraft:true,
     candidate: { options: [{ kind: 'set_choice_base_percentage', input: 'contour', choice: 'yes', percent: 10, rounding: 'unit_cent_up' }] },
     pricingChecks,
   };
@@ -1400,7 +1409,9 @@ test('a tested active-product save publishes once, preserves the unrelated draft
     pricingChecks:['no','yes'].map(choice=>({label:choice,width:4,height:4,quantity:240,selections:{contour:choice},
       expectedTotalCents:choice==='yes'?8640:7680})),
   };
-  const earlierDraftReview = await dispatchNativeGoFixture(app,gateway,actor,draftOperation,input);
+  const draftInput = {...input,createDraft:true};
+  await expect(registry.preview(draftOperation,actor,input)).rejects.toThrow(/Use Save Changes/);
+  const earlierDraftReview = await dispatchNativeGoFixture(app,gateway,actor,draftOperation,draftInput);
   const draftURL = `/api/products/${product.id}/pbv2/draft`;
   const unrelatedTree = structuredClone(tree);
   unrelatedTree.nodes.contour.input.defaultValue = 'yes';
@@ -1408,7 +1419,7 @@ test('a tested active-product save publishes once, preserves the unrelated draft
     .send({treeJson:unrelatedTree,createDraft:true,skipAutoActivation:true}).expect(200);
   const [unrelated] = await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.id,draft.body.data.id));
   await earlierDraftReview.go().expect(409);
-  await expect(registry.preview(draftOperation,actor,input)).rejects.toThrow(/already has an unpublished draft/);
+  await expect(registry.preview(draftOperation,actor,draftInput)).rejects.toThrow(/already has an unpublished draft/);
   const collision = await request(app).put(draftURL).send({treeJson:tree,createDraft:true,skipAutoActivation:true}).expect(409);
   expect(collision.body.message).toMatch(/already has an unpublished draft/);
   await request(app).put(draftURL).send({
@@ -1434,6 +1445,14 @@ test('a tested active-product save publishes once, preserves the unrelated draft
   const [before] = await db.select().from(products).where(eq(products.id,product.id));
   expect(before.pbv2ActiveTreeVersionId).toBe(source.id);
 
+  const editorSave = `/api/products/${product.id}/save-live-configuration`;
+  const invalid = await request(app).post(editorSave).send({
+    expectedProductUpdatedAt: before.updatedAt.toISOString(), expectedActiveTreeVersionId: source.id,
+    product:{name:'Must roll back',pricingFormula:'total_sqft * ('},treeJson:tree,confirmWarnings:true,
+  }).expect(400);
+  expect(invalid.body.message).toMatch(/Manual Formula is invalid/);
+  expect((await db.select().from(products).where(eq(products.id,product.id)))[0]).toEqual(before);
+
   const preview = await registry.preview(operation,actor,input);
   const display = presentNativeReview(operation,preview);
   expect(display?.title).toBe('Save and publish changes to Disposable Active Film');
@@ -1458,6 +1477,25 @@ test('a tested active-product save publishes once, preserves the unrelated draft
   expect(price.body.linePrice).toBe(86.4);
   expect((await db.select().from(quoteLineItems).where(eq(quoteLineItems.id,quoteLine.id)))[0]).toEqual(quoteLine);
   expect((await db.select().from(orderLineItems).where(eq(orderLineItems.id,orderLine.id)))[0]).toEqual(orderLine);
+
+  const { ExistingProductEditService } = await import('../services/assistant/existingProductEditService');
+  const legacy = new ExistingProductEditService();
+  const legacyEdit = {organizationId,productId:product.id,operations:{operations:[
+    {op:'update_pbv2_option_configuration',mutations:[
+      {kind:'set_choice_base_percentage',input:'contour',choice:'yes',percent:15,rounding:'line_total'},
+    ]},
+  ]}};
+  const legacyProposal = await legacy.buildProposal(legacyEdit);
+  expect(legacyProposal).toMatchObject({treeId:newId,sourceLifecycle:'ACTIVE',canonicalOperationReference:'products.save_live_editor_configuration.v1'});
+  const savedLegacy = await legacy.execute({...legacyEdit,expectedFingerprint:legacyProposal.fingerprint,userId});
+  const legacyPrice = await request(app).post('/api/quotes/calculate').send({
+    productId:product.id,width:4,height:4,quantity:240,expectedTreeVersionId:savedLegacy.treeId,
+    optionSelectionsJson:{contour:{value:'yes'}},
+  }).expect(200);
+  expect(legacyPrice.body.linePrice).toBe(88.32);
+  expect((await db.select().from(pbv2TreeVersions).where(eq(pbv2TreeVersions.id,unrelated.id)))[0]).toEqual(unrelated);
+  await expect(legacy.execute({...legacyEdit,expectedFingerprint:legacyProposal.fingerprint,userId}))
+    .rejects.toMatchObject({code:'EXISTING_PRODUCT_EDIT_STALE'});
 });
 
 test('a tested review can update an explicitly selected saved draft without activating the product', async () => {

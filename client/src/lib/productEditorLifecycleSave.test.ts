@@ -2,6 +2,14 @@ import { describe, expect, test } from "@jest/globals";
 import { completeDeferredProductLifecycle, isolateProductEditorLifecycleChange } from "./productEditorLifecycleSave";
 
 describe("completeDeferredProductLifecycle", () => {
+  test("creates new products inactive until their requested live configuration is ready", () => {
+    expect(isolateProductEditorLifecycleChange({
+      isNewProduct: true, currentIsActive: undefined, payload: { name: "Banner", isActive: true },
+    })).toEqual({
+      productPayload: { name: "Banner", isActive: false }, deferredLifecycle: { desiredIsActive: true },
+    });
+  });
+
   test("keeps unchanged active availability out of an ordinary Draft save", () => {
     const result = isolateProductEditorLifecycleChange({
       isNewProduct: false,
