@@ -98,6 +98,7 @@ import { selectCurrentOrderPreviewAttachments } from "../services/orders/orderLi
 import { requireOrderConcurrencyTimestamp } from "@shared/orderConcurrencyTimestamp";
 import { serializeOrderBusinessDate } from "@shared/orderBusinessDate";
 import { ensureOrderBackedInvoiceForOrderInTransaction } from "../invoicesService";
+import { assertBillableLinePrices, assertSavedOrderLinePrice } from "../lib/commercialLinePriceValidation";
 import { digitsOnlySearchTerm, normalizeOrderSearchTerm, orderSearchTokens, parseOrderSearchDate } from "../lib/orderListSearch";
 import {
     buildInitialOrderStatusFields,
@@ -1720,14 +1721,14 @@ export class OrdersRepository {
         invoiceAuditSource?: "order_created" | "quote_converted" | "inbound_order";
         /** Opt-in policy for workflows that must defer all production intake. */
         productionIntakePolicy?: ProductionIntakePolicy;
-    }): Promise<OrderWithRelations> {
+    }, copyLines?: ReadonlyArray<{ id: string; parentLineItemId?: string | null }>): Promise<OrderWithRelations> {
         // Direct Orders must never commit without their normal linked draft
         // invoice. Quote conversion and inbound conversion already supply a
         // transaction-scoped repository, so this outer transaction safely
         // composes with those workflows as a savepoint.
         if (!this.atomicConversionScoped) {
             return withOperationalEventScope(() => this.dbInstance.transaction(async (tx) => {
-                return this.withExecutor(tx, true).createOrder(organizationId, data);
+                return this.withExecutor(tx, true).createOrder(organizationId, data, copyLines);
             }));
         }
         await this.validateOrderIdentity(organizationId, data.customerId ?? null, data.contactId ?? null);
@@ -1977,7 +1978,9 @@ export class OrdersRepository {
             }
 
             const convertedLineIds = new Map(data.lineItems.filter(li => li.quoteLineItemId).map(li => [li.quoteLineItemId!, randomUUID()]));
+            const copiedLineIds = new Map(copyLines?.map(line => [line.id, randomUUID()]));
             const lineItemsData = data.lineItems.map((li, index) => {
+                const copy = copyLines?.[index];
                 const designSnapshot = lineItemsWithSnapshots[index];
                 const totalRaw =
                     (li as any).totalPrice ??
@@ -2030,9 +2033,10 @@ export class OrdersRepository {
                 return {
                     orderId: order.id,
                     redoSourceLineItemId: li.redoSourceLineItemId ?? null,
-                    id: li.quoteLineItemId ? convertedLineIds.get(li.quoteLineItemId) : undefined,
+                    id: copy ? copiedLineIds.get(copy.id) : li.quoteLineItemId ? convertedLineIds.get(li.quoteLineItemId) : undefined,
                     quoteLineItemId: li.quoteLineItemId || null,
-                    parentLineItemId: li.quoteLineItemId && li.parentLineItemId ? convertedLineIds.get(li.parentLineItemId) ?? null : null,
+                    parentLineItemId: copy?.parentLineItemId ? copiedLineIds.get(copy.parentLineItemId) ?? null
+                        : li.quoteLineItemId && li.parentLineItemId ? convertedLineIds.get(li.parentLineItemId) ?? null : null,
                     productId: li.productId,
                     productVariantId: (li as any).productVariantId || (li as any).variantId || null,
                     productType: (li as any).productType || 'wide_roll',
@@ -2089,6 +2093,7 @@ export class OrdersRepository {
                     isTaxableSnapshot: isTaxableSnapshotSafe,
                 } as typeof orderLineItems.$inferInsert;
             });
+            await assertBillableLinePrices(tx, organizationId, lineItemsData);
             const createdLineItems = lineItemsData.length ? await tx.insert(orderLineItems).values(lineItemsData).returning() : [];
             return { order, lineItems: createdLineItems };
         }).catch((error) => {
@@ -3087,6 +3092,7 @@ export class OrdersRepository {
             parentPriceMode: (lineItem as any).parentPriceMode ?? "sum_children",
             childCalculatedTotalCents: (lineItem as any).childCalculatedTotalCents ?? null,
         };
+        await assertSavedOrderLinePrice(this.dbInstance, orderRow.organizationId, lineItemInsert);
         const [created] = await this.dbInstance.insert(orderLineItems).values(lineItemInsert).returning();
         return created;
     }

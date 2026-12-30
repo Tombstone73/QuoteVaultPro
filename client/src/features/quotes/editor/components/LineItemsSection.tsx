@@ -302,12 +302,7 @@ function buildOptionSelectionsRecordFromSelectedOptions(selectedOptions: any[] |
 }
 
 function useDebouncedEffect(effect: () => void, deps: any[], delayMs: number) {
-  const first = useRef(true);
   useEffect(() => {
-    if (first.current) {
-      first.current = false;
-      return;
-    }
     const t = setTimeout(() => effect(), delayMs);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1065,12 +1060,18 @@ export function LineItemsSection({
             selections: savedSelections,
           })
         : "";
+      // The edit snapshot also exists for newly added, unpriced rows.
+      // Matching its initial dimensions and quantity does not prove a price was calculated.
+      const pricedLine = Number(expandedItem.linePrice) > 0 ||
+        (expandedItem.pbv2SnapshotJson?.pricing?.totalCents != null &&
+         (expandedProduct.allowZeroPrice === true || getQuoteLineItemPriceOverrideMode(expandedItem) != null));
       const pricingInputsMatchSaved = Boolean(saved && pricingFingerprint === savedFingerprint);
       const optionsValid = !isExpandedTreeV2 || optionsV2Valid || expandedSkipsPrintOptionValidation;
       if (!shouldRequestQuoteLineItemPricingPreview({
         fingerprint: pricingFingerprint,
         lastRequestedFingerprint: lastPricingFingerprintRef.current,
         pricingInputsMatchSaved,
+        hasCalculatedPrice: pricedLine,
         optionsValid,
       })) {
         setCalcError(null);

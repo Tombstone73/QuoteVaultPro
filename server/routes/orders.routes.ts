@@ -252,6 +252,7 @@ import { mergeOrderHeaderWithCustomerSnapshot, normalizeOrderPatchFulfillmentMet
 import { classifyTerminalOrderPatch } from "@shared/terminalOrderEditPolicy";
 import { canOverrideCustomerCredit, CustomerCreditPolicyError } from "../services/customerCreditPolicyService";
 import { loadPbv2AccountPricingSettings } from "../services/pricing/pbv2AccountPricing";
+import { assertBillableLinePrices, assertSavedOrderLinePrice, needsCommercialPrice } from "../lib/commercialLinePriceValidation";
 import { canonicalFulfillmentOperations } from "../services/fulfillment/canonicalFulfillmentOperations";
 import { parseUpsPayerInput } from "../services/ups/upsPayers";
 import { FulfillmentHttpError } from "../services/fulfillment/types";
@@ -2450,7 +2451,8 @@ export async function registerOrderRoutes(
             const { upsPayer: rawUpsPayer, ...fields } = body;
             const upsPayer = rawUpsPayer === undefined ? undefined : parseUpsPayerInput(rawUpsPayer);
             // Validate the order data (excluding line items for now)
-            const { lineItems, idempotencyKey: _bodyIdempotencyKey, creditOverride, creditOverrideReason, jobNumber: _callerJobNumber, ...orderFields } = fields;
+            const { lineItems: submittedLines, idempotencyKey: _bodyIdempotencyKey, creditOverride, creditOverrideReason, jobNumber: _callerJobNumber, ...orderFields } = fields;
+            let lineItems = submittedLines;
 
             if (!lineItems || !Array.isArray(lineItems) || lineItems.length === 0) {
                 return { invalid: { success: false, message: "At least one line item is required", code: "ORDER_LINE_ITEMS_REQUIRED" } } as const;
@@ -2550,6 +2552,45 @@ export async function registerOrderRoutes(
                 }
             }
 
+            const unpriced = (item: any) => {
+                const pricing = resolvePersistedLineItemPricing({
+                    baseCalculatedTotalCents: item.pbv2SnapshotJson?.pricing?.totalCents ??
+                        Math.round(Number(item.totalPrice ?? item.linePrice ?? 0) * 100),
+                    quantity: item.quantity, body: item, specsJson: item.specsJson,
+                    legacyOverridePriceCents: item.overridePriceCents,
+                });
+                return needsCommercialPrice({ ...item, totalPrice: pricing.effectiveTotalCents / 100 }) &&
+                    productMap.get(item.productId)?.allowZeroPrice !== true;
+            };
+            if (lineItems.some(unpriced)) {
+                const { priceLineItem, loadPricingTreeForProduct } = await import("../services/pricing/PricingService");
+                const accountPricing = await loadPbv2AccountPricingSettings(organizationId, resolvedIdentity.customerId);
+                // A newly seeded editor line can reach Save before its first preview.
+                // Resolve that line through the same calculator before tax or persistence.
+                lineItems = await Promise.all(lineItems.map(async (item: any) => {
+                    if (!unpriced(item)) return item;
+                    const product = productMap.get(item.productId);
+                    if (!product) throw new StaffOperationError(404, "Product not found.");
+                    try {
+                        const tree = await loadPricingTreeForProduct(organizationId, product);
+                        const { pricingDimensions } = resolveProductMeasurement(product, tree.treeJson, item.width, item.height);
+                        const { selected } = resolveSavedLineItemOptionSelections(item, tree.treeJson, { includeDefaults: false });
+                        const priced = await priceLineItem({
+                            organizationId, productId: product.id, quantity: Number(item.quantity),
+                            ...pricingDimensions, accountPricing, pbv2TreeVersionIdOverride: tree.id,
+                            pbv2ExplicitSelections: selected,
+                        });
+                        return { ...item, totalPrice: priced.lineTotalCents / 100, linePrice: priced.lineTotalCents / 100,
+                            pricedAt: new Date(), pbv2TreeVersionId: priced.pbv2TreeVersionId,
+                            pbv2SnapshotJson: priced.pbv2SnapshotJson,
+                            optionSelectionsJson: { schemaVersion: 2, selected: priced.pbv2SnapshotJson.selections ?? {} },
+                            selectedOptions: priced.pbv2SnapshotJson.selectedOptions ?? [] };
+                    } catch {
+                        throw new StaffOperationError(422, `Could not calculate a selling price for ${product.name}. Review the line in the pricing calculator before saving.`);
+                    }
+                }));
+            }
+
             // Prepare line items with tax info (including tax category for SaaS tax)
             const lineItemsForTaxCalc: LineItemInput[] = lineItems.map((item: any) => {
                 const product = productMap.get(item.productId);
@@ -2572,6 +2613,9 @@ export async function registerOrderRoutes(
                     taxCategoryId: (item as any).taxCategoryId || null,
                 };
             });
+            await assertBillableLinePrices(db, organizationId, lineItems.map((item: any, index: number) => ({
+                ...item, totalPrice: lineItemsForTaxCalc[index].linePrice,
+            })));
 
             // Get ship-to address from customer if available (for SaaS tax zones)
             const shipTo = customer
@@ -5581,7 +5625,11 @@ export async function registerOrderRoutes(
             );
             return res.status(result.replayed ? 200 : 201).json({ success: true, data: { order: result.value } });
         } catch (error: any) {
-            if (error instanceof StaffOperationError && error.status === 404) return res.status(404).json({success:false,message:'Order not found.',code:'ORDER_NOT_FOUND'});
+            if (error instanceof StaffOperationError) return res.status(error.status).json({
+                success: false,
+                message: error.status === 404 ? "Order not found." : error.message,
+                code: error.status === 404 ? "ORDER_NOT_FOUND" : error.code,
+            });
             if (error instanceof OrderDuplicationError) {
                 return res.status(error.code === "ORDER_NOT_FOUND" ? 404 : 400).json({ success: false, message: error.message, code: error.code });
             }
@@ -6180,7 +6228,7 @@ export async function registerOrderRoutes(
             res.status(result.replayed ? 200 : 201).json({ success: true, data: { order: result.value } });
         } catch (error: any) {
             console.error("[QUOTE TO ORDER CONVERSION] failed", error);
-            if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message});
+            if (error instanceof StaffOperationError) return res.status(error.status).json({success:false,message:error.message,code:error.code});
             if (error?.code === "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD") {
                 return res.status(409).json({
                     success: false,
@@ -7429,10 +7477,13 @@ export async function registerOrderRoutes(
             const details={orderId:oldLineItem.orderId,orderNumber,lineItemId,description:oldLineItem.description,quantity:oldLineItem.quantity,previousUnit:oldLineItem.unitPrice,previousTotal:oldLineItem.totalPrice,nextUnitCents:pricing.effectiveUnitPriceCents,nextTotalCents:pricing.effectiveTotalCents,orderTotalBefore:financials.order.total,orderTotalAfter:financials.total,orderTaxAfter:financials.totals.taxAmount,override:payload,invoices:invoiceRows};
             return {summary:`Correct pricing of ${oldLineItem.description} on order ${orderNumber}`,details,revision:createHash('sha256').update(JSON.stringify([details,siblingFacts,oldLineItem.specsJson])).digest('hex')};},
         async execute(actor,{lineItemId,...payload},tx){const {organizationId,userId}=actor;const {oldLineItem,pricing}=await commercialCorrection(organizationId,lineItemId,payload,tx);
+                const specsJson = mergePricingIntoSpecsJson({ specsJson: oldLineItem.specsJson, pricing });
+                await assertSavedOrderLinePrice(tx, organizationId, { ...oldLineItem, specsJson,
+                    totalPrice: pricing.effectiveTotalCents / 100, overridePriceCents: pricing.hasPriceOverride ? pricing.effectiveTotalCents : null });
                 const [updated] = await tx
                     .update(orderLineItems)
                     .set({
-                        specsJson: mergePricingIntoSpecsJson({ specsJson: (oldLineItem as any).specsJson, pricing }),
+                        specsJson,
                         overridePriceCents: pricing.hasPriceOverride ? pricing.effectiveTotalCents : null,
                         overrideAt: pricing.hasPriceOverride ? new Date() : null,
                         overrideByUserId: pricing.hasPriceOverride ? userId : null,
@@ -7741,6 +7792,7 @@ export async function registerOrderRoutes(
                 updateData.unitPrice = (effectivePricing.effectiveUnitPriceCents / 100).toFixed(2);
                 updateData.totalPrice = (effectivePricing.effectiveTotalCents / 100).toFixed(2);
 
+                await assertSavedOrderLinePrice(tx, organizationId, { ...line, ...updateData });
                 if(preview){
                     const {calculateEditableOrderFinancialSnapshot}=await import('../services/orders/orderTaxCalculationService');
                     const rollup=await calculateEditableOrderFinancialSnapshot(tx,{organizationId,orderId:order.id,proposedLineTotal:{lineItemId,totalPrice:updateData.totalPrice}});
@@ -8156,6 +8208,9 @@ export async function registerOrderRoutes(
     type PreparedLineEdit=Awaited<ReturnType<typeof prepareLineEdit>>;
     async function writeLineEdit(tx:StaffOperationTransaction,plan:PreparedLineEdit,userName:string|null){
         const {organizationId,userId,lineItemId,updateData,customTitle,expectedUpdatedAt,oldLineItem,activeJob,hasRoutingChange,shouldReconcileProofGateRemoval,retireUnstartedPrepress,routingTargetState,requestUnstartedPrepress,proofApprovalManualOverride,oldLineItemWorkflowState}=plan;
+                if (updateData.totalPrice !== undefined) {
+                    await assertSavedOrderLinePrice(tx, organizationId, { ...oldLineItem, ...updateData });
+                }
                 let prepressReturnWorkflow: Awaited<ReturnType<typeof canonicalPrepressOperations.requestUnstartedLineInTransaction>> | undefined;
                 let withdrawalWorkflow: Awaited<ReturnType<typeof transitionLineItemWorkflowState>> | undefined;
                 if (hasRoutingChange || expectedUpdatedAt) {

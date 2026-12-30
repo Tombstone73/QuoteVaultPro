@@ -6,6 +6,8 @@ import { db } from "../db";
 import { hasOperationalEventScope, withOperationalEventScope } from '../services/operationalDependencyEvents';
 import { stageQuoteApprovalTransition } from '../services/quoteApprovalOperationalDependencies';
 import { calculateQuoteAggregateTotals } from "../routes/helpers/quoteTotals.helpers";
+import { assertBillableLinePrices, needsCommercialPrice } from "../lib/commercialLinePriceValidation";
+import { isCommerciallyRemovedLine } from "@shared/billableBundleLines";
 import {
     quotes,
     quoteLineItems,
@@ -622,6 +624,7 @@ export class QuotesRepository {
             };
             return enrichLineItemWithEffectivePricing(preparedItem);
         });
+        await assertBillableLinePrices(this.dbInstance, organizationId, lineItemsInput);
         const totals = calculateQuoteAggregateTotals({
             lineItems: lineItemsInput,
             taxRate: data.taxRate,
@@ -840,6 +843,7 @@ export class QuotesRepository {
                 );
 
             if (existingLineItems.length > 0) {
+                await assertBillableLinePrices(this.dbInstance, organizationId, existingLineItems);
                 const existingConfigMap = await this.getDesignConfigMap(
                     organizationId,
                     Array.from(new Set(existingLineItems.map((item) => item.productId).filter(Boolean))),
@@ -1194,6 +1198,7 @@ export class QuotesRepository {
             throw new Error(`Quote ${quoteId} not found`);
         }
 
+        await assertBillableLinePrices(this.dbInstance, quoteRow.organizationId, [lineItem]);
         const designSnapshot = materializeLineItemDesignSnapshot({
             config: await productDesignConfigRepository.getByProductId(quoteRow.organizationId, lineItem.productId, this.dbInstance),
             requestedNeedsDesignOverride: (lineItem as any).needsDesignOverride,
@@ -1280,6 +1285,8 @@ export class QuotesRepository {
                 quoteId: quoteLineItems.quoteId,
                 quantity: quoteLineItems.quantity,
                 linePrice: quoteLineItems.linePrice,
+                status: quoteLineItems.status,
+                parentLineItemId: quoteLineItems.parentLineItemId,
                 specsJson: quoteLineItems.specsJson,
                 pbv2SnapshotJson: quoteLineItems.pbv2SnapshotJson,
                 priceBreakdown: quoteLineItems.priceBreakdown,
@@ -1366,6 +1373,18 @@ export class QuotesRepository {
         if ((lineItem as any).requiresPrepress !== undefined) updateData.requiresPrepress = typeof (lineItem as any).requiresPrepress === 'boolean' ? (lineItem as any).requiresPrepress : null;
 
         if (quoteRow) {
+            const pricedLine = { ...currentLineItem, ...updateData };
+            if ((Object.hasOwn(updateData, "linePrice") || Object.hasOwn(updateData, "productId")) &&
+                needsCommercialPrice(pricedLine)) {
+                const [parent] = pricedLine.parentLineItemId ? await this.dbInstance.select({
+                    lineItemRole: quoteLineItems.lineItemRole, status: quoteLineItems.status,
+                }).from(quoteLineItems).where(and(
+                    eq(quoteLineItems.id, pricedLine.parentLineItemId), eq(quoteLineItems.quoteId, currentLineItem.quoteId!),
+                )).limit(1) : [];
+                if (parent?.lineItemRole !== "parent" || isCommerciallyRemovedLine(parent)) {
+                    await assertBillableLinePrices(this.dbInstance, quoteRow.organizationId, [pricedLine]);
+                }
+            }
             const designSnapshot = materializeLineItemDesignSnapshot({
                 config: await productDesignConfigRepository.getByProductId(
                     quoteRow.organizationId,
@@ -1518,6 +1537,7 @@ export class QuotesRepository {
         }
 
         // Attach temp items to the new quote and mark as finalized
+        await assertBillableLinePrices(this.dbInstance, organizationId, tempItems);
         // Note: We only update quoteId and isTemporary. Line items do NOT have a status column.
         const designConfigMap = await this.getDesignConfigMap(
             organizationId,

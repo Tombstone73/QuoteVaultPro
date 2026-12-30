@@ -85,6 +85,17 @@ test("the Quotes list and Converted tab count the first order without completing
   expect((await quoteRepo.getQuoteById(org, quote.id))!.lineItems.map(line => line.id)).toEqual(ids);
 });
 
+test("converting a legacy unpriced Quote line rolls back the Order and keeps its source intact", async () => {
+  const quote = await createQuote([4.4]);
+  const [line] = quote.lineItems;
+  await db.update(quoteLineItems).set({ linePrice: "0.00" }).where(eq(quoteLineItems.id, line.id));
+  const response = await convert(quote.id, [line.id]).expect(422);
+  expect(response.body.code).toBe("UNPRICED_COMMERCIAL_LINE");
+  expect(await db.select().from(orders).where(eq(orders.quoteId, quote.id))).toHaveLength(0);
+  const [stored] = await db.select().from(quoteLineItems).where(eq(quoteLineItems.id, line.id));
+  expect(stored.linePrice).toBe("0.00");
+});
+
 test("selected orders preserve source quantities, prices and notes, and finish the quote exactly once", async () => {
   const quote = await createQuote();
   const ids = quote.lineItems.map(line => line.id);

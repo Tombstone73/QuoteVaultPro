@@ -26,9 +26,10 @@ export function shouldRequestQuoteLineItemPricingPreview(input: {
   fingerprint: string;
   lastRequestedFingerprint: string;
   pricingInputsMatchSaved: boolean;
+  hasCalculatedPrice: boolean;
   optionsValid: boolean;
 }): boolean {
   if (!input.optionsValid) return false;
-  if (input.pricingInputsMatchSaved) return false;
+  if (input.pricingInputsMatchSaved && input.hasCalculatedPrice) return false;
   return input.fingerprint !== input.lastRequestedFingerprint;
 }

@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { Simulate } from "react-dom/test-utils";
 
 jest.mock("@/lib/queryClient", () => ({ apiRequest: jest.fn() }));
+jest.mock("@/lib/apiConfig", () => ({ getApiUrl: (path: string) => path }));
 let mockArtworkProps: any;
 jest.mock("@/components/LineItemAttachmentsPanel", () => ({ LineItemAttachmentsPanel: (props: any) => { mockArtworkProps = props; return <div data-testid="artwork-panel" />; } }));
 jest.mock("@/components/LineItemThumbnail", () => ({ LineItemThumbnail: () => <div data-testid="line-thumbnail" /> }));
@@ -266,6 +267,37 @@ test("switching a New Order Total Override to Unit Override starts from the disp
   } finally {
     await act(async () => root.unmount());
     host.remove(); client.clear();
+    jest.mocked(apiRequest).mockReset();
+  }
+});
+
+test("New Order prices a newly opened fixed-size line at quantity one without any edits", async () => {
+  const tree = { schemaVersion: 2, rootNodeIds: [], nodes: {}, meta: { pricingV2: { base: { perPieceCents: 440 } } } };
+  const line = { ...original, width: 24, height: 18, quantity: 1, linePrice: 0, priceBreakdown: { total: 0 } };
+  const product = { id: line.productId, name: "Yard Signs 24x18", measurementMode: "quantity_only", pbv2ActiveTreeVersionId: "sign-tree", optionTreeJson: tree, optionsJson: [] } as any;
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  client.setQueryData(["/api/products", line.productId, "pbv2/tree", "sign-tree"], tree);
+  jest.mocked(apiRequest).mockResolvedValue({ json: async () => ({ linePrice: 4.4, pbv2TreeVersionId: "sign-tree" }) } as any);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  function Editor() {
+    const [current, setCurrent] = useState(line);
+    return <LineItemsSection createTarget="order" quoteId={null} readOnly={false} lineItems={[current]} products={[product]}
+      expandedKey={current.id!} onExpandedKeyChange={() => undefined} onCreateDraftLineItem={async () => null}
+      onUpdateLineItem={(_key, patch) => setCurrent(previous => ({ ...previous, ...patch }))}
+      onDuplicateLineItem={() => undefined} onRemoveLineItem={() => undefined} />;
+  }
+  try {
+    await act(async () => root.render(<QueryClientProvider client={client}><Editor /></QueryClientProvider>));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)); });
+    expect(jest.mocked(apiRequest).mock.calls.some(([method, url, payload]) =>
+      method === "POST" && url === "/api/quotes/calculate" && (payload as any).quantity === 1)).toBe(true);
+    expect(host.textContent).toContain("$4.40");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    client.clear();
     jest.mocked(apiRequest).mockReset();
   }
 });
