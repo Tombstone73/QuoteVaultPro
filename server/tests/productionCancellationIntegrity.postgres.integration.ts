@@ -148,6 +148,19 @@ test('a failed final Order write rolls back administrative work and releases no 
  expect((await db.select().from(inventoryReservations).where(eq(inventoryReservations.id, reservation.id)))[0].status).toBe('RELEASED');
 });
 
+test('an already closed legacy Order can retire residual ownership without replacing its close timestamp', async () => {
+ const f = await fixture(false);
+ const closedAt = '2026-01-01T00:00:00.000Z';
+ await db.update(orders).set({ state: 'closed', status: 'completed', closedAt }).where(eq(orders.id, f.order.id));
+ const prior = (await closePreview(f).expect(200)).body.data;
+ expect(prior).toMatchObject({ orderState: 'closed', canCloseJobOverride: true });
+ await close(f, prior.previewToken).expect(200);
+ const [after] = await db.select().from(orders).where(eq(orders.id, f.order.id));
+ expect(new Date(after.closedAt!).toISOString()).toBe(closedAt);
+ const settled = (await closePreview(f)).body.data;
+ expect(settled).toMatchObject({ productionComplete: true, alreadyOperationallyComplete: true, canCloseJobOverride: false });
+});
+
 test('same-station terminal uniqueness cannot strand a retained active line: cancellation rolls back',async()=>{
  const f=await fixture();const result=await cancel(f);
  expect(result.status).toBe(409);expect(result.body.code).toBe('PRODUCTION_CANCELLATION_OWNER_REQUIRED');

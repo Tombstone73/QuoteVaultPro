@@ -10,7 +10,7 @@ import { FulfillmentDashboardRepo, PickupRepo, ShipmentRepo, remainingPackageAll
 import { defaultShipmentCarrierFromSettings, inheritedShipmentCarrier } from '@shared/shippingCarrier';
 import { planPackageTracking } from './packageTracking';
 import { FulfillmentHttpError } from './types';
-import { isCanceledOrder } from '@shared/operationalState';
+import { isCanceledOrder, isTerminalProductionStatus } from '@shared/operationalState';
 import { isFulfillmentQueueEligibleOrder } from './eligibility';
 import { BillingInvoiceAutomationService, billingInvoiceAutomationService, type BillingInvoiceAutomationResult } from '../billingInvoiceAutomation';
 import { reconcileOrderAutoCloseFailSoft } from '../orderAutoCloseService';
@@ -203,9 +203,7 @@ export class FulfillmentService {
         .where(and(eq(productionJobs.organizationId, orgId), eq(productionJobs.orderId, orderId))),
     ]);
     const nonFulfillmentProductionJobs = productionJobRows.filter((job) => String(job.stationKey || '').toLowerCase() !== 'fulfillment');
-    const activeProductionJobs = nonFulfillmentProductionJobs.filter((job) =>
-      !['done', 'void', 'canceled', 'cancelled'].includes(String(job.status || '').toLowerCase()),
-    );
+    const activeProductionJobs = nonFulfillmentProductionJobs.filter((job) => !isTerminalProductionStatus(job.status));
     const activeProductionJobCount = activeProductionJobs.length;
     const activeOwnerCountByLineItemId = new Map<string, number>();
     for (const job of activeProductionJobs) {
@@ -270,7 +268,11 @@ export class FulfillmentService {
       // rather than parent status badges that may contradict those quantities.
       closeJobOverrideBlocker: closeDependencies?.blocker ?? null,
       canCloseJobOverride: administrativeClose
-        ? !isCanceledOrder(order) && order.state !== 'closed' && !closeDependencies?.blocker
+        ? !isCanceledOrder(order) && !closeDependencies?.blocker && (
+          order.state !== 'closed' || !productionComplete || !alreadyOperationallyComplete
+          || productionJobRows.some(job => !isTerminalProductionStatus(job.status))
+          || Boolean(closeDependencies?.drafts.length)
+        )
         : !activeRepack && canCloseJobOverrideFromCanonicalObligations({
         canceled: isCanceledOrder(order),
         remainingProductionQuantity,

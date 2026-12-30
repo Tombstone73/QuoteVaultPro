@@ -256,7 +256,7 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
           const current = readback.data as HistoricalFulfillmentPreview;
           queryClient.setQueryData?.(previewKey(target.orderId, productionOnly), current);
           if (current.productionComplete && current.activeProductionJobCount === 0 &&
-              (productionOnly || current.orderState === 'closed')) {
+              (productionOnly || (current.orderState === 'closed' && current.alreadyOperationallyComplete && !current.canCloseJobOverride))) {
             // Earlier invalidations may have run before the server committed.
             // Refresh again now that readback has established completion.
             invalidateOrderOperationalQueries(queryClient, target.orderId);
