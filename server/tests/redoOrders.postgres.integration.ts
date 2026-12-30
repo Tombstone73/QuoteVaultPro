@@ -78,6 +78,20 @@ test('duplicate rejects an unpriced historical line without changing the source 
  expect(await db.select().from(invoices).where(eq(invoices.orderId, source.id))).toEqual(originalInvoice);
 });
 
+test('duplicate preserves a zero-priced bundle component without billing it as a standalone line', async () => {
+ const source = await fixture(true);
+ const child = source.lineItems.find(line => line.lineItemRole === 'child')!;
+ await db.update(orderLineItems).set({ totalPrice: '0.00', unitPrice: '0.00' }).where(eq(orderLineItems.id, child.id));
+ const response = await request(app).post('/api/orders/' + source.id + '/duplicate').send({}).expect(201);
+ const orderId = response.body.data.order.id;
+ const lines = await db.select().from(orderLineItems).where(eq(orderLineItems.orderId, orderId));
+ const copiedParent = lines.find(line => line.lineItemRole === 'parent')!;
+ expect(lines.find(line => line.lineItemRole === 'child')?.parentLineItemId).toBe(copiedParent.id);
+ const [invoice] = await db.select().from(invoices).where(eq(invoices.orderId, orderId));
+ const items = await db.select().from(invoiceLineItems).where(eq(invoiceLineItems.invoiceId, invoice.id));
+ expect(items.map(item => item.orderLineItemId)).toEqual([copiedParent.id]);
+});
+
 test('native vs GO: duplicate and replacement create once, deletion binds exact dependent changes',async()=>{
  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
  const source=await fixture(), url='/api/orders/'+source.id,registry=staffOperationsFor(app);
