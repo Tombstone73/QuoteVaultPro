@@ -69,18 +69,19 @@ export async function readAdministrativeCloseDependencies(tx: StaffOperationTran
  * inventory consumption, shipment and pickup operations are intentionally absent.
  */
 export async function closeJobAdministratively(tx: StaffOperationTransaction, input: CloseInput,
-  inspect: () => Promise<{ previewToken: string }>,
+  inspect: () => Promise<{ previewToken: string; canCloseJobOverride: boolean }>,
 ) {
   const { organizationId, orderId, userId, reason, note } = input;
   await lockOrderProductionOverrideLines(tx, organizationId, orderId);
   const [order] = await tx.select().from(orders).where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId))).for('update');
   if (!order) throw new FulfillmentHttpError(404, 'Order not found.', 'NOT_FOUND');
   if (isCanceledOrder(order)) throw new FulfillmentHttpError(409, 'A canceled Order cannot be closed again.', 'ORDER_CANCELLED');
-  if (order.state === 'closed') return { alreadyCompleted: true, remainingFulfillmentQuantity: 0 };
 
   const dependencies = await readAdministrativeCloseDependencies(tx, input, true);
   if (dependencies.blocker) throw new FulfillmentHttpError(409, dependencies.blocker.message, dependencies.blocker.code);
-  if ((await inspect()).previewToken !== input.expectedPreviewToken) {
+  const current = await inspect();
+  if (order.state === 'closed' && !current.canCloseJobOverride) return { alreadyCompleted: true, remainingFulfillmentQuantity: 0 };
+  if (current.previewToken !== input.expectedPreviewToken) {
     throw new FulfillmentHttpError(409, 'Work changed after review. Refresh the live preview before closing.', 'PRODUCTION_OVERRIDE_PREVIEW_STALE');
   }
   const executor = tx as unknown as typeof db;
@@ -159,7 +160,7 @@ export async function closeJobAdministratively(tx: StaffOperationTransaction, in
   if (!result.ok) throw new FulfillmentHttpError(409, result.message, result.code);
   const timestamp = now.toISOString();
   await tx.update(orders).set({ state: 'closed', status: 'completed', canonicalState: 'completed',
-    routingTarget: null, closedAt: timestamp, updatedAt: timestamp })
+    routingTarget: null, closedAt: order.closedAt ?? timestamp, updatedAt: timestamp })
     .where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId)));
   await tx.insert(auditLogs).values({
     organizationId, userId, userName: input.actorName, actionType: 'ORDER_CLOSE_JOB_OVERRIDE',
