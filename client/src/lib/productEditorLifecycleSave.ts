@@ -25,7 +25,11 @@ export function isolateProductEditorLifecycleChange(input: {
   payload: Record<string, unknown>;
 }): { productPayload: Record<string, unknown>; deferredLifecycle: { desiredIsActive: boolean } | null } {
   const productPayload = { ...input.payload };
-  if (input.isNewProduct || typeof productPayload.isActive !== "boolean") {
+  if (input.isNewProduct) {
+    return { productPayload: { ...productPayload, isActive: false },
+      deferredLifecycle: productPayload.isActive === false ? null : { desiredIsActive: true } };
+  }
+  if (typeof productPayload.isActive !== "boolean") {
     return { productPayload, deferredLifecycle: null };
   }
 

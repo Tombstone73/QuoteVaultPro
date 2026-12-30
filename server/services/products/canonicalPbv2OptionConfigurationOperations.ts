@@ -116,6 +116,9 @@ const store: Store = {
   async saveOptionMutation({ organizationId, productId, actorUserId, source, treeJson }) {
     const { db } = await import("../../db");
     return db.transaction(async (tx) => {
+      const [product] = await tx.select({ isActive: products.isActive }).from(products)
+        .where(and(eq(products.organizationId, organizationId), eq(products.id, productId))).limit(1).for("share");
+      if (!product || product.isActive) return null;
       if (source.status === "DRAFT") {
         const [latest] = await tx.select({ id: pbv2TreeVersions.id }).from(pbv2TreeVersions).where(and(eq(pbv2TreeVersions.organizationId, organizationId), eq(pbv2TreeVersions.productId, productId), eq(pbv2TreeVersions.status, "DRAFT"))).orderBy(desc(pbv2TreeVersions.updatedAt)).limit(1);
         if (latest?.id !== source.id) return null;

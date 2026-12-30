@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { materials, pbv2TreeVersions, products } from "@shared/schema";
 import { loadCurrentPbv2DraftTreeVersion } from "../pricing/PricingService";
 import { CanonicalProductConfigurationError, canonicalProductConfigurationOperations, type ProductConfigurationChanges } from "../products/canonicalProductConfigurationOperations";
-import { CanonicalPbv2OptionConfigurationError, canonicalPbv2OptionConfigurationOperations, readChoiceAreaSellingRate, type Pbv2OptionConfigurationMutations } from "../products/canonicalPbv2OptionConfigurationOperations";
+import { applyPbv2OptionConfigurationMutations, CanonicalPbv2OptionConfigurationError, canonicalPbv2OptionConfigurationOperations, readChoiceAreaSellingRate, type Pbv2OptionConfigurationMutations } from "../products/canonicalPbv2OptionConfigurationOperations";
+import { CanonicalProductEditorSaveError, previewActiveProductEditorConfiguration, saveActiveProductEditorConfiguration } from "../products/canonicalProductEditorSaveOperations";
 import { existingProductEditOperationsSchema, type ExistingProductEditOperations } from "./existingProductEditContract";
 import { CanonicalProductMaterialError, canonicalProductMaterialOperations, canonicalProductMaterialProposalFromReference, resolveCanonicalProductMaterialProposal, type CanonicalProductMaterialProposal } from "../products/canonicalProductMaterialOperations";
 import { CanonicalProductLifecycleError, canonicalProductLifecycleOperations } from "../products/canonicalProductLifecycleOperations";
@@ -12,12 +14,6 @@ import { BlankCoroplastOperationError, canonicalBlankCoroplastOperations } from 
 import { readBlankCoroplastPricing, type BlankCoroplastPricing } from "@shared/blankCoroplast";
 export { existingProductEditOperationsSchema, type ExistingProductEditOperations } from "./existingProductEditContract";
 
-/**
- * This is deliberately the narrow first existing-product operation.  It uses
- * the same business-labelled semantic operation as Product Builder, but its
- * target is the Product Editor's current linked PBV2 DRAFT rather than an
- * unfinished new-product intent.
- */
 export type ExistingProductEditProposal = {
   productId: string;
   productName: string;
@@ -30,6 +26,10 @@ export type ExistingProductEditProposal = {
   materialProposal?: CanonicalProductMaterialProposal;
   publishProposal?: { treeVersionId: string; expectedProductUpdatedAt: string; expectedTreeUpdatedAt: string; activateAfterPublish: boolean; confirmWarnings: boolean; warnings: Array<{ code: string; message: string }> };
   blankCoroplastPricing?: BlankCoroplastPricing;
+  liveOptionEdit?: {
+    request: Parameters<typeof saveActiveProductEditorConfiguration>[0]["request"];
+    warnings: Array<{ code: string; message: string }>;
+  };
   changes: Array<{ field: string; before: string; after: string }>;
   fingerprint: string;
 };
@@ -68,10 +68,12 @@ function canonicalPbv2Mutations(operations: ExistingProductEditOperations): Pbv2
 }
 
 export class ExistingProductEditService {
-  private async editableTree(input: { organizationId: string; product: { id: string; pbv2ActiveTreeVersionId: string | null } }) {
+  private async editableTree(input: { organizationId: string; product: { id: string; isActive: boolean; pbv2ActiveTreeVersionId: string | null } }) {
     const { db } = await import("../../db");
-    const draft = await loadCurrentPbv2DraftTreeVersion({ organizationId: input.organizationId, productId: input.product.id });
-    if (draft) return draft;
+    if (!input.product.isActive) {
+      const draft = await loadCurrentPbv2DraftTreeVersion({ organizationId: input.organizationId, productId: input.product.id });
+      if (draft) return draft;
+    }
     if (!input.product.pbv2ActiveTreeVersionId) return null;
     const [active] = await db.select().from(pbv2TreeVersions).where(and(
       eq(pbv2TreeVersions.organizationId, input.organizationId), eq(pbv2TreeVersions.productId, input.product.id), eq(pbv2TreeVersions.id, input.product.pbv2ActiveTreeVersionId), eq(pbv2TreeVersions.status, "ACTIVE"),
@@ -182,10 +184,33 @@ export class ExistingProductEditService {
       return { productId: proposal.productId, productName: proposal.productName, productActive: product.isActive, sourceLifecycle: "PRODUCT", canonicalOperationReference: proposal.operationReference, expectedProductUpdatedAt: proposal.expectedUpdatedAt, changes: proposal.appliedChanges.map((change) => ({ field: String(change.field), before: String(change.before ?? "(none)"), after: String(change.after ?? "(none)") })), fingerprint: proposal.fingerprint };
     }
     try {
+      const [product] = await db.select().from(products).where(and(
+        eq(products.organizationId, input.organizationId), eq(products.id, input.productId),
+      )).limit(1);
+      if (product?.isActive) {
+        const active = await this.editableTree({ organizationId: input.organizationId, product });
+        if (!active) throw new ExistingProductEditError("PBV2_LIVE_UNAVAILABLE", "This product has no live PBV2 options. Open the Product Editor to configure them.");
+        const mutations = canonicalPbv2Mutations(operations);
+        const { tree, changes } = applyPbv2OptionConfigurationMutations(active.treeJson, mutations);
+        const request = { expectedProductUpdatedAt: product.updatedAt.toISOString(),
+          expectedActiveTreeVersionId: active.id, product: {}, treeJson: tree, confirmWarnings: true };
+        const checked = await previewActiveProductEditorConfiguration(db, {
+          organizationId: input.organizationId, productId: product.id, actorUserId: "", request,
+        });
+        const fingerprint = createHash("sha256")
+          .update(JSON.stringify([input.organizationId, product.id, active.id, request.expectedProductUpdatedAt,
+            active.updatedAt.toISOString(), mutations, checked.warnings])).digest("hex");
+        return { productId: product.id, productName: product.name, productActive: true,
+          sourceLifecycle: "ACTIVE", treeId: active.id, changes, fingerprint,
+          canonicalOperationReference: "products.save_live_editor_configuration.v1",
+          liveOptionEdit: { request, warnings: checked.warnings } };
+      }
       const proposal = await canonicalPbv2OptionConfigurationOperations.propose({ organizationId: input.organizationId, productId: input.productId, mutations: canonicalPbv2Mutations(operations) });
       return { productId: proposal.productId, productName: proposal.productName, productActive: proposal.productActive, treeId: proposal.sourceTreeId, treeUpdatedAt: proposal.expectedTreeUpdatedAt, sourceLifecycle: proposal.sourceTreeStatus, canonicalOperationReference: proposal.operationReference, changes: proposal.changes, fingerprint: proposal.fingerprint };
     } catch (error) {
-      if (error instanceof CanonicalPbv2OptionConfigurationError) throw new ExistingProductEditError(error.code, error.message);
+      if (error instanceof CanonicalPbv2OptionConfigurationError || error instanceof CanonicalProductEditorSaveError) {
+        throw new ExistingProductEditError(error.code, error.message);
+      }
       throw error;
     }
   }
@@ -217,6 +242,18 @@ export class ExistingProductEditService {
     if (validation.proposal.publishProposal) {
       const publish = validation.proposal.publishProposal;
       try { const result = await canonicalProductPublishOperations.execute({ organizationId: input.organizationId, actorUserId: input.userId, productId: input.productId, treeVersionId: publish.treeVersionId, expectedProductUpdatedAt: publish.expectedProductUpdatedAt, expectedTreeUpdatedAt: publish.expectedTreeUpdatedAt, confirmWarnings: publish.confirmWarnings, activateProduct: publish.activateAfterPublish, auditContext: { source: "assistant_go", reference: `assistant-plan:${input.expectedFingerprint}` } }); return { ...validation.proposal, canonicalOperationReference: result.operationReference }; } catch (error) { if (error instanceof CanonicalProductPublishError) throw new ExistingProductEditError(error.code === "PBV2_PUBLISH_STALE" ? "EXISTING_PRODUCT_EDIT_STALE" : error.code, error.message); throw error; }
+    }
+    if (validation.proposal.liveOptionEdit) {
+      const { request } = validation.proposal.liveOptionEdit;
+      try {
+        const result = await saveActiveProductEditorConfiguration({
+          organizationId: input.organizationId, productId: input.productId, actorUserId: input.userId, request,
+        });
+        return { ...validation.proposal, treeId: result.activeTreeVersionId };
+      } catch (error) {
+        if (error instanceof CanonicalProductEditorSaveError) throw new ExistingProductEditError(error.code, error.message);
+        throw error;
+      }
     }
     const lifecycleOperation = operations.operations.find((operation) => operation.op === "update_product_lifecycle");
     if (lifecycleOperation) {

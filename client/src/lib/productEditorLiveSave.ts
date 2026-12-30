@@ -8,7 +8,7 @@ export function parseHourlyRate(input: string): number | null {
 
 export type LiveProductSaveRequest = {
   expectedProductUpdatedAt: string;
-  expectedActiveTreeVersionId: string;
+  expectedActiveTreeVersionId: string | null;
   expectedDraft?: { id: string; updatedAt: string };
   product: Record<string, unknown>;
   treeJson: unknown;
@@ -38,7 +38,7 @@ export async function submitLiveProductSave(
       const details = Array.isArray(body.findings)
         ? body.findings.map((finding: { message?: string }) => finding.message).filter(Boolean).join("\n")
         : "";
-      if (!confirm(`Review PBV2 publish warnings before saving:\n\n${details}\n\nSave and publish this configuration?`)) {
+      if (!confirm(`Review these PBV2 warnings before saving:\n\n${details}\n\nSave changes to the live product?`)) {
         throw new Error("Save canceled. Your edits remain in the editor.");
       }
       continue;

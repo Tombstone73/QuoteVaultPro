@@ -12,9 +12,8 @@
 
 import { useEffect, useMemo, useState, useRef } from "react";
 import { Link } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
-import { useAuth } from "@/hooks/useAuth";
 import { DEFAULT_VALIDATE_OPTS, validateTreeForPublish } from "@shared/pbv2/validator";
 import { stringifyPbv2TreeJson } from "@shared/pbv2/starterTree";
 import { buildSymbolTable } from "@shared/pbv2/symbolTable";
@@ -28,7 +27,6 @@ import type { ProductOptionPricingMatrix } from "@shared/productOptionPricingMat
 import { normalizeTreePricingImpacts } from "@/lib/pbv2/pricing/pricingImpact";
 import { planPbv2Hydration, type HydrationRepair } from "@/lib/pbv2/hydrationRepairs";
 import { ROUTES } from "@/config/routes";
-import { hasEnabledRuntimeOptionNodesV2 } from "@shared/optionTreeV2";
 
 /**
  * Edit-time validation - checks structure without publish-only rules.
@@ -331,6 +329,8 @@ export default function PBV2ProductBuilderSectionV2({
   productId,
   requestedDraftTreeVersionId,
   preferExistingDraft,
+  liveUnversioned,
+  unversionedTree,
   onPbv2StateChange,
   onPbv2PricingDataChange,
   onTreeProviderReady,
@@ -340,7 +340,9 @@ export default function PBV2ProductBuilderSectionV2({
   productId?: string | null;
   requestedDraftTreeVersionId?: string | null;
   preferExistingDraft?: boolean;
-  onPbv2StateChange?: (state: { treeJson: unknown; hasChanges: boolean; draftId: string | null; isSaving?: boolean }) => void;
+  liveUnversioned?: boolean;
+  unversionedTree?: unknown;
+  onPbv2StateChange?: (state: { treeJson: unknown; hasChanges: boolean; draftId: string | null }) => void;
   onPbv2PricingDataChange?: (data: {
     pricingPreview: { addOnCents: number; breakdown: Array<{ label: string; cents: number }> } | null;
     weightPreview: { totalOz: number; breakdown: Array<{ label: string; oz: number }> } | null;
@@ -361,7 +363,6 @@ export default function PBV2ProductBuilderSectionV2({
   }) => void;
 }) {
   const { toast } = useToast();
-  const { isAdmin: isAdminUser } = useAuth();
   const queryClient = useQueryClient();
 
   // Core state
@@ -379,8 +380,6 @@ export default function PBV2ProductBuilderSectionV2({
   const lastLoadedTreeIdentityRef = useRef<string | null>(null);
   
   // Saving lock: Prevent nav guard from blocking during save
-  const [isSaving, setIsSaving] = useState(false);
-  const isSavingRef = useRef(false);
   
   // Hydration guard: Prevent stale async responses from overwriting newer state
   const hydrateRequestIdRef = useRef<number>(0);
@@ -391,8 +390,6 @@ export default function PBV2ProductBuilderSectionV2({
   const [findings, setFindings] = useState<Finding[]>([]);
 
   // Modal state
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const [serverPublishWarnings, setServerPublishWarnings] = useState<Finding[] | null>(null);
   const [deleteGroupConfirmOpen, setDeleteGroupConfirmOpen] = useState(false);
   const [deleteGroupTarget, setDeleteGroupTarget] = useState<{ id: string; name: string } | null>(null);
   const [jsonImportOpen, setJsonImportOpen] = useState(false);
@@ -612,7 +609,9 @@ export default function PBV2ProductBuilderSectionV2({
 
     // Existing product mode: Load from server draft or active tree
     // If draft not found (e.g., auto_on_save activated it), load from active
-    if (!draft && !active) {
+    const useUnversionedTree = liveUnversioned && !requestedDraftTreeVersionId && !active;
+    const legacyTree = useUnversionedTree && (unversionedTree as any)?.schemaVersion === 2 ? unversionedTree : null;
+    if (!active && !legacyTree && (!draft || useUnversionedTree)) {
       pendingRepairsRef.current = [];
       setPendingRepairs([]);
       appliedRepairsRef.current = false;
@@ -663,13 +662,13 @@ export default function PBV2ProductBuilderSectionV2({
 
     // Prefer a usable draft, but repair empty/skeletal draft state from ACTIVE when runtime has a published tree.
     const sourceChoice = choosePbv2BuilderTreeSource({
-      draft,
+      draft: useUnversionedTree ? undefined : draft,
       active,
       preferDraft: Boolean(requestedDraftTreeVersionId),
       preferExistingDraft,
     });
-    const sourceTree = sourceChoice.source;
-    if (!sourceTree) {
+    const sourceTreeJson = legacyTree ?? sourceChoice.source?.treeJson;
+    if (!sourceTreeJson) {
       console.error('[PBV2_LOAD_ERROR] No draft or active tree found, should have been handled above');
       return;
     }
@@ -677,7 +676,7 @@ export default function PBV2ProductBuilderSectionV2({
     // Hydrate from source tree (draft or active)
     const hydratedVersion = sourceChoice.sourceKind === "DRAFT" ? draft : active;
     if (hydratedVersion) sourceVersionRef.current = {id: hydratedVersion.id, updatedAt: hydratedVersion.updatedAt};
-    const normalizedSourceTree = normalizeTreeJson(sourceTree.treeJson);
+    const normalizedSourceTree = normalizeTreeJson(sourceTreeJson);
     const matrixSanitizer = sanitizePbv2PricingMatrix(normalizedSourceTree, { allowIncompleteMatrix: true });
     const pricingImpactNormalizer = normalizeTreePricingImpacts(matrixSanitizer.tree);
     const normalizedTree = pricingImpactNormalizer.tree;
@@ -691,7 +690,7 @@ export default function PBV2ProductBuilderSectionV2({
         hasPricingV2,
         nodeCount: nc,
         productId, 
-        treeId: sourceTree.id, 
+        treeId: sourceChoice.source?.id,
         groups: gc,
         hasDraft: !!draft,
         hasActive: !!active,
@@ -709,7 +708,7 @@ export default function PBV2ProductBuilderSectionV2({
     }
     
     const hydration = planPbv2Hydration(
-      sourceTree.treeJson,
+      sourceTreeJson,
       normalizedTree,
       sourceChoice.repairedFromActive,
     );
@@ -741,7 +740,7 @@ export default function PBV2ProductBuilderSectionV2({
     if (import.meta.env.DEV) {
       console.log('[PBV2_HYDRATE] Dirty flag cleared after tree load from', treeSource);
     }
-  }, [productId, requestedDraftTreeVersionId, requestedDraftLoadError, draft?.id, draft?.treeJson, draft?.updatedAt, active?.id, active?.treeJson, active?.updatedAt, isLocalDirty, treeLoadIdentity, treeQuery.isLoading, toast, preferExistingDraft]);
+  }, [productId, requestedDraftTreeVersionId, requestedDraftLoadError, draft?.id, draft?.treeJson, draft?.updatedAt, active?.id, active?.treeJson, active?.updatedAt, isLocalDirty, treeLoadIdentity, treeQuery.isLoading, toast, preferExistingDraft, liveUnversioned, unversionedTree]);
 
   // Build editor model from local tree
   const editorModel = useMemo(() => {
@@ -835,10 +834,9 @@ export default function PBV2ProductBuilderSectionV2({
         treeJson: normalizedTree,
         hasChanges: hasLocalChanges,
         draftId: draft?.id ?? null,
-        isSaving: isSavingRef.current, // Pass saving state to parent for nav guard bypass
       });
     }
-  }, [localTreeJson, hasLocalChanges, pendingRepairs, draft?.id, onPbv2StateChange, isSaving]);
+  }, [localTreeJson, hasLocalChanges, pendingRepairs, draft?.id, onPbv2StateChange]);
 
   // Notify parent of tree meta changes (shippingConfig, productImages, pricingV2, geometry)
   useEffect(() => {
@@ -1000,7 +998,7 @@ export default function PBV2ProductBuilderSectionV2({
 
     applyTreeUpdate(nextTree, 'handleImportTemplate', setLocalTreeJson, setHasLocalChanges, setIsLocalDirty);
     if (result.json.data?.importedGroupId) setSelectedGroupId(result.json.data.importedGroupId);
-    toast({ title: "Template imported", description: "Imported group is a detached draft copy." });
+    toast({ title: "Template added", description: "Review the imported options and save the product when ready." });
   };
 
   const handleOpenSaveGroupAsTemplate = (groupId: string) => {
@@ -1264,345 +1262,6 @@ export default function PBV2ProductBuilderSectionV2({
     });
   };
 
-  const handleSave = async () => {
-    if (!localTreeJson) {
-      toast({ title: "No tree data to save", variant: "destructive" });
-      return;
-    }
-    if (pendingRepairsRef.current.length) {
-      toast({ title: "Review automatic repairs before saving", variant: "destructive" });
-      return;
-    }
-
-    // Local-only mode: No productId yet (new product not saved)
-    if (!productId) {
-      toast({ 
-        title: "Saved locally", 
-        description: "Options will be persisted when you save the product.",
-      });
-      return;
-    }
-
-    // CRITICAL: Set saving flag BEFORE any async work to bypass nav guard
-    setIsSaving(true);
-    isSavingRef.current = true;
-    if (import.meta.env.DEV) {
-      console.log('[PBV2_SAVE_START] isSaving=true, capturing tree snapshot');
-    }
-
-    // CRITICAL: Capture tree snapshot IMMEDIATELY before any state changes
-    const treeSnapshot = localTreeJson;
-
-    // Normalize + ensure rootNodeIds before PUT (client has authority over this field)
-    const matrixSanitizer = sanitizePbv2PricingMatrix(normalizeTreeJson(treeSnapshot), { allowIncompleteMatrix: true });
-    const pricingImpactNormalizer = normalizeTreePricingImpacts(matrixSanitizer.tree);
-    const normalizedTree = pricingImpactNormalizer.tree;
-    if (matrixSanitizer.changed || pricingImpactNormalizer.changed) {
-      setLocalTreeJson(normalizedTree);
-    }
-    if (matrixSanitizer.changed) {
-      toast({
-        title: "Removed invalid matrix references",
-        description: "Deleted options were cleaned from the pricing matrix before save.",
-      });
-    }
-    const nodes = (normalizedTree as any)?.nodes || {};
-    const edges = Array.isArray((normalizedTree as any)?.edges) ? (normalizedTree as any).edges : [];
-    const nodeCount = Object.keys(nodes).length;
-    const edgeCount = edges.length;
-    const rootNodeIds = Array.isArray((normalizedTree as any)?.rootNodeIds) ? (normalizedTree as any).rootNodeIds : [];
-    const rootCount = rootNodeIds.length;
-
-    // Retained disabled definitions and GROUP nodes form an optionless runtime
-    // tree, so only enabled runtime option nodes require roots.
-    const schemaVersion = (normalizedTree as any)?.schemaVersion;
-    const hasRuntimeOptions = hasEnabledRuntimeOptionNodesV2(normalizedTree);
-    const isStructurallyValid = 
-      schemaVersion === 2 &&
-      typeof nodes === 'object' &&
-      (!hasRuntimeOptions || (rootCount > 0 && rootNodeIds.every((rootId: string) => nodes[rootId] !== undefined)));
-
-    if (!isStructurallyValid) {
-      setIsSaving(false);
-      isSavingRef.current = false;
-      const issues = [];
-      if (schemaVersion !== 2) issues.push(`schemaVersion=${schemaVersion} (expected 2)`);
-      if (rootCount === 0 && hasRuntimeOptions) issues.push('rootNodeIds is empty for enabled runtime options');
-      if (typeof nodes !== 'object') issues.push('nodes is not an object');
-      const missingRoots = rootNodeIds.filter((id: string) => !nodes[id]);
-      if (missingRoots.length > 0) issues.push(`missing root nodes: ${missingRoots.join(', ')}`);
-      
-      toast({ 
-        title: "Cannot save: PBV2 tree payload is invalid", 
-        description: issues.join('; '),
-        variant: "destructive" 
-      });
-      console.error('[PBV2_SAVE_BLOCKED] Structural validation failed:', { schemaVersion, rootCount, nodeCount, issues });
-      return;
-    }
-
-    // Count nodes by type to detect missing options/pricing
-    const nodesByType: Record<string, number> = {};
-    const nodesByKind: Record<string, number> = {};
-    for (const node of Object.values(nodes) as any[]) {
-      const nodeType = (node?.type || 'UNKNOWN').toUpperCase();
-      const nodeKind = node?.kind || 'unknown';
-      nodesByType[nodeType] = (nodesByType[nodeType] || 0) + 1;
-      nodesByKind[nodeKind] = (nodesByKind[nodeKind] || 0) + 1;
-    }
-
-    // Check if tree has pricing config in meta
-    const hasPricingV2 = !!(normalizedTree as any)?.meta?.pricingV2;
-    const basePricingConfig = (normalizedTree as any)?.meta?.pricingV2?.base || null;
-
-    // CRITICAL: Comprehensive payload debug logging
-    console.log('[PBV2_SAVE_PAYLOAD_DEBUG]', {
-      productId,
-      schemaVersion: (normalizedTree as any)?.schemaVersion,
-      rootNodeIdsLength: rootCount,
-      nodeCount,
-      edgeCount,
-      nodesByType,
-      nodesByKind,
-      hasPricingV2,
-      basePricingConfig,
-      firstFiveNodeKeys: Object.keys(nodes).slice(0, 5),
-      localTreeJsonType: typeof localTreeJson,
-      localTreeJsonIsNull: localTreeJson === null,
-    });
-
-    // DEV-ONLY: Log PUT details before sending
-    if (import.meta.env.DEV) {
-      console.log('[PBV2 PUT] nodeCount', nodeCount, 'edgeCount', edgeCount, 'rootCount', rootCount);
-      console.log('[PBV2 PUT] computedRootNodeIds', (normalizedTree as any)?.rootNodeIds);
-      console.log('[PBV2 PUT] sendingRootNodeIds', (normalizedTree as any)?.rootNodeIds);
-      console.log('[PBV2 PUT] body', { treeJson: normalizedTree });
-    }
-
-    try {
-      const result = await apiJson<Pbv2TreeVersion>("PUT", `/api/products/${productId}/pbv2/draft`, { treeJson: normalizedTree, skipAutoActivation: appliedRepairsRef.current });
-
-      if (!result.ok || result.json.success !== true) {
-        throw new Error(envelopeMessage(result.status, result.json, "Failed to save draft"));
-      }
-
-      if (import.meta.env.DEV) {
-        console.log('[PBV2_DRAFT_PUT] success:', { productId, nodeCount, edgeCount, rootCount });
-      }
-      
-      // Handle activation result (auto_on_save mode)
-      const activationAttempted = result.json.activationAttempted;
-      const activationResult = result.json.activationResult;
-      
-      if (activationAttempted && activationResult) {
-        if (activationResult.activated) {
-          toast({ 
-            title: "Saved and activated", 
-            description: "Tree is now active and ready for pricing" 
-          });
-          // Invalidate product queries so pbv2ActiveTreeVersionId is current
-          await queryClient.invalidateQueries({ queryKey: ["/api/products"] });
-          if (productId) {
-            await queryClient.invalidateQueries({ queryKey: ["/api/products", productId] });
-            await queryClient.invalidateQueries({ queryKey: ["/api/products", productId, "pbv2/tree"] });
-            await queryClient.invalidateQueries({ queryKey: ["/api/products", productId, "pbv2", "tree"] });
-          }
-        } else {
-          // Saved but not activated
-          const errorCode = activationResult.errorCode;
-          if (errorCode === 'BASE_PRICE_MISSING') {
-            toast({ 
-              title: "Draft saved", 
-              description: "Configure base pricing to activate for pricing",
-              variant: "default",
-              duration: 5000,
-            });
-          } else if (errorCode === 'VALIDATION_ERRORS') {
-            toast({ 
-              title: "Draft saved with warnings", 
-              description: "Fix validation issues to activate",
-              variant: "default",
-              duration: 5000,
-            });
-          } else {
-            toast({ 
-              title: "Draft saved", 
-              description: activationResult.message || "Not yet active for pricing",
-              variant: "default",
-            });
-          }
-        }
-      } else {
-        // Manual publish mode or no activation attempted
-        toast({ title: "Draft saved" });
-      }
-      
-      // Update the exact query cache entry before releasing the dirty lock. Otherwise
-      // hydration can observe the stale pre-normalized draft and incorrectly tell the
-      // user to save the repair again after this PUT already persisted it.
-      queryClient.setQueryData(
-        treeQueryKey,
-        (old: any) => {
-          if (!old?.data?.draft) return old;
-          return {
-            ...old,
-            data: {
-              ...old.data,
-              draft: {
-                ...old.data.draft,
-                treeJson: normalizedTree,
-              }
-            }
-          };
-        }
-      );
-
-      setHasLocalChanges(false);
-      setIsLocalDirty(false); // Clear dirty flag only after cache matches the persisted tree
-      appliedRepairsRef.current = false;
-      setIsSaving(false); // Release saving lock
-      isSavingRef.current = false;
-
-      if (import.meta.env.DEV) {
-        console.log('[PBV2_SAVE_SUCCESS] isSaving=false, tree persisted with nodeCount=', nodeCount);
-      }
-
-      const refetchedTree = await treeQuery.refetch();
-
-      // HARD FAIL CHECK: Verify draft exists after refetch
-      const refetchedData = refetchedTree.data;
-      if (!refetchedData?.data?.draft) {
-        if (import.meta.env.DEV) {
-          console.error('[PBV2_DRAFT_PUT] failed: draft row not found after save');
-        }
-        toast({ 
-          title: "PBV2 draft did not persist", 
-          description: "No DB row after save", 
-          variant: "destructive" 
-        });
-        setHasLocalChanges(true); // Keep unsaved state
-      }
-    } catch (error: any) {
-      if (import.meta.env.DEV) {
-        console.error('[PBV2_DRAFT_PUT] failed:', error.message);
-      }
-      toast({ title: "Draft save failed", description: error.message, variant: "destructive" });
-    } finally {
-      // ALWAYS clear saving lock, even on error
-      setIsSaving(false);
-      isSavingRef.current = false;
-      if (import.meta.env.DEV) {
-        console.log('[PBV2_SAVE_COMPLETE] isSaving=false (finally block)');
-      }
-    }
-  };
-
-  const handlePublish = async () => {
-    if (pendingRepairsRef.current.length) {
-      toast({ title: "Review automatic repairs before publishing", variant: "destructive" });
-      return;
-    }
-    if (!draft) {
-      toast({ title: "No draft to publish", variant: "destructive" });
-      return;
-    }
-
-    const matrixSanitizer = sanitizePbv2PricingMatrix(normalizeTreeJson(localTreeJson));
-    const pricingImpactNormalizer = normalizeTreePricingImpacts(matrixSanitizer.tree);
-    if (matrixSanitizer.changed || pricingImpactNormalizer.changed) {
-      applyTreeUpdate(pricingImpactNormalizer.tree, 'handlePublishDraftRepair', setLocalTreeJson, setHasLocalChanges, setIsLocalDirty);
-      toast({
-        title: "Draft repaired",
-        description: "Save the repaired draft before publishing.",
-      });
-      return;
-    }
-
-    // Run STRICT publish validation (not edit validation)
-    const publishValidation = validateTreeForPublish(pricingImpactNormalizer.tree as any, DEFAULT_VALIDATE_OPTS);
-
-    // Check for errors
-    if (publishValidation.errors.length > 0) {
-      toast({ 
-        title: "Cannot publish", 
-        description: `${publishValidation.errors.length} error(s) must be fixed first.`,
-        variant: "destructive" 
-      });
-      return;
-    }
-
-    // If warnings exist, show confirmation
-    if (publishValidation.warnings.length > 0) {
-      setServerPublishWarnings(null);
-      setConfirmOpen(true);
-      return;
-    }
-
-    // No warnings, publish directly
-    await performPublish(false);
-  };
-
-  const performPublish = async (confirmWarnings: boolean) => {
-    if (!draft) return;
-
-    try {
-      const qs = confirmWarnings ? "?confirmWarnings=true" : "";
-      const res = await fetch(`/api/pbv2/tree-versions/${draft.id}/publish${qs}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-      });
-
-      const json = (await readJsonSafe(res)) as any;
-
-      if (!res.ok) {
-        // Phase 6: Check for base pricing error and provide actionable guidance
-        const errorCode = json?.findings?.[0]?.code;
-        if (errorCode === 'PBV2_E_BASE_PRICE_MISSING') {
-          toast({ 
-            title: "Base pricing required", 
-            description: "Please configure at least one base pricing field ($/sqft, $/piece, or minimum charge) in the Base Pricing section below before publishing.",
-            variant: "destructive",
-            duration: 8000,
-          });
-          // Auto-scroll to Base Pricing section if available
-          const basePricingSection = document.querySelector('[data-section="base-pricing"]');
-          if (basePricingSection) {
-            basePricingSection.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }
-          return;
-        }
-        throw new Error(envelopeMessage(res.status, json, "Publish failed"));
-      }
-
-      if (json?.requiresWarningsConfirm && Array.isArray(json?.findings)) {
-        const warnings = json.findings.filter((finding: Finding) => finding?.severity === "WARNING");
-        setServerPublishWarnings(warnings);
-        setConfirmOpen(true);
-        return;
-      }
-
-      toast({ title: "Published successfully" });
-      setHasLocalChanges(false);
-      setConfirmOpen(false);
-      setServerPublishWarnings(null);
-      
-      // Refetch tree versions to get updated status
-      await treeQuery.refetch();
-      
-      // CRITICAL: Invalidate products query so pbv2ActiveTreeVersionId is current
-      // This ensures add-item flows see the active tree and don't get 400 errors
-      await queryClient.invalidateQueries({ queryKey: ["/api/products"] });
-      if (productId) {
-        await queryClient.invalidateQueries({ queryKey: ["/api/products", productId] });
-        await queryClient.invalidateQueries({ queryKey: ["/api/products", productId, "pbv2/tree"] });
-        await queryClient.invalidateQueries({ queryKey: ["/api/products", productId, "pbv2", "tree"] });
-      }
-    } catch (error: any) {
-      toast({ title: "Publish failed", description: error.message, variant: "destructive" });
-    }
-  };
-
   const handleExportJson = () => {
     if (!localTreeJson) return;
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(stringifyPbv2TreeJson(localTreeJson));
@@ -1647,14 +1306,13 @@ export default function PBV2ProductBuilderSectionV2({
   // Render UI once localTreeJson is initialized (seed tree or draft)
   // Never get stuck in "Initializing" - the useEffect above seeds the tree
 
-  const canPublish = validationResult.errors.length === 0 && hasLocalChanges === false && pendingRepairs.length === 0;
 
   return (
     <>
       {pendingRepairs.length > 0 && (
         <div className="m-4 rounded-md border border-amber-500/60 bg-amber-500/10 p-4 text-sm text-amber-100" role="status">
           <strong>Automatic compatibility repairs proposed</strong>
-          <p className="mt-1">These changes have not been saved. Review each change before applying them to this draft.</p>
+          <p className="mt-1">These changes have not been saved. Review each change before applying it to the editor.</p>
           <ul className="mt-2 max-h-56 list-disc overflow-auto pl-5">
             {pendingRepairs.map((repair, index) => (
               <li key={`${repair.path}-${index}`} className="break-all">
@@ -1670,7 +1328,7 @@ export default function PBV2ProductBuilderSectionV2({
             setPendingRepairs([]);
             appliedRepairsRef.current = true;
             applyTreeUpdate(repaired, 'applyHydrationRepairs', setLocalTreeJson, setHasLocalChanges, setIsLocalDirty);
-          }}>Apply reviewed repairs to draft</Button>
+          }}>Apply reviewed repairs</Button>
         </div>
       )}
       <ProductIntakeDraftContextPanel treeJson={localTreeJson} />
@@ -1717,8 +1375,6 @@ export default function PBV2ProductBuilderSectionV2({
         onUpdatePricingMatrix={handleUpdatePricingMatrix}
         onRepairPricingMatrix={handleRepairPricingMatrix}
         onUpdateProduct={handleUpdateProduct}
-        onSave={handleSave}
-        onPublish={handlePublish}
         onExportJson={handleExportJson}
         onImportJson={handleImportJson}
       />
@@ -1748,38 +1404,12 @@ export default function PBV2ProductBuilderSectionV2({
         variant="danger"
       />
 
-      <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
-        <DialogContent className="bg-[#1e293b] border-[#334155] text-slate-200">
-          <DialogHeader>
-            <DialogTitle className="text-slate-100">Publish with Warnings?</DialogTitle>
-            <DialogDescription className="text-slate-300">
-              {(serverPublishWarnings ?? validationResult.warnings).length} warning(s) found. Publishing will make this tree ACTIVE.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="max-h-60 overflow-y-auto space-y-2">
-            {(serverPublishWarnings ?? validationResult.warnings).map((w, i) => (
-              <div key={i} className="text-sm text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded p-2">
-                {w.message}
-              </div>
-            ))}
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => { setConfirmOpen(false); setServerPublishWarnings(null); }}>
-              Cancel
-            </Button>
-            <Button onClick={() => performPublish(true)} className="bg-blue-600 hover:bg-blue-700">
-              Confirm Publish
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
       <Dialog open={jsonImportOpen} onOpenChange={setJsonImportOpen}>
         <DialogContent className="bg-[#1e293b] border-[#334155] text-slate-200 max-w-3xl">
           <DialogHeader>
             <DialogTitle className="text-slate-100">Import JSON</DialogTitle>
             <DialogDescription className="text-slate-300">
-              Paste PBV2 tree JSON. This will replace the current draft (you can revert if not saved).
+              Paste PBV2 tree JSON. This replaces the configuration in the editor. Cancel discards the import until you save.
             </DialogDescription>
           </DialogHeader>
           <Textarea

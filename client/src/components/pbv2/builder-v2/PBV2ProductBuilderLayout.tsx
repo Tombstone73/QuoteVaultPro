@@ -47,8 +47,6 @@ export interface PBV2ProductBuilderLayoutProps {
   onUpdateOptionRules: (rules: ProductOptionRule[]) => void;
   onUpdatePricingMatrix: (pricingMatrix: ProductOptionPricingMatrix) => void;
   onRepairPricingMatrix: () => void;
-  onSave: () => void;
-  onPublish: () => void;
   onExportJson: () => void;
   onImportJson: () => void;
 }
@@ -96,8 +94,6 @@ export function PBV2ProductBuilderLayout({
   onUpdatePricingMatrix,
   onRepairPricingMatrix,
   onUpdateProduct,
-  onSave,
-  onPublish,
   onExportJson,
   onImportJson,
 }: PBV2ProductBuilderLayoutProps) {

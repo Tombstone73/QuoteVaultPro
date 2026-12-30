@@ -89,7 +89,6 @@ import ProductEditorPage from "@/pages/ProductEditorPage";
 import PrepressPage from "@/pages/prepress";
 import DesignProductionPage from "@/pages/DesignProductionPage";
 import PrepressProductionPageV2 from "@/pages/PrepressProductionPageV2";
-import ProductBuilderV2Page from "@/pages/product-builder-v2";
 import PlatformDeveloperToolsPage from "@/pages/platform/PlatformDeveloperToolsPage";
 import PlatformOrgCreatePage from "@/pages/platform/PlatformOrgCreatePage";
 import AcceptInvitePage from "@/pages/accept-invite";
@@ -376,7 +375,7 @@ function Router() {
         <Route path="/products/:productId/edit" element={<ProductEditorPage />} />
 
         {/* PBV2 Builder V2 (full-screen, responsive 3-column layout) */}
-        <Route path="/products/:productId/builder-v2" element={<ProductBuilderV2Page />} />
+        <Route path="/products/:productId/builder-v2" element={<ProductEditorPage />} />
 
         {/* Settings routes - nested under SettingsLayout */}
         <Route path="/settings" element={<SettingsLayout />}>
