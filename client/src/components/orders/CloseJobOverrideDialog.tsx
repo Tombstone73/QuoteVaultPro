@@ -44,6 +44,7 @@ type HistoricalFulfillmentPreview = {
   previewToken?: string;
   requiresParentProductionRecovery: boolean;
   canCloseJobOverride: boolean;
+  closeJobOverrideBlocker?: { code: string; message: string } | null;
 };
 
 function overrideErrorDescription(error: unknown): string {
@@ -89,12 +90,20 @@ export function hasProductionBypassConflict(preview: HistoricalFulfillmentPrevie
   return Boolean(preview?.productionConflicts?.length);
 }
 
-export function useCloseJobOverrideEligibility(orderId: string | null | undefined, isAdminOrOwner: boolean) {
+function previewPath(orderId: string | null | undefined, productionOnly: boolean) {
+  return `/api/orders/${orderId}/historical-fulfillment-reconciliation${productionOnly ? '' : '?closeJobOverride=true'}`;
+}
+
+function previewKey(orderId: string | null | undefined, productionOnly: boolean) {
+  return ["orders", orderId, "historical-fulfillment-reconciliation", productionOnly ? "production" : "close"];
+}
+
+export function useCloseJobOverrideEligibility(orderId: string | null | undefined, isAdminOrOwner: boolean, productionOnly = false) {
   return useQuery<HistoricalFulfillmentPreview>({
-    queryKey: ["orders", orderId, "historical-fulfillment-reconciliation"],
+    queryKey: previewKey(orderId, productionOnly),
     enabled: Boolean(orderId && isAdminOrOwner),
     queryFn: async () => {
-      const payload = await closeJobOverrideRequest("GET", `/api/orders/${orderId}/historical-fulfillment-reconciliation`, undefined, 15_000);
+      const payload = await closeJobOverrideRequest("GET", previewPath(orderId, productionOnly), undefined, 15_000);
       return payload.data as HistoricalFulfillmentPreview;
     },
   });
@@ -121,11 +130,12 @@ export function CloseJobOverrideAction({
   label?: string;
   productionOnly?: boolean;
 }) {
-  const previewQuery = useCloseJobOverrideEligibility(target?.orderId, isAdminOrOwner);
-  if (productionOnly && previewQuery.data?.productionComplete && !hasProductionBypassConflict(previewQuery.data)) return null;
-  if (!target || !isAdminOrOwner || (!isCloseJobOverrideEligible(previewQuery.data) && !hasProductionBypassConflict(previewQuery.data))) return null;
+  const previewQuery = useCloseJobOverrideEligibility(target?.orderId, isAdminOrOwner, productionOnly);
+  const productionConflict = productionOnly && hasProductionBypassConflict(previewQuery.data);
+  if (productionOnly && previewQuery.data?.productionComplete && !productionConflict) return null;
+  if (!target || !isAdminOrOwner || (!isCloseJobOverrideEligible(previewQuery.data) && !productionConflict && !previewQuery.data?.closeJobOverrideBlocker)) return null;
   return <Button variant="outline" size="sm" className={className} onClick={() => onOpen(target)}>
-    <ShieldCheck className="mr-1 h-4 w-4" aria-hidden="true" />{hasProductionBypassConflict(previewQuery.data) ? "Resolve production conflict" : label}
+    <ShieldCheck className="mr-1 h-4 w-4" aria-hidden="true" />{productionConflict ? "Resolve production conflict" : label}
   </Button>;
 }
 
@@ -157,7 +167,8 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
   const [conflictReason, setConflictReason] = React.useState("");
   const [conflictNote, setConflictNote] = React.useState("");
   const orderId = target?.orderId;
-  const previewQuery = useCloseJobOverrideEligibility(orderId, Boolean(orderId));
+  const previewQuery = useCloseJobOverrideEligibility(orderId, Boolean(orderId), productionOnly);
+  const productionConflict = productionOnly && hasProductionBypassConflict(previewQuery.data);
 
   React.useEffect(() => {
     if (productionOnly) { setProductionConfirmed(false); setProductionBootstrapAcknowledged(false); }
@@ -184,26 +195,22 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
   };
 
   const submit = async () => {
-    if (!target || submittingRef.current || requiresFreshPreview || (productionOnly && !productionConfirmed)) return;
-    if (hasProductionBypassConflict(previewQuery.data)) return;
+    if (!target || submittingRef.current || requiresFreshPreview || !isCloseJobOverrideEligible(previewQuery.data)
+      || (productionOnly && (!productionConfirmed || previewQuery.data?.productionComplete)) || productionConflict) return;
     if (reason === "other" && !note.trim()) {
       toast({ variant: "destructive", title: "Reason required", description: "Add a note when selecting Other." });
       return;
     }
-    if (previewQuery.data?.requiresProductionBootstrap && !productionBootstrapAcknowledged) {
+    if (productionOnly && previewQuery.data?.requiresProductionBootstrap && !productionBootstrapAcknowledged) {
       toast({ variant: "destructive", title: "Production acknowledgement required", description: "Confirm the production bootstrap before running Close Job Override." });
       return;
     }
     setIsSubmitting(true);
     setSubmissionMessage(null);
     submittingRef.current = true;
-    let productionCommitted = previewQuery.data?.productionComplete === true;
-    let fulfillmentPreviewToken = previewQuery.data?.previewToken;
     try {
-      // Production completion remains owned by the canonical Order operation.
-      // This reconciliation then handles only the remaining fulfillment work.
-      if (!previewQuery.data?.productionComplete) {
-        const productionResult = await closeJobOverrideRequest("POST", `/api/orders/${target.orderId}/complete-production`, {
+      if (productionOnly) {
+        await closeJobOverrideRequest("POST", `/api/orders/${target.orderId}/complete-production`, {
           expectedPreviewToken: previewQuery.data?.previewToken,
           confirmBypass: true,
           ...(previewQuery.data?.requiresProductionBootstrap ? { confirmProductionBootstrap: true } : {}),
@@ -212,12 +219,10 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
           reconciliationReason: reason,
           reconciliationNote: note.trim() || undefined,
         });
-        productionCommitted = true;
-        fulfillmentPreviewToken = productionResult.nextPreviewToken;
-      }
-      if (!productionOnly) {
+      } else {
         await closeJobOverrideRequest("POST", `/api/orders/${target.orderId}/reconcile-historical-fulfillment`, {
-          expectedPreviewToken: fulfillmentPreviewToken,
+          closeJobOverride: true,
+          expectedPreviewToken: previewQuery.data?.previewToken,
           reason,
           note: note.trim() || undefined,
           sourceInvoiceId: target.invoiceId || undefined,
@@ -234,7 +239,7 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
       ]);
       toast(productionOnly
         ? { title: "Production completed", description: "Review Fulfillment quantities before shipping. No shipment, pickup, operational closure or payment was created." }
-        : { title: "Job operationally completed", description: "Production and fulfillment were reconciled. Invoice and payment status were not changed." });
+        : { title: "Order closed", description: "Outstanding work was resolved administratively. Financial records and physical fulfillment history were preserved." });
       resetAndClose();
     } catch (error) {
       invalidateOrderOperationalQueries(queryClient, target.orderId);
@@ -244,14 +249,14 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
       setRequiresFreshPreview(true);
       const uncertain = error instanceof CloseJobOverrideTimeout || error instanceof TypeError || error instanceof SyntaxError;
       let message = uncertain ? 'The result is not confirmed. The server may still be processing. No automatic retry will be made.'
-        : `${productionCommitted && !productionOnly ? 'Production is complete; fulfillment was not confirmed. ' : ''}${overrideErrorDescription(error)} Refresh the live preview before retrying.`;
+        : `${overrideErrorDescription(error)} Refresh the live preview before retrying.`;
       if (uncertain) {
         try {
-          const readback = await closeJobOverrideRequest('GET', `/api/orders/${target.orderId}/historical-fulfillment-reconciliation`, undefined, 15_000);
+          const readback = await closeJobOverrideRequest('GET', previewPath(target.orderId, productionOnly), undefined, 15_000);
           const current = readback.data as HistoricalFulfillmentPreview;
-          queryClient.setQueryData?.(['orders', target.orderId, 'historical-fulfillment-reconciliation'], current);
+          queryClient.setQueryData?.(previewKey(target.orderId, productionOnly), current);
           if (current.productionComplete && current.activeProductionJobCount === 0 &&
-              (productionOnly || (current.alreadyOperationallyComplete && !current.canCloseJobOverride))) {
+              (productionOnly || current.orderState === 'closed')) {
             // Earlier invalidations may have run before the server committed.
             // Refresh again now that readback has established completion.
             invalidateOrderOperationalQueries(queryClient, target.orderId);
@@ -264,8 +269,7 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
             resetAndClose();
             return;
           }
-          message += current.productionComplete ? ' Readback confirms production is complete; fulfillment is not confirmed complete.'
-            : ' Readback still shows unfinished work. Refresh and review again before any deliberate retry.';
+          message += ' Readback has not confirmed completion. Review the live state before retrying.';
         } catch { message += ' Read-only outcome reconciliation is unavailable. Refresh the live preview before retrying; do not assume rollback.'; }
       }
       setSubmissionMessage(message);
@@ -311,10 +315,10 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
         </div> : null}
         <DialogHeader>
           <DialogTitle>{actionLabel}</DialogTitle>
-          <DialogDescription>{hasProductionBypassConflict(previewQuery.data)
+          <DialogDescription>{productionConflict
             ? "Choose what happened to the active production work. This step will not reconcile fulfillment or change invoice and payment status."
             : productionOnly ? "Review and explicitly authorize completion of the remaining production. Fulfillment, shipment and financial records are not completed by this action."
-            : "This will mark all remaining production and fulfillment work as completed. The invoice and payment status will not be changed."}</DialogDescription>
+            : "This closes the Order, retires remaining work and reconciles fulfillment administratively. It preserves production history, stock levels, invoices and payments."}</DialogDescription>
         </DialogHeader>
         {target ? <div className="space-y-4 text-sm">
           <dl className="grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-2">
@@ -332,7 +336,13 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
             <p>Remaining fulfillment: <strong>{previewQuery.data.remainingFulfillmentQuantity}</strong></p>
             <p>Production started: <strong>{previewQuery.data.productionStarted ? "Yes" : "No"}</strong></p>
             <p>Active production jobs: <strong>{previewQuery.data.activeProductionJobCount}</strong></p>
-            {hasProductionBypassConflict(previewQuery.data) ? <div className="mt-3 rounded-md border border-destructive/50 bg-destructive/5 p-3">
+            {previewQuery.data.closeJobOverrideBlocker ? <p className="mt-2 text-destructive">{previewQuery.data.closeJobOverrideBlocker.message}</p> : null}
+            {!productionOnly && previewQuery.data.productionConflicts?.map(conflict => (
+              <p key={conflict.jobId || `${conflict.lineItemId}:${conflict.runId}`} className="mt-2">
+                {conflict.lineDescription} · {conflict.stationKey} · {conflict.jobStatus}
+              </p>
+            ))}
+            {productionConflict ? <div className="mt-3 rounded-md border border-destructive/50 bg-destructive/5 p-3">
               <p className="font-semibold text-destructive">Production conflict</p>
               {previewQuery.data.productionConflicts?.map((conflict) => <p key={conflict.jobId || conflict.runId} className="mt-1">
                 {conflict.lineDescription}: production is not required, but {conflict.stationKey} {conflict.runId ? `Combined Run ${conflict.runId}` : `job ${conflict.jobId}`} is still {conflict.jobStatus}{conflict.runningTimer ? " with a running timer" : ""}.
@@ -340,10 +350,10 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
               <p className="mt-2">Resolve active production before closing this Order.</p>
               {previewQuery.data.productionConflicts?.some((conflict) => conflict.runId) ? <p className="mt-1 text-muted-foreground">Active Combined Runs must be resolved through the Combined Run workflow before this reconciliation is available.</p> : null}
             </div> : null}
-            {previewQuery.data.requiresParentProductionRecovery ? <p className="mt-2 text-amber-700 dark:text-amber-300">Historical Order state will be repaired: this Order is marked Ready for Shipment while production remains incomplete. The override will temporarily restore In Production before completing canonical Production.</p> : null}
+            {productionOnly && previewQuery.data.requiresParentProductionRecovery ? <p className="mt-2 text-amber-700 dark:text-amber-300">Historical Order state will be repaired: this Order is marked Ready for Shipment while production remains incomplete. The override will temporarily restore In Production before completing canonical Production.</p> : null}
             <p className="mt-2 text-muted-foreground">No shipment, tracking, pickup handoff, delivery evidence, invoice, payment, email, QuickBooks update, or billing automation will be created.</p>
           </div> : null}
-          {hasProductionBypassConflict(previewQuery.data) ? <div className="space-y-3 rounded-md border p-3">
+          {productionConflict ? <div className="space-y-3 rounded-md border p-3">
             <p className="font-medium">What actually happened?</p>
             <Select value={conflictJobId} onValueChange={setConflictJobId}>
               <SelectTrigger aria-label="Production job to reconcile"><SelectValue placeholder="Select the active production job" /></SelectTrigger>
@@ -362,7 +372,7 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
             <WorkspaceLabel className="block text-sm font-medium" htmlFor="production-conflict-note">Note (optional)</WorkspaceLabel>
             <Textarea id="production-conflict-note" value={conflictNote} onChange={(event) => setConflictNote(event.target.value)} maxLength={2000} />
           </div> : null}
-          {!hasProductionBypassConflict(previewQuery.data) && previewQuery.data?.requiresProductionBootstrap ? <div className="space-y-3 rounded-md border border-amber-500/50 bg-amber-500/10 p-3">
+          {productionOnly && !productionConflict && previewQuery.data?.requiresProductionBootstrap ? <div className="space-y-3 rounded-md border border-amber-500/50 bg-amber-500/10 p-3">
             <p className="font-medium">{previewQuery.data.productionBootstrapLineCount && previewQuery.data.productionBootstrapLineCount > 1
               ? `${previewQuery.data.productionBootstrapLineCount} production lines need an administrative owner.`
               : previewQuery.data.productionStarted ? "A remaining production line has no active owner." : "Production has not been started for this Order."}</p>
@@ -378,27 +388,27 @@ export function CloseJobOverrideDialog({ target, onOpenChange, productionOnly = 
               <span>I understand production will be started and completed by this override.</span>
             </WorkspaceLabel>
           </div> : null}
-          {productionOnly && !hasProductionBypassConflict(previewQuery.data) && <WorkspaceLabel className="flex items-start gap-2" htmlFor="production-only-confirmation">
+          {productionOnly && !productionConflict && <WorkspaceLabel className="flex items-start gap-2" htmlFor="production-only-confirmation">
             <Checkbox id="production-only-confirmation" checked={productionConfirmed} onCheckedChange={value => setProductionConfirmed(value === true)} />
             <span>I reviewed the remaining production and authorize its completion, including any listed prerequisite bypasses. Shipping and pickup remain separate actions.</span>
           </WorkspaceLabel>}
-          {!hasProductionBypassConflict(previewQuery.data) ? <div className="space-y-2">
+          {!productionConflict ? <div className="space-y-2">
             <WorkspaceLabel className="text-sm font-medium" htmlFor="historical-reconciliation-reason">Reason</WorkspaceLabel>
             <Select value={reason} onValueChange={(value) => setReason(value as typeof reason)}>
               <SelectTrigger id="historical-reconciliation-reason"><SelectValue /></SelectTrigger>
               <SelectContent><SelectItem value="historical_backlog_cleanup">Historical backlog cleanup</SelectItem><SelectItem value="completed_outside_printershero">Completed outside PrintersHero</SelectItem><SelectItem value="other">Other</SelectItem></SelectContent>
             </Select>
           </div> : null}
-          {!hasProductionBypassConflict(previewQuery.data) ? <div className="space-y-2">
+          {!productionConflict ? <div className="space-y-2">
             <WorkspaceLabel className="text-sm font-medium" htmlFor="historical-reconciliation-note">Note {reason === "other" ? "(required)" : "(optional)"}</WorkspaceLabel>
             <Textarea id="historical-reconciliation-note" value={note} onChange={(event) => setNote(event.target.value)} maxLength={500} placeholder="Optional administrative reconciliation note" />
           </div> : null}
         </div> : null}
         <DialogFooter>
           <Button variant="outline" disabled={isSubmitting} onClick={close}><X className="mr-1.5 h-4 w-4" aria-hidden="true" />Cancel</Button>
-          {hasProductionBypassConflict(previewQuery.data)
+          {productionConflict
             ? <Button disabled={isSubmitting || !conflictJobId || !resolution || conflictReason.trim().length < 3} onClick={() => void reconcileConflict()}><ShieldCheck className="mr-1.5 h-4 w-4" aria-hidden="true" />{isSubmitting ? "Reconciling…" : "Reconcile production"}</Button>
-            : <Button disabled={requiresFreshPreview || isSubmitting || (productionOnly && !productionConfirmed) || previewQuery.isLoading || previewQuery.isError || !isCloseJobOverrideEligible(previewQuery.data) || (previewQuery.data?.requiresProductionBootstrap && !productionBootstrapAcknowledged)} onClick={() => void submit()}><ShieldCheck className="mr-1.5 h-4 w-4" aria-hidden="true" />{isSubmitting ? "Reconciling…" : actionLabel}</Button>}
+            : <Button disabled={requiresFreshPreview || isSubmitting || previewQuery.isLoading || previewQuery.isError || !isCloseJobOverrideEligible(previewQuery.data) || (productionOnly && (!productionConfirmed || previewQuery.data?.productionComplete || (previewQuery.data?.requiresProductionBootstrap && !productionBootstrapAcknowledged)))} onClick={() => void submit()}><ShieldCheck className="mr-1.5 h-4 w-4" aria-hidden="true" />{isSubmitting ? "Reconciling…" : actionLabel}</Button>}
         </DialogFooter>
       </DialogContent>
     </Dialog>

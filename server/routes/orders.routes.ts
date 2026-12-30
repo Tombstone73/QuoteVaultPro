@@ -124,6 +124,7 @@ import * as orderNotes from '../operations/orderNotes';
 import { findActiveJobForLineItem } from "../services/productionOwnership";
 import { listProductionExecutionConflicts } from "../services/productionBypassConflictService";
 import { inspectProductionBypassConflict, reconcileProductionBypassConflict } from "../services/productionBypassReconciliationService";
+import { closeJobAdministratively } from "../services/fulfillment/administrativeJobClose";
 import { autoSyncCanonicalProofForLineItem, reconcileLineItemProofGateRelease } from "../services/proofingService";
 import { materializeLineItemDesignSnapshot } from "../services/designLineItemSnapshot";
 import { productDesignConfigRepository } from "../storage/productDesignConfig.repo";
@@ -333,10 +334,14 @@ const completeProductionRequestSchema = z.object({
 
 const historicalFulfillmentReconciliationSchema = z.object({
     expectedPreviewToken: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    closeJobOverride: z.literal(true).optional(),
     reason: z.enum(['historical_backlog_cleanup', 'completed_outside_printershero', 'other']),
     note: z.string().trim().max(500).optional(),
     sourceInvoiceId: z.string().uuid().optional(),
 }).strict().superRefine((value, context) => {
+    if (value.closeJobOverride && !value.expectedPreviewToken) {
+        context.addIssue({ code: z.ZodIssueCode.custom, path: ['expectedPreviewToken'], message: 'Review the live Order before closing it.' });
+    }
     if (value.reason === 'other' && !value.note) {
         context.addIssue({ code: z.ZodIssueCode.custom, path: ['note'], message: 'A short note is required when selecting Other.' });
     }
@@ -4213,12 +4218,12 @@ export async function registerOrderRoutes(
 
     const recoveryTarget = z.object({ orderId: z.string().uuid() }).strict();
     const recoveryAdmin = (actor: StaffOperationActor) => hasAdminOrOwnerOperationalRole(actor.organizationRole);
-    const inspectRecovery = async (organizationId: string, orderId: string, tx?: StaffOperationTransaction) => {
-        if (tx) return canonicalFulfillmentOperations.inTransaction(tx).getHistoricalFulfillmentReconciliationPreview(organizationId, orderId);
+    const inspectRecovery = async (organizationId: string, orderId: string, tx?: StaffOperationTransaction, closeJobOverride = false) => {
+        if (tx) return canonicalFulfillmentOperations.inTransaction(tx).getHistoricalFulfillmentReconciliationPreview(organizationId, orderId, closeJobOverride);
         return db.transaction(async snapshot => {
             await snapshot.execute(sql`set transaction isolation level repeatable read read only`);
             await snapshot.execute(sql`select set_config('statement_timeout', '15s', true), set_config('lock_timeout', '3s', true)`);
-            return canonicalFulfillmentOperations.inTransaction(snapshot).getHistoricalFulfillmentReconciliationPreview(organizationId, orderId);
+            return canonicalFulfillmentOperations.inTransaction(snapshot).getHistoricalFulfillmentReconciliationPreview(organizationId, orderId, closeJobOverride);
         });
     };
     const historicalRecoveryPreview = defineStaffRead({
@@ -4236,7 +4241,9 @@ export async function registerOrderRoutes(
             }
             const organizationId = getRequestOrganizationId(req);
             if (!organizationId) return res.status(401).json({ success: false, message: 'Missing organization context' });
-            const result = await staffOps.read(historicalRecoveryPreview.id, staffActorFromRequest(req), { orderId: req.params.orderId });
+            const result = req.query.closeJobOverride === 'true'
+                ? await inspectRecovery(organizationId, recoveryTarget.parse({ orderId: req.params.orderId }).orderId, undefined, true)
+                : await staffOps.read(historicalRecoveryPreview.id, staffActorFromRequest(req), { orderId: req.params.orderId });
             return res.json({ success: true, data: result });
         } catch (error: any) {
             if (error instanceof FulfillmentHttpError) {
@@ -4249,10 +4256,10 @@ export async function registerOrderRoutes(
     });
 
     const historicalRecovery = defineStaffProtected({
-        id: 'orders.reconcileHistoricalFulfillment', version: '1', description: 'Reconcile completed historical fulfillment on an organization order.',
+        id: 'orders.reconcileHistoricalFulfillment', version: '1', description: 'Reconcile historical fulfillment, or explicitly close the Order by retiring remaining work administratively.',
         input: recoveryTarget.extend({ reconciliation: historicalFulfillmentReconciliationSchema }), available: recoveryAdmin,
         transports: [{ method: 'POST', path: '/api/orders/:orderId/reconcile-historical-fulfillment' }],
-        effects: ['Allocate outstanding physical quantities administratively and finish eligible fulfillment jobs.', 'Update the parent status, synchronize its production pill, record the reconciliation and evaluate auto-close. No shipment, invoice or payment is created.'],
+        effects: ['Allocate outstanding quantities administratively. An explicit Close Job Override retires outstanding ownership and closes the Order in the same transaction.', 'Preserve production quantities, stock, invoices, payments and physical fulfillment evidence.'],
         authorize: async ({ organizationId }, { orderId, reconciliation }, tx) => {
             const [order] = await (tx ?? db).select({ id: orders.id }).from(orders).where(and(eq(orders.organizationId, organizationId), eq(orders.id, orderId))).limit(1);
             if (!order) throw new StaffOperationError(404, 'Order not found');
@@ -4262,12 +4269,21 @@ export async function registerOrderRoutes(
             }
         },
         async preview({ organizationId }, { orderId, reconciliation }, tx) {
-            const current = await inspectRecovery(organizationId, orderId, tx);
-            if (current.canceled || !current.productionComplete) throw new StaffOperationError(409, 'Order is canceled or production is incomplete.');
+            const current = await inspectRecovery(organizationId, orderId, tx, reconciliation.closeJobOverride);
+            if (reconciliation.closeJobOverride) {
+                if (!current.canCloseJobOverride) throw new StaffOperationError(409, current.closeJobOverrideBlocker?.message ?? 'This Order cannot be closed.');
+            } else if (current.canceled || !current.productionComplete) throw new StaffOperationError(409, 'Order is canceled or production is incomplete.');
             if (reconciliation.expectedPreviewToken && reconciliation.expectedPreviewToken !== current.previewToken) throw new StaffOperationError(409, 'Refresh the live recovery preview.');
-            return { summary: 'Reconcile historical order fulfillment', details: { orderId, ...reconciliation, remainingFulfillmentQuantity: current.remainingFulfillmentQuantity, orderState: current.orderState }, revision: current.previewToken };
+            return { summary: reconciliation.closeJobOverride ? 'Close Order and retire remaining operational work' : 'Reconcile historical order fulfillment',
+                details: { orderId, ...reconciliation, remainingProductionQuantity: current.remainingProductionQuantity,
+                    activeProductionJobCount: current.activeProductionJobCount, remainingFulfillmentQuantity: current.remainingFulfillmentQuantity, orderState: current.orderState },
+                revision: current.previewToken };
         },
         async execute(actor, { orderId, reconciliation }, tx) {
+            if (reconciliation.closeJobOverride) return closeJobAdministratively(tx, {
+                ...reconciliation, expectedPreviewToken: reconciliation.expectedPreviewToken!, orderId,
+                organizationId: actor.organizationId, userId: actor.userId, actorName: actor.email,
+            }, () => inspectRecovery(actor.organizationId, orderId, tx, true));
             const service = new FulfillmentService({ dbInstance: tx as unknown as typeof db, autoCloseReconciler: input => reconcileOrderAutoClose(input, tx) });
             const current = await inspectRecovery(actor.organizationId, orderId, tx);
             return service.reconcileHistoricalFulfillment(actor.organizationId, { ...reconciliation, orderId, actorUserId: actor.userId, actorUserName: actor.email, expectedPreviewToken: reconciliation.expectedPreviewToken ?? current.previewToken });
@@ -4289,7 +4305,9 @@ export async function registerOrderRoutes(
             return res.json({
                 success: true,
                 data: result,
-                message: result.alreadyCompleted
+                message: parsed.closeJobOverride
+                    ? 'Order closed administratively. Financial and physical fulfillment records were preserved.'
+                    : result.alreadyCompleted
                     ? 'Order fulfillment was already operationally complete.'
                     : 'Historical fulfillment reconciled. Invoice and payment state were not changed.',
             });
@@ -4301,7 +4319,9 @@ export async function registerOrderRoutes(
                 return res.status(error.status).json({ success: false, code: error.code, message: error.message });
             }
             const retry = productionOverrideRetryError(error);
-            if (retry) return res.status(retry.status).json({ success: false, ...retry, message: 'Fulfillment reconciliation was rolled back because the job was busy or exceeded its processing limit. Refresh the live preview before retrying. Production may already be complete from the preceding operation.' });
+            if (retry) return res.status(retry.status).json({ success: false, ...retry, message: req.body?.closeJobOverride === true
+                ? 'Close Job Override rolled back because work was busy or exceeded its processing limit. Refresh the live preview before retrying.'
+                : 'Fulfillment reconciliation was rolled back because the job was busy or exceeded its processing limit. Refresh the live preview before retrying.' });
             console.error('[HistoricalFulfillmentReconciliation] Error:', error);
             if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
             return res.status(500).json({ success: false, code: 'HISTORICAL_RECONCILIATION_FAILED', message: 'Failed to reconcile historical fulfillment.' });

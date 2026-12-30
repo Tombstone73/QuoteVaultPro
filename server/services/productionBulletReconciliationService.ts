@@ -110,6 +110,7 @@ export async function synchronizeCompletedProductionBulletInTransaction(executor
   organizationId: string; orderId: string; actorUserId?: string | null; actorUserName?: string | null;
   reason: string; source: 'fulfillment_completion' | 'close_job_override' | 'explicit_reconciliation';
   historicalOnly?: boolean;
+  suppressNotifications?: boolean;
 }) {
   const evidence = await inspectProductionBullet(input.organizationId, input.orderId, executor);
   if (!evidence) throw new Error('Order not found');
@@ -121,6 +122,7 @@ export async function synchronizeCompletedProductionBulletInTransaction(executor
   const [target] = await executor.select().from(orderStatusPills).where(and(
     eq(orderStatusPills.organizationId, input.organizationId), eq(orderStatusPills.key, 'complete'), eq(orderStatusPills.isActive, true),
   )).limit(1);
+  if (!target && input.suppressNotifications && evidence.state === 'closed') return { changed: false, evidence };
   if (!target) throw Object.assign(new Error('Active Complete status pill is unavailable for this organization.'), { code: 'COMPLETE_STATUS_PILL_UNAVAILABLE' });
   const [previousPill] = evidence.currentPillId ? await executor.select().from(orderStatusPills).where(and(
     eq(orderStatusPills.organizationId, input.organizationId), eq(orderStatusPills.id, evidence.currentPillId),
@@ -138,7 +140,7 @@ export async function synchronizeCompletedProductionBulletInTransaction(executor
     reason: input.reason, metadata: { productionBulletSource: input.source, canonicalProductionObligations: evidence.productionObligations },
     stateScope: evidence.state as 'production_complete' | 'closed',
   })).returning({ id: orderStatusEvents.id });
-  const notificationDueAt = !input.historicalOnly && input.source !== 'explicit_reconciliation'
+  const notificationDueAt = !input.suppressNotifications && !input.historicalOnly && input.source !== 'explicit_reconciliation'
     ? await scheduleOrderStatusNotifications(executor, input.organizationId, input.orderId, event.id)
     : null;
   await executor.insert(orderAuditLog).values({

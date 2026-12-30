@@ -25,7 +25,7 @@ jest.mock('@/components/ui/select', () => ({
   SelectItem: ({ children }: any) => <span>{children}</span>, SelectValue: () => null,
 }));
 const target = { orderId: 'order', invoiceId: 'invoice', orderNumber: 'QA-20881' };
-const previewKey = ['orders', 'order', 'historical-fulfillment-reconciliation'];
+const previewKey = ['orders', 'order', 'historical-fulfillment-reconciliation', 'close'];
 const invoiceKey = ['invoices', { search: 'Brainstorm', page: 3, sortDir: 'desc' }];
 const openPreview = {
   canCloseJobOverride: true, productionComplete: false, remainingProductionQuantity: 30,
@@ -69,7 +69,6 @@ beforeEach(() => {
       return response({ ...serverPreview });
     }
     if (path.endsWith(failAt || 'never')) throw new Error('Operation rejected; original state preserved');
-    if (path.endsWith('/complete-production')) serverPreview = { ...serverPreview, productionComplete: true, remainingProductionQuantity: 0 };
     if (path.endsWith('/reconcile-historical-fulfillment')) {
       if (releaseFulfillment) await new Promise<void>(resolve => { releaseFulfillment = resolve; });
       serverPreview = { ...completedPreview };
@@ -101,16 +100,16 @@ test('pending fulfillment does not optimistically remove the action', async () =
   expect(button('Close Job')).toBeUndefined();
 });
 
-test.each(['/complete-production', '/reconcile-historical-fulfillment'])('failure at %s refreshes eligibility and retains recovery', async stage => {
-  await mount(); await openDialog(); failAt = stage;
+test('an atomic close failure refreshes eligibility and retains recovery', async () => {
+  await mount(); await openDialog(); failAt = '/reconcile-historical-fulfillment';
   const readsBefore = jest.mocked(apiRequest).mock.calls.filter(call => call[0] === 'GET').length;
   await act(async () => button('Close Job Override').click()); await flush();
   expect(jest.mocked(apiRequest).mock.calls.filter(call => call[0] === 'GET').length).toBeGreaterThan(readsBefore);
   expect(button('Close Job')).toBeDefined(); expect(button('Refresh live preview')).toBeDefined();
   expect(button('Close Job Override').disabled).toBe(true);
-  expect(client.getQueryData(previewKey)).toMatchObject({ productionComplete: stage === '/reconcile-historical-fulfillment', canCloseJobOverride: true });
-  expect(host.querySelector('[data-testid="invoice-state"]')?.textContent).toBe(stage === '/reconcile-historical-fulfillment' ? 'production_complete' : 'in_production');
-  if (stage === '/reconcile-historical-fulfillment') expect(mockToast).toHaveBeenLastCalledWith(expect.objectContaining({ description: expect.stringContaining('Production is complete; fulfillment was not confirmed.') }));
+  expect(client.getQueryData(previewKey)).toMatchObject({ productionComplete: false, canCloseJobOverride: true });
+  expect(host.querySelector('[data-testid="invoice-state"]')?.textContent).toBe('in_production');
+  expect(mockToast).toHaveBeenLastCalledWith(expect.objectContaining({ description: expect.stringContaining('original state preserved') }));
 });
 
 test('failed eligibility refetch preserves the known action instead of assuming completion', async () => {

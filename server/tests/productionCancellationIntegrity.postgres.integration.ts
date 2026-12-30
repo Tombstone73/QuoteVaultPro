@@ -5,7 +5,7 @@ import express from 'express';
 import request from 'supertest';
 import { db, pool } from '../db';
 import { organizations, users, userOrganizations, customers, products, orders, orderStatusPills, orderLineItems, productionJobs, stations, productionStationSteps, productionRuns, productionRunMembers, productionEvents, orderAuditLog, invoices, invoiceLineItems, lineItemFiles, payments } from '@shared/schema';
-import { auditLogs, inventoryAdjustments, inventoryReservations, materials, orderMaterialUsage } from '@shared/schema';
+import { auditLogs, fulfillmentAdministrativeReconciliations, inventoryAdjustments, inventoryReservations, materials, orderMaterialUsage, pickupHandoffs, shipments } from '@shared/schema';
 import { registerOrderRoutes } from '../routes/orders.routes';
 import { registerProductionJobsRoutes } from '../routes/productionJobs.routes';
 import { updateProductionJobStatusWorkflow } from '../services/productionJobStatusWorkflow';
@@ -47,6 +47,106 @@ type Fixture=Awaited<ReturnType<typeof fixture>>;
 const cancel=(f:Fixture,i=0,tenant=org)=>request(app).patch(`/api/production/jobs/${f.jobs[i].id}/status`).set('x-tenant',tenant).send({status:'canceled',reason:'duplicate'});
 const owners=(f:Fixture,i=0)=>db.select().from(productionJobs).where(eq(productionJobs.lineItemId,f.lines[i].id));
 const preview=(f:Fixture)=>request(app).get(`/api/orders/${f.order.id}/historical-fulfillment-reconciliation`);
+const closePreview = (f: Fixture) => request(app).get(`/api/orders/${f.order.id}/historical-fulfillment-reconciliation?closeJobOverride=true`);
+const close = (f: Fixture, token: string, role = 'admin', tenant = org) =>
+ request(app).post(`/api/orders/${f.order.id}/reconcile-historical-fulfillment`).set('x-role', role).set('x-tenant', tenant)
+ .send({ closeJobOverride: true, expectedPreviewToken: token, reason: 'historical_backlog_cleanup' });
+
+test('Close Job Override retires a stale Installation owner without changing completed work or creating physical evidence', async () => {
+ const f = await fixture(false);
+ const [installation] = await db.insert(products).values({ organizationId: org, name: 'Synthetic Installation',
+   description: 'Non-production work', workflowIntent: 'service_fee', requiresProductionJob: false }).returning();
+ await db.update(orderLineItems).set({ productId: installation.id }).where(eq(orderLineItems.id, f.lines[1].id));
+ const completed = [0, 2];
+ for (const index of completed) {
+  await db.update(orderLineItems).set({ workflowState: 'completed', status: 'complete' }).where(eq(orderLineItems.id, f.lines[index].id));
+  await db.update(productionJobs).set({ status: 'done', completedAt: new Date(), totalSeconds: 18 }).where(eq(productionJobs.id, f.jobs[index].id));
+ }
+ const history = await Promise.all(completed.map(index => owners(f, index)));
+ const prior = (await closePreview(f).expect(200)).body.data;
+ expect(prior).toMatchObject({ remainingProductionQuantity: 0, activeProductionJobCount: 1, productionComplete: false, canCloseJobOverride: true });
+ await close(f, prior.previewToken, 'employee').expect(403);
+ await close(f, prior.previewToken, 'admin', foreign).expect(404);
+ const results = await Promise.all([close(f, prior.previewToken), close(f, prior.previewToken)]);
+ expect(results.map(result => result.status)).toEqual([200, 200]);
+ expect(results.filter(result => result.body.data.alreadyCompleted)).toHaveLength(1);
+ const [order] = await db.select().from(orders).where(eq(orders.id, f.order.id));
+ expect(order).toMatchObject({ state: 'closed', status: 'completed', fulfillmentStatus: f.order.fulfillmentStatus, total: f.order.total });
+ expect(await Promise.all(completed.map(index => owners(f, index)))).toEqual(history);
+ expect(await owners(f, 1)).toEqual([expect.objectContaining({ id: f.jobs[1].id, status: 'canceled', totalSeconds: 0, startedAt: null })]);
+ expect(await db.select().from(fulfillmentAdministrativeReconciliations).where(eq(fulfillmentAdministrativeReconciliations.orderId, f.order.id))).toHaveLength(2);
+ expect(await db.select().from(pickupHandoffs).where(eq(pickupHandoffs.orderId, f.order.id))).toEqual([]);
+ expect(await db.select().from(shipments).where(eq(shipments.orderId, f.order.id))).toEqual([]);
+ expect(await db.select().from(auditLogs).where(and(eq(auditLogs.entityId, f.order.id), eq(auditLogs.actionType, 'ORDER_CLOSE_JOB_OVERRIDE')))).toHaveLength(1);
+ expect((await closePreview(f)).body.data).toMatchObject({ orderState: 'closed', activeProductionJobCount: 0, canCloseJobOverride: false });
+});
+
+test('Close Job Override resolves unfinished and bypassed work without inventing production or settling an invoice', async () => {
+ const f = await fixture(false);
+ await db.update(orderLineItems).set({ requiresProofApproval: true, standaloneProductionCompletedQuantity: 1 })
+   .where(eq(orderLineItems.id, f.lines[0].id));
+ await db.update(orderLineItems).set({ productionBypassed: true, productionBypassReason: 'Existing bypass' }).where(eq(orderLineItems.id, f.lines[1].id));
+ await db.delete(productionJobs).where(eq(productionJobs.id, f.jobs[2].id));
+ const [invoice] = await db.insert(invoices).values({ organizationId: org, orderId: f.order.id, customerId: customer,
+   invoiceNumber: Math.floor(Math.random() * 100000000), createdByUserId: actor, status: 'billed',
+   total: '80.00', subtotal: '80.00', totalCents: 8000, balanceDue: '80.00' }).returning();
+ const prior = (await closePreview(f).expect(200)).body.data;
+ await db.update(productionJobs).set({ updatedAt: new Date(Date.now() + 60000) }).where(eq(productionJobs.id, f.jobs[1].id));
+ expect((await close(f, prior.previewToken).expect(409)).body.code).toBe('PRODUCTION_OVERRIDE_PREVIEW_STALE');
+ const current = (await closePreview(f).expect(200)).body.data;
+ expect(current).toMatchObject({ canCloseJobOverride: true, remainingProductionQuantity: 3 });
+ await close(f, current.previewToken).expect(200);
+ expect(await db.select().from(invoices).where(eq(invoices.id, invoice.id))).toEqual([invoice]);
+ const [line] = await db.select().from(orderLineItems).where(eq(orderLineItems.id, f.lines[0].id));
+ expect(line).toMatchObject({ productionBypassed: true, requiresProofApproval: true, standaloneProductionCompletedQuantity: 1 });
+ expect(await owners(f, 0)).toEqual([expect.objectContaining({ id: f.jobs[0].id, status: 'canceled' })]);
+ expect(await owners(f, 2)).toEqual([]);
+});
+
+test('administrative close preserves partial Combined Run evidence and blocks shared run changes', async () => {
+ const f = await fixture(false);
+ const other = await fixture(false);
+ const [run] = await db.insert(productionRuns).values({ organizationId: org, orderId: f.order.id,
+   runNumber: 20996, stationKey: 'roll', status: 'partially_completed', startedAt: new Date() }).returning();
+ const [member, shared] = await db.insert(productionRunMembers).values([
+  { organizationId: org, productionRunId: run.id, productionJobId: f.jobs[0].id, orderLineItemId: f.lines[0].id,
+    allocatedQuantity: 2, successfulQuantity: 1, completedQuantity: 1, remainingQuantity: 1 },
+  { organizationId: org, productionRunId: run.id, productionJobId: other.jobs[0].id, orderLineItemId: other.lines[0].id,
+    allocatedQuantity: 2, remainingQuantity: 2 },
+ ]).returning();
+ const blocked = (await closePreview(f).expect(200)).body.data;
+ expect(blocked).toMatchObject({ canCloseJobOverride: false, closeJobOverrideBlocker: { code: 'CLOSE_JOB_SHARED_RUN' } });
+ expect((await close(f, blocked.previewToken).expect(409)).body.code).toBe('CLOSE_JOB_SHARED_RUN');
+ expect((await owners(f, 0))[0].status).toBe('queued');
+
+ await db.delete(productionRunMembers).where(eq(productionRunMembers.id, shared.id));
+ const prior = (await closePreview(f).expect(200)).body.data;
+ await close(f, prior.previewToken).expect(200);
+ const [after] = await db.select().from(productionRunMembers).where(eq(productionRunMembers.id, member.id));
+ expect(after).toMatchObject({ successfulQuantity: 1, completedQuantity: 1, damagedQuantity: 0, remainingQuantity: 0,
+   outcomeStatus: 'partially_completed', recoveryDisposition: 'cancel_remaining' });
+ expect((await db.select().from(productionRuns).where(eq(productionRuns.id, run.id)))[0].status).toBe('completed_with_exceptions');
+ expect((await owners(other, 0))[0].status).toBe('queued');
+});
+
+test('a failed final Order write rolls back administrative work and releases no stock', async () => {
+ const f = await fixture(false);
+ const [reservation] = await db.insert(inventoryReservations).values({ organizationId: org, orderId: f.order.id,
+   orderLineItemId: f.lines[0].id, sourceType: 'MANUAL', sourceKey: 'Synthetic stock', uom: 'each', qty: '2' }).returning();
+ const prior = (await closePreview(f).expect(200)).body.data;
+ await pool.query(`ALTER TABLE orders ADD CONSTRAINT qa_reject_administrative_close CHECK (id <> '${f.order.id}' OR state <> 'closed')`);
+ try {
+  await close(f, prior.previewToken).expect(500);
+ } finally {
+  await pool.query('ALTER TABLE orders DROP CONSTRAINT qa_reject_administrative_close');
+ }
+ expect(await db.select().from(productionJobs).where(eq(productionJobs.orderId, f.order.id))).toEqual(f.jobs);
+ expect(await db.select().from(inventoryReservations).where(eq(inventoryReservations.id, reservation.id))).toEqual([reservation]);
+ expect(await db.select().from(fulfillmentAdministrativeReconciliations).where(eq(fulfillmentAdministrativeReconciliations.orderId, f.order.id))).toEqual([]);
+ expect((await closePreview(f)).body.data).toMatchObject({ orderState: 'open', canCloseJobOverride: true, activeProductionJobCount: 3 });
+ await close(f, prior.previewToken).expect(200);
+ expect((await db.select().from(inventoryReservations).where(eq(inventoryReservations.id, reservation.id)))[0].status).toBe('RELEASED');
+});
 
 test('same-station terminal uniqueness cannot strand a retained active line: cancellation rolls back',async()=>{
  const f=await fixture();const result=await cancel(f);

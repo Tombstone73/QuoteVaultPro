@@ -27,6 +27,8 @@ export async function updateProductionJobStatusWorkflow(
     auditUserName?: string | null;
     ipAddress?: string | null;
     userAgent?: string | null;
+    /** The owner/admin is retiring the whole Order, so no successor is needed. */
+    administrativeClose?: true;
   },
 ) {
   if (args.status === 'canceled') await tx.execute(sql`select set_config('lock_timeout', '3s', true), set_config('statement_timeout', '15s', true)`);
@@ -67,7 +69,7 @@ export async function updateProductionJobStatusWorkflow(
     });
     const [line] = await new FulfillmentDashboardRepo(tx).listLineEligibility(args.organizationId, { lineItemIds: [job.lineItemId] }, tx);
     if (!line || line.orderId !== job.orderId) throw Object.assign(new Error("The Order line ownership could not be verified. Refresh the Order before canceling work."), { statusCode: 409, code: "PRODUCTION_CANCELLATION_LINK_CONFLICT" });
-    retainProductionOwner = line.projection.productionRequired && line.projection.productionCompleteQuantity < line.projection.orderedQuantity;
+    retainProductionOwner = !args.administrativeClose && line.projection.productionRequired && line.projection.productionCompleteQuantity < line.projection.orderedQuantity;
     if (retainProductionOwner) {
       const [parent] = await tx.select({ state: orders.state, status: orders.status, canceledAt: orders.canceledAt }).from(orders)
         .where(and(eq(orders.organizationId, args.organizationId), eq(orders.id, job.orderId))).for('update').limit(1);
@@ -97,7 +99,11 @@ export async function updateProductionJobStatusWorkflow(
     await stopRunningProductionTimerInTransaction(tx, { organizationId: args.organizationId, job, actorUserId: args.userId ?? null, now });
   }
   const updateData: any = { status: args.status, updatedAt: now };
-  if (args.status === 'canceled') Object.assign(updateData, { previousStatus: job.status, completedAt: now, completedByUserId: args.userId ?? null });
+  if (args.status === 'canceled') Object.assign(updateData, {
+    previousStatus: job.status,
+    completedAt: args.administrativeClose ? job.completedAt ?? now : now,
+    completedByUserId: args.administrativeClose ? job.completedByUserId ?? args.userId ?? null : args.userId ?? null,
+  });
   if (args.stepKey !== undefined) updateData.stepKey = args.stepKey;
   if (args.status === "in_progress" && !job.startedAt) updateData.startedAt = now;
 

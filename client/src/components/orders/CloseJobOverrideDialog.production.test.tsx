@@ -9,7 +9,9 @@ import { FulfillmentProductionOverride } from '@/components/fulfillment/Fulfillm
 import { apiCall } from '@/hooks/useFulfillment';
 import type { FulfillmentProductionOverrideLine } from '@shared/fulfillmentProductionOverride';
 const mockInvalidation=jest.fn(),mockToast=jest.fn();
-jest.mock('@tanstack/react-query',()=>({useQuery:jest.fn(),useQueryClient:()=>({invalidateQueries:mockInvalidation})}));
+jest.mock('@tanstack/react-query',()=>({useQuery:jest.fn(),useQueryClient:()=>({
+ invalidateQueries:mockInvalidation,cancelQueries:jest.fn(),getQueryCache:()=>({findAll:()=>[]}),
+})}));
 jest.mock('@/lib/queryClient',()=>({apiRequest:jest.fn()}));
 jest.mock('@/hooks/useFulfillment',()=>({
   apiCall: jest.fn(),
@@ -122,60 +124,61 @@ test('changed preview clears approval; bootstrap acknowledgement and failures re
  act(()=>{for(const input of element.querySelectorAll('input[type="checkbox"]'))Simulate.change(input,{target:{checked:true}} as any);});
  jest.mocked(apiRequest).mockRejectedValue(new Error('Production source changed; refresh preview'));await act(async()=>buttons('Production Completion Override').click());expect(apiRequest).toHaveBeenCalledTimes(1);expect(element.querySelector('h2')?.textContent).toBe('Production Completion Override');expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({variant:'destructive'}));
 });
-test('ordinary Close Job Override preserves its existing two canonical operations',async()=>{
- act(()=>root.render(<CloseJobOverrideDialog target={target} onOpenChange={()=>{}}/>));await act(async()=>buttons('Close Job Override').click());expect(jest.mocked(apiRequest).mock.calls.map(call=>call[1])).toEqual(['/api/orders/order/complete-production','/api/orders/order/reconcile-historical-fulfillment']);
+test('Close Job Override submits one explicit administrative operation',async()=>{
+ act(()=>root.render(<CloseJobOverrideDialog target={target} onOpenChange={()=>{}}/>));await act(async()=>buttons('Close Job Override').click());
+ expect(apiRequest).toHaveBeenCalledTimes(1);
+ expect(apiRequest).toHaveBeenCalledWith('POST','/api/orders/order/reconcile-historical-fulfillment',
+  expect.objectContaining({closeJobOverride:true}),expect.objectContaining({signal:expect.any(AbortSignal)}));
 });
 
 test('committed completion does not wait for a stalled projection refetch',async()=>{
  mockInvalidation.mockImplementation(()=>new Promise(()=>{}));const onClose=jest.fn();
  act(()=>root.render(<CloseJobOverrideDialog target={target} onOpenChange={onClose}/>));
  await act(async()=>buttons('Close Job Override').click());
- expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({title:'Job operationally completed'}));expect(onClose).toHaveBeenCalledWith(false);
+ expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({title:'Order closed'}));expect(onClose).toHaveBeenCalledWith(false);
  mockInvalidation.mockReset();
 });
 
-test('fulfillment failure identifies committed production and requires fresh preview before retry',async()=>{
+test('a rejected close requires a fresh preview before retry',async()=>{
  jest.mocked(apiRequest).mockRejectedValueOnce(new Error('busy'));
  act(()=>root.render(<CloseJobOverrideDialog target={target} onOpenChange={()=>{}}/>));
  await act(async()=>buttons('Close Job Override').click());
  expect(buttons('Close Job Override').disabled).toBe(true);expect(element.textContent).toContain('Refresh live preview');
  await act(async()=>buttons('Refresh live preview').click()); expect(buttons('Close Job Override').disabled).toBe(false);
- jest.mocked(apiRequest).mockResolvedValueOnce({json:async()=>({success:true})} as Response).mockRejectedValueOnce(new Error('Fulfillment busy'));
+ jest.mocked(apiRequest).mockRejectedValueOnce(new Error('Fulfillment busy'));
  await act(async()=>buttons('Close Job Override').click());
- expect(mockToast).toHaveBeenLastCalledWith(expect.objectContaining({description:expect.stringContaining('Production is complete; fulfillment was not confirmed.')}));
+ expect(mockToast).toHaveBeenLastCalledWith(expect.objectContaining({description:expect.stringContaining('Fulfillment busy')}));
 });
 
-test('bootstrap preview identifies the actual lines and forwards the reviewed version', async () => {
+test('a full close with missing owners and bypass conflicts forwards the reviewed version without a bootstrap', async () => {
  preview={...preview,requiresProductionBootstrap:true,productionBootstrapLineCount:2,previewToken:'a'.repeat(64),productionBootstrapLines:[
   {lineItemId:'first',lineNumber:2,description:'Vinyl component',quantity:3,ownershipState:'needs_bootstrap',reason:'Required production has no active owner.'},
   {lineItemId:'second',lineNumber:3,description:'Backer component',quantity:5,ownershipState:'needs_bootstrap',reason:'Required production has no active owner.'},
- ]};
+ ],productionConflicts:[{lineItemId:'first',lineDescription:'Vinyl component',jobId:'job',stationKey:'roll',jobStatus:'queued',runningTimer:false,runId:null}]};
  act(()=>root.render(<CloseJobOverrideDialog target={target} onOpenChange={()=>{}}/>));
- expect(element.textContent).toContain('Line 2: Vinyl component');expect(element.textContent).toContain('Qty 5');
- expect(buttons('Close Job Override').disabled).toBe(true);
- act(()=>Simulate.change(element.querySelector('#close-job-override-production-bootstrap')!,{target:{checked:true}} as any));
- jest.mocked(apiRequest).mockResolvedValueOnce({json:async()=>({success:true,nextPreviewToken:'b'.repeat(64)})} as Response);
+ expect(buttons('Close Job Override').disabled).toBe(false);
+ expect(element.querySelector('#close-job-override-production-bootstrap')).toBeNull();
  await act(async()=>buttons('Close Job Override').click());
- expect(jest.mocked(apiRequest).mock.calls[0]![2]).toMatchObject({expectedPreviewToken:'a'.repeat(64),confirmProductionBootstrap:true});
- expect(jest.mocked(apiRequest).mock.calls[1]![2]).toMatchObject({expectedPreviewToken:'b'.repeat(64)});
+ expect(apiRequest).toHaveBeenCalledTimes(1);
+ expect(jest.mocked(apiRequest).mock.calls[0]![2]).toMatchObject({expectedPreviewToken:'a'.repeat(64),closeJobOverride:true});
 });
 
 test('changed reviewed version clears bootstrap acknowledgement without losing reason or note', () => {
  preview={...preview,requiresProductionBootstrap:true,previewToken:'a'.repeat(64)};
- const render=()=>act(()=>root.render(<CloseJobOverrideDialog target={target} onOpenChange={()=>{}}/>));render();
- act(()=>{Simulate.change(element.querySelector('#close-job-override-production-bootstrap')!,{target:{checked:true}} as any);Simulate.change(element.querySelector('textarea')!,{target:{value:'Preserve my note'}} as any);});
- expect(buttons('Close Job Override').disabled).toBe(false);
+ const render=()=>act(()=>root.render(<CloseJobOverrideDialog target={target} productionOnly onOpenChange={()=>{}}/>));render();
+ act(()=>{for(const input of element.querySelectorAll('input[type="checkbox"]'))Simulate.change(input,{target:{checked:true}} as any);Simulate.change(element.querySelector('textarea')!,{target:{value:'Preserve my note'}} as any);});
+ expect(buttons('Production Completion Override').disabled).toBe(false);
  preview={...preview,previewToken:'b'.repeat(64)};render();
- expect(buttons('Close Job Override').disabled).toBe(true);expect(element.querySelector('textarea')?.value).toBe('Preserve my note');
+ expect(buttons('Production Completion Override').disabled).toBe(true);expect(element.querySelector('textarea')?.value).toBe('Preserve my note');
 });
 
 test('lost response reconciles committed canonical state with one GET and no replay', async () => {
  const close=jest.fn();
- jest.mocked(apiRequest).mockResolvedValueOnce({json:async()=>({success:true})} as Response).mockRejectedValueOnce(new TypeError('Network interrupted'))
-  .mockResolvedValueOnce({json:async()=>({success:true,data:{productionComplete:true,activeProductionJobCount:0,alreadyOperationallyComplete:true,canCloseJobOverride:false}})} as Response);
+ jest.mocked(apiRequest).mockRejectedValueOnce(new TypeError('Network interrupted'))
+  .mockResolvedValueOnce({json:async()=>({success:true,data:{orderState:'closed',productionComplete:true,activeProductionJobCount:0,alreadyOperationallyComplete:true,canCloseJobOverride:false}})} as Response);
  act(()=>root.render(<CloseJobOverrideDialog target={target} onOpenChange={close}/>));
  await act(async()=>buttons('Close Job Override').click());
- expect(jest.mocked(apiRequest).mock.calls.map(call=>call[0])).toEqual(['POST','POST','GET']);
+ expect(jest.mocked(apiRequest).mock.calls.map(call=>call[0])).toEqual(['POST','GET']);
  expect(close).toHaveBeenCalledWith(false);expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({title:'Current completion confirmed'}));
 });
 
@@ -194,5 +197,5 @@ test('double click is guarded and pending completion is explained', async () => 
  act(()=>root.render(<CloseJobOverrideDialog target={target} onOpenChange={()=>{}}/>));
  act(()=>{buttons('Close Job Override').click();buttons('Close Job Override').click();});
  expect(apiRequest).toHaveBeenCalledTimes(1);expect(element.textContent).toContain('does not cancel a submitted server operation');
- await act(async()=>release());expect(apiRequest).toHaveBeenCalledTimes(2);
+ await act(async()=>release());expect(apiRequest).toHaveBeenCalledTimes(1);
 });
