@@ -18,8 +18,22 @@ describe("quote line item pricing preview gate", () => {
       fingerprint,
       lastRequestedFingerprint: "",
       pricingInputsMatchSaved: true,
+      hasCalculatedPrice: true,
       optionsValid: true,
     })).toBe(false);
+  });
+
+  it("prices an initial quantity-one line even when the editor has captured its unchanged inputs", () => {
+    const initial = buildQuoteLineItemPricingFingerprint({
+      productId: "yard-sign", width: 24, height: 18, quantity: 1, selections: {},
+    });
+    expect(shouldRequestQuoteLineItemPricingPreview({
+      fingerprint: initial,
+      lastRequestedFingerprint: "",
+      pricingInputsMatchSaved: true,
+      hasCalculatedPrice: false,
+      optionsValid: true,
+    })).toBe(true);
   });
 
   it("requests once for changed pricing inputs and suppresses an identical rerender", () => {
@@ -27,12 +41,14 @@ describe("quote line item pricing preview gate", () => {
       fingerprint,
       lastRequestedFingerprint: "",
       pricingInputsMatchSaved: false,
+      hasCalculatedPrice: true,
       optionsValid: true,
     })).toBe(true);
     expect(shouldRequestQuoteLineItemPricingPreview({
       fingerprint,
       lastRequestedFingerprint: fingerprint,
       pricingInputsMatchSaved: false,
+      hasCalculatedPrice: true,
       optionsValid: true,
     })).toBe(false);
   });

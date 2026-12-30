@@ -308,17 +308,9 @@ export async function duplicateOrder(input: {
       shippingChargeDecision: redo ? redo.shipping?.decision ?? 'free' : sourceOrder.shippingChargeDecision === 'ups_rate' ? 'manual'
         : sourceOrder.shippingChargeDecision as 'unset' | 'manual' | 'free' | 'legacy',
       invoiceAuditSource: "order_created",
-    });
+    }, sourceLines);
 
     const newLineBySourceId = new Map(sourceLines.map((sourceLine, index) => [sourceLine.id, duplicated.lineItems[index]?.id]));
-    for (const sourceLine of sourceLines) {
-      if (!sourceLine.parentLineItemId) continue;
-      const newLineId = newLineBySourceId.get(sourceLine.id);
-      const newParentLineItemId = newLineBySourceId.get(sourceLine.parentLineItemId);
-      if (newLineId && newParentLineItemId) {
-        await tx.update(orderLineItems).set({ parentLineItemId: newParentLineItemId }).where(eq(orderLineItems.id, newLineId));
-      }
-    }
 
     const {reusableArtwork, sourceAttachments} = await artworkForCopy(tx,input.organizationId,sourceOrder.id,sourceLines.map(l=>l.id));
 

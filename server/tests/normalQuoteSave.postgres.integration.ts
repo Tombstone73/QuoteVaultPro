@@ -39,6 +39,7 @@ async function fixture(proof?: { policy: ProofingPolicy; locked?: boolean; produ
   created.push({ organizationId: organization.id, userId: user.id });
   const [product] = await db.insert(products).values({
     organizationId: organization.id, name: "Synthetic product", description: "Disposable test product",
+    measurementMode: "quantity_only", pricingMode: "quantity", pricingProfileKey: "qty_only",
     requiresProofApproval: proof?.productDefault,
   }).returning();
   const [tree] = await db.insert(pbv2TreeVersions).values({ organizationId: organization.id, productId: product.id, status: "ACTIVE", schemaVersion: 2, treeJson: { schemaVersion: 2, status: "ACTIVE", rootNodeIds: [], nodes: {}, edges: [], meta: { pricingV2: { base: { perPieceCents: 1000 } } } } }).returning();
@@ -148,6 +149,17 @@ afterEach(async () => {
     await db.delete(organizations).where(eq(organizations.id, row.organizationId));
     await db.delete(users).where(eq(users.id, row.userId));
   }
+});
+
+test("a new Quote cannot persist an unpriced line through the form transport", async () => {
+  const f = await fixture();
+  const [buyer] = await db.insert(customers).values({ organizationId: f.organization.id, companyName: "Zero-price quote fixture" }).returning();
+  const response = await request(f.app).post("/api/quotes").send({
+    customerId: buyer.id, customerName: buyer.companyName, hasLineItems: true,
+    lineItems: [{ ...lineData(f.product.id), linePrice: 0 }],
+  }).expect(422);
+  expect(response.body.code).toBe("UNPRICED_COMMERCIAL_LINE");
+  expect(await db.select().from(quotes).where(eq(quotes.customerId, buyer.id))).toHaveLength(0);
 });
 
 test('stale stored totals are projected without writes by quote reads and persisted by an explicit native save', async () => {

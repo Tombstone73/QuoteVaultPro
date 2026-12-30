@@ -126,11 +126,88 @@ const keyed = (body: ReturnType<typeof fixture>, key: string) => post(body).set(
 const byLabel = (label: string) => db.select().from(schema.orders)
   .where(and(eq(schema.orders.organizationId, org), eq(schema.orders.label, label)));
 
+test("an untouched quantity-one line is priced canonically before Order and Invoice creation", async () => {
+  const [sign] = await db.insert(schema.products).values({
+    organizationId: org, name: "Fixed-size sign", description: "Pricing fixture", isActive: true,
+    isTaxable: false, pricingMode: "quantity", pricingProfileKey: "qty_only", requiresProductionJob: false,
+  }).returning();
+  const [version] = await db.insert(schema.pbv2TreeVersions).values({
+    organizationId: org, productId: sign.id, status: "ACTIVE", schemaVersion: 2,
+    treeJson: { schemaVersion: 2, rootNodeIds: [], nodes: {}, meta: { pricingV2: { base: { perPieceCents: 440 } } } },
+  }).returning();
+  await db.update(schema.products).set({ pbv2ActiveTreeVersionId: version.id }).where(eq(schema.products.id, sign.id));
+  const label = "Untouched single sign";
+  const line = {
+    ...fixture(label).lineItems[0], productId: sign.id, width: 24, height: 18, quantity: 1,
+    totalPrice: 0, unitPrice: 0, pbv2TreeVersionId: null, pbv2SnapshotJson: null,
+  };
+  const body = { ...fixture(label), discount: 0, lineItems: [line] };
+  const key = randomUUID();
+  await request(app).post("/api/orders").set("Idempotency-Key", key).send(body).expect(200);
+  await request(app).post("/api/orders").set("Idempotency-Key", key).send(body).expect(200);
+  const orders = await byLabel(label);
+  expect(orders).toHaveLength(1);
+  const [order] = orders;
+  const [saved] = await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.orderId, order.id));
+  expect(saved).toMatchObject({
+    quantity: 1, totalPrice: "4.40", pbv2TreeVersionId: version.id, pbv2SnapshotJson: { pricing: { totalCents: 440 } },
+  });
+  const [invoice] = await db.select().from(schema.invoices).where(eq(schema.invoices.orderId, order.id));
+  const [billed] = await db.select().from(schema.invoiceLineItems).where(eq(schema.invoiceLineItems.invoiceId, invoice.id));
+  expect(billed).toMatchObject({ orderLineItemId: saved.id, lineTotalCents: 440 });
+});
+
+test("unpriced lines fail without an Order while authorized zero prices are preserved", async () => {
+  const label = "Missing price";
+  const line = {
+    ...fixture(label).lineItems[0], discount: 0, totalPrice: 0, unitPrice: 0, pbv2SnapshotJson: null,
+  };
+  const body = { ...fixture(label), discount: 0, lineItems: [line] };
+  await request(app).post("/api/orders").send(body).expect(422);
+  expect(await byLabel(label)).toHaveLength(0);
+
+  const manualLabel = "Authorized no-charge line";
+  await request(app).post("/api/orders").send({
+    ...body, label: manualLabel,
+    lineItems: [{ ...line, priceOverrideMode: "override_total_after_margin", priceOverrideValueCents: 0 }],
+  }).expect(200);
+  const [manual] = await byLabel(manualLabel);
+  expect(manual.total).toBe("0.00");
+
+  const [freeProduct] = await db.insert(schema.products).values({
+    organizationId: org, name: "Free catalog item", description: "Pricing fixture", isActive: true,
+    isTaxable: false, allowZeroPrice: true, requiresProductionJob: false,
+  }).returning();
+  const freeLabel = "Free catalog line";
+  await request(app).post("/api/orders").send({
+    ...body, label: freeLabel, lineItems: [{ ...line, productId: freeProduct.id }],
+  }).expect(200);
+  const [free] = await byLabel(freeLabel);
+  expect(free.total).toBe("0.00");
+});
+
+test("a new Invoice cannot bill an unpriced legacy Order line", async () => {
+  const { createInvoiceFromOrder } = await import("../invoicesService");
+  const [order] = await db.insert(schema.orders).values({
+    organizationId: org, orderNumber: "99551", jobNumber: 99551, customerId: buyer, createdByUserId: actor,
+    label: "Legacy unpriced only",
+  }).returning();
+  const [line] = await db.insert(schema.orderLineItems).values({
+    orderId: order.id, productId: product, description: "Legacy unpriced line", quantity: 1,
+    unitPrice: "0.00", totalPrice: "0.00",
+  }).returning();
+  await expect(createInvoiceFromOrder(org, order.id, actor, { terms: "due_on_receipt" }))
+    .rejects.toMatchObject({ code: "UNPRICED_COMMERCIAL_LINE" });
+  expect(await db.select().from(schema.invoices).where(eq(schema.invoices.orderId, order.id))).toHaveLength(0);
+  expect((await db.select().from(schema.orderLineItems).where(eq(schema.orderLineItems.id, line.id)))[0]).toEqual(line);
+});
+
 test('configured order saved review -> GO -> replay and native staff entry use the same priced lines and durable post-save effects', async () => {
   const {staffOperationsFor}=await import('../operations');
   const {createCleanCapabilityGateway}=await import('../services/assistant/cleanCapabilityGateway');
   const {dispatchNativeGoFixture}=await import('./helpers/nativeGoFixture');
   const {orderCreateEffects}=await import('../services/orders/orderCreateEffects');
+  const existingEffects = await db.select().from(orderCreateEffects).where(eq(orderCreateEffects.organizationId, org));
   const {resolveOrganizationRoleAuthority}=await import('@shared/organizationRoleAuthority');
   const middleware:express.RequestHandler=(req,_res,next)=>{Object.assign(req,{organizationId:org,orgRole:'admin',actorOrgRole:'admin',user:{id:actor}});next();};
   (await import('../routes/jobs.routes')).registerJobsRoutes(app,{isAuthenticated:middleware,tenantContext:middleware,requireOrgOwnerAdmin:middleware,assertInternalUser:()=>true});
@@ -169,7 +246,7 @@ test('configured order saved review -> GO -> replay and native staff entry use t
   const plan=await request(app).post(`/api/assistant/conversations/${conversationId}/plans`).send({turnId:turn.body.data.turnId,context}).expect(201);
   const review={go:()=>request(app).post(`/api/assistant/plans/${plan.body.data.plan.id}/confirmations`).send({context,expectedPlanVersion:plan.body.data.plan.planVersion,confirmationToken:plan.body.data.confirmationToken})};
   expect(await byLabel(input.header.label)).toHaveLength(0);
-  expect(await db.select().from(orderCreateEffects).where(eq(orderCreateEffects.organizationId,org))).toHaveLength(0);
+  expect(await db.select().from(orderCreateEffects).where(eq(orderCreateEffects.organizationId,org))).toEqual(existingEffects);
   const confirmed=await review.go();expect({status:confirmed.status,error:confirmed.body.error}).toEqual({status:200,error:undefined});
   await review.go().expect(200);
   await request(app).post('/api/orders').send(staffInput).expect(200);

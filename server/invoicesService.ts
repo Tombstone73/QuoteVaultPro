@@ -20,6 +20,7 @@ import {
   toDocumentNumberConflictError,
 } from './services/documentNumberingService';
 import { resolveOrderLineItemInvoicePricing } from './lib/downstreamEffectivePricing';
+import { assertBillableLinePrices } from './lib/commercialLinePriceValidation';
 import { getBillableBundleRoots } from './services/lineItemBundles';
 import { hydrateInvoiceLineItemsWithProductIdentity } from './services/invoiceLinePresentation.service';
 import { ORDER_SHIPPING_INVOICE_MILESTONE, type BillingInvoiceMilestone, type InvoiceCreationSource } from '../shared/billingInvoicePolicy';
@@ -1258,6 +1259,9 @@ export async function createInvoiceFromOrderInTransaction(
 
     const financialSnapshot = buildOrderInvoiceFinancialSnapshot(supplemental
       ? { ...order, tax: '0', discount: '0', shippingCents: supplemental.cents } : order, lineItems);
+    await assertBillableLinePrices(tx, organizationId, financialSnapshot.billablePricedLineItems.map(({ lineItem, pricing }) => ({
+      ...lineItem, totalPrice: pricing.effectiveTotalCents / 100,
+    })));
     // Replacement intake uses the same invoice engine but cannot issue a bill.
     const isRedo = !!order.redoRootOrderId;
     const noChargeRedo = order.redoDisposition === "no_customer_charge";
@@ -1504,6 +1508,12 @@ export async function synchronizeOrderBackedInvoiceFromOrderInTransaction(
     }
   }
   const lineSnapshotsChanged = JSON.stringify(existingRows.map(invoiceSnapshotComparable)) !== JSON.stringify(desiredRows.map(invoiceSnapshotComparable));
+  if (lineSnapshotsChanged) {
+    const existingBySource = new Map(existingRows.map(row => [row.orderLineItemId, row.lineTotalCents]));
+    await assertBillableLinePrices(tx, input.organizationId, snapshot.billablePricedLineItems
+      .filter(({ lineItem, pricing }) => existingBySource.get(lineItem.id) !== pricing.effectiveTotalCents)
+      .map(({ lineItem, pricing }) => ({ ...lineItem, totalPrice: pricing.effectiveTotalCents / 100 })));
+  }
   if (input.requireDiscountParity || input.requireShippingOnlyParity) {
     const [paymentRows, creditApplications, sourceCredits, refunds] = await Promise.all([
       tx.select().from(payments).where(and(eq(payments.invoiceId, invoice.id), eq(payments.organizationId, input.organizationId))),

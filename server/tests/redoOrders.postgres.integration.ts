@@ -65,6 +65,19 @@ async function fixture(group=false,gated=false){
 }
 function command(source:any,group=false):CreateRedoOrderRequest {return {requestKey:randomUUID(),expectedUpdatedAt:new Date(source.updatedAt).toISOString(),lines:source.lineItems.slice(0,group?2:1).map((line:any,index:number)=>({sourceLineItemId:line.id,quantity:index?4:2,expectedUpdatedAt:new Date(line.updatedAt).toISOString()})),reason:'Print quality',explanation:'Synthetic partial reprint',promisedDate:'2026-11-04',disposition:'no_customer_charge',confirmed:true};}
 const create=(source:any,body:any)=>request(app).post('/api/orders/'+source.id+'/redo').send(body);
+test('duplicate rejects an unpriced historical line without changing the source or its invoice', async () => {
+ const source = await fixture();
+ const line = source.lineItems[0];
+ await db.update(orderLineItems).set({ totalPrice: '0.00', unitPrice: '0.00', overridePriceCents: null,
+   specsJson: null, pbv2SnapshotJson: null }).where(eq(orderLineItems.id, line.id));
+ const originalOrders = await db.select({ id: orders.id }).from(orders).where(eq(orders.organizationId, org));
+ const originalInvoice = await db.select().from(invoices).where(eq(invoices.orderId, source.id));
+ const result = await request(app).post('/api/orders/' + source.id + '/duplicate').send({}).expect(422);
+ expect(result.body.code).toBe('UNPRICED_COMMERCIAL_LINE');
+ expect(await db.select({ id: orders.id }).from(orders).where(eq(orders.organizationId, org))).toHaveLength(originalOrders.length);
+ expect(await db.select().from(invoices).where(eq(invoices.orderId, source.id))).toEqual(originalInvoice);
+});
+
 test('native vs GO: duplicate and replacement create once, deletion binds exact dependent changes',async()=>{
  await db.insert(organizationAiSettings).values({orgId:org,mode:'printershero_managed',isEnabled:true,assistantEnabled:true});
  const source=await fixture(), url='/api/orders/'+source.id,registry=staffOperationsFor(app);
