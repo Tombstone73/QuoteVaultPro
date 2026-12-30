@@ -24,7 +24,9 @@ describe("safe order duplication contract", () => {
     expect(service).toContain("pbv2SnapshotJson: line.pbv2SnapshotJson");
     expect(service).toContain("selectedOptions: line.selectedOptions");
     expect(service).toContain("newLineBySourceId");
-    expect(service).toContain("parentLineItemId: newParentLineItemId");
+    expect(service).toContain("}, sourceLines);");
+    expect(repository).toContain("copiedLineIds.get(copy.parentLineItemId)");
+    expect(repository.indexOf("copiedLineIds.get(copy.parentLineItemId)")).toBeLessThan(repository.indexOf("await ensureOrderBackedInvoiceForOrderInTransaction"));
     expect(service).toContain('role: "customer_source"');
     expect(service).toContain("fileRecordId: artwork.fileRecordId");
     expect(service).not.toContain("delete(orderLineItems)");
