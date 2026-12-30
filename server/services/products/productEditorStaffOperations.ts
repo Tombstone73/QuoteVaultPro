@@ -259,16 +259,27 @@ export function registerProductEditorStaffOperations(app: Express) {
     const publish=CanonicalProductPublishOperations.inTransaction(tx);const proposal=await publish.propose({organizationId:actor.organizationId,productId:input.productId,treeVersionId:draft.id});await publish.execute({...proposal,organizationId:actor.organizationId,actorUserId:actor.userId,activateProduct:false,confirmWarnings:true});
     return {success:true,data:draft,activationAttempted:true,activationResult:{success:true,activated:true,message:'Draft saved and activated successfully',findings:validation?.warnings.length?validation.findings:undefined}};
   }}));
-  registry.register(defineStaffProtected({...policy,id:'products.publish_configuration',version:'1',description:'Validate and publish a specific PBV2 draft; optionally activate its product.',transports:[{method:'POST',path:'/api/pbv2/tree-versions/:id/publish'}], input:z.object({treeVersionId:z.string().min(1),confirmWarnings:z.boolean().optional(),activateProduct:z.boolean().default(false)}).strict(), effects:['Publish PBV2 draft as ACTIVE and replace product pointer','Apply explicitly requested product activation and record audit'],
+  const publishInput = z.object({treeVersionId:z.string().min(1),confirmWarnings:z.boolean().optional(),activateProduct:z.boolean().default(false),
+    revision:z.object({productUpdatedAt:z.string().datetime(),treeUpdatedAt:z.string().datetime()}).strict().optional(),
+  }).strict();
+  function assertPublishRevision(input:z.infer<typeof publishInput>, proposal:Awaited<ReturnType<typeof canonicalProductPublishOperations.propose>>) {
+    if (input.revision && (input.revision.productUpdatedAt !== proposal.expectedProductUpdatedAt ||
+        input.revision.treeUpdatedAt !== proposal.expectedTreeUpdatedAt)) {
+      throw new StaffOperationError(409,'The product or draft changed. Reload and review the current configuration before activating.');
+    }
+  }
+  registry.register(defineStaffProtected({...policy,id:'products.publish_configuration',version:'1',description:'Validate and publish a specific PBV2 draft; optionally activate its product.',transports:[{method:'POST',path:'/api/pbv2/tree-versions/:id/publish'}], input:publishInput, effects:['Publish PBV2 draft as ACTIVE and replace product pointer','Apply explicitly requested product activation and record audit'],
     preview:async (actor,input,tx) => {
       const op = tx ? CanonicalProductPublishOperations.inTransaction(tx) : canonicalProductPublishOperations;
       const proposal = await op.propose({organizationId:actor.organizationId, treeVersionId:input.treeVersionId});
+      assertPublishRevision(input,proposal);
       if (proposal.alreadyPublished) throw new StaffOperationError(409,'This configuration is already published');
       if (proposal.warnings.length && !input.confirmWarnings) throw new StaffOperationError(409,`Confirm publish warnings: ${proposal.warnings.map(w=>w.message).join('; ')}`);
       return {revision:proposal.fingerprint,summary:`Publish ${proposal.productName}${input.activateProduct ? ' and activate product' : ''}`, details:{...proposal,activateProduct:input.activateProduct}};
     },execute:async (actor,input,tx) => {
       const op = CanonicalProductPublishOperations.inTransaction(tx);
       const proposal = await op.propose({organizationId:actor.organizationId,treeVersionId:input.treeVersionId});
+      assertPublishRevision(input,proposal);
       if (proposal.warnings.length && !input.confirmWarnings) return {success:true,requiresWarningsConfirm:true,findings:proposal.warnings};
       const result=await op.execute({...proposal,...input,organizationId:actor.organizationId,actorUserId:actor.userId});
       return {success:true,data:result.tree,product:result.product,productId:result.product.id,pbv2ActiveTreeVersionId:result.tree.id,findings:proposal.warnings,...(proposal.alreadyPublished?{message:'Tree version already published and active'}:{})};

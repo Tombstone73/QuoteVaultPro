@@ -579,9 +579,10 @@ export function registerProductRoutes(
       const userId = getUserId(req.user);
 
       if (!userId) return res.status(401).json({ success: false, code: "ACTOR_REQUIRED", message: "An authenticated actor is required." });
-      return res.json(await writeProduct(req,'products.publish_configuration',{treeVersionId:id,confirmWarnings,activateProduct}));
+      return res.json(await writeProduct(req,'products.publish_configuration',{treeVersionId:id,confirmWarnings,activateProduct,revision:req.body?.revision}));
     } catch (error: any) {
       if (error instanceof CanonicalProductPublishError) { const status = error.code === "PRODUCT_PUBLISH_TARGET_NOT_FOUND" ? 404 : error.code === "PBV2_PUBLISH_STALE" || error.code === "PBV2_DRAFT_REQUIRED" ? 409 : 400; return res.status(status).json({ success: false, code: error.code, message: error.message, findings: error.findings }); }
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ success: false, message: error.message });
       console.error("Error publishing PBV2 tree version:", error);
       return res.status(500).json({ success: false, message: "Failed to publish PBV2 tree version" });
     }

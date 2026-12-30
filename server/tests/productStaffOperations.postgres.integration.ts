@@ -64,7 +64,14 @@ async function expectConfigurationRoundTrips(app: express.Express, productId: st
     expect(reloaded.treeJson).toEqual(draftTree);
     expectDraftOpensWithoutRepairs(reloaded.treeJson);
   }
-  const published = await request(app).post(`/api/pbv2/tree-versions/${draft.id}/publish?confirmWarnings=true`).send({activateProduct:true});
+  const latestDraft = (await read()).draft;
+  const product = (await request(app).get(endpoint).expect(200)).body;
+  const publish = `/api/pbv2/tree-versions/${draft.id}/publish?confirmWarnings=true`;
+  const activationRevision = {productUpdatedAt:product.updatedAt,treeUpdatedAt:latestDraft.updatedAt};
+  await request(app).post(publish).send({
+    activateProduct:true,revision:{...activationRevision,treeUpdatedAt:'2000-01-01T00:00:00.000Z'},
+  }).expect(409);
+  const published = await request(app).post(publish).send({activateProduct:true,revision:activationRevision});
   expect([published.status, published.body.message]).toEqual([200, undefined]);
   const revision = (await read()).active;
   expect(revision.id).toBe(draft.id);
@@ -522,6 +529,12 @@ test('active products require an explicit draft, and overrides stay independent 
   await (await dispatchNativeGoFixture(app,gateway,actor,'products.edit_override',{productId:p.id,change:{kind:'disable'}})).go().expect(200);
   expect((await request(app).get(`${base}/override`).expect(200)).body.data).toMatchObject({enabled:false,treeVersionId:v.body.data.treeVersionId});
   expect(JSON.stringify(await registry.readWithReceipt('products.override',actor,{productId:p.id}))).not.toContain('perPieceCents');
+  const live = (await request(app).get(`/api/products/${p.id}`).expect(200)).body;
+  const deactivated = await request(app).post(`/api/products/${p.id}/save-live-configuration`).send({
+    expectedProductUpdatedAt:live.updatedAt,expectedActiveTreeVersionId:activeId,product:{isActive:false},
+    treeJson:live.optionTreeJson,confirmWarnings:true,
+  }).expect(200);
+  expect(deactivated.body.data.product.isActive).toBe(false);
 });
 
 test('wizard platform access uses current database flags even for a known operation and stale HTTP identity',async()=>{

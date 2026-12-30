@@ -644,7 +644,7 @@ const ProductEditorPage = () => {
           }
           const dirtyFields = form.formState.dirtyFields as Record<string, unknown>;
           const changedProduct = Object.fromEntries(Object.entries({ ...cleanData, primaryMaterialId: payload.primaryMaterialId, pricingEngine })
-            .filter(([key]) => key !== "isActive" && (Boolean(dirtyFields[key]) || (key === "pricingEngine" && engineDirty))));
+            .filter(([key]) => Boolean(dirtyFields[key]) || (key === "pricingEngine" && engineDirty)));
 
           if (revision.activeTreeId === null && !asDraft && !requestedDraftTreeVersionId && !pbv2State?.hasChanges) {
             const response = await apiRequest("PATCH", `/api/products/${effectiveProductId}`, {
@@ -888,6 +888,7 @@ const ProductEditorPage = () => {
         }
         
         let savedDraftId: string | null = null;
+        let savedDraftUpdatedAt: string | undefined;
 
         // Persist the canonical empty PBV2 tree too. It is the durable
         // no-options contract used by preview, publish, and order entry.
@@ -932,6 +933,7 @@ const ProductEditorPage = () => {
           
           const draftData = await draftRes.json().catch(() => ({}));
           savedDraftId = typeof draftData?.data?.id === "string" ? draftData.data.id : null;
+          savedDraftUpdatedAt = draftData?.data?.updatedAt;
           if (savingRepairs && savedDraftId) {
             savedRepairDraftRef.current = { productId: targetProductId, draftId: savedDraftId };
           }
@@ -945,20 +947,25 @@ const ProductEditorPage = () => {
           desiredIsActive: deferredLifecycle?.desiredIsActive ?? Boolean(updatedProduct.isActive),
           draftId: savedDraftId ?? pbv2State?.draftId ?? null,
           publishDraft: async ({ treeVersionId, activateProduct }) => {
-            const publishRes = await fetch(`/api/pbv2/tree-versions/${treeVersionId}/publish`, {
-              method: "POST",
-              credentials: "include",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ activateProduct }),
-            });
-            const publishData = await publishRes.json().catch(() => ({}));
-            if (!publishRes.ok) {
-              throw new Error(publishData.message || "PBV2 publish failed; Product remains inactive.");
+            if (!savedDraftUpdatedAt) throw new Error("The saved draft revision could not be verified. Reload before activating the product.");
+            const revision = { productUpdatedAt: productEditorRevision(updatedProduct).updatedAt,
+              treeUpdatedAt: savedDraftUpdatedAt };
+            for (const confirmWarnings of [false, true]) {
+              const publishRes = await fetch(`/api/pbv2/tree-versions/${treeVersionId}/publish?confirmWarnings=${confirmWarnings}`, {
+                method: "POST",
+                credentials: "include",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ activateProduct, revision }),
+              });
+              const publishData = await publishRes.json().catch(() => ({}));
+              if (!publishRes.ok) throw new Error(publishData.message || "The product remains inactive. Its configuration was saved for review.");
+              if (!publishData.requiresWarningsConfirm) return { productIsActive: publishData.product?.isActive === true };
+              const warnings = (publishData.findings ?? []).map((finding: {message: string}) => finding.message).join("\n");
+              if (confirmWarnings || !window.confirm(`Review these PBV2 warnings before activating:\n\n${warnings}\n\nActivate the product with this configuration?`)) {
+                throw new Error("Activation canceled. The product remains inactive and its draft was saved.");
+              }
             }
-            if (publishData.requiresWarningsConfirm) {
-              throw new Error("PBV2 publish has warnings that require confirmation. Review and publish the configuration before activating the Product.");
-            }
-            return { productIsActive: publishData.product?.isActive === true };
+            throw new Error("The product could not be activated. Its draft was saved for review.");
           },
           updateLifecycle: async (isActive) => {
             const lifecycleRes = await apiRequest("PATCH", `/api/products/${targetProductId}`, { isActive });
