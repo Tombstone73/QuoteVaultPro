@@ -9,18 +9,19 @@ describe("invoice navigation badge", () => {
     const invoiceService = read("server/invoicesService.ts");
 
     expect(summary).toContain("listInvoicesPageForOrganization({");
-    expect(summary).toContain('jobStatus: ["job_complete", "fulfillment_complete"]');
-    expect(summary).toContain('sendStatus: "never_sent"');
+    expect(summary).toContain('jobStatus: [...READY_TO_FINALIZE_JOB_STATUSES]');
+    expect(summary).toContain('sendStatus: READY_TO_FINALIZE_SEND_STATUS');
     expect(summary).toContain("includePaidHistorical: false");
     expect(summary).toContain("includeCanceled: false");
-    expect(summary).toContain("readyToFinalizeNeverSent: readyToFinalizeNeverSentPage.totalCount");
+    expect(summary).toContain("readyToFinalizeNeverSent:v['invoices.ready']");
     expect(invoiceService).toContain("const countQuery = db");
     expect(invoiceService).toContain("where(and(...whereClauses))");
   });
 
-  test("keeps the canonical Ready to Finalize statuses and Never Sent definition unchanged", () => {
+  test("matches Closed jobs by displayed status and retains Never Sent", () => {
     const invoiceService = read("server/invoicesService.ts");
 
+    expect(invoiceService).toContain("= 'closed' then 'closed'");
     expect(invoiceService).toContain("job_complete: 'complete'");
     expect(invoiceService).toContain("fulfillment_complete: 'fulfillment complete'");
     expect(invoiceService).toContain("if (sendStatus === 'never_sent') return sql");
@@ -30,7 +31,8 @@ describe("invoice navigation badge", () => {
     const sidebar = read("client/src/components/layout/TitanSidebarNav.tsx");
     const closeOverride = read("client/src/components/orders/CloseJobOverrideDialog.tsx");
 
-    expect(sidebar).toContain("invoices: safeSummary.invoices.readyToFinalizeNeverSent ?? 0");
+    expect(sidebar).toContain("buildBadgeCounts(");
+    expect(read("client/src/lib/navBadgeCounts.ts")).toContain('add("invoices", summary.invoices?.readyToFinalizeNeverSent)');
     expect(closeOverride).toContain('queryClient.invalidateQueries({ queryKey: ["/api/operational-summary"] })');
   });
 });

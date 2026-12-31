@@ -26,7 +26,7 @@ describe('assistant Invoice filter total', () => {
     });
     const result = await tool(listPage).execute({ scope: 'named_filter', namedFilter: 'ready_to_finalize' }, context());
     expect(listPage).toHaveBeenCalledWith(expect.objectContaining({ organizationId: 'org_one', limit: 1, offset: 0,
-      columnFilters: expect.objectContaining({ sendStatus: ['never_sent'], jobStatus: ['job_complete', 'fulfillment_complete'] }) }));
+      columnFilters: expect.objectContaining({ sendStatus: ['never_sent'], jobStatus: ['job_complete', 'fulfillment_complete', 'closed'] }) }));
     expect(result.data).toMatchObject({ metric: 'invoice_total', count: 251,
       totalsByCurrency: [{ currency: 'USD', count: 251, totalCents: 25100 }] });
     expect(result.provenance?.sourceLinks[0].href).toContain('sendStatus=never_sent');

@@ -86,7 +86,7 @@ describe("Work Value canonical records", () => {
   });
 
   test("Ready to Finalize reuses the exact Invoice filter keys", () => {
-    expect(READY_TO_FINALIZE_JOB_STATUSES).toEqual(["job_complete", "fulfillment_complete"]);
+    expect(READY_TO_FINALIZE_JOB_STATUSES).toEqual(["job_complete", "fulfillment_complete", "closed"]);
     expect(READY_TO_FINALIZE_SEND_STATUS).toBe("never_sent");
   });
 
