@@ -7567,8 +7567,16 @@ export async function registerOrderRoutes(
                 }
                 for (const line of lines) {
                     if (line.totalCents === line.currentCents) continue;
+                    // All preview versions were checked under locks above. Each correction
+                    // recalculates tax and advances even the untouched siblings' timestamps.
+                    const [locked] = await tx.select({ updatedAt: orderLineItems.updatedAt, total: orderLineItems.totalPrice })
+                        .from(orderLineItems).where(and(eq(orderLineItems.orderId, orderId), eq(orderLineItems.id, line.id)))
+                        .limit(1);
+                    if (!locked || Math.round(Number(locked.total) * 100) !== line.currentCents) {
+                        throw new StaffOperationError(409, "Order lines changed. Recalculate the nest before applying prices.");
+                    }
                     const result = await staffOps.execute(correctCommercialLine.id, actor, {
-                        lineItemId: line.id, expectedUpdatedAt: line.expectedUpdatedAt,
+                        lineItemId: line.id, expectedUpdatedAt: locked.updatedAt.toISOString(),
                         priceOverrideMode: 'override_total_after_margin', priceOverrideValueCents: line.totalCents,
                     }, tx) as { totalPrice: string | number };
                     if (Math.round(Number(result.totalPrice) * 100) !== line.totalCents) {
