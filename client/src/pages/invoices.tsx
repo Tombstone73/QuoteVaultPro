@@ -1161,7 +1161,7 @@ export default function InvoicesListPage() {
                 {isLoading && <TitanTableLoading colSpan={columnCount} message="Loading invoices..." />}
                 {!isLoading && filteredInvoices.length === 0 && <TitanTableEmpty colSpan={columnCount} icon={<FileText className="h-12 w-12" />} message="No invoices found" action={isAdminOrOwner ? <Button variant="outline" size="sm" asChild><Link to={ROUTES.orders.list}><Plus className="mr-2 h-4 w-4" />Create from Order</Link></Button> : undefined} />}
                 {!isLoading && filteredInvoices.map((invoice) => (
-                  <TitanTableRow key={invoice.id} clickable onClick={() => navigate(invoiceDetailPath(invoice))}>
+                  <TitanTableRow data-bulk-selected={selectedInvoices.has(invoice.id)} key={invoice.id} clickable onClick={() => navigate(invoiceDetailPath(invoice))}>
                     {dataColumns.map((column) => renderInvoiceCell(invoice, column))}
                     {actionsColumn && <><td aria-hidden="true" className="p-0" />{renderInvoiceCell(invoice, actionsColumn)}</>}
                   </TitanTableRow>

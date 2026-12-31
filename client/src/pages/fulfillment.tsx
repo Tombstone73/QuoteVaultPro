@@ -925,7 +925,7 @@ export default function FulfillmentPage({ title = "Fulfillment", initialType = "
                 const readySince = row.readySince ? `${formatDistanceToNowStrict(new Date(row.readySince), { addSuffix: true })}` : "--";
 
                 return (
-                  <Fragment key={row.orderId}><tr
+                  <Fragment key={row.orderId}><tr data-bulk-selected={isChecked}
                     key={row.orderId}
                     className={`cursor-pointer transition-colors hover:bg-muted/50 ${isChecked ? "bg-muted/50" : ""}`}
                     onClick={() => handleOpenOrder(row.orderId)}

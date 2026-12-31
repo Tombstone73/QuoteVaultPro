@@ -423,7 +423,7 @@ export default function CustomerPortalAccessPage() {
                 </TableRow>
               )}
               {rows.map((row) => (
-                <TableRow key={row.customerId}>
+                <TableRow data-bulk-selected={selectedCompanies.has(row.customerId)} key={row.customerId}>
                   <TableCell>
                     <Checkbox
                       checked={selectedCompanies.has(row.customerId)}

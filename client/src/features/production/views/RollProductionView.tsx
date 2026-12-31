@@ -1516,7 +1516,7 @@ export default function RollProductionView(props: { viewKey: string; status: Pro
                   const customerId = (job as any).customerId || (job.order as any)?.customerId;
 
                   return (
-                    <TableRow
+                    <TableRow data-bulk-selected={bulkSelected}
                       key={job.id}
                       data-production-work-id={job.id}
                       className={selected ? "cursor-pointer bg-titan-bg-muted" : "cursor-pointer hover:bg-titan-bg-muted/60"}

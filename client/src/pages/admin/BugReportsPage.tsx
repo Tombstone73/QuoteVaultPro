@@ -1133,7 +1133,7 @@ export default function BugReportsPage() {
                 </TableRow>
               ) : (
                 sortedReports.map((r) => (
-                  <TableRow
+                  <TableRow data-bulk-selected={selectedReportIds.has(r.id)}
                     key={r.id}
                     className="cursor-pointer hover:bg-muted/50"
                     onClick={() => setSelectedId(r.id)}

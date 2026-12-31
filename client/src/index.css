@@ -500,3 +500,16 @@
     opacity: 1;
   }
 }
+
+/* Explicit bulk selection keeps unrelated settings checkboxes neutral.
+   Opaque cells keep sticky columns in sync while scrolling horizontally. */
+[data-bulk-selected="true"] {
+  --bulk-row-bg: color-mix(in srgb, #3b82f6 18%, hsl(var(--card)));
+  background-color: var(--bulk-row-bg) !important;
+}
+[data-bulk-selected="true"]:hover {
+  --bulk-row-bg: color-mix(in srgb, #3b82f6 26%, hsl(var(--card)));
+}
+tr[data-bulk-selected="true"] > :is(td, th) {
+  background-color: var(--bulk-row-bg) !important;
+}

@@ -600,7 +600,7 @@ export default function CustomerList({
         const status = customer.status || "active";
 
         return (
-          <button
+          <button data-bulk-selected={selectionEnabled && selectedCustomerIds.has(customer.id)}
             key={customer.id}
             onClick={() => onSelectCustomer(customer.id)}
             className={`
@@ -686,7 +686,7 @@ export default function CustomerList({
           const status = customer.status || "active";
 
           return (
-            <TableRow
+            <TableRow data-bulk-selected={selectionEnabled && selectedCustomerIds.has(customer.id)}
               key={customer.id}
               className="cursor-pointer"
               onClick={() => onSelectCustomer(customer.id)}

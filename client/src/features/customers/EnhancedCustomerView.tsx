@@ -2771,7 +2771,7 @@ export function InvoicesTable({
           {invoicePage.isError && <tr><td className="px-3 py-8 text-center text-destructive" colSpan={columnCount + (canTakePayment ? 1 : 0)}><p role="alert">Unable to load customer invoices.</p><Button variant="link" onClick={() => void invoicePage.refetch()}>Retry</Button></td></tr>}
           {invoicePage.isSuccess && !invoices.length && <tr><td className="px-3 py-8 text-center text-titan-text-secondary" colSpan={columnCount + (canTakePayment ? 1 : 0)}>No invoices match your filters.</td></tr>}
           {invoices.map((inv: InvoiceListItem) => (
-            <tr
+            <tr data-bulk-selected={selected.has(inv.id)}
               key={inv.id}
               className="border-b border-titan-border-subtle last:border-0 hover:bg-titan-bg-table-row transition-colors cursor-pointer"
               onClick={() => navigate(invoiceDetailPath(inv))}

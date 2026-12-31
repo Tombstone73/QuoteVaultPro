@@ -393,7 +393,7 @@ export default function ProductImportExport() {
                   </TableHeader>
                   <TableBody>
                     {exportProductsList.map((product) => (
-                      <TableRow key={product.id}>
+                      <TableRow data-bulk-selected={selectedExportProductIds.has(product.id)} key={product.id}>
                         <TableCell>
                           <Checkbox
                             checked={selectedExportProductIds.has(product.id)}
@@ -578,7 +578,7 @@ export default function ProductImportExport() {
                     {importedProducts.map((product, index) => {
                       const summary = summarizeProductExportItem(product);
                       return (
-                        <TableRow key={`${product.name}-${index}`}>
+                        <TableRow data-bulk-selected={selectedImportProductIndexes.has(index)} key={`${product.name}-${index}`}>
                           <TableCell>
                             <Checkbox
                               checked={selectedImportProductIndexes.has(index)}

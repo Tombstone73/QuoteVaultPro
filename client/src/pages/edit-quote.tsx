@@ -845,7 +845,7 @@ export default function EditQuote() {
                 </TableHeader>
                 <TableBody>
                   {displayLineItems.map((item: (typeof lineItems)[number]) => (
-                    <TableRow key={item.id} data-testid={`row-line-item-${item.id}`}>
+                    <TableRow data-bulk-selected={selectedBundleLineIds.has(item.id)} key={item.id} data-testid={`row-line-item-${item.id}`}>
                       <TableCell>
                         {item.lineItemRole === "standalone" || !item.lineItemRole ? (
                           <Checkbox
