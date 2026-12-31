@@ -1081,7 +1081,7 @@ export function ProductIntakeSessionsList({
             </TableHeader>
             <TableBody>
               {isLoading ? <EmptyRow colSpan={11} text="Loading intake sessions..." /> : filteredSessions.length === 0 ? <EmptyRow colSpan={11} text="No intake sessions match the current filters." /> : filteredSessions.map((session) => (
-                <TableRow key={session.id}>
+                <TableRow data-bulk-selected={selectedSet.has(session.id)} key={session.id}>
                   <TableCell>
                     <input type="checkbox" checked={selectedSet.has(session.id)} onChange={() => toggleSelected(session.id)} aria-label={`Select ${productNameForSession(session)}`} />
                   </TableCell>

@@ -3548,7 +3548,7 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
                   return (
                     <SortableOrderLineItemWrapper key={itemKey} id={itemKey} disabled={reorderDisabled}>
                       {({ dragAttributes, dragListeners, isDragging, isOver }) => (
-                        <div
+                        <div data-bulk-selected={!readOnly && itemRequiresProduction && isSelectedForProduction}
                           data-order-line-id={itemKey}
                           data-parent-order-id={orderId}
                           className={cn(

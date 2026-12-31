@@ -367,7 +367,7 @@ export function WrapNestingDialog({ kind, recordId, applyPricing, pricingReason 
               });
               clearResult();
             };
-            return <div key={line.id} className="space-y-2">
+            return <div data-bulk-selected={selected.includes(line.id)} key={line.id} className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="flex items-start gap-2 text-sm">
                   <input type="checkbox" className="mt-1" checked={selected.includes(line.id)} onChange={event => {

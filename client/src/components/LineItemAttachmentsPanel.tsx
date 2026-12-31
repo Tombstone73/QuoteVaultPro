@@ -1364,7 +1364,7 @@ export function LineItemAttachmentsPanel({
           {pendingOrderAttachments.length > 0 && (
             <div className="space-y-2 pt-2" data-testid="staged-artwork-allocation">
               {pendingOrderAttachments.map((file) => (
-                <div key={file.uploadId} className="rounded-md border border-border/60 bg-background p-2">
+                <div data-bulk-selected={selectedArtworkIds.includes(file.uploadId)} key={file.uploadId} className="rounded-md border border-border/60 bg-background p-2">
                   <div className="flex items-start gap-2">
                   <File className="w-4 h-4 text-muted-foreground" />
                   <div className="min-w-0 flex-1">
@@ -1495,7 +1495,7 @@ export function LineItemAttachmentsPanel({
                 const openPreview = () => previewFile(fileIndex);
                 
                 return (
-                  <div key={file.id} className="min-w-0 rounded-md border border-border/40 bg-muted/10 p-1.5">
+                  <div data-bulk-selected={selectedArtworkIds.includes(file.id)} key={file.id} className="min-w-0 rounded-md border border-border/40 bg-muted/10 p-1.5">
                     <div 
                       className={cn("gap-2 rounded bg-background p-1.5 transition-colors hover:bg-muted/50 cursor-pointer", orderWorkspace ? "grid grid-cols-[44px_minmax(0,1fr)] items-start" : "flex items-center")}
                       onClick={(e) => {

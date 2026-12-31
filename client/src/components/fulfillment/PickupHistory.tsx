@@ -51,7 +51,7 @@ export function PickupHistory({ detail, selectedTravelerIds, onToggle, onReprint
     {prepared.length > 0 && <section className="rounded-xl border bg-card p-4" data-testid="prepared-travelers">
       <h2 className="font-bold">Prepared Travelers</h2>
       <p className="text-sm text-muted-foreground">Select paperwork belonging to this pickup before completing it. Reprints keep the saved quantities.</p>
-      {prepared.map(t => <div key={t.id} className="flex flex-wrap items-center justify-between gap-2 border-t py-2 text-sm">
+      {prepared.map(t => <div data-bulk-selected={selectedTravelerIds.includes(t.id)} key={t.id} className="flex flex-wrap items-center justify-between gap-2 border-t py-2 text-sm">
         <div><p>{new Date(t.createdAt).toLocaleString()}</p><p>{t.lines.map(l => `${l.quantity} ${l.description}`).join(" · ")}</p>
           {detail.fulfillmentType === "PICKUP" && detail.remainingQuantity > 0 && <label><input type="checkbox" checked={selectedTravelerIds.includes(t.id)} onChange={e => onToggle(t.id, e.target.checked)} /> Include in this pickup</label>}
         </div>{reprint(t)}

@@ -1469,7 +1469,7 @@ export default function SettingsIntegrations() {
                             const effectiveMode = getEffectiveInvoiceMode(row);
                             return (
                               <>
-                                <TableRow
+                                <TableRow data-bulk-selected={selectedQBIds.has(row.qbInvoiceId)}
                                   key={row.qbInvoiceId}
                                   className={!row.canImport ? 'opacity-50' : undefined}
                                 >

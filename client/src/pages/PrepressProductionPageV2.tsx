@@ -5814,7 +5814,7 @@ function JobCard({
   }, [item.lineItemId, item.thumbFileId, item.thumbSelectionReason, item.thumbCandidateMimeType]);
 
   return (
-    <div
+    <div data-bulk-selected={isChecked}
       onClick={onClick}
       className={cn(
         "p-2 rounded-lg flex gap-3 transition-colors relative cursor-pointer",

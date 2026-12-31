@@ -362,7 +362,7 @@ export function ViewAllAttachmentsDialog({
     const canManagePortalVisibility = a.source === "order";
 
     return (
-      <div
+      <div data-bulk-selected={isSelected}
         key={a.id}
         className="flex items-start gap-3 p-3 rounded-md border border-border hover:bg-muted/50 transition-colors"
       >

@@ -2002,7 +2002,7 @@ export default function StaffProofingPage() {
                         ? "text-sky-800 dark:text-sky-200"
                         : "text-foreground dark:text-slate-300";
                   return (
-                    <div
+                    <div data-bulk-selected={batchSelectedLineItemIds.includes(row.lineItemId)}
                       key={row.lineItemId}
                       onClick={() => setSelectedLineItemId(row.lineItemId)}
                       onKeyDown={(event) => {

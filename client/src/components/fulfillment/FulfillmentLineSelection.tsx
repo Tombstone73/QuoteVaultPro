@@ -19,7 +19,7 @@ export function FulfillmentLineSelection({ orderId, wholeOrder, selected, select
     {context.lines.some(line => line.completed) && <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={showCompleted || includeCompleted} disabled={showCompleted} onChange={event => setIncludeCompleted(event.target.checked)} />Show completed lines</label>}
     {context.lines.filter(line => !line.completed || showCompleted || includeCompleted).map(line => {
       const checked = wholeOrder || Object.hasOwn(selected, line.orderLineItemId);
-      return <div key={line.orderLineItemId} className="grid gap-2 rounded-md border border-border bg-card p-3 text-sm sm:grid-cols-[auto_1fr_9rem]">
+      return <div data-bulk-selected={checked} key={line.orderLineItemId} className="grid gap-2 rounded-md border border-border bg-card p-3 text-sm sm:grid-cols-[auto_1fr_9rem]">
         <input type="checkbox" aria-label={`Select line ${line.label}`} checked={checked} onChange={event => onChange(context, line.orderLineItemId, event.target.checked)} />
         <div><p className="font-medium">{line.label}{line.completed ? ' · Completed' : ''}</p><p className="text-xs text-muted-foreground">Ordered {line.orderedQuantity} · {line.stock ? 'Stock Item' : `Production complete ${line.productionCompleteQuantity}`} · Ready {line.readyQuantity} · Remaining {line.remainingQuantity} · Picked up {line.pickedUpQuantity} · Shipped {line.shippedQuantity} · Delivered {line.deliveredQuantity}</p>
           {!!line.deliverySources?.length && <label className="mt-2 block text-xs">Delivery shipment (used for Mark Delivered)<select aria-label={`Delivery shipment for ${line.label}`} disabled={!checked}

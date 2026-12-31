@@ -64,7 +64,7 @@ export function InvoiceEmailQueueDialog({ open, onOpenChange, onOpenInvoice, onR
               const statusEmail = job.deliveryType === "order_status" && job.metadata?.kind !== "customer_portal";
               const stale = job.status === "processing" && job.claimedAt && Date.now() - new Date(job.claimedAt).getTime() > (queue.data?.claimSeconds || 60) * 1000;
               const audit = job.metadata?.cancellation, replacement = job.metadata?.supersession;
-              return <tr className="border-b align-top" key={job.id} data-testid={`email-queue-job-${job.id}`}>
+              return <tr data-bulk-selected={selected.includes(job.id)} className="border-b align-top" key={job.id} data-testid={`email-queue-job-${job.id}`}>
                 <td className="p-2"><Checkbox aria-label={`Select email job ${job.id}`} checked={selected.includes(job.id)} onCheckedChange={checked => setSelected(previous => checked ? [...previous, job.id] : previous.filter(id => id !== job.id))} /></td>
                 <td className="p-2">{job.deliveryType === "order_status"
                   ? `Order #${job.metadata?.orderNumber ?? job.statusOrderId} · ${job.metadata?.statusLabel ?? "Status update"}`
