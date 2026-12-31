@@ -11,7 +11,7 @@ export const wrapAssumptionsSchema = z.object({
   leadIn: allowance.nullable().optional(),
   trailIn: allowance.nullable().optional(),
   billingIncrementIn: dimension.nullable().optional(),
-  billingScope: z.enum(["run", "panel"]).nullable().optional(),
+  billingScope: z.enum(["run", "panel", "exact"]).nullable().optional(),
 }).strict().superRefine((input, ctx) => {
   if (input.physicalWidthIn != null && input.usableWidthIn != null && input.usableWidthIn > input.physicalWidthIn) {
     ctx.addIssue({ code: "custom", path: ["usableWidthIn"], message: "Usable width cannot exceed physical width." });
@@ -398,7 +398,9 @@ export function calculateWrapNest(lines: WrapLine[], assumptions: SizedAssumptio
     const productionIn = allowanceKnown && !unplaced.length ? occupiedIn + knownAllowanceIn : null;
     const increment = assumptions.billingIncrementIn;
     const rounded = (length: number) => Math.ceil(Math.max(0, length - EPS) / increment!) * increment!;
-    const billableIn = productionIn == null || !increment || !assumptions.billingScope ? null
+    const billableIn = productionIn == null || !assumptions.billingScope ? null
+      : assumptions.billingScope === "exact" ? productionIn
+      : !increment ? null
       : assumptions.billingScope === "run" ? rounded(productionIn)
       : sum(panels.map(panel => rounded(panel.productionIn!)));
     return { lineIds: runLines.map(line => line.id), film: runLines[0].film, laminate: runLines[0].laminate,
@@ -414,7 +416,16 @@ export function calculateWrapNest(lines: WrapLine[], assumptions: SizedAssumptio
     billableIn: runs.every(run => run.billableIn != null) ? sum(runs.map(run => run.billableIn!)) : null };
 }
 
+export type WrapPriceSource = {
+  currentCents: number;
+  rateCents: number | null;
+  optionsCents: number | null;
+  version: string | null;
+  adjusted: boolean;
+};
+
 export type WrapPreview = {
+  prices?: Record<string, WrapPriceSource>;
   label: string;
   href: string;
   lines: WrapLine[];

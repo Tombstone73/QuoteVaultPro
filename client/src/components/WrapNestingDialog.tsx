@@ -1,3 +1,4 @@
+import { WrapPricePanel, type WrapChange } from "./WrapPricePanel";
 import { useMutation } from "@tanstack/react-query";
 import { useLayoutEffect, useRef, useState } from "react";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -262,7 +263,11 @@ function NestDiagram({ result, assumptions, lines }: { result: NestResult; assum
   </div>;
 }
 
-export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "kind" | "recordId">) {
+export function WrapNestingDialog({ kind, recordId, applyPricing, pricingReason }: Pick<WrapPreviewInput, "kind" | "recordId"> & {
+  applyPricing?: (changes: WrapChange[]) => Promise<void>;
+  pricingReason?: string;
+}) {
+  const [applying, setApplying] = useState(false);
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [rotationOverrides, setRotationOverrides] = useState<Record<string, WrapRotationOverride>>({});
@@ -281,7 +286,9 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
         data.lines.find(updated => updated.id === line.id) ?? line) } : data);
       if (!params.lineIds) {
         setSelected(data.lines.map(line => line.id));
-        setSettings(data.assumptions);
+        setSettings({ ...data.assumptions, spacingIn: data.assumptions.spacingIn ?? 0,
+          leadIn: data.assumptions.leadIn ?? 0, trailIn: data.assumptions.trailIn ?? 0,
+          billingIncrementIn: data.assumptions.billingIncrementIn ?? 12, billingScope: data.assumptions.billingScope ?? "run" });
       }
     },
   });
@@ -300,6 +307,7 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
   const invalidTiles = tilingOptions.some(({ resolved }) => resolved?.error);
   const clearResult = () => setSnapshot(prev => prev ? { ...prev, result: null } : prev);
   return <Dialog open={open} onOpenChange={next => {
+    if (applying || mutation.isPending) return;
     setOpen(next);
     if (next) {
       setSelected([]);
@@ -314,12 +322,12 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
     <DialogContent className="max-h-[90dvh] max-w-4xl grid-cols-1 overflow-y-auto">
       <DialogHeader>
         <DialogTitle>Recalculate wrap footage</DialogTitle>
-        <DialogDescription>{snapshot ? snapshot.label + ". " : ""}Preview from saved line dimensions and quantities. Save any line edits before recalculating. Pricing stays as saved.</DialogDescription>
+        <DialogDescription>{snapshot ? snapshot.label + ". " : ""}Preview from saved line dimensions and quantities. Save any line edits before recalculating. {kind === "order" ? "Prices change only when you apply them." : "Pricing preview only."}</DialogDescription>
       </DialogHeader>
       {mutation.isPending && <p role="status" className="text-sm">Calculating…</p>}
       {mutation.isError && <p role="alert" className="text-sm text-destructive">{mutation.error.message}</p>}
       {snapshot && (snapshot.lines.length === 0 ? <p>No saved, sized roll lines are available.</p> : <>
-        <fieldset disabled={mutation.isPending} className="space-y-2">
+        <fieldset disabled={mutation.isPending || applying} className="space-y-2">
           <legend className="text-sm font-semibold">Lines to nest</legend>
           {sizedSettings && oversizedOptions.length > 0 && <fieldset className="rounded-md border p-3 text-sm">
             <legend className="px-1 font-medium">Shared tiling</legend>
@@ -406,11 +414,11 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
             </div>;
           })}
         </fieldset>
-        <fieldset disabled={mutation.isPending} className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        <fieldset disabled={mutation.isPending || applying} className="grid grid-cols-2 gap-3 sm:grid-cols-3">
           <legend className="text-sm font-semibold">Preview assumptions</legend>
           {fields.map(([key, label]) => <label key={key} className="space-y-1 text-xs">
             <span>{label}</span>
-            <Input type="number" min="0" step="any" value={settings[key] ?? ""} placeholder="Unspecified"
+            <Input type="number" disabled={key === "billingIncrementIn" && settings.billingScope === "exact"} min="0" step="any" value={settings[key] ?? ""} placeholder="Unspecified"
               onChange={event => {
                 const value = event.target.value;
                 setSettings(old => ({ ...old, [key]: value === "" ? null : Number(value) }));
@@ -420,10 +428,10 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
           <label className="space-y-1 text-xs">
             <span>Round billable footage</span>
             <select className="block h-9 w-full rounded-md border bg-background px-2" value={settings.billingScope ?? ""} onChange={event => {
-              setSettings(old => ({ ...old, billingScope: event.target.value === "run" || event.target.value === "panel" ? event.target.value : null }));
+              setSettings(old => ({ ...old, billingScope: event.target.value === "exact" || event.target.value === "run" || event.target.value === "panel" ? event.target.value : null }));
               clearResult();
             }}>
-              <option value="">Unspecified</option><option value="run">Per compatible run</option><option value="panel">Per panel</option>
+              <option value="">Unspecified</option><option value="exact">Exact length</option><option value="run">Per compatible run</option><option value="panel">Per panel</option>
             </select>
           </label>
           <label className="col-span-2 flex items-center gap-2 text-sm">
@@ -435,7 +443,7 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
         </fieldset>
         {!validation.success && <p role="alert" className="text-sm text-destructive">Check the preview assumptions. Usable width must be positive and cannot exceed physical width.</p>}
         <div className="flex items-center gap-3">
-          <Button disabled={!selected.length || !validation.success || invalidTiles || settings.usableWidthIn == null || mutation.isPending} onClick={() => {
+          <Button disabled={applying || !selected.length || !validation.success || invalidTiles || settings.usableWidthIn == null || mutation.isPending} onClick={() => {
             clearResult();
             const overrides = Object.entries(rotationOverrides).flatMap(([lineId, rotation]) =>
               selected.includes(lineId) ? [{ lineId, rotation }] : []);
@@ -446,6 +454,12 @@ export function WrapNestingDialog({ kind, recordId }: Pick<WrapPreviewInput, "ki
         </div>
         {snapshot.result && <>
           <p className="text-sm">{format(snapshot.assumptions.usableWidthIn!)} in usable · labels show line, copy{snapshot.result.placedTiles > 0 ? ", and tile sequence" : ""}.</p>
+          <WrapPricePanel preview={snapshot} busy={applying} reason={pricingReason}
+            apply={applyPricing && (async changes => {
+              setApplying(true);
+              try { await applyPricing(changes); setOpen(false); }
+              finally { setApplying(false); }
+            })} />
           <NestDiagram result={snapshot.result} assumptions={snapshot.assumptions} lines={previewLines} />
         </>}
       </>)}

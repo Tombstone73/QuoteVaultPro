@@ -1,3 +1,4 @@
+import { refreshOrderBillingViews } from "@/features/orders/orderSaveCache";
 import { WrapNestingDialog } from "@/components/WrapNestingDialog";
 import { customLineTitle } from "@shared/lineItemTitle";
 import { useWorkspaceDom } from "@/contexts/WorkspaceContext";
@@ -81,6 +82,7 @@ import {
   useRecordCompletedOrderLineItemCorrection,
   useTransitionLineItemWorkflow,
   useUpdateOrderLineItem,
+  invalidateOrderOperationalQueries,
   useUpdateOrderLineItemCommercialPricing,
   useUpdateOrderLineItemTaxability,
 } from "@/hooks/useOrders";
@@ -3054,7 +3056,20 @@ export const OrderLineItemsSection = forwardRef<OrderLineItemsSectionHandle, Ord
             </div>
           </div>
           <div className="flex items-center gap-2">
-            {count > 0 && <WrapNestingDialog key={orderId} kind="order" recordId={orderId} />}
+            {count > 0 && <WrapNestingDialog key={orderId} kind="order" recordId={orderId}
+              pricingReason={!isAdminOrOwner ? "Only an admin or owner can apply pricing."
+                : isDirty || titlesDirty || savingItemId ? "Save pending edits before applying prices."
+                : readOnly && !commercialPricingEditable ? "This order is read-only." : undefined}
+              applyPricing={!isAdminOrOwner || isDirty || titlesDirty || savingItemId || (readOnly && !commercialPricingEditable)
+                ? undefined : async lines => {
+                  try {
+                    await apiRequest("POST", `/api/orders/${orderId}/wrap-prices`, { lines });
+                  } finally {
+                    invalidateOrderOperationalQueries(queryClient, orderId);
+                    refreshOrderBillingViews(queryClient, orderId);
+                  }
+                  toast({ title: "Wrap pricing applied", description: "Selected order line totals were updated." });
+                }} />}
             <Label htmlFor="order-detail-show-thumbnails" className="cursor-pointer whitespace-nowrap text-sm font-normal">
               Show thumbnails
             </Label>

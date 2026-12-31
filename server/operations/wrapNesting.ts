@@ -135,7 +135,30 @@ async function preview(actor: StaffOperationActor, input: WrapPreviewInput): Pro
     const previewLines = lines.map(line => ({ ...line, rotationOverride: rotationOverrides.get(line.id) }));
     const result = input.lineIds && assumptions.usableWidthIn != null
       ? calculateWrapNest(previewLines, { ...assumptions, usableWidthIn: assumptions.usableWidthIn }, input.tilePlans) : null;
-    return { label: title, href, lines, assumptions, supportsLineRotationOverrides: true, result };
+    const prices: NonNullable<WrapPreview["prices"]> = {};
+    if (result) for (const { line } of rows) {
+      const snapshot = line.pbv2SnapshotJson as {
+        pricing?: { optionsCents?: number; accountAdjustment?: unknown };
+        pbv2PricingSnapshot?: { configuredRates?: { perSqftCents?: number }; rawBasePrice?: number };
+      } | null;
+      const runtime = snapshot?.pbv2PricingSnapshot;
+      const rate = runtime?.configuredRates?.perSqftCents ?? Math.round(Number(runtime?.rawBasePrice) * 100);
+      const options = snapshot?.pricing?.optionsCents;
+      const amount = "linePrice" in line ? line.linePrice : "totalPrice" in line ? line.totalPrice : null;
+      if (amount == null || !Number.isFinite(Number(amount))) continue;
+      const savedAt = "updatedAt" in line ? line.updatedAt : null;
+      const stamp = savedAt instanceof Date ? savedAt : savedAt ? new Date(String(savedAt)) : null;
+      prices[line.id] = {
+        currentCents: Math.round(Number(amount) * 100),
+        rateCents: Number.isSafeInteger(rate) && rate > 0 ? rate : null,
+        optionsCents: typeof options === "number" && Number.isSafeInteger(options) ? options : null,
+        version: stamp && Number.isFinite(stamp.getTime())
+          ? stamp.toISOString() : null,
+        adjusted: !!snapshot?.pricing?.accountAdjustment || ("overridePriceCents" in line && line.overridePriceCents != null),
+      };
+    }
+    return { label: title, href, lines, assumptions, supportsLineRotationOverrides: true, result,
+      ...(result ? { prices } : {}) };
   } catch (error) {
     if (error instanceof WrapTilePlanError) throw new StaffOperationError(400, error.message);
     throw error;

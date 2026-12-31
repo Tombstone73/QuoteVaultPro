@@ -7537,6 +7537,55 @@ export async function registerOrderRoutes(
             return enrichLineItemWithEffectivePricing(lineItem as any);
         }});
     staffOps.register(correctCommercialLine);
+    // Keep the same authorization, revision checks and audit as individual commercial edits.
+    // One failed correction rolls back the whole allocation, including invoice changes.
+    app.post('/api/orders/:orderId/wrap-prices', isAuthenticated, tenantContext, requireOrderLineItemAdminOrOwner, async (req: any, res) => {
+        try {
+            const actor = staffActorFromRequest(req);
+            const orderId = z.string().uuid().parse(req.params.orderId);
+            const { lines } = z.object({ lines: z.array(z.object({
+                id: z.string().uuid(),
+                expectedUpdatedAt: z.string().datetime({ offset: true }),
+                currentCents: z.number().int().nonnegative(),
+                totalCents: z.number().int().positive().max(2147483647),
+            }).strict()).min(1).max(100) }).strict().parse(req.body);
+            const ids = lines.map(line => line.id);
+            if (new Set(ids).size !== ids.length) throw new StaffOperationError(400, "Duplicate wrap line.");
+            await withOperationalEventScope(() => db.transaction(async tx => {
+                const [order] = await tx.select({ id: orders.id }).from(orders)
+                    .where(and(eq(orders.id, orderId), eq(orders.organizationId, actor.organizationId))).for('update');
+                if (!order) throw new StaffOperationError(404, "Order not found.");
+                const saved = await tx.select({ id: orderLineItems.id, updatedAt: orderLineItems.updatedAt, total: orderLineItems.totalPrice })
+                    .from(orderLineItems).where(and(eq(orderLineItems.orderId, orderId), inArray(orderLineItems.id, ids)))
+                    .orderBy(orderLineItems.id).for('update');
+                for (const line of lines) {
+                    const old = saved.find(row => row.id === line.id);
+                    if (!old || old.updatedAt.getTime() !== Date.parse(line.expectedUpdatedAt)
+                        || Math.round(Number(old.total) * 100) !== line.currentCents) {
+                        throw new StaffOperationError(409, "Order lines changed. Recalculate the nest before applying prices.");
+                    }
+                }
+                for (const line of lines) {
+                    if (line.totalCents === line.currentCents) continue;
+                    const result = await staffOps.execute(correctCommercialLine.id, actor, {
+                        lineItemId: line.id, expectedUpdatedAt: line.expectedUpdatedAt,
+                        priceOverrideMode: 'override_total_after_margin', priceOverrideValueCents: line.totalCents,
+                    }, tx) as { totalPrice: string | number };
+                    if (Math.round(Number(result.totalPrice) * 100) !== line.totalCents) {
+                        throw new StaffOperationError(409, "Could not confirm the allocated price. No changes saved.");
+                    }
+                }
+            }));
+            return res.json({ success: true });
+        } catch (error) {
+            if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
+            if (error instanceof z.ZodError) return res.status(400).json({ message: fromZodError(error).message });
+            if ((error as any)?.statusCode) return res.status((error as any).statusCode).json({ message: (error as any).message });
+            console.error("[OrderWrapPricing] Failed", error);
+            return res.status(500).json({ message: "Could not apply wrap pricing. Refresh the order to check saved prices." });
+        }
+    });
+
     app.patch('/api/order-line-items/:id/commercial-pricing',isAuthenticated,tenantContext,requireOrderLineItemAdminOrOwner,async(req:any,res)=>{
         try {
             const actor = staffActorFromRequest(req);
