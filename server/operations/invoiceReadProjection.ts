@@ -60,7 +60,7 @@ export function invoiceQueueForDispatch(value: unknown) {
         ...(outcome && { reviewOutcome: outcome }),
         ...cells(object(meta.supersession), ['replacementJobId']),
         actions: {
-          cancel: canCancelEmailQueueJob(String(job.status)),
+          cancel: canCancelEmailQueueJob(String(job.status), meta.queueStage),
           reviewStatusEmail: statusEmail && (job.status === 'needs_review' || !!outcome),
           reviewInvoiceEmail: !statusEmail && job.status === 'needs_review' && !!job.invoiceId && job.deliveryType !== 'customer_statement',
           openInvoice: !!job.invoiceId,

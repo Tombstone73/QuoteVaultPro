@@ -27,7 +27,7 @@ const mockApiFetch = jest.fn(async (url: string, options?: any) => {
     const canceled: string[] = [], skipped: any[] = [];
     for (const id of input.jobIds) {
       const row = mockRows.find(row => row.id === id);
-      if (["queued", "retrying", "needs_review"].includes(row.status)) { row.status = "canceled"; canceled.push(id); }
+      if (["queued", "retrying", "needs_review"].includes(row.status) || row.metadata.queueStage === "preparing") { row.status = "canceled"; canceled.push(id); }
       else skipped.push({ id, status: row.status });
     }
     return { ok: true, json: async () => ({ success: true, data: { canceled, alreadyCanceled: [], skipped } }) };
@@ -63,19 +63,16 @@ test("only eligible rows offer Cancel; processing is explicit and superseded ren
   await renderDialog();
   for (const status of ["queued", "retrying", "needs_review"]) expect(document.querySelector(`[data-testid="email-queue-job-${status}"]`)?.textContent).toContain("Cancel");
   for (const status of ["sent", "processing", "failed", "superseded"]) expect(document.querySelector(`[data-testid="email-queue-job-${status}"]`)?.textContent).not.toContain("Cancel");
-  expect(document.body.textContent).toContain("Processing — cannot safely cancel");
+  expect(document.body.textContent).toContain("Too late to cancel");
   expect(document.body.textContent).toContain("Superseded");
 });
-test("confirmation and optional reason cancel a waiting row and refresh active counts", async () => {
+test("one click cancels a waiting row and refresh active counts", async () => {
   mockActiveOnly = true; await renderDialog();
   const row = document.querySelector('[data-testid="email-queue-job-queued"]')!;
   await act(async () => Simulate.click(Array.from(row.querySelectorAll("button")).find(button => button.textContent === "Cancel")!));
-  expect(mockRequests).toHaveLength(0); expect(document.body.textContent).toContain("1 of 1 selected jobs");
-  const input = document.querySelector('input[maxlength="500"]')!;
-  await act(async () => Simulate.change(input, { target: { value: "Duplicate" } } as any));
-  await act(async () => Simulate.click(findButton("Confirm cancellation")));
+  expect(mockRequests).toEqual([{ jobIds: ["queued"] }]);
+  expect(document.body.textContent).not.toContain("Cancel queued email?");
   for (let i=0; i<10 && document.querySelector('[data-testid="email-queue-job-queued"]'); i++) await act(async () => new Promise(resolve => setTimeout(resolve,0)));
-  expect(mockRequests[0]).toEqual({ jobIds: ["queued"], reason: "Duplicate" });
   expect(document.querySelector('[data-testid="email-queue-job-queued"]')).toBeNull();
   expect(document.body.textContent).toContain("2 waiting or sending");
 });
@@ -83,10 +80,9 @@ test("mixed bulk selection reports eligibility and skipped states", async () => 
   await renderDialog();
   await act(async () => (document.querySelector('[aria-label="Select visible queue jobs"]') as HTMLButtonElement).click());
   await act(async () => Simulate.click(findButton("Cancel selected (3 eligible)")));
-  expect(document.body.textContent).toContain("3 of 7 selected jobs");
-  expect(document.body.textContent).toContain("cannot recall a submitted email");
-  await act(async () => Simulate.click(findButton("Confirm cancellation")));
-  expect(document.body.textContent).toContain("3 canceled, 4 skipped");
+  expect(mockRequests).toEqual([{ jobIds: ["queued", "retrying", "needs_review"] }]);
+  expect(document.body.textContent).toContain("3 canceled");
+  expect(document.body.textContent).toContain("An earlier delivery may already have reached");
   expect(mockRows.find(row => row.id === "sent").status).toBe("sent");
 });
 
@@ -121,4 +117,16 @@ test("status email reviews expose evidence and require a separate resend confirm
   await act(async () => checkbox.click());
   await act(async () => Simulate.click(findButton("Queue new delivery")));
   expect(mockRequests[1]).toEqual({ action: "resend", confirmed: true });
+});
+
+test("a preparing job can be stopped, but a lost submission race is explicit", async () => {
+  const job = mockRows.find(row => row.id === "processing");
+  job.metadata.queueStage = "preparing";
+  await renderDialog();
+  const row = document.querySelector('[data-testid="email-queue-job-processing"]')!;
+  expect(row.textContent).toContain("Preparing");
+  job.metadata.queueStage = "provider_submitting";
+  await act(async () => Simulate.click(Array.from(row.querySelectorAll("button")).find(button => button.textContent === "Cancel")!));
+  expect(mockRequests).toEqual([{ jobIds: ["processing"] }]);
+  expect(document.body.textContent).toContain("Too late to stop 1");
 });
