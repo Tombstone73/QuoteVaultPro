@@ -15,9 +15,14 @@ import { defineStaffRead, defineStaffProtected, StaffOperationError, type StaffO
 import { capturedSettingsInput, privateRevision, settingsCapture, settingsReceiptOwner } from './settingsCapture';
 import { tenantAdmin } from './memberships';
 
+export const organizationTimezoneSchema = z.string().trim().max(100).regex(/^(UTC|[A-Za-z_]+(?:\/[A-Za-z0-9_+.-]+)+)$/).refine(zone => {
+  try { new Intl.DateTimeFormat('en-US', { timeZone: zone }); return true; }
+  catch { return false; }
+}, 'Select a valid IANA time zone.');
 const b = z.boolean();
 const group = <T extends z.ZodRawShape>(shape:T) => z.object(shape).partial().strict();
 const fields = group({
+  timezone:organizationTimezoneSchema,
   defaultShipmentCarrier:defaultShipmentCarrierInputSchema,
   prepressDefaultEnabled:b, basic:group({attachQuotePdfByDefault:b, attachOrderPdfByDefault:b}),
   quotes:group({requireApproval:b, savedQuotesVisibleInPortalByDefault:b}),
@@ -91,10 +96,14 @@ function prepare(a:StaffOperationActor,i:Input,row:Row) {
   const preferences=Object.keys(ordinary).length ? {...ordinary,...(Object.hasOwn(current,'enableFilePrefixTools') && {enableFilePrefixTools:current.enableFilePrefixTools})} : current;
   // A full form from another settings page may predate the shipping change.
   if (i.handle) {
+    // A stale full settings form must never undo a dedicated time zone edit.
+    if (Object.hasOwn(current,'timezone')) preferences.timezone=current.timezone;
+    else delete preferences.timezone;
     if (Object.hasOwn(current,'defaultShipmentCarrier')) preferences.defaultShipmentCarrier=current.defaultShipmentCarrier;
     else delete preferences.defaultShipmentCarrier;
   }
-  const next={...settings,preferences,...(emailTemplates ? {emailTemplates} : {})};
+  const next={...settings,preferences,...(emailTemplates ? {emailTemplates} : {}),
+    ...(i.changes?.timezone ? {timezone:i.changes.timezone} : {})};
   const prepress=typeof prepressDefaultEnabled==='boolean'?prepressDefaultEnabled:row.prepressDefaultEnabled;
   return {next,prepress,dto:{success:true,preferences,emailTemplates,prepressDefaultEnabled:prepress}};
 }

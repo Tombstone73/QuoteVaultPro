@@ -12,6 +12,7 @@ const sentAt = new Date("2026-09-04T15:30:00.000Z");
 test("existing organizations default to manual approval and keep their due date", () => {
   expect(resolveInvoiceSendAutomationPreferences({})).toEqual(DEFAULT_INVOICE_SEND_AUTOMATION_PREFERENCES);
   expect(shouldRecalculateInvoiceDueDateAfterSuccessfulSend({
+    invoice: {},
     isFirstSuccessfulCustomerDelivery: true,
     automation: DEFAULT_INVOICE_SEND_AUTOMATION_PREFERENCES,
   })).toBe(false);
@@ -30,7 +31,21 @@ test("uses customer terms before the invoice/default snapshot and never recalcul
   expect(resolveInvoiceCustomerDeliveryTerms({ invoiceTerms: "net_15", customerPaymentTerms: null })).toBe("net_15");
   expect(resolveInvoiceCustomerDeliveryTerms({ invoiceTerms: null, customerPaymentTerms: null })).toBe("due_on_receipt");
   expect(shouldRecalculateInvoiceDueDateAfterSuccessfulSend({
+    invoice: {},
     isFirstSuccessfulCustomerDelivery: false,
     automation: { approveForAccountingAfterSuccessfulSend: true, dueDateOnFirstSuccessfulCustomerSend: "recalculate_from_terms" },
   })).toBe(false);
+});
+
+test("first delivery preserves established dates even with recalculation enabled", () => {
+  const recalculate = (invoice: Record<string, unknown>) => shouldRecalculateInvoiceDueDateAfterSuccessfulSend({
+    invoice,
+    isFirstSuccessfulCustomerDelivery: true,
+    automation: { approveForAccountingAfterSuccessfulSend: false, dueDateOnFirstSuccessfulCustomerSend: "recalculate_from_terms" },
+  });
+  expect(recalculate({})).toBe(true);
+  for (const evidence of [
+    { accountingApprovedAt: sentAt }, { termsStartedAt: sentAt }, { accountingApprovedVersion: 1 },
+    { accountingApprovalRevokedAt: sentAt }, { qbInvoiceId: "123" }, { importedAt: sentAt },
+  ]) expect(recalculate(evidence)).toBe(false);
 });

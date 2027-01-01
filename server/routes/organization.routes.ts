@@ -32,7 +32,8 @@ import { db } from "../db";
 import { organizations, auditLogs } from "@shared/schema";
 import { readListSettings, saveListSettings } from '../operations/listPreferences';
 import { defaultShipmentCarrierSchema } from '@shared/shippingCarrier';
-import { organizationPreferenceOperations, captureOrgPreferences, nativePreferenceResult, withNativePreferenceForm } from '../operations/organizationPreferences';
+import { validOrganizationTimezone } from '../lib/orderDueDate';
+import { organizationTimezoneSchema, organizationPreferenceOperations, captureOrgPreferences, nativePreferenceResult, withNativePreferenceForm } from '../operations/organizationPreferences';
 import {
   getRequestOrganizationId,
   getUserOrganizations,
@@ -229,6 +230,7 @@ export function registerOrganizationRoutes(
 
       return {
         ...(preferences as any),
+        timezone: validOrganizationTimezone((org.settings as any)?.timezone ?? preferences.timezone),
         basic: {
           ...rawBasic,
           attachQuotePdfByDefault: rawBasic.attachQuotePdfByDefault !== false,
@@ -274,6 +276,22 @@ export function registerOrganizationRoutes(
       if(error instanceof StaffOperationError) return res.status(error.status).json({message:error.message});
       console.error("Error updating organization preferences:", error);
       res.status(500).json({ message: "Failed to update preferences" });
+    }
+  });
+
+  const timezonePreference = z.object({ timezone: organizationTimezoneSchema }).strict();
+  app.patch('/api/organization/preferences/timezone', isAuthenticated, tenantContext, requireOrgOwnerAdmin, async (req, res) => {
+    const update = timezonePreference.safeParse(req.body);
+    if (!update.success) return res.status(400).json({ message: 'Select a valid organization time zone.' });
+    try {
+      const actor = staffActorFromRequest(req);
+      await withOperationalEventScope(() => db.transaction(tx =>
+        organizationOps.execute(preferenceOps.update.id, actor, { changes: update.data }, tx)));
+      res.json({ success: true, data: update.data });
+    } catch (error) {
+      if (error instanceof StaffOperationError) return res.status(error.status).json({ message: error.message });
+      console.error("Error updating organization time zone:", error);
+      res.status(500).json({ message: "Failed to update organization time zone." });
     }
   });
 
