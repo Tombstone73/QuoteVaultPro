@@ -58,6 +58,10 @@ test('Order Intake preferences preserve routing and belong to the selected tenan
   expect(saved.body.orders).toEqual({ ...orderSettings, identifierPolicy: 'po_required' });
   expect(other.body.orders?.identifierPolicy).toBeUndefined();
 
+  const zone = { timezone: 'America/Indiana/Indianapolis' };
+  await request(app).patch(path + '/timezone').set('X-Actor', member).send(zone).expect(403);
+  await request(app).patch(path + '/timezone').send({ timezone: 'Invalid/Zone' }).expect(400);
+  await request(app).patch(path + '/timezone').send(zone).expect(200);
   const carrierPath = path + '/shipment-carrier';
   await request(app).patch(carrierPath).set('X-Actor', member).send({ defaultShipmentCarrier: 'UPS' }).expect(403);
   await request(app).patch(carrierPath).send({ defaultShipmentCarrier: ' Other ' }).expect(400);
@@ -65,6 +69,8 @@ test('Order Intake preferences preserve routing and belong to the selected tenan
     success: true, data: { defaultShipmentCarrier: 'UPS' },
   });
   await request(app).put(path).send({ prepressDefaultEnabled: false }).expect(200);
+  expect((await request(app).get(path).set('x-organization-id', first).expect(200)).body.timezone).toBe(zone.timezone);
+  expect((await request(app).get(path).set('x-organization-id', second).expect(200)).body.timezone).not.toBe(zone.timezone);
   expect((await request(app).get(path).set('x-organization-id', first).expect(200)).body.defaultShipmentCarrier).toBe('UPS');
   expect((await request(app).get(path).set('x-organization-id', second).expect(200)).body.defaultShipmentCarrier).toBeUndefined();
 }, 175000);

@@ -372,6 +372,7 @@ export async function registerMvpInvoicingRoutes(
   }) {
     const automation = resolveInvoiceSendAutomationPreferences((input.organizationSettings as any)?.preferences);
     const projectedDueDate = shouldRecalculateInvoiceDueDateAfterSuccessfulSend({
+      invoice: input.invoice,
       isFirstSuccessfulCustomerDelivery: !input.invoice.lastSentAt,
       automation,
     })

@@ -15,6 +15,7 @@ import { apiFetch } from "@/lib/queryClient";
 import type { InvoiceSendAutomationPreferences } from "@shared/invoiceSendAutomation";
 
 export interface OrgPreferences {
+  timezone?: string;
   prepressDefaultEnabled?: boolean;
   enableFilePrefixTools?: boolean;
 
@@ -209,6 +210,23 @@ export function useOrgPreferences() {
     onError: (error: Error) => toast({ title: "Failed to update File Prefix Tools", description: error.message, variant: "destructive" }),
   });
 
+  const timezoneMutation = useMutation({
+    mutationFn: async (timezone: string) => {
+      const response = await apiFetch("/api/organization/preferences/timezone", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ timezone }),
+      });
+      if (!response.ok) throw new Error("Could not save the organization time zone.");
+    },
+    onSuccess: async () => {
+      await Promise.all(["/api/organization/preferences", "/api/orders/deadline-context"].map(path =>
+        queryClient.invalidateQueries({ queryKey: [path] })));
+      toast({ title: "Organization time zone updated" });
+    },
+    onError: (error: Error) => toast({ title: "Time zone unchanged", description: error.message, variant: "destructive" }),
+  });
+
   const orderIdentifierMutation = useMutation({
     mutationFn: async (identifierPolicy: OrderIdentifierPolicy) => {
       const response = await apiFetch("/api/organization/preferences/order-intake", {
@@ -230,6 +248,8 @@ export function useOrgPreferences() {
 
   return {
     preferences: preferences || {},
+    updateTimezone: timezoneMutation.mutate,
+    isUpdatingTimezone: timezoneMutation.isPending,
     updateOrderIdentifierPolicy: orderIdentifierMutation.mutate,
     isUpdatingOrderIdentifierPolicy: orderIdentifierMutation.isPending,
     isLoading,

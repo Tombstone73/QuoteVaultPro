@@ -1,5 +1,6 @@
 import {
   calculateInvoiceDueDateFromTerms,
+  hasEstablishedInvoiceDate,
   resolveInvoicePaymentTerms,
 } from "./invoicePaymentTerms";
 
@@ -59,9 +60,13 @@ export function calculateDueDateFromSuccessfulCustomerSend(input: {
 }
 
 export function shouldRecalculateInvoiceDueDateAfterSuccessfulSend(input: {
+  invoice: Record<string, unknown>;
   isFirstSuccessfulCustomerDelivery: boolean;
   automation: InvoiceSendAutomationPreferences;
 }): boolean {
-  return input.isFirstSuccessfulCustomerDelivery
+  // Both the reviewed PDF and the delivery worker must honor the same
+  // document dates as the post-send transaction, even across midnight.
+  return !hasEstablishedInvoiceDate(input.invoice)
+    && input.isFirstSuccessfulCustomerDelivery
     && input.automation.dueDateOnFirstSuccessfulCustomerSend === "recalculate_from_terms";
 }

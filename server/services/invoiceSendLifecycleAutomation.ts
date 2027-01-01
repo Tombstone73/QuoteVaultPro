@@ -12,7 +12,6 @@ import { withOperationalEventScope } from './operationalDependencyEvents';
 import { stageInvoiceTransition } from './invoiceOperationalDependencies';
 import { approveInvoicesForAccounting } from "./invoiceAccountingApproval.service";
 import { accountingApprovalRevocationPatch } from "../lib/invoiceAccountingApproval";
-import { hasInvoicePaymentTermsStartedOrApprovalHistory } from "@shared/invoicePaymentTerms";
 
 export type InvoiceSendLifecycleResult = {
   status: string;
@@ -69,8 +68,7 @@ export async function applyInvoiceSendSuccessLifecycle(input: {
     };
 
     let dueDateUpdated = false;
-    if (!hasInvoicePaymentTermsStartedOrApprovalHistory(invoice as Record<string, unknown>)
-      && shouldRecalculateInvoiceDueDateAfterSuccessfulSend({ isFirstSuccessfulCustomerDelivery, automation })) {
+    if (shouldRecalculateInvoiceDueDateAfterSuccessfulSend({ invoice, isFirstSuccessfulCustomerDelivery, automation })) {
       const dueDate = calculateDueDateFromSuccessfulCustomerSend({
         successfulSentAt: input.successfulSentAt,
         terms: resolveInvoiceCustomerDeliveryTerms({

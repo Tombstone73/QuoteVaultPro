@@ -2046,7 +2046,15 @@ export function PreferencesSettings() {
     isUpdatingInventoryPolicy,
     updateFilePrefixTools,
     isUpdatingFilePrefixTools,
+    updateTimezone,
+    isUpdatingTimezone,
   } = useOrgPreferences();
+  const [pendingZone, setPendingZone] = React.useState("");
+  const savedZone = preferences.timezone || "UTC";
+  const zones = React.useMemo(() => Array.from(new Set([
+    "UTC", "America/Indiana/Indianapolis", savedZone, Intl.DateTimeFormat().resolvedOptions().timeZone,
+    ...((Intl as typeof Intl & { supportedValuesOf?: (key: "timeZone") => string[] }).supportedValuesOf?.("timeZone") ?? []),
+  ])).sort(), [savedZone]);
 
   type InventoryUiMode = "off" | "advisory" | "enforced";
 
@@ -2195,6 +2203,24 @@ export function PreferencesSettings() {
         
         <div className="h-px bg-titan-border-subtle" />
         
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <Label htmlFor="organization-timezone">Organization time zone</Label>
+            <p className="text-titan-xs text-titan-text-muted">Sets the local day for new invoice approvals and order deadlines. Existing invoice dates stay unchanged.</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select id="organization-timezone" className="rounded-md border bg-background p-2 text-sm"
+              value={pendingZone || savedZone} disabled={isLoading || isUpdatingTimezone}
+              onChange={event => setPendingZone(event.target.value)}>
+              {zones.map(zone => <option key={zone} value={zone}>{zone}</option>)}
+            </select>
+            <Button type="button" disabled={!pendingZone || pendingZone === savedZone || isUpdatingTimezone || isLoading}
+              onClick={() => updateTimezone(pendingZone, { onSuccess: () => setPendingZone("") })}>
+              Save time zone
+            </Button>
+          </div>
+        </div>
+
         {/* Quotes Section */}
         <div className="space-y-4">
           <div>
@@ -2478,7 +2504,7 @@ export function PreferencesSettings() {
                   Due date after first successful customer send
                 </Label>
                 <p className="text-titan-xs text-titan-text-muted">
-                  Recalculation uses the invoice payment-terms snapshot and never moves the due date when an invoice is resent.
+                  Recalculation applies only before the invoice date is established. Approved and imported invoices keep their original dates when emailed.
                 </p>
               </div>
               <Select
