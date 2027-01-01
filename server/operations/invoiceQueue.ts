@@ -20,7 +20,7 @@ async function targets(actor: StaffOperationActor, ids: string[], tx?: StaffOper
   if (rows.length !== new Set(ids).size) throw new StaffOperationError(404,'A selected delivery job is unavailable.');
   return rows.map(({metadata,...row}) => ({...row, subject: metadata?.subject ?? null, message: metadata?.message ?? metadata?.body ?? null, history: metadata?.statusDeliveryReview ?? metadata?.deliveryReview ?? null}));
 }
-export const cancelInvoiceQueue = defineStaffProtected({ ...policy, id: 'invoices.cancelEmailJobs', description: 'Cancel selected pending delivery jobs; processing or terminal jobs are not canceled.',
+export const cancelInvoiceQueue = defineStaffProtected({ ...policy, id: 'invoices.cancelEmailJobs', description: 'Cancel queued deliveries or stop preparation before provider submission. Submitted messages cannot be recalled.',
   transports:[{method:'POST', path:'/api/invoices/email-queue/cancel'}], input:z.object({jobIds:z.array(id).min(1).max(100),reason:z.string().max(500).optional()}).strict(),
   effects:['Cancel cancelable selected jobs and recompute campaign completion. No email is sent.'],
   authorize: async(a,i,tx)=>{await targets(a,i.jobIds,tx);},

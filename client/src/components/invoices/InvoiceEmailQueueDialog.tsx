@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { format } from "date-fns";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { StatusPill } from "@/components/titan/StatusPill";
@@ -20,8 +19,7 @@ export function InvoiceEmailQueueDialog({ open, onOpenChange, onOpenInvoice, onR
   view: QueueView; setView: (view: QueueView) => void; page: number; setPage: React.Dispatch<React.SetStateAction<number>>;
 }) {
   const [selected, setSelected] = useState<string[]>([]);
-  const [confirmJobs, setConfirmJobs] = useState<InvoiceEmailQueueJob[]>([]);
-  const [reason, setReason] = useState("");
+  const [pending, setPending] = useState<string[]>([]);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [statusReviewJob, setStatusReviewJob] = useState<InvoiceEmailQueueJob | null>(null);
@@ -29,17 +27,35 @@ export function InvoiceEmailQueueDialog({ open, onOpenChange, onOpenInvoice, onR
   const cancel = useCancelInvoiceEmailQueueJobs();
   const rows = queue.data?.items || [];
   const selectedRows = rows.filter(row => selected.includes(row.id));
-  const eligible = confirmJobs.filter(job => canCancelEmailQueueJob(job.status));
+  const canStop = (job: InvoiceEmailQueueJob) => canCancelEmailQueueJob(job.status, job.metadata?.queueStage);
+  const eligible = selectedRows.filter(job => canStop(job) && !pending.includes(job.id));
   useEffect(() => { setSelected([]); }, [view, page, open]);
-  const confirm = async () => {
+  const cancelNow = async (jobs: InvoiceEmailQueueJob[]) => {
+    const jobIds = jobs.map(job => job.id);
+    if (!jobIds.length) return;
+    const reviewIds = jobs.filter(job => job.status === "needs_review").map(job => job.id);
+    setPending(previous => [...previous, ...jobIds]);
+    setNotice("");
     setError("");
     try {
-      const result = await cancel.mutateAsync({ jobIds: confirmJobs.map(job => job.id), reason: reason.trim() || undefined });
-      setNotice(`${result.canceled.length} canceled${result.alreadyCanceled.length ? `, ${result.alreadyCanceled.length} already canceled` : ""}${result.skipped.length ? `, ${result.skipped.length} skipped (${Array.from(new Set(result.skipped.map(job => job.status))).join(", ")})` : ""}.`);
-      setConfirmJobs([]); setSelected([]); setReason("");
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "Unable to cancel email jobs"); }
+      const result = await cancel.mutateAsync({ jobIds });
+      const stopped = [...result.canceled, ...result.alreadyCanceled];
+      const uncertain = reviewIds.some(id => stopped.includes(id));
+      setNotice(`${result.canceled.length} canceled${result.alreadyCanceled.length ? `, ${result.alreadyCanceled.length} already canceled` : ""}.` +
+        (uncertain ? " Future attempts stopped. An earlier delivery may already have reached the recipient." : ""));
+      if (result.skipped.length) {
+        const tooLate = result.skipped.filter(job => ["processing", "sent"].includes(job.status)).length;
+        setError(`${result.skipped.length} not canceled. ` + (tooLate
+          ? `Too late to stop ${tooLate}. Submission may already have started. Check Sent History before resending.`
+          : "Check the current queue status."));
+      }
+      setSelected(previous => previous.filter(id => !stopped.includes(id)));
+    } catch (cause) {
+      setError("Cancellation not confirmed. Check delivery status before resending. " + (cause instanceof Error ? cause.message : ""));
+    } finally {
+      setPending(previous => previous.filter(id => !jobIds.includes(id)));
+    }
   };
-  const beginCancel = (jobs: InvoiceEmailQueueJob[]) => { setConfirmJobs(jobs); setReason(""); setError(""); };
   return <>
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex max-h-[90vh] max-w-5xl flex-col overflow-hidden">
@@ -49,8 +65,10 @@ export function InvoiceEmailQueueDialog({ open, onOpenChange, onOpenInvoice, onR
             <SelectItem value="active">Waiting / Sending</SelectItem><SelectItem value="failed">Problems</SelectItem><SelectItem value="sent">Sent History</SelectItem><SelectItem value="canceled">Canceled</SelectItem><SelectItem value="superseded">Superseded</SelectItem><SelectItem value="all">All History</SelectItem>
           </SelectContent></Select>
           <span className="text-xs text-muted-foreground">{queue.data ? `${queue.data.counts.active} waiting or sending · ${queue.data.counts.failed} failed · ${queue.data.counts.needsReview} need review` : ""}</span>
-          <Button type="button" variant="outline" size="sm" disabled={!selectedRows.some(row => canCancelEmailQueueJob(row.status))} onClick={() => beginCancel(selectedRows)}>Cancel selected ({selectedRows.filter(row => canCancelEmailQueueJob(row.status)).length} eligible)</Button>
+          <Button type="button" variant="outline" size="sm" disabled={!eligible.length} onClick={() => void cancelNow(eligible)}>Cancel selected ({eligible.length} eligible)</Button>
         </div>
+        {pending.length > 0 && <p role="status">Canceling {pending.length}…</p>}
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         {notice && <p role="status" className="text-sm">{notice}</p>}
         {queue.isError && <p role="alert" className="text-sm text-destructive">Unable to load queue. <Button variant="ghost" size="sm" onClick={() => void queue.refetch()}>Retry</Button></p>}
         <div className="min-h-0 flex-1 overflow-auto rounded border">
@@ -70,9 +88,9 @@ export function InvoiceEmailQueueDialog({ open, onOpenChange, onOpenInvoice, onR
                   ? `Order #${job.metadata?.orderNumber ?? job.statusOrderId} · ${job.metadata?.statusLabel ?? "Status update"}`
                   : job.deliveryType === "customer_statement" ? `Statement${job.customerName ? ` · ${job.customerName}` : ""}` : job.invoiceNumber || job.legacyInvoiceNumber || "Invoice"}</td>
                 <td className="p-2 break-all">{job.metadata?.kind === "customer_portal" ? "Customer portal" : job.recipientEmail}</td><td className="p-2 text-xs">{format(new Date(job.queuedAt), "PP p")}</td>
-                <td className="p-2"><StatusPill variant={job.status === "failed" ? "error" : needsReview || job.status === "processing" || job.status === "retrying" ? "warning" : job.status === "sent" ? "info" : "muted"}>{statusReview && statusReview.outcome !== "unresolved" ? statusEmailOutcomeLabels[statusReview.outcome] : labels[job.status] || job.status}{stale ? " · Recovering" : ""}</StatusPill></td>
+                <td className="p-2"><StatusPill variant={job.status === "failed" ? "error" : needsReview || job.status === "processing" || job.status === "retrying" ? "warning" : job.status === "sent" ? "info" : "muted"}>{statusReview && statusReview.outcome !== "unresolved" ? statusEmailOutcomeLabels[statusReview.outcome] : job.status === "processing" && canStop(job) ? "Preparing" : labels[job.status] || job.status}{stale ? " · Recovering" : ""}</StatusPill></td>
                 <td className="max-w-[240px] break-words p-2 text-xs text-muted-foreground">
-                  {job.status === "processing" ? (job.deliveryType === "order_status" ? "Dispatch in progress. " : "Processing — cannot safely cancel. ") : job.status === "queued" ? `Scheduled for ${format(new Date(job.sendAfter ?? job.availableAt), "PP p")}. ` : job.status === "retrying" ? `Retry scheduled for ${format(new Date(job.availableAt), "PP p")}. ` : `Attempt ${job.attemptCount} of ${job.maxAttempts}. `}
+                  {job.status === "processing" ? (canStop(job) ? "Can still be canceled. " : "Submission may have started. Too late to cancel. ") : job.status === "queued" ? `Scheduled for ${format(new Date(job.sendAfter ?? job.availableAt), "PP p")}. ` : job.status === "retrying" ? `Retry scheduled for ${format(new Date(job.availableAt), "PP p")}. ` : `Attempt ${job.attemptCount} of ${job.maxAttempts}. `}
                   {needsReview && "Delivery outcome uncertain. Retry blocked until reviewed. "}
                   {job.status === "failed" && !statusReview && "Terminal failure; a new send request is required. "}
                   {statusReview?.outcome === "unresolved" && "Last review recorded as unresolved. "}
@@ -82,7 +100,7 @@ export function InvoiceEmailQueueDialog({ open, onOpenChange, onOpenInvoice, onR
                   {job.metadata?.deliveryReview?.reviewedAt && <><br />Reviewed {format(new Date(job.metadata.deliveryReview.reviewedAt), "PP p")}{job.metadata.deliveryReview.reviewedByUserName ? ` by ${job.metadata.deliveryReview.reviewedByUserName}` : ""}.</>}
                 </td>
                 <td className="p-2"><div className="flex flex-wrap gap-1">
-                  {canCancelEmailQueueJob(job.status) && <Button type="button" variant="outline" size="sm" onClick={() => beginCancel([job])}>Cancel</Button>}
+                  {canStop(job) && <Button type="button" variant="outline" size="sm" disabled={pending.includes(job.id)} onClick={() => void cancelNow([job])}>{pending.includes(job.id) ? "Canceling…" : "Cancel"}</Button>}
                   {statusEmail && (needsReview || statusReview) && <Button variant="outline" size="sm" onClick={() => setStatusReviewJob(job)}>{needsReview ? "Review" : "Review history"}</Button>}
                   {!statusEmail && needsReview && job.invoiceId && job.deliveryType !== "customer_statement" && <Button variant="outline" size="sm" onClick={() => onReview(job)}>Review</Button>}
                   {job.invoiceId && <Button variant="ghost" size="sm" onClick={() => onOpenInvoice(job.invoiceId!)}>Open</Button>}
@@ -96,13 +114,5 @@ export function InvoiceEmailQueueDialog({ open, onOpenChange, onOpenInvoice, onR
     </Dialog>
     {statusReviewJob && <StatusEmailReviewDialog key={statusReviewJob.id} job={rows.find(row => row.id === statusReviewJob.id) ?? statusReviewJob}
       onClose={() => setStatusReviewJob(null)} />}
-    <Dialog open={confirmJobs.length > 0} onOpenChange={value => { if (!value && !cancel.isPending) setConfirmJobs([]); }}>
-      <DialogContent className="max-w-md"><DialogHeader><DialogTitle>Cancel queued email?</DialogTitle><DialogDescription>{eligible.length} of {confirmJobs.length} selected jobs are currently cancelable. Eligible jobs will not be sent or retried after cancellation. Any jobs that have started processing will be skipped.</DialogDescription></DialogHeader>
-        {confirmJobs.some(job => job.status === "needs_review") && <p className="text-sm">An uncertain earlier delivery may already have reached the recipient. Cancellation stops future attempts; it cannot recall a submitted email.</p>}
-        <label className="text-sm">Reason (optional)<Input value={reason} maxLength={500} onChange={event => setReason(event.target.value)} /></label>
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-        <div className="flex justify-end gap-2"><Button variant="outline" disabled={cancel.isPending} onClick={() => setConfirmJobs([])}>Keep queued</Button><Button variant="destructive" disabled={cancel.isPending || !eligible.length} onClick={() => void confirm()}>{cancel.isPending ? "Canceling…" : "Confirm cancellation"}</Button></div>
-      </DialogContent>
-    </Dialog>
   </>;
 }

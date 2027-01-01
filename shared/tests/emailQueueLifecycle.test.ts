@@ -35,3 +35,9 @@ describe("email queue terminal lifecycle", () => {
       campaignId: "unknown-later-request", createdAt: "2026-09-22T00:46:00Z", sentAt: "2026-09-22T00:46:01Z", metadata: {} })).toBeNull();
   });
 });
+
+test("claimed jobs remain cancelable only during preparation", () => {
+  expect(canCancelEmailQueueJob("processing", "preparing")).toBe(true);
+  expect(canCancelEmailQueueJob("processing", "provider_submitting")).toBe(false);
+  expect(canCancelEmailQueueJob("sent", "preparing")).toBe(false);
+});

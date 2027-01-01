@@ -1,6 +1,7 @@
 /** Waiting is the UI name for queued; failed rows are already terminal. */
 export const CANCELABLE_EMAIL_QUEUE_STATUSES = ["queued", "retrying", "needs_review"] as const;
-export function canCancelEmailQueueJob(status: string): boolean {
+export function canCancelEmailQueueJob(status: string, queueStage?: unknown): boolean {
+  if (status === "processing") return queueStage === "preparing";
   return (CANCELABLE_EMAIL_QUEUE_STATUSES as readonly string[]).includes(status);
 }
 

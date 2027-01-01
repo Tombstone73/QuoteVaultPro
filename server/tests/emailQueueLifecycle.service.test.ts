@@ -20,7 +20,8 @@ test("cancel preserves frozen metadata and failure history, with audit and a ten
   const result = await cancel({ organizationId: "org", userId: "staff", userName: "Dale", jobIds: ["job"], reason: "Duplicate" });
   expect(result.canceled).toEqual(["job"]);
   expect(predicates[0].params).toEqual(expect.arrayContaining(["org", "job", "queued", "retrying", "needs_review"]));
-  expect(predicates[0].params).not.toContain("processing");
+  expect(predicates[0].params).toContain("processing");
+  expect(predicates[0].sql).toContain("->>'queueStage' = 'preparing'");
   expect(Object.keys(patches[0]).sort()).toEqual(["claimExpiresAt", "metadata", "status", "updatedAt"]);
   const metadata = new PgDialect().sqlToQuery(patches[0].metadata);
   expect(metadata.sql).toContain("coalesce"); expect(metadata.sql).toContain("||");
@@ -37,7 +38,7 @@ test("empty selection never constructs an empty IN query", async () => {
   expect(await cancel({ organizationId: "org", userId: "staff", jobIds: [] })).toEqual({ canceled: [], alreadyCanceled: [], skipped: [] });
   expect(update).not.toHaveBeenCalled(); expect(select).not.toHaveBeenCalled();
 });
-test("a worker winning the claim race cannot be overwritten by cancellation", async () => {
+test("a worker winning the provider submission race cannot be overwritten by cancellation", async () => {
   returning.mockResolvedValue([]); selectRows.mockResolvedValue([{ id: "race", status: "processing" }]);
   const result = await cancel({ organizationId: "org", userId: "staff", jobIds: ["race"] });
   expect(result.canceled).toEqual([]); expect(result.skipped[0].reason).toMatch(/cannot safely cancel/);

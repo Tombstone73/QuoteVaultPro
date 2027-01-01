@@ -259,6 +259,7 @@ type InvoiceEmailDeliveryMetadata = {
   subject?: string | null;
   message?: string | null;
   retryOfNeedsReviewJobId?: string;
+  cancellation?: { canceledAt?: string };
   queueStage?: "preparing" | "provider_submitting";
   providerSubmissionStartedAt?: string;
   /** Last concrete canonical-sender stage. This is diagnostic evidence only;
@@ -994,6 +995,7 @@ export async function processClaimedBulkInvoiceEmailJob(job: ClaimedBulkInvoiceE
     // Everything before the durable provider boundary is known not to have
     // sent and therefore remains safely retryable.
     const deliveryMetadata = await getInvoiceEmailDeliveryMetadata(job).catch(() => null);
+    if (deliveryMetadata?.cancellation?.canceledAt) return "canceled";
     const providerStarted = deliveryMetadata?.queueStage === "provider_submitting";
     const lastStage = String(deliveryMetadata?.lastStage || "").trim();
     const message = lastStage ? `${lastStage}: ${rawMessage}`.slice(0, 1000) : rawMessage;

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, or, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { db } from "../db";
 import { invoiceEmailCampaigns, invoiceEmailDeliveryJobs, invoiceEmailLogs } from "../../shared/schema";
 import { CANCELABLE_EMAIL_QUEUE_STATUSES, invoiceEmailSupersessionEvidence } from "../../shared/emailQueueLifecycle";
@@ -27,12 +27,17 @@ export async function cancelEmailQueueJobs(input: {
   const audit = { canceledAt: new Date().toISOString(), canceledByUserId: input.userId,
     canceledByUserName: input.userName || null, reason: input.reason?.trim().slice(0, 500) || null };
   const result = await runner.transaction(async tx => {
-    // Conditional UPDATE serializes against the worker's FOR UPDATE claim.
+    // Race the provider transition on the same row. A claim alone is still
+    // cancelable, but an unknown stage or submission in progress is not.
     const canceled = await tx.update(invoiceEmailDeliveryJobs).set({
       status: "canceled", claimExpiresAt: null, updatedAt: new Date(),
       metadata: sql`coalesce(${invoiceEmailDeliveryJobs.metadata}, '{}'::jsonb) || ${JSON.stringify({ cancellation: audit })}::jsonb`,
     }).where(and(eq(invoiceEmailDeliveryJobs.organizationId, input.organizationId), inArray(invoiceEmailDeliveryJobs.id, ids),
-      inArray(invoiceEmailDeliveryJobs.status, [...CANCELABLE_EMAIL_QUEUE_STATUSES])))
+      or(
+        inArray(invoiceEmailDeliveryJobs.status, [...CANCELABLE_EMAIL_QUEUE_STATUSES]),
+        and(eq(invoiceEmailDeliveryJobs.status, "processing"),
+          sql`${invoiceEmailDeliveryJobs.metadata}->>'queueStage' = 'preparing'`),
+      )))
       .returning({ id: invoiceEmailDeliveryJobs.id, campaignId: invoiceEmailDeliveryJobs.campaignId });
     const changed = new Set(canceled.map(row => row.id));
     const remaining = ids.filter(id => !changed.has(id));
@@ -42,7 +47,7 @@ export async function cancelEmailQueueJobs(input: {
     return { canceled, alreadyCanceled: rows.filter(row => row.status === "canceled").map(row => row.id),
       skipped: remaining.filter(id => !rows.some(row => row.id === id && row.status === "canceled")).map(id => ({ id,
         status: rows.find(row => row.id === id)?.status || "not_found",
-        reason: rows.find(row => row.id === id)?.status === "processing" ? "Processing — cannot safely cancel" : "Job is no longer cancelable or was not found",
+        reason: rows.find(row => row.id === id)?.status === "processing" ? "Submission may have started. PH cannot safely cancel this delivery." : "Job is no longer cancelable or was not found",
       })) };
   });
   return { ...result, canceled: result.canceled.map(row => row.id) };
